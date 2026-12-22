@@ -54,7 +54,7 @@ fn preserves_openings_levels_materials_and_both_roof_shapes() -> anyhow::Result<
 }
 
 #[test]
-fn camera_hides_near_walls_and_keeps_far_walls_and_floors() -> anyhow::Result<()> {
+fn camera_lowers_near_walls_and_keeps_far_walls_and_floors() -> anyhow::Result<()> {
     let lot = building()?;
     let building = prepare_structures(&lot)?.unwrap();
     let mut visible = Vec::new();
@@ -78,7 +78,7 @@ fn camera_hides_near_walls_and_keeps_far_walls_and_floors() -> anyhow::Result<()
         // A wall draws its sides and its top cap as separate parts.
         let mut walls: Vec<_> = parts
             .iter()
-            .filter(|part| part.kind == StructureKind::Wall)
+            .filter(|part| part.kind == StructureKind::Wall && !part.lowered())
             .map(|part| part.id)
             .collect();
         walls.dedup();
@@ -193,7 +193,7 @@ fn gpu_orbit_opens_the_lower_floor_and_restores_the_building() -> anyhow::Result
             .iter()
             .filter_map(|&part| {
                 let part = &building.parts()[part];
-                (part.kind == StructureKind::Wall).then_some(part.id)
+                (part.kind == StructureKind::Wall && !part.lowered()).then_some(part.id)
             })
             .collect();
         let near_wall = [12, 11, 10, 13][direction];

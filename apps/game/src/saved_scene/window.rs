@@ -530,7 +530,7 @@ fn game_view(
         (ShownLevel::Roof, WallMode::Down) => (BuildingView::WallsDown(level_id(live.max)?), false),
         (ShownLevel::Roof, WallMode::Up | WallMode::Cutaway) => (BuildingView::Exterior, false),
         (ShownLevel::Floor(level), WallMode::Up) => {
-            (BuildingView::Cutaway(level_id(level)?), false)
+            (BuildingView::WallsUp(level_id(level)?), false)
         }
         (ShownLevel::Floor(level), WallMode::Cutaway) => {
             (BuildingView::Cutaway(level_id(level)?), true)
@@ -2353,11 +2353,11 @@ mod tests {
         // Rendered ids of the signed levels -1, 0 and 1.
         let id = |level: i32| (-1..=1).contains(&level).then_some((level + 11) as u32);
         let view = |tool, current| game_view(live(tool, current), id);
-        assert_eq!(view(300, 0), Some((BuildingView::Cutaway(11), false)));
+        assert_eq!(view(300, 0), Some((BuildingView::WallsUp(11), false)));
         assert_eq!(view(302, 0), Some((BuildingView::Cutaway(11), true)));
         assert_eq!(view(301, 0), Some((BuildingView::WallsDown(11), false)));
         assert_eq!(view(302, -1), Some((BuildingView::Cutaway(10), true)));
-        assert_eq!(view(300, 1), Some((BuildingView::Cutaway(12), false)));
+        assert_eq!(view(300, 1), Some((BuildingView::WallsUp(12), false)));
         // One above the highest level shows the roof unless walls are lowered.
         assert_eq!(view(300, 2), Some((BuildingView::Exterior, false)));
         assert_eq!(view(302, 2), Some((BuildingView::Exterior, false)));

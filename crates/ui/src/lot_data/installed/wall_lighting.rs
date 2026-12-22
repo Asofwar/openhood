@@ -10,12 +10,14 @@ use anyhow::Result;
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{catalog_wall, lot, objd::build, types};
 use oh_vfs::Vfs;
+use oh_world::lot::LotSpec;
 use oh_world::lot_lighting::{
     attic_outside, write_wall_edge, CatalogWall, LightingRoof, LitWallEdge,
 };
 use oh_world::lot_lighting_job::LevelInput;
 
 use super::resource;
+use crate::lot_data::structures::WallClass;
 
 /// Resource type of fence presets. An edge of a preset that names a wall is
 /// lit as that wall.
@@ -275,6 +277,46 @@ pub(super) fn installed_lit_wall(vfs: &Vfs, key: Tgi) -> Lookup {
     match preset.and_then(|data| build::fence_models(&data).ok()) {
         Some((models, _)) => (models.wall).map_or(Lookup::NoWall, |wall| installed_wall(vfs, wall)),
         None => Lookup::Unreadable,
+    }
+}
+
+/// How the walls that name these products are lowered. Products that are missing or do
+/// not parse count as ordinary walls; the room lighting reports them.
+pub(in crate::lot_data) fn classes(
+    vfs: &Vfs,
+    lot: &LotSpec,
+    lowest_level: i32,
+    products: &BTreeMap<u32, Tgi>,
+) -> BTreeMap<u32, WallClass> {
+    let mut walls = BTreeMap::new();
+    let mut class = |key: Tgi, basement: bool| {
+        if key.type_id == FENCE_PRESET {
+            return Some(WallClass::LOW);
+        }
+        let lookup = walls.entry(key).or_insert_with(|| installed_wall(vfs, key));
+        match lookup {
+            Lookup::Found(wall) => Some(cut_class(key, wall, basement)),
+            _ => None,
+        }
+    };
+    let levels = lot.walls.iter().map(|wall| (wall.id, wall.level));
+    levels
+        .filter_map(|(id, level)| {
+            let class = if id & super::PLATFORM_WALL_ID != 0 {
+                WallClass::PLATFORM
+            } else {
+                class(*products.get(&id)?, level as i32 + lowest_level < 0)?
+            };
+            Some((id, class))
+        })
+        .collect()
+}
+
+/// The cutaway takes a wall by one flag above the ground and by another in basements.
+fn cut_class(key: Tgi, wall: &catalog_wall::CatalogWall, basement: bool) -> WallClass {
+    WallClass {
+        category: catalog(key, wall).category(),
+        cuts: wall.flags & if basement { 0x1_0000 } else { 0x4 } != 0,
     }
 }
 

@@ -747,7 +747,7 @@ fn lit_lot_casts_shadows_and_keeps_them_stable_through_cutaway_and_cascades() ->
         RoofVisibility::ExteriorOnly,
         &mut cut,
     )?;
-    assert!(cut.is_empty());
+    assert!(cut.iter().all(|&i| structures.parts()[i].lowered()));
     draw(&view, &cut, true, false)?;
     let open = read()?;
     assert!(ground(&open, 9.5, 12.).abs_diff(ground(&unlit, 9.5, 12.)) < 3);

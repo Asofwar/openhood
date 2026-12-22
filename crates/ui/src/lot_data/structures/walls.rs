@@ -180,8 +180,23 @@ impl WallGeometry<'_> {
         columns
     }
 
-    /// Solid vertical spans of the column `[left, right]` below `top`, bottom first.
-    fn solid_spans(&self, left: f32, right: f32, top: f32) -> Vec<[f32; 2]> {
+    /// Heights of the wall at both edges of a column, when it is `top` high at its
+    /// ends. The slope between unequal ends stays outside the outermost openings.
+    fn column_top(&self, left: f32, right: f32, top: [f32; 2]) -> [f32; 2] {
+        [left, right].map(|fraction| {
+            if fraction <= 0. {
+                top[0]
+            } else if fraction >= 1. {
+                top[1]
+            } else {
+                top[0].min(top[1])
+            }
+        })
+    }
+
+    /// Solid spans of the column `[left, right]` below `top`, bottom first: the bottom
+    /// and the heights at the left and right edges.
+    fn solid_spans(&self, left: f32, right: f32, top: [f32; 2]) -> Vec<(f32, [f32; 2])> {
         let mut openings: Vec<_> = self
             .wall
             .openings
@@ -194,12 +209,12 @@ impl WallGeometry<'_> {
         let mut spans = Vec::new();
         let mut bottom: f32 = 0.;
         for [gap_bottom, next] in openings.into_iter().chain([[height, height]]) {
-            let span_top = gap_bottom.min(top);
-            if span_top > bottom {
-                spans.push([bottom, span_top]);
+            let span_top = top.map(|top| gap_bottom.min(top).max(bottom));
+            if span_top != [bottom; 2] {
+                spans.push((bottom, span_top));
             }
             bottom = bottom.max(next);
-            if bottom >= top {
+            if bottom >= top[0].max(top[1]) {
                 break;
             }
         }
@@ -226,7 +241,8 @@ impl WallGeometry<'_> {
     }
 
     /// Emits one finished side, cut by the openings, and the end faces of free ends.
-    pub fn side_faces(&self, mesh: &mut Mesh, side: WallSide, top: f32) {
+    /// `top` gives the height at the `from` and `to` ends.
+    pub fn side_faces(&self, mesh: &mut Mesh, side: WallSide, top: [f32; 2]) {
         let side = match side {
             WallSide::Front => 0,
             WallSide::Back => 1,
@@ -242,35 +258,41 @@ impl WallGeometry<'_> {
         let last = columns.len() - 2;
         for (index, column) in columns.windows(2).enumerate() {
             let [left, right] = [column[0], column[1]];
-            let spans = self.solid_spans(left, right, top);
+            let spans = self.solid_spans(left, right, self.column_top(left, right, top));
             let (u0, u1) = (self.reach(left, side), self.reach(right, side));
             let (a, b) = (self.point(left, side), self.point(right, side));
-            for &[bottom, span_top] in &spans {
-                let (v0, v1) = (1. - bottom / height, 1. - span_top / height);
+            let v = |y: f32| 1. - y / height;
+            for &(bottom, [top_a, top_b]) in &spans {
                 push_oriented(
                     mesh,
                     [
                         xyz(a, self.y(u0, bottom)),
                         xyz(b, self.y(u1, bottom)),
-                        xyz(b, self.y(u1, span_top)),
-                        xyz(a, self.y(u0, span_top)),
+                        xyz(b, self.y(u1, top_b)),
+                        xyz(a, self.y(u0, top_a)),
                     ],
-                    [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                    [
+                        [u0, v(bottom)],
+                        [u1, v(bottom)],
+                        [u1, v(top_b)],
+                        [u0, v(top_a)],
+                    ],
                     xyz(normal, 0.),
                 );
             }
             // Free ends close the wall between its two sides.
-            for (free, fraction, outward) in [
-                (self.ends.free[0] && index == 0, 0., -along),
-                (self.ends.free[1] && index == last, 1., along),
+            for (free, end, fraction, outward) in [
+                (self.ends.free[0] && index == 0, 0, 0., -along),
+                (self.ends.free[1] && index == last, 1, 1., along),
             ] {
                 if !free {
                     continue;
                 }
                 let (front, back) = (self.point(fraction, 0), self.point(fraction, 1));
                 let (u_front, u_back) = (self.reach(fraction, 0), self.reach(fraction, 1));
-                for &[bottom, span_top] in &spans {
-                    let (v0, v1) = (1. - bottom / height, 1. - span_top / height);
+                for &(bottom, span_top) in &spans {
+                    let span_top = span_top[end];
+                    let (v0, v1) = (v(bottom), v(span_top));
                     push_oriented(
                         mesh,
                         [
@@ -287,23 +309,24 @@ impl WallGeometry<'_> {
         }
     }
 
-    /// Emits the horizontal cap at `top`, leaving out columns opened up to the top.
+    /// Emits the cap at the heights `top` of both ends, leaving out columns opened up
+    /// to the top.
     ///
     /// The cap is split along the wall line into a front and a back half. A half is
     /// emitted only if `keep` accepts a point a quarter meter out on its side, at the
     /// middle of its column; this lets a floor of the level above own the half under it.
-    pub fn cap(&self, mesh: &mut Mesh, top: f32, keep: impl Fn(Vec2) -> bool) {
+    pub fn cap(&self, mesh: &mut Mesh, top: [f32; 2], keep: impl Fn(Vec2) -> bool) {
         let outward = (self.to - self.from).perp().normalize_or_zero() * CAP_PROBE;
         for column in self.columns().windows(2) {
             let [left, right] = [column[0], column[1]];
-            let closed = self
-                .solid_spans(left, right, top)
-                .last()
-                .is_some_and(|span| span[1] >= top - 1e-4);
+            let top = self.column_top(left, right, top);
+            let closed = (self.solid_spans(left, right, top).last())
+                .is_some_and(|(_, span)| span[0] >= top[0] - 1e-4 && span[1] >= top[1] - 1e-4);
             if !closed {
                 continue;
             }
             let corner = |fraction, side| {
+                let top = if fraction == left { top[0] } else { top[1] };
                 xyz(
                     self.point(fraction, side),
                     self.y(self.reach(fraction, side), top),
@@ -488,7 +511,7 @@ mod tests {
             ends: &WallEnds::default(),
         };
         let mut side = Mesh::default();
-        geometry.side_faces(&mut side, WallSide::Front, half.height);
+        geometry.side_faces(&mut side, WallSide::Front, [half.height; 2]);
         assert_eq!(side.positions.len(), side.uvs.len());
         for (position, uv) in side.positions.iter().zip(&side.uvs) {
             assert_eq!(position[2], HALF_WALL_THICKNESS / 2.);
@@ -532,7 +555,7 @@ mod tests {
         };
         let cap_area = |top| {
             let mut mesh = Mesh::default();
-            geometry.cap(&mut mesh, top, |_| true);
+            geometry.cap(&mut mesh, [top; 2], |_| true);
             assert!(mesh.positions.iter().all(|p| p[1] == 1. + top));
             assert!(mesh.normals.iter().all(|n| n[1] > 0.99));
             mesh.indices
@@ -547,12 +570,61 @@ mod tests {
         assert!((cap_area(3.) - 4. * WALL_THICKNESS).abs() < 1e-4);
         assert!((cap_area(0.15) - 3. * WALL_THICKNESS).abs() < 1e-4);
         let mut sides = Mesh::default();
-        geometry.side_faces(&mut sides, WallSide::Front, 3.);
+        geometry.side_faces(&mut sides, WallSide::Front, [3.; 2]);
         assert!(sides
             .positions
             .iter()
             .zip(&sides.normals)
             .all(|(p, n)| (p[2] == HALF && n[2] > 0.99) || (p[0].abs() < 1e-6 || p[0] == 4.)));
+    }
+
+    #[test]
+    fn a_wall_lowered_at_one_end_slopes_beside_its_window() {
+        let mut solid = wall(0, [0, 0], [4, 0]);
+        let ends = WallEnds {
+            free: [true, true],
+            ..Default::default()
+        };
+        // Highest point of the side over each quarter point, and of the cap.
+        let tops = |solid: &WallSpec| {
+            let geometry = WallGeometry {
+                wall: solid,
+                from: Vec2::ZERO,
+                to: Vec2::new(4., 0.),
+                heights: flat(1., 3.),
+                ends: &ends,
+            };
+            [true, false].map(|side| {
+                let mut mesh = Mesh::default();
+                if side {
+                    geometry.side_faces(&mut mesh, WallSide::Front, [3., 0.2]);
+                } else {
+                    geometry.cap(&mut mesh, [3., 0.2], |_| true);
+                }
+                [0., 1., 3., 4.].map(|x| {
+                    (mesh.positions.iter())
+                        .filter(|p| (p[0] - x).abs() < 1e-5)
+                        .map(|p| p[1] - 1.)
+                        .fold(f32::NEG_INFINITY, f32::max)
+                })
+            })
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| {
+            a.iter()
+                .zip(b)
+                .all(|(a, b)| *a == b || (a - b).abs() < 1e-5)
+        };
+        const NONE: f32 = f32::NEG_INFINITY;
+        for line in tops(&solid) {
+            assert!(near(line, [3., NONE, NONE, 0.2]), "{line:?}");
+        }
+        solid.openings = vec![oh_world::lot::Opening {
+            along: [0.25, 0.75],
+            vertical: [1., 2.],
+        }];
+        for line in tops(&solid) {
+            assert!(near(line, [3., 0.2, 0.2, 0.2]), "{line:?}");
+        }
     }
 
     #[test]
@@ -574,8 +646,8 @@ mod tests {
             ends: &ends,
         };
         let mut mesh = Mesh::default();
-        geometry.side_faces(&mut mesh, WallSide::Front, 3.);
-        geometry.cap(&mut mesh, 3., |_| true);
+        geometry.side_faces(&mut mesh, WallSide::Front, [3.; 2]);
+        geometry.cap(&mut mesh, [3.; 2], |_| true);
         for p in &mesh.positions {
             let base = p[0] / 4.;
             assert!(

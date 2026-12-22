@@ -83,13 +83,18 @@ pub(in crate::lot_data) struct Geometry {
     pub gates: BTreeSet<u32>,
 }
 
+/// Where the back of a wall object without a mask touches its wall, in tiles from the
+/// object along its own Z axis.
+const BACK: f32 = -0.5;
+
+/// Collects the holes objects cut, and the walls of every object that hides with them.
 pub(in crate::lot_data) fn collect(
-    lot: &LotSpec,
+    (lot, gables): (&LotSpec, &[GableWall]),
     vfs: &Vfs,
     lowest: i32,
     locations: &BTreeMap<u32, PlacementLocation>,
     owners: &BTreeMap<u32, u64>,
-) -> (Saved, BTreeSet<u32>, Vec<String>) {
+) -> (Saved, BTreeMap<u32, Vec<u32>>, Vec<String>) {
     let mut saved = Saved::default();
     for w in &lot.walls {
         if !w.openings.is_empty() {
@@ -98,7 +103,16 @@ pub(in crate::lot_data) fn collect(
     }
     let mut definitions = BTreeMap::new();
     let mut issues = Vec::new();
-    let mut on_wall = BTreeSet::new();
+    let mut on_wall = BTreeMap::new();
+    let walls_at = |level: u32, a: Vec2, b: Vec2| {
+        let walls = lot.walls.iter().map(|w| (w.id, w.level, [w.from, w.to]));
+        let gables = gables.iter().map(|w| (w.id, w.level, [w.from, w.to]));
+        walls
+            .chain(gables)
+            .filter(move |&(_, at, ends)| at == level && stands_on(ends, lot.cell_size, a, b))
+            .map(|(id, ..)| id)
+            .collect::<Vec<_>>()
+    };
     for object in &lot.objects {
         let key = object.model.0;
         let Ok(def) = definitions
@@ -110,7 +124,26 @@ pub(in crate::lot_data) fn collect(
         let owner = owners.get(&object.id).copied().unwrap_or_default();
         let location = locations.get(&object.id).copied();
         if def.hangs {
-            on_wall.insert(object.id);
+            let back = DirectedWallCutout {
+                start: [-0.5, BACK],
+                end: [0.5, BACK],
+                mode: 0,
+                mask_key_index: 0,
+                mask: None,
+            };
+            let holes = def.walls.iter().filter(|cut| cut.mask.is_some());
+            let mut walls: Vec<_> = if holes.clone().next().is_some() {
+                holes.collect()
+            } else {
+                vec![&back]
+            }
+            .into_iter()
+            .filter_map(|line| cut_line(object, location, lowest, line))
+            .flat_map(|(level, a, b)| walls_at(level, a, b))
+            .collect();
+            walls.sort_unstable();
+            walls.dedup();
+            on_wall.insert(object.id, walls);
         }
         if def.door && owner != 0 {
             saved.doors.insert(owner, object.id);
@@ -334,6 +367,20 @@ fn cut_line(
         .then_some((level, a, b))
 }
 
+/// Whether an object's line lies along a wall. Saved placements are off by up to a
+/// few millimeters, so a neighbor that it only touches does not count.
+fn stands_on([from, to]: [[u32; 2]; 2], cell: f32, a: Vec2, b: Vec2) -> bool {
+    const SLACK: f32 = 0.02;
+    let [from, to] = [from, to].map(|p| Vec2::from_array(p.map(|c| c as f32 * cell)));
+    let (axis, length) = ((to - from).normalize(), from.distance(to));
+    let offsets = [a - from, b - from];
+    let [a, b] = offsets.map(|offset| offset.dot(axis));
+    offsets
+        .iter()
+        .all(|offset| offset.perp_dot(axis).abs() < SLACK)
+        && a.max(b).min(length) - a.min(b).max(0.) > SLACK
+}
+
 fn wall_coordinates([from, to]: [[u32; 2]; 2], cell: f32, a: Vec2, b: Vec2) -> Option<[f32; 2]> {
     let point = |p: [u32; 2]| Vec2::from_array(p.map(|c| c as f32 * cell));
     let origin = point(from);
@@ -466,6 +513,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_object_hides_with_the_walls_behind_it_only() {
+        let on = |ends, a: [f32; 2], b: [f32; 2]| stands_on(ends, 1., a.into(), b.into());
+        // Saved a millimeter off the wall and along it.
+        let (a, b) = ([2.001, 4.003], [3.001, 4.002]);
+        assert!(on([[2, 4], [3, 4]], a, b));
+        assert!(on([[3, 4], [2, 4]], a, b));
+        // The next wall in line, a wall across and one a cell away.
+        assert!(!on([[3, 4], [4, 4]], a, b));
+        assert!(!on([[3, 4], [3, 5]], a, b));
+        assert!(!on([[2, 5], [3, 5]], a, b));
+        // A wide window lies on two walls, a painting on a diagonal on one.
+        for wall in [[[2, 4], [3, 4]], [[3, 4], [4, 4]]] {
+            assert!(on(wall, [2.5, 4.], [3.5, 4.]));
+        }
+        assert!(on([[2, 5], [3, 4]], [2.85, 4.15], [2.15, 4.85]));
+    }
+
+    #[test]
     fn a_gate_takes_the_place_of_its_fence_sections() -> Result<()> {
         let mut lot = crate::lot_data::demo::courtyard();
         lot.walls.truncate(1);
@@ -553,7 +618,7 @@ mod tests {
         sources.push(oh_vfs::Source::new(world, 0));
         let vfs = Vfs::new(sources)?;
         let (saved, _, mut issues) = collect(
-            &installed.spec,
+            (&installed.spec, &[]),
             &vfs,
             installed.catalog.lowest_level,
             &installed.catalog.object_appearance.wall_locations,
