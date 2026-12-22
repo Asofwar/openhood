@@ -48,6 +48,11 @@ pub(in crate::saved_native_reader) enum Rest {
     Afloat,
     /// It stands on the fence post nearest to it.
     OnPost,
+    /// It stands where the ground meets the wall behind it, or hangs at a
+    /// height of its own over that.
+    AtWall {
+        hung: bool,
+    },
     /// It moves, but the height over the ground is not established. The word
     /// names what decides it.
     Unknown(&'static str),
@@ -81,6 +86,8 @@ enum Lift {
     Over(f32),
     /// That of the lot's water, which changes with the ground.
     Water(u64),
+    /// This much over the ground at the wall.
+    Wall(u64, f32),
 }
 
 /// The tiles that share any of the vertices from `low` to `high`.
@@ -166,6 +173,16 @@ impl Objects {
                     .map(|ground| Lift::Over(object.position[1] - ground))
                     .ok_or("ground"),
                 Rest::Afloat => Ok(Lift::Water(self.lot)),
+                Rest::AtWall { hung } => wall_ground(reader, package, self.lot, guid)
+                    .map(|ground| {
+                        if hung {
+                            object.position[1] - ground
+                        } else {
+                            0.
+                        }
+                    })
+                    .map(|over| Lift::Wall(self.lot, over))
+                    .ok_or("wall"),
                 Rest::OnPost => post_top(package, self.lot, object.point)
                     .map(Lift::Over)
                     .ok_or("fence"),
@@ -205,11 +222,15 @@ fn place(
         return Err("held");
     }
     let [x, _, z] = pose.position;
-    let lift = match *lift {
-        Lift::Over(height) => height,
-        Lift::Water(lot) => water_lift(reader, package, lot, pose.position).ok_or("water")?,
+    let floor = |reader: &Reader| ground(reader, package, pose.position).ok_or("ground");
+    let y = match *lift {
+        Lift::Over(height) => floor(reader)? + height,
+        Lift::Water(lot) => {
+            let height = water_lift(reader, package, lot, pose.position).ok_or("water")?;
+            floor(reader)? + height
+        }
+        Lift::Wall(lot, height) => wall_ground(reader, package, lot, guid).ok_or("wall")? + height,
     };
-    let y = ground(reader, package, pose.position).ok_or("ground")? + lift;
     let pose = NativeTransform {
         position: [x, y, z],
         ..pose
@@ -232,6 +253,29 @@ fn ground(reader: &Reader, package: &Package, [x, _, z]: [f32; 3]) -> Option<f32
         world.floor_height_at(x, z, 0, false)
     })
     .ok()
+}
+
+/// The ground half a metre behind the object, where the wall stands. An object
+/// turned to a corner of the grid takes the ground under itself.
+fn wall_ground(reader: &Reader, package: &Package, lot: u64, guid: u64) -> Option<f32> {
+    const BEHIND: f32 = 0.5;
+    /// The cosine of half an eighth of a turn.
+    const ALONG_GRID: f32 = 0.923_879_5;
+    let pose = reader.world.transform_pose(guid)?;
+    let behind = pose.transform_point([0., 0., -BEHIND]);
+    let points = [pose.position, behind];
+    let local = with_world(reader, Some(package), |world| {
+        let lot = world.lot(lot).ok_or(Unsupported)?;
+        Ok(points.map(|point| lot.local(point)))
+    });
+    let [at, wall] = local.ok()?;
+    let along = (wall.x - at.x).abs().max((wall.z - at.z).abs());
+    let point = if along > BEHIND * ALONG_GRID {
+        behind
+    } else {
+        pose.position
+    };
+    ground(reader, package, point)
 }
 
 /// How far the fence post at the grid point nearest to the lot point rises over
@@ -430,7 +474,7 @@ pub(in crate::saved_native_reader) fn rest(
     } else if !product.wall_cutouts.is_empty() {
         Rest::Unknown("wall_cutout")
     } else if product.wall_placement & AT_WALL != 0 {
-        Rest::Unknown("wall")
+        Rest::AtWall { hung: on_wall }
     } else if areas.any_placement_surface(ON_FENCE) {
         Rest::OnPost
     } else if product.object_flags & UNDER_CEILING != 0 {

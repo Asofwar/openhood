@@ -534,6 +534,60 @@ fn an_object_on_a_fence_keeps_to_the_top_of_its_post() -> Result<()> {
     Ok(())
 }
 
+/// Such an object stands where the ground meets the wall half a metre behind
+/// it, unless it is turned to a corner of the grid. One that hangs there keeps
+/// its height over that point.
+#[test]
+fn an_object_at_a_wall_takes_the_ground_at_the_wall() -> Result<()> {
+    const STANDING: u64 = 43;
+    const TURNED: u64 = 44;
+    const CORNER: u64 = 45;
+    const HUNG: u64 = 49;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let shelf = product([0, 0, 2, 0, 0, 0]);
+    let (key, mut data) = product([0, 0, 0x2_4002, 0, 0, 0]);
+    let hung = Tgi {
+        instance: 0x156,
+        ..key
+    };
+    // The subcategory that follows the ground, in the high byte of the fifth
+    // word after the placement.
+    let at = data.len() - 100 + 19;
+    data[at] = 0x80;
+    let base = package_with(false, -1., vec![shelf.clone(), (hung, data)])?;
+    let _resources = mount_saved_world(Arc::new(base), None, None)?;
+    let turns = [(STANDING, 0_f32), (TURNED, 90.), (CORNER, 45.)];
+    let shelves = turns.map(|(guid, degrees)| {
+        let mut object = object(guid, [2.5, 2.5], 0., 0);
+        let (sin, cos) = (degrees.to_radians() / 2.).sin_cos();
+        object.transform.as_mut().unwrap().rotation = [0., sin, 0., cos];
+        object.catalog = Some(shelf.0);
+        object
+    });
+    let mut picture = object(HUNG, [2.5, 2.5], 1.5, 0);
+    picture.catalog = Some(hung);
+    let mut objects = shelves.to_vec();
+    objects.push(picture);
+    let reader = mount_with(objects)?;
+    for (guid, _) in turns {
+        give_area(guid, true);
+    }
+    give_area(HUNG, true);
+    set_height(ID, 2., 2., 6.);
+    set_height(ID, 3., 2., 5.5);
+    let ground = |x, z| level_height(x, z, 0);
+    assert!((height(HUNG) - ground(2.5, 2.) - 1.5).abs() < 0.001);
+    let expected = [ground(2.5, 2.), ground(2., 2.5), ground(2.5, 2.5)];
+    assert!(expected[0] != expected[1] && expected[1] != expected[2]);
+    for ((guid, _), expected) in turns.into_iter().zip(expected) {
+        assert!((height(guid) - expected).abs() < 0.001, "{guid}");
+    }
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn level_furniture_and_sims_refuse_an_edit_of_their_tiles() -> Result<()> {
     const CHAIR: u64 = 30;
