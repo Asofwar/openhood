@@ -12,6 +12,11 @@ use oh_world::native_objects::{NativeLocation, NativeObjectState, NativeObjects,
 use std::sync::PoisonError;
 
 const ID: u64 = 0x77;
+const GABLE: Tgi = Tgi {
+    type_id: types::ROOF_STYLE,
+    group: 0,
+    instance: 0xA4A4_0594_A5F2_C200,
+};
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -121,7 +126,7 @@ fn roof_tests_the_sector_centre_and_includes_eaves_only_from_below() -> Result<(
 }
 
 #[test]
-fn solid_floor_is_decisive_before_looking_up_a_roof_style_above() -> Result<()> {
+fn a_roof_without_a_key_table_is_a_gable() -> Result<()> {
     let base = with_roof()?;
     let mut writer = PackageWriter::new();
     for entry in base
@@ -131,11 +136,16 @@ fn solid_floor_is_decisive_before_looking_up_a_roof_style_above() -> Result<()> 
     {
         writer.add(entry.tgi, &base.read(entry)?, false)?;
     }
+    let gable = words(&[2, 24, 0, 1, 0, 0, 0.5_f32.to_bits(), 0]);
+    writer.add(GABLE, &gable, false)?;
     let package = Arc::new(Package::from_bytes(writer.finish()?)?);
+    // A floor covers the first point, the roof the second.
     assert!(at(&package, [0.5, 5., 0.125]));
     let view = LotView::read(&package, ID).unwrap();
-    let point = view.local([0.49, 5., 0.875]);
-    assert!(shelter(&view, point, &package).is_err());
+    for (position, covered) in [([1.5, 8., 0.25], true), ([0.125, 8., 0.5], false)] {
+        let answer = shelter(&view, view.local(position), &package);
+        assert_eq!(answer.ok(), Some(covered), "{position:?}");
+    }
     Ok(())
 }
 

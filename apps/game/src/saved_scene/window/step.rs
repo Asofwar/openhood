@@ -232,7 +232,7 @@ impl Server {
                     }
                     speed = speeds.next();
                     drop(speeds);
-                    surface.lock()?.completed_seconds = None;
+                    surface.lock().completed_seconds = None;
                 },
             }
         }
@@ -251,10 +251,10 @@ pub(super) fn finish_without_window(
     limit: i64,
 ) -> Result<i64> {
     while ticks < limit {
-        surface.lock()?.completed_seconds = None;
+        surface.lock().completed_seconds = None;
         ticks = step(driver, surface, -1, false, false, profile)?.ticks;
         let seconds = surface
-            .lock()?
+            .lock()
             .completed_seconds
             .context("the active lot did not deliver a timed live frame")?;
         ensure!(seconds.is_finite(), "invalid saved game clock");
@@ -272,7 +272,7 @@ fn step(
 ) -> Result<Completed> {
     if follow {
         let selected = driver.selected_actor()?;
-        if let Some(follow) = &mut surface.lock()?.follow {
+        if let Some(follow) = &mut surface.lock().follow {
             follow.selected = selected;
         }
     }
@@ -285,7 +285,7 @@ fn step(
     }
     let current = read_speed.then(|| driver.current_speed()).transpose()?;
     let ended = driver.ended()?;
-    let viewport = surface.lock()?;
+    let viewport = surface.lock();
     Ok(Completed {
         ticks,
         started,
@@ -460,7 +460,7 @@ mod tests {
             self.speeds.push(speed);
             self.ticks += 25;
             if self.frames {
-                self.surface.lock()?.completed_seconds = Some(self.ticks as f32);
+                self.surface.lock().completed_seconds = Some(self.ticks as f32);
             }
             Ok(self.ticks)
         }
@@ -541,7 +541,7 @@ mod tests {
             ));
         }
         let surface = Surface::new(7, no_display);
-        surface.lock()?.follow = Some(super::super::Follow::default());
+        surface.lock().follow = Some(super::super::Follow::default());
         let (mut link, server) = pair();
         let mut driver = slow(Duration::ZERO);
         let mono = thread::current().id();
@@ -569,10 +569,7 @@ mod tests {
         assert!(order.iter().all(|(_, thread)| *thread == Some(mono)));
         assert_eq!(driver.calls, ["selected", "advance"]);
         assert_eq!(driver.speeds, [0]);
-        assert_eq!(
-            surface.lock()?.selected_actor(),
-            Some(0xf000_0000_0000_0021)
-        );
+        assert_eq!(surface.lock().selected_actor(), Some(0xf000_0000_0000_0021));
         Ok(())
     }
 
@@ -696,7 +693,7 @@ mod tests {
                 if ticks == 5 {
                     self.0.speed = 1;
                 }
-                self.1.lock()?.completed_seconds = Some(ticks as f32);
+                self.1.lock().completed_seconds = Some(ticks as f32);
                 Ok(ticks)
             }
             fn current_speed(&mut self) -> Result<i32> {
@@ -746,7 +743,7 @@ mod tests {
     #[test]
     fn an_unseen_step_without_a_frame_is_the_last_one() {
         let (seen, ticks, _) = unseen_rig(false, |mut link, surface| {
-            surface.lock().unwrap().completed_seconds = None;
+            surface.lock().completed_seconds = None;
             link.set_unseen(true);
             link.launch(-1, false, false).unwrap();
             settle(&mut link)

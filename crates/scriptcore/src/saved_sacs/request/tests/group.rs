@@ -167,21 +167,109 @@ fn a_shared_target_is_reached_once_for_the_whole_group() {
     assert_eq!(out.release, [Bridge::Live(122, 22), Bridge::Live(123, 23)]);
 }
 
-#[test]
-fn a_request_for_a_shared_state_goes_to_the_role_that_leads() {
+/// The group of `gathering` in the join state 2, led by 23. `ways` replaces
+/// the flags and successors of the states from 2 on.
+fn gathered(ways: &[(u32, &[u32])]) -> (SavedDriver, Frame) {
     let (mut driver, mut out) = gathering(vec![]);
     for role in [22, 23] {
         ask(&mut driver, role, 2, &mut out);
         settle(&mut driver, &mut out);
     }
     assert_eq!(driver.selected_actor, 23);
-    // The way from the join state is not shared from end to end.
     let graph = Arc::get_mut(&mut driver.graph).unwrap();
-    graph.transitions.insert(2, state(JOIN, &[4], vec![]));
-    graph.transitions.insert(4, state(0, &[3], vec![]));
-    ask(&mut driver, 22, 3, &mut out);
-    assert!(driver.actors[&22].destination.is_none());
-    assert!(driver.actors[&23].destination.is_some_and(|r| r.state == 3));
+    for (name, &(flags, successors)) in (2..).zip(ways) {
+        let clip = vec![animate(None, 0, name.into())];
+        graph
+            .transitions
+            .insert(name, state(flags, successors, clip));
+    }
+    (driver, out)
+}
+
+/// From the join state 2 over the shared states 3 and 4 to the shared state 5.
+const SHARED_WAY: [(u32, &[u32]); 4] = [
+    (JOIN, &[3]),
+    (PUBLIC | SYNC, &[4]),
+    (SYNC, &[LAST]),
+    (PUBLIC | SYNC, &[]),
+];
+
+fn targets(driver: &SavedDriver) -> [Option<u32>; 2] {
+    [22, 23].map(|role| driver.actors[&role].destination.map(|r| r.state))
+}
+
+#[test]
+fn a_request_goes_to_the_leader_when_every_path_is_shared() {
+    let (mut driver, mut out) = gathered(&SHARED_WAY);
+    ask(&mut driver, 23, 3, &mut out);
+    step(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [3, 3]);
+    // The leader has nowhere to go, but its clip still runs.
+    assert_eq!(targets(&driver), [None, None]);
+    ask(&mut driver, 22, LAST, &mut out);
+    assert_eq!(targets(&driver), [None, Some(LAST)]);
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        finish(&mut out);
+        seen.extend(step(&mut driver, &mut out));
+    }
+    assert_eq!(standing(&driver), [LAST, LAST]);
+    // Rest reported from another state would be an error in the script that
+    // waits for its own one.
+    let rests: Vec<_> = seen.iter().filter(|&&(kind, _)| kind == 11).collect();
+    assert_eq!(rests, [&(11, GROUP_ACTOR), &(11, LAST)], "{seen:?}");
+    let arrival = seen.iter().position(|&event| event == (3, LAST)).unwrap();
+    assert!(seen[arrival..].contains(&(5, GROUP_ACTOR)), "{seen:?}");
+}
+
+#[test]
+fn a_leader_with_a_target_of_its_own_takes_the_request_after_it() {
+    for (flags, clears) in [(NORMAL, false), (NORMAL | CLEAR, true)] {
+        let (mut driver, mut out) = gathered(&SHARED_WAY);
+        ask(&mut driver, 23, 3, &mut out);
+        assert_eq!(driver.request(22, LAST, flags, &mut out), 0);
+        let queue: Vec<_> = driver.actors[&23].queue.iter().map(|r| r.state).collect();
+        assert_eq!(queue, if clears { vec![] } else { vec![LAST] });
+        assert_eq!(
+            targets(&driver),
+            [None, Some(if clears { LAST } else { 3 })]
+        );
+        for _ in 0..8 {
+            finish(&mut out);
+            step(&mut driver, &mut out);
+        }
+        assert_eq!(standing(&driver), [LAST, LAST]);
+    }
+}
+
+#[test]
+fn a_role_keeps_a_request_when_a_path_leaves_the_shared_states() {
+    const HERE: u32 = PUBLIC | SYNC;
+    type Ways<'a> = &'a [(u32, &'a [u32])];
+    let cases: [(Ways, bool); 7] = [
+        // The only path.
+        (&[(JOIN, &[4]), (HERE, &[]), (0, &[3])], true),
+        // A longer path beside a shared one, and one behind a shared state.
+        (&[(JOIN, &[3, 4]), (HERE, &[]), (0, &[3])], true),
+        (
+            &[(JOIN, &[3, 4]), (HERE, &[]), (SYNC, &[5]), (0, &[3])],
+            true,
+        ),
+        // A path no request may take, one to another place and one back.
+        (
+            &[(JOIN, &[3, 4]), (HERE, &[]), (PUBLIC | EXPLICIT, &[3])],
+            false,
+        ),
+        (&[(JOIN, &[3, 4]), (HERE, &[]), (0, &[5]), (0, &[])], false),
+        (&[(JOIN, &[3, 4]), (HERE, &[]), (0, &[2])], false),
+        // No path at all.
+        (&[(JOIN, &[]), (HERE, &[])], false),
+    ];
+    for (ways, keeps) in cases {
+        let (driver, _) = gathered(ways);
+        assert_eq!(driver.recipient(22, 3) == 22, keeps, "{ways:x?}");
+        assert_eq!(driver.recipient(23, 3), 23);
+    }
 }
 
 #[test]

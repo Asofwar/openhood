@@ -9,6 +9,8 @@ use bevy_ecs::{
 };
 use oh_dbpf::Tgi;
 
+use crate::change_log::ChangeLog;
+
 pub mod appearance;
 pub mod attachment;
 mod edit;
@@ -441,6 +443,7 @@ pub struct NativeObjects {
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
     /// Grows on every mutating call, so callers can cache derived data.
     revision: u64,
+    changes: ChangeLog,
     /// Grows when a present object changes its group.
     regroupings: u64,
 }
@@ -456,7 +459,7 @@ impl NativeObjects {
     pub fn set_design_preset(&mut self, guid: u64, preset: Option<Tgi>) -> Option<()> {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<NativeObjectState>(entity)?.preset = preset;
-        self.bump_revision();
+        self.touch(guid);
         Some(())
     }
 
@@ -507,8 +510,31 @@ impl NativeObjects {
         self.regroupings
     }
 
-    fn bump_revision(&mut self) {
+    /// The objects changed since `revision`. What an object passes on to its
+    /// attached children counts as a change of the object alone.
+    /// `None` when some step since did not name one.
+    pub fn changed_since(&self, revision: u64) -> Option<HashSet<u64>> {
+        self.changes.objects(revision, self.revision)
+    }
+
+    fn step(&mut self, object: Option<u64>) {
         self.revision = self.revision.wrapping_add(1);
+        self.changes.note(self.revision, object);
+    }
+
+    /// Steps the revision for a change of `guid`.
+    fn touch(&mut self, guid: u64) {
+        self.step(Some(guid));
+    }
+
+    fn touch_handle(&mut self, handle: u32) {
+        let guid = self.get(handle).map(|object| object.guid);
+        self.step(guid);
+    }
+
+    /// Steps the revision for a change of drawing or observers only.
+    fn touch_none(&mut self) {
+        self.step(None);
     }
 
     /// Validates a complete set of persisted placements, then materializes their native entities.
@@ -590,6 +616,7 @@ impl NativeObjects {
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
             revision: 0,
+            changes: ChangeLog::default(),
             regroupings: 0,
         })
     }
@@ -598,7 +625,7 @@ impl NativeObjects {
     ///
     /// Existing saved placements and their cached world poses remain unchanged.
     pub fn insert_dynamic(&mut self, object: NativeObjectState) -> Result<u32> {
-        self.bump_revision();
+        self.touch(object.guid);
         ensure!(
             object.guid != 0 && !self.by_guid.contains_key(&object.guid),
             "invalid or duplicate dynamic object GUID"
@@ -642,7 +669,7 @@ impl NativeObjects {
         state.spatial.effect = effect;
         state.spatial.tree = tree;
         state.spatial.physics_visible_for_los = physics.then_some(true);
-        self.bump_revision();
+        self.touch_handle(handle);
         true
     }
 
@@ -669,7 +696,7 @@ impl NativeObjects {
             ..spatial
         };
         state.sacs = sacs;
-        self.bump_revision();
+        self.touch_handle(handle);
         true
     }
 
@@ -709,13 +736,13 @@ impl NativeObjects {
         };
         let regrouped = std::mem::replace(&mut state.group, group) != group;
         self.regroupings += u64::from(regrouped);
-        self.bump_revision();
+        self.touch_handle(handle);
         true
     }
 
     /// Removes an object inserted dynamically. Saved and stale handles are rejected.
     pub fn remove_dynamic(&mut self, handle: u32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(object) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -739,7 +766,7 @@ impl NativeObjects {
     ///
     /// A parent with attached children requires the caller's detach path.
     pub fn remove_saved_leaf(&mut self, handle: u32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(index) = handle
             .checked_sub(self.first_handle)
             .map(|index| index as usize)
@@ -946,7 +973,7 @@ impl NativeObjects {
             }
         };
         if created || changed {
-            self.bump_revision();
+            self.touch(guid);
         }
         created || changed
     }
@@ -1014,7 +1041,7 @@ impl NativeObjects {
 
     /// Updates Physics ray visibility. An existing object without Physics is already invisible.
     pub fn set_visible_for_los(&mut self, owner: u64, visible: bool) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -1044,7 +1071,7 @@ impl NativeObjects {
 
     /// Stores the value before delivering the native dimmer notification, even when it is unchanged.
     pub fn set_light_dimmer(&mut self, owner: u64, value: f32) {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -1065,7 +1092,7 @@ impl NativeObjects {
     /// change message is sent. Keep the current colour if the difference
     /// is within 2^-16 per channel.
     pub fn set_light_color(&mut self, owner: u64, color: [f32; 3]) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -1112,7 +1139,7 @@ impl NativeObjects {
         &mut self,
         mut observer: impl FnMut(u64, f32) + Send + Sync + 'static,
     ) {
-        self.bump_revision();
+        self.touch_none();
         self.world
             .add_observer(move |trigger: Trigger<LightDimmerChanged>| {
                 observer(trigger.event().owner, trigger.event().value);
@@ -1124,7 +1151,7 @@ impl NativeObjects {
     ///
     /// Returns whether the request was accepted.
     pub fn set_drop_shadow(&mut self, guid: u64, enabled: bool) -> bool {
-        self.bump_revision();
+        self.touch(guid);
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -1159,7 +1186,7 @@ impl NativeObjects {
         vertices: &[[f32; 3]],
         level_offset: Option<i8>,
     ) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         if vertices.len() < 3 || vertices.iter().flatten().any(|value| !value.is_finite()) {
             return false;
         }
@@ -1203,7 +1230,7 @@ impl NativeObjects {
         owner: u64,
         kind: DynamicFootprintKind,
     ) -> Option<bool> {
-        self.bump_revision();
+        self.touch(owner);
         let entity = self.dynamic_footprint_owner(owner, kind)?;
         let Some(mut footprints) = self.world.get_mut::<DynamicFootprints>(entity) else {
             return Some(false);
@@ -1313,7 +1340,7 @@ impl NativeObjects {
 
     /// Replaces the diagnostic label of the object's native Steering component.
     pub fn set_steering_debug_identifier(&mut self, guid: u64, identifier: Vec<u8>) {
-        self.bump_revision();
+        self.touch(guid);
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -1341,7 +1368,7 @@ impl NativeObjects {
 
     /// Records the lot-local coordinates and floor computed for a live, detached object.
     pub fn set_dynamic_location(&mut self, handle: u32, local: [f32; 2], level: i32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(dynamic) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -1374,12 +1401,12 @@ impl NativeObjects {
             }
             location.flags ^= DISABLED;
         }
-        self.bump_revision();
+        self.touch_handle(handle);
     }
 
     /// Sets bits in the Location flags of a dynamic object that has a Location.
     pub fn set_dynamic_location_flags(&mut self, handle: u32, bits: u32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(dynamic) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -1425,7 +1452,7 @@ impl NativeObjects {
             if let Some(location) = &mut state.location {
                 location.flags &= !0x80;
             }
-            self.bump_revision();
+            self.touch_handle(handle);
         }
         true
     }
@@ -1507,6 +1534,20 @@ impl NativeObjects {
             .copied()
             .chain(self.dynamic.values().map(|object| object.entity))
             .filter_map(|entity| self.world.get(entity))
+    }
+}
+
+impl NativeObjects {
+    /// The objects whose handle is at least `first`, in the order of handles.
+    /// A new object always gets a higher handle than all before it.
+    pub fn iter_from(&self, first: u32) -> impl Iterator<Item = (u32, &NativeObjectState)> {
+        let skipped = first.saturating_sub(self.first_handle) as usize;
+        let saved = (self.first_handle..).zip(&self.by_handle).skip(skipped);
+        let dynamic = self.dynamic.range(first..);
+        saved
+            .map(|(handle, entity)| (handle, *entity))
+            .chain(dynamic.map(|(handle, object)| (*handle, object.entity)))
+            .filter_map(|(handle, entity)| Some((handle, self.world.get(entity)?)))
     }
 }
 
@@ -1665,6 +1706,30 @@ mod tests {
         assert!(!world.visible_for_los(18));
         assert!(!world.set_visible_for_los(19, false));
         assert!(!world.visible_for_los(19));
+        Ok(())
+    }
+
+    #[test]
+    fn new_objects_follow_the_last_handle_seen() -> Result<()> {
+        let mut world = NativeObjects::from_saved([object(17, None), object(18, None)])?;
+        let from = |world: &NativeObjects, first| -> Vec<_> {
+            let objects = world.iter_from(first);
+            objects
+                .map(|(handle, object)| (handle, object.guid))
+                .collect()
+        };
+        let guids = |rows: &[(u32, u64)]| rows.iter().map(|row| row.1).collect::<Vec<_>>();
+        let all = from(&world, 0);
+        assert_eq!(guids(&all), [17, 18]);
+        assert_eq!(guids(&from(&world, all[1].0)), [18]);
+        let next = all[1].0 + 1;
+        assert_eq!(from(&world, next), []);
+        let first = world.insert_dynamic(object(19, None))?;
+        let second = world.insert_dynamic(object(20, None))?;
+        assert_eq!(from(&world, next), [(first, 19), (second, 20)]);
+        assert!(world.remove_dynamic(first));
+        assert_eq!(from(&world, next), [(second, 20)]);
+        assert_eq!(from(&world, second + 1), []);
         Ok(())
     }
 
