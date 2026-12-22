@@ -1,0 +1,295 @@
+//! Reading and writing of the controller records.
+
+use super::{
+    AnimationState, AnimationTrack, Clip, Controller, ControllerBody, Error, Link, Nested, Reader,
+    Tgi,
+};
+use crate::lot::table;
+
+const MAX_CONTROLLER_DEPTH: u8 = 32;
+/// The only version the game writes for every record but a clip. It reads zero the same way.
+const VERSION: u32 = 1;
+
+impl<'a> AnimationState<'a> {
+    pub(in crate::lot::placements) fn read(reader: &mut Reader<'a>) -> Result<Self, Error> {
+        let rig = u16::from_le_bytes(reader.array()?);
+        if reader.array()? == [0u8] {
+            return Ok(Self { rig, tracks: None });
+        }
+        read_version(reader, 1, "lot animation controller table")?;
+        let count = bounded_count(reader, 12)?;
+        let tracks = (0..count)
+            .map(|_| {
+                Ok(AnimationTrack {
+                    priority: reader.word()?,
+                    root: read_controller(reader, 0)?,
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Self {
+            rig,
+            tracks: Some(tracks),
+        })
+    }
+
+    /// Encodes the component the way the game writes it.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.rig.to_le_bytes().to_vec();
+        out.push(u8::from(self.tracks.is_some()));
+        if let Some(tracks) = &self.tracks {
+            put(&mut out, [1, tracks.len() as u32]);
+            for track in tracks {
+                put(&mut out, [track.priority]);
+                write_controller(track.root.as_ref(), &mut out);
+            }
+        }
+        out
+    }
+}
+
+/// Reads one controller tree; `None` is the null controller.
+fn read_controller<'a>(
+    reader: &mut Reader<'a>,
+    depth: u8,
+) -> Result<Option<Controller<'a>>, Error> {
+    if depth >= MAX_CONTROLLER_DEPTH {
+        return Err(Error::Invalid("lot animation controller nesting"));
+    }
+    read_version(reader, VERSION, "lot animation controller header")?;
+    let type_id = reader.word()?;
+    if type_id == 0 {
+        return Ok(None);
+    }
+    read_version(reader, VERSION, "lot animation controller base")?;
+    let serial = reader.word()?;
+    let [flag] = reader.array()?;
+    let body = read_body(reader, depth + 1, type_id)?;
+    Ok(Some(Controller { serial, flag, body }))
+}
+
+fn read_body<'a>(
+    reader: &mut Reader<'a>,
+    depth: u8,
+    type_id: u32,
+) -> Result<ControllerBody<'a>, Error> {
+    let nested = |reader: &mut Reader<'a>| -> Result<Nested<'a>, Error> {
+        Ok(read_controller(reader, depth)?.map(Box::new))
+    };
+    // The game never saves these without the nested controller, and its
+    // reader gives up on such a record before the remaining fields.
+    let required = |reader: &mut Reader<'a>| -> Result<Box<Controller<'a>>, Error> {
+        nested(reader)?.ok_or(Error::Invalid("empty lot animation wrapper"))
+    };
+    let link = |reader: &mut Reader<'a>| -> Result<Link<'a>, Error> {
+        Ok(Link {
+            controller: nested(reader)?,
+            settings: chunk(reader)?,
+        })
+    };
+    let version =
+        |reader: &mut Reader<'a>| read_version(reader, VERSION, "lot animation controller body");
+    Ok(match type_id {
+        0x067c_5cab => {
+            version(reader)?;
+            ControllerBody::Sequence {
+                timing: chunk(reader)?,
+                blend: float(reader)?,
+                links: [link(reader)?, link(reader)?],
+                queue: {
+                    let count = bounded_count(reader, 24)?;
+                    (0..count).map(|_| link(reader)).collect::<Result<_, _>>()?
+                },
+            }
+        }
+        0xb489_fc2c => ControllerBody::Clip(read_clip(reader)?),
+        0x0664_fb68 => {
+            version(reader)?;
+            ControllerBody::Time
+        }
+        0x060c_aeef => {
+            version(reader)?;
+            version(reader)?;
+            ControllerBody::Rotate
+        }
+        0x07a1_1ba8 => {
+            version(reader)?;
+            ControllerBody::HoldPose(nested(reader)?)
+        }
+        0x075e_3ecb => {
+            version(reader)?;
+            // The nested controller keeps its own time, already scaled.
+            ControllerBody::TimeScale {
+                nested: required(reader)?,
+                timing: floats(reader)?,
+            }
+        }
+        _ => return Err(Error::Invalid("unsupported lot animation controller")),
+    })
+}
+
+fn read_clip<'a>(reader: &mut Reader<'a>) -> Result<Clip<'a>, Error> {
+    let version = read_version(reader, 3, "lot animation actor controller")?;
+    let flags = reader.word()?;
+    let clip = resource(reader)?;
+    let mask = resource(reader)?;
+    let start = reader.remaining();
+    reader.skip(4)?;
+    let actor_count = reader.count()?;
+    let has_actor_data = reader.word()? != 0;
+    reader.skip(8)?;
+    if has_actor_data {
+        check_count(reader, actor_count, 4)?;
+        for _ in 0..actor_count {
+            table(reader, 20, "lot animation actor data")?;
+        }
+    }
+    if flags & 1 != 0 {
+        let count = bounded_count(reader, 8)?;
+        for _ in 0..count {
+            reader.skip(4)?; // Parameter key.
+            if reader.word()? == 0 {
+                continue;
+            }
+            reader.skip(16)?;
+            if reader.word()? != 0 {
+                reader.skip(8)?;
+                if reader.word()? != 0 {
+                    reader.skip(4)?;
+                }
+                reader.skip(66)?;
+            }
+        }
+    }
+    let data = &start[..start.len() - reader.remaining().len()];
+    let playback = reader.take(match version {
+        0 => 0,
+        1 => 18,
+        2 => 27,
+        _ => 28,
+    })?;
+    Ok(Clip {
+        version,
+        flags,
+        clip,
+        mask,
+        data,
+        playback,
+    })
+}
+
+fn write_controller(controller: Option<&Controller<'_>>, out: &mut Vec<u8>) {
+    let Some(controller) = controller else {
+        put(out, [VERSION, 0]);
+        return;
+    };
+    put(
+        out,
+        [VERSION, controller.type_id(), VERSION, controller.serial],
+    );
+    out.push(controller.flag);
+    match &controller.body {
+        ControllerBody::Sequence {
+            timing,
+            blend,
+            links,
+            queue,
+        } => {
+            put(out, [VERSION]);
+            out.extend(*timing);
+            put_floats(out, &[*blend]);
+            for link in links {
+                write_link(link, out);
+            }
+            put(out, [queue.len() as u32]);
+            for link in queue {
+                write_link(link, out);
+            }
+        }
+        ControllerBody::Clip(clip) => {
+            put(out, [clip.version, clip.flags]);
+            for key in [clip.clip, clip.mask] {
+                put(out, [key.type_id, key.group]);
+                out.extend(key.instance.to_le_bytes());
+            }
+            out.extend(clip.data);
+            out.extend(clip.playback);
+        }
+        ControllerBody::Time => put(out, [VERSION]),
+        ControllerBody::Rotate => put(out, [VERSION, VERSION]),
+        ControllerBody::HoldPose(nested) => {
+            put(out, [VERSION]);
+            write_controller(nested.as_deref(), out);
+        }
+        ControllerBody::TimeScale { nested, timing } => {
+            put(out, [VERSION]);
+            write_controller(Some(nested), out);
+            put_floats(out, timing);
+        }
+    }
+}
+
+fn write_link(link: &Link<'_>, out: &mut Vec<u8>) {
+    write_controller(link.controller.as_deref(), out);
+    out.extend(link.settings);
+}
+
+fn put<const N: usize>(out: &mut Vec<u8>, words: [u32; N]) {
+    for word in words {
+        out.extend(word.to_le_bytes());
+    }
+}
+
+fn put_floats(out: &mut Vec<u8>, values: &[f32]) {
+    for value in values {
+        out.extend(value.to_le_bytes());
+    }
+}
+
+fn resource(reader: &mut Reader<'_>) -> Result<Tgi, Error> {
+    Ok(Tgi {
+        type_id: reader.word()?,
+        group: reader.word()?,
+        instance: u64::from_le_bytes(reader.array()?),
+    })
+}
+
+/// Any bit pattern: a held pose has an infinite length.
+fn float(reader: &mut Reader<'_>) -> Result<f32, Error> {
+    Ok(f32::from_le_bytes(reader.array()?))
+}
+
+fn floats<const N: usize>(reader: &mut Reader<'_>) -> Result<[f32; N], Error> {
+    let mut values = [0.; N];
+    for value in &mut values {
+        *value = float(reader)?;
+    }
+    Ok(values)
+}
+
+fn chunk<'a, const N: usize>(reader: &mut Reader<'a>) -> Result<&'a [u8; N], Error> {
+    reader
+        .take(N)?
+        .first_chunk()
+        .ok_or(Error::Truncated("lot animation controller"))
+}
+
+fn read_version(reader: &mut Reader<'_>, maximum: u32, kind: &'static str) -> Result<u32, Error> {
+    let version = reader.word()?;
+    if version > maximum {
+        return Err(Error::Version { kind, version });
+    }
+    Ok(version)
+}
+
+fn bounded_count(reader: &mut Reader<'_>, width: usize) -> Result<usize, Error> {
+    let count = reader.count()?;
+    check_count(reader, count, width)?;
+    Ok(count)
+}
+
+fn check_count(reader: &Reader<'_>, count: usize, width: usize) -> Result<(), Error> {
+    if count > reader.remaining().len() / width {
+        return Err(Error::Invalid("lot animation controller count"));
+    }
+    Ok(())
+}

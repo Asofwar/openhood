@@ -8,9 +8,13 @@ use crate::{
     speedtree, types,
 };
 
-mod animation;
+/// Saved state of the Animation component.
+pub mod animation;
 pub use animation::AnimationSample;
+use animation::AnimationState;
 
+/// Component tag of the saved [`AnimationState`].
+pub const ANIMATION_COMPONENT: u32 = 0xee17_c6ad;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
 const FOOTPRINT_COMPONENT: u32 = 0xc807_312a;
@@ -469,14 +473,14 @@ impl<'a> Placements<'a> {
                             ));
                         })
                         .map_err(Error::from),
-                    (0xee17_c6ad, 7) => animation::read_component(&mut reader).map(|component| {
-                        animation_ref = Some(component.rig);
-                        animation_controller_count = component.tracks.len();
-                        animation_samples = component.samples;
-                        animation_tracks = component
-                            .tracks
-                            .into_iter()
-                            .filter_map(|(priority, present)| present.then_some(priority))
+                    (ANIMATION_COMPONENT, 7) => AnimationState::read(&mut reader).map(|state| {
+                        animation_ref = Some(state.rig);
+                        animation_samples = state.samples();
+                        let tracks = state.tracks.unwrap_or_default();
+                        animation_controller_count = tracks.len();
+                        animation_tracks = tracks
+                            .iter()
+                            .filter_map(|track| track.root.as_ref().map(|_| track.priority))
                             .collect();
                     }),
                     (SIM_COMPONENT, _) => reader
