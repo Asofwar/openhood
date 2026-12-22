@@ -491,6 +491,16 @@ pub(crate) fn place(
     Placing::Done
 }
 
+/// The move of [`place`] without the questions to the scripts.
+#[cfg(test)]
+pub(super) fn move_by_hand(lot: u64, id: u64, target: [f32; 3]) -> bool {
+    let Some((from, to)) = move_to(lot, id, target, 0.) else {
+        return false;
+    };
+    history::placed(lot, id, from, to, false, None, 0.);
+    true
+}
+
 pub(crate) fn preview_pose(
     id: u64,
     position: [f32; 3],
