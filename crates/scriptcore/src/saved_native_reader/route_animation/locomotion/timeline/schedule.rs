@@ -1,7 +1,9 @@
 //! Phase transitions for a single follower. Only an expired controller
 //! advances its count or changes the current style.
 
-use super::{fit, Arc, Ask, Entry, Phase, Playing, Request, Stage, Style, Timeline, Unsupported};
+use super::{
+    fit, Arc, Ask, ClipAction, Entry, Phase, Playing, Request, Stage, Style, Timeline, Unsupported,
+};
 use std::f32::consts::FRAC_PI_4;
 
 pub(in super::super) fn turn_time(angle: f32, species: u32) -> Result<f32, Unsupported> {
@@ -260,11 +262,16 @@ impl Timeline {
             return Err(Unsupported);
         }
         self.fresh = false;
+        let group = self.group_tracks(phase, style, axes)?;
+        let players = std::iter::once(None).chain(group.members().map(Some));
+        self.heard
+            .extend(players.map(|player| (player, ClipAction::NextGait)));
         self.active = Some(Playing {
             phase,
             track: Arc::new(track),
-            group: self.group_tracks(phase, style, axes)?,
+            group,
             clock: 0.,
+            sent: 0,
             rate,
             gain,
         });

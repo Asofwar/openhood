@@ -334,6 +334,50 @@ impl PendingEvents {
     }
 }
 
+/// The events of a gait clip. Everyone who walks with the clip shares them
+/// and only counts how many were sent.
+#[derive(Clone, Debug, Default)]
+pub(in crate::saved_native_reader) struct GaitEvents(Arc<[PendingEvent]>);
+
+impl GaitEvents {
+    pub(in crate::saved_native_reader) fn read(key: Tgi, bytes: &[u8], mirrored: bool) -> Self {
+        // A gait has no graph, so its clips name the roles themselves.
+        let clip = ActiveClip {
+            mirrored,
+            ..ActiveClip::default()
+        };
+        PendingEvents::read(key, bytes, Some((Listener::Gait, &clip)))
+            .map(|events| Self(events.0.into_iter().collect()))
+            .unwrap_or_default()
+    }
+
+    /// Script events by id and time.
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn scripts(events: &[(u32, f32)]) -> Self {
+        let event = |&(id, time)| PendingEvent {
+            time,
+            survives_stop: false,
+            action: ClipAction::Script {
+                listener: Listener::Gait,
+                id,
+            },
+        };
+        Self(events.iter().map(event).collect())
+    }
+
+    /// Everything up to and including `time` that was not sent before.
+    pub(in crate::saved_native_reader) fn reach(
+        &self,
+        sent: &mut usize,
+        time: f32,
+    ) -> impl Iterator<Item = ClipAction> + '_ {
+        let rest = &self.0[*sent..];
+        let due = rest.partition_point(|event| event.time <= time);
+        *sent += due;
+        rest[..due].iter().map(|event| event.action.clone())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Actor {
     key: Tgi,

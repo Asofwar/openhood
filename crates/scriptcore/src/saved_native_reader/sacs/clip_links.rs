@@ -10,9 +10,31 @@ use crate::saved_sacs::{BoneLink, ClipAction, Listener, PreviousLink, RoleAction
 use anyhow::{Context, Result};
 use oh_world::native_objects::{effect::EffectCommand, NativeTransform};
 
+/// The only role a gait fills by itself: the one who walks.
+const SELF_ROLE: u32 = 0x050c_5d67;
+
+/// The object that holds a role for the clip that `object` plays.
+fn role_object(reader: &mut Reader, object: u64, listener: Listener, role: u32) -> Option<u64> {
+    let held = match listener {
+        Listener::Gait if role == SELF_ROLE => object,
+        Listener::Gait => *reader.routes.gait_effects.get(&object)?.get(&role)?,
+        _ => return listening_driver(reader, listener)?.role_object(role),
+    };
+    reader.world.handle_for_guid(held).map(|_| held)
+}
+
+/// Ends the effects that the last clip of a gait has started.
+pub(in crate::saved_native_reader) fn retire_gait_effects(reader: &mut Reader, object: u64) {
+    if let Some(effects) = reader.routes.gait_effects.remove(&object) {
+        let origin = Origin::detached("gait", 0, None);
+        props::retire(reader, effects.into_values(), &origin);
+    }
+}
+
 /// Replaces the roles of an event by the objects that hold them now.
 pub(super) fn resolve(
     reader: &mut Reader,
+    object: u64,
     listener: Listener,
     action: RoleAction,
 ) -> Option<ClipAction> {
@@ -70,8 +92,8 @@ pub(super) fn resolve(
             name,
         } => {
             let mut held = |role| {
-                let object = listening_driver(reader, listener)?.role_object(role)?;
-                reader.world.handle_for_guid(object).map(|_| object)
+                let held = role_object(reader, object, listener, role)?;
+                reader.world.handle_for_guid(held).map(|_| held)
             };
             Some(ClipAction::Sound {
                 owner: held(owner),
@@ -99,7 +121,11 @@ fn current_link(reader: &Reader, object: u64) -> Option<PreviousLink> {
 }
 
 /// Gives back a sound, which only [`play`] can start.
-pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipAction> {
+pub(super) fn carry_out(
+    reader: &mut Reader,
+    object: u64,
+    action: ClipAction,
+) -> Option<ClipAction> {
     match action {
         ClipAction::Role {
             listener,
@@ -110,12 +136,12 @@ pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipA
                     link,
                     name,
                 },
-        } => start_effect(reader, listener, start, target, link, &name)?,
+        } => start_effect(reader, object, listener, start, target, link, &name)?,
         ClipAction::Role {
             listener,
             action: RoleAction::StopEffect { start },
         } => {
-            let effect = listening_driver(reader, listener)?.role_object(start)?;
+            let effect = role_object(reader, object, listener, start)?;
             reader.world.effect(effect)?;
             if query_trace() {
                 eprintln!("CLIP_EVENT_EFFECT object={effect:016X} action=stop");
@@ -123,8 +149,8 @@ pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipA
             transition_in(reader, effect, EffectCommand::Stop { transition: 0 });
         }
         ClipAction::Role { listener, action } => {
-            let action = resolve(reader, listener, action)?;
-            return carry_out(reader, action);
+            let action = resolve(reader, object, listener, action)?;
+            return carry_out(reader, object, action);
         }
         ClipAction::Attach {
             child,
@@ -147,6 +173,7 @@ pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipA
             props::retire(reader, [object], &origin);
         }
         ClipAction::Sound { .. } => return Some(action),
+        ClipAction::NextGait => retire_gait_effects(reader, object),
         ClipAction::Script { .. } | ClipAction::Show(_) => {}
     }
     None
@@ -156,14 +183,18 @@ pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipA
 /// event puts it. Without a carrier or its bone the effect stays where it is.
 fn start_effect(
     reader: &mut Reader,
+    object: u64,
     listener: Listener,
     start: u32,
     target: u32,
     link: BoneLink,
     name: &str,
 ) -> Option<()> {
-    let driver = listening_driver(reader, listener)?;
-    let (held, target) = (driver.role_object(start), driver.role_object(target));
+    if listener != Listener::Gait {
+        listening_driver(reader, listener)?;
+    }
+    let held = role_object(reader, object, listener, start);
+    let target = role_object(reader, object, listener, target);
     let held = held.filter(|&object| reader.world.handle_for_guid(object).is_some());
     let effect = match held {
         Some(object) => {
@@ -172,7 +203,12 @@ fn start_effect(
         }
         None => {
             let effect = create_in(reader, name.to_owned())?;
-            listening_driver(reader, listener)?.keep_effect(start, effect);
+            if listener == Listener::Gait {
+                let effects = reader.routes.gait_effects.entry(object).or_default();
+                effects.insert(start, effect);
+            } else {
+                listening_driver(reader, listener)?.keep_effect(start, effect);
+            }
             effect
         }
     };

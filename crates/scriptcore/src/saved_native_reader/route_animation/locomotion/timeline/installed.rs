@@ -3,9 +3,13 @@
 use super::*;
 use crate::saved_native_reader::route_animation::locomotion::{name_hash, Profile, HUMAN};
 use crate::sim_frame::pose::{self, sample_pose};
+use crate::{saved_native_reader::component_queries::playback::GaitEvents, saved_sacs::RoleAction};
 use glam::{Quat, Vec3};
 use oh_anim::Skeleton;
-use oh_formats::{clip, types};
+use oh_formats::{
+    clip::{self, Clip},
+    types,
+};
 use oh_vfs::{GameInstall, Vfs};
 use std::{
     cell::OnceCell,
@@ -16,18 +20,17 @@ thread_local! {
     static INSTALL:OnceCell<(Vfs,tempfile::TempDir)>=const {OnceCell::new()};
 }
 
-fn load(key: Tgi) -> Result<Clip<'static>, Unsupported> {
-    INSTALL.with(|files| {
-        let vfs = &files.get().ok_or(Unsupported)?.0;
-        let entry = vfs.get(&key).ok_or(Unsupported)?;
-        let data = vfs.read(&entry).map_err(|_| Unsupported)?;
-        let parsed = clip::parse_root_motion(&data).map_err(|_| Unsupported)?;
-        Ok(Clip { name: "", ..parsed })
+fn load(key: Tgi, mirror: bool) -> Result<GaitClip, Unsupported> {
+    let data = read(key).map_err(|_| Unsupported)?;
+    let parsed = clip::parse_root_motion(&data).map_err(|_| Unsupported)?;
+    Ok(GaitClip {
+        clip: Clip { name: "", ..parsed },
+        events: GaitEvents::read(key, &data, mirror),
     })
 }
 
 fn measure(key: Tgi, mirror: bool) -> Result<Motion, Unsupported> {
-    clip_speed::evaluate(&load(key)?, mirror)
+    clip_speed::evaluate(&load(key, mirror)?.clip, mirror)
 }
 
 /// The table of all installed products. Its clips stay open on this thread.
@@ -254,6 +257,7 @@ fn installed_walk_and_run_have_playable_intervals() -> anyhow::Result<()> {
     let table = installed()?;
     let mut total = 0;
     let mut mirrored = 0;
+    let mut sounds = 0;
     for style in ["Walk", "Run"] {
         for age in [4, 16, 32, 64] {
             for gender in [4096, 8192] {
@@ -269,10 +273,20 @@ fn installed_walk_and_run_have_playable_intervals() -> anyhow::Result<()> {
                 };
                 let mut distance = 0.;
                 let mut frames = 0;
+                let mut steps = 0;
                 while let Some(frame) = line.frame(input, 1. / 30.).unwrap_or_else(|_| {
                     panic!("invalid {style} age={age} gender={gender} at {frames}")
                 }) {
                     frames += 1;
+                    for (_, event) in line.take_events() {
+                        steps += usize::from(matches!(
+                            event,
+                            ClipAction::Role {
+                                action: RoleAction::Sound { .. },
+                                ..
+                            }
+                        ));
+                    }
                     if line.trace().is_some_and(|t| t.mirror) {
                         mirrored += 1;
                     }
@@ -291,11 +305,14 @@ fn installed_walk_and_run_have_playable_intervals() -> anyhow::Result<()> {
                     }
                 }
                 assert!(distance > 0. && frames > 0, "no movement for {spec:X?}");
+                // Ten metres of a toddler or an adult are never silent.
+                assert!(steps > 1, "no steps for {spec:X?}");
                 total += frames;
+                sounds += steps;
             }
         }
     }
-    println!("evaluated {total} movement frames, {mirrored} mirrored");
+    println!("evaluated {total} movement frames, {mirrored} mirrored, {sounds} sounds");
     Ok(())
 }
 

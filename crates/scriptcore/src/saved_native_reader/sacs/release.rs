@@ -222,6 +222,7 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
 pub(super) fn retires(reader: &mut Reader, listener: Listener) -> bool {
     let handle = match listener {
         Listener::Live(handle) => Some(handle),
+        Listener::Gait => None,
         Listener::Saved(ordinal) => {
             let mut handles = reader.object_handles.iter();
             handles.find_map(|(&handle, &slot)| (slot == ordinal).then_some(handle))
