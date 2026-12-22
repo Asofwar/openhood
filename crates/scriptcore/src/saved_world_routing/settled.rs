@@ -16,15 +16,16 @@ pub(super) struct Footing {
     pub(super) base: i32,
 }
 
-/// An owner's only object shape where the owner stands now. It needs nothing
-/// from the lot that it was saved on.
+/// An owner's object shapes where the owner stands now: the only one of a
+/// carried owner, or one for each floor of a created one. They need nothing
+/// from the lot that they were saved on.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settled {
     pub(crate) lot: u64,
     pub(crate) level: i32,
-    /// The shape, record 1, and the references to it.
+    /// The shapes and the references to them.
     pub(crate) geometry: Geometry,
-    /// The shape's entries in the tables of the lot's floors.
+    /// The entries of the shapes in the tables of the lot's floors.
     pub(crate) entries: Vec<(i32, LevelGeometryRef)>,
 }
 
@@ -173,13 +174,24 @@ impl SavedWorldRouting {
         })
     }
 
+    /// Gives the lot routing data for `floor`, without shapes.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn add_floor(&mut self, lot: u64, floor: i32) {
+        let levels = &mut self.shape_spaces.get_mut(&lot).unwrap().levels;
+        levels.push(super::shape_spaces::ShapeSpace {
+            floor,
+            entries: Vec::new(),
+            candidates: Vec::new(),
+        });
+    }
+
     /// Shapes registered on another lot or level than their saved ones.
     pub(crate) fn settled(&self) -> &HashMap<u64, Settled> {
         &self.settled
     }
 
-    /// Registers the shape of a created object where the object stands. Such
-    /// an owner has no saved shape, so every change builds its shape anew.
+    /// Registers the shapes of a created object where the object stands. Such
+    /// an owner has no saved shape, so every change builds its shapes anew.
     ///
     /// After an error the caller suspends the shape.
     #[track_caller]
@@ -187,27 +199,37 @@ impl SavedWorldRouting {
         &mut self,
         owner: u64,
         (lot, level): (u64, i32),
-        mut first: FirstShape,
+        mut shapes: Vec<FirstShape>,
     ) -> Result<(), &'static str> {
         let to = *self.placement(lot).ok_or("other_lot")?;
         let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
-        for point in first.outlines.iter_mut().flatten().flatten() {
+        let outlines = shapes.iter_mut().flat_map(|first| &mut first.outlines);
+        for point in outlines.flatten().flatten() {
             let [x, _, z] = to.world_to_local([point[0], 0.0, point[1]]);
             *point = [x, z];
             if !(x.is_finite() && z.is_finite()) {
                 return Err("non_finite");
             }
         }
-        let floor = level.wrapping_add(i32::from(first.level_offset));
-        if !target.levels.iter().any(|space| space.floor == floor) {
-            return Err("other_level");
+        let mut geometry = Geometry::default();
+        let mut entries = Vec::new();
+        for first in shapes {
+            let floor = level.wrapping_add(i32::from(first.level_offset));
+            if !target.levels.iter().any(|space| space.floor == floor) {
+                return Err("other_level");
+            }
+            let (shape, own) = first.build(owner, lot, floor);
+            let by = geometry.append(&shape);
+            entries.extend(own.into_iter().map(|mut entry| {
+                entry.geometry_id += by;
+                (floor, entry)
+            }));
         }
-        let (geometry, entries) = first.build(owner, lot, floor);
         let settled = Settled {
             lot,
             level,
             geometry,
-            entries: entries.into_iter().map(|entry| (floor, entry)).collect(),
+            entries,
         };
         if self.settled.get(&owner) == Some(&settled) && !self.stale_shapes.contains(&owner) {
             return Ok(());

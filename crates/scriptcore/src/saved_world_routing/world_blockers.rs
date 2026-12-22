@@ -1,5 +1,6 @@
 //! Join registered lot shapes to the saved objects that place them.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{ensure, Context, Result};
@@ -241,13 +242,17 @@ impl SavedWorldRouting {
             return false;
         };
         let (geometry, indices) = match settled {
-            Some(settled) => (&settled.geometry, &[1][..]),
+            Some(settled) => {
+                let shapes = settled.geometry.object_shapes();
+                let indices = shapes.map(|shape| shape.index).collect();
+                (&settled.geometry, Cow::Owned(indices))
+            }
             None => match self.shape_spaces.get(&lot) {
-                Some(space) => (&space.geometry, source.indices.as_slice()),
+                Some(space) => (&space.geometry, Cow::Borrowed(&source.indices)),
                 None => return false,
             },
         };
-        for &index in indices {
+        for &index in indices.iter() {
             let outline = match settled {
                 Some(_) => None,
                 None => self.outlines.get(&(lot, index)).map(Vec::as_slice),
