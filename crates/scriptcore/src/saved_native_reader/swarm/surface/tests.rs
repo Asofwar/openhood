@@ -86,14 +86,14 @@ fn roll_back_the_substep_and_reflect_velocity_in_the_particle_basis() -> Result<
 #[test]
 fn an_edge_only_blocks_the_registered_storey_and_the_motion_segment() -> Result<()> {
     let mut lot = building()?;
-    lot.walls.push(WallBox {
+    lot.walls = Walls::new(vec![WallBox {
         a: [1., 0.],
         b: [1., 1.],
         bottom: 0.,
         top: 3.,
         level: 0,
         exact_top: true,
-    });
+    }]);
     let start = [0.5, 6., 0.5];
     let end = [1.5, 6., 0.5];
     assert_eq!(lot.edge_hit(0, start, end), Some([-1., 0., 0.]));
@@ -103,11 +103,66 @@ fn an_edge_only_blocks_the_registered_storey_and_the_motion_segment() -> Result<
     Ok(())
 }
 
-/// One emitter over the floors and walls of the largest saved lot.
+/// Steps of the length of a particle's and longer ones, on and off the grid
+/// lines. Returns how many of them crossed a wall.
+fn compare_with_every_wall(walls: &Walls, levels: [i32; 2], size: [f32; 2]) -> usize {
+    let mut random = ParticleRandom::new(7);
+    let mut hits = 0;
+    for round in 0..200_000 {
+        let level = levels[0] + round % (levels[1] - levels[0] + 1);
+        let reach = [0.02, 0.5, 6.][round as usize % 3];
+        let mut from = size.map(|side| random.uniform([-1., side + 1.]));
+        if round % 5 == 0 {
+            from[0] = from[0].round();
+        }
+        let to = from.map(|v| v + random.uniform([-reach, reach]));
+        let found = walls.crossed(level, from, to);
+        assert_eq!(
+            found,
+            walls.crossed_of_all(level, from, to),
+            "{level} {from:?} {to:?}"
+        );
+        hits += usize::from(found.is_some());
+    }
+    hits
+}
+
+#[test]
+fn walls_by_cell_answer_like_a_walk_over_all_walls() {
+    let mut random = ParticleRandom::new(3);
+    let list = (0..150)
+        .map(|index| {
+            let a = [0; 2].map(|_| random.uniform([0., 12.]).floor());
+            // Along X, along Z and both diagonals, one to three tiles long.
+            let length = (1 + index % 3) as f32;
+            let way = [[1., 0.], [0., 1.], [1., 1.], [1., -1.]][index % 4];
+            WallBox {
+                a,
+                b: [a[0] + way[0] * length, a[1] + way[1] * length],
+                bottom: 0.,
+                top: 3.,
+                level: (index % 2) as i32,
+                exact_top: true,
+            }
+        })
+        .collect();
+    let hits = compare_with_every_wall(&Walls::new(list), [0, 1], [12.; 2]);
+    assert!(hits > 1000, "{hits}");
+}
+
 #[test]
 #[ignore = "requires OPENHOOD_TEST_SAVE_WORLD"]
-fn installed_particles_over_the_largest_lot_take_this_long() -> Result<()> {
-    use super::super::{emitter::tests, graph::tests::TestHost, graph::Graph, graph::View};
+fn installed_walls_by_cell_answer_like_a_walk_over_all_walls() -> Result<()> {
+    let lot = largest_saved_lot()?;
+    let size = lot.floors.dimensions().map(|side| side as f32);
+    let hits = compare_with_every_wall(&lot.walls, lot.floors.levels(), size);
+    println!("WALL_CELLS walls={} hits={hits}", lot.walls.list.len());
+    assert!(hits > 1000, "{hits}");
+    Ok(())
+}
+
+/// The saved lot with the most walls.
+fn largest_saved_lot() -> Result<Building> {
     use anyhow::Context;
     let file = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing save world")?;
     let package = Arc::new(oh_dbpf::Package::open(file)?);
@@ -121,13 +176,22 @@ fn installed_particles_over_the_largest_lot_take_this_long() -> Result<()> {
         };
         if largest
             .as_ref()
-            .map_or(true, |best| lot.walls.len() > best.walls.len())
+            .map_or(true, |best| lot.walls.list.len() > best.walls.list.len())
         {
             largest = Some(lot);
         }
     }
-    let lot = largest.context("no lot with walls")?;
-    let (walls, levels) = (lot.walls.len(), lot.floors.levels());
+    largest.context("no lot with walls")
+}
+
+/// One emitter over the floors and walls of the largest saved lot.
+#[test]
+#[ignore = "requires OPENHOOD_TEST_SAVE_WORLD"]
+fn installed_particles_over_the_largest_lot_take_this_long() -> Result<()> {
+    use super::super::{emitter::tests, graph::tests::TestHost, graph::Graph, graph::View};
+    use anyhow::Context;
+    let lot = largest_saved_lot()?;
+    let (walls, levels) = (lot.walls.list.len(), lot.floors.levels());
     // The middle of the ground floor, away from the origin corner.
     let [width, depth] = lot.floors.dimensions().map(|side| side as f32);
     let middle = [width / 2., depth / 2.];

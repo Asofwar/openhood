@@ -54,7 +54,20 @@ impl Material {
     }
 }
 
+/// `SimEyelashes` turns culling off in the original. `SimPetFur` does so in half of its
+/// variants, and `SimPetFace` is not read yet, so both keep their back faces.
+const TWO_SIDED_SHADERS: [u32; 3] = [0x9D9D_A161, 0xA78F_71C4, 0x93B2_10C6];
+
 impl Model {
+    /// The mesh parts that show their back faces.
+    pub fn two_sided_parts(&self) -> Vec<usize> {
+        let parts = self.shaders.iter().enumerate();
+        parts
+            .filter(|(_, shader)| TWO_SIDED_SHADERS.contains(shader))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// # Safety
     /// All arrays, including the nested GEOM arrays, must remain valid for the call.
     pub unsafe fn copy(data: &SimModelV2, vfs: &Vfs) -> Result<Self> {

@@ -9,6 +9,8 @@ pub mod animation;
 pub mod camera_profile;
 /// Character part catalog and visual references resolved against an installation.
 pub mod cas_catalog;
+/// Parts that the game prefers when a request names none.
+pub mod cas_defaults;
 /// Object catalog and references resolved against an installation.
 pub mod catalog;
 /// Versioned presets authored for the character viewer.
@@ -21,6 +23,8 @@ pub mod compositor;
 pub mod game_character;
 /// Resource resolution and neutral-mesh deformation for authored characters.
 pub mod morphs;
+/// The hash table whose iteration order the game's lists follow.
+pub mod object_table;
 /// Read-only checks of the resource graph behind packaged presets.
 pub mod preset_audit;
 /// Resolves authored Swarm particle graphs and their textures.
