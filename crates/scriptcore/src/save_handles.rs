@@ -3807,6 +3807,39 @@ mod tests {
         Ok(())
     }
 
+    /// Times the position of every named slot, on the saved world and after
+    /// edits of its portals. With `OPENHOOD_SLOT_GOLDEN` set, the exact
+    /// answers are written to that file when it is absent and must equal it
+    /// otherwise. `OPENHOOD_SLOT_STRIDE` thins the owners without a portal
+    /// after the edits (default 40).
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_slot_positions_match_the_golden_record() -> Result<()> {
+        let (staged, _mount) = mount_p01()?;
+        let stride = std::env::var("OPENHOOD_SLOT_STRIDE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(40);
+        let text = crate::saved_native_reader::rooms::slot_speed::record_slot_positions(stride);
+        println!(
+            "SLOT_SPEED unsupported={:?}",
+            staged.reader.unsupported_calls()?
+        );
+        if let Some(golden) = std::env::var_os("OPENHOOD_SLOT_GOLDEN") {
+            match std::fs::read_to_string(&golden) {
+                Ok(expected) => {
+                    let first = expected.lines().zip(text.lines()).position(|(a, b)| a != b);
+                    assert!(
+                        expected == text,
+                        "slots differ from the golden record at line {first:?}"
+                    );
+                }
+                Err(_) => std::fs::write(&golden, &text)?,
+            }
+        }
+        Ok(())
+    }
+
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
     fn mount_p01() -> Result<(StagedNativeWorld, impl Sized)> {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
