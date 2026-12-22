@@ -292,6 +292,15 @@ namespace OpenHood.Compat
             return SavedProfileWorkload.CurrentGameSpeed();
         }
 
+        /// <summary>
+        /// Asks the game's season scripts for one season or one weather with the next frame.
+        /// The other number is zero.
+        /// </summary>
+        public static void RequestLiveWeather(int season, int weather)
+        {
+            SavedProfileWorkload.RequestWeather(Assembly.Load("SimIFace"), season, weather, Stage);
+        }
+
         /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
         public static long AdvanceSavedFrame(int speed)
         {

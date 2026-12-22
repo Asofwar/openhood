@@ -119,6 +119,7 @@ namespace OpenHood.Compat
         private Func<long> readSpeed;
         private SavedProfileClock window;
         private SavedProfileFrameDriver frameDriver;
+        private LiveWeather weather;
         private long nextProgress;
 
         private SavedProfileWorkload(Assembly gameplay, object savedHousehold, Func<bool> sceneReady,
@@ -196,6 +197,17 @@ namespace OpenHood.Compat
             return workload.readSpeed();
         }
 
+        internal static void RequestWeather(Assembly simInterface, int season, int weather, Action<string> log)
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.changeSpeed == null)
+                throw new InvalidOperationException("Requesting weather requires a live interactive window.");
+            if (workload.weather != null)
+                throw new InvalidOperationException("Weather is already requested.");
+            workload.weather = new LiveWeather(workload.gameplay, simInterface, season, weather,
+                workload.window.TargetTicks / 50, log);
+        }
+
         private static Func<long> BindSelection(Assembly gameplay)
         {
             var marker = gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true);
@@ -231,6 +243,8 @@ namespace OpenHood.Compat
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
             long elapsed = workload.window.ObserveElapsedTicks();
+            if (workload.weather != null)
+                workload.weather.Observe(elapsed);
             var driver = workload.frameDriver;
             if (driver != null && elapsed >= workload.nextProgress)
             {

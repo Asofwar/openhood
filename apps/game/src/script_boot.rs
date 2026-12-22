@@ -10,7 +10,9 @@ use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
-use crate::saved_scene::{requested_speed, SavedSceneBinding, WindowDriver};
+use crate::saved_scene::{
+    requested_speed, requested_weather, LiveWeather, SavedSceneBinding, WindowDriver,
+};
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
 
@@ -105,12 +107,18 @@ pub(crate) fn run() -> Result<()> {
         if let Some(warning) = warning {
             stage(&warning)?;
         }
+        let requested = std::env::var_os("OPENHOOD_LIVE_WEATHER");
+        let (weather, warning) = requested_weather(requested.as_deref(), saved_profile.is_some())?;
+        if let Some(warning) = warning {
+            stage(&warning)?;
+        }
         boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
         run_saved_session(
             &mut host,
             &library,
             scene,
             live.then_some(keep_speed),
+            weather,
             saved_profile.as_deref(),
             profile_path.as_deref(),
         )?;
@@ -160,6 +168,7 @@ fn run_saved_session(
     scene: &SavedSceneBinding,
     // `None` runs without a window; the window may keep a requested speed.
     live: Option<Option<i32>>,
+    weather: Option<LiveWeather>,
     output: Option<&Path>,
     mono: Option<&Path>,
 ) -> Result<()> {
@@ -174,6 +183,14 @@ fn run_saved_session(
         target_ticks > 0,
         "saved world returned an invalid profiling target"
     );
+    if let Some(LiveWeather { season, weather }) = weather {
+        host.invoke_static(
+            BOOT_TRACE,
+            "RequestLiveWeather",
+            &[ManagedValue::I32(season), ManagedValue::I32(weather)],
+        )
+        .context("request weather in the live session")?;
+    }
     let window = live
         .map(|keep_speed| {
             scene.live_window().map(|mut window| {
