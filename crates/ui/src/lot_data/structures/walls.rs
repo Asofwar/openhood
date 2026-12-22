@@ -195,7 +195,8 @@ impl WallGeometry<'_> {
     }
 
     /// Solid spans of the column `[left, right]` below `top`, bottom first: the bottom
-    /// and the heights at the left and right edges.
+    /// and the heights at the left and right edges. A sloped column has nothing above
+    /// an opening: the opening reaches the raised end, and the other end is down.
     fn solid_spans(&self, left: f32, right: f32, top: [f32; 2]) -> Vec<(f32, [f32; 2])> {
         let mut openings: Vec<_> = self
             .wall
@@ -214,7 +215,7 @@ impl WallGeometry<'_> {
                 spans.push((bottom, span_top));
             }
             bottom = bottom.max(next);
-            if bottom >= top[0].max(top[1]) {
+            if top[0] != top[1] || bottom >= top[0] {
                 break;
             }
         }
@@ -309,8 +310,39 @@ impl WallGeometry<'_> {
         }
     }
 
+    /// Emits the section of the wall above the opening of a sloped column, at its
+    /// raised end.
+    fn close_above_opening(&self, mesh: &mut Mesh, [left, right]: [f32; 2], top: [f32; 2]) {
+        let along = (self.to - self.from).normalize();
+        let (fraction, inward) = if top[0] > top[1] {
+            (left, along)
+        } else {
+            (right, -along)
+        };
+        let below = self.solid_spans(left, right, top).len();
+        let raised = [top[0].max(top[1]); 2];
+        for (bottom, [top, _]) in self.solid_spans(left, right, raised).split_off(below) {
+            let corner = |side, height| {
+                let y = self.y(self.reach(fraction, side), height);
+                xyz(self.point(fraction, side), y)
+            };
+            push_oriented(
+                mesh,
+                [
+                    corner(0, bottom),
+                    corner(1, bottom),
+                    corner(1, top),
+                    corner(0, top),
+                ],
+                [[0., 0.], [0., 0.5], [1., 0.5], [1., 0.]],
+                xyz(inward, 0.),
+            );
+        }
+    }
+
     /// Emits the cap at the heights `top` of both ends, leaving out columns opened up
-    /// to the top.
+    /// to the top. A sloped column with an opening has its cap under the opening, and
+    /// closes the raised end above it, where the next wall goes on.
     ///
     /// The cap is split along the wall line into a front and a back half. A half is
     /// emitted only if `keep` accepts a point a quarter meter out on its side, at the
@@ -320,11 +352,19 @@ impl WallGeometry<'_> {
         for column in self.columns().windows(2) {
             let [left, right] = [column[0], column[1]];
             let top = self.column_top(left, right, top);
-            let closed = (self.solid_spans(left, right, top).last())
-                .is_some_and(|(_, span)| span[0] >= top[0] - 1e-4 && span[1] >= top[1] - 1e-4);
-            if !closed {
+            let spans = self.solid_spans(left, right, top);
+            let last = spans.last().map(|&(_, span)| span);
+            let closed =
+                last.is_some_and(|span| span[0] >= top[0] - 1e-4 && span[1] >= top[1] - 1e-4);
+            let top = if closed {
+                top
+            } else if top[0] != top[1] {
+                self.close_above_opening(mesh, [left, right], top);
+                let Some(span) = last else { continue };
+                span
+            } else {
                 continue;
-            }
+            };
             let corner = |fraction, side| {
                 let top = if fraction == left { top[0] } else { top[1] };
                 xyz(
@@ -624,6 +664,52 @@ mod tests {
         }];
         for line in tops(&solid) {
             assert!(near(line, [3., 0.2, 0.2, 0.2]), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_hangs_over_an_opening_that_reaches_the_raised_end() {
+        let ends = WallEnds::default();
+        for raised in [0, 1] {
+            let mut solid = wall(0, [0, 0], [4, 0]);
+            solid.openings = vec![oh_world::lot::Opening {
+                along: [[0., 0.5], [0.5, 1.]][raised],
+                vertical: [1., 2.],
+            }];
+            let geometry = WallGeometry {
+                wall: &solid,
+                from: Vec2::ZERO,
+                to: Vec2::new(4., 0.),
+                heights: flat(0., 3.),
+                ends: &ends,
+            };
+            let mut top = [0.2; 2];
+            top[raised] = 3.;
+            let end = 4. * raised as f32;
+            let mut sides = Mesh::default();
+            geometry.side_faces(&mut sides, WallSide::Front, top);
+            let highest = |mesh: &Mesh, at: &dyn Fn(f32) -> bool| {
+                (mesh.positions.iter())
+                    .filter(|p| at(p[0]))
+                    .map(|p| p[1])
+                    .fold(0., f32::max)
+            };
+            // The sill slopes from its own height and has a cap of its own.
+            assert_eq!(highest(&sides, &|x| x == end), 1.);
+            assert_eq!(highest(&sides, &|x| x != end), 0.2);
+            let mut cap = Mesh::default();
+            geometry.cap(&mut cap, top, |_| true);
+            assert_eq!(highest(&cap, &|x| x != end), 0.2);
+            // The section of the next wall over the opening is closed at the joint.
+            let section: Vec<_> = (cap.positions.iter().zip(&cap.normals))
+                .filter(|(_, normal)| normal[0].abs() > 0.99)
+                .collect();
+            assert_eq!(section.len(), 4);
+            for (p, normal) in section {
+                assert_eq!(p[0], end);
+                assert!(p[1] == 2. || p[1] == 3., "{p:?}");
+                assert_eq!(normal[0] > 0., raised == 0);
+            }
         }
     }
 

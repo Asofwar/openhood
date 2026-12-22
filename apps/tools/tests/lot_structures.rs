@@ -83,6 +83,14 @@ fn camera_lowers_near_walls_and_keeps_far_walls_and_floors() -> anyhow::Result<(
             .collect();
         walls.dedup();
         assert_eq!(walls, expected);
+        let lowered: std::collections::BTreeSet<_> = parts
+            .iter()
+            .filter(|part| part.kind == StructureKind::Wall && part.lowered())
+            .map(|part| part.id)
+            .collect();
+        // The near wall goes down whole, and stays there as a low strip.
+        let near = (10..14).find(|id| !expected.contains(id)).unwrap();
+        assert!(lowered.contains(&near), "{near} is gone: {lowered:?}");
         assert!(parts
             .iter()
             .any(|part| part.kind == StructureKind::Floor && part.id == 30));
@@ -179,7 +187,14 @@ fn gpu_orbit_opens_the_lower_floor_and_restores_the_building() -> anyhow::Result
         let yaw = direction as f32 * std::f32::consts::FRAC_PI_2;
         camera.orbit((0.65 - yaw) / 0.009, 55.);
         let eye = mesh.camera_eye(&camera, target.size);
-        renderer.draw(&device, &queue, &target, &mesh, &camera, false);
+        // The mesh also holds the lowered copies of walls, which this view leaves out.
+        building.visible_parts(
+            eye,
+            BuildingView::Exterior,
+            RoofVisibility::ExteriorOnly,
+            &mut visible,
+        )?;
+        renderer.draw_parts(&device, &queue, &target, &mesh, &camera, &visible)?;
         let exterior = read_texture(&device, &queue, target.color.texture())?;
         assert!(count(&exterior, 2) > 300, "roof from direction {direction}");
         building.visible_parts(

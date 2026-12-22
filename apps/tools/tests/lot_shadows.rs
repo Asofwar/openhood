@@ -747,6 +747,7 @@ fn lit_lot_casts_shadows_and_keeps_them_stable_through_cutaway_and_cascades() ->
         RoofVisibility::ExteriorOnly,
         &mut cut,
     )?;
+    assert!(!cut.is_empty(), "the lowered wall is gone");
     assert!(cut.iter().all(|&i| structures.parts()[i].lowered()));
     draw(&view, &cut, true, false)?;
     let open = read()?;

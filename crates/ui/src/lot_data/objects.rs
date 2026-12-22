@@ -33,10 +33,12 @@ use created::Pose;
 mod gpu;
 mod materials;
 mod media;
+mod wall_objects;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 pub use materials::{ObjectMaterial, ObjectOverlay};
 pub use media::{LiveMedia, MediaCommand};
+pub(super) use wall_objects::{place_line, Line, Stand, WallObjects};
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -437,7 +439,7 @@ pub struct LotObjects {
     world_heading: f32,
     /// Walls of the objects hidden with lowered walls, by placement ID. An object
     /// whose wall is not known has none.
-    wall_objects: BTreeMap<u32, Vec<u32>>,
+    wall_objects: WallObjects,
     hidden_doors: BTreeSet<u32>,
     /// Placement IDs of fence models that a gate stands in place of.
     gates: BTreeSet<u32>,
@@ -477,7 +479,7 @@ impl LotObjects {
             images: BTreeMap::new(),
             lod_distance,
             world_heading: 0.,
-            wall_objects: BTreeMap::new(),
+            wall_objects: WallObjects::default(),
             hidden_doors: BTreeSet::new(),
             gates: BTreeSet::new(),
             lowered_walls: None,
@@ -717,8 +719,17 @@ impl LotObjects {
     }
 
     /// Marks placements hidden with lowered walls.
-    pub(super) fn set_wall_objects(&mut self, walls: BTreeMap<u32, Vec<u32>>) {
+    pub(super) fn set_wall_objects(&mut self, walls: WallObjects) {
         self.wall_objects = walls;
+    }
+
+    /// Reads how a created product touches its walls, once per product.
+    pub(super) fn learn_wall_object(
+        &mut self,
+        product: Tgi,
+        read: impl FnOnce() -> Option<Vec<Line>>,
+    ) {
+        self.wall_objects.learn(product, read);
     }
 
     /// Hides the marked wall objects whose walls have a lowered end. The original client
@@ -731,8 +742,8 @@ impl LotObjects {
     fn behind_lowered_wall(&self, placement: &Placement) -> bool {
         (self.lowered_walls.as_ref())
             .filter(|lowered| lowered.level == placement.level)
-            .zip(self.wall_objects.get(&placement.id))
-            .is_some_and(|(lowered, walls)| match walls.as_slice() {
+            .zip(self.wall_objects.walls(placement.id))
+            .is_some_and(|(lowered, walls)| match walls {
                 [] => lowered.all,
                 walls => walls.iter().any(|wall| lowered.walls.contains_key(wall)),
             })
@@ -1740,6 +1751,11 @@ mod tests {
         let hidden = frame(&mut objects);
         assert!(matches!(hidden.objects[&id], ObjectStatus::Hidden));
         assert!(!matches!(hidden.objects[&u32::MAX], ObjectStatus::Hidden));
+        let on_walls = |walls| {
+            let mut objects = WallObjects::default();
+            objects.insert_saved(u32::MAX, walls);
+            objects
+        };
         let lowered = |level, wall, all| {
             Some(LoweredWalls {
                 level,
@@ -1747,7 +1763,7 @@ mod tests {
                 all,
             })
         };
-        objects.set_wall_objects(BTreeMap::from([(u32::MAX, vec![4, 5])]));
+        objects.set_wall_objects(on_walls(vec![4, 5]));
         objects.set_lowered_walls(lowered(level + 1, 5, true));
         let below = frame(&mut objects);
         assert!(!matches!(below.objects[&u32::MAX], ObjectStatus::Hidden));
@@ -1760,12 +1776,12 @@ mod tests {
         let other = frame(&mut objects);
         assert!(!matches!(other.objects[&u32::MAX], ObjectStatus::Hidden));
         for all in [false, true] {
-            objects.set_wall_objects(BTreeMap::from([(u32::MAX, Vec::new())]));
+            objects.set_wall_objects(on_walls(Vec::new()));
             objects.set_lowered_walls(lowered(level, 6, all));
             let hidden = matches!(frame(&mut objects).objects[&u32::MAX], ObjectStatus::Hidden);
             assert_eq!(hidden, all);
         }
-        objects.set_wall_objects(BTreeMap::from([(u32::MAX, vec![4, 5])]));
+        objects.set_wall_objects(on_walls(vec![4, 5]));
         objects.set_lowered_walls(lowered(level, 5, false));
         objects.set_focus_visibility(true);
         let restored = frame(&mut objects);

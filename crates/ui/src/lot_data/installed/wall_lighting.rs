@@ -420,6 +420,17 @@ mod tests {
     }
 
     #[test]
+    fn the_cutaway_reads_another_flag_in_basements() {
+        let cuts = |flags| {
+            [false, true].map(|basement| cut_class(wall(1), &catalog(1, 0, flags), basement).cuts)
+        };
+        assert_eq!(cuts(0x4), [true, false]);
+        assert_eq!(cuts(0x1_0000), [false, true]);
+        assert_eq!(cuts(0x1_0004), [true, true]);
+        assert_eq!(cuts(0xfffb), [false, false]);
+    }
+
+    #[test]
     fn keys_resolve_to_catalog_walls_and_special_instances() {
         let walls = [
             (wall(1), Lookup::Found(catalog(1, 0, 0x1_FFDF))),

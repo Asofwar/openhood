@@ -260,7 +260,9 @@ impl Structures {
         roofs: RoofVisibility,
         visible: &mut Vec<usize>,
     ) -> Result<()> {
-        self.visible_parts_from(Gaze::from_eye(eye), view, roofs, visible)
+        let gaze = Gaze::from_eye(eye);
+        let lowered = self.lowered_walls(gaze, view);
+        self.visible_parts_from(gaze, view, &lowered, roofs, visible)
     }
 
     /// The walls of the opened level with a lowered end, and which of their `from` and
@@ -277,10 +279,12 @@ impl Structures {
         }
     }
 
+    /// `lowered` is what [`Self::lowered_walls`] gives for the same gaze and view.
     pub(super) fn visible_parts_from(
         &self,
         gaze: Gaze,
         view: BuildingView,
+        lowered: &BTreeMap<u32, cutaway::Raised>,
         roofs: RoofVisibility,
         visible: &mut Vec<usize>,
     ) -> Result<()> {
@@ -298,7 +302,6 @@ impl Structures {
             )),
             None => None,
         };
-        let lowered = self.lowered_walls(gaze, view);
         // The levels below the opened one keep their walls up.
         let raised = |wall: u32, level: u32| {
             (lowered.get(&wall).copied())
@@ -1871,7 +1874,14 @@ mod tests {
                 focus,
                 ..Gaze::from_eye([6., 1., 3.25])
             };
-            structures.visible_parts_from(gaze, view, RoofVisibility::Hidden, &mut visible)?;
+            let lowered = structures.lowered_walls(gaze, view);
+            structures.visible_parts_from(
+                gaze,
+                view,
+                &lowered,
+                RoofVisibility::Hidden,
+                &mut visible,
+            )?;
             Ok(visible
                 .into_iter()
                 .map(|i| &structures.parts[i])
@@ -1942,7 +1952,14 @@ mod tests {
                 focus,
                 ..Gaze::from_eye([x, 9., 3.5])
             };
-            structures.visible_parts_from(gaze, view, RoofVisibility::Hidden, &mut visible)?;
+            let lowered = structures.lowered_walls(gaze, view);
+            structures.visible_parts_from(
+                gaze,
+                view,
+                &lowered,
+                RoofVisibility::Hidden,
+                &mut visible,
+            )?;
             let parts = visible.into_iter().map(|i| &structures.parts[i]);
             Ok(parts
                 .filter(|p| p.kind == StructureKind::Wall)

@@ -765,7 +765,7 @@ fn prepare_open_lot(
     let mut lot_lighting_lowest_level = 0;
     let mut terrain_openings = Vec::new();
     let mut lot_lighting_display_level = 0;
-    let mut on_wall = BTreeMap::new();
+    let mut on_wall = objects::WallObjects::default();
     let mut saved_openings = installed::openings::Saved::default();
     let mut geometry = installed::openings::Geometry::default();
     let installed_settings = installed_parts
@@ -892,7 +892,9 @@ fn prepare_open_lot(
             &object_appearance.native_ids,
         );
         // The caps of low walls go with their walls, which only walls down lowers.
-        hanging.extend(fences.low_parts.iter().map(|&id| (id, Vec::new())));
+        for &id in &fences.low_parts {
+            hanging.insert_saved(id, Vec::new());
+        }
         saved_openings = saved.with_fences(fences);
         geometry = saved_openings.apply(
             &mut lot,
@@ -2938,6 +2940,9 @@ impl OpenLot {
             direction: Some(camera.direction()),
             focus: self.wall_cutaway_focus,
         };
+        let lowered = (self.structures.as_ref())
+            .map(|(structures, _)| structures.lowered_walls(gaze, options.view))
+            .unwrap_or_default();
         if !cas && options.view == BuildingView::SavedExterior {
             let shell = self
                 .saved_exterior
@@ -2954,6 +2959,7 @@ impl OpenLot {
             structures.visible_parts_from(
                 gaze,
                 options.view,
+                &lowered,
                 options.roofs,
                 &mut self.visible_parts,
             )?;
@@ -3144,10 +3150,10 @@ impl OpenLot {
             )
         } else {
             let lowered = (options.view.opened_level())
-                .zip(self.structures.as_ref())
-                .map(|(level, (structures, _))| objects::LoweredWalls {
+                .filter(|_| self.structures.is_some())
+                .map(|level| objects::LoweredWalls {
                     level,
-                    walls: structures.lowered_walls(gaze, options.view),
+                    walls: lowered,
                     all: matches!(options.view, BuildingView::WallsDown(_)),
                 });
             self.objects.set_lowered_walls(lowered);
