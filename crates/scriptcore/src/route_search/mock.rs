@@ -3,8 +3,9 @@
 use std::cell::RefCell;
 
 use super::{
-    candidate::CandidateWorld,
-    filter::FilterWorld,
+    candidate::{CandidateWorld, LotRestriction},
+    filter::{FilterWorld, Refused},
+    filter_trace::write_refused,
     point::RoutePoint,
     radial::{LotProbe, RadialWorld},
 };
@@ -72,6 +73,8 @@ pub(crate) struct Mock {
     pub(crate) search: Search,
     /// Every portal search: lot, start key and goal keys.
     pub(crate) searches: RefCell<Vec<(u64, u32, Vec<u32>)>>,
+    /// The route trace of refused goals.
+    pub(crate) trace: RefCell<String>,
 }
 
 impl Default for Mock {
@@ -112,6 +115,7 @@ impl Default for Mock {
             portals: Box::new(|_, _| Vec::new()),
             search: Box::new(|_, _| 0),
             searches: RefCell::new(Vec::new()),
+            trace: RefCell::default(),
         }
     }
 }
@@ -289,6 +293,18 @@ impl CandidateWorld for Mock {
 impl FilterWorld for Mock {
     fn start_routable(&self, _: &SearchRequest<'_>, _: &RoutePoint) -> Result<bool, Unsupported> {
         Ok(self.start_routable)
+    }
+    fn names_refused_goals(&self) -> bool {
+        true
+    }
+    fn goals_refused(
+        &self,
+        request: &SearchRequest<'_>,
+        start: &RoutePoint,
+        limit: &LotRestriction,
+        refused: &[Refused],
+    ) {
+        write_refused(&mut self.trace.borrow_mut(), request, start, limit, refused);
     }
     fn land_code(&self, x: f32, _: f32) -> Result<u8, Unsupported> {
         Ok((self.land)(x))

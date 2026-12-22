@@ -285,6 +285,65 @@ fn levels_below_the_ground_and_pools() {
     assert_eq!(run.sort(&world, &[point(1.0, 0)]), (vec![1.0], vec![]));
 }
 
+#[test]
+fn a_search_without_goals_names_what_refused_them() {
+    let mut run = Run {
+        goal: goal(vec![radial([1.0, 0.0, 0.0], 1.0)], 11, 0),
+        blocked_by_people: true,
+        ..Run::default()
+    };
+    run.goal.trailing_values = vec![f32::from_bits(3), f32::from_bits(u32::MAX)];
+    let DestinationShape::Radial { target_id, .. } = &mut run.goal.destinations[0].shape else {
+        unreachable!()
+    };
+    *target_id = 0xA5;
+    let world = Mock {
+        lot_by_id: Box::new(|id| (id == 11).then_some(1)),
+        people: Box::new(|_| true),
+        ..two_lots()
+    };
+    // Room 0 of the lot, twice another lot, no lot, and an occupied room 3.
+    let goals = [2.0, 6.0, 7.0, 11.0, -2.0].map(|x| point(x, 0));
+    run.sort(&world, &goals);
+    assert_eq!(
+        world.trace.take(),
+        " filter_start=0,0,0 filter_goals=5 filter_limit=0000000000000001/3+-1 \
+         filter_target=00000000000000A5 \
+         filter_refused=room:0,goals:1,at:2,0,0 \
+         filter_refused=lot:0000000000000002,goals:2,at:6,0,0 \
+         filter_refused=lot:none,goals:1,at:11,0,0 \
+         filter_refused=people,goals:1,at:-2,0,0"
+    );
+    // One accepted goal leaves nothing to explain.
+    run.blocked_by_people = false;
+    run.sort(&world, &goals);
+    assert_eq!(world.trace.take(), "");
+    // A followed Sim adds a room with every step: the first eight and a total.
+    run.blocked_by_people = true;
+    run.goal.trailing_values = (3..12).map(f32::from_bits).collect();
+    run.sort(&world, &goals[..1]);
+    let trace = world.trace.take();
+    assert!(
+        trace.contains(" filter_limit=0000000000000001/3+4+5+6+7+8+9+10,of:9 "),
+        "{trace}"
+    );
+    // The graph nodes of the first unconnected rooms, locked or not.
+    for (answer, name) in [(0, "disconnected"), (-1, "locked")] {
+        let world = Mock {
+            search: Box::new(move |_, _| answer),
+            ..two_lots()
+        };
+        Run::default().sort(&world, &[point(6.0, 0)]);
+        assert_eq!(
+            world.trace.take(),
+            format!(
+                " filter_start=0,0,0 filter_goals=1 filter_limit=none \
+                 filter_refused={name}:0000000000000001,from:13,to:4,goals:1,at:6,0,0"
+            )
+        );
+    }
+}
+
 /// Two lots: 1 on `x < 5` (rooms 3 below x 1, else 0), 2 on `5 <= x < 10`.
 fn two_lots() -> Mock {
     Mock {

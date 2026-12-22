@@ -100,6 +100,30 @@ impl FilterWorld for SavedSearchWorld<'_> {
         self.origin_with_cache(start.xyz(), request_cache(request))
     }
 
+    #[cfg(native_stubs)]
+    fn names_refused_goals(&self) -> bool {
+        self.plan_trace.is_some()
+    }
+
+    #[cfg(native_stubs)]
+    fn goals_refused(
+        &self,
+        request: &SearchRequest<'_>,
+        start: &RoutePoint,
+        limit: &super::candidate::LotRestriction,
+        refused: &[super::filter::Refused],
+    ) {
+        if let Some(trace) = &self.plan_trace {
+            super::filter_trace::write_refused(
+                &mut trace.borrow_mut(),
+                request,
+                start,
+                limit,
+                refused,
+            );
+        }
+    }
+
     fn land_code(&self, x: f32, z: f32) -> Result<u8, Unsupported> {
         self.trace_stage("filter.land_code");
         let grid = self.world_map()?.grid;

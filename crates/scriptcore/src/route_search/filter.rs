@@ -17,7 +17,7 @@ use oh_formats::save_native::route::{DestinationShape, RouteGoal};
 use crate::route_plan::{SearchRequest, Unsupported};
 
 use super::{
-    candidate::{room_node, CandidateWorld, LotRestriction},
+    candidate::{room_node, CandidateWorld, LotRestriction, Refusal},
     goal_adjustment::GoalLocation,
     options::{primary, secondary, RouteOptions},
     point::RoutePoint,
@@ -130,6 +130,28 @@ pub(crate) trait FilterWorld: CandidateWorld {
     ) -> Result<i32, Unsupported> {
         Err(Unsupported)
     }
+    /// Whether `goals_refused` reports anything.
+    fn names_refused_goals(&self) -> bool {
+        false
+    }
+    /// The filter accepted none of the candidates.
+    fn goals_refused(
+        &self,
+        _request: &SearchRequest<'_>,
+        _start: &RoutePoint,
+        _limit: &LotRestriction,
+        _refused: &[Refused],
+    ) {
+    }
+}
+
+/// Goals turned down for the same reason.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Refused {
+    pub(crate) reason: Refusal,
+    pub(crate) goals: usize,
+    /// The first of these goals.
+    pub(crate) first: RoutePoint,
 }
 
 /// Flags derived from the destination list.
@@ -271,11 +293,24 @@ pub(crate) fn filter_goals<W: FilterWorld + ?Sized>(
 
     let mut out = FilteredGoals::default();
     let mut deferred = Vec::new();
+    let mut refused = world.names_refused_goals().then(Vec::<Refused>::new);
     for candidate in candidates {
         let mut candidate = *candidate;
         match filter.sort(&mut candidate)? {
             Verdict::Accept => out.accepted.push(candidate),
-            Verdict::Reject => out.rejected.push(candidate),
+            Verdict::Reject(reason) => {
+                if let Some(refused) = &mut refused {
+                    match refused.iter_mut().find(|r| r.reason == reason) {
+                        Some(same) => same.goals += 1,
+                        None => refused.push(Refused {
+                            reason,
+                            goals: 1,
+                            first: candidate,
+                        }),
+                    }
+                }
+                out.rejected.push(candidate);
+            }
             Verdict::Defer => deferred.push(candidate),
         }
     }
@@ -286,6 +321,9 @@ pub(crate) fn filter_goals<W: FilterWorld + ?Sized>(
             out.rejected.extend(deferred);
         }
     }
+    if let Some(refused) = refused.filter(|_| out.accepted.is_empty()) {
+        world.goals_refused(request, start, &filter.restriction, &refused);
+    }
     Ok(out)
 }
 
@@ -295,7 +333,7 @@ fn lot_of<W: CandidateWorld + ?Sized>(world: &W, point: &RoutePoint) -> Option<u
 
 enum Verdict {
     Accept,
-    Reject,
+    Reject(Refusal),
     /// Hidden from the start by a footprint: accepted only when nothing else is.
     Defer,
 }
@@ -328,44 +366,43 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
     fn sort(&mut self, candidate: &mut RoutePoint) -> Result<Verdict, Unsupported> {
         let world = self.world;
         let start = self.start;
-        let mut ok = self.restriction.admits(world, candidate)?;
-        if ok {
-            if let Some(code) = self.land_code {
-                if world.land_code(candidate.position[0], candidate.position[2])? != code {
-                    ok = false;
-                }
-            }
+        if let Some(reason) = self.restriction.refusal(world, candidate)? {
+            return Ok(Verdict::Reject(reason));
         }
-        if !ok {
-            return Ok(Verdict::Reject);
+        if let Some(code) = self.land_code {
+            if world.land_code(candidate.position[0], candidate.position[2])? != code {
+                return Ok(Verdict::Reject(Refusal::Land));
+            }
         }
         let dx = start.position[0] - candidate.position[0];
         let dz = start.position[2] - candidate.position[2];
         // `comiss`/`ja`: an unordered distance counts as the same point.
         let far = (dz * dz + 0.0 + dx * dx).partial_cmp(&SAME_POINT) == Some(Ordering::Greater);
         let same_point = !far && start.level == candidate.level;
-        if !same_point && !self.local_tests(candidate)? {
-            return Ok(Verdict::Reject);
+        if !same_point {
+            if let Some(reason) = self.local_tests(candidate)? {
+                return Ok(Verdict::Reject(reason));
+            }
         }
         self.global_tests(candidate)
     }
 
-    /// Check level, water, connectivity, people and footprints. False rejects
+    /// Check level, water, connectivity, people and footprints. A reason rejects
     /// the candidate.
-    fn local_tests(&mut self, candidate: &mut RoutePoint) -> Result<bool, Unsupported> {
+    fn local_tests(&mut self, candidate: &mut RoutePoint) -> Result<Option<Refusal>, Unsupported> {
         let world = self.world;
         let lot = lot_of(world, candidate);
-        let mut ok = true;
+        let mut refusal = None;
         let mut level_link = false;
         // A level below the ground off the lot grid links up directly.
         let mut probe_above = true;
         if candidate.level < 0 {
             let Some(lot) = lot else {
-                return Ok(false);
+                return Ok(Some(Refusal::Underground));
             };
             if !world.tile_on_grid(lot, candidate)? {
                 if !world.tile_above(lot, candidate)? {
-                    return Ok(false);
+                    return Ok(Some(Refusal::Underground));
                 }
                 level_link = true;
                 probe_above = false;
@@ -388,16 +425,16 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
             }
             && !self.options.primary(primary::ALLOW_GOALS_TO_LEAVE_POOLS);
         let connect = if pool {
-            ok = false;
+            refusal = Some(Refusal::Pool);
             level_link
         } else {
             !self.options.primary(primary::ROUTE_AS_GHOST) || level_link
         };
         if connect {
-            ok = self.connect(candidate, lot, ok)?;
+            refusal = self.connect(candidate, lot)?.or(refusal);
         }
-        if !ok {
-            return Ok(false);
+        if refusal.is_some() {
+            return Ok(refusal);
         }
         self.footprints(candidate, lot)
     }
@@ -408,12 +445,11 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
         &mut self,
         candidate: &mut RoutePoint,
         lot: Option<u64>,
-        mut ok: bool,
-    ) -> Result<bool, Unsupported> {
+    ) -> Result<Option<Refusal>, Unsupported> {
         let world = self.world;
         let start = self.start;
         if self.start_lot.is_none() && lot.is_none() {
-            return Ok(ok);
+            return Ok(None);
         }
         let start_key = if self.start_lot.is_some() {
             self.start_room
@@ -423,7 +459,7 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
         let room = match lot {
             Some(lot) => match world.lot_room(lot, candidate.level, candidate, ROOM_KIND)? {
                 0xFFFF => 0,
-                room if (room as i16) < 0 => return Ok(ok),
+                room if (room as i16) < 0 => return Ok(None),
                 room => room,
             },
             None => 0,
@@ -461,6 +497,7 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
                 queries.push(((shared, key), shared, from, to));
             }
         }
+        let mut refusal = None;
         for (key, lot, from, to) in queries {
             let answer = match self.cache.get(&key) {
                 Some(&answer) => answer,
@@ -470,33 +507,45 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
                     answer
                 }
             };
-            ok &= answer == 1 || !self.start_routable;
+            if answer != 1 && self.start_routable {
+                refusal = refusal.or(Some(Refusal::Disconnected {
+                    lot,
+                    from,
+                    to,
+                    locked: answer == -1,
+                }));
+            }
             if answer == -1 {
                 candidate.reason = 1;
             }
         }
-        Ok(ok)
+        Ok(refusal)
     }
 
     /// Check people and footprints at the candidate.
-    fn footprints(&self, candidate: &RoutePoint, lot: Option<u64>) -> Result<bool, Unsupported> {
+    fn footprints(
+        &self,
+        candidate: &RoutePoint,
+        lot: Option<u64>,
+    ) -> Result<Option<Refusal>, Unsupported> {
         let world = self.world;
         if self.request.blocked_by_people
             && world.people_near(candidate, PEOPLE_RADIUS, self.owner)?
         {
-            return Ok(false);
+            return Ok(Some(Refusal::People));
         }
         if !world.routing_host_present()? {
-            return Ok(true);
+            return Ok(None);
         }
         let Some(footprints) =
             world.footprints_near(candidate, FOOTPRINT_RADIUS, self.request.path_type)?
         else {
-            return Ok(true);
+            return Ok(None);
         };
         let sub_paths = self.options.primary(bits::CREATE_SUB_PATHS);
         for footprint in footprints {
-            if world.footprint_id(footprint)? == self.owner {
+            let id = world.footprint_id(footprint)?;
+            if id == self.owner {
                 continue;
             }
             let blocks = match world.footprint_kind(footprint)? {
@@ -516,10 +565,10 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
                 _ => false,
             };
             if blocks {
-                return Ok(false);
+                return Ok(Some(Refusal::Footprint(id)));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// Check roads, bridges and the view from the start.
@@ -529,19 +578,19 @@ impl<W: FilterWorld + ?Sized> Filter<'_, W> {
         let [x, y, z, _] = candidate.position;
         if self.options.primary(bits::DISALLOW_GOALS_ON_ROADS) && world.surface_kind(x, z)? == ROAD
         {
-            return Ok(Verdict::Reject);
+            return Ok(Verdict::Reject(Refusal::Road));
         }
         if self.options.primary(bits::DISALLOW_GOALS_ON_BRIDGES)
             && world.bridge_layer()?
             && world.bridge_at(x, z)?
         {
             if !self.options.primary(bits::ENABLE_WATER_PLANNING) {
-                return Ok(Verdict::Reject);
+                return Ok(Verdict::Reject(Refusal::Bridge));
             }
             let limit = (world.ground_height(x, z)? + 1.0) as f32;
             // `comiss`/`jbe`: unordered heights reject.
             if limit.partial_cmp(&y) != Some(Ordering::Greater) {
-                return Ok(Verdict::Reject);
+                return Ok(Verdict::Reject(Refusal::Bridge));
             }
         }
         // Defer goals hidden from a start inside the radius.

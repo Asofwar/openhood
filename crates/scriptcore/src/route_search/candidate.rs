@@ -113,15 +113,24 @@ impl LotRestriction {
         world: &W,
         point: &RoutePoint,
     ) -> Result<bool, Unsupported> {
+        Ok(self.refusal(world, point)?.is_none())
+    }
+
+    /// The restriction that turns the point down.
+    pub(crate) fn refusal<W: CandidateWorld + ?Sized>(
+        &self,
+        world: &W,
+        point: &RoutePoint,
+    ) -> Result<Option<Refusal>, Unsupported> {
         if !(-4..=12).contains(&point.level) {
-            return Ok(false);
+            return Ok(Some(Refusal::Level));
         }
         if !self.active {
-            return Ok(true);
+            return Ok(None);
         }
         let here = world.lot_at(point.position[0], point.position[2]);
         if here != self.lot {
-            return Ok(false);
+            return Ok(Some(Refusal::Lot(here)));
         }
         match (self.rooms_active, self.lot) {
             // When rooms are listed for a loaded lot, compare the sign-extended
@@ -129,11 +138,40 @@ impl LotRestriction {
             (true, Some(lot)) => {
                 let room = world.lot_room(lot, point.level, point, self.room_kind)?;
                 let room = i32::from(room as i16);
-                Ok(self.rooms.contains(&room))
+                Ok((!self.rooms.contains(&room)).then_some(Refusal::Room(room)))
             }
-            _ => Ok(true),
+            _ => Ok(None),
         }
     }
+}
+
+/// What turned a goal down, for the route trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The level is outside `-4..=12`.
+    Level,
+    /// The goal list names another lot. This one is under the point.
+    Lot(Option<u64>),
+    /// The goal list names other rooms of the lot. The point is in this one.
+    Room(i32),
+    /// The start has another land code.
+    Land,
+    /// Below the ground without a basement or a pool.
+    Underground,
+    /// In a pool that the options do not let the follower leave.
+    Pool,
+    /// The lot's portals do not connect these graph nodes.
+    Disconnected {
+        lot: u64,
+        from: u16,
+        to: u16,
+        locked: bool,
+    },
+    People,
+    /// Inside a footprint of this object.
+    Footprint(u64),
+    Road,
+    Bridge,
 }
 
 /// What the candidate test knows besides the two points.

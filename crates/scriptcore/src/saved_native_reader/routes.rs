@@ -354,8 +354,8 @@ fn run_plan(
     if let (Some(trace), Some(slot)) = (&reader.routes.trace, slot) {
         trace.record(slot, &attempt);
         let _ = writeln!(std::io::stderr(),
-            "ROUTE_CALL entry={entry} handle={handle:08X} slot={slot} status={} unsupported={} stage={}{}",
-            attempt.status(), attempt.outcome.is_err(), attempt.stage, attempt.plan_trace);
+            "ROUTE_CALL entry={entry} handle={handle:08X} slot={slot} status={} unsupported={} stage={} follower={:016X}{}",
+            attempt.status(), attempt.outcome.is_err(), attempt.stage, route.follower(), attempt.plan_trace);
     }
     attempt.outcome
 }
@@ -608,6 +608,8 @@ pub(super) fn summarize(reader: &Reader) {
 #[cfg(test)]
 pub(super) mod direct_test;
 
+#[cfg(test)]
+pub(crate) mod goal_replay;
 #[cfg(test)]
 pub(crate) mod replay;
 #[cfg(test)]
