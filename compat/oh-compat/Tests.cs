@@ -26,6 +26,7 @@ internal static class Tests
         InvokesRedirectedMemberReferences();
         InvokesRedirectedReflection();
         UsesScalarFieldLookupOnlyInReader();
+        ListsSavedFieldsOfEveryBaseClass();
         RestoresUnambiguousInheritedSavedFields();
         ChecksumsNormalizedCil();
         ResolvesCapturedDispatch();
@@ -740,6 +741,101 @@ internal static class Tests
                 il.Emit(OpCodes.Ldfld, readerFields);
                 il.Emit(OpCodes.Call, lookup);
                 il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ret);
+            }
+            fixture.Write(stream);
+            return stream.ToArray();
+        }
+    }
+
+#pragma warning disable 169, 414
+    private class SavedRoot<T>
+    {
+        private T item;
+        private int hidden = 1;
+        protected int shared = 2;
+    }
+
+    private class SavedMiddle : SavedRoot<string>
+    {
+        private int hidden = 3;
+        public int open = 4;
+        public static int common = 5;
+    }
+
+    private sealed class SavedLeaf : SavedMiddle
+    {
+        private int own = 6;
+    }
+
+#pragma warning restore 169, 414
+
+    // The game's writer lists the fields of an object with one GetFields call. Its own
+    // saves hold the fields of the class first, then those of every base, private ones
+    // and hidden names included.
+    private static void ListsSavedFieldsOfEveryBaseClass()
+    {
+        foreach (var site in new[]
+        {
+            new[] { "ScriptCore", "ScriptCore", "PersistedClass", "InitFieldList" },
+            new[] { "SimIFace", "Sims3.SimIFace", "RenameAttribute", "FindFieldByOldName" }
+        })
+        {
+            byte[] image = AssemblyRewriter.Rewrite(CreateFieldListFixture(site));
+            Check(ReferenceEquals(AssemblyRewriter.Rewrite(image), image), "field list redirected only once");
+            var type = System.Reflection.Assembly.Load(image).GetType(site[1] + "." + site[2]);
+            Func<string, Type, string> list = (method, owner) => String.Join(" ", Array.ConvertAll(
+                (System.Reflection.FieldInfo[])type.GetMethod(method).Invoke(null, new object[] { owner }),
+                field => field.DeclaringType.Name + "." + field.Name));
+            Check(list(site[3], typeof(SavedLeaf)) == "SavedLeaf.own SavedMiddle.hidden SavedMiddle.open "
+                + "SavedRoot`1.item SavedRoot`1.hidden SavedRoot`1.shared", "fields of every base in the saved order");
+            var fields = (System.Reflection.FieldInfo[])type.GetMethod(site[3])
+                .Invoke(null, new object[] { typeof(SavedLeaf) });
+            var saved = new SavedLeaf();
+            fields[3].SetValue(saved, "kept");
+            for (int index = 0; index < fields.Length; ++index)
+                if (index != 3)
+                    fields[index].SetValue(saved, 10 + index);
+            var loaded = new SavedLeaf();
+            foreach (var field in fields)
+            {
+                // The reader knows the name alone, so a hidden name has no single owner.
+                if (field.Name == "hidden")
+                    continue;
+                var found = AssemblyRewriter.CompleteInheritedSavedFieldLookup(typeof(SavedLeaf).GetField(field.Name,
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic), typeof(SavedLeaf), field.Name);
+                found.SetValue(loaded, field.GetValue(saved));
+                Check(Equals(field.GetValue(loaded), field.GetValue(saved)), "saved and loaded " + field.Name);
+            }
+            Check(Equals(fields[1].GetValue(saved), 11) && Equals(fields[4].GetValue(saved), 14),
+                "both fields of a hidden name are written");
+            Check(list(site[3], typeof(object)) == "", "a class without fields");
+            Check(!list("Other", typeof(SavedLeaf)).Contains("SavedRoot`1.item"), "other callers keep GetFields");
+        }
+    }
+
+    private static byte[] CreateFieldListFixture(string[] site)
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition(site[0], new Version(1, 0)), site[0], ModuleKind.Dll))
+        using (var stream = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var type = new TypeDefinition(site[1], site[2], TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(type);
+            foreach (string name in new[] { site[3], "Other" })
+            {
+                var method = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static,
+                    module.ImportReference(typeof(System.Reflection.FieldInfo[])));
+                method.Parameters.Add(new ParameterDefinition(module.ImportReference(typeof(Type))));
+                type.Methods.Add(method);
+                var il = method.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldc_I4_S, (sbyte)(System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic));
+                il.Emit(OpCodes.Callvirt, module.ImportReference(typeof(Type).GetMethod("GetFields",
+                    new[] { typeof(System.Reflection.BindingFlags) })));
                 il.Emit(OpCodes.Ret);
             }
             fixture.Write(stream);

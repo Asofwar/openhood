@@ -48,7 +48,7 @@ pub(super) fn from_saved(
                 .entry(key)
                 .or_insert_with(|| {
                     let vfs = crate::resources::player_vfs().ok()?;
-                    let bytes = vfs.read(&vfs.get(&key)?).ok()?;
+                    let bytes = vfs.read(&vfs.find(&key)?).ok()?;
                     Some((
                         speedtree::collision(&bytes, key).ok(),
                         speedtree::bounds(&bytes, key).ok(),
@@ -90,7 +90,7 @@ pub(super) fn imported(
         ..plants.model
     };
     let vfs = crate::resources::player_vfs().ok()?;
-    let bytes = vfs.read(&vfs.get(&key)?).ok()?;
+    let bytes = vfs.read(&vfs.find(&key)?).ok()?;
     let reach = speedtree::collision(&bytes, key)
         .ok()
         .and_then(|shape| bound(&plants.instances, shape));

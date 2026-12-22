@@ -82,6 +82,10 @@ pub(crate) enum ObjectFootprint {
 /// queried, including after the footprint is registered again.
 pub(super) fn bind_lock(reader: &mut super::Reader, guid: u64, created: bool) -> bool {
     let dynamic = reader.dynamic.get(&guid);
+    // The same holds for a saved object whose shape is built in play.
+    if dynamic.is_none() && super::motion::builds_shape(reader, guid) {
+        return true;
+    }
     let Some(routing) = reader.routing.as_mut() else {
         return dynamic.is_some();
     };
@@ -125,6 +129,17 @@ pub(super) fn registered(
     }
 }
 
+/// Hiding flags took the footprint out of the routing world.
+pub(super) fn is_hidden(reader: &super::Reader, guid: u64) -> bool {
+    let shown = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Saved(state)) => state.registered,
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        Some(ObjectFootprint::Created(_, active)) => *active,
+        None | Some(ObjectFootprint::Unavailable) => true,
+    };
+    !shown
+}
+
 /// Whether the object hangs, at any depth, on a Sim or on an object with
 /// Steering. The original keeps such footprints out of the routing world.
 pub(super) fn on_carrier(reader: &super::Reader, guid: u64) -> bool {
@@ -164,7 +179,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
     if enabled {
         // A hidden footprint returns where its object stands now.
         super::motion::place_shapes(reader, guid, anywhere);
-    } else if let Some(pose) = reader.world.world_pose(guid).filter(|_| shaped) {
+    } else if let Some(pose) = reader.world.transform_pose(guid).filter(|_| shaped) {
         reader
             .shape_poses
             .entry(guid)
@@ -220,7 +235,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
             let sim = object.spatial.sim;
             let (selector, _) = catalog_shape(object);
-            let pose = reader.world.world_pose(guid)?;
+            let pose = reader.world.transform_pose(guid)?;
             let polygons = exterior_polygons(state, pose, frames(reader, guid));
             let nav = reader.routing.as_mut()?;
             if nav.owner_removed(guid) {
@@ -323,6 +338,7 @@ pub(super) fn first_shapes(
             level_offset,
             selector,
             options: options | u8::from(marked) << 3,
+            owner_kind: crate::route_search::planner::world_blockers::ShapeOwner::Object,
         }
     };
     Ok(levels.into_iter().map(shape).collect())
@@ -471,6 +487,7 @@ fn with_loaded<R>(
     guid: u64,
     apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
 ) -> Option<R> {
+    let created = reader.dynamic.contains_key(&guid) || super::motion::builds_shape(reader, guid);
     let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
         return None;
     };
@@ -489,9 +506,9 @@ fn with_loaded<R>(
             copies,
             exterior,
             routing: reader.routing.as_mut(),
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             shape_pose: reader.shape_poses.get_mut(&guid),
-            created: reader.dynamic.contains_key(&guid),
+            created,
             revision: &mut reader.query_revision,
             changes: &mut reader.query_changes,
         },
@@ -663,7 +680,8 @@ pub(super) struct ShapeContext<'a> {
     pub(super) pose: Option<NativeWorldPose>,
     /// Where its saved shapes were built and stand, when the owner has moved.
     pub(super) shape_pose: Option<&'a mut super::motion::ShapePose>,
-    /// [`super::motion::recarry`] builds the shape of a created object anew.
+    /// [`super::motion::recarry`] builds the shape anew, as
+    /// [`super::motion::builds_shape`] tells.
     pub(super) created: bool,
     /// Changed flags invalidate answers that read them.
     pub(super) revision: &'a mut u64,

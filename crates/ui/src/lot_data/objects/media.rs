@@ -65,7 +65,7 @@ impl LiveTexture {
         };
         self.revealed.get_or_init(|| {
             let mask = reveal.and_then(|key| {
-                let source = vfs.get(&key)?;
+                let source = vfs.find(&key)?;
                 let data = vfs.read(&source).ok()?;
                 oh_render::preview::prepare_texture(&data, false).ok()
             });

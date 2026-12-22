@@ -92,7 +92,7 @@ enum Asset {
 
 impl Asset {
     fn load(vfs: &Vfs, (device, queue, preview): Gpu<'_>, key: Tgi) -> Result<Self> {
-        if vfs.get(&key).is_none() {
+        if vfs.find(&key).is_none() {
             return Ok(Self::Missing);
         }
         let mut levels = Vec::new();
