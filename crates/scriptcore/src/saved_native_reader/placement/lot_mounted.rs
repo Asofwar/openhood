@@ -4,6 +4,10 @@ use super::{
     depth, level_text,
     lot::{facings, LotSearch, Rooms},
     mounted::{angle_step, draw_facing, material, model_bounds, Request},
+    options::{
+        IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, STAIR_LANDINGS, TEMPORARY,
+        TUNNELS,
+    },
     refuse, PlacementSubject, PlacementTest, Rejected, Step, Unsupported, ALLOW_OFF_LOT, BRIDGES,
     ROUTABLE, SIDEWALKS, STREETS,
 };
@@ -29,7 +33,6 @@ mod tests;
 
 const STAY_IN_ROOM: u32 = 2;
 const CHECK_TILE: u32 = 4;
-const ALTERNATE_AREAS: u32 = 0x40;
 const MATERIAL: u32 = 0x800 | 0x1000 | 0x2_0000;
 // AllowOffLot only exempts an outline from the lot bounds. A Sim octagon at
 // a tile centre stays inside, and an area-free model has no outline.
@@ -37,7 +40,7 @@ const LOT_FLAGS: u32 = STAY_IN_ROOM
     | CHECK_TILE
     | 8
     | ROUTABLE
-    | ALTERNATE_AREAS
+    | TEMPORARY
     | STREETS
     | SIDEWALKS
     | BRIDGES
@@ -45,7 +48,15 @@ const LOT_FLAGS: u32 = STAY_IN_ROOM
     | 0x8_0000
     | MATERIAL
     | depth::OCEAN
-    | depth::CUSTOM;
+    | depth::CUSTOM
+    | IGNORE_DISCOURAGED
+    | STAIR_LANDINGS
+    | IN_SEA
+    | IGNORED;
+/// The lot search passes these bits to none of its checks, so its outline
+/// test behaves as if they were clear. ForceSameDirection and AllowOnSlopes
+/// matter only off the lot.
+const IGNORED: u32 = IN_FRONT_OF_DOORS | TUNNELS | 0x4000 | PLATFORM_WALLS | 0x20_0000;
 type Hit = ([f32; 3], f32);
 
 struct Probe {
@@ -137,22 +148,14 @@ impl Placement {
         if request.flags & depth::POND != 0 {
             return Ok(None);
         }
-        // The alternate area mask affects whole-tile and footprint tests.
-        // An ordinary model with neither test never consults that mask.
         if request.flags & !LOT_FLAGS != 0
-            || (request.flags & ALTERNATE_AREAS != 0 && subject.spatial.sim)
             || request.initial >= 0
             || (options.facings != 0 && options.facings & 255 == 0)
         {
             return refuse("lot_options", || {
                 format!(
-                    "object={:016X} lot={:016X} flags={:#x} initial={} facings={:#x} sim={}",
-                    subject.guid,
-                    lot.id,
-                    request.flags,
-                    request.initial,
-                    options.facings,
-                    subject.spatial.sim
+                    "object={:016X} lot={:016X} flags={:#x} initial={} facings={:#x}",
+                    subject.guid, lot.id, request.flags, request.initial, options.facings
                 )
             });
         }
@@ -344,7 +347,7 @@ impl Placement {
         let lot = Step::LotMissing.named(world.lot(self.lot).ok_or(Unsupported), about)?;
         let routable = request.flags & ROUTABLE != 0;
         // TemporaryPlacement switches the whole-tile test to routing areas.
-        let tile_areas = if request.flags & ALTERNATE_AREAS != 0 {
+        let tile_areas = if request.flags & TEMPORARY != 0 {
             OtherAreas::Routing
         } else {
             OtherAreas::Placement
@@ -466,9 +469,7 @@ impl Placement {
                     lot: self.lot,
                     local: centre,
                     angle,
-                    routable,
-                    off_lot: request.flags & ALLOW_OFF_LOT != 0,
-                    temporary: request.flags & ALTERNATE_AREAS != 0,
+                    options: request.flags & !IGNORED,
                     height: 0.,
                     ignored: &request.lot.ignored,
                 };
@@ -483,13 +484,10 @@ impl Placement {
                     continue;
                 }
                 // The validator gets the unadjusted floor. The returned
-                // position includes the platform offset for plain models.
-                let fountain = || Step::LotFountain.named(lot.deck.fountain(centre, level), about);
-                let lift = if !self.subject.sim_outline && fountain()? {
-                    0.1875
-                } else {
-                    0.
-                };
+                // position includes the platform offset.
+                let platform = lot.deck.fountain(centre, level);
+                let platform = Step::LotFountain.named(platform, about)?;
+                let lift = if platform { 0.1875 } else { 0. };
                 return Ok(Some(Probe {
                     position,
                     angle,

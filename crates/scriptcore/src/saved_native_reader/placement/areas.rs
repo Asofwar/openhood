@@ -8,32 +8,36 @@
 //! section «Собственные области объекта».
 
 use super::{
-    allowance, answered, refuse,
+    allowance, answered,
+    options::{IN_SEA, PLATFORM_WALLS, STAIR_LANDINGS},
+    refuse,
     subject::{inside, model_box},
     trace_rejected, PlacementTest, Refusal, Unsupported,
 };
 use crate::{
+    roof_volumes::outline::Roofs,
     route_search::{
         planner::world_grid::{bounds, overlap},
         world::SavedSearchWorld,
-        world_candidate::OtherAreas,
+        world_candidate::Crossing,
         world_lot::{AreaSector, LotPoint, LotView},
     },
-    saved_native_reader::{
-        footprints::{scripted, tile_sims},
-        sight, sim_shape, Reader,
-    },
+    saved_native_reader::{footprints::scripted, line_of_sight::Shape, sight, sim_shape, Reader},
     special_lot_placement::CatalogPlacement,
 };
-use oh_dbpf::Package;
+use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, objd, types};
+use oh_world::native_objects::{rotate_vector, NativeObjectState};
+use std::cell::RefCell;
 
 /// Surface masks with established sector rules.
-const GROUND: u32 = 0x3;
+pub(super) const GROUND: u32 = 0x3;
 const AIR: u32 = 0x40;
 /// Area surface attributes: inside a room, outside rooms.
 const INSIDE: u32 = 1;
 const OUTSIDE: u32 = 2;
+/// The area takes an uneven floor.
+const UNEVEN: u32 = 4;
 
 /// One enabled placement area in the subject's own frame.
 pub(super) struct OwnArea {
@@ -58,12 +62,18 @@ pub(super) struct OwnAreas {
     pub(super) reach: Option<f32>,
     /// Catalog room flag that exempts the subject from the height check.
     pub(super) clearance_exempt: bool,
+    /// The catalog takes an uneven floor (object flag 17 or 19).
+    pub(super) flat_exempt: bool,
+    /// The catalog also stands on water (object flag 19).
+    pub(super) water: bool,
     /// The subject's Script component allows a managed overlap exception.
     pub(super) scripted: bool,
     /// The editor build restriction is active in an editor mode.
     pub(super) restricted_editor: bool,
     /// The subject carries children in slots.
     pub(super) slotted: bool,
+    /// Roofs of the lot that was tested last.
+    pub(super) roofs: RefCell<Option<(u64, Roofs)>>,
 }
 
 /// Collects the outcome of every check in the original order.
@@ -107,10 +117,12 @@ impl Verdict {
 }
 
 /// Sector rule of one surface mask. `None` is an unestablished case.
+/// `in_sea` is AllowInSea, which accepts every sector of the sea.
 pub(super) fn surface_passes(
     mask: u32,
     level: i32,
     special: bool,
+    in_sea: bool,
     sector: &AreaSector,
 ) -> Option<bool> {
     let pool = matches!(sector.kind, Some(3 | 6));
@@ -122,6 +134,7 @@ pub(super) fn surface_passes(
         && !sector.pool_below
         && !sector.outside_ring;
     match mask {
+        _ if in_sea && sector.sea => Some(true),
         // Sea water on a special lot is also read one level up.
         _ if special && (0..=1).contains(&level) => None,
         GROUND => Some(terrain || floor),
@@ -236,7 +249,7 @@ impl OwnAreas {
             };
             // AllowOffLot skips the bounds test for catalogs without the
             // counter rule (object flag 20, build bits 1, 3, 8 and 30).
-            if !test.off_lot && !answered("area_bounds", inside(lot, &check.shape), about)? {
+            if !test.off_lot() && !answered("area_bounds", inside(lot, &check.shape), about)? {
                 verdict.fail(Some((2, 0)), "area_outside", || check.detail(owner, ""));
                 continue;
             }
@@ -278,7 +291,18 @@ impl OwnAreas {
             })?);
         }
         for (&(tile, side), sector) in check.sectors.iter().zip(&facts) {
-            match surface_passes(area.surface, at, lot.special, sector) {
+            let mut passes =
+                surface_passes(area.surface, at, lot.special, test.has(IN_SEA), sector);
+            if self.water && passes == Some(false) {
+                if sector.pond || sector.sea {
+                    passes = Some(true);
+                } else if sector.pool_here || sector.pool_below {
+                    // The original takes only a sector that lies wholly in
+                    // the pool; the facts name one that it touches.
+                    passes = None;
+                }
+            }
+            match passes {
                 Some(true) => {}
                 Some(false) => {
                     verdict.fail(None, "area_surface", || {
@@ -321,12 +345,24 @@ impl OwnAreas {
                 });
             }
         }
+        if !self.flat_exempt && area.attributes & UNEVEN == 0 {
+            for &(tile, side) in &check.sectors {
+                let flat = answered("area_flat", lot.flat_sector(tile, at, side), || {
+                    detail(&format!("tile={tile:?} sector={side}"))
+                })?;
+                if !flat {
+                    verdict.fail(None, "area_flat", || {
+                        detail(&format!("tile={tile:?} sector={side}"))
+                    });
+                    break;
+                }
+            }
+        }
         // Platform sectors must match the platform under the centre.
-        let [x, z] = test.local;
-        let centre = lot.fountain(LotPoint { x, y: 0., z }, at.wrapping_sub(area.offset));
-        let centre = answered("area_fountain", centre, || detail(""))?;
-        if centre || facts.iter().any(|sector| sector.sector_kind == Some(5)) {
-            verdict.unknown("area_platform", || detail(&format!("centre={centre}")));
+        let level = at.wrapping_sub(area.offset);
+        let platform = test.on_one_platform(lot, level, &check.sectors);
+        if !answered("area_platform", platform, || detail(""))? {
+            verdict.fail(None, "area_platform", || detail(""));
         }
         Ok(())
     }
@@ -350,9 +386,14 @@ impl OwnAreas {
         let shape = check.shape.as_slice();
         let detail = |what: &str| check.detail(self.owner, what);
         let hit = area.intersection;
-        match world.area_wall_hits(test.lot, shape, at) {
-            Ok(0) => {}
-            Ok(n) => verdict.unknown("area_wall", || detail(&format!("segments={n}"))),
+        match world.area_wall(test.lot, shape, at) {
+            Ok(Crossing::Clear) => {}
+            Ok(Crossing::Blocked(edge)) => {
+                verdict.fail(None, "area_wall", || detail(&format!("segment={edge}")))
+            }
+            Ok(Crossing::Unread(edge)) => {
+                verdict.unknown("area_wall", || detail(&format!("segment={edge} unread")))
+            }
             Err(Unsupported) => verdict.unknown("area_wall", || detail("graph")),
         }
         if hit & 4 == 0 {
@@ -381,9 +422,19 @@ impl OwnAreas {
                         Some(reach) => {
                             let region = stair_region(shape, test.local, reach).ok_or(Unsupported);
                             let region = answered("area_stairs_region", region, || detail(""))?;
-                            if let Some(flight) =
-                                flights.iter().find(|&&flight| flight_near(flight, region))
-                            {
+                            // Without a model box only the flight's own test
+                            // is left. It reads the flight's storeys, and
+                            // the option takes its landings away.
+                            let level = at.wrapping_sub(area.offset);
+                            let landing = if self.boxless() && test.has(STAIR_LANDINGS) {
+                                0.
+                            } else {
+                                LANDING
+                            };
+                            if let Some(flight) = flights.iter().find(|flight| {
+                                (!self.boxless() || flight.spans(level))
+                                    && flight_near(flight.limits, region, landing)
+                            }) {
                                 verdict.unknown("area_stairs", || {
                                     detail(&format!("flight={flight:?}"))
                                 });
@@ -394,12 +445,10 @@ impl OwnAreas {
                 None => verdict.unknown("area_stairs", || detail("model bounds")),
             }
         }
-        if test.routable {
-            match world.placement_shape_clear(test.lot, at, self.owner, shape) {
-                Ok(true) => {}
-                Ok(false) => verdict.fail(Some((0xe8, 0)), "area_route", || detail("")),
-                Err(Unsupported) => verdict.unknown("area_route", || detail("unread")),
-            }
+        match test.route_clear(world, at, self.owner, shape) {
+            Ok(true) => {}
+            Ok(false) => verdict.fail(Some((0xe8, 0)), "area_route", || detail("")),
+            Err(Unsupported) => verdict.unknown("area_route", || detail("unread")),
         }
         if area.surface & 0x24 == 0 {
             for &(tile, _) in &check.sectors {
@@ -416,6 +465,33 @@ impl OwnAreas {
         Ok(())
     }
 
+    /// The empty box of a model without geometry adds nothing to the areas.
+    fn boxless(&self) -> bool {
+        self.reach == Some(f32::NEG_INFINITY)
+    }
+
+    /// Whether a roof piece of the subject's storey or of the one below,
+    /// eaves included, lies over the point.
+    fn roofed(&self, check: &AreaTest, point: [f32; 2], level: i32) -> Result<bool, Unsupported> {
+        let mut cache = self.roofs.borrow_mut();
+        let id = check.test.lot;
+        let package = check.world.package();
+        let roofs = match &mut *cache {
+            Some((lot, roofs)) if *lot == id => roofs,
+            cache => {
+                let size = check.lot.dimensions().map(|v| v as u32);
+                let roofs = Roofs::read(package, id, size).map_err(|_| Unsupported)?;
+                &mut cache.insert((id, roofs)).1
+            }
+        };
+        let mut over = |at| {
+            roofs
+                .covers(package, point, at, true)
+                .map_err(|_| Unsupported)
+        };
+        Ok(over(level)? || over(level - 1)?)
+    }
+
     /// Free height over the four corners of the area's box at the
     /// subject's level. A roof item over a corner fails only when its top
     /// lies 0.1 m inside the model's height range, so a model lower than
@@ -428,12 +504,7 @@ impl OwnAreas {
         };
         let [low, high] = [bottom, top].map(|y| check.test.height + y);
         // Rounding of the floor sum is kept off the boundary.
-        if high - low >= 0.2 - 1e-4 {
-            verdict.unknown("area_clearance", || {
-                detail(&format!("roof range={low}..{high}"))
-            });
-            return Ok(());
-        }
+        let below_roofs = high - low >= 0.2 - 1e-4;
         let lot = check.lot;
         let level = check.at.wrapping_sub(check.area.offset);
         let limits = bounds(&check.shape).ok_or(Unsupported);
@@ -446,8 +517,29 @@ impl OwnAreas {
             [right, bottom_z],
             [right, top_z],
         ] {
+            if below_roofs {
+                let roofed = self.roofed(check, [x, z], level);
+                if answered("area_clearance_roofs", roofed, || {
+                    detail(&format!("corner=[{x}, {z}]"))
+                })? {
+                    verdict.unknown("area_clearance", || {
+                        detail(&format!("roof corner=[{x}, {z}] range={low}..{high}"))
+                    });
+                    break;
+                }
+            }
             let point = LotPoint { x, y: 0., z };
             let tile = [x.floor() as i32, z.floor() as i32];
+            let mut low_ceiling = false;
+            if level != 0 && lot.contains(point) {
+                for side in 0..4 {
+                    let kind = lot.deck.sector_material(tile, level, 1 << side, false);
+                    let kind = answered("area_clearance_deck", kind, || {
+                        detail(&format!("tile={tile:?} sector={side}"))
+                    })?;
+                    low_ceiling |= kind == Some(4);
+                }
+            }
             let kind = answered(
                 "area_clearance_deck",
                 lot.foundation_kind(tile, level),
@@ -457,6 +549,7 @@ impl OwnAreas {
                 level,
                 highest,
                 pool: matches!(kind, Some(3 | 6)),
+                low_ceiling,
                 inside: lot.contains(point),
             };
             let clear = corner_clearance(&corner, high, |at| lot.floor_at(point, at, false));
@@ -491,15 +584,21 @@ impl OwnAreas {
         } = *check;
         let shape = check.shape.as_slice();
         let detail = |what: &str| check.detail(self.owner, what);
-        let others = if test.temporary {
-            OtherAreas::Temporary
-        } else {
-            OtherAreas::Placement
+        // HandToolAllowIntersection decides in managed code, asked for the
+        // object's own pose after the lock is released. An allowance clears
+        // the whole object.
+        let level = at.wrapping_sub(check.area.offset);
+        let ask = |id| -> Result<Option<bool>, Unsupported> {
+            let matrix = lot.pose_matrix(test.local, test.angle, level);
+            let matrix = answered("area_object_pose", matrix, || detail(""))?;
+            Ok(allowance::answer(self.owner, id, matrix))
         };
-        match world.area_placement_hits(test.lot, shape, at, others, ignore) {
+        match world.area_placement_hits(test.lot, shape, at, test.others(), test.skip(), ignore) {
             Ok(hits) => {
                 for id in hits {
-                    let other = answered("area_object_state", other_object(reader, id), || {
+                    let helper = test.has(PLATFORM_WALLS);
+                    let other = other_object(reader, id, self.boxless(), helper);
+                    let other = answered("area_object_state", other, || {
                         detail(&format!("other={id:016X}"))
                     })?;
                     match other {
@@ -508,23 +607,15 @@ impl OwnAreas {
                             .unknown("area_object", || detail(&format!("other={id:016X} {why}"))),
                         // A decided answer needs no exception.
                         Other::Overlap if verdict.fail.is_some() => {}
-                        Other::Overlap if self.scripted && scripted(reader, id) => {
-                            // HandToolAllowIntersection decides in managed code,
-                            // asked for the object's own pose after the lock is
-                            // released. An allowance clears the whole object.
-                            let level = at.wrapping_sub(check.area.offset);
-                            let matrix = lot.pose_matrix(test.local, test.angle, level);
-                            let matrix = answered("area_object_pose", matrix, || detail(""))?;
-                            match allowance::answer(self.owner, id, matrix) {
-                                Some(true) => {}
-                                Some(false) => verdict.fail(None, "area_object", || {
-                                    detail(&format!("other={id:016X} script"))
-                                }),
-                                None => verdict.unknown("area_object", || {
-                                    detail(&format!("other={id:016X} script"))
-                                }),
-                            }
-                        }
+                        Other::Overlap if self.scripted && scripted(reader, id) => match ask(id)? {
+                            Some(true) => {}
+                            Some(false) => verdict.fail(None, "area_object", || {
+                                detail(&format!("other={id:016X} script"))
+                            }),
+                            None => verdict.unknown("area_object", || {
+                                detail(&format!("other={id:016X} script"))
+                            }),
+                        },
                         Other::Overlap => verdict
                             .fail(None, "area_object", || detail(&format!("other={id:016X}"))),
                     }
@@ -532,51 +623,97 @@ impl OwnAreas {
             }
             Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
         }
-        let mut sims = Vec::new();
-        let limits = bounds(shape).ok_or(Unsupported);
-        let limits = answered("area_sim_bounds", limits, || detail(""))?;
-        match tile_sims(reader, lot, at, limits, &mut sims) {
-            Ok(()) => {
-                if let Some(&id) = sims.iter().find(|&&id| !ignore(id)) {
-                    verdict.unknown("area_sim", || detail(&format!("sim={id:016X}")));
-                }
-            }
-            Err(Unsupported) => verdict.unknown("area_sim", || detail("bodies")),
-        }
-        // The world index adds Sim bodies near the area's tiles on the lot.
-        // Each one is tested like any other Sim, which is not analysed.
+        // Sims come from the tiles under the area and from the world index
+        // around them. Both reach any body that overlaps the area.
         let disc = sim_disc(shape, lot.dimensions()).ok_or(Unsupported);
         let [x, z, radius] = answered("area_sim_disc", disc, || detail(""))?;
-        let centre = lot.world_xz([x, z]);
-        let near = reader.world.iter().find(|object| {
-            object.spatial.sim
-                && !ignore(object.guid)
-                && sim_reaches(reader, object.guid, centre, radius) != Some(false)
-        });
-        if let Some(object) = near {
-            verdict.unknown("area_world_objects", || {
-                detail(&format!("sim={:016X}", object.guid))
-            });
+        let floor = lot.floor_at(LotPoint { x, y: 0., z }, at, false);
+        let floor = answered("area_sim_floor", floor, || detail(""))?;
+        let [wx, wz] = lot.world_xz([x, z]);
+        for object in reader.world.iter() {
+            let id = object.guid;
+            if !object.spatial.sim || ignore(id) {
+                continue;
+            }
+            match sim_overlap(reader, lot, id, ([wx, floor, wz], radius), at, shape) {
+                Some(false) => {}
+                // A decided answer needs no exception.
+                _ if verdict.fail.is_some() => break,
+                None => verdict.unknown("area_sim", || detail(&format!("sim={id:016X} body"))),
+                Some(true) => match ask(id)? {
+                    Some(true) => {}
+                    Some(false) => {
+                        verdict.fail(None, "area_sim", || detail(&format!("sim={id:016X}")))
+                    }
+                    None => {
+                        verdict.unknown("area_sim", || detail(&format!("sim={id:016X} script")))
+                    }
+                },
+            }
         }
         Ok(())
     }
 }
 
-/// Whether a Sim's body can be found by the area's Sim query around the
-/// world `centre` with `radius`. The query admits a body whose centre or
-/// foot point lies within the radius plus its bounding radius. The vertical
-/// distance and the visibility flag are left out, so `Some(false)` is only
-/// given for a body that no query height or state can reach. A body without
-/// an exact pose is `None`.
-fn sim_reaches(reader: &Reader, guid: u64, [x, z]: [f32; 2], radius: f32) -> Option<bool> {
+/// Whether a Sim on the area's level stands on the area. The original draws
+/// a human body as an octagon and any other as the rectangle of its box.
+/// `None` is a body without an exact upright pose, or one over the area
+/// that the original's Sim query, a sphere around `centre`, may still miss.
+fn sim_overlap(
+    reader: &Reader,
+    lot: &LotView,
+    guid: u64,
+    (centre, radius): ([f32; 3], f32),
+    level: i32,
+    area: &[[f32; 2]],
+) -> Option<bool> {
     let shape = sim_shape(reader, guid)?;
     let (body, exact) = sight::sim_record(reader, guid, shape)?;
     if !exact {
         return None;
     }
-    let [dx, dz] = [body.center[0] - x, body.center[2] - z];
+    let [dx, dy, dz]: [f32; 3] = std::array::from_fn(|i| body.center[i] - centre[i]);
+    let reach = radius + body.bound_squared.sqrt();
     // A tolerance for the rounding of the squared sums of the original.
-    Some((dx * dx + dz * dz).sqrt() <= radius + body.bound_squared.sqrt() + 1e-3)
+    let flat = (dx * dx + dz * dz).sqrt();
+    if flat > reach + 1e-3 {
+        return Some(false);
+    }
+    let state = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let position = reader
+        .world
+        .saved_world_transform(guid)
+        .or_else(|| state.world_transform())?
+        .position;
+    if lot.nearest_level(lot.local(position), false).ok()? != level {
+        return Some(false);
+    }
+    let [x, _, z, _] = body.rotation;
+    if x.abs() > 1e-3 || z.abs() > 1e-3 {
+        return None;
+    }
+    let corners: Vec<[f32; 2]> = match body.shape {
+        Shape::Capsule { radius, .. } => (0..8)
+            .map(|i| {
+                let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                [radius * cos, radius * sin]
+            })
+            .collect(),
+        Shape::Box { half: [x, _, z] } => vec![[-x, -z], [x, -z], [x, z], [-x, z]],
+    };
+    let corners: Vec<[f32; 2]> = corners
+        .into_iter()
+        .map(|[x, z]| {
+            let [x, _, z] = rotate_vector(body.rotation, [x, 0., z]);
+            let local = lot.local([body.center[0] + x, position[1], body.center[2] + z]);
+            [local.x, local.z]
+        })
+        .collect();
+    if !overlap(&corners, bounds(&corners)?, area, bounds(area)?) {
+        return Some(false);
+    }
+    let near = (flat * flat + dy * dy).sqrt() <= reach - 1e-3;
+    (near && state.spatial.query_visible).then_some(true)
 }
 
 /// Centre `[x, z]` and radius of the original's Sim query for an area:
@@ -599,9 +736,22 @@ enum Other {
     Overlap,
 }
 
-/// The per-object filters of the original for a subject with object flag 17
-/// alone and no build categories or wall placement.
-fn other_object(reader: &Reader, id: u64) -> Result<Other, Unsupported> {
+/// The OBJD named `PlatformHelper`, the object that stands for a platform.
+const PLATFORM_HELPER: Tgi = Tgi {
+    type_id: types::OBJD,
+    group: 0,
+    instance: 0x6805_b624_1b76_5eb0,
+};
+
+/// The per-object filters of the original for a subject without object flags
+/// other than 17, build categories or wall placement. `boxless` is a subject
+/// whose model box is empty: it is never apart from another object in height.
+fn other_object(
+    reader: &Reader,
+    id: u64,
+    boxless: bool,
+    skip_helper: bool,
+) -> Result<Other, Unsupported> {
     let state = reader
         .world
         .handle_for_guid(id)
@@ -614,16 +764,22 @@ fn other_object(reader: &Reader, id: u64) -> Result<Other, Unsupported> {
     let Some(key) = state.catalog.filter(|key| key.type_id == types::OBJD) else {
         return Ok(Other::Skip);
     };
-    let Some(catalog) = crate::object_factory::saved_or_catalog(key)
-        .ok()
-        .flatten()
-        .and_then(|data| objd::routing(&data).ok())
-    else {
+    if skip_helper && key == PLATFORM_HELPER {
+        return Ok(Other::Skip);
+    }
+    let Some(data) = crate::object_factory::saved_or_catalog(key).ok().flatten() else {
         return Ok(Other::Unknown("catalog"));
     };
-    // The slot rule reads a catalog word and slot flags that are not mapped.
+    let Ok(catalog) = objd::routing(&data) else {
+        return Ok(Other::Unknown("catalog"));
+    };
+    // An object in a slot counts only when the slot or its catalog says so.
     if state.transform.and_then(|t| t.parent).is_some() {
-        return Ok(Other::Unknown("slot"));
+        match slot_child_counts(reader, state, &data) {
+            Some(true) => {}
+            Some(false) => return Ok(Other::Skip),
+            None => return Ok(Other::Unknown("slot")),
+        }
     }
     let categories = CatalogPlacement {
         object_flags: catalog.object_flags,
@@ -643,7 +799,7 @@ fn other_object(reader: &Reader, id: u64) -> Result<Other, Unsupported> {
         }
     }
     // The vertical separation exception is only partly analysed.
-    if catalog.object_flags & 0x400 != 0 || catalog.wall_placement & 0x403f != 0 {
+    if !boxless && (catalog.object_flags & 0x400 != 0 || catalog.wall_placement & 0x403f != 0) {
         return Ok(Other::Unknown("vertical"));
     }
     Ok(match model_box(reader, state) {
@@ -651,6 +807,41 @@ fn other_object(reader: &Reader, id: u64) -> Result<Other, Unsupported> {
         None => Other::Unknown("model bounds"),
         Some(true) => Other::Overlap,
     })
+}
+
+/// Whether an object in a slot takes part in the overlap check: its catalog
+/// or its slot says so. A parent without this slot, as a bone, never does.
+fn slot_child_counts(reader: &Reader, child: &NativeObjectState, objd: &[u8]) -> Option<bool> {
+    if objd::slot_placement_flags(objd).ok()? & 0x800_0000 != 0 {
+        return Some(true);
+    }
+    let parent = child.transform?.parent?;
+    let holder = reader
+        .world
+        .get(reader.world.handle_for_guid(parent.guid)?)?;
+    let Some(key) = holder.slot_resource else {
+        return Some(false);
+    };
+    let table = crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?));
+    let flags = table
+        .ok()?
+        .named_slot(parent.slot_hash)
+        .and_then(|slot| slot.flags);
+    Some(flags.is_some_and(|flags| flags & 0x0c00_1a00 != 0))
+}
+
+/// Whether the overlap check passes over this object because it is in a slot.
+pub(crate) fn idle_in_slot(reader: &Reader, id: u64) -> Option<bool> {
+    let world = &reader.world;
+    let state = world.get(world.handle_for_guid(id)?)?;
+    if state.transform.and_then(|t| t.parent).is_none() {
+        return Some(false);
+    }
+    let Some(key) = state.catalog.filter(|key| key.type_id == types::OBJD) else {
+        return Some(true);
+    };
+    let data = crate::object_factory::saved_or_catalog(key).ok()??;
+    Some(!slot_child_counts(reader, state, &data)?)
 }
 
 /// What the lot says under one corner for the height check.
@@ -661,16 +852,18 @@ struct Corner {
     highest: i32,
     /// The tile under the corner has a pool foundation (kind 3 or 6).
     pool: bool,
+    /// A sector of the tile has the low foundation (kind 4) on this level.
+    low_ceiling: bool,
     /// The corner lies on the lot.
     inside: bool,
 }
 
 /// The original's free-height test at one corner of an area's box, outside
 /// any roof: `high` is the subject's height above its floor plus the top of
-/// its model box, `floor` the floor height of a level. Every failure of
-/// the original needs the sector kind or the floor-above query, which are
-/// not mapped to saved data, so `false` means only that the corner is not
-/// answered.
+/// its model box, `floor` the floor height of a level. A failure of the
+/// original depends on the one sector under the corner or on the floor
+/// above, which are not read here, so `false` means only that the corner is
+/// not answered.
 fn corner_clearance(
     corner: &Corner,
     high: f32,
@@ -681,8 +874,8 @@ fn corner_clearance(
     }
     let level = corner.level;
     if level != 0 && high < 3. {
-        // A low model passes before the sector kind is read.
-        return Ok(high < 1.125);
+        // Only a sector of kind 4 limits the height.
+        return Ok(!corner.low_ceiling || high < 1.125);
     }
     let storeys = match level {
         0.. => (f64::from(high * (1. / 3.)).ceil() as i32).clamp(1, 3),
@@ -707,10 +900,23 @@ fn corner_clearance(
     Ok(true)
 }
 
-/// The lot-local box `[left, top, right, bottom]` between the two saved
-/// ends of every modular stair flight. The original tests the area against
+/// The lot-local box of a stair flight and the storeys at its two ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Flight {
+    /// `[left, top, right, bottom]`.
+    limits: [f32; 4],
+    levels: [i32; 2],
+}
+
+impl Flight {
+    fn spans(&self, level: i32) -> bool {
+        (self.levels[0]..=self.levels[1]).contains(&level)
+    }
+}
+
+/// The box between the two saved ends of every modular stair flight. The original tests the area against
 /// the lot's flight table, which this resource saves.
-fn stair_flights(package: &Package, lot: u64) -> Result<Vec<[f32; 4]>, Unsupported> {
+fn stair_flights(package: &Package, lot: u64) -> Result<Vec<Flight>, Unsupported> {
     let key = oh_dbpf::Tgi {
         type_id: lot::MODULAR_STAIRS_TYPE,
         group: 0,
@@ -725,21 +931,26 @@ fn stair_flights(package: &Package, lot: u64) -> Result<Vec<[f32; 4]>, Unsupport
         .iter()
         .map(|flight| {
             let [a, b] = [flight.from, flight.to];
-            [a.x.min(b.x), a.z.min(b.z), a.x.max(b.x), a.z.max(b.z)]
+            Flight {
+                limits: [a.x.min(b.x), a.z.min(b.z), a.x.max(b.x), a.z.max(b.z)],
+                levels: [a.level.min(b.level), a.level.max(b.level)],
+            }
         })
         .collect())
 }
 
+/// How far a stair landing reaches past the end of its flight.
+const LANDING: f32 = 1.;
+
 /// Every stair test of the original starts from the flight's box or from
-/// a landing that reaches one metre past it, so a flight whose box grown by
-/// one metre misses `region` cannot fail the area.
-fn flight_near(flight: [f32; 4], region: [f32; 4]) -> bool {
-    const LANDING: f32 = 1.;
+/// a landing past it, so a flight whose box grown by `landing` misses
+/// `region` cannot fail the area.
+fn flight_near(flight: [f32; 4], region: [f32; 4], landing: f32) -> bool {
     let [left, top, right, bottom] = flight;
-    region[0] <= right + LANDING
-        && left - LANDING <= region[2]
-        && region[1] <= bottom + LANDING
-        && top - LANDING <= region[3]
+    region[0] <= right + landing
+        && left - landing <= region[2]
+        && region[1] <= bottom + landing
+        && top - landing <= region[3]
 }
 
 /// The box that holds both the area and the object's own box, which the
@@ -768,7 +979,7 @@ mod tests {
     #[test]
     fn ground_areas_accept_bare_dry_terrain_or_a_painted_floor() {
         let dry = sector();
-        assert_eq!(surface_passes(GROUND, 0, false, &dry), Some(true));
+        assert_eq!(surface_passes(GROUND, 0, false, false, &dry), Some(true));
         for wet in [
             AreaSector { pond: true, ..dry },
             AreaSector { sea: true, ..dry },
@@ -781,21 +992,29 @@ mod tests {
                 ..dry
             },
         ] {
-            assert_eq!(surface_passes(GROUND, 0, false, &wet), Some(false));
+            assert_eq!(surface_passes(GROUND, 0, false, false, &wet), Some(false));
         }
         let painted = AreaSector {
             finish: 3,
             sea: true,
             ..dry
         };
-        assert_eq!(surface_passes(GROUND, 0, false, &painted), Some(true));
+        assert_eq!(
+            surface_passes(GROUND, 0, false, false, &painted),
+            Some(true)
+        );
         let pool = AreaSector {
             kind: Some(3),
             ..painted
         };
-        assert_eq!(surface_passes(GROUND, 0, false, &pool), Some(false));
-        assert_eq!(surface_passes(GROUND, 1, false, &dry), Some(false));
-        assert_eq!(surface_passes(GROUND, 0, true, &dry), None);
+        assert_eq!(surface_passes(GROUND, 0, false, false, &pool), Some(false));
+        assert_eq!(surface_passes(GROUND, 1, false, false, &dry), Some(false));
+        assert_eq!(surface_passes(GROUND, 0, true, false, &dry), None);
+        // AllowInSea takes every sector of the sea and nothing else.
+        let sea = AreaSector { sea: true, ..dry };
+        assert_eq!(surface_passes(GROUND, 0, false, true, &sea), Some(true));
+        let pond = AreaSector { pond: true, ..dry };
+        assert_eq!(surface_passes(GROUND, 0, false, true, &pond), Some(false));
     }
 
     #[test]
@@ -805,6 +1024,7 @@ mod tests {
             level,
             highest,
             pool: false,
+            low_ceiling: false,
             inside: true,
         };
         // Ground floor with a storey above: the storey is three metres up.
@@ -814,9 +1034,14 @@ mod tests {
         assert_eq!(corner_clearance(&at(0, 2), 3.5, floors), Ok(false));
         // Nothing above the top storey.
         assert_eq!(corner_clearance(&at(2, 2), 5., floors), Ok(true));
-        // An upper storey below 1.125 m passes without the sector kind.
-        assert_eq!(corner_clearance(&at(1, 2), 1., floors), Ok(true));
-        assert_eq!(corner_clearance(&at(1, 2), 2., floors), Ok(false));
+        // An upper storey stops a model only under the low foundation.
+        let low = Corner {
+            low_ceiling: true,
+            ..at(1, 2)
+        };
+        assert_eq!(corner_clearance(&at(1, 2), 2., floors), Ok(true));
+        assert_eq!(corner_clearance(&low, 1., floors), Ok(true));
+        assert_eq!(corner_clearance(&low, 2., floors), Ok(false));
         // A pool tile or a corner off the lot passes at once.
         let pool = Corner {
             pool: true,
@@ -881,7 +1106,10 @@ mod tests {
         flight.extend(0u32.to_le_bytes());
         assert_eq!(
             stair_flights(&package(Some(flight)), 0x49),
-            Ok(vec![[14., 32., 14.25, 34.]])
+            Ok(vec![Flight {
+                limits: [14., 32., 14.25, 34.],
+                levels: [0, 1],
+            }])
         );
         assert_eq!(
             stair_flights(&package(Some(words(&[9]))), 0x49),
@@ -907,11 +1135,14 @@ mod tests {
     fn a_flight_meets_only_a_box_within_one_metre() {
         let flight = [14., 32., 14.25, 34.];
         // A landing reaches one metre past an end of the flight.
-        assert!(flight_near(flight, [15., 30., 16., 31.]));
-        assert!(flight_near(flight, [15.25, 35., 16., 36.]));
-        assert!(!flight_near(flight, [15.3, 30., 16., 36.]));
-        assert!(!flight_near(flight, [10., 20., 20., 30.9]));
-        assert!(flight_near(flight, [10., 20., 20., 40.]));
+        assert!(flight_near(flight, [15., 30., 16., 31.], LANDING));
+        assert!(flight_near(flight, [15.25, 35., 16., 36.], LANDING));
+        assert!(!flight_near(flight, [15.3, 30., 16., 36.], LANDING));
+        assert!(!flight_near(flight, [10., 20., 20., 30.9], LANDING));
+        // Without the landings only the flight itself counts.
+        assert!(!flight_near(flight, [15., 30., 16., 34.], 0.));
+        assert!(flight_near(flight, [14.2, 30., 16., 34.], 0.));
+        assert!(flight_near(flight, [10., 20., 20., 40.], LANDING));
     }
 
     #[test]
@@ -936,31 +1167,31 @@ mod tests {
     #[test]
     fn air_areas_need_open_space_on_every_storey() {
         let open = sector();
-        assert_eq!(surface_passes(AIR, 1, false, &open), Some(true));
+        assert_eq!(surface_passes(AIR, 1, false, false, &open), Some(true));
         let floor = AreaSector { finish: 1, ..open };
-        assert_eq!(surface_passes(AIR, 2, false, &floor), Some(false));
+        assert_eq!(surface_passes(AIR, 2, false, false, &floor), Some(false));
         let pool = AreaSector {
             kind: Some(6),
             pool_here: true,
             ..open
         };
-        assert_eq!(surface_passes(AIR, 1, false, &pool), Some(false));
+        assert_eq!(surface_passes(AIR, 1, false, false, &pool), Some(false));
         // Bare terrain or water takes the air of the ground floor. Below it
         // earth carries neither floor nor terrain. The sea always passes.
-        assert_eq!(surface_passes(AIR, 0, false, &open), Some(false));
+        assert_eq!(surface_passes(AIR, 0, false, false, &open), Some(false));
         let over_pool = AreaSector {
             pool_below: true,
             ..open
         };
-        assert_eq!(surface_passes(AIR, 0, false, &over_pool), Some(true));
+        assert_eq!(surface_passes(AIR, 0, false, false, &over_pool), Some(true));
         let pond = AreaSector { pond: true, ..open };
-        assert_eq!(surface_passes(AIR, 0, false, &pond), Some(false));
+        assert_eq!(surface_passes(AIR, 0, false, false, &pond), Some(false));
         let sea = AreaSector { sea: true, ..pond };
-        assert_eq!(surface_passes(AIR, 0, false, &sea), Some(true));
-        assert_eq!(surface_passes(AIR, -1, false, &open), Some(true));
-        assert_eq!(surface_passes(AIR, -1, false, &floor), Some(false));
-        assert_eq!(surface_passes(AIR, 1, true, &open), None);
-        assert_eq!(surface_passes(0x8, 1, false, &open), None);
+        assert_eq!(surface_passes(AIR, 0, false, false, &sea), Some(true));
+        assert_eq!(surface_passes(AIR, -1, false, false, &open), Some(true));
+        assert_eq!(surface_passes(AIR, -1, false, false, &floor), Some(false));
+        assert_eq!(surface_passes(AIR, 1, true, false, &open), None);
+        assert_eq!(surface_passes(0x8, 1, false, false, &open), None);
     }
 
     #[test]
@@ -1032,7 +1263,7 @@ mod tests {
                 let (mut fails, mut unknown, mut rooms) = (0, 0, true);
                 for &(tile, side) in &sectors {
                     let facts = lot.area_sector(tile, at, side, world.sea_height()).unwrap();
-                    match surface_passes(mask, at, lot.special, &facts) {
+                    match surface_passes(mask, at, lot.special, false, &facts) {
                         Some(true) => {}
                         Some(false) => fails += 1,
                         None => unknown += 1,
@@ -1040,7 +1271,7 @@ mod tests {
                     rooms &=
                         room_passes(OUTSIDE, world.sector_room(HOME, tile, at, side, 0).unwrap());
                 }
-                let walls = world.area_wall_hits(HOME, &shape, at);
+                let walls = world.area_wall(HOME, &shape, at);
                 row += &format!(
                      " {name:08X}:sectors={} surface_fail={fails} surface_unknown={unknown} rooms={rooms} walls={walls:?}",
                     sectors.len()

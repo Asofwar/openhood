@@ -5,7 +5,7 @@ use super::{
     ground_height, map_tag,
     offscreen_road::{blocking_follower, slope, unbounded_follower},
     placement::{
-        allowance, refuse, trace, PlacementSubject, PlacementTest, Refusal, ALLOW_OFF_LOT, ROUTABLE,
+        allowance, refuse, trace, PlacementSubject, PlacementTest, Refusal, ALLOW_OFF_LOT,
     },
     Reader, READERS,
 };
@@ -25,13 +25,10 @@ use std::ffi::c_void;
 pub(crate) mod errors;
 
 const ENTRY: &str = "World_TestObjectPlacementPQI";
-/// TemporaryPlacement: other objects are tested with their routing areas.
-const TEMPORARY: u32 = 0x40;
 /// Bound on repeated runs when managed code keeps changing the questions.
 const ASK_ROUNDS: usize = 4;
 const SKIP_SLOPE: u32 = 0x20_0000;
 const CHECK_POND: u32 = 0x40_0000;
-const LOT_CONSTRAINTS: u32 = 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x10_0000 | 0x200_0000;
 
 /// The supplied quaternion turns +Z. The game levels that direction before
 /// comparing it with +Z, then subtracts the lot heading from the signed turn.
@@ -104,14 +101,6 @@ fn refusal(
         .lot_containing(x, z)?
         .filter(|_| object.location.is_some())
     {
-        if options & LOT_CONSTRAINTS != 0 {
-            return refuse("pqi_lot_options", || {
-                format!(
-                    "object={:016X} lot={:016X} flags={options:#x}",
-                    object.guid, lot.id
-                )
-            });
-        }
         let point = lot.local(pose.position);
         let level = lot.nearest_level(point, false)?;
         let (frame, _) =
@@ -120,9 +109,7 @@ fn refusal(
             lot: lot.id,
             local: [point.x, point.z],
             angle: local_angle(pose.rotation, frame.heading),
-            routable: options & ROUTABLE != 0,
-            off_lot: options & ALLOW_OFF_LOT != 0,
-            temporary: options & TEMPORARY != 0,
+            options,
             height: pose.position[1] - lot.floor_at(point, level, false)?,
             ignored,
         };

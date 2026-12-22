@@ -275,7 +275,7 @@ impl Pair<'_> {
         };
         for delta in s.placement_levels(5) {
             let level = self.base.wrapping_add(i32::from(delta));
-            for (points, mask) in s.placement_outlines(i32::from(delta), 5) {
+            for (points, mask, _) in s.placement_outlines(i32::from(delta), 5) {
                 for points in instances(self.r, id, points) {
                     let polygon = world.hypothetical_outline(
                         id,
@@ -340,16 +340,14 @@ pub(in crate::saved_native_reader) fn clear_at(
             lot: id,
             local: [point.x, point.z],
             angle: x.atan2(z) - frame.heading,
-            routable: false,
-            off_lot: false,
-            temporary: false,
+            options: 0,
             height: 0.,
             ignored: &[],
         };
         let mut hits = Vec::new();
         for delta in areas.placement_levels(5) {
             let level = base.checked_add(i32::from(delta)).ok_or(Unsupported)?;
-            for (points, mask) in areas.placement_outlines(i32::from(delta), 5) {
+            for (points, mask, _) in areas.placement_outlines(i32::from(delta), 5) {
                 for instance in instances(r, first, points) {
                     let polygon = world.hypothetical_outline(
                         first,
@@ -466,9 +464,7 @@ fn inspect(first: u64, second: u64, m: [f32; 16]) -> Option<Decision> {
             lot: id,
             local: [position.x, position.z],
             angle: m[8].atan2(m[10]) - frame.heading,
-            routable: false,
-            off_lot: false,
-            temporary: false,
+            options: 0,
             height: 0.,
             ignored: &[],
         };

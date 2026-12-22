@@ -20,7 +20,9 @@ mod footprints;
 pub(super) mod map;
 mod placement;
 #[cfg(native_stubs)]
-pub(crate) use placement::OtherAreas;
+pub(crate) use area_queries::Crossing;
+#[cfg(native_stubs)]
+pub(crate) use placement::{OtherAreas, Skip};
 mod probe;
 mod water;
 

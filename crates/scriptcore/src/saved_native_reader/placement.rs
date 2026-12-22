@@ -20,6 +20,8 @@ mod platform;
 #[cfg(native_stubs)]
 mod subject;
 #[cfg(native_stubs)]
+pub(crate) use areas::idle_in_slot;
+#[cfg(native_stubs)]
 pub(crate) use interop::{find_at_depth, find_good_location, PlacementCall};
 #[cfg(native_stubs)]
 pub(crate) use platform::is_on_platform;
@@ -43,6 +45,25 @@ pub(super) const ROUTABLE: u32 = 0x10;
 /// Lets a placement outline extend past the lot rectangle. See WorldPlacementPQI.md.
 #[cfg(native_stubs)]
 pub(super) const ALLOW_OFF_LOT: u32 = 0x4_0000;
+/// Options of a lot placement test. See `docs/scriptcore/WorldPlacement.md`,
+/// section «Опции проверки на участке».
+#[cfg(native_stubs)]
+mod options {
+    /// TemporaryPlacement: other objects are tested with their routing areas.
+    pub(super) const TEMPORARY: u32 = 0x40;
+    /// AllowInFrontOfDoors skips objects of the counter and door categories.
+    pub(super) const IN_FRONT_OF_DOORS: u32 = 0x200;
+    /// AllowTunnelPortalIntersection.
+    pub(super) const TUNNELS: u32 = 0x2000;
+    /// IgnoreDiscouragementFootprints.
+    pub(super) const IGNORE_DISCOURAGED: u32 = 0x8000;
+    /// AllowOnStairTopAndBottomTiles.
+    pub(super) const STAIR_LANDINGS: u32 = 0x1_0000;
+    /// AllowIntersectionWithPlatformWalls.
+    pub(super) const PLATFORM_WALLS: u32 = 0x10_0000;
+    /// AllowInSea.
+    pub(super) const IN_SEA: u32 = 0x200_0000;
+}
 
 /// Name an unanswered placement under `OPENHOOD_QUERY_TRACE`.
 #[cfg(native_stubs)]

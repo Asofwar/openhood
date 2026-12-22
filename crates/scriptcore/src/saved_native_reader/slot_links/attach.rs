@@ -553,8 +553,41 @@ fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) 
         .map(|p| SavedPlacedLocation { ..*p });
     let blocked = reader.world.snow_blocked(parent).unwrap_or(false);
     super::propagate(reader, child, placed, blocked);
+    follow_holder(reader, child);
     if let Some(joint) = joint {
         reader.slot_joints.insert(child, joint);
+    }
+}
+
+/// An attached object's Location takes its point from its own world matrix
+/// and its level from the root of the attachment, so the spot it was taken
+/// from is free at once. A walking root keeps the subtree up to date.
+fn follow_holder(reader: &mut Reader, child: u64) {
+    let Some(placed) = reader.locations.get(&child).filter(|p| p.lot != 0) else {
+        return;
+    };
+    let level = placed.level;
+    let lots = reader.routing.as_ref().map(|routing| &routing.lots);
+    let Some(lot) = lots.and_then(|lots| lots.iter().find(|lot| lot.id() == placed.lot).copied())
+    else {
+        return;
+    };
+    let mut pending = vec![child];
+    while let Some(guid) = pending.pop() {
+        let world = &mut reader.world;
+        pending.extend(world.children(guid).map(|child| child.guid));
+        let Some(state) = world.handle_for_guid(guid).and_then(|h| world.get(h)) else {
+            continue;
+        };
+        let (group, location) = (state.group, state.location);
+        let (Some(mut location), Some(pose)) = (location, world.world_pose(guid)) else {
+            continue;
+        };
+        [location.x, _, location.z] = lot.world_to_local(pose.position);
+        location.level = level;
+        location.flags &= !0x80;
+        // A non-finite pose leaves the stored Location.
+        let _ = world.set_placement(guid, group, location);
     }
 }
 

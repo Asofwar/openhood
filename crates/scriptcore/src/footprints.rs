@@ -462,12 +462,13 @@ impl FootprintState {
     }
 
     /// Both lists are queried with all required bits in their current flags.
-    /// The signed floor offset belongs to the area.
+    /// The signed floor offset belongs to the area. Each outline comes with
+    /// its intersection mask and whether the area only discourages placement.
     pub(crate) fn placement_outlines(
         &self,
         level_delta: i32,
         mask: u32,
-    ) -> impl Iterator<Item = (&[[f32; 2]], u32)> {
+    ) -> impl Iterator<Item = (&[[f32; 2]], u32, bool)> {
         self.lists.iter().flat_map(move |list| {
             list.shapes
                 .iter()
@@ -476,7 +477,7 @@ impl FootprintState {
                     (!shape.points.is_empty()
                         && level_delta == i32::from(shape.level)
                         && flags & mask == mask)
-                        .then_some((shape.points.as_slice(), shape.intersection))
+                        .then_some((shape.points.as_slice(), shape.intersection, flags & 8 != 0))
                 })
         })
     }
@@ -658,11 +659,11 @@ mod tests {
                 .unwrap();
         assert_eq!(
             state.placement_outlines(-1, 5).collect::<Vec<_>>(),
-            [(outline.points.as_slice(), 0)]
+            [(outline.points.as_slice(), 0, false)]
         );
         assert_eq!(
             state.placement_outlines(1, 5).collect::<Vec<_>>(),
-            [(slot.points.as_slice(), 0)]
+            [(slot.points.as_slice(), 0, false)]
         );
         assert_eq!(state.placement_outlines(0, 5).count(), 0);
         assert_eq!(state.placement_outlines(255, 5).count(), 0);

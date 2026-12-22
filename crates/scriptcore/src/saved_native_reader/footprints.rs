@@ -21,7 +21,7 @@ pub(crate) mod pair;
 pub(crate) mod social;
 pub(crate) use neighbours::overlapping_objects;
 #[cfg(native_stubs)]
-pub(in crate::saved_native_reader) use neighbours::{scripted, tile_sims};
+pub(in crate::saved_native_reader) use neighbours::scripted;
 
 pub(crate) fn instances<'a>(
     reader: &'a super::Reader,
@@ -257,7 +257,7 @@ fn exterior_polygons(
 ) -> Vec<Vec<[f32; 2]>> {
     state
         .placement_outlines(0, 6)
-        .flat_map(|(points, _)| with_frames(copies, points))
+        .flat_map(|(points, ..)| with_frames(copies, points))
         .map(|outline| {
             outline
                 .iter()
