@@ -95,10 +95,96 @@ fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
     })
 }
 
+/// Whether snow can lie at a world point. On a lot the greenhouse circle and
+/// the lot's shelter decide; off lots roads always hold snow, then ground within
+/// a metre of the sea and world ponds (bridges left out) hold none.
+fn holds_snow(
+    reader: &Reader,
+    package: Option<std::sync::Arc<oh_dbpf::Package>>,
+    position: [f32; 3],
+) -> Option<bool> {
+    let routing = reader.routing.as_ref()?;
+    let lot = manager_for_position(
+        reader.global_object_group,
+        &reader.lot_ids,
+        Some(routing),
+        0,
+        position,
+    )?;
+    if lot != reader.global_object_group {
+        if in_greenhouse(reader, lot, position) {
+            return Some(false);
+        }
+        return crate::save_handles::snow_on_lot(package?, lot, position, routing.sea_level).ok();
+    }
+    let point = [position[0], position[2]];
+    if routing
+        .roads
+        .as_ref()
+        .is_some_and(|roads| roads.on_road(point))
+    {
+        return Some(true);
+    }
+    let terrain = routing
+        .heightmap
+        .sample_height(point[0], point[1])
+        .unwrap_or(crate::pond_water::NO_WATER);
+    let sea = routing.sea_level.unwrap_or(crate::pond_water::NO_WATER);
+    if sea >= terrain - 1. {
+        return Some(false);
+    }
+    let water = SavedWater {
+        global: reader.global_object_group,
+        lots: &reader.lot_ids,
+        routing,
+        package: package.as_deref(),
+        objects: &reader.world,
+        footprints: &reader.footprints,
+    };
+    Some(crate::pond_water::pond_at(&water, point, true).is_none())
+}
+
+/// The renderer draws snow flat. Turn this on together with raised snow, or
+/// prints hang above the ground that is drawn.
+#[cfg(native_stubs)]
+const RAISED_SNOW: bool = false;
+
+/// Depth of the snow for a snow setting: none up to a half, then to 0.175.
+#[cfg(native_stubs)]
+fn depth_of(snow: f32) -> f32 {
+    (2. * snow - 1.).clamp(0., 1.) * 0.175
+}
+
+/// Depth of the snow at a world point.
+#[cfg(native_stubs)]
+pub(super) fn depth(
+    reader: &Reader,
+    package: Option<std::sync::Arc<oh_dbpf::Package>>,
+    position: [f32; 3],
+) -> Option<f32> {
+    let depth = crate::weather::with(|settings| depth_of(settings.values()[index::SNOW]));
+    if depth == 0. || !snowy() || !holds_snow(reader, package, position)? {
+        return Some(0.);
+    }
+    Some(depth)
+}
+
+/// How far the snow is drawn above the ground at a world point.
+#[cfg(native_stubs)]
+pub(super) fn drawn_depth(
+    reader: &Reader,
+    package: Option<std::sync::Arc<oh_dbpf::Package>>,
+    position: [f32; 3],
+) -> Option<f32> {
+    if RAISED_SNOW {
+        depth(reader, package, position)
+    } else {
+        Some(0.)
+    }
+}
+
 /// `World_HasAnySnowAtPoint`: whether snow lies at a world point. Without
-/// snowy weather nowhere. On a lot the greenhouse circle and the lot's
-/// shelter decide; off lots roads always hold snow, then ground within a
-/// metre of the sea and world ponds (bridges left out) hold none.
+/// snowy weather nowhere.
 pub(crate) fn has_any_snow(position: [f32; 3]) -> i8 {
     if !snowy() {
         return 0;
@@ -106,47 +192,7 @@ pub(crate) fn has_any_snow(position: [f32; 3]) -> i8 {
     let classify = || -> Option<bool> {
         let package = crate::save_resource_scope::active_package().ok()?;
         let readers = READERS.lock().ok()?;
-        let reader = readers.active.as_ref()?;
-        let routing = reader.routing.as_ref()?;
-        let lot = manager_for_position(
-            reader.global_object_group,
-            &reader.lot_ids,
-            Some(routing),
-            0,
-            position,
-        )?;
-        if lot != reader.global_object_group {
-            if in_greenhouse(reader, lot, position) {
-                return Some(false);
-            }
-            return crate::save_handles::snow_on_lot(package?, lot, position, routing.sea_level)
-                .ok();
-        }
-        let point = [position[0], position[2]];
-        if routing
-            .roads
-            .as_ref()
-            .is_some_and(|roads| roads.on_road(point))
-        {
-            return Some(true);
-        }
-        let terrain = routing
-            .heightmap
-            .sample_height(point[0], point[1])
-            .unwrap_or(crate::pond_water::NO_WATER);
-        let sea = routing.sea_level.unwrap_or(crate::pond_water::NO_WATER);
-        if sea >= terrain - 1. {
-            return Some(false);
-        }
-        let water = SavedWater {
-            global: reader.global_object_group,
-            lots: &reader.lot_ids,
-            routing,
-            package: package.as_deref(),
-            objects: &reader.world,
-            footprints: &reader.footprints,
-        };
-        Some(crate::pond_water::pond_at(&water, point, true).is_none())
+        holds_snow(readers.active.as_ref()?, package, position)
     };
     match classify() {
         Some(snow) => i8::from(snow),
@@ -154,5 +200,14 @@ pub(crate) fn has_any_snow(position: [f32; 3]) -> i8 {
             record_unimplemented("World_HasAnySnowAtPoint");
             0
         }
+    }
+}
+
+#[cfg(all(test, native_stubs))]
+mod tests {
+    #[test]
+    fn snow_gets_deep_above_half_of_its_setting() {
+        let depths = [-1., 0., 0.5, 0.75, 1., 2.].map(super::depth_of);
+        assert_eq!(depths, [0., 0., 0., 0.0875, 0.175, 0.175]);
     }
 }

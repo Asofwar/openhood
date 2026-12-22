@@ -210,6 +210,9 @@ particle owns a running child visual.
   contact loop for every kind of surface: a death probability between 0 and
   1 draws a random number per contact, and the death visual starts no
   matter which surface killed the particle.
+- **Snow.** Surface `0xD567204E` never hits. When one of its flags `0x0E` is
+  set, a birth gets the height of the ground below it: lot floor, bridge or
+  terrain, plus the snow depth, plus the first number of its first point.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
   edges. On the emitter's first update the corners go
   through the component placement as particles are born, and the normal
@@ -342,7 +345,7 @@ yet. The data have no flag for local coordinates.
   keeps its model key, and a model missing from the resources draws nothing.
 - **Not reproduced.** OpenHood leaves out the rows of a visual (and plays
   the others) that have world gravity or wind,
-  surfaces other than the two building-level colliders and planes, hit
+  surfaces other than the two building-level colliders, planes and snow, hit
   effects, loop boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
   no known effect on the emitter and is accepted.

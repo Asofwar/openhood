@@ -25,7 +25,9 @@ use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
     transform_point, velocity_frame, Child, Frame, Walk,
 };
-use super::surface::{supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES};
+use super::surface::{
+    place_on_ground, supported_snow, supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES,
+};
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
@@ -138,7 +140,8 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
                 && surface.points.len() == 3
                 && surface.collision_radius >= 0.;
             ensure!(
-                (supported_storey(surface) || plane) && surface.hit_effect.is_empty(),
+                (supported_storey(surface) || supported_snow(surface) || plane)
+                    && surface.hit_effect.is_empty(),
                 "unsupported particle surface {:#x}",
                 surface.id
             );
@@ -563,7 +566,7 @@ impl Emitter {
             }
         }
         if !self.stopping {
-            self.emit_for(dt, origin, previous, frame, view, rng)?;
+            self.emit_for(dt, [previous, origin], frame, view, rng, host)?;
         }
         if self.particles.is_empty() && self.stopping {
             self.active = false;
@@ -588,11 +591,11 @@ impl Emitter {
     fn emit_for(
         &mut self,
         dt: f32,
-        origin: [f32; 3],
-        previous: [f32; 3],
+        way: [[f32; 3]; 2],
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let flags = self.desc().flags;
         let preroll = self.desc().preroll;
@@ -608,11 +611,11 @@ impl Emitter {
             time = preroll - 0.01;
         }
         if flags & MAINTAIN != 0 {
-            self.maintain(time, frame, view, rng)
+            self.maintain(time, frame, view, rng, host)
         } else if flags & BURST != 0 {
-            self.burst(time, frame, view, rng)
+            self.burst(time, frame, view, rng, host)
         } else {
-            self.continuous(time, origin, previous, frame, view, rng)
+            self.continuous(time, way, frame, view, rng, host)
         }
     }
 
@@ -710,10 +713,16 @@ impl Emitter {
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let mut particle = self.spawn(frame, view, rng)?;
         for (p, s) in particle.position.iter_mut().zip(shift) {
             *p -= s;
+        }
+        let e = self.desc();
+        if e.flags & SURFACES != 0 {
+            let surfaces = &e.environment.surfaces;
+            place_on_ground(surfaces, frame, &mut particle.position, host)?;
         }
         self.particles.push(particle);
         let index = self.particles.len() - 1;
@@ -728,11 +737,11 @@ impl Emitter {
     fn continuous(
         &mut self,
         mut remaining: f32,
-        origin: [f32; 3],
-        previous: [f32; 3],
+        [previous, origin]: [[f32; 3]; 2],
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
@@ -784,7 +793,7 @@ impl Emitter {
                     } else {
                         [0.; 3]
                     };
-                    self.birth(age, shift, frame, view, rng)?;
+                    self.birth(age, shift, frame, view, rng, host)?;
                     age -= spacing;
                 }
             }
@@ -807,6 +816,7 @@ impl Emitter {
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
@@ -824,7 +834,7 @@ impl Emitter {
             let age = ((self.phase - f64::from(self.cycle)) * period) as f32;
             if e.lifetime[1] * self.controls.life > age {
                 for _ in 0..count {
-                    self.birth(age, [0.; 3], frame, view, rng)?;
+                    self.birth(age, [0.; 3], frame, view, rng, host)?;
                 }
             }
             self.cycle += 1;
@@ -853,6 +863,7 @@ impl Emitter {
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let (period, rate) = (self.desc().rate_period, self.desc().rate[0]);
         self.phase += f64::from(dt) / f64::from(period);
@@ -861,7 +872,7 @@ impl Emitter {
         }
         let wanted = (rate * self.emit).ceil() as i64 - self.particles.len() as i64;
         for _ in 0..wanted.max(0) {
-            self.birth(dt, [0.; 3], frame, view, rng)?;
+            self.birth(dt, [0.; 3], frame, view, rng, host)?;
         }
         Ok(())
     }
@@ -2231,6 +2242,68 @@ pub(super) mod tests {
         heavy.emitter.gravity = 1.;
         assert!(emitter(heavy).is_err());
         assert!(emitter(row(1 << 26)).is_err());
+    }
+
+    pub(in super::super) fn snow(flags: u32, lift: Option<f32>) -> Surface {
+        Surface {
+            flags,
+            id: super::super::surface::SNOW_SURFACE,
+            bounce: 1.,
+            slide: 1.,
+            collision_radius: 0.,
+            death_probability: 1.,
+            pin_offset: 0.,
+            hit_effect: String::new(),
+            death_effect: String::new(),
+            points: lift.map(|lift| [lift, 0., 0.]).into_iter().collect(),
+        }
+    }
+
+    /// Only the birth is on the ground: later the particle moves as usual.
+    #[test]
+    fn a_snow_surface_puts_a_newborn_particle_on_the_ground_below_it() -> Result<()> {
+        // Two metres along world X, a metre up, three along world Z.
+        let owner = [[1., 0., 0., 2.], [0., 1., 0., 1.], [0., 0., 1., 3.]];
+        let heights = |surface: Surface, ground| -> Result<Vec<f32>> {
+            let mut row = row(SURFACES | BURST);
+            (row.emitter.rate, row.emitter.rate_cycles) = (vec![1.], 1);
+            row.emitter.emit_direction = [[0., 0., 1.]; 2];
+            row.emitter.emit_speed = [1.; 2];
+            row.emitter.lifetime = [10.; 2];
+            row.environment.surfaces = vec![surface];
+            let mut host = TestHost::default();
+            host.ground = ground;
+            let mut graph = Graph::new(visual(row), &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            graph.start(&mut mixer, Some(owner), &mut rng)?;
+            let mut heights = Vec::new();
+            for _ in 0..2 {
+                graph.advance(0.25, owner, VIEW, &mut rng, &mut mixer, &mut host)?;
+                graph.visit([1.; 4], &mut |_, d| heights.push(d.position[1]));
+            }
+            Ok(heights)
+        };
+        // 10 + 0.5 * 2 + 0.25 * 3 on the ground.
+        let slope = Some([10., 0.5, 0.25]);
+        let near = |found: Vec<f32>, wanted: [f32; 2]| {
+            let close = found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-4);
+            assert!(found.len() == 2 && close, "{found:?} {wanted:?}");
+        };
+        near(heights(snow(2, Some(0.125)), slope)?, [12.125, 12.375]);
+        near(heights(snow(2, None), slope)?, [12., 12.25]);
+        // Without a placing flag nobody asks for the ground.
+        near(
+            heights(snow(SURFACE_COLLIDES, Some(5.)), None)?,
+            [1.25, 1.5],
+        );
+        assert!(heights(snow(2, None), None).is_err());
+        assert!(emitter({
+            let mut row = row(SURFACES);
+            row.environment.surfaces = vec![snow(16, None)];
+            row
+        })
+        .is_err());
+        Ok(())
     }
 
     #[test]

@@ -13,7 +13,9 @@ use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, PathPo
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::graph::{compose, Graph, Host, View};
-use super::surface::{supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES};
+use super::surface::{
+    place_on_ground, supported_snow, supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES,
+};
 
 /// Integration steps never exceed one fifteenth of a second.
 const STEP: f32 = 1. / 15.;
@@ -97,6 +99,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     for surface in &env.surfaces {
         ensure!(
             (supported_storey(surface)
+                || supported_snow(surface)
                 || surface.id == PLANE_SURFACE
                     && surface.points.len() == 3
                     && surface.flags == SURFACE_COLLIDES)
@@ -803,6 +806,9 @@ impl Meta {
             size *= scale;
         }
         position = transform_point(&frame.local, position);
+        if m.flags & SURFACES != 0 {
+            place_on_ground(&m.environment.surfaces, frame, &mut position, host)?;
+        }
         velocity = rotate(&rotation, velocity);
         let heading = (m.align_mode == 0)
             .then(|| fast_atan2(rotation[1][0], rotation[0][0]) / std::f32::consts::TAU);
@@ -1533,6 +1539,31 @@ pub(super) mod tests {
         host.effects.insert("child".into(), empty_visual());
         host.effects.insert("puff".into(), empty_visual());
         host
+    }
+
+    #[test]
+    fn a_snow_surface_puts_a_newborn_metaparticle_on_the_ground() -> Result<()> {
+        let mut host = host();
+        host.ground = Some([10., 0., 0.]);
+        let mut sprites = super::super::emitter::tests::row(0);
+        sprites.emitter.rate = vec![20.];
+        host.effects.insert(
+            "child".into(),
+            super::super::emitter::tests::visual(sprites),
+        );
+        let mut m = row(BURST | SURFACES, "child");
+        (m.rate, m.rate_cycles) = (vec![1.], 1);
+        m.environment
+            .surfaces
+            .push(super::super::emitter::tests::snow(2, Some(0.5)));
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        let mut heights = Vec::new();
+        meta.visit([1.; 4], &mut |_, p| heights.push(p.position[1]));
+        assert!(!heights.is_empty() && heights.iter().all(|&y| y == 10.5));
+        Ok(())
     }
 
     #[test]

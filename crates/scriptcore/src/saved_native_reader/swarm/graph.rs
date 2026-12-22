@@ -26,6 +26,8 @@ pub(super) trait Host {
     /// Lot at a world point. Zero denotes open world.
     fn lot_at(&self, position: [f32; 3]) -> Result<u64>;
     fn building(&mut self, lot: u64) -> Result<Option<Arc<super::surface::Building>>>;
+    /// Height of the ground, with its snow, on the storey of a world point.
+    fn snow_ground(&self, position: [f32; 3]) -> Result<f32>;
 }
 
 /// What a visual lacks because the runtime cannot reproduce some of its parts.
@@ -1611,6 +1613,8 @@ pub(super) mod tests {
         checked: HashSet<String>,
         gaps: HashMap<String, Gaps>,
         pub(in super::super) lot: Option<Arc<super::super::surface::Building>>,
+        /// Ground as a height at the origin and slopes along world X and Z.
+        pub(in super::super) ground: Option<[f32; 3]>,
         /// Loads names missing from `effects` from the installed library.
         installed: bool,
     }
@@ -1648,6 +1652,10 @@ pub(super) mod tests {
         }
         fn building(&mut self, _: u64) -> Result<Option<Arc<super::super::surface::Building>>> {
             Ok(self.lot.clone())
+        }
+        fn snow_ground(&self, [x, _, z]: [f32; 3]) -> Result<f32> {
+            let [height, along_x, along_z] = self.ground.context("no ground")?;
+            Ok(height + along_x * x + along_z * z)
         }
     }
 
@@ -2846,6 +2854,9 @@ pub(super) mod tests {
                 lot: u64,
             ) -> Result<Option<Arc<super::super::surface::Building>>> {
                 self.inner.building(lot)
+            }
+            fn snow_ground(&self, position: [f32; 3]) -> Result<f32> {
+                self.inner.snow_ground(position)
             }
         }
         let vfs = crate::resources::player_vfs()?;

@@ -399,6 +399,24 @@ pub(super) struct Scene {
     stalled: Vec<(u64, String)>,
 }
 
+/// Height at which a print lies at a world point: the lot floor of its storey,
+/// a bridge or the terrain. The steps of stairs do not count, as in TS3W.
+pub(super) fn snow_ground(reader: &super::Reader, position: [f32; 3]) -> Result<f32> {
+    let package = crate::save_resource_scope::active_package()?;
+    let [x, _, z] = position;
+    let support = super::lot_queries::with_world(reader, package.as_deref(), |world| {
+        let level = match world.lot_containing(x, z)? {
+            Some(lot) => lot.point_level(position)?,
+            None => 0,
+        };
+        world.ground_sample([x, z], level, true, true, false)
+    })
+    .map_err(|_| anyhow::anyhow!("unresolved Swarm ground"))?;
+    let snow = super::snow::drawn_depth(reader, package, position)
+        .context("unresolved Swarm snow depth")?;
+    Ok(support + snow)
+}
+
 /// Loads named visuals for graphs and answers where a point lies.
 struct SceneHost<'a> {
     sources: &'a mut Sources,
@@ -406,6 +424,7 @@ struct SceneHost<'a> {
     checked: &'a mut HashSet<String>,
     gaps: &'a mut HashMap<String, graph::Gaps>,
     lot_at: Option<&'a dyn Fn([f32; 3]) -> Option<u64>>,
+    ground: Option<&'a dyn Fn([f32; 3]) -> Result<f32>>,
 }
 
 impl graph::Host for SceneHost<'_> {
@@ -467,6 +486,10 @@ impl graph::Host for SceneHost<'_> {
         let found = surface::Building::read(package, lot)?.map(Arc::new);
         self.buildings.insert(lot, found.clone());
         Ok(found)
+    }
+
+    fn snow_ground(&self, position: [f32; 3]) -> Result<f32> {
+        self.ground.context("Swarm point without a ground")?(position)
     }
 }
 
@@ -535,6 +558,7 @@ impl Scene {
                     checked: &mut self.checked,
                     gaps: &mut self.gaps,
                     lot_at: None,
+                    ground: None,
                 };
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.instances.entry(guid)
                 {
@@ -681,12 +705,26 @@ impl Scene {
         self.targets.remove(&guid);
     }
 
+    #[cfg(test)]
     pub(super) fn advance(
         &mut self,
         seconds: impl Into<FrameSeconds>,
         world: &NativeObjects,
         mixer: &mut oh_audio::ObjectSounds,
         lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
+    ) {
+        let ground = |_| anyhow::bail!("no ground in this test");
+        self.advance_over(seconds, world, mixer, lot_at, &ground);
+    }
+
+    /// Advances every effect. `ground` is [`snow_ground`] of the reader.
+    pub(super) fn advance_over(
+        &mut self,
+        seconds: impl Into<FrameSeconds>,
+        world: &NativeObjects,
+        mixer: &mut oh_audio::ObjectSounds,
+        lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
+        ground: &dyn Fn([f32; 3]) -> Result<f32>,
     ) {
         let Some(eye) = self.view else { return };
         let seconds = seconds.into();
@@ -696,6 +734,7 @@ impl Scene {
             checked: &mut self.checked,
             gaps: &mut self.gaps,
             lot_at: Some(lot_at),
+            ground: Some(ground),
         };
         let mut random = PARTICLE_RANDOM
             .lock()
