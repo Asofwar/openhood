@@ -191,6 +191,9 @@ namespace OpenHood.Compat
 
         internal static Type[] SlotTypes(MethodBase method)
         {
+            if (SavedTaskLayout.IsDelegateInvoke(method))
+                return method.GetParameters().Select(parameter => parameter.ParameterType)
+                    .Concat(SavedTaskLayout.DelegateLocals()).ToArray();
             var body = method.GetMethodBody();
             if (body == null)
                 return null;

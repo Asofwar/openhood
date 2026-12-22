@@ -201,6 +201,7 @@ namespace OpenHood.Compat
             internal List<Block> Blocks;
             internal Op Site;
             internal bool Leaf;
+            internal bool Delegate;
             internal Type SleepFacade;
             internal int CaptureSite;
             internal DynamicMethod Clone;
@@ -217,8 +218,9 @@ namespace OpenHood.Compat
                     throw Reject(index, method, "an open generic method");
                 if ((method.CallingConvention & CallingConventions.VarArgs) != 0)
                     throw Reject(index, method, "a variable argument method");
-                var body = method.GetMethodBody();
-                if (body == null)
+                bool invoke = SavedTaskLayout.IsDelegateInvoke(method);
+                var body = invoke ? null : method.GetMethodBody();
+                if (body == null && !invoke)
                     throw Reject(index, method, "no CIL body");
 
                 var plan = new Plan { Frame = frame, Index = index, Method = method };
@@ -232,12 +234,26 @@ namespace OpenHood.Compat
                 plan.MethodArguments = method.IsGenericMethod ? method.GetGenericArguments() : null;
                 plan.Return = plan.Bind(method.ReturnType);
                 plan.Parameters = method.GetParameters().Select(parameter => plan.Bind(parameter.ParameterType)).ToArray();
-                var locals = body.LocalVariables.OrderBy(local => local.LocalIndex).ToList();
-                plan.Locals = locals.Select(local => plan.Bind(local.LocalType)).ToArray();
-                plan.Pinned = locals.Select(local => local.IsPinned).ToArray();
+                if (invoke)
+                {
+                    plan.Locals = SavedTaskLayout.DelegateLocals();
+                    plan.Pinned = new bool[plan.Locals.Length];
+                }
+                else
+                {
+                    var locals = body.LocalVariables.OrderBy(local => local.LocalIndex).ToList();
+                    plan.Locals = locals.Select(local => plan.Bind(local.LocalType)).ToArray();
+                    plan.Pinned = locals.Select(local => local.IsPinned).ToArray();
+                }
                 if (frame.Values.Length != plan.Parameters.Length + plan.Locals.Length)
                     throw Reject(index, method, "saved " + frame.Values.Length + " values for "
                         + plan.Parameters.Length + " parameters and " + plan.Locals.Length + " locals");
+
+                if (invoke)
+                {
+                    plan.AnalyzeDelegate(frames);
+                    return plan;
+                }
 
                 plan.Il = body.GetILAsByteArray();
                 plan.Ops = Read(plan.Il, index, method);
@@ -319,6 +335,31 @@ namespace OpenHood.Compat
                         throw Reject(index, method, "the pending call does not reach the next frame");
                 }
                 return plan;
+            }
+
+            // The runtime supplies this body, so the saved word has no CIL to match. The saved
+            // locals identify the pending call instead: without a list the only target is called
+            // once, and nothing but the return follows it.
+            private void AnalyzeDelegate(SavedTaskFrame[] frames)
+            {
+                Delegate = true;
+                if (Index == frames.Length - 1)
+                    throw Reject(Index, Method, "a delegate call cannot be the leaf");
+                if (Frame.Evaluation.Length != 0)
+                    throw Reject(Index, Method, "the saved evaluation stack does not fit the pending call");
+                var handler = (System.Delegate)Frame.This;
+                int locals = Parameters.Length;
+                if (Frame.Values[locals + 3] != null || handler.GetInvocationList().Length != 1)
+                    throw Reject(Index, Method, "a position inside a delegate list");
+                var next = frames[Index + 1];
+                if (!ReferenceEquals(Frame.Values[locals + 2], handler)
+                    || !ReferenceEquals(Frame.Values[locals + 4], handler.Target)
+                    || handler.Method.IsStatic != (handler.Target == null))
+                    throw Reject(Index, Method, "the saved target does not match the delegate");
+                if (next.Method == null || !handler.Method.MethodHandle.Equals(next.Method.MethodHandle)
+                    || handler.Method.DeclaringType != next.Method.DeclaringType
+                    || !ReferenceEquals(handler.Target, next.This))
+                    throw Reject(Index, Method, "the delegate does not call the next frame");
             }
 
             private static bool IsSleep(MethodBase method)
@@ -517,7 +558,11 @@ namespace OpenHood.Compat
                 Clone = new DynamicMethod("resume " + Method.Name, Return, types.ToArray(),
                     Owner ?? typeof(SavedTaskStack), true);
                 var il = Clone.GetILGenerator();
-                new Copier(this, plans, il).Emit();
+                var copier = new Copier(this, plans, il);
+                if (Delegate)
+                    copier.EmitDelegate();
+                else
+                    copier.Emit();
                 // Finish the method now so that the caller copy references a completed method.
                 types.Add(Return);
                 Clone.CreateDelegate(Expression.GetDelegateType(types.ToArray()));
@@ -619,7 +664,7 @@ namespace OpenHood.Compat
                 this.il = il;
                 values = new ValueEmitter(il, plan.ChainArgument);
                 // Protected blocks around the pending call, outermost first.
-                path = plan.Blocks.Where(block => block.Protects(plan.Site.Offset))
+                path = plan.Delegate ? null : plan.Blocks.Where(block => block.Protects(plan.Site.Offset))
                     .OrderBy(block => block.TryStart).ThenByDescending(block => block.End).ToList();
             }
 
@@ -634,6 +679,13 @@ namespace OpenHood.Compat
                     result[code.Value] = codes.Single(other => other.Name == name);
                 }
                 return result;
+            }
+
+            /// <summary>Repeats the only call of a delegate and returns its result.</summary>
+            internal void EmitDelegate()
+            {
+                EmitNextCall();
+                il.Emit(OpCodes.Ret);
             }
 
             private Label LabelAt(int offset)
@@ -794,21 +846,24 @@ namespace OpenHood.Compat
                     il.Emit(OpCodes.Call, typeof(ManagedTaskBridge).GetMethod("InterruptRemovedSleep"));
                 }
                 else
-                {
-                    var next = plans[plan.Index + 1];
-                    if (next.HasThis)
-                        values.PushThis(next.Frame.This, next.Owner, next.Index);
-                    for (int slot = 0; slot < next.Parameters.Length; ++slot)
-                    {
-                        if (next.Parameters[slot].IsByRef)
-                            plan.Address((SavedTaskReference)next.Frame.Values[slot])(il);
-                        else
-                            values.Push(next.Frame.Values[slot], next.Parameters[slot], next.Index, slot);
-                    }
-                    il.Emit(OpCodes.Ldarg, (short)plan.ChainArgument);
-                    il.Emit(OpCodes.Call, next.Clone);
-                }
+                    EmitNextCall();
                 il.Emit(OpCodes.Br, labels[plan.Site.Next]);
+            }
+
+            private void EmitNextCall()
+            {
+                var next = plans[plan.Index + 1];
+                if (next.HasThis)
+                    values.PushThis(next.Frame.This, next.Owner, next.Index);
+                for (int slot = 0; slot < next.Parameters.Length; ++slot)
+                {
+                    if (next.Parameters[slot].IsByRef)
+                        plan.Address((SavedTaskReference)next.Frame.Values[slot])(il);
+                    else
+                        values.Push(next.Frame.Values[slot], next.Parameters[slot], next.Index, slot);
+                }
+                il.Emit(OpCodes.Ldarg, (short)plan.ChainArgument);
+                il.Emit(OpCodes.Call, next.Clone);
             }
 
             private void EmitSlotAddresses()

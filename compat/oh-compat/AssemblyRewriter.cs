@@ -558,6 +558,8 @@ namespace OpenHood.Compat
                     return false;
                 if (TaskFrameCapture.TryChecksum(method, out checksum))
                     return true;
+                if (SavedTaskLayout.IsDelegateInvoke(method))
+                    return SavedTaskLayout.TryDelegateChecksum(method, out checksum);
                 var body = method.GetMethodBody();
                 return body != null && TryChecksumCil(body.GetILAsByteArray(), out checksum);
             }

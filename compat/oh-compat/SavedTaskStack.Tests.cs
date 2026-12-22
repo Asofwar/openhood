@@ -87,6 +87,53 @@ namespace StackFixture
         }
     }
 
+    public struct Lap
+    {
+        public float Time;
+        public float Delta;
+    }
+
+    public delegate void LapHandler(Runner runner, Lap lap);
+    public delegate int CountHandler(int value, ref long total);
+
+    public sealed class Runner
+    {
+        public LapHandler Handler;
+        public CountHandler Counter;
+
+        public void Simulate()
+        {
+            Handler(this, new Lap());
+            Journal.Lines.Add("after handler");
+        }
+
+        public void Count()
+        {
+            long total = 0;
+            int result = Counter(1, ref total);
+            Journal.Lines.Add("count " + result + " total " + total);
+        }
+
+        public void OnLap(Runner runner, Lap lap)
+        {
+            Walker.Wait(3);
+            Journal.Lines.Add("lap " + lap.Time + " " + (runner == this));
+        }
+
+        public static void OnStaticLap(Runner runner, Lap lap)
+        {
+            Walker.Wait(3);
+            Journal.Lines.Add("static lap " + lap.Time);
+        }
+
+        public int OnCount(int value, ref long total)
+        {
+            Walker.Wait(3);
+            total += value;
+            return value + 1;
+        }
+    }
+
     public sealed class Root
     {
         public Actor Target;
@@ -116,6 +163,7 @@ public static class SavedTaskStackTests
         module = ModuleDefinition.ReadModule(typeof(SavedTaskStackTests).Assembly.Location);
         ContinuesNestedFramesWithReferencesAndFinally();
         ContinuesGenericFrame();
+        ContinuesDelegateInvocations();
         RejectsUnsupportedFrames();
         return 0;
     }
@@ -190,6 +238,109 @@ public static class SavedTaskStackTests
         var entryReference = new[] { frames[1], frames[2] };
         Require(SavedTaskStack.Create(entryReference, Original, out reason) == null && reason.Contains("reference"),
             "an entry frame cannot take a reference: " + reason);
+    }
+
+    // The original translator keeps an Invoke frame between a delegate call and its target.
+    // Its slots are the parameters, a count, an index, the delegate, a list and the target.
+    private static object[] InvokeSlots(object handler, object target, params object[] arguments)
+    {
+        return arguments.Concat(new[] { (object)IntPtr.Zero, IntPtr.Zero, handler, null, target }).ToArray();
+    }
+
+    private static SavedTaskFrame[] LapFrames(StackFixture.Runner runner, StackFixture.LapHandler saved,
+        object[] invokeValues)
+    {
+        var simulate = typeof(StackFixture.Runner).GetMethod("Simulate");
+        var wait = typeof(StackFixture.Walker).GetMethod("Wait");
+        var target = saved.Method;
+        var values = Locals(target, 2, new Dictionary<Type, object>());
+        values[0] = runner;
+        values[1] = new StackFixture.Lap { Time = 124 };
+        var waitValues = Locals(wait, 1, new Dictionary<Type, object> { { typeof(int), 3 } });
+        waitValues[0] = 3L;
+        return new[]
+        {
+            new SavedTaskFrame(simulate, WordAfter(simulate, "Invoke"), runner,
+                Locals(simulate, 0, new Dictionary<Type, object>()), null),
+            new SavedTaskFrame(typeof(StackFixture.LapHandler).GetMethod("Invoke"), 178, saved, invokeValues, null),
+            new SavedTaskFrame(target, WordAfter(target, "Wait"), target.IsStatic ? null : runner, values, null),
+            new SavedTaskFrame(wait, WordAfter(wait, "Sleep"), null, waitValues, null),
+        };
+    }
+
+    private static void ContinuesDelegateInvocations()
+    {
+        string reason;
+        uint checksum;
+        Require(AssemblyRewriter.TryGetSavedMethodChecksum(typeof(StackFixture.LapHandler).GetMethod("Invoke"), out checksum)
+            && checksum == 0x22b7559e, "the checksum of a delegate with two parameters matches the installed game's saves");
+        Require(AssemblyRewriter.TryGetSavedMethodChecksum(typeof(StackFixture.CountHandler).GetMethod("Invoke"), out checksum)
+            && checksum == 0x324d663e, "a delegate that returns a value has its own checksum");
+
+        var runner = new StackFixture.Runner();
+        runner.Handler = runner.OnLap;
+        var lap = new StackFixture.Lap { Time = 124 };
+        var stack = SavedTaskStack.Create(LapFrames(runner, runner.Handler,
+            InvokeSlots(runner.Handler, runner, runner, lap)), Original, out reason);
+        Require(stack != null, "a delegate frame is accepted: " + reason);
+        StackFixture.Journal.Lines.Clear();
+        stack.Run();
+        Expect(new[] { "woke 3", "lap 124 True", "after handler" }, "the target and the caller of the delegate continue");
+
+        StackFixture.LapHandler shared = StackFixture.Runner.OnStaticLap;
+        stack = SavedTaskStack.Create(LapFrames(runner, shared, InvokeSlots(shared, null, runner, lap)), Original, out reason);
+        Require(stack != null, "a static delegate target is accepted: " + reason);
+        StackFixture.Journal.Lines.Clear();
+        stack.Run();
+        Expect(new[] { "woke 3", "static lap 124", "after handler" }, "a static delegate target continues");
+
+        ContinuesDelegateWithReferenceAndResult();
+
+        var list = InvokeSlots(runner.Handler, runner, runner, lap);
+        list[5] = new MulticastDelegate[] { runner.Handler };
+        Require(SavedTaskStack.Create(LapFrames(runner, runner.Handler, list), Original, out reason) == null
+            && reason.Contains("list"), "a position inside a delegate list is rejected: " + reason);
+        var both = (StackFixture.LapHandler)Delegate.Combine(shared, runner.Handler);
+        Require(SavedTaskStack.Create(LapFrames(runner, both, InvokeSlots(both, runner, runner, lap)), Original, out reason) == null
+            && reason.Contains("list"), "a delegate with several targets is rejected: " + reason);
+        var other = new StackFixture.Runner();
+        Require(SavedTaskStack.Create(LapFrames(runner, runner.Handler, InvokeSlots(runner.Handler, other, runner, lap)),
+            Original, out reason) == null && reason.Contains("target"), "another saved target is rejected: " + reason);
+        var frames = LapFrames(runner, runner.Handler, InvokeSlots(runner.Handler, runner, runner, lap));
+        frames[1] = new SavedTaskFrame(frames[1].Method, 178, shared, InvokeSlots(shared, null, runner, lap), null);
+        Require(SavedTaskStack.Create(frames, Original, out reason) == null && reason.Contains("next frame"),
+            "a delegate that does not call the next frame is rejected: " + reason);
+        Require(SavedTaskStack.Create(new[] { frames[0], frames[1] }, Original, out reason) == null
+            && reason.Contains("leaf"), "a delegate frame cannot be the leaf: " + reason);
+    }
+
+    private static void ContinuesDelegateWithReferenceAndResult()
+    {
+        var runner = new StackFixture.Runner();
+        runner.Counter = runner.OnCount;
+        var count = typeof(StackFixture.Runner).GetMethod("Count");
+        var target = typeof(StackFixture.Runner).GetMethod("OnCount");
+        var wait = typeof(StackFixture.Walker).GetMethod("Wait");
+        var total = new SavedTaskReference(0, Slot(count, 0, typeof(long)));
+        var values = Locals(target, 2, new Dictionary<Type, object>());
+        values[0] = 7;
+        values[1] = total;
+        var waitValues = Locals(wait, 1, new Dictionary<Type, object> { { typeof(int), 3 } });
+        waitValues[0] = 3L;
+        string reason;
+        var stack = SavedTaskStack.Create(new[]
+        {
+            new SavedTaskFrame(count, WordAfter(count, "Invoke"), runner,
+                Locals(count, 0, new Dictionary<Type, object> { { typeof(long), 5L } }), null),
+            new SavedTaskFrame(typeof(StackFixture.CountHandler).GetMethod("Invoke"), 1, runner.Counter,
+                InvokeSlots(runner.Counter, runner, 1, total), null),
+            new SavedTaskFrame(target, WordAfter(target, "Wait"), runner, values, null),
+            new SavedTaskFrame(wait, WordAfter(wait, "Sleep"), null, waitValues, null),
+        }, Original, out reason);
+        Require(stack != null, "a delegate with a reference and a result is accepted: " + reason);
+        StackFixture.Journal.Lines.Clear();
+        stack.Run();
+        Expect(new[] { "woke 3", "count 8 total 12" }, "the reference and the result pass through the delegate frame");
     }
 
     private static void RejectsUnsupportedFrames()
