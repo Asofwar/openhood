@@ -280,15 +280,11 @@ fn launch(
     let mut fallback: Option<&'static str> = None;
     // Only Sim bodies switch with visibility. Vehicles do not depend on the camera.
     let animated = kind == 1
-        && (reader
-            .components
-            .get(&guid)
-            .is_some_and(|c| c.forced_animation())
-            || super::super::camera::steering_visible(reader, guid).unwrap_or_else(|_| {
-                advance::fallback(reader, guid, "begin-camera", "fallback=Simple");
-                fallback = Some("begin-camera");
-                false
-            }));
+        && super::super::camera::steering_visible(reader, guid).unwrap_or_else(|_| {
+            advance::fallback(reader, guid, "begin-camera", "fallback=Simple");
+            fallback = Some("begin-camera");
+            false
+        });
     let mut body = Body::select(kind, animated);
     if reader.routes.trace.is_some() {
         let [style, age, gender, species] = route_animation::decode_spec(spec);

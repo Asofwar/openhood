@@ -617,6 +617,12 @@ fn a_stair_pass_reports_a_refused_start_and_keeps_the_facing_of_the_flight() -> 
         Default::default(),
         Some(crate::saved_world_routing::routing_fixture(7, false)),
     )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.camera_visibility.test_view();
+    }
+    camera::set_position_and_target([1000., 0., -10.], from);
     let sim = |present: bool| {
         let mut readers = READERS.lock().unwrap();
         let r = readers.active.as_mut().unwrap();
@@ -626,9 +632,8 @@ fn a_stair_pass_reports_a_refused_start_and_keeps_the_facing_of_the_flight() -> 
                 group: 0,
                 instance: 1,
             };
-            let mut sim = SavedComponents::created_sim(key, true);
-            sim.force_animation();
-            r.components.insert(guid, sim);
+            r.components
+                .insert(guid, SavedComponents::created_sim(key, true));
         } else {
             r.components.remove(&guid);
         }

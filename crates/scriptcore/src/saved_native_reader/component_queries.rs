@@ -38,7 +38,6 @@ pub(crate) struct AnimationTracks {
     samples: Arc<[SimSampleV1]>,
     playback: playback::Playback,
     transform: Option<Box<transform::Controller>>,
-    forced: u8,
     // The renderer can reset the current skeleton independently of its controllers.
     bind_pose: bool,
     /// Live flags initialized when the Animation component is constructed.
@@ -52,7 +51,6 @@ impl Default for AnimationTracks {
             samples: Arc::default(),
             playback: playback::Playback::default(),
             transform: None,
-            forced: 0,
             bind_pose: false,
             flags: 8,
         }

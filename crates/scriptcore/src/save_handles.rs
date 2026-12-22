@@ -3716,16 +3716,18 @@ mod tests {
         // object moves by a whole clip when that clip ends.
         #[cfg(native_stubs)]
         for (stair, sim) in FLIGHTS {
-            use crate::saved_native_reader::route_walk::climb_saved_stair;
+            use crate::saved_native_reader::route_walk::{climb_saved_stair, View};
             let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
             let up = [(BOTTOM, place(BOTTOM, 0)), (TOP, place(TOP, 1))];
             let down = [(TOP, place(TOP, 0)), (BOTTOM, place(BOTTOM, 1))];
             for (direction, ends) in [(1, up), (0, down)] {
-                for in_view in [true, false] {
-                    let climb = climb_saved_stair(stair, sim, direction, ends, in_view);
-                    eprintln!("CLIMB {stair:016X} {direction} in_view={in_view} {climb:?}");
-                    assert_eq!(climb.result, if in_view { 0 } else { 2 });
-                    assert_eq!(climb.frames > 0, in_view);
+                for view in [View::Always, View::Every(20), View::Never] {
+                    let climb = climb_saved_stair(stair, sim, direction, ends, view);
+                    eprintln!("CLIMB {stair:016X} {direction} {view:?} {climb:?}");
+                    // Only the view at the start decides how the flight is passed.
+                    let seen = view != View::Never;
+                    assert_eq!(climb.result, if seen { 0 } else { 2 });
+                    assert_eq!(climb.frames > 0, seen);
                     assert!(climb.from_goal < 0.05 && climb.longest_step < 0.7);
                 }
             }
@@ -3770,7 +3772,7 @@ mod tests {
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
     fn saved_sims_in_view_walk_their_routes_in_the_animated_body() -> Result<()> {
-        use crate::saved_native_reader::route_walk::walk_saved_routes;
+        use crate::saved_native_reader::route_walk::{walk_saved_routes, View};
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
@@ -3779,8 +3781,14 @@ mod tests {
         let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
         let bytes = slot.active_world_objects()?;
         let graph = save_objects::parse(&bytes)?;
-        // The second length is a frame of a session at triple speed.
-        for (in_view, frame) in [(false, 1. / 30.), (true, 1. / 30.), (true, 1. / 3.)] {
+        // The long frame is one of a session at triple speed.
+        let mut lengths = Vec::new();
+        for (view, frame) in [
+            (View::Never, 1. / 30.),
+            (View::Always, 1. / 30.),
+            (View::Always, 1. / 3.),
+            (View::Every(45), 1. / 30.),
+        ] {
             let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
             let identity = crate::world_name::for_save(&slot).ok();
             let _mount = save_resource_scope::mount_saved_world(
@@ -3792,19 +3800,52 @@ mod tests {
             staged
                 .reader
                 .initialize_grid(slot.active_world(), identity)?;
-            let walks = walk_saved_routes(in_view, frame, 120.);
+            let walks = walk_saved_routes(view, frame, 120.);
             for walk in &walks {
                 let sim = walk.follower;
-                eprintln!("WALK in_view={in_view} frame={frame} sim={sim:016X} {walk:?}");
+                eprintln!("WALK view={view:?} frame={frame} sim={sim:016X} {walk:?}");
             }
             eprintln!("WALK unsupported {:?}", staged.reader.unsupported_calls()?);
-            let expected = if in_view { "Animated" } else { "Simple" };
+            let expected: &[&str] = match view {
+                View::Never => &["Simple"],
+                View::Always => &["Animated"],
+                View::Every(_) => &["Animated", "Simple"],
+            };
             assert!(walks.iter().any(|walk| walk.started));
             for walk in walks.iter().filter(|walk| walk.started) {
-                assert!(walk.bodies.keys().eq([expected]), "{walk:?}");
+                // The body is noted before the camera turns, so the frame of the
+                // first turn still shows the old one.
+                let short =
+                    matches!(view, View::Every(45)) && walk.bodies.values().sum::<usize>() <= 46;
+                assert!(short || walk.bodies.keys().eq(expected), "{walk:?}");
             }
             // A point is never on a slope; the box of a Sim is.
             assert!(walks.iter().any(|walk| walk.on_hill > 0));
+            assert!(staged.reader.unsupported_calls()?.is_empty());
+            // The first route of a Sim begins at the same place in every pass.
+            let mut met = std::collections::BTreeSet::new();
+            lengths.push(
+                walks
+                    .iter()
+                    .filter(|walk| met.insert(walk.follower) && walk.started)
+                    .map(|walk| (walk.follower, walk.walked, walk.arrived))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // A long frame and a camera that turns away change neither the pace
+        // nor the end of a walk.
+        let [_, short, others @ ..] = lengths.as_slice() else {
+            unreachable!()
+        };
+        for other in others {
+            for (&(sim, walked, end), &(same, again, end_again)) in short.iter().zip(other) {
+                assert_eq!(sim, same);
+                assert!(
+                    (walked - again).abs() < walked * 0.02 + 0.1,
+                    "{sim:X} {walked} {again}"
+                );
+                assert_eq!(end.is_some(), end_again.is_some());
+            }
         }
         Ok(())
     }

@@ -653,7 +653,8 @@ pub(super) fn catalog_parts(
         || objd::objk_has_component(object_key, SCRIPT_COMPONENT)?
         || objd::objk_has_component(object_key, 0x50B3_D17C)?;
     // The Model component takes its key from the OBJK `modelKey`. The one of
-    // a Sim has none: every Sim the game saved has a null key.
+    // a Sim has none. That is known for the Sims the game saved, which all
+    // have a null key, and assumed for a Sim created in play.
     let sim = objd::objk_has_component(object_key, SIM_COMPONENT)?;
     let appearance = oh_world::native_objects::appearance::Appearance {
         model_source: visual.filter(|_| has_model && !sim),

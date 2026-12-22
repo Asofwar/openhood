@@ -33,9 +33,28 @@ pub(crate) struct Walk {
     pub(crate) on_hill: usize,
 }
 
+/// When the camera looks at the walker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum View {
+    Never,
+    Always,
+    /// It turns to the walker and away from it after so many frames.
+    Every(u64),
+}
+
+impl View {
+    fn at(self, frame: u64) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::Every(frames) => (frame / frames) % 2 == 0,
+        }
+    }
+}
+
 /// Plans and walks each saved route of a Sim in turn. The camera follows the
 /// walker, or looks away from it.
-pub(crate) fn walk_saved_routes(in_view: bool, frame_time: f32, seconds: f32) -> Vec<Walk> {
+pub(crate) fn walk_saved_routes(view: View, frame_time: f32, seconds: f32) -> Vec<Walk> {
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let slots: Vec<usize> = with(|reader| {
         *reader.routes.random.get_mut() = NativeRandom::new(1);
@@ -70,7 +89,7 @@ pub(crate) fn walk_saved_routes(in_view: bool, frame_time: f32, seconds: f32) ->
             }
             ask_batch(&mut calls, writes, |_| Ok(0));
         }
-        look(follower, in_view);
+        look(follower, view.at(0));
         let started = start_route(handle, animation(follower, STYLE), 3);
         let mut walk = Walk {
             follower,
@@ -96,7 +115,7 @@ pub(crate) fn walk_saved_routes(in_view: bool, frame_time: f32, seconds: f32) ->
             goal = end;
             walk.length = length;
             *walk.bodies.entry(body).or_default() += 1;
-            look(follower, in_view);
+            look(follower, view.at(frame));
             let before = position(follower);
             let clock = Instant::now();
             // The listener of a route is a script, which does not run here.
@@ -133,7 +152,7 @@ pub(crate) fn climb_saved_stair(
     sim: u64,
     direction: i32,
     ends: [(u32, [f32; 3]); 2],
-    in_view: bool,
+    view: View,
 ) -> Climb {
     extern "system" fn passed(_: u64, _: u64, _: u8) -> i32 {
         1
@@ -152,7 +171,7 @@ pub(crate) fn climb_saved_stair(
     }
     with(|reader| placement::apply(reader, sim, ends[0].1, [0., 0., 0., 1.]))
         .expect("place the Sim at the stair");
-    look(sim, in_view);
+    look(sim, view.at(0));
     let mut climb = Climb {
         result: stairs::begin(sim, portal, animation(sim, STAIR_STYLE)),
         frames: 0,
@@ -160,6 +179,7 @@ pub(crate) fn climb_saved_stair(
         from_goal: 0.,
     };
     while climb.frames < 1800 && with(|reader| reader.routes.stairs.contains_key(&sim)) {
+        look(sim, view.at(climb.frames as u64));
         let before = position(sim);
         advance::advance_with(climb.frames as u64 + 1, 1. / 30., &mut |_| Ok(()));
         climb.longest_step = climb.longest_step.max(distance(before, position(sim)));

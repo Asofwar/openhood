@@ -168,3 +168,37 @@ fn a_missing_path_does_not_consume_the_initial_projection() {
 }
 
 mod animated;
+
+/// Walk a synthetic Sim in frames of `ticks` thirtieths of a second.
+fn walk(length: f32, ticks: usize, seconds: usize) -> (Progress, usize) {
+    let path = straight(length);
+    let mut motion = Motion::synthetic(3);
+    let mut at = motion.step(&path, 0., None, [0.; 3], FORWARD).unwrap();
+    for frame in 1..=seconds * 30 / ticks {
+        at = motion
+            .step(&path, ticks as f32 / 30., None, at.position, at.rotation)
+            .unwrap();
+        if at.finished {
+            return (at, frame * ticks);
+        }
+    }
+    (at, seconds * 30)
+}
+
+#[test]
+fn a_visible_sim_covers_the_same_ground_in_long_and_short_frames() {
+    let short = walk(500., 1, 60).0;
+    for ticks in [3, 10] {
+        let long = walk(500., ticks, 60).0;
+        assert!(
+            (long.position[2] - short.position[2]).abs() < short.position[2] * 0.001,
+            "{ticks}: {long:?} {short:?}"
+        );
+        assert!((long.distance - short.distance).abs() < short.distance * 0.001);
+    }
+    // The end of the path is found within the frame it is reached in.
+    let (at, end) = walk(16., 1, 60);
+    let (later, long_end) = walk(16., 10, 60);
+    assert_eq!(at.position, later.position);
+    assert!(at.finished && later.finished && (end..end + 10).contains(&long_end));
+}

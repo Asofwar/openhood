@@ -324,6 +324,15 @@ fn turned() -> f32 {
     pose.rotation[1].abs()
 }
 
+/// The turn clip of the fixture carries the horse to the very limit of one
+/// step, so whether it is also asked about that is left to the rounding.
+fn turns(asked: &[Question]) -> usize {
+    asked
+        .iter()
+        .filter(|question| matches!(question, Question::Turn { .. }))
+        .count()
+}
+
 #[test]
 fn a_refused_final_turn_fails_the_route_and_leaves_the_horse_as_it_stands() {
     let _scene = scene(3., 1000.);
@@ -355,7 +364,7 @@ fn a_refusal_that_rests_on_an_unsupported_native_call_does_not_fail_the_route() 
     let seen = finish(|_, _| ());
     assert_no_failure(&seen);
     assert_eq!(seen.last(), Some(&(5, 0)));
-    assert_eq!(asked.borrow().len(), 1);
+    assert_eq!(turns(&asked.borrow()), 1);
 }
 
 #[test]
@@ -366,7 +375,7 @@ fn a_permitted_final_turn_is_played_and_the_route_succeeds() {
     let seen = finish(|_, _| ());
     assert_no_failure(&seen);
     assert_eq!(seen, [(15, u32::MAX), (3, 6), (5, 0)]);
-    assert_eq!(asked.borrow().len(), 1);
+    assert_eq!(turns(&asked.borrow()), 1);
     assert!((turned() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
 }
 
