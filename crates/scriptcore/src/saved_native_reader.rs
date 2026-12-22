@@ -8494,6 +8494,7 @@ mod tests {
             drop(readers);
             routes::follow::check_mounted_motion(route, guid);
             routes::tests::check_reentrant_portal_event(route);
+            routes::tests::check_portal_query();
             routes::tests::check_batch_stops_on_a_world_change(guid);
         }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
