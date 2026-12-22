@@ -14,7 +14,6 @@ namespace OpenHood.Compat
         private static Action<bool> atMaxZoom;
 
         // DeliverMap result for a handler whose script threw, apart from a failed binding.
-        private const int ScriptFault = -2;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void FollowSink(ulong owner, uint enabled);
@@ -85,16 +84,9 @@ namespace OpenHood.Compat
                 }
                 return 1;
             }
-            catch (TargetInvocationException error)
-            {
-                // The script handler threw after a successful delivery.
-                ManagedTaskBridge.CallbackFailed("camera event " + kind, 0, error);
-                return ScriptFault;
-            }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("camera event " + kind, 0, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("camera event " + kind, 0, error, 0);
             }
         }
 

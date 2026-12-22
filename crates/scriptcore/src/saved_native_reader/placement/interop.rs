@@ -173,6 +173,7 @@ pub(crate) unsafe fn find_at_depth(
         },
     };
     let package = crate::save_resource_scope::active_package().ok().flatten();
+    let threw = std::cell::Cell::new(false);
     let result = mounted::find(request, package.as_deref(), |[x, y, z], facing| {
         let Some(callback) = (unsafe { validator(check) })? else {
             return Ok(true);
@@ -180,11 +181,16 @@ pub(crate) unsafe fn find_at_depth(
         match unsafe { callback(x, y, z, facing) } {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(Unsupported),
+            status => {
+                threw.set(status == crate::callback::SCRIPT_FAULT);
+                Err(Unsupported)
+            }
         }
     });
     match result {
         Ok(place) => unsafe { publish(place, point, angle) },
+        // The script's own check failed and is counted. No place was found.
+        Err(Unsupported) if threw.get() => 0,
         Err(Unsupported) => {
             super::trace("search", || {
                 format!(
@@ -229,10 +235,14 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .sea_level = Some(2.);
+            unsafe extern "system" fn throw(_: f32, _: f32, _: f32, _: f32) -> i32 {
+                crate::callback::SCRIPT_FAULT
+            }
+            let check: std::cell::Cell<Validator> = std::cell::Cell::new(accept);
             let search = |call, ignored| {
                 let mut check = Check {
                     version: 1,
-                    callback: Some(accept),
+                    callback: Some(check.get()),
                 };
                 let descriptor = if matches!(&call, PlacementCall::Mono(_)) {
                     std::ptr::addr_of_mut!(check).cast()
@@ -277,6 +287,23 @@ mod tests {
                 search(PlacementCall::Automation(range), null_mut()),
                 (0, [-1.; 3])
             );
+            // A check that threw finds no place. Its error is counted by the
+            // bridge and is no unsupported call.
+            let calls = || {
+                READERS
+                    .lock()
+                    .unwrap()
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .unimplemented
+                    .clone()
+            };
+            let before = calls();
+            check.set(throw);
+            let found = search(PlacementCall::Mono(range), packed.as_mut_ptr().cast());
+            assert_eq!(found, (0, [-1.; 3]));
+            assert_eq!(calls(), before);
         });
     }
 

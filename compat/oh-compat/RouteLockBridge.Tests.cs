@@ -165,7 +165,7 @@ public static class RouteLockBridgeTests
             Console.SetOut(report);
             try
             {
-                Check(stop() == -1 && report.ToString().Contains("route fixture"), "script failure stays inside ABI");
+                Check(stop() == 0 && report.ToString().Contains("route fixture"), "script failure stays inside ABI");
             }
             finally { Console.SetOut(stderr); }
         }

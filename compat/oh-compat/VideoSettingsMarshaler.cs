@@ -34,8 +34,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Cannot deliver video state change. " + error.GetBaseException());
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("video state", 0, error, 0);
             }
         }
 

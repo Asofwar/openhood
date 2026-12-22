@@ -214,8 +214,10 @@ internal static class LegacyTaskTests
         throw new FormatException("camera " + kind);
     }
 
-    // Script functions that native code calls. The caller gets its usual
-    // answer, and the report has the error with the callback's name.
+    private const int ScriptFault = -2;
+
+    // Script functions that native code calls. The caller learns that the
+    // callback ran, and the report has the error with the callback's name.
     private static void CheckCallbackFailures()
     {
         const ulong owner = 0xFEDCBA9876543210UL;
@@ -224,11 +226,11 @@ internal static class LegacyTaskTests
         IntPtr pointer = Marshal.GetIUnknownForObject(broken);
         IntPtr lookPointer = Marshal.GetIUnknownForObject(look);
         Require((int)Internal("AnimationPlaybackBridge", "Register", pointer) == 1
-            && (int)Internal("AnimationPlaybackBridge", "Deliver", owner) == 0, "animation finished");
+            && (int)Internal("AnimationPlaybackBridge", "Deliver", owner) == ScriptFault, "animation finished");
         Require((int)Internal("AnimationPlaybackBridge", "RegisterLook", 9u, lookPointer) == 1
-            && (int)Internal("AnimationPlaybackBridge", "DeliverLook", 9u, 3) == 0, "look-at event");
+            && (int)Internal("AnimationPlaybackBridge", "DeliverLook", 9u, 3) == ScriptFault, "look-at event");
         var token = (IntPtr)Internal("CasModelBridge", "Retain", pointer);
-        Require((int)Internal("CasModelBridge", "Finish", token, owner, 1) == 0, "model swap");
+        Require((int)Internal("CasModelBridge", "Finish", token, owner, 1) == ScriptFault, "model swap");
         Internal("AnimationPlaybackBridge", "Register", IntPtr.Zero);
         Marshal.Release(pointer);
         Marshal.Release(lookPointer);
@@ -242,22 +244,88 @@ internal static class LegacyTaskTests
         Internal("CameraFollowBridge", "DeliverMap", 2u, 1u);
         Marshal.FreeHGlobal(type);
         Marshal.FreeHGlobal(method);
+        Action<ulong, IntPtr, int, bool> list = (task, handle, kind, reset) => { throw new FormatException("list"); };
+        IntPtr listPointer = Marshal.GetIUnknownForObject(list);
+        Require((int)Internal("SacsEventBridge", "DispatchClip", listPointer, owner, IntPtr.Zero) == ScriptFault, "clip list");
+        Marshal.Release(listPointer);
+        // Never reached the script: native code records the unsupported call,
+        // and it is no error of a script.
+        Action wrong = () => { };
+        IntPtr wrongPointer = Marshal.GetIUnknownForObject(wrong);
+        Require((int)Internal("AnimationPlaybackBridge", "Register", wrongPointer) == 1
+            && (int)Internal("AnimationPlaybackBridge", "Deliver", 0xBADUL) == 0, "a wrong signature is not delivered");
+        Internal("AnimationPlaybackBridge", "Register", IntPtr.Zero);
+        Marshal.Release(wrongPointer);
         // The end of a task is no error of the callback it happens in.
         Internal("ManagedTaskBridge", "CallbackFailed", "reset", owner,
             new TargetInvocationException(new Sims3.SimIFace.ResetException()));
         Internal("ManagedTaskBridge", "CheckFailures");
         string total = (string)Internal("ScriptFailures", "TakeSummary");
         foreach (string callback in new[] { "animation finished", "look-at event 3", "model swap",
-            "portal lock", "camera event 2" })
+            "portal lock", "camera event 2", "clip list" })
             Require(total.Contains("; callback " + callback + " System.FormatException 1"),
                 callback + " is missing in " + total);
         Require(!total.Contains("reset"), "a reset is no failure: " + total);
+        Require(!total.Contains("animation finished System.Reflection"), "an undelivered callback is no script failure: " + total);
+        CheckEventYield();
+    }
+
+    private delegate void QueueHandler(uint type, uint subtype, uint id, string message);
+
+    // GameObject.FadeIn(yield: true) in the handler of a clip event that no
+    // task waits for. The check stands in the game's own Simulator class.
+    private static void CheckEventYield()
+    {
+        const uint queue = 0x22fffff0;
+        string cause = "Attempting to yield in a non-yielding context - ";
+        QueueHandler handler = (type, subtype, id, message) => { throw new Exception(cause); };
+        IntPtr pointer = Marshal.GetIUnknownForObject(handler);
+        TextWriter console = Console.Out;
+        var log = new StringWriter();
+        Console.SetOut(log);
+        try
+        {
+            Require((int)Internal("SacsEventBridge", "RegisterQueue", queue, pointer) == 1, "queue");
+            for (int i = 0; i < 5; ++i)
+                Require((int)Internal("SacsEventBridge", "Dispatch", queue, 80u, 6u, 102u, IntPtr.Zero, 0) == ScriptFault,
+                    "the handler ran");
+        }
+        finally { Console.SetOut(console); }
+        string[] lines = log.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Require(lines.Length == 3 && lines[0].Contains("SCRIPT_EVENT_YIELD event 80/6 id 102 in LegacyTaskTests"),
+            "a named line at counts 1, 2 and 4: " + log);
+        Require(Internal("ScriptFailures", "TakeSummary") == null, "the yield is no script failure");
+        Require(((string)Internal("ScriptFailures", "TakeYields")).StartsWith("SCRIPT_EVENT_YIELD total 5; "), "its total");
+        // Nothing else is excused, neither another error nor another callback.
+        cause = "Attempting to walk";
+        Internal("SacsEventBridge", "Dispatch", queue, 80u, 6u, 102u, IntPtr.Zero, 0);
+        Internal("SacsEventBridge", "RegisterQueue", queue, IntPtr.Zero);
+        Marshal.Release(pointer);
+        Action<ulong> finished = id => { throw new Exception("Attempting to yield in a non-yielding context - "); };
+        pointer = Marshal.GetIUnknownForObject(finished);
+        Internal("AnimationPlaybackBridge", "Register", pointer);
+        Internal("AnimationPlaybackBridge", "Deliver", 5UL);
+        Internal("AnimationPlaybackBridge", "Register", IntPtr.Zero);
+        Marshal.Release(pointer);
+        string total = (string)Internal("ScriptFailures", "TakeSummary");
+        Require(total.Contains("callback SACS event 80 System.Exception 1")
+            && total.Contains("callback animation finished System.Exception 1"), "other failures count: " + total);
     }
 
     private static void CheckScriptFailures()
     {
         long tick = ManagedTaskBridge.Now();
-        Internal("ManagedTaskBridge", "KeepPlaying", true);
+        // An error while the save loads stays in the log, but does not fail
+        // the measured session that begins later.
+        Internal("ManagedTaskBridge", "CallbackFailed", "loading", 7UL, new FormatException("early"));
+        Require(((string)Internal("ScriptFailures", "Report")).Contains("callback loading"), "a boot test sees it");
+        TextWriter output = Console.Out;
+        var early = new StringWriter();
+        Console.SetOut(early);
+        try { Internal("ManagedTaskBridge", "KeepPlaying", true); }
+        finally { Console.SetOut(output); }
+        Require(early.ToString().Contains("While loading, not counted for the session: SCRIPT_TASK_FAILED total 1; callback loading"),
+            "loading errors are named apart: " + early);
         Require((string)Internal("ScriptFailures", "Report") == "", "no script has failed yet");
         var threaded = new Actor { ExecuteType = 3 };
         threaded.Step = () =>

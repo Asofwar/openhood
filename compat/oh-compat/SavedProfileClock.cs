@@ -377,7 +377,7 @@ namespace OpenHood.Compat
 
         private static void ReportScripts()
         {
-            foreach (string line in new[] { ScriptFailures.TakeSummary(), ScriptRestarts.TakeSummary(),
+            foreach (string line in new[] { ScriptFailures.TakeSummary(), ScriptFailures.TakeYields(), ScriptRestarts.TakeSummary(),
                 ScriptRestarts.TakePolls() })
                 if (line != null)
                     BootTrace.Stage(line);

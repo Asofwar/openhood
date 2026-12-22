@@ -180,7 +180,7 @@ pub(crate) fn advance() {
                 json!([n.first, n.second, n.third, status == 1]),
             );
         }
-        if status < 0 {
+        if status < 0 && !crate::callback::ran(status) {
             crate::saved_native_reader::record_unimplemented("ServiceCallback");
         }
     }

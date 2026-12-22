@@ -30,8 +30,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("photo result", task, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("photo result", task, error, 0);
             }
         }
 

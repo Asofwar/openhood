@@ -101,8 +101,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("look-at event " + kind, task, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("look-at event " + kind, task, error, 0);
             }
         }
 
@@ -117,8 +116,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("animation finished", owner, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("animation finished", owner, error, 0);
             }
         }
     }

@@ -145,7 +145,7 @@ internal static class PlacementValidatorTests
                 try
                 {
                     Console.SetOut(reported);
-                    Require((int)check.DynamicInvoke(-1f, 2f, 5f, 7f) == -1, "managed fault lost");
+                    Require((int)check.DynamicInvoke(-1f, 2f, 5f, 7f) == -2, "managed fault lost");
                     Require(reported.ToString().Contains("synthetic rejection"), "missing fault diagnostic");
                 }
                 finally

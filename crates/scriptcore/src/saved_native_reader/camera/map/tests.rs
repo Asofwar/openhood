@@ -68,15 +68,12 @@ fn tick() {
 }
 
 #[test]
-fn a_script_fault_in_a_map_handler_stops_under_its_own_name() {
+fn a_script_fault_in_a_map_handler_is_no_unsupported_call() {
     mounted(|| {
-        RESULT.set(-2);
+        RESULT.set(crate::callback::SCRIPT_FAULT);
         notify_mode(true);
         RESULT.set(1);
-        assert_eq!(
-            reader(|r| r.unimplemented.keys().copied().collect::<Vec<_>>()),
-            ["OnCameraMapViewEnabled:script_exception"]
-        );
+        assert!(reader(|r| r.unimplemented.is_empty()));
     });
 }
 

@@ -74,7 +74,8 @@ pub(crate) fn dispatch() {
                 .is_some_and(|models| models.owner == *owner)
         });
         let guid = target.map_or(0, |(_, guid)| guid);
-        if finish(notice.token.get(), guid, i32::from(target.is_some())) != 1 {
+        let status = finish(notice.token.get(), guid, i32::from(target.is_some()));
+        if !crate::callback::ran(status) {
             crate::saved_native_reader::record_unimplemented(
                 "CASUtils_SetOutfitInGameObjectDelayedImpl",
             );

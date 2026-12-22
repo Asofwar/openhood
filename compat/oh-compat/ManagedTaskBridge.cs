@@ -112,8 +112,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("command", 0, error);
-                return -1;
+                return CallbackStatus("command", 0, error, -1);
             }
         }
 
@@ -151,8 +150,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("service " + kind, unchecked((ulong)id), error);
-                return -1;
+                return CallbackStatus("service " + kind, unchecked((ulong)id), error, -1);
             }
         }
 
@@ -1170,6 +1168,9 @@ namespace OpenHood.Compat
         /// </summary>
         internal static void KeepPlaying(bool keep)
         {
+            // What failed while the save was loading is not part of the session.
+            if (keep)
+                ScriptFailures.StartSession();
             keepPlaying = keep;
         }
 
@@ -1201,6 +1202,27 @@ namespace OpenHood.Compat
                     + id.ToString("X16"));
             else
                 ScriptFailures.RecordAs("callback " + callback, id, Now(), error);
+        }
+
+        // Answer of a callback that ran and whose script threw.
+        internal const int ScriptFault = -2;
+
+        /// <summary>
+        /// The answer to native code after an error in a callback. Reflection
+        /// wraps what the script threw. That is the script's own failure and is
+        /// counted here, so native code goes on. Any other error means that the
+        /// callback never ran. The caller answers <paramref name="undelivered"/>,
+        /// which native code records as an unsupported call.
+        /// </summary>
+        internal static int CallbackStatus(string callback, ulong id, Exception error, int undelivered)
+        {
+            if (error is TargetInvocationException)
+            {
+                CallbackFailed(callback, id, error);
+                return ScriptFault;
+            }
+            Console.Error.WriteLine("CALLBACK_NOT_DELIVERED " + callback + " object " + id.ToString("X16") + ": " + error);
+            return undelivered;
         }
 
         internal static void CheckFailures()

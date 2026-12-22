@@ -61,8 +61,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("task result", task, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("task result", task, error, 0);
             }
         }
 
@@ -95,8 +94,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("model swap", owner, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("model swap", owner, error, 0);
             }
         }
     }

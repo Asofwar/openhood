@@ -46,8 +46,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("stairs", actor, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("stairs", actor, error, 0);
             }
         }
 
@@ -108,8 +107,9 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
+                // Only the script runs above. The event itself was sent.
                 ManagedTaskBridge.CallbackFailed("route event " + kind, router, error);
-                return -1;
+                return 0;
             }
         }
 

@@ -409,8 +409,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("World query failed. " + error.Message);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("world query " + id, guid, error, 0);
             }
         }
     }

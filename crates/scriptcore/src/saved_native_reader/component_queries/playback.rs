@@ -51,7 +51,7 @@ fn deliver(owner: u64, count: usize) -> bool {
     };
     let mut ok = true;
     for _ in 0..count {
-        ok &= finished(owner) == 1;
+        ok &= crate::callback::ran(finished(owner));
     }
     ok
 }

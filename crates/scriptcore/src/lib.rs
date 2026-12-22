@@ -97,6 +97,8 @@ mod cas_text_search;
 mod catalog_products;
 #[cfg(native_stubs)]
 use catalog_products::design_presets;
+#[cfg(any(native_stubs, test))]
+mod callback;
 mod clip_ids;
 #[cfg(any(native_stubs, test))]
 mod clouds;

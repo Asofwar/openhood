@@ -64,10 +64,10 @@ pub(crate) fn yielding(host: u64, key: Tgi, priority: i32, callback: *mut c_void
         Some(|result| {
             // This is the original P/Invoke call on the resumed thread.
             // No reference to the borrowed callable wrapper escapes the call.
-            !callback.is_null()
-                && SINK
-                    .get()
-                    .is_some_and(|sink| sink(callback, caller, result) == 1)
+            if callback.is_null() {
+                return 0;
+            }
+            SINK.get().map_or(0, |sink| sink(callback, caller, result))
         }),
     )
 }
@@ -83,7 +83,7 @@ pub(in crate::saved_native_reader) fn acquire_driver_with(
         key,
         priority,
         |key| Some(load_graph(key)),
-        None::<fn(u32) -> bool>,
+        None::<fn(u32) -> i32>,
     )
 }
 
@@ -104,7 +104,7 @@ fn acquire(
     key: Tgi,
     priority: i32,
     load_graph: impl FnOnce(Tgi) -> Option<Graph>,
-    mut notify: Option<impl FnOnce(u32) -> bool>,
+    mut notify: Option<impl FnOnce(u32) -> i32>,
 ) -> u32 {
     #[cfg(native_stubs)]
     crate::saved_native_reader::meteor_trace::graph(host, key);
@@ -136,10 +136,14 @@ fn acquire(
     let Some(notify) = notify else {
         return result;
     };
-    if notify(result) {
+    let status = notify(result);
+    if status == 1 {
         return VIA_CALLBACK;
     }
     release_object(result, u32::from(DRIVER_TAG));
+    if crate::callback::ran(status) {
+        return NULL_RESULT;
+    }
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers
             .active

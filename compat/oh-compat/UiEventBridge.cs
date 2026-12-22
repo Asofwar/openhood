@@ -117,9 +117,6 @@ namespace OpenHood.Compat
             }
         }
 
-        // Notify result for a callback whose script threw, apart from a failed delivery.
-        private const int ScriptFault = -2;
-
         // Service notifications are dispatched on the simulator thread.
         // Remove one-shot delegates first: their handlers may enqueue more.
         private static int Notify(int kind, uint handle, IntPtr data, int count)
@@ -177,16 +174,9 @@ namespace OpenHood.Compat
                 callback.DynamicInvoke(args);
                 return 1;
             }
-            catch (TargetInvocationException error)
-            {
-                // The delegate ran and its script threw.
-                ManagedTaskBridge.CallbackFailed("UI callback " + kind, handle, error);
-                return ScriptFault;
-            }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("UI callback " + kind, handle, error);
-                return -1;
+                return ManagedTaskBridge.CallbackStatus("UI callback " + kind, handle, error, -1);
             }
         }
 
@@ -231,8 +221,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("UI property getter " + property, window, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("UI property getter " + property, window, error, 0);
             }
         }
 
@@ -293,8 +282,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                ManagedTaskBridge.CallbackFailed("UI property 0x" + property.ToString("X8"), window, error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("UI property 0x" + property.ToString("X8"), window, error, 0);
             }
         }
 

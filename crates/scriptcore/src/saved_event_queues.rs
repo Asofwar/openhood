@@ -44,14 +44,14 @@ impl Event {
         else {
             return false;
         };
-        sink(
+        crate::callback::ran(sink(
             self.queue.handle,
             family,
             subtype,
             id,
             self.message.as_ptr(),
             length,
-        ) == 1
+        ))
     }
 }
 
