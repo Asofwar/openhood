@@ -235,9 +235,12 @@ impl Material {
             indicator: (shader == INDICATOR_SHADER)
                 .then(|| IndicatorMaterial::read(header.remaining()))
                 .transpose()?,
-            jet: (shader == super::PARTICLE_JET_SHADER)
-                .then(|| super::JetMaterial::read(graph, header.remaining()))
-                .transpose()?,
+            jet: matches!(
+                shader,
+                super::PARTICLE_JET_SHADER | super::PRECIPITATION_SHADER
+            )
+            .then(|| super::JetMaterial::read(graph, header.remaining()))
+            .transpose()?,
             animation: if shader == super::PARTICLE_ANIM_SHADER {
                 super::AnimMaterial::read(header.remaining())?
             } else {

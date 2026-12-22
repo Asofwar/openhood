@@ -29,6 +29,7 @@ mod resources;
 mod sky;
 mod timing;
 pub use probe::SceneProbe;
+pub(super) use resources::ShadowView;
 use resources::{
     set_opacity, FadedModel, LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines,
     TerrainShadowView,
@@ -36,7 +37,7 @@ use resources::{
 use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
 
-const SHADOW_FORMAT: TextureFormat = TextureFormat::Depth32Float;
+pub(super) const SHADOW_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
 /// A mesh placed at its authored world coordinates, with optional visible parts.
 pub struct StaticBatch<'a> {
@@ -154,6 +155,7 @@ pub struct SceneEffects<'a> {
     pub burnt: &'a [&'a BurntFloor],
     pub particles: Option<&'a ParticlePass>,
     pub indicators: &'a [IndicatorDraw<'a>],
+    pub precipitation: Option<super::PrecipitationDraw<'a>>,
     pub fallback: Option<&'a GpuCube>,
 }
 
@@ -541,8 +543,9 @@ impl SceneRenderer {
         });
         let cascade_passes = if cascades.is_some() { CASCADES } else { 0 };
         let shadow_passes = cascade_passes + usize::from(inline.is_some());
+        let rain = (effects.precipitation.as_ref()).filter(|rain| !rain.places.is_empty());
         let queries = (light.timestamps && device.features().contains(Features::TIMESTAMP_QUERY))
-            .then(|| FrameQueries::new(device, shadow_passes + 1));
+            .then(|| FrameQueries::new(device, shadow_passes + 1 + usize::from(rain.is_some())));
         if let Some(cascades) = cascades {
             for (index, (cascade, shadow)) in cascades
                 .iter()
@@ -593,6 +596,27 @@ impl SceneRenderer {
             bytemuck::bytes_of(&params),
         );
         preview.write_camera(queue, camera, probe_yaw);
+        let mut falling = self
+            .resources
+            .precipitation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rain) = rain {
+            let falling = match falling.take().filter(|held| held.holds(rain)) {
+                Some(held) => falling.insert(held),
+                None => falling.insert(self.resources.precipitation(device, rain)),
+            };
+            falling.write(queue, camera, rain)?;
+            let times = queries.as_ref();
+            falling.encode_cover(
+                &self.resources.rain_pipelines,
+                &mut encoder,
+                rain,
+                times.map(|queries| queries.writes(shadow_passes + 1)),
+            );
+        } else {
+            *falling = None;
+        }
         let lighting =
             self.resources
                 .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
@@ -702,6 +726,10 @@ impl SceneRenderer {
                     (&self.resources.jets, lighting.as_ref()),
                 )?;
             }
+            if let Some((rain, falling)) = rain.zip(falling.as_ref()) {
+                let gpu = (device, &self.resources.rain_pipelines);
+                falling.draw(gpu, &mut pass, preview, rain, lighting.as_ref())?;
+            }
             if let Some(particles) = effects.particles.filter(|_| !refract) {
                 particles.draw(&mut pass);
             }
@@ -751,7 +779,8 @@ impl SceneRenderer {
         }
         let earlier_timing = prepared.as_mut().and_then(|shadow| shadow.timing.take());
         let timing = queries.map(|queries| {
-            PendingSceneTiming::new(queries.resolve(device, queue, &mut encoder), earlier_timing)
+            let times = queries.resolve(device, queue, &mut encoder);
+            PendingSceneTiming::new(times, earlier_timing, rain.is_some())
         });
         queue.submit([encoder.finish()]);
         Ok(timing)

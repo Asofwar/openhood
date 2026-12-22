@@ -1,6 +1,8 @@
 //! Current lot presentation. The script host publishes only plain scalar
 //! records. Each renderer owns the copy it retains across frames.
 
+use crate::precipitation::Precipitation;
+
 /// Roof light settings in the byte order shared by the lot and scene.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -58,6 +60,7 @@ pub struct Environment {
     pub snow: f32,
     pub leaf_loss: f32,
     pub foliage_color: f32,
+    pub precipitation: Precipitation,
 }
 
 impl Default for Environment {
@@ -77,6 +80,7 @@ impl Default for Environment {
             snow: 0.,
             leaf_loss: 0.,
             foliage_color: 0.,
+            precipitation: Precipitation::default(),
         }
     }
 }
