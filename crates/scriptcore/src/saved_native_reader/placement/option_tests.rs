@@ -1342,6 +1342,40 @@ fn a_nested_holder_takes_its_objects_along_and_a_put_down_object_blocks_again() 
     });
 }
 
+/// A plate that counts in its slot stands where the table has brought it, and
+/// the spot it was taken from is free.
+#[test]
+fn an_object_on_a_moved_table_blocks_only_its_new_spot() {
+    use crate::saved_native_reader::{object_position, set_object_position, slot_links};
+    let mut marked = catalog_definition(0x1a, &[0; 6]);
+    let at = marked.len() - 40;
+    marked[at..at + 4].copy_from_slice(&0x800_0000_u32.to_le_bytes());
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 4 * 2]);
+    let scene = Scene {
+        replaced: vec![
+            (JIG_MODEL, marked),
+            (oh_formats::lot::rooms::definition_key(LOT, 1), rooms),
+        ],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let table = slot_holder(Some(LOT));
+        stand(table, [1.5, 5., 0.5]);
+        let plate = neighbour(JIG_MODEL, 1);
+        assert_eq!(slot_links::attach_to_slot(plate, table, 45, 0, 0), 0);
+        let [plate_at, table_at] = [plate, table].map(object_position);
+        let spots = [[1.5, 5., 0.5], FREE_SPOT];
+        let shows = |spot: [f32; 3]| {
+            let to = std::array::from_fn(|i| spot[i] + table_at[i] - plate_at[i]);
+            set_object_position(table, to);
+            spots.map(|spot| pose_answer(7, 0, spot))
+        };
+        assert_eq!(shows(spots[0]), [NO, YES]);
+        assert_eq!(shows(spots[1]), [YES, NO]);
+    });
+}
+
 /// Sets the Location flag of an object that stands on a roof.
 fn put_on_roof(object: u64) {
     let mut readers = READERS.lock().unwrap();

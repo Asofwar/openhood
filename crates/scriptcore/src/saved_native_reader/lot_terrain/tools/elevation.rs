@@ -1,7 +1,11 @@
 //! Shape and pond edits retain just the touched vertex pairs. Undo checks
 //! those vertices and preserves independent edits elsewhere on the grid.
 
-use super::super::{constraints, floors, HeightGrid, Surface, TerrainGrid};
+use super::super::{
+    constraints, floors,
+    objects::{self, Objects},
+    HeightGrid, Surface, TerrainGrid,
+};
 use super::{
     bytes, ensure, save_resource_scope, Arc, Context, Coverage, Ground, Package, Reader, Result,
 };
@@ -82,6 +86,7 @@ impl<'a> Grids<'a> {
 }
 
 pub(super) fn level(
+    reader: &mut Reader,
     package: &Package,
     lot: &Ground,
     [[x0, z0], [x1, z1]]: [[u32; 2]; 2],
@@ -91,7 +96,7 @@ pub(super) fn level(
     let area = (x0.min(x1).max(1)..=x0.max(x1).min(width.saturating_sub(1))).flat_map(|x| {
         (z0.min(z1).max(1)..=z0.max(z1).min(depth.saturating_sub(1))).map(move |z| ([x, z], 1.))
     });
-    collect(package, lot, area, |_, _, _, old| {
+    collect(reader, package, lot, area, |_, _, _, old| {
         Ok(Sample {
             height: target,
             water: old.water.map(|_| target - 1.),
@@ -100,6 +105,7 @@ pub(super) fn level(
 }
 
 pub(super) fn sculpt(
+    reader: &mut Reader,
     package: &Package,
     lot: &Ground,
     operation: u32,
@@ -107,7 +113,7 @@ pub(super) fn sculpt(
     amount: f32,
     alternate: bool,
 ) -> Result<Option<Change>> {
-    collect(package, lot, coverage, |grids, at, weight, old| {
+    collect(reader, package, lot, coverage, |grids, at, weight, old| {
         let delta = weight * amount;
         let height = match operation {
             1 => old.height + delta,
@@ -132,6 +138,7 @@ pub(super) fn sculpt(
 }
 
 fn collect(
+    reader: &mut Reader,
     package: &Package,
     lot: &Ground,
     points: impl IntoIterator<Item = ([u32; 2], f32)>,
@@ -140,11 +147,15 @@ fn collect(
     let ground = bytes(package, floors::height_grid_key(lot.lot))?.context("missing heights")?;
     let water = bytes(package, floors::terrain_grid_key(lot.lot))?;
     let grids = Grids::read(&ground, water.as_deref(), lot.size, lot.layer)?;
+    let inside = |at: [u32; 2]| (0..2).all(|i| at[i] != 0 && at[i] < lot.size[i]);
+    let points = points.into_iter().filter(|&(at, _)| inside(at));
+    let points: Vec<_> = points.collect();
+    let Some(range) = range(points.iter().map(|&(at, _)| at)) else {
+        return Ok(None);
+    };
+    let objects = Objects::read(reader, package, lot.lot, range);
     let mut vertices = Vec::new();
     for (at, weight) in points {
-        if at[0] == 0 || at[1] == 0 || at[0] >= lot.size[0] || at[1] >= lot.size[1] {
-            continue;
-        }
         let before = grids.sample(at)?;
         let after = sample(&grids, at, weight, before)?;
         if before != after
@@ -155,8 +166,8 @@ fn collect(
                 &grids.ground,
                 at,
                 lot.layer,
-                before.height,
-                after.height,
+                [before.height, after.height],
+                &objects,
             )?
         {
             vertices.push(Vertex { at, before, after });
@@ -166,6 +177,15 @@ fn collect(
         size: lot.size,
         layer: lot.layer,
         vertices,
+    }))
+}
+
+/// The lowest and the highest X and Z.
+fn range(mut points: impl Iterator<Item = [u32; 2]>) -> Option<[[u32; 2]; 2]> {
+    let first = points.next()?;
+    Some(points.fold([first; 2], |[low, high], at| {
+        let pick = |of: fn(u32, u32) -> u32, edge: [u32; 2]| [0, 1].map(|i| of(edge[i], at[i]));
+        [pick(u32::min, low), pick(u32::max, high)]
     }))
 }
 
@@ -189,6 +209,14 @@ impl Change {
         let initial = (!reader.terrain_edits.contains_key(&id))
             .then(|| Surface::read(&grids.ground, self.layer, self.size))
             .transpose()?;
+        let edited = self.vertices.iter();
+        let edited = edited.map(|edit| (edit.at, edit.before.height != edit.after.height));
+        let followers = match range(edited.clone().map(|(at, _)| at)) {
+            Some(range) => {
+                Objects::read(reader, package, id, range).followers(reader, package, edited)
+            }
+            None => Vec::new(),
+        };
         let [nx, nz] = self.size.map(|n| n as usize + 1);
         for edit in &self.vertices {
             let row = edit.at[0] as usize * nz + edit.at[1] as usize;
@@ -203,6 +231,9 @@ impl Change {
         let edits = std::iter::once((ground_key, ground.clone()))
             .chain(water.as_ref().map(|bytes| (water_key, bytes.clone())));
         save_resource_scope::replace_grids(package, edits)?;
+        if let Some(routing) = &mut reader.routing {
+            routing.dirty_lots.insert(id);
+        }
         reader
             .routes
             .cache
@@ -216,6 +247,6 @@ impl Change {
                 surface.update(edit.at, target.height);
             }
         }
-        Ok(())
+        objects::settle(reader, &followers)
     }
 }

@@ -35,7 +35,7 @@ const NO_WATER_BOUNDARY: f32 = -10_000.0;
 /// One saved lot as the level queries see it.
 pub(crate) struct LotView {
     pub(crate) id: u64,
-    pub(super) origin: [f32; 3],
+    pub(crate) origin: [f32; 3],
     pub(super) sin: f32,
     pub(super) cos: f32,
     pub(super) width: u32,
@@ -411,7 +411,7 @@ impl LotView {
         self.floor_at(LotPoint { x, y: 0., z }, level, true)
     }
 
-    pub(super) fn water_at(&self, point: LotPoint) -> Result<Option<f64>, Unsupported> {
+    pub(crate) fn water_at(&self, point: LotPoint) -> Result<Option<f64>, Unsupported> {
         if !self.contains(point) {
             return Ok(None);
         }
@@ -750,7 +750,7 @@ impl LotView {
         self.deck.fountain([point.x, point.z], level)
     }
 
-    pub(super) fn raised_water(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+    pub(crate) fn raised_water(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         if !self.contains(point) {
             return Ok(false);
         }

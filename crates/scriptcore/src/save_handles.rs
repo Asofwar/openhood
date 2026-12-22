@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 #[allow(unsafe_code)]
 mod write;
@@ -1051,10 +1051,52 @@ pub(super) fn room_at_lot_position(
 /// The lot frames read so far and the package they come from. An edit of a lot
 /// mounts a new package, and the weak reference keeps the address of the old
 /// one from being used again.
-type LotFrames = (
-    std::sync::Weak<oh_dbpf::Package>,
-    HashMap<u64, SavedLotFootprint>,
-);
+#[derive(Default)]
+struct LotFrames {
+    owner: std::sync::Weak<oh_dbpf::Package>,
+    read: HashMap<u64, SavedLotFootprint>,
+    order: Option<Vec<u64>>,
+}
+
+static FRAMES: Mutex<Option<LotFrames>> = Mutex::new(None);
+
+impl LotFrames {
+    /// What was read of `package`, which replaces that of another one.
+    fn of<'a>(
+        cached: &'a mut Option<Self>,
+        package: &std::sync::Arc<oh_dbpf::Package>,
+    ) -> &'a mut Self {
+        let mounted = cached
+            .take()
+            .filter(|frames| frames.owner.as_ptr() == std::sync::Arc::as_ptr(package));
+        cached.insert(mounted.unwrap_or_else(|| Self {
+            owner: std::sync::Arc::downgrade(package),
+            ..Self::default()
+        }))
+    }
+}
+
+/// Which of two lots the world lists first. `World_GetLotLocationImpl` and
+/// everything else that looks for the lot of a point takes that one when the
+/// frames of both hold the point.
+pub(super) fn first_listed_lot(
+    package: &std::sync::Arc<oh_dbpf::Package>,
+    lots: [u64; 2],
+) -> Result<u64> {
+    let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let frames = LotFrames::of(&mut frames, package);
+    let order = match &frames.order {
+        Some(order) => order,
+        None => frames
+            .order
+            .insert(crate::saved_world_objects::placement_order(package)?),
+    };
+    let place = |lot| order.iter().position(|&id| id == lot);
+    let [Some(first), Some(second)] = lots.map(place) else {
+        bail!("a lot is not in the manager list");
+    };
+    Ok(lots[usize::from(second < first)])
+}
 
 /// Whether the saved lot's own frame holds the world X and Z, the test by
 /// which `World_GetLotLocationImpl` picks the lot. [`lot_location_on_lot`]
@@ -1064,13 +1106,8 @@ pub(super) fn lot_frame_holds(
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<bool> {
-    static FRAMES: Mutex<Option<LotFrames>> = Mutex::new(None);
     let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    let mounted = frames
-        .take()
-        .filter(|(owner, _)| owner.as_ptr() == std::sync::Arc::as_ptr(package));
-    let (_, read) = frames
-        .insert(mounted.unwrap_or_else(|| (std::sync::Arc::downgrade(package), HashMap::new())));
+    let read = &mut LotFrames::of(&mut frames, package).read;
     if let Some(frame) = read.get(&lot_id) {
         return Ok(frame.holds(position));
     }
