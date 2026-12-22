@@ -86,12 +86,13 @@ pub(crate) fn start(owner: u32, guid: u64, flags: u32) -> bool {
         {
             return false;
         }
-        frame.retired_props.extend(item.unbind_for_reset(actor));
+        // A delayed pre-reset pose must not reclaim the same actor.
+        item.replace_actor(actor, 0, &mut frame);
         for (key, value) in parameters(flags) {
             item.set_param(key, value);
         }
         frame.changes.push(TrackChange::StopAll { object: guid });
-        frame.retired_props.extend(item.set_actor(actor, guid));
+        item.replace_actor(actor, guid, &mut frame);
         let requested = item.enter(actor, enter, &mut frame).is_ok()
             && item.request(actor, loops, 0x40, &mut frame) == 0;
         reader

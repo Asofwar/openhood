@@ -1816,7 +1816,7 @@ fn native_forwarder(
                 "NativeAggregate16(crate::saved_native_reader::object_resource_key(_arg0))",
             ),
             ("ScriptCore.EventQueue", "EventQueue_CreateEventQueueImpl") => (
-                Scalar("u32"), &[Pointer], "unsafe { crate::saved_event_queues::create(_arg0) }",
+                Scalar("u32"), &[Pointer], "crate::saved_event_queues::create(_arg0)",
             ),
             ("ScriptCore.EventQueue", "EventQueue_ReleaseEventQueueImpl") => (
                 Void, &[Scalar("u32")], "crate::saved_event_queues::release(_arg0);",

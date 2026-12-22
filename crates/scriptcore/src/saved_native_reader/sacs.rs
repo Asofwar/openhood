@@ -19,6 +19,7 @@ pub(crate) mod clips;
 pub(crate) mod composite;
 #[cfg(native_stubs)]
 pub(super) mod props;
+pub(super) mod release;
 #[cfg(native_stubs)]
 pub(crate) mod strings;
 
@@ -59,7 +60,7 @@ pub(crate) fn pause(handle: u32, actor: u32, pause: bool) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let Some(d) = driver(reader, handle) else {
+    let Some(d) = open_driver(reader, handle) else {
         return 0;
     };
     let accepted = d.set_paused(actor, pause);
@@ -266,7 +267,14 @@ fn schedule(reader: &mut Reader, handle: u32) {
     }
 }
 
-fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
+/// Puts a restored driver on the frame list if it has work of its own.
+pub(super) fn schedule_restored(reader: &mut Reader, handle: u32) {
+    if driver(reader, handle).is_some_and(|item| item.needs_update()) {
+        schedule(reader, handle);
+    }
+}
+
+pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
     #[cfg(native_stubs)]
     trace_enter_releases(frame, origin);
     #[cfg(native_stubs)]
@@ -337,6 +345,14 @@ pub(super) fn deliver(frame: Frame) {
     }
 }
 
+/// The driver behind a handle a script still holds.
+fn open_driver(reader: &mut Reader, handle: u32) -> Option<&mut SavedDriver> {
+    if reader.closed_drivers.contains(&handle) {
+        return None;
+    }
+    driver(reader, handle)
+}
+
 fn driver(reader: &mut Reader, handle: u32) -> Option<&mut SavedDriver> {
     live_driver(
         &mut reader.runtime_drivers,
@@ -355,6 +371,9 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
         let Some(reader) = readers.active.as_mut() else {
             return;
         };
+        if reader.closed_drivers.contains(&handle) {
+            return;
+        }
         let origin = Origin::new(reader, "enter", handle).request(actor, state, 0);
         let world = &reader.world;
         // A newly created model has no restored pose. Its entry has to drive
@@ -389,13 +408,10 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
                     if driver.needs_update() {
                         schedule(reader, handle);
                     }
-                    #[cfg(native_stubs)]
-                    trace_enter_releases(&mut frame, &origin);
-                    #[cfg(native_stubs)]
-                    props::retire(reader, frame.retired_props.drain(..), &origin);
                 }
                 Err(step) => refuse_steps(reader, SACS_ENTER_STATE, &origin, &[step]),
             }
+            commit(reader, &mut frame, &origin);
         }
     }
     deliver(frame);
@@ -420,11 +436,11 @@ pub(crate) fn request_state(
         };
         // Managed code applies timeout checks to heartbeat events. Only a
         // resolved bridge creates a state-arrival callback at this boundary.
-        if bridge_actor != 0 && driver(reader, bridge).is_some() {
+        if bridge_actor != 0 && open_driver(reader, bridge).is_some() {
             frame.bridge = Some((bridge, bridge_actor));
         }
         let origin = Origin::new(reader, "request", handle).request(actor, state, flags);
-        let Some(item) = driver(reader, handle) else {
+        let Some(item) = open_driver(reader, handle) else {
             return -2;
         };
         let result = item.request(actor, state, flags, &mut frame);
@@ -473,12 +489,14 @@ pub(super) fn first_driver(reader: &Reader, guid: u64, key: oh_dbpf::Tgi) -> Opt
         }
     }
     // Runtime slots are allocated in order. Priority is not part of the key.
+    // A closed driver that only waits for its props has left the component.
     reader
         .runtime_driver_hosts
         .iter()
         .filter_map(|(&handle, &host)| {
-            (host == guid && reader.runtime_drivers.get(&handle)?.definition().0 == key)
-                .then_some(handle)
+            let driver = reader.runtime_drivers.get(&handle)?;
+            let listed = !reader.closed_drivers.contains(&handle) || !driver.is_idle();
+            (host == guid && listed && driver.definition().0 == key).then_some(handle)
         })
         .min()
 }
@@ -515,6 +533,7 @@ pub(crate) fn update_sacs() -> usize {
             }
             commit(reader, &mut frame, &origin);
         }
+        release::retire_idle(reader);
     }
     deliver(frame);
     applied
@@ -561,17 +580,16 @@ fn run_driver(
 ) -> bool {
     let world = &reader.world;
     let live = |guid| world.handle_for_guid(guid).is_some();
+    let ready = driver.needs_update();
+    if !ready && (driver.entry_suspended() || driver.apply_initial_enter(live)) {
+        return true;
+    }
+    driver.promote_entry();
+    // A call since the last frame can take the work away: a wait on a bridge,
+    // a pause, a reset, a replaced role. The original visits such a driver
+    // too and finds nothing to do.
     if !driver.needs_update() {
-        if driver.entry_suspended() || driver.pending_entry().is_none() && driver.suspended() {
-            return true;
-        }
-        return match driver.apply_initial_enter(live) {
-            Ok(()) => true,
-            Err(step) => {
-                refuse_steps(reader, SACS_ENTER_STATE, origin, &[step]);
-                false
-            }
-        };
+        return true;
     }
     // The manager retries a driver while it asks for another immediate
     // update. Unconsumed work goes back on the next frame.
@@ -579,12 +597,13 @@ fn run_driver(
     let advanced = driver.run_pass(frame, &mut props::DriverScene { reader, origin }, direct);
     #[cfg(not(native_stubs))]
     let advanced = driver.run_pass(frame, &mut (live, || reader.sacs_random.unit()), direct);
+    // A refused role is out of the schedule, the others go on.
+    if driver.needs_update() {
+        schedule(reader, handle);
+    }
     if let Err(steps) = advanced {
         refuse_steps(reader, REQUEST, origin, &steps);
         return false;
-    }
-    if driver.needs_update() {
-        schedule(reader, handle);
     }
     true
 }

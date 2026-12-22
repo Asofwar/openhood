@@ -7,6 +7,10 @@ const HOST: u64 = 0xfedc_ba98_7654_3210;
 
 #[cfg(native_stubs)]
 mod props;
+#[cfg(native_stubs)]
+mod release;
+#[cfg(native_stubs)]
+mod schedule;
 
 fn key(group: u32) -> Tgi {
     Tgi {
@@ -114,7 +118,7 @@ fn installed_catalog_toy_can_enter_its_pose_during_script_construction() -> Resu
         if handle >> 24 != u32::from(DRIVER_TAG) {
             return 0;
         }
-        let queue = unsafe { saved_event_queues::create(std::ptr::null_mut()) };
+        let queue = saved_event_queues::create(std::ptr::null_mut());
         with_driver(handle, |driver| {
             driver.attach_queue(saved_event_queues::retain(queue));
             driver.update_event_filter(0, 2, 0, 1);

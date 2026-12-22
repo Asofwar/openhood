@@ -7,7 +7,7 @@ use oh_formats::{
     types,
 };
 
-const PROP: Tgi = Tgi {
+pub(super) const PROP: Tgi = Tgi {
     type_id: 0x139f_7591,
     group: 7,
     instance: 71,
@@ -24,7 +24,7 @@ const RIG: Tgi = Tgi {
     instance: 74,
 };
 
-fn resources() -> Result<SavedWorldMount> {
+pub(super) fn resources() -> Result<SavedWorldMount> {
     let mut body = vec![7];
     for component in [
         0x54cb_7ebbu32,
@@ -68,11 +68,13 @@ fn resources() -> Result<SavedWorldMount> {
         &bytes,
         false,
     )?;
-    writer.add(
-        CLIP,
-        &component_queries::playback::fixture_clip(5, 0.125),
-        false,
-    )?;
+    for instance in [CLIP.instance, 76, 77] {
+        writer.add(
+            Tgi { instance, ..CLIP },
+            &component_queries::playback::fixture_clip(5, 0.125),
+            false,
+        )?;
+    }
     writer.add(RIG, b"rig", false)?;
     mount_saved_world(Package::from_bytes(writer.finish()?)?.into(), None, None)
 }
@@ -149,6 +151,12 @@ fn fixture() -> u32 {
     handle
 }
 
+/// Every running clip ends; the next frame's update sees it.
+pub(super) fn end_clips() {
+    assert!(component_queries::playback::advance(10., 10.));
+    sacs::update_sacs();
+}
+
 fn only_prop() -> u64 {
     let mut readers = READERS.lock().unwrap();
     let world = readers.active.as_mut().unwrap();
@@ -196,6 +204,9 @@ fn prop_play_replaces_an_owned_object_and_driver_release_retires_the_last_one() 
     assert_ne!(first, second);
     assert_eq!(reader::object_is_valid(first), 0);
     release_object(handle, u32::from(DRIVER_TAG));
+    // The clip the state started still holds the prop.
+    assert_eq!(reader::object_is_valid(second), 1);
+    end_clips();
     assert_eq!(reader::object_is_valid(second), 0);
     assert_eq!(reader::object_is_valid(HOST), 1);
     assert!(world.unsupported_calls()?.is_empty());
@@ -239,6 +250,7 @@ fn an_object_bound_to_a_prop_role_becomes_the_drivers_prop() -> Result<()> {
         .unwrap()
         .pending_adds_started = true;
     release_object(handle, u32::from(DRIVER_TAG));
+    end_clips();
     assert_eq!(reader::object_is_valid(HOST + 1), 0);
     assert_eq!(reader::object_is_valid(HOST), 1);
     assert!(world.unsupported_calls()?.is_empty());
@@ -292,6 +304,7 @@ fn set_actor_leaves_the_role_to_an_animated_object_without_a_rig() -> Result<()>
     // The role took the object: it goes with the driver.
     with_reader(&|reader| reader.pending_adds_started = true);
     release_object(handle, u32::from(DRIVER_TAG));
+    end_clips();
     assert_eq!(reader::object_is_valid(HOST + 1), 0);
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())

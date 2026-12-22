@@ -411,6 +411,9 @@ pub(crate) struct Reader {
     object_handles: HashMap<u32, usize>,
     #[cfg(any(native_stubs, test))]
     runtime_drivers: HashMap<u32, SavedDriver>,
+    /// Handles scripts have closed while the host's component keeps the
+    /// driver. Only native work still resolves them.
+    closed_drivers: BTreeSet<u32>,
     /// Host object whose SACS component lists each runtime driver.
     #[cfg(any(native_stubs, test))]
     runtime_driver_hosts: HashMap<u32, u64>,
@@ -954,6 +957,7 @@ impl SavedNativeReader {
             object_handles: HashMap::new(),
             #[cfg(any(native_stubs, test))]
             runtime_drivers: HashMap::new(),
+            closed_drivers: BTreeSet::new(),
             #[cfg(any(native_stubs, test))]
             runtime_driver_hosts: HashMap::new(),
             #[cfg(native_stubs)]
@@ -1781,6 +1785,7 @@ pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
         let handle = (tag << 24) | slot;
         reader.object_handles.insert(handle, ordinal);
         *reader.resolved.entry(type_id).or_default() += 1;
+        sacs::schedule_restored(reader, handle);
         return handle;
     }
     let count = reader.unresolved.unrestored.entry(type_id).or_default();
@@ -1879,6 +1884,9 @@ pub(super) fn replan_route_from_position(handle: u32, position: [f32; 3]) -> [u8
 pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) -> R) -> Option<R> {
     let mut readers = READERS.lock().ok()?;
     let reader = readers.active.as_mut()?;
+    if reader.closed_drivers.contains(&handle) {
+        return None;
+    }
     #[cfg(any(native_stubs, test))]
     if let Some(driver) = reader.runtime_drivers.get_mut(&handle) {
         return Some(action(driver));
@@ -1929,6 +1937,9 @@ use sacs::acquire::acquire_driver_with;
 pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
+            if reader.closed_drivers.contains(&handle) {
+                return;
+            }
             let object = reader.world.handle_for_guid(guid).map_or(0, |_| guid);
             let bind = match object {
                 0 => sacs::props::ActorBind::Write,
@@ -1945,9 +1956,10 @@ pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
                 &mut reader.payloads,
                 handle,
             ) {
-                let retired = driver.set_actor(name, object);
+                let mut frame = crate::saved_sacs::Frame::default();
+                driver.replace_actor(name, object, &mut frame);
                 if bind == sacs::props::ActorBind::Unknown {
-                    if let Some(old) = retired {
+                    for &old in &frame.retired_props {
                         sacs::trace_set_actor(
                             &origin,
                             name,
@@ -1957,7 +1969,7 @@ pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
                         );
                     }
                 }
-                sacs::props::retire(reader, retired, &origin);
+                sacs::commit(reader, &mut frame, &origin);
             }
         }
     }
@@ -1975,24 +1987,9 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
     }
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
-            #[cfg(any(native_stubs, test))]
             if expected_tag == u32::from(DRIVER_TAG) {
-                if let Some(driver) = reader.runtime_drivers.remove(&handle) {
-                    reader.runtime_driver_hosts.remove(&handle);
-                    #[cfg(native_stubs)]
-                    {
-                        let mut driver = driver;
-                        let origin = sacs::Origin::detached(
-                            "release_driver",
-                            handle,
-                            Some(driver.graph_key()),
-                        );
-                        sacs::props::retire(reader, driver.take_props(), &origin);
-                    }
-                    #[cfg(not(native_stubs))]
-                    drop(driver);
-                    return;
-                }
+                sacs::release::close(reader, handle);
+                return;
             }
             if let Some(slot) = reader.object_handles.remove(&handle) {
                 if slot >= reader.saved_payload_count {
@@ -2974,6 +2971,10 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
         }
         !hosted
     });
+    let (runtime, saved) = (&reader.runtime_drivers, &reader.object_handles);
+    reader
+        .closed_drivers
+        .retain(|handle| runtime.contains_key(handle) || saved.contains_key(handle));
     for (origin, props) in props {
         sacs::props::retire(reader, props, &origin);
     }
@@ -8413,6 +8414,9 @@ mod tests {
         enter_sacs_state(cancelled, actor, enter);
         assert!(has_pending_sacs());
         release_object(cancelled, 0x20);
+        // The host's component still carries the entry out.
+        assert!(has_pending_sacs());
+        assert_eq!(update_sacs(), 1);
         assert!(!has_pending_sacs());
         assert_eq!(sacs::request_state(cancelled, actor, enter, 0, 0, 0, 0), -2);
         assert_eq!(sacs::request_state(facial, actor, enter, 0, 0, 0, 0), -1);

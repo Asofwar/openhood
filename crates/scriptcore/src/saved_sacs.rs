@@ -59,10 +59,32 @@ struct Entry {
 }
 
 /// Per-instance state shared with the animation controller until completion.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct ActiveClip {
     pub mirrored: bool,
     pub mask: Option<Tgi>,
+    pub end: ClipEnd,
+}
+
+/// Set once a clip has played to its end. It outlives the clip and tells an
+/// end from a clip that was stopped or replaced on the way.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClipEnd(Arc<std::sync::atomic::AtomicBool>);
+
+impl ClipEnd {
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn reached(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for ClipEnd {
+    fn eq(&self, other: &Self) -> bool {
+        self.reached() == other.reached()
+    }
 }
 
 #[cfg(any(native_stubs, test))]
@@ -130,7 +152,7 @@ impl SavedDriver {
             }
         }
         Ok(Self {
-            actors: BTreeMap::new(),
+            actors: request::unscheduled(&saved),
             walkers: saved.actors.iter().map(|a| a.name).collect(),
             selected_actor: saved.selected_actor,
             owned_props: saved
@@ -226,8 +248,9 @@ impl SavedDriver {
     /// graph only starts clips on bound actors.
     ///
     /// Returns whether the driver was newly added to the update list. This
-    /// phase is limited to a driver without an active state, or a restored
-    /// one whose other actors are idle, and to an entry that delivers no event.
+    /// phase is limited to a driver without an active state or another actor's
+    /// queued entry, or a restored one whose other actors are idle, and to an
+    /// entry that delivers no event.
     pub(super) fn queue_initial_enter(
         &mut self,
         actor: u32,
@@ -239,10 +262,15 @@ impl SavedDriver {
         if self.actors.keys().any(|&other| other != actor) {
             return None;
         }
-        if self.created_props.contains(&actor) {
+        // The full entry takes the prop back and answers the owed bridges.
+        if self.created_props.contains(&actor) || self.owes_bridges(actor) {
             return None;
         }
         let (key, first) = match &self.source {
+            DriverSource::Runtime {
+                pending: Some(entry),
+                ..
+            } if entry.actor != actor => return None,
             DriverSource::Runtime {
                 key,
                 pending,
@@ -333,39 +361,19 @@ impl SavedDriver {
                 })
     }
 
-    /// Commits one queued entry during the separate animation update pass.
-    pub(super) fn apply_initial_enter(
-        &mut self,
-        is_live: impl Fn(u64) -> bool,
-    ) -> Result<(), Refusal> {
-        use request::Check;
-        let mut refusal = Refusal {
-            actor: 0,
-            object: 0,
-            current: 0,
-            state: 0,
-            target: 0,
-            flags: 0,
-            node: None,
-            check: Check::NoPendingEntry,
+    /// Commits a queued entry during the separate animation update pass.
+    /// Returns false without an entry. One that now has to post events or
+    /// lost an object it plays on stays queued for the pass through the graph.
+    pub(super) fn apply_initial_enter(&mut self, is_live: impl Fn(u64) -> bool) -> bool {
+        let DriverSource::Runtime {
+            pending: Some(entry),
+            ..
+        } = self.source
+        else {
+            return false;
         };
-        let DriverSource::Runtime { pending, .. } = &mut self.source else {
-            return Err(refusal);
-        };
-        let Some(entry) = pending.take() else {
-            return Err(refusal);
-        };
-        refusal.actor = entry.actor;
-        refusal.object = entry.object;
-        refusal.state = entry.state;
-        refusal.target = entry.state;
-        if !self.entry_events_are_silent() {
-            refusal.check = Check::EntryEvent;
-            return Err(refusal);
-        }
-        if !self.entry_is_live(entry, &is_live) {
-            refusal.check = Check::EntryObject;
-            return Err(refusal);
+        if !self.entry_events_are_silent() || !self.entry_is_live(entry, &is_live) {
+            return false;
         }
         let started = self
             .graph
@@ -375,23 +383,6 @@ impl SavedDriver {
             .flatten()
             .map(|play| (play.clip, self.bindings[&play.actor.unwrap_or(entry.actor)]))
             .collect();
-        if let DriverSource::Runtime { active, clips, .. } = &mut self.source {
-            *active = Some(entry);
-            self.actors.remove(&entry.actor);
-            *clips = started;
-        }
-        Ok(())
-    }
-
-    /// Checks the declaration, including an actor that has no object.
-    pub(crate) fn has_actor(&self, name: u32) -> bool {
-        self.graph.actors.contains(&name)
-    }
-
-    /// Discard an optimized initial entry as well as the actor's ordinary
-    /// playback. A delayed pre-reset pose must not reclaim the same actor.
-    #[cfg(native_stubs)]
-    pub(crate) fn unbind_for_reset(&mut self, name: u32) -> Option<u64> {
         if let DriverSource::Runtime {
             pending,
             active,
@@ -399,34 +390,82 @@ impl SavedDriver {
             ..
         } = &mut self.source
         {
-            if pending.is_some_and(|entry| entry.actor == name) {
-                *pending = None;
-            }
-            if active.is_some_and(|entry| entry.actor == name) {
-                *active = None;
-                clips.clear();
-            }
+            *pending = None;
+            *active = Some(entry);
+            self.actors.remove(&entry.actor);
+            *clips = started;
         }
-        self.set_actor(name, 0)
+        true
     }
 
-    /// Records the resolved object associated with a declared actor.
-    pub(crate) fn set_actor(&mut self, name: u32, object: u64) -> Option<u64> {
-        let mut retired = None;
-        if self.has_actor(name) {
-            if self.bindings.get(&name) != Some(&object) {
-                self.actors.remove(&name);
-                retired = self.displace(name);
+    /// Checks the declaration, including an actor that has no object.
+    pub(crate) fn has_actor(&self, name: u32) -> bool {
+        self.graph.actors.contains(&name)
+    }
+
+    /// Forgets where an actor stands and what it was asked to do, a queued
+    /// first entry included, and answers every bridge it still owes. A
+    /// driver that waits on one would otherwise wait for ever.
+    pub(super) fn clear_walker(&mut self, name: u32, out: &mut request::Frame) {
+        let bridges = self.take_playback(name).into_bridges();
+        out.release.extend(bridges);
+        match &mut self.source {
+            DriverSource::Runtime {
+                pending,
+                active,
+                clips,
+                ..
+            } => {
+                if pending.is_some_and(|entry| entry.actor == name) {
+                    *pending = None;
+                }
+                if active.is_some_and(|entry| entry.actor == name) {
+                    *active = None;
+                    clips.clear();
+                }
             }
-            self.remember_walker(name);
-            self.bindings.insert(name, object);
-            if let DriverSource::Saved(saved) = &mut self.source {
+            DriverSource::Saved(saved) => {
                 if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {
-                    actor.object = object;
+                    actor.states = [0; 6];
+                    actor.control = 0;
+                    actor.queued_states.clear();
+                    actor.operations.retain(|op| op.driver == -1);
                 }
             }
         }
-        retired
+    }
+
+    /// Records the resolved object associated with a declared actor. Another
+    /// object takes the role over where it stands: a clip on the old one still
+    /// holds the actor, later nodes play on the new one. Without an object
+    /// the actor stops standing anywhere.
+    pub(crate) fn replace_actor(&mut self, name: u32, object: u64, out: &mut request::Frame) {
+        if !self.has_actor(name) {
+            return;
+        }
+        if object == 0 {
+            if self.stands(name) {
+                self.selected_actor = 0;
+            }
+            self.clear_walker(name, out);
+        }
+        if self.bindings.get(&name) != Some(&object) {
+            out.retired_props.extend(self.displace(name));
+        }
+        self.remember_walker(name);
+        self.bindings.insert(name, object);
+        if let DriverSource::Saved(saved) = &mut self.source {
+            if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {
+                actor.object = object;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_actor(&mut self, name: u32, object: u64) -> Option<u64> {
+        let mut frame = request::Frame::default();
+        self.replace_actor(name, object, &mut frame);
+        frame.retired_props.pop()
     }
 
     fn open_parameter(&mut self, name: u32, value: u32) -> &mut u32 {
@@ -773,7 +812,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(driver.apply_initial_enter(is_live).is_ok());
+        assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             driver.source,
             DriverSource::Runtime {
@@ -785,7 +824,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(driver.apply_initial_enter(is_live).is_err());
+        assert!(!driver.apply_initial_enter(is_live));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
             None,
@@ -844,7 +883,7 @@ mod tests {
             &driver.source,
             DriverSource::Runtime { active: None, clips, .. } if clips.is_empty()
         ));
-        assert!(driver.apply_initial_enter(is_live).is_ok());
+        assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             &driver.source,
             DriverSource::Runtime { active: Some(Entry { state: POSE, .. }), clips, .. } if clips == &[(clip, 77)]
@@ -855,7 +894,7 @@ mod tests {
         let mut gone = SavedDriver::new_runtime(key, Arc::clone(&graph), -2);
         gone.set_actor(ACTOR, 77);
         assert_eq!(gone.queue_initial_enter(ACTOR, POSE, is_live), Some(true));
-        assert!(gone.apply_initial_enter(|_| false).is_err());
+        assert!(!gone.apply_initial_enter(|_| false));
         assert!(matches!(
             gone.source,
             DriverSource::Runtime { active: None, .. }
@@ -863,7 +902,7 @@ mod tests {
 
         // The managed wrapper's sink subscribes only to messages on acquire.
         let mut with_sink = SavedDriver::new_runtime(key, graph, -2);
-        let queue = unsafe { create(std::ptr::null_mut()) };
+        let queue = create(std::ptr::null_mut());
         with_sink.attach_queue(retain(queue));
         release(queue);
         with_sink.update_event_filter(0, MESSAGE_EVENT, 0, 1);
@@ -872,7 +911,7 @@ mod tests {
             with_sink.queue_initial_enter(ACTOR, POSE, is_live),
             Some(true)
         );
-        assert!(with_sink.apply_initial_enter(is_live).is_ok());
+        assert!(with_sink.apply_initial_enter(is_live));
         Ok(())
     }
 
@@ -920,7 +959,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(driver.apply_initial_enter(is_live).is_ok());
+        assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             &driver.source,
             DriverSource::Runtime { active: Some(Entry { state: 1, .. }), clips, .. } if clips == &[(clip, 801)]
@@ -1006,24 +1045,24 @@ mod tests {
             Some(true)
         );
         driver.set_actor(FACIAL_IDLE_ACTOR, 124);
-        assert!(driver.apply_initial_enter(is_live).is_err());
+        assert!(!driver.apply_initial_enter(is_live));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
-            Some(true)
+            Some(false)
         );
-        assert!(driver.apply_initial_enter(|guid| guid == 123).is_err());
+        assert!(!driver.apply_initial_enter(|guid| guid == 123));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
-            Some(true)
+            Some(false)
         );
-        let queue = unsafe { create(std::ptr::null_mut()) };
+        let queue = create(std::ptr::null_mut());
         driver.attach_queue(retain(queue));
         release(queue);
         // A sink that only takes messages still receives nothing; one that
         // takes animation-done events may observe the entry.
         driver.update_event_filter(0, MESSAGE_EVENT, 0, 1);
         driver.update_event_filter(0x50, 5, 0, 1);
-        assert!(driver.apply_initial_enter(is_live).is_err());
+        assert!(!driver.apply_initial_enter(is_live));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
             None
@@ -1032,10 +1071,13 @@ mod tests {
             driver.source,
             DriverSource::Runtime {
                 active: None,
-                pending: None,
+                pending: Some(_),
                 ..
             }
         ));
+        // The pass through the graph takes the entry over.
+        driver.promote_entry();
+        assert!(driver.pending_entry().is_none() && driver.needs_update());
         Ok(())
     }
 
@@ -1053,7 +1095,7 @@ mod tests {
         driver.emit(&mut out, 3, 10);
         assert!(out.is_empty());
         assert_eq!(driver.filters.len(), 5);
-        let handle = unsafe { create(std::ptr::null_mut()) };
+        let handle = create(std::ptr::null_mut());
         driver.attach_queue(retain(handle));
         driver.emit(&mut out, 3, 10);
         assert_eq!(out.len(), 1);
@@ -1107,8 +1149,8 @@ mod tests {
 
         let mut driver = fixture()?;
         // Null is the supported callback-free form and has no COM pointer to dereference.
-        let first = unsafe { create(std::ptr::null_mut()) };
-        let second = unsafe { create(std::ptr::null_mut()) };
+        let first = create(std::ptr::null_mut());
+        let second = create(std::ptr::null_mut());
         let queue = retain(first).context("first test queue")?;
         let old = Arc::downgrade(&queue);
         driver.attach_queue(Some(queue));

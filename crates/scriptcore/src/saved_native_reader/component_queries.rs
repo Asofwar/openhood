@@ -1292,8 +1292,7 @@ mod tests {
             speed: 1.,
             flags: 0,
             ticket: std::sync::Arc::new(ActiveClip {
-                mirrored: false,
-                mask: None,
+                ..ActiveClip::default()
             }),
         };
         // Its Play node therefore still reaches the refusal.

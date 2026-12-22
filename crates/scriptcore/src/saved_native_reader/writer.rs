@@ -116,7 +116,11 @@ impl Writer {
         let state = driver.persisted(|reference| {
             let id = match reference {
                 Bridge::Saved(index, _) => Id::Saved(index),
-                Bridge::Live(handle, _) => object(reader, handle)?,
+                // Nobody is left to answer. The stream has a null for that.
+                Bridge::Live(handle, _) => match object(reader, handle) {
+                    Some(id) => id,
+                    None => return Some(-1),
+                },
             };
             if !self.ids.contains_key(&id) {
                 pending.push(id);
@@ -229,6 +233,9 @@ pub(crate) fn save_object(writer: u32, handle: u32) -> i32 {
     let Some(reader) = readers.active.as_ref() else {
         return -1;
     };
+    if reader.closed_drivers.contains(&handle) {
+        return -1;
+    }
     let Some(id) = object(reader, handle) else {
         return -1;
     };

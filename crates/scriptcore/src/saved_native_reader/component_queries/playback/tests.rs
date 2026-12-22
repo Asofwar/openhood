@@ -49,8 +49,8 @@ fn protection_is_local_to_current_and_latest_nodes_and_keeps_the_pending_ticket(
     t.mark_interruptible(4, false);
     assert!(!t.playback.tracks[&4].next.as_ref().unwrap().interruptible);
     let ticket = Arc::new(ActiveClip {
-        mirrored: false,
         mask: Some(key(42)),
+        ..ActiveClip::default()
     });
     t.queue_sacs(4, actor(13, 1., false), 1, Arc::clone(&ticket));
     assert_eq!(t.take_finished(), 1);
@@ -64,6 +64,35 @@ fn protection_is_local_to_current_and_latest_nodes_and_keeps_the_pending_ticket(
     assert_eq!(track.current.as_ref().unwrap().key.instance, 13);
     assert!(Arc::ptr_eq(track.sacs.as_ref().unwrap(), &ticket));
     assert!(track.next_sacs.is_none());
+}
+
+#[test]
+fn only_a_clip_that_plays_to_its_end_is_marked_as_ended() {
+    // The mark comes with the last half second of the clip.
+    let play = |t: &mut AnimationTracks, duration| {
+        let ticket = Arc::new(ActiveClip::default());
+        let end = ticket.end.clone();
+        let mut clip = actor(11, 1., false);
+        clip.duration = Some(duration);
+        t.queue_sacs(4, clip, 0, ticket);
+        end
+    };
+    let mut t = AnimationTracks::default();
+    let end = play(&mut t, 2.);
+    t.advance(1.);
+    assert!(!end.reached());
+    t.stop(4);
+    assert!(!end.reached());
+    let end = play(&mut t, 2.);
+    t.advance(1.);
+    let next = play(&mut t, 2.);
+    assert!(!end.reached());
+    t.advance(1.6);
+    assert!(next.reached());
+    assert!(t.playback.tracks[&4].sacs.is_some());
+    let end = play(&mut t, 0.);
+    t.advance(0.1);
+    assert!(end.reached());
 }
 
 fn actor(id: u64, speed: f32, notify: bool) -> Actor {
