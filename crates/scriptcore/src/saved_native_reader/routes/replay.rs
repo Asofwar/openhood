@@ -330,3 +330,116 @@ pub(crate) fn stair_ends() -> Vec<([u64; 2], NodePoint, Option<i8>)> {
     .expect("search world");
     ends
 }
+
+/// Take a saved flight away, put it back, build a copy of it under another
+/// owner and take that away too. The planner must see the saved passages
+/// again after each return and none in between. Returns whether a plan
+/// climbed the flight, before and after.
+pub(crate) fn rebuild_flight(lot: u64, stair: oh_formats::lot::ModularStairPlacement) -> [bool; 2] {
+    let foot_and_head = passages(lot, stair.owner)[0].1;
+    let climb = |plans: &[TracedPlan]| {
+        let mut path = None;
+        replay(plans, |_, done| path = Some((done.status, done.nodes)));
+        path.unwrap()
+    };
+    let plan = [TracedPlan {
+        start: foot_and_head[0],
+        goal: foot_and_head[1],
+        flags: 0x0100_8000,
+        mode: 3,
+    }];
+    let saved = passages(lot, stair.owner);
+    let before = climb(&plan);
+    let edit = |stair, present| {
+        let mut readers = super::super::READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        slot_portals::edit_flight(reader, lot, stair, present, true).expect("known flight");
+    };
+    edit(stair, false);
+    assert!(passages(lot, stair.owner).is_empty(), "{stair:?}");
+    edit(stair, true);
+    assert_same(&passages(lot, stair.owner), &saved);
+    let after = climb(&plan);
+    assert_eq!(after.0, before.0, "{stair:?}");
+    let climbed = [&before, &after].map(|(_, nodes)| nodes.iter().any(|n| n.2 == stair.owner));
+
+    edit(stair, false);
+    let copy = oh_formats::lot::ModularStairPlacement { owner: 77, ..stair };
+    for _ in 0..2 {
+        edit(copy, true);
+        assert_same(&passages(lot, copy.owner), &saved);
+        edit(copy, false);
+        assert!(passages(lot, copy.owner).is_empty(), "{stair:?}");
+    }
+    edit(stair, true);
+    assert_same(&passages(lot, stair.owner), &saved);
+    climbed
+}
+
+type Passage = crate::route_search::planner::portal_cost::PortalObject;
+
+/// The owner's passages in the planner's table, in the order they were made,
+/// and the world points of their ends.
+fn passages(lot: u64, owner: u64) -> Vec<(Passage, [PlanPoint; 2])> {
+    let package = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .expect("mounted package");
+    let readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_ref().expect("mounted reader");
+    let ground = |x, z| ground_height(reader, &package, x, z);
+    let world = SavedSearchWorld::from_routing(
+        reader,
+        &package,
+        &reader.routes.cache,
+        &ground,
+        WorldSources::default(),
+        RouteFilter::default(),
+        None,
+    )
+    .expect("search world");
+    let view = world.lot(lot).expect("lot");
+    let table = world.lot_portals(lot, None).expect("portal table");
+    // The ground outside.
+    let table = table.prepared(4).ok().expect("current portal table");
+    let list = table.connectivity.portal_list.iter();
+    let mut made: Vec<_> = list.filter(|p| p.owner == owner).collect();
+    made.sort_by_key(|p| p.number);
+    made.into_iter()
+        .map(|p| {
+            let ends = p.ends.map(|end| {
+                let [x, z] = view.world_xz([end.x, end.z]);
+                PlanPoint {
+                    x,
+                    z,
+                    level: end.level,
+                }
+            });
+            (Passage::clone(p), ends)
+        })
+        .collect()
+}
+
+/// Equal but for the owner, the identity and the last digits of the points.
+fn assert_same(made: &[(Passage, [PlanPoint; 2])], saved: &[(Passage, [PlanPoint; 2])]) {
+    assert_eq!(made.len(), saved.len());
+    for ((made, _), (saved, _)) in made.iter().zip(saved) {
+        let mut same = made.clone();
+        (same.id, same.number, same.owner) = (saved.id, saved.number, saved.owner);
+        let near = |a: &mut NodePoint, b: &NodePoint| {
+            // The limit within which the original takes them for the same.
+            if (a.x - b.x).abs().max((a.z - b.z).abs()) < 0.005 {
+                (a.x, a.z) = (b.x, b.z);
+            }
+        };
+        for (a, b) in same.ends.iter_mut().zip(&saved.ends) {
+            near(a, b);
+        }
+        for (a, b) in same.variants.iter_mut().zip(&saved.variants) {
+            for (a, b) in a.points.iter_mut().zip(&b.points) {
+                near(a, b);
+            }
+        }
+        assert_eq!(&same, saved);
+    }
+}
