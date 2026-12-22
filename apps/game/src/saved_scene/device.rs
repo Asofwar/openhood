@@ -153,7 +153,8 @@ pub(super) fn driver_state(device: &wgpu::Device) -> String {
 
 /// GPU bytes for the objects of one lot. The main view of a full lot and its
 /// reflection do not fit into the base budget together, and then each capture
-/// uploads models again. A card with little memory keeps the base.
+/// uploads models again; the largest home seen so far needs about 400 MiB.
+/// A card with little memory keeps the base.
 /// So does one that was `lost` before, perhaps for want of memory.
 pub(super) fn object_budget(adapter: &wgpu::Adapter, lost: bool) -> u64 {
     object_budget_for(adapter.get_info().device_type, own_memory(adapter), lost)
@@ -166,7 +167,7 @@ fn object_budget_for(kind: wgpu::DeviceType, own_memory: Option<u64>, lost: bool
         && kind == wgpu::DeviceType::DiscreteGpu
         && own_memory.is_some_and(|bytes| bytes >= ENOUGH - ENOUGH / 16);
     if large {
-        320 << 20
+        448 << 20
     } else {
         super::ASSET_BUDGET as u64
     }
@@ -339,8 +340,8 @@ mod tests {
         };
         assert_eq!(budget(DiscreteGpu, Some(24), true), 256);
         let mib = |kind, gib| budget(kind, gib, false);
-        assert_eq!(mib(DiscreteGpu, Some(4)), 320);
-        assert_eq!(mib(DiscreteGpu, Some(24)), 320);
+        assert_eq!(mib(DiscreteGpu, Some(4)), 448);
+        assert_eq!(mib(DiscreteGpu, Some(24)), 448);
         assert_eq!(mib(DiscreteGpu, Some(3)), 256);
         assert_eq!(mib(DiscreteGpu, None), 256);
         // These call the memory of the system their own.
