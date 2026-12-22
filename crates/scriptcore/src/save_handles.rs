@@ -282,6 +282,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         .context("invalid save handle")?;
     let indexed = index(&name)?;
     let source = crate::save_changes::resolve(&name).context("selected slot was removed")?;
+    crate::save_changes::keep_opened(&source);
     let slot = &indexed;
     let household = slot
         .active_household()
