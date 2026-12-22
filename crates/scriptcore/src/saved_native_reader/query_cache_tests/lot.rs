@@ -1182,6 +1182,60 @@ fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The lists follow attaching, moving and detaching through the calls the
+/// scripts use, also when several of them come between two queries.
+#[test]
+fn lot_lists_follow_a_holder_with_its_children() -> anyhow::Result<()> {
+    use lot_roster::assert_lots_follow as follows;
+
+    const HOME: [f32; 3] = [30.5, 0., 40.5];
+    const AWAY: [f32; 3] = [401.2, 0., 40.5];
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [399.5, 40.])?;
+    }
+    // A move joins the holder to the manager of the lot, so the order changes.
+    // `follows` compares it with the full walk.
+    let on = |lot| {
+        let found = QueryCandidates::from_reader(|reader, candidates| {
+            lot_candidates_cached(reader, lot, -1, candidates);
+        });
+        let mut found = found.unwrap().confirmed;
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(on(5), [17, STAGE, SIM]);
+    set_position_of(STAGE, AWAY);
+    follows("holder moved alone", true, &[STAGE]);
+    assert_eq!(on(99), [STAGE]);
+    attach_to(STAGE);
+    follows("attached", true, &[17]);
+    assert_eq!(on(99), [17, STAGE]);
+    set_position_of(STAGE, HOME);
+    follows("holder moved with its child", true, &[17, STAGE]);
+    assert_eq!(on(5), [17, STAGE, SIM]);
+    // The child stays behind on the lot the holder only passed through.
+    set_position_of(STAGE, AWAY);
+    detach_from_parent(17);
+    set_position_of(STAGE, HOME);
+    follows("moved, let go and moved back", true, &[17, STAGE]);
+    assert_eq!(on(99), [17]);
+    // A demolished lot names no object.
+    lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
+    follows("demolished", false, &[17]);
+    assert_eq!(on(5), [STAGE, SIM]);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 /// Its lot is gone, so it stands outside every lot, where the original
 /// registers no footprint. Its place at home stays free.
 #[test]

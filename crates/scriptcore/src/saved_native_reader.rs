@@ -5782,8 +5782,9 @@ impl Reader {
         self.query_changes.note(self.query_revision, Some(guid));
     }
 
-    /// Steps the query revision for a change no range or sight record
-    /// depends on.
+    /// Steps the query revision for a change no range or sight record and
+    /// no lot list depends on. A list depends on the manager an object joined,
+    /// its place there and, for a global object, the lot and room it stands in.
     fn touch_none(&mut self) {
         self.query_revision = self.query_revision.wrapping_add(1);
         self.query_changes.note(self.query_revision, None);
@@ -7452,8 +7453,8 @@ fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Op
 }
 
 /// Derived query data of the active reader, valid for one pair of world
-/// and reader revisions. The range records and the sight scenes have keys of
-/// their own.
+/// and reader revisions. The range records, the lot lists and the sight
+/// scenes have keys of their own.
 #[cfg(native_stubs)]
 #[derive(Default)]
 struct QueryCache {
