@@ -1103,6 +1103,16 @@ pub(crate) struct PreparedSwarmSound {
     release_frames: u64,
 }
 
+impl PreparedSwarmSound {
+    /// Whether the voice falls silent without a stop.
+    pub(crate) fn ends(&self) -> bool {
+        !self
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.playlist || voice.samples.looped)
+    }
+}
+
 impl std::fmt::Debug for PreparedSwarmSound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedSwarmSound")

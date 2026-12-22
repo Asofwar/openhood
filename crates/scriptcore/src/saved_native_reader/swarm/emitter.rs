@@ -21,7 +21,7 @@ use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use oh_audio::ObjectSounds;
 
-use super::graph::{resolve, Host, View};
+use super::graph::{resolve_ownerless, Host, View};
 use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
     transform_point, velocity_frame, Child, Frame, Walk,
@@ -229,6 +229,30 @@ pub(super) struct Emitter {
     linked: bool,
 }
 
+/// When the last particle of the row is dead at the latest, or `None` if only
+/// a stop ends it.
+pub(super) fn lifespan(e: &ParticleRecord) -> Option<f32> {
+    let endless = e.flags & (MAINTAIN | CLAMP_TO_CYCLE) != 0
+        || e.flags & (BURST | HOLD_LAST_CYCLE) == HOLD_LAST_CYCLE;
+    if endless {
+        return None;
+    }
+    let cycles = [e.rate_period, f32::from(e.rate_cycles)];
+    emission_span(cycles, e.emit_delay, e.emit_retrigger, e.lifetime)
+}
+
+/// The latest death of a component with `cycles` (their period and number).
+pub(super) fn emission_span(
+    [period, cycles]: [f32; 2],
+    delay: [f32; 2],
+    retrigger: [f32; 2],
+    lifetime: [f32; 2],
+) -> Option<f32> {
+    let pause = if retrigger[0] >= 0. { retrigger[1] } else { 0. };
+    let first = if delay[0] >= 0. { delay[1] } else { pause };
+    (cycles > 0.).then(|| first + cycles * period + (cycles - 1.) * pause + lifetime[1])
+}
+
 impl Emitter {
     pub(super) fn new(
         effect: Arc<ParticleEffect>,
@@ -245,7 +269,7 @@ impl Emitter {
             .environment
             .surfaces
             .iter()
-            .map(|surface| resolve(host, &surface.death_effect))
+            .map(|surface| resolve_ownerless(host, &surface.death_effect))
             .collect::<Result<_>>()?;
         Ok(Self {
             scales: [
@@ -442,7 +466,7 @@ impl Emitter {
                 .environment
                 .surfaces
                 .iter()
-                .map(|s| resolve(host, &s.death_effect))
+                .map(|s| resolve_ownerless(host, &s.death_effect))
                 .collect::<Result<_>>()?;
             self.surfaces = None;
             self.index = index;
@@ -2024,12 +2048,43 @@ mod tests {
     /// Its neighbours in the chain are no longer linked across the gap.
     #[test]
     fn a_broken_link_is_left_out_of_its_chain() -> Result<()> {
+        let (mut graph, mut host) = broken_chain(1)?;
+        assert!(!graph.gaps.stuck);
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        // The first two would release the last one after 1.2 and 10 seconds.
+        let mut live = Vec::new();
+        for _ in 0..115 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+            live.push(graph.is_live());
+        }
+        assert!(live[109] && !live[114], "{live:?}");
+
+        let (mut graph, mut host) = broken_chain(0)?;
+        let reason = graph.gaps.missing_end().unwrap();
+        assert!(reason.contains("Swarm particle emitter 1"), "{reason}");
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        for _ in 0..200 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        }
+        assert!(graph.is_live(), "only a stop releases it");
+        graph.stop(false, &mut mixer);
+        for _ in 0..3 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        }
+        assert!(!graph.is_live());
+        Ok(())
+    }
+
+    /// Three linked emitters. The middle one cannot be reproduced, the last
+    /// one only continues what it is given.
+    fn broken_chain(cycles: u16) -> Result<(Graph, TestHost)> {
         let mut first = row(BURST);
         (
             first.emitter.lifetime,
             first.emitter.rate,
             first.emitter.rate_cycles,
-        ) = ([0.2; 2], vec![2.], 1);
+        ) = ([0.2; 2], vec![2.], cycles);
         let mut heavy = row(MAINTAIN);
         heavy.emitter.gravity = 1.;
         let mut last = row(MAINTAIN);
@@ -2065,7 +2120,8 @@ mod tests {
         }
         assert_eq!(counts, [vec![2, 0], vec![0, 0], vec![0, 0]]);
         assert!(graph.gaps.end.is_some());
-        Ok(())
+        graph.stop(true, &mut mixer);
+        Ok((graph, host))
     }
 
     #[test]

@@ -35,6 +35,13 @@ pub(super) struct Sequence {
     lingering: Vec<Child>,
 }
 
+/// The longest the row switches between its visuals, or `None` if it loops or
+/// waits for one of them.
+pub(super) fn lifespan(row: &oh_formats::swarm::Sequence) -> Option<f32> {
+    let timed = row.flags & LOOP == 0 && row.elements.iter().all(|e| e.time_range[0] >= 0.);
+    timed.then(|| row.elements.iter().map(|e| e.time_range[1]).sum())
+}
+
 impl Sequence {
     pub(super) fn new(
         effect: Arc<ParticleEffect>,
@@ -48,7 +55,16 @@ impl Sequence {
         let visuals = sequence
             .elements
             .iter()
-            .map(|element| super::graph::resolve(host, &element.effect))
+            .map(|element| {
+                // The sequence stops the others when it moves on.
+                let unstopped =
+                    element.time_range[0] < 0. || sequence.flags & KEEP_RUNNING_CHILDREN != 0;
+                if unstopped {
+                    super::graph::resolve_ownerless(host, &element.effect)
+                } else {
+                    super::graph::resolve(host, &element.effect)
+                }
+            })
             .collect::<Result<_>>()?;
         Ok(Self {
             effect,
@@ -189,7 +205,7 @@ impl Sequence {
         if let Some(source) = &self.visuals[self.element] {
             // Flag bit 2 asks the new visual to resume its clock; a newly
             // created visual has none, so both starts behave the same.
-            let mut graph = Graph::new(source.clone(), host)?;
+            let mut graph = Graph::again(source.clone(), host)?;
             graph.start(mixer, Some(pose), rng)?;
             self.current = Some(Child { graph, pose });
         }
@@ -209,7 +225,10 @@ impl Sequence {
 
 #[cfg(test)]
 mod tests {
-    use super::super::graph::{tests::TestHost, IDENTITY};
+    use super::super::graph::{
+        tests::{endless_visuals, TestHost},
+        IDENTITY,
+    };
     use super::super::meta::tests::{effect_with, empty_visual};
     use super::*;
     use oh_formats::swarm::{Sequence as Row, SequenceElement};
@@ -259,6 +278,30 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    /// A sequence stops a visual it has given a time, unless it keeps all.
+    #[test]
+    fn a_visual_without_an_end_needs_a_timed_element() {
+        for (time, flags, plays) in [
+            (1., LOOP, true),
+            (-1., LOOP, false),
+            (1., LOOP | KEEP_RUNNING_CHILDREN, false),
+        ] {
+            let mut host = TestHost::default();
+            host.effects.insert("child".into(), empty_visual());
+            host.effects
+                .extend(endless_visuals().map(|(name, visual)| (name.to_owned(), visual)));
+            for (effect, plays) in [("limited", true), ("stuck", plays)] {
+                let elements = vec![SequenceElement {
+                    time_range: [time; 2],
+                    effect: effect.into(),
+                }];
+                let effect = Arc::new(effect_with(Vec::new(), vec![Row { elements, flags }]));
+                let built = Sequence::new(effect, 0, &mut host);
+                assert_eq!(built.is_ok(), plays, "{time} {flags}");
+            }
+        }
     }
 
     #[test]

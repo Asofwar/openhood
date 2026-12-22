@@ -268,6 +268,18 @@ struct Particle {
     killed_by: Option<usize>,
 }
 
+/// When the last particle of the row is dead at the latest, or `None` if only
+/// a stop ends it. What its child visuals still show then is not counted.
+pub(super) fn lifespan(m: &Metaparticle) -> Option<f32> {
+    let endless = m.flags & (MAINTAIN | CLAMP_TO_CYCLE) != 0
+        || m.flags & (BURST | HOLD_LAST_CYCLE) == HOLD_LAST_CYCLE;
+    if endless {
+        return None;
+    }
+    let cycles = [m.rate_period, m.rate_cycles as f32];
+    super::emitter::emission_span(cycles, m.emit.delay, m.emit.retrigger, m.emit.lifetime)
+}
+
 /// A started child visual and the world pose it was last given.
 pub(super) struct Child {
     pub(super) graph: Graph,
@@ -285,7 +297,7 @@ impl Child {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<Self> {
-        let mut graph = Graph::new(source, host)?;
+        let mut graph = Graph::again(source, host)?;
         let pose = child_pose(owner, &placed(position));
         graph.start(mixer, Some(pose), rng)?;
         Ok(Self { graph, pose })
@@ -350,13 +362,13 @@ impl Meta {
             .get(index)
             .context("invalid metaparticle reference")?;
         let component = super::graph::resolve(host, &m.component)?;
-        let death = super::graph::resolve(host, &m.death_component)?;
+        let death = super::graph::resolve_ownerless(host, &m.death_component)?;
         validate(m, placement)?;
         let surface_deaths = m
             .environment
             .surfaces
             .iter()
-            .map(|s| super::graph::resolve(host, &s.death_effect))
+            .map(|s| super::graph::resolve_ownerless(host, &s.death_effect))
             .collect::<Result<_>>()?;
         Ok(Self {
             scales: [
@@ -443,12 +455,12 @@ impl Meta {
             .get(index)
             .context("invalid metaparticle state")?;
         let component = super::graph::resolve(host, &row.component)?;
-        let death = super::graph::resolve(host, &row.death_component)?;
+        let death = super::graph::resolve_ownerless(host, &row.death_component)?;
         let surface_deaths = row
             .environment
             .surfaces
             .iter()
-            .map(|s| super::graph::resolve(host, &s.death_effect))
+            .map(|s| super::graph::resolve_ownerless(host, &s.death_effect))
             .collect::<Result<_>>()?;
         self.index = index;
         self.component = component;
@@ -788,7 +800,7 @@ impl Meta {
             .then(|| fast_atan2(rotation[1][0], rotation[0][0]) / std::f32::consts::TAU);
         let child = match &self.component {
             Some(source) => {
-                let mut graph = Graph::new(source.clone(), host)?;
+                let mut graph = Graph::again(source.clone(), host)?;
                 if let Some(model) = self.controls.model {
                     graph.integer_parameter(0, &[model as i32]);
                 }
@@ -1625,6 +1637,39 @@ pub(super) mod tests {
         assert!(meta.particles.is_empty() && meta.lingering.is_empty());
         meta.stop(true, &mut mixer);
         assert!(!meta.is_active());
+        Ok(())
+    }
+
+    /// Nobody can stop the visual of a dead particle.
+    #[test]
+    fn death_visuals_that_lost_a_part_do_not_pile_up() -> Result<()> {
+        let mut host = host();
+        host.effects.extend(
+            super::super::graph::tests::endless_visuals()
+                .map(|(name, visual)| (name.to_owned(), visual)),
+        );
+        let dying = |death: &str| {
+            let mut dying = row(0, "child");
+            (dying.rate, dying.rate_cycles) = (vec![10.], 5);
+            dying.death_component = death.into();
+            dying
+        };
+        let error = meta(dying("stuck"), &mut host).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("nobody could stop it"),
+            "{error:#}"
+        );
+        let mut meta = meta(dying("limited"), &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        let mut most = 0;
+        for _ in 0..100 {
+            meta.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            most = most.max(meta.lingering.len());
+        }
+        // Ten deaths a second, each visual lasts two and a half.
+        assert!((20..=35).contains(&most), "{most}");
+        assert!(meta.lingering.is_empty() && !meta.is_active());
         Ok(())
     }
 

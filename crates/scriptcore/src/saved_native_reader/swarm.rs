@@ -159,6 +159,9 @@ pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
     if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
         instance.sync_auto_destroy(effect, &mut reader.sounds);
     }
+    reader
+        .particle_scene
+        .leave_out_ownerless(guid, effect, &mut reader.sounds);
 }
 
 pub(crate) fn set_never_hide(guid: u64, enabled: bool) {
@@ -244,6 +247,9 @@ pub(super) fn transition_in(
                             .is_some_and(|p| p.stop_on_hide);
                     instance.sync_hide_latch(effect, stop_on_hide, &mut reader.sounds);
                 }
+                reader
+                    .particle_scene
+                    .leave_out_ownerless(guid, effect, &mut reader.sounds);
             }
             if let Err(error) = result {
                 let scene = &mut reader.particle_scene;
@@ -260,13 +266,8 @@ pub(super) fn transition_in(
                 {
                     eprintln!("{entry}({guid:#018X}, {name}): {error:#}");
                     *reader.unimplemented.entry(entry).or_default() += 1;
-                } else if scene
-                    .reported_failures
-                    .insert((name.to_ascii_lowercase(), format!("{error:#}")))
-                {
-                    eprintln!(
-                        "SWARM_FAIL entry={entry} effect={guid:#018X} name={name}: {error:#}"
-                    );
+                } else {
+                    scene.report_failure(entry, guid, name, format!("{error:#}"));
                 }
             }
             1
@@ -592,6 +593,41 @@ impl Scene {
             _ => bail!("unhandled particle transition {command:?}"),
         }
         Ok(())
+    }
+
+    /// Reports each reason once per effect name.
+    fn report_failure(&mut self, entry: &str, guid: u64, name: &str, reason: String) {
+        let line = format!("SWARM_FAIL entry={entry} effect={guid:#018X} name={name}: {reason}");
+        if self
+            .reported_failures
+            .insert((name.to_ascii_lowercase(), reason))
+        {
+            eprintln!("{line}");
+        }
+    }
+
+    /// An effect that destroys itself after its end has no owner to stop it.
+    /// One that lost its end is left out whole. Scripts ask for this right
+    /// after the start, before the first frame.
+    fn leave_out_ownerless(
+        &mut self,
+        guid: u64,
+        effect: &Effect,
+        mixer: &mut oh_audio::ObjectSounds,
+    ) {
+        let Some(instance) = self.instances.get_mut(&guid) else {
+            return;
+        };
+        let missing_end = instance.runtime.gaps.missing_end();
+        let Some(reason) =
+            missing_end.filter(|_| effect.auto_destroy && instance.runtime.is_started())
+        else {
+            return;
+        };
+        instance.runtime.stop(true, mixer);
+        self.instances.remove(&guid);
+        self.failed_starts.insert(guid, reason.clone());
+        self.report_failure("Swarm_SetAutoDestroy", guid, &effect.name, reason);
     }
 
     /// The effects that ended by themselves and whose last start asked for it.
@@ -1517,6 +1553,94 @@ mod tests {
         burst.send(NOTIFY);
         let refused = burst.reader.unsupported_calls()?;
         assert_eq!(refused.get("Swarm_StartVisualEffect"), Some(&1));
+        Ok(())
+    }
+
+    /// A script that lets an effect destroy itself never stops it.
+    #[test]
+    fn a_one_shot_effect_that_lost_its_end_is_left_out_whole() -> Result<()> {
+        for (name, plays) in [("limited", true), ("stuck", false)] {
+            for released in [false, true] {
+                let burst = Burst::named(name, |sources| {
+                    sources.insert("child".into(), Ok(Some(meta::tests::empty_visual())));
+                    for (name, visual) in graph::tests::endless_visuals() {
+                        sources.insert(name.into(), Ok(Some(visual)));
+                    }
+                })?;
+                burst.send(EffectCommand::Start {
+                    transition: 0,
+                    notify: false,
+                });
+                set_auto_destroy(burst.guid, released);
+                let live = || {
+                    scene(|scene| {
+                        let instance = scene.instances.get(&burst.guid);
+                        instance.is_some_and(|i| i.runtime.is_live())
+                    })
+                };
+                burst.run(5);
+                assert_eq!(live(), plays || !released, "{name} {released}");
+                let failed = scene(|scene| scene.failed_starts.get(&burst.guid).cloned());
+                assert_eq!(failed.is_some(), !plays && released);
+                if let Some(reason) = failed {
+                    ensure!(reason.contains("nobody could stop it"), "{reason}");
+                }
+                burst.run(30);
+                assert_eq!(live(), !plays && !released, "{name} {released}");
+                // A stop of an effect that was left out has nothing to do.
+                burst.send(SOFT);
+                burst.run(10);
+                ensure!(!live());
+                ensure!(burst.reader.unsupported_calls()?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    /// A script cannot tell the effect that was left out from one that ended.
+    #[test]
+    fn a_left_out_one_shot_effect_answers_like_one_that_ended() -> Result<()> {
+        let answers = |name: &str| -> Result<_> {
+            let burst = Burst::named(name, |sources| {
+                sources.insert("child".into(), Ok(Some(meta::tests::empty_visual())));
+                for (name, visual) in graph::tests::endless_visuals() {
+                    sources.insert(name.into(), Ok(Some(visual)));
+                }
+            })?;
+            let start = EffectCommand::Start {
+                transition: 0,
+                notify: false,
+            };
+            let pose = || {
+                let readers = READERS.lock().unwrap();
+                let world = &readers.active.as_ref().unwrap().world;
+                world.world_pose(burst.guid).is_some()
+            };
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                burst.send(start);
+                let (sprites, models, _) = particle_frame().context("frame")?;
+                ensure!(sprites.is_empty() && models.is_empty(), "drawn too early");
+                set_auto_destroy(burst.guid, true);
+                burst.run(35);
+                let (sprites, models, _) = particle_frame().context("frame")?;
+                ensure!(sprites.is_empty() && models.is_empty());
+                // A start of an effect that has not been stopped changes nothing.
+                seen.push((
+                    has_started(burst.guid),
+                    transition(burst.guid, start),
+                    pose(),
+                ));
+                seen.push((
+                    transition(burst.guid, SOFT),
+                    has_started(burst.guid),
+                    pose(),
+                ));
+            }
+            ensure!(burst.reader.unsupported_calls()?.is_empty());
+            Ok((seen, super::super::destroy_dynamic(burst.guid)))
+        };
+        assert_eq!(answers("limited")?, answers("stuck")?);
         Ok(())
     }
 
