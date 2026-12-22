@@ -28,7 +28,7 @@ pub(super) use history::{restore_suspended, suspend};
 pub(crate) use parcel::parcel;
 pub(crate) use structure::submit_roof;
 #[cfg(test)]
-pub(super) use structure::wall_in;
+pub(super) use structure::{build_parts, wall_in, Part};
 
 pub(crate) fn play_mode() -> Option<user_tools::PlayMode> {
     Some(READERS.lock().ok()?.active.as_ref()?.play_mode)

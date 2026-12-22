@@ -11,7 +11,7 @@ mod walls;
 use super::{Reader, READERS};
 use crate::{
     save_resource_scope,
-    saved_native_reader::{motion, record_unimplemented_in},
+    saved_native_reader::{motion, record_unimplemented_in, routes::built_lots},
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -101,7 +101,7 @@ impl Change {
         if let Some(removed) = roof {
             crate::saved_native_reader::roofs::invalidate(reader, self.lot, removed);
         }
-        reader.routes.cache = Default::default();
+        built_lots::mark(reader, self.lot);
         reader.terrain_surfaces = Default::default();
         for &room in &self.rooms {
             reader.portal_edits.mark_room(self.lot, room);
@@ -175,6 +175,44 @@ pub(in crate::saved_native_reader) fn wall_in(
     work.finish()?
         .context("the walls were there")?
         .publish(true)
+}
+
+/// One thing that a test builds or takes away.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(in crate::saved_native_reader) enum Part {
+    /// A straight run of wall edges of the lot's first product of that type.
+    Wall(u32, [i32; 2], [i32; 2], i32),
+    NoWall([i32; 2], [i32; 2], i32),
+    Floor([u32; 2], i32),
+    NoFloor([u32; 2], i32),
+}
+
+/// Builds the parts and returns what redoes (`true`) or undoes the edit.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn build_parts(lot: u64, parts: &[Part]) -> impl Fn(bool) {
+    let mut work = Workspace::open(lot).unwrap();
+    let product = |work: &Workspace, kind| {
+        let mut keys = work.keys.keys();
+        *keys.find(|key| key.type_id == kind).unwrap()
+    };
+    for &part in parts {
+        match part {
+            Part::Wall(kind, a, b, level) => {
+                let product = product(&work, kind);
+                work.wall(a, b, level, Some(product)).unwrap();
+            }
+            Part::NoWall(a, b, level) => work.wall(a, b, level, None).unwrap(),
+            Part::Floor(at, level) => {
+                let product = product(&work, oh_formats::catalog_wall::TYPE);
+                work.floor(at, level, 15, Some(product)).unwrap();
+            }
+            Part::NoFloor(at, level) => work.cut_floor(at, level, 15).unwrap(),
+        }
+    }
+    let change = work.finish().unwrap().expect("something to build");
+    change.publish(true).unwrap();
+    move |redo| change.publish(redo).unwrap()
 }
 
 pub(super) struct Workspace {

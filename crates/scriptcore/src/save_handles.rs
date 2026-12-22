@@ -393,11 +393,12 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 let _ = match edited {
                     Ok(edited) => writeln!(
                         io::stderr().lock(),
-                        "Checked the saved lot passages in {:.0?}: {} owners had none left, rebuilt {:016X?}, refused {:016X?}",
+                        "Checked the saved lot passages in {:.0?}: {} owners had none left, rebuilt {:016X?}, refused {:016X?}, new shapes in {:016X?}",
                         start.elapsed(),
                         edited.removed.len(),
                         edited.rebuilt,
-                        edited.refused
+                        edited.refused,
+                        edited.built
                     ),
                     Err(error) => writeln!(
                         io::stderr().lock(),

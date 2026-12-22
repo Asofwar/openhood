@@ -1,5 +1,7 @@
 //! Lot-local routing spaces. See docs/scriptcore/RouteGeometry.md.
 
+#[cfg(native_stubs)]
+mod built;
 mod classify;
 mod edit;
 mod overlap;
@@ -28,6 +30,8 @@ use oh_formats::lot_routing::{
     self, Geometry, LevelGeometryRef, LevelMaskNode, LevelMaskRef, LotPlacement, RoutingLevel,
 };
 
+#[cfg(native_stubs)]
+pub(crate) use built::rebuild;
 pub(crate) use shape::ShapeInfo;
 #[cfg(native_stubs)]
 pub(crate) use updates::{apply_unknown, apply_updates, AppliedEdits};

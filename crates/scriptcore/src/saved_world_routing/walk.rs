@@ -334,6 +334,7 @@ pub(crate) mod tests {
         };
         SavedWorldRouting {
             dirty_lots: Default::default(),
+            built_lots: Default::default(),
             grid: Default::default(),
             components: super::super::Components::new(&graph),
             graph,

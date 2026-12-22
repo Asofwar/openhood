@@ -475,7 +475,7 @@ impl Level {
     /// The floor that the original makes when a shape registers where the lot
     /// has none: no cell of it can be crossed.
     #[cfg(native_stubs)]
-    fn empty(floor: i32) -> Self {
+    pub(super) fn empty(floor: i32) -> Self {
         Self {
             floor,
             entries: Vec::new(),

@@ -108,6 +108,9 @@ impl<T> std::ops::DerefMut for Tracked<T> {
 pub(crate) struct SavedWorldRouting {
     /// Lots whose ground or registered shapes changed since the last world build.
     pub(crate) dirty_lots: std::collections::BTreeSet<u64>,
+    /// Lots whose walls, floors or ground differ from their routing data.
+    /// Their shapes are rebuilt whenever that data is read again.
+    pub(crate) built_lots: std::collections::BTreeSet<u64>,
     /// Prepared once the saved package provides object footprints and slots.
     pub(crate) grid: crate::route_search::planner::world_grid::WorldGrid,
     pub(crate) graph: world_routing::Graph,
@@ -1101,6 +1104,7 @@ impl SavedWorldRouting {
         );
         Ok(Self {
             dirty_lots: Default::default(),
+            built_lots: Default::default(),
             grid: Default::default(),
             stairs: stairs::read(saved),
             rails: rails::Rails::load(saved, installed, &terrain),

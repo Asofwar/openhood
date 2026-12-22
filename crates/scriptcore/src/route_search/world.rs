@@ -69,6 +69,86 @@ impl SearchCache {
         }
     }
 
+    /// The lots whose saved shapes are not those of their walls and floors.
+    pub(crate) fn built_lots(
+        package: &Package,
+        lot_ids: impl IntoIterator<Item = u64>,
+    ) -> Option<Vec<u64>> {
+        let mut data = SavedLots::read(package, lot_ids)?;
+        let tables = Arc::get_mut(&mut data.portals)?.iter_mut();
+        let built = tables.filter_map(|(id, lot)| {
+            let changed = super::geometry::rebuild(lot.geometry.as_mut()?, package, *id);
+            (!changed.is_empty()).then_some(*id)
+        });
+        Some(built.collect())
+    }
+
+    /// Reads one lot again after its walls, floors or ground changed. The
+    /// others stay. While a search holds the tables, or when the lot cannot be
+    /// read, the cache is emptied instead and the next search reads them all.
+    pub(crate) fn renew_lot(
+        &mut self,
+        package: &Package,
+        id: u64,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+    ) {
+        let Some(Some(data)) = self.0.get_mut() else {
+            return;
+        };
+        if data.renew(package, id, routing).is_none() {
+            self.0.take();
+        }
+    }
+
+    /// Notes that the ground of a lot moved. Its shapes are made anew before
+    /// the next route search and not here, since a script moves many vertices
+    /// in a row.
+    pub(crate) fn move_ground(&mut self, id: u64) {
+        if let Some(Some(data)) = self.0.get_mut() {
+            let ground = data.ground.get_mut();
+            let ground = ground.unwrap_or_else(std::sync::PoisonError::into_inner);
+            ground.stale.insert(id);
+        }
+    }
+
+    fn renew_ground(
+        &self,
+        package: &Package,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+    ) {
+        let Some(Some(data)) = self.0.get() else {
+            return;
+        };
+        let mut ground = data
+            .ground
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stale = std::mem::take(&mut ground.stale);
+        if stale.is_empty() {
+            return;
+        }
+        let tables = ground
+            .tables
+            .get_or_insert_with(|| Arc::clone(&data.portals));
+        let mut read: Vec<_> = data
+            .lots
+            .iter()
+            .filter(|lot| stale.contains(&lot.id))
+            .filter_map(|lot| Some((lot.id, read_portals(package, lot, &data.lots)?)))
+            .collect();
+        complete(&mut read, &data.lots, package, routing);
+        let tables = Arc::make_mut(tables);
+        for (id, table) in read {
+            if let Some((_, old)) = tables.iter_mut().find(|(lot, _)| *lot == id) {
+                *old = table;
+            }
+        }
+        data.edited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
     /// The lot tables with the routing's shape edits applied. The edits
     /// only change with [`SavedWorldRouting::shape_revisions`], so searches
     /// share one copy until a revision or this cache changes. Where an owner
@@ -78,6 +158,11 @@ impl SearchCache {
         routing: &crate::saved_world_routing::SavedWorldRouting,
     ) -> Option<Arc<[(u64, LotPortals)]>> {
         let data = self.0.get()?.as_ref()?;
+        let base = {
+            let ground = data.ground.lock();
+            let ground = ground.unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(ground.tables.as_ref().unwrap_or(&data.portals))
+        };
         let revisions = routing.shape_revisions();
         let mut edited = data
             .edited
@@ -90,7 +175,7 @@ impl SearchCache {
             }
             last => {
                 crate::native_profile::tally("cache.edited.miss");
-                let mut portals = Arc::clone(&data.portals);
+                let mut portals = base;
                 let last = last.as_ref().map(|last| (&*last.portals, &last.edits));
                 let edits = super::geometry::apply_updates(&mut portals, last, routing);
                 EditedPortals {
@@ -268,12 +353,24 @@ struct SavedLots {
     cells: Arc<OnceLock<super::height::LotCells>>,
     portals: PortalTables,
     grids: Arc<[LotGrids]>,
+    #[cfg(native_stubs)]
+    ground: std::sync::Mutex<MovedGround>,
     /// `portals` with the routing's shape edits, for those revisions.
     #[cfg(native_stubs)]
     edited: std::sync::Mutex<Option<EditedPortals>>,
 }
 
 type PortalTables = Arc<[(u64, LotPortals)]>;
+
+/// Lots whose ground a script moved since the tables were read.
+#[cfg(native_stubs)]
+#[derive(Default)]
+struct MovedGround {
+    /// Those that still have the shapes from before.
+    stale: std::collections::BTreeSet<u64>,
+    /// What replaces [`SavedLots::portals`] once some were made anew.
+    tables: Option<PortalTables>,
+}
 
 #[cfg(native_stubs)]
 struct EditedPortals {
@@ -357,6 +454,7 @@ impl SavedLots {
             cells: Default::default(),
             portals: Arc::new([]),
             grids: Arc::new([]),
+            ground: Default::default(),
             edited: std::sync::Mutex::default(),
         }
     }
@@ -371,9 +469,46 @@ impl SavedLots {
     ) -> Option<Self> {
         let mut data = Self::read(package, lot_ids)?;
         if let Some(tables) = Arc::get_mut(&mut data.portals) {
-            routing.portal_fills.apply(tables, &data.lots);
+            complete(tables, &data.lots, package, routing);
         }
         Some(data)
+    }
+
+    #[cfg(native_stubs)]
+    fn renew(
+        &mut self,
+        package: &Package,
+        id: u64,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+    ) -> Option<()> {
+        let ground = self.ground.get_mut();
+        let ground = ground.unwrap_or_else(std::sync::PoisonError::into_inner);
+        ground.stale.remove(&id);
+        if let Some(tables) = ground.tables.take() {
+            self.portals = tables;
+        }
+        let at = self.lots.iter().position(|lot| lot.id == id)?;
+        Arc::get_mut(&mut self.lots)?[at] = LotView::read(package, id)?;
+        let lots = &self.lots;
+        let read = read_portals(package, &lots[at], lots);
+        let mut table = read.map(|portals| (id, portals));
+        complete(table.as_mut_slice(), lots, package, routing);
+        // A table or grid that comes or goes changes the lists.
+        let place = self.portals.iter().position(|(lot, _)| *lot == id);
+        match (place, table) {
+            (Some(place), Some(table)) => Arc::make_mut(&mut self.portals)[place] = table,
+            (None, None) => {}
+            _ => return None,
+        }
+        let place = self.grids.iter().position(|grid| grid.id == id);
+        match (place, LotGrids::read(package, id)) {
+            (Some(place), Some(grid)) => Arc::get_mut(&mut self.grids)?[place] = grid,
+            (None, None) => {}
+            _ => return None,
+        }
+        self.cells = Default::default();
+        self.edited = Default::default();
+        Some(())
     }
 
     fn read(package: &Package, lot_ids: impl IntoIterator<Item = u64>) -> Option<Self> {
@@ -384,20 +519,7 @@ impl SavedLots {
             .collect::<Option<Vec<_>>>()?;
         let portals = lots
             .iter()
-            .filter_map(|lot| {
-                let key = Tgi {
-                    type_id: types::LOT_LOCATION,
-                    group: 0,
-                    instance: lot.id,
-                };
-                let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
-                let bytes = package.read(entry).ok()?;
-                let mut portals = LotPortals::read(&bytes, lot.special)?;
-                if let Some(geometry) = &mut portals.geometry {
-                    geometry.set_houseboats(&lots);
-                }
-                Some((lot.id, portals))
-            })
+            .filter_map(|lot| Some((lot.id, read_portals(package, lot, &lots)?)))
             .collect();
         let grids = lots
             .iter()
@@ -409,8 +531,44 @@ impl SavedLots {
             portals,
             grids,
             #[cfg(native_stubs)]
+            ground: Default::default(),
+            #[cfg(native_stubs)]
             edited: std::sync::Mutex::default(),
         })
+    }
+}
+
+/// The routing tables of one lot as they were saved.
+fn read_portals(package: &Package, lot: &LotView, lots: &[LotView]) -> Option<LotPortals> {
+    let key = Tgi {
+        type_id: types::LOT_LOCATION,
+        group: 0,
+        instance: lot.id,
+    };
+    let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
+    let bytes = package.read(entry).ok()?;
+    let mut portals = LotPortals::read(&bytes, lot.special)?;
+    if let Some(geometry) = &mut portals.geometry {
+        geometry.set_houseboats(lots);
+    }
+    Some(portals)
+}
+
+/// Brings tables just read from the package up to date with the session.
+#[cfg(native_stubs)]
+fn complete(
+    tables: &mut [(u64, LotPortals)],
+    lots: &[LotView],
+    package: &Package,
+    routing: &crate::saved_world_routing::SavedWorldRouting,
+) {
+    routing.portal_fills.apply(tables, lots);
+    for (id, lot) in tables {
+        if let Some(geometry) = lot.geometry.as_mut() {
+            if routing.built_lots.contains(id) {
+                super::geometry::rebuild(geometry, package, *id);
+            }
+        }
     }
 }
 
@@ -520,6 +678,7 @@ impl<'a> SavedSearchWorld<'a> {
         world.candidate.sources = sources;
         world.filter = filter;
         world.callbacks = calls;
+        cache.renew_ground(package, routing);
         world.portals = cache.edited_portals(routing)?;
         if world.refresh_portals().is_err() {
             world.trace_stage("portal.refresh");
@@ -541,7 +700,9 @@ impl<'a> SavedSearchWorld<'a> {
         let mut world = Self::for_lot_queries(reader, package, cache, ground)?;
         // Only a rebuild reads the shapes, and these take long to update.
         if world.awaits_rebuild(lot) {
-            world.portals = cache.edited_portals(world.routing?)?;
+            let routing = world.routing?;
+            cache.renew_ground(package, routing);
+            world.portals = cache.edited_portals(routing)?;
         }
         Some(world)
     }

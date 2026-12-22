@@ -232,6 +232,8 @@ pub struct FenceModels {
     pub wall: Option<oh_dbpf::Tgi>,
     /// The models stand on that wall rather than on the floor.
     pub on_wall: bool,
+    /// Sims walk through it.
+    pub open: bool,
 }
 
 /// The models of a fence product. Old catalogs store the keys inline instead
@@ -340,7 +342,13 @@ fn read(
             if let Some(models) = fence.as_deref_mut() {
                 models.post_spacing = post_spacing;
             }
-            body.skip(usize::from(version >= 6) + usize::from(version >= 9))?;
+            if version >= 6 {
+                let open = body.byte()? != 0;
+                if let Some(models) = fence.as_deref_mut() {
+                    models.open = open;
+                }
+            }
+            body.skip(usize::from(version >= 9))?;
             let extra = if version >= 10 {
                 body.skip(1 + 16)?;
                 body.byte()? != 0

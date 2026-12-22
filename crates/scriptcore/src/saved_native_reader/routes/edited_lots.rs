@@ -12,6 +12,7 @@ use oh_dbpf::Tgi;
 
 use super::{
     super::{terrain::prepare_lot, Reader, SavedNativeReader, READERS},
+    built_lots,
     obstruction::query_world,
     portal_fill, slot_portals,
 };
@@ -20,6 +21,8 @@ use crate::route_search::world::RouteFilter;
 /// What the load did about the tables that did not fit.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct EditedLots {
+    /// Lots whose walls and floors have other shapes than the saved ones.
+    pub(crate) built: Vec<u64>,
     /// The lot and owner of the passages that were taken out, in order.
     pub(crate) removed: BTreeSet<(u64, u64)>,
     pub(crate) rebuilt: Vec<u64>,
@@ -44,7 +47,10 @@ impl SavedNativeReader {
 }
 
 pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]) -> EditedLots {
-    let mut edited = EditedLots::default();
+    let mut edited = EditedLots {
+        built: built_lots::find(reader),
+        ..EditedLots::default()
+    };
     let Some(routing) = reader.routing.as_ref() else {
         return edited;
     };

@@ -1,7 +1,7 @@
 //! Shape and pond edits retain just the touched vertex pairs. Undo checks
 //! those vertices and preserves independent edits elsewhere on the grid.
 
-use super::super::{constraints, floors, HeightGrid, Surface, TerrainGrid};
+use super::super::{built_lots, constraints, floors, HeightGrid, Surface, TerrainGrid};
 use super::{
     bytes, ensure, save_resource_scope, Arc, Context, Coverage, Ground, Package, Reader, Result,
 };
@@ -207,6 +207,7 @@ impl Change {
             .routes
             .cache
             .update_elevations(id, &ground, water.as_deref());
+        built_lots::mark(reader, id);
         if let Some(initial) = initial {
             reader.terrain_edits.insert(id, initial);
         }
