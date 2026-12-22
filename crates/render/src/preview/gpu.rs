@@ -40,7 +40,7 @@ pub use world_terrain::{
 };
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
-/// The stencil lets a fading character colour each pixel once.
+/// The stencil lets a fading model colour each pixel once.
 const DEPTH: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
@@ -101,11 +101,11 @@ impl OrbitCamera {
     }
 }
 
-/// A character at or above this opacity is drawn like any solid model.
-const SOLID: f32 = 0.999;
+/// A model at or above this opacity is drawn solid.
+pub const SOLID: f32 = 0.999;
 
-/// A character at or below this opacity casts no shadow.
-const SHADOWLESS: f32 = 0.01;
+/// A model at or below this opacity casts no shadow.
+pub const SHADOWLESS: f32 = 0.01;
 
 /// The opacity and the lot position of a half-transparent character.
 #[derive(Clone, Copy)]
@@ -503,6 +503,13 @@ pub struct GpuImage {
     view: TextureView,
 }
 
+impl GpuImage {
+    /// The number of levels it was uploaded with, the base included.
+    pub fn level_count(&self) -> u32 {
+        self.view.texture().mip_level_count()
+    }
+}
+
 /// Role of the second sampler when resolving a live object material.
 #[derive(Clone, Copy, Debug)]
 pub enum SceneSurface {
@@ -658,8 +665,8 @@ fn write_instance_stream<T: bytemuck::Pod>(
 pub struct InstanceBatch<'a> {
     pub mesh: &'a GpuMesh,
     pub instances: std::ops::Range<u32>,
-    /// One for a solid batch. The scene pass blends a billboard batch below one
-    /// over the solid geometry. At zero it only casts a shadow.
+    /// One for a solid batch. The scene pass blends a batch below one over the
+    /// solid geometry. At zero it only casts a shadow.
     pub opacity: f32,
 }
 
@@ -1302,12 +1309,19 @@ impl PreviewRenderer {
             "invalid interior light-map parts"
         );
         let mut effects = Vec::new();
+        // Most walls and floors of a room share a finish and with it the binding.
+        let mut made = BTreeMap::new();
         let parts: Vec<_> = parts
             .iter()
             .zip(&mesh.part_images)
             .map(|(&part, &image)| {
                 let (part, image) = part.zip(image)?;
                 let [r, g, b] = part.ambient;
+                let look = [r, g, b, part.uv_scale].map(f32::to_bits);
+                let key = (image, part.lightmap, part.room, look);
+                if let Some(binding) = made.get(&key) {
+                    return Some(BindGroup::clone(binding));
+                }
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Preview interior light-map material"),
                     contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 1., part.uv_scale]]),
@@ -1326,6 +1340,7 @@ impl PreviewRenderer {
                 if let Some(room) = part.room {
                     effects.push((room, params, [0.; 2]));
                 }
+                made.insert(key, binding.clone());
                 Some(binding)
             })
             .collect();

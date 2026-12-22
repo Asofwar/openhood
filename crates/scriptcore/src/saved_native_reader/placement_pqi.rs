@@ -15,7 +15,7 @@ use crate::{
     route_search::{
         radial::{normalize, signed_angle},
         world::{RouteFilter, SavedSearchWorld},
-        world_candidate::WorldSources,
+        world_candidate::{Learned, WorldSources},
         SearchWorld,
     },
 };
@@ -61,7 +61,9 @@ pub(super) fn place(
     ignored: &[u64],
     pose: RoadPlace,
 ) -> Result<bool, Unsupported> {
-    Ok(refusal(reader, package, object, options, ignored, pose)?.is_none())
+    let learned = &mut Learned::default();
+    let refusal = refusal(reader, package, object, options, ignored, pose, learned);
+    Ok(refusal?.is_none())
 }
 
 fn refusal(
@@ -71,10 +73,11 @@ fn refusal(
     options: u32,
     ignored: &[u64],
     pose: RoadPlace,
+    learned: &mut Learned,
 ) -> Result<Option<Refusal>, Unsupported> {
     let [x, _, z] = pose.position;
     let ground = |x, z| ground_height(reader, package, x, z);
-    let world = SavedSearchWorld::from_routing(
+    let mut world = SavedSearchWorld::from_routing(
         reader,
         package,
         &reader.routes.cache,
@@ -85,6 +88,8 @@ fn refusal(
     )
     .ok_or(Unsupported)?;
     world.world_failure()?;
+    world.share(learned);
+    let world = world;
 
     let bounds = std::cell::OnceCell::new();
     let model = || {
@@ -291,6 +296,7 @@ unsafe fn evaluate(
     outputs: Option<errors::Outputs>,
 ) -> i8 {
     let mut pose = None;
+    let mut learned = Learned::default();
     let mut run = || {
         let mut readers = READERS.lock().map_err(|_| Unsupported)?;
         let Some(reader) = readers.active.as_mut() else {
@@ -340,6 +346,7 @@ unsafe fn evaluate(
             options,
             ignored.as_deref().unwrap_or_default(),
             RoadPlace { position, rotation },
+            &mut learned,
         )?;
         let Some(filter) = super::rooms::terrain_surface::Filter::from_options(options) else {
             return Ok(result);

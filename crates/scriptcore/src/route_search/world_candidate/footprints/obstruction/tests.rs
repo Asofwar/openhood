@@ -408,7 +408,7 @@ fn idle_uses_the_current_room_before_the_shape_under_the_point() {
     let shape = lot.shape(3, 1, 3, 1., 0);
     lot.leaf(0, &[(shape, u64::MAX)]);
     check(lot, |world| {
-        let table = &mut Arc::make_mut(&mut world.portals)[0].1.connectivity;
+        let table = Arc::make_mut(&mut world.portals)[0].1.connectivity_mut();
         table.areas.resize(5, Default::default());
         table.areas[4].portals.push(Some(Arc::new(PortalObject {
             sides: [4, 17],
