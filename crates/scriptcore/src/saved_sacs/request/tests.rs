@@ -1190,6 +1190,9 @@ fn installed_stop_node_and_restored_destinations_drive_real_transitions() -> Res
     )?;
     subscribe(&mut interrupted);
     assert_eq!(interrupted.request(x, exit, 0x845, &mut out), 0);
+    // The only way out leads through the loop state.
+    assert!(interrupted.advance(&mut out, |_| true, || 0.));
+    assert_eq!(interrupted.actors[&x].current, 0x2270_6ee3);
     assert!(interrupted.advance(&mut out, |_| true, || 0.));
     assert!(!interrupted.needs_update());
     assert_eq!(
@@ -1197,6 +1200,9 @@ fn installed_stop_node_and_restored_destinations_drive_real_transitions() -> Res
         [
             (10, x),
             (10, exit),
+            (3, 0x2270_6ee3),
+            (7, 0),
+            (5, x),
             (3, exit),
             (7, 0),
             (5, x),
