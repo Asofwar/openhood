@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 
 use super::SavedPlacedLocation;
-use crate::saved_world_routing::Tracked;
+use crate::tracked::Tracked;
 
 /// Lot, level and room as `Objects_GetLocation` answers them.
 type Placement = (u64, i32, i32);

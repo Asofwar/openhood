@@ -134,10 +134,12 @@ impl SavedSearchWorld<'_> {
         };
         // A mounted reader keeps them for all of its searches.
         #[cfg(native_stubs)]
-        let catalogs = self.reader.map(|reader| &reader.resources().catalogs);
+        let catalogs = self
+            .reader
+            .map_or(&self.slots.catalogs, |reader| &reader.resources().catalogs);
         #[cfg(not(native_stubs))]
-        let catalogs = None;
-        let mut catalogs = catalogs.unwrap_or(&self.slots.catalogs).borrow_mut();
+        let catalogs = &self.slots.catalogs;
+        let mut catalogs = catalogs.borrow_mut();
         let catalog = match catalogs.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             #[cfg(native_stubs)]

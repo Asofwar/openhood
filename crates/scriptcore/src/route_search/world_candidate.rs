@@ -22,8 +22,7 @@ mod placement;
 #[cfg(native_stubs)]
 pub(crate) use area_queries::Crossing;
 #[cfg(native_stubs)]
-pub(crate) use placement::Learned;
-pub(crate) use placement::{OtherAreas, Skip};
+pub(crate) use placement::{Learned, OtherAreas, Skip};
 mod probe;
 mod water;
 
