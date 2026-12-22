@@ -48,6 +48,8 @@ use oh_world::lot_detail::{
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 /// Time a frame may solve room light for a lot that the window does not show.
+/// One solve takes 0.3 to 0.9 ms (median) and up to 20 ms, a whole lot 15 to
+/// 85 ms. A photo waits for this light, see [`photo_queue::Models::Unlit`].
 const OTHER_LOT_LIGHTING: Duration = Duration::from_millis(8);
 
 mod clocks;
@@ -1245,13 +1247,17 @@ impl photo_queue::OtherLot for PhotoLots<'_> {
         let Some(frame) = frame else {
             return Ok(photo_queue::Models::Opening);
         };
-        Ok(
-            if frame.pending_nodes == 0 && frame.status.pending_resources == 0 {
-                photo_queue::Models::Settled
-            } else {
-                photo_queue::Models::Loading
-            },
-        )
+        let light = renderer
+            .lots
+            .get(&lot)
+            .map(|(_, lot, _)| lot.lot_lighting_readiness());
+        Ok(if light == Some(Status::Pending) {
+            photo_queue::Models::Unlit
+        } else if frame.pending_nodes == 0 && frame.status.pending_resources == 0 {
+            photo_queue::Models::Settled
+        } else {
+            photo_queue::Models::Loading
+        })
     }
 
     fn has_subject(&self, lot: u64, subjects: &[u64]) -> bool {
@@ -1508,8 +1514,10 @@ impl SavedSceneRenderer {
         self.loader = loader;
         if let Some((lot_id, state, mut lot)) = opened {
             lot.set_lighting_budget(OTHER_LOT_LIGHTING);
-            self.lots
-                .insert(lot_id, (state, lot, sims::Scene::default()));
+            let lot = (state, lot, sims::Scene::default());
+            if let Some((_, old, _)) = self.lots.insert(lot_id, lot) {
+                lot_loader::discard(old);
+            }
         }
     }
 
@@ -1524,14 +1532,17 @@ impl SavedSceneRenderer {
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<Option<CompletedSavedFrame>> {
         let lot_id = selection.key.instance;
-        let state = LotState::read(sources, lot_id)?;
-        if !matches!(self.lots.get(&lot_id), Some((opened, ..)) if *opened == state) {
-            self.loader.want(lot_id, state)?;
-            return Ok(None);
-        }
         draw_or_forget(
             self,
-            |renderer| renderer.draw(game, selection, live).map(Some),
+            |renderer| {
+                let state = LotState::read(sources, lot_id)?;
+                let open = renderer.lots.get(&lot_id);
+                if !open.is_some_and(|(opened, ..)| *opened == state) {
+                    renderer.loader.want(lot_id, state)?;
+                    return Ok(None);
+                }
+                renderer.draw(game, selection, live).map(Some)
+            },
             |renderer| renderer.close_lot(lot_id),
         )
     }
@@ -1539,11 +1550,7 @@ impl SavedSceneRenderer {
     fn close_lot(&mut self, lot: u64) {
         self.loader.withdraw(lot);
         if let Some((_, lot, _)) = self.lots.remove(&lot) {
-            // Joining its decoders and freeing its models took up to 70 ms.
-            // Without a thread the closure drops the lot here.
-            let _ = thread::Builder::new()
-                .name("saved-lot-closer".to_owned())
-                .spawn(move || drop(lot));
+            lot_loader::discard(lot);
         }
     }
 

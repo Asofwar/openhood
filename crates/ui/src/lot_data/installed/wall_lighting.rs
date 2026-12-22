@@ -27,7 +27,7 @@ const PLATFORM_GRAPH: u32 = 0x002e_7b01;
 /// Group of the edge attribute table of the main graph.
 const ATTRIBUTES: u32 = 0x002f_dacf;
 
-fn catalog_key(instance: u64) -> Tgi {
+pub(super) fn catalog_key(instance: u64) -> Tgi {
     Tgi {
         type_id: catalog_wall::TYPE,
         group: 0,

@@ -841,38 +841,27 @@ fn prepare_open_lot(
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
-        let (saved, hanging, mut opening_issues) = installed::openings::collect(
-            &lot,
-            &vfs,
-            parts.lowest_level,
-            &object_appearance.wall_locations,
-            &object_appearance.native_ids,
-        );
-        saved_openings = saved;
-        geometry = saved_openings.apply(&mut lot, &vfs, parts.lowest_level, &[]);
-        opening_issues.append(&mut geometry.issues);
-        if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
-        structure_issues.extend(opening_issues);
-        on_wall = hanging;
         if let Some(roof) = parts.roof {
             let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
             roof_details = details;
-            match roof.active_gables(&mut lot, &parts.upper_edges, &finishes.walls, &roof_details) {
+            match roof.active_gables(
+                &mut lot,
+                &parts.upper_edges,
+                &finishes.walls,
+                &roof_details,
+                &vfs,
+            ) {
                 Ok(gables) => {
                     roof_details.walls = gables.walls;
                     roof_details.near = gables.near;
                     roof_details.gable_atlas = gables.atlas;
-                    if gables.skipped > 0 {
+                    for (reason, count) in gables.skipped {
                         if wall_geometry == LotDetailStatus::Complete {
                             wall_geometry = LotDetailStatus::Unknown;
                         }
-                        structure_issues.push(format!(
-                            "Skipped {} upper wall edges without matching distance geometry",
-                            gables.skipped
-                        ));
+                        structure_issues
+                            .push(format!("Built {count} walls under a roof uncut: {reason}"));
                     }
                 }
                 Err(error) => {
@@ -884,8 +873,29 @@ fn prepare_open_lot(
             if wall_geometry == LotDetailStatus::Complete {
                 wall_geometry = LotDetailStatus::Unknown;
             }
-            structure_issues.push("Skipped upper wall edges without a roof definition".into());
+            structure_issues.push("Built walls under a roof uncut: no roof definition".into());
         }
+        let (saved, hanging, mut opening_issues) = installed::openings::collect(
+            &lot,
+            &vfs,
+            parts.lowest_level,
+            &object_appearance.wall_locations,
+            &object_appearance.native_ids,
+        );
+        saved_openings = saved;
+        geometry = saved_openings.apply(
+            &mut lot,
+            &mut roof_details.near,
+            &vfs,
+            parts.lowest_level,
+            &[],
+        );
+        opening_issues.append(&mut geometry.issues);
+        if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
+            wall_geometry = LotDetailStatus::Unknown;
+        }
+        structure_issues.extend(opening_issues);
+        on_wall = hanging;
         scene.replace(lot.clone())?;
     }
     let assets = if is_demo {
@@ -3572,6 +3582,169 @@ mod camera_tests {
         assert_ne!(job.room_ambient(0, 3), Some(after));
         device.poll(wgpu::PollType::wait_indefinitely())?;
         assert!(pollster::block_on(check.pop()).is_none());
+        Ok(())
+    }
+
+    /// Top of the original's wall under a point, by its distance model.
+    fn distance_top(faces: &[[Vec3; 3]], [from, to]: [[u32; 2]; 2], along: f32) -> Option<f32> {
+        let [a, b] = [from, to].map(|p| glam::Vec2::new(p[0] as f32, p[1] as f32));
+        let line = (b - a).normalize();
+        let mut top: Option<f32> = None;
+        for face in faces {
+            let flat = face.map(|p| glam::Vec2::new(p.x, p.z) - a);
+            if flat.iter().any(|p| p.perp_dot(line).abs() > 0.02) {
+                continue;
+            }
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let [p, q] = [i, j].map(|k| flat[k].dot(line) - along * a.distance(b));
+                if p * q <= 0. && p != q {
+                    let y = face[i].y + (face[j].y - face[i].y) * p / (p - q);
+                    top = Some(top.map_or(y, |top| top.max(y)));
+                }
+            }
+        }
+        top
+    }
+
+    /// Every wall edge of a save becomes a wall, and the walls under roofs and
+    /// under the open sky are as high as in the original's distance models.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_SAVED_LOT_NHD"]
+    fn every_saved_wall_edge_is_built_as_high_as_in_the_original() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save =
+            std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let save = Path::new(&save);
+        let installed = GameInstall::discover_with_user_content(Path::new(&root), None)?;
+        let mut mounts = installed.sources().to_vec();
+        let paths: Vec<_> = mounts.iter().map(|s| s.path().to_owned()).collect();
+        let (base, _) = select_base_world(save, &[], &paths);
+        mounts.push(Source::new(save, 0));
+        let vfs = Vfs::new(mounts)?;
+        let package = oh_dbpf::Package::open(save)?;
+        let mut lots: Vec<_> = package
+            .entries()
+            .iter()
+            .map(|entry| entry.tgi)
+            .filter(|key| key.type_id == oh_formats::types::LDES)
+            .collect();
+        lots.sort_unstable();
+        let mut dropped = Vec::new();
+        let (mut compared, mut differ) = (0, 0);
+        let (mut windows, mut stray) = (0, 0);
+        let (mut heights, mut holes) = (BTreeSet::new(), Vec::new());
+        for key in lots {
+            let read = match installed::read_lot_edit(save, key, base, Vec::new()) {
+                Ok(read) => read,
+                Err(error) => {
+                    eprintln!("LOT {:016X} unreadable: {error:#}", key.instance);
+                    continue;
+                }
+            };
+            let (mut spec, parts) = (read.spec, read.catalog);
+            let built = spec.walls.len();
+            // Walls without a floor plane above them.
+            let mut upper: Vec<_> = (spec.walls.iter())
+                .filter(|wall| wall.level > 0 && wall.id & 0x8000_0000 == 0)
+                .filter(|wall| spec.levels.iter().all(|level| level.id != wall.level + 1))
+                .filter_map(|wall| {
+                    let heights = parts.wall_heights.get(&wall.id)?;
+                    Some((wall.id, [wall.from, wall.to], heights.top))
+                })
+                .collect();
+            let finishes =
+                installed::apply_surface_finishes(&mut spec, parts.finishes, parts.ground_floors);
+            let mut issues: Vec<_> = read
+                .issues
+                .into_iter()
+                .filter(|issue| issue.contains("wall") && !issue.contains("identified"))
+                .collect();
+            let mut open = 0;
+            let appearance = &parts.object_appearance;
+            let (saved, ..) = installed::openings::collect(
+                &spec,
+                &vfs,
+                parts.lowest_level,
+                &appearance.wall_locations,
+                &appearance.native_ids,
+            );
+            if let Some(roof) = parts.roof {
+                let (roofs, details) = roof.apply(&mut spec, &vfs);
+                issues.extend(roofs);
+                match roof.active_gables(
+                    &mut spec,
+                    &parts.upper_edges,
+                    &finishes.walls,
+                    &details,
+                    &vfs,
+                ) {
+                    Ok(mut gables) => {
+                        let near = &mut gables.near;
+                        let cuts = saved.apply(&mut spec, near, &vfs, parts.lowest_level, &[]);
+                        stray += cuts.issues.len();
+                        windows += near.iter().filter(|g| !g.openings.is_empty()).count();
+                        upper.retain(|(id, ..)| spec.walls.iter().any(|wall| wall.id == *id));
+                        open = upper.len();
+                        let near = &gables.near;
+                        upper.extend(near.iter().map(|g| (g.id, [g.from, g.to], g.top)));
+                        for wall in &gables.near {
+                            heights.insert((wall.height * 100.).round() as i32);
+                            if wall.height < 2.9 {
+                                eprintln!("  low {} {} {}", wall.id, wall.level, wall.height);
+                            }
+                            holes.extend(
+                                (wall.openings.iter())
+                                    .map(|hole| hole.vertical[1] - hole.vertical[0])
+                                    .max_by(f32::total_cmp),
+                            );
+                        }
+                        for (reason, count) in gables.skipped {
+                            issues
+                                .push(format!("Built {count} walls under a roof uncut: {reason}"));
+                        }
+                    }
+                    Err(error) => issues.push(format!("gables: {error:#}")),
+                }
+                let faces = roof.distance_walls().unwrap_or_default();
+                for (_, ends, tops) in &upper {
+                    for along in [0.02, 0.98] {
+                        let ours = tops[0] + (tops[1] - tops[0]) * along;
+                        if let Some(theirs) = distance_top(&faces, *ends, along) {
+                            compared += 1;
+                            if (ours - theirs).abs() > 0.16 {
+                                differ += 1;
+                                eprintln!("  {ends:?} at {along}: {ours} not {theirs}");
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "LOT {:016X} walls {built}, open {open}, gables {}: {issues:?}",
+                key.instance,
+                upper.len() - open
+            );
+            dropped.extend(issues.into_iter().filter(|issue| issue.contains("wall")));
+        }
+        eprintln!("compared {compared} tops, {differ} differ");
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert!(compared > 3900, "{compared}");
+        // Two walls of AE66005049690B40 start under the end of a higher roof;
+        // the original raises them to it there.
+        assert_eq!(differ, 6);
+        // The other masks lie on no edge of the wall graph.
+        assert_eq!((windows, stray), (39, 151));
+        eprintln!("storeys {heights:?} cm, holes {holes:?}");
+        // The height of a storey maps the finish and the window masks.
+        assert!(
+            heights.iter().all(|cm| (290..=310).contains(cm)),
+            "{heights:?}"
+        );
+        assert!(
+            holes.iter().all(|hole| (0.8..2.9).contains(hole)),
+            "{holes:?}"
+        );
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use oh_formats::lot::PlacementLocation;
 use oh_formats::objd::{self, DirectedWallCutout};
 use oh_render::preview::PixelLayout;
 use oh_vfs::Vfs;
-use oh_world::lot::{LotSpec, ObjectSpec, Opening, WallSpec};
+use oh_world::lot::{LotSpec, ObjectSpec, Opening};
 
 use crate::{lot_data::objects, viewer_data::TextureOptions};
 
@@ -15,7 +15,7 @@ const GRID_EPSILON: f32 = 0.001;
 // Matches the alpha-test threshold in the object and shadow preview shaders.
 const ALPHA_CUTOFF: u8 = 77;
 
-use crate::lot_data::structures::floor_openings::Rectangle;
+use crate::lot_data::structures::{floor_openings::Rectangle, GableWall};
 use oh_world::lot_build::Opening as Live;
 
 struct Definition {
@@ -144,6 +144,7 @@ impl Saved {
     pub(in crate::lot_data) fn apply(
         &self,
         lot: &mut LotSpec,
+        gables: &mut [GableWall],
         vfs: &Vfs,
         lowest: i32,
         live: &[Live],
@@ -155,6 +156,9 @@ impl Saved {
                 .get(&(wall.level, wall.id))
                 .cloned()
                 .unwrap_or_default();
+        }
+        for gable in gables.iter_mut() {
+            gable.openings.clear();
         }
         let overridden: BTreeSet<_> = live
             .iter()
@@ -195,9 +199,10 @@ impl Saved {
             let [a, b] = [row.a, row.b].map(Vec2::from_array);
             let mut matched = false;
             for wall in lot.walls.iter_mut().filter(|w| w.level == level) {
-                if let Some(along) = wall_coordinates(wall, lot.cell_size, a, b) {
+                let ends = [wall.from, wall.to];
+                if let Some(along) = wall_coordinates(ends, lot.cell_size, a, b) {
                     matched = true;
-                    append_openings(wall, along, runs);
+                    append_openings(&mut wall.openings, wall.height, along, runs);
                     if let Some(&id) = self.doors.get(&row.owner) {
                         result
                             .doors
@@ -205,6 +210,13 @@ impl Saved {
                             .or_default()
                             .insert((wall.level, wall.id));
                     }
+                }
+            }
+            for gable in gables.iter_mut().filter(|gable| gable.level == level) {
+                let ends = [gable.from, gable.to];
+                if let Some(along) = wall_coordinates(ends, lot.cell_size, a, b) {
+                    matched = true;
+                    append_openings(&mut gable.openings, gable.height, along, runs);
                 }
             }
             if !matched {
@@ -257,10 +269,10 @@ fn cut_line(
         .then_some((level, a, b))
 }
 
-fn wall_coordinates(wall: &WallSpec, cell: f32, a: Vec2, b: Vec2) -> Option<[f32; 2]> {
+fn wall_coordinates([from, to]: [[u32; 2]; 2], cell: f32, a: Vec2, b: Vec2) -> Option<[f32; 2]> {
     let point = |p: [u32; 2]| Vec2::from_array(p.map(|c| c as f32 * cell));
-    let origin = point(wall.from);
-    let delta = point(wall.to) - origin;
+    let origin = point(from);
+    let delta = point(to) - origin;
     let length = delta.length();
     let axis = delta / length;
     let offsets = [a - origin, b - origin];
@@ -275,14 +287,14 @@ fn wall_coordinates(wall: &WallSpec, cell: f32, a: Vec2, b: Vec2) -> Option<[f32
     (overlap > GRID_EPSILON).then_some(along)
 }
 
-fn append_openings(wall: &mut WallSpec, along: [f32; 2], runs: &[Opening]) {
+fn append_openings(openings: &mut Vec<Opening>, height: f32, along: [f32; 2], runs: &[Opening]) {
     for run in runs {
         let [a, b] = run.along.map(|u| along[0] + (along[1] - along[0]) * u);
         let range = [a.min(b).max(0.), a.max(b).min(1.)];
         if range[0] < range[1] {
-            wall.openings.push(Opening {
+            openings.push(Opening {
                 along: range,
-                vertical: run.vertical.map(|v| v * wall.height),
+                vertical: run.vertical.map(|v| v * height),
             });
         }
     }
@@ -415,6 +427,7 @@ mod tests {
             saved
                 .apply(
                     &mut installed.spec,
+                    &mut [],
                     &vfs,
                     installed.catalog.lowest_level,
                     &[],
