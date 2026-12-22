@@ -1,0 +1,281 @@
+//! Lots that were rebuilt in play, saved by OpenHood and loaded again.
+
+use super::*;
+use crate::{
+    route_search::{planner::job::PlanPoint, world::RouteFilter},
+    saved_native_reader::{
+        destroy_saved, finish_editor_routing, footprints, remove_portals, route_replay,
+        routes::{
+            edited_lots::{self, Adder},
+            obstruction::query_world,
+        },
+        set_object_position, tool_edit,
+    },
+};
+use created_shapes::{scratch_slot, write_to};
+
+/// What a route search knows about the passages of a lot. The numbers of the
+/// passages are left out, since a rebuild may give new ones.
+#[derive(Debug, PartialEq)]
+struct Table {
+    areas: usize,
+    /// Owner, ends and areas of each passage, sorted.
+    passages: Vec<String>,
+    /// How many passages each area has, and its links.
+    links: Vec<String>,
+}
+
+fn table(lot: u64) -> Table {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let read = query_world(reader, RouteFilter::default(), |world| {
+        let map = world.lot_portals(lot, None).ok_or(Unsupported)?;
+        let lot = &map.lot.connectivity;
+        let mut passages: Vec<_> = lot
+            .portal_list
+            .iter()
+            .map(|p| format!("{:016X} {:?} {:?}", p.owner, p.ends, p.sides))
+            .collect();
+        passages.sort_unstable();
+        let links = lot.areas.iter();
+        let links = links.map(|a| format!("{} {:?} {:?}", a.portals.len(), a.components, a.links));
+        Ok(Table {
+            areas: lot.areas.len(),
+            passages,
+            links: links.collect(),
+        })
+    });
+    read.unwrap()
+}
+
+fn refusals() -> Vec<&'static str> {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    reader.unimplemented.keys().copied().collect()
+}
+
+fn rebuild() -> edited_lots::EditedLots {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let moved = footprints::outdated::register(reader);
+    let start = std::time::Instant::now();
+    let edited = edited_lots::rebuild(reader, &moved);
+    eprintln!("EDITED {:?} {edited:016X?}", start.elapsed());
+    edited
+}
+
+/// Nothing was edited in a save of the original.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_passages_of_an_original_save_fit_its_lots() {
+    options::with_p01(|_| assert_eq!(rebuild(), edited_lots::EditedLots::default()));
+}
+
+/// A door that leads from a room into the open, on the ground.
+struct Door {
+    lot: u64,
+    owner: u64,
+    /// The tile in front of it in the room.
+    tile: [i32; 2],
+    outside: PlanPoint,
+    inside: PlanPoint,
+}
+
+/// The first such door of the world, with nothing else in its room's tile.
+fn door() -> Door {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let ids: Vec<u64> = reader
+        .routing
+        .as_ref()
+        .unwrap()
+        .lots
+        .iter()
+        .map(|l| l.id())
+        .collect();
+    let found = query_world(reader, RouteFilter::default(), |world| {
+        for id in ids {
+            let Some(map) = world.lot_portals(id, None) else {
+                continue;
+            };
+            let plot = lot_placement(reader, id);
+            for portal in &map.lot.connectivity.portal_list {
+                let object = reader.world.handle_for_guid(portal.owner);
+                let catalog = object.and_then(|handle| reader.world.get(handle)?.catalog);
+                let door = catalog.is_some() && edited_lots::adder(catalog) == Adder::Door;
+                let ground = portal.ends.iter().all(|end| end.level == 0);
+                let Some(inner) = portal.sides.iter().position(|&side| side > 16) else {
+                    continue;
+                };
+                if !door || !ground || portal.sides[1 - inner] != 4 {
+                    continue;
+                }
+                let world = |i: usize| {
+                    let [x, _, z] = plot.local_to_world([portal.ends[i].x, 0., portal.ends[i].z]);
+                    PlanPoint { x, z, level: 0 }
+                };
+                return Ok(Some(Door {
+                    lot: id,
+                    owner: portal.owner,
+                    tile: [portal.ends[inner].x, portal.ends[inner].z].map(|v| v.floor() as i32),
+                    outside: world(1 - inner),
+                    inside: world(inner),
+                }));
+            }
+        }
+        Ok(None)
+    });
+    found.unwrap().expect("a door into the open")
+}
+
+fn lot_placement(
+    reader: &crate::saved_native_reader::Reader,
+    id: u64,
+) -> lot_routing::LotPlacement {
+    let lots = &reader.routing.as_ref().unwrap().lots;
+    *lots.iter().find(|lot| lot.id() == id).unwrap()
+}
+
+/// Status and passages of a walk through the door.
+fn walk(door: &Door) -> (Result<u32, &'static str>, Vec<u64>) {
+    let plan = route_replay::TracedPlan {
+        start: door.outside,
+        goal: door.inside,
+        flags: 0x0100_8000,
+        mode: 3,
+    };
+    let mut answer = None;
+    route_replay::replay(&[plan], |_, done| {
+        let owners = done
+            .nodes
+            .iter()
+            .map(|node| node.2)
+            .filter(|&owner| owner != 0);
+        answer = Some((done.status, owners.collect()));
+    });
+    answer.unwrap()
+}
+
+/// Ladders, spiral stairs and other owners whose scripts add their passages.
+fn scripted() -> Vec<(u64, u64)> {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let mut found: Vec<_> = reader.routing.as_ref().unwrap().object_portals().collect();
+    found.retain(|&(_, owner)| {
+        let handle = reader.world.handle_for_guid(owner);
+        let catalog = handle.and_then(|handle| reader.world.get(handle)?.catalog);
+        catalog.is_some()
+            && edited_lots::adder(catalog) == Adder::Script
+            && reader.world.children(owner).next().is_none()
+    });
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+fn passages(lot: u64, owner: u64) -> usize {
+    let owner = format!("{owner:016X}");
+    let all = table(lot).passages;
+    all.iter().filter(|row| row.starts_with(&owner)).count()
+}
+
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn a_lot_edited_before_a_save_has_its_rooms_and_passages_after_it() {
+    let slot = scratch_slot("edited-lot");
+    let mut saved = None;
+    options::with_p01(|_| {
+        let door = door();
+        let untouched = table(door.lot);
+        let route = walk(&door);
+        assert!(route.1.contains(&door.owner), "{route:?}");
+
+        let mode = |editing| {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.portal_edits.mode(editing, door.lot);
+        };
+        mode(true);
+        tool_edit::wall_in(door.lot, door.tile, 0).unwrap();
+        finish_editor_routing();
+        mode(false);
+        let edited = table(door.lot);
+        assert_ne!(edited, untouched);
+
+        let owners = scripted();
+        eprintln!("SCRIPTED {owners:016X?}");
+        let others = owners.iter().filter(|&&(lot, _)| lot != door.lot);
+        let mut others = others.copied();
+        let (moved, sold) = (others.next().unwrap(), others.next().unwrap());
+        // The script takes the passages out before the object moves or goes.
+        assert_eq!(remove_portals(moved.1), 1);
+        let [x, y, z] = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            reader.world.world_pose(moved.1).unwrap().position
+        };
+        set_object_position(moved.1, [x + 1., y, z]);
+        assert_eq!(remove_portals(sold.1), 1);
+        // Only a world that finished loading gives up its objects.
+        let started = |started| {
+            let mut readers = READERS.lock().unwrap();
+            readers.active.as_mut().unwrap().pending_adds_started = started;
+        };
+        started(true);
+        assert!(destroy_saved(sold.1).unwrap().is_some());
+        started(false);
+        let route = walk(&door);
+        let rooms = rooms_of(door.lot);
+        assert_eq!(refusals(), [""; 0]);
+        write_to(&slot);
+        saved = Some((door, untouched, edited, route, rooms, moved, sold));
+    });
+    let (door, untouched, edited, route, rooms, moved, sold) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        assert_eq!(rooms_of(door.lot), rooms);
+        // This is what the routing data of the first save says.
+        assert_eq!(table(door.lot), untouched);
+        assert_ne!(passages(moved.0, moved.1), 0);
+        assert_ne!(passages(sold.0, sold.1), 0);
+
+        let found = rebuild();
+        assert_eq!(table(door.lot), edited);
+        assert_eq!(walk(&door), route);
+        assert_eq!(passages(moved.0, moved.1), 0);
+        assert_eq!(passages(sold.0, sold.1), 0);
+        assert_eq!(found.removed, [moved, sold].into());
+        assert_eq!(found.refused, [0; 0]);
+        let mut lots = vec![door.lot, moved.0, sold.0];
+        lots.sort_unstable();
+        lots.dedup();
+        assert_eq!(found.rebuilt, lots);
+        // A later edit starts from the new tables, not from the saved ones.
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.portal_edits.remove(door.lot, 0x77);
+        }
+        assert_eq!(table(door.lot).passages, edited.passages);
+        assert_eq!(refusals(), [""; 0]);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
+}
+
+/// The room grids and the walls of a lot.
+fn rooms_of(lot: u64) -> Vec<Vec<u8>> {
+    let package = crate::save_resource_scope::active_package()
+        .unwrap()
+        .unwrap();
+    let grids = (0..3).map(|definition| lot::rooms::definition_key(lot, definition));
+    let walls = Tgi {
+        type_id: types::LOT_WALL,
+        group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
+        instance: lot,
+    };
+    let read = |key: Tgi| {
+        let mut entries = package.entries().iter();
+        let entry = entries.find(|entry| entry.tgi == key).unwrap();
+        package.read(entry).unwrap().into_owned()
+    };
+    grids.chain([walls]).map(read).collect()
+}

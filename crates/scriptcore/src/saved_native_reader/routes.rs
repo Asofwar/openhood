@@ -31,6 +31,7 @@ type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 pub(crate) mod avoidance;
 pub(crate) mod create;
 pub(crate) mod display;
+pub(crate) mod edited_lots;
 pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;

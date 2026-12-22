@@ -909,6 +909,18 @@ impl SavedWorldRouting {
             .filter(move |portal| portal.owner == owner)
     }
 
+    /// The lot and owner of every portal that belongs to an object.
+    #[cfg(native_stubs)]
+    pub(crate) fn object_portals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        const LOT_EDGE: u16 = 0x1205;
+        self.portals.iter().flat_map(|(&lot, portals)| {
+            let owners = portals.iter().map(|portal| portal.owner);
+            owners
+                .filter(|&owner| owner as u16 != LOT_EDGE)
+                .map(move |owner| (lot, owner))
+        })
+    }
+
     /// World X/Z and level (raised to 0) of the lot's main entrance portal start.
     pub(crate) fn main_entrance(&self, lot: u64) -> Option<([f32; 2], i32)> {
         let placement = self.lots.iter().find(|placement| placement.id() == lot)?;

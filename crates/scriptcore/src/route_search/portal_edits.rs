@@ -167,6 +167,15 @@ impl PortalEdits {
         }
     }
 
+    /// The saved tables of the whole lot, with this many areas, are of an
+    /// earlier moment. Later edits must not start from them.
+    #[cfg(native_stubs)]
+    pub(crate) fn mark_lot(&mut self, lot: u64, areas: usize) {
+        let edits = self.lots.entry(lot).or_default();
+        edits.rebuilt = None;
+        edits.dirty_areas.extend((0..areas).map(|area| area as u16));
+    }
+
     #[cfg(native_stubs)]
     pub(crate) fn lock_changed(&mut self, lot: u64, sides: &[u16]) {
         if sides.is_empty() {

@@ -111,6 +111,25 @@ impl LotPortalWorld<'_> {
         self.build_tunnels(lot)
     }
 
+    /// Whether the areas of the table are those of the lot's rooms.
+    #[cfg(native_stubs)]
+    pub(crate) fn fits_rooms(&self) -> Result<bool, Unsupported> {
+        let saved = &self.lot.connectivity;
+        let mut current = saved.clone();
+        current.tunnels_built = false;
+        // Their links do not matter here.
+        for area in &mut current.areas {
+            area.connected = true;
+        }
+        if !self.rebuild(&mut current)? {
+            return Err(Unsupported);
+        }
+        let sides = |lot: &LotConnectivity| -> Vec<_> {
+            lot.portal_list.iter().map(|portal| portal.sides).collect()
+        };
+        Ok(current.areas.len() <= saved.areas.len() && sides(&current) == sides(saved))
+    }
+
     fn current(&self, area: u16) -> Result<Cow<'_, LotConnectivity>, Unsupported> {
         let mut lot = Cow::Borrowed(&self.lot.connectivity);
         if !self.lot.area_current(area) {

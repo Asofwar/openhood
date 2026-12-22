@@ -388,6 +388,22 @@ fn read_saved_objects(id: u32) -> Result<()> {
                     refused.len(),
                     &refused[..refused.len().min(8)]
                 );
+                let start = std::time::Instant::now();
+                let edited = staged.reader.rebuild_edited_lots(&rebuilt.owners);
+                let _ = match edited {
+                    Ok(edited) => writeln!(
+                        io::stderr().lock(),
+                        "Checked the saved lot passages in {:.0?}: {} owners had none left, rebuilt {:016X?}, refused {:016X?}",
+                        start.elapsed(),
+                        edited.removed.len(),
+                        edited.rebuilt,
+                        edited.refused
+                    ),
+                    Err(error) => writeln!(
+                        io::stderr().lock(),
+                        "Saved lot passages were not checked: {error:#}"
+                    ),
+                };
             }
             Err(error) => {
                 let _ = writeln!(

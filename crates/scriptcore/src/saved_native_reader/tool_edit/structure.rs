@@ -159,6 +159,24 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
         })
 }
 
+/// Walls around one tile of a lot, of the kind that the nearest one has.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn wall_in(
+    lot: u64,
+    [x, z]: [i32; 2],
+    level: i32,
+) -> Result<()> {
+    let mut work = Workspace::open(lot)?;
+    let (.., product) = work.nearest_wall([x as f32 + 0.5, z as f32 + 0.5], level)?;
+    let corners = [[x, z], [x + 1, z], [x + 1, z + 1], [x, z + 1], [x, z]];
+    for pair in corners.windows(2) {
+        work.wall(pair[0], pair[1], level, Some(product))?;
+    }
+    work.finish()?
+        .context("the walls were there")?
+        .publish(true)
+}
+
 pub(super) struct Workspace {
     lot: u64,
     roof_tool: bool,

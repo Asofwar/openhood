@@ -6,7 +6,7 @@ use std::{path::Path, sync::Mutex};
 use super::*;
 use crate::{
     save_handles::encode_world,
-    save_resource_scope::Changes,
+    save_resource_scope::{active_package, changes},
     save_slot::{IndexedSaveSlot, SAVE_OBJECTS_KEY},
     save_stream::memory,
 };
@@ -42,7 +42,7 @@ extern "system" fn write_loaded(
 }
 
 /// The world file of the slot `path` with the objects of the active reader,
-/// which was loaded from it.
+/// which was loaded from it, and the resources that changed since.
 pub(crate) fn save(path: &Path) -> Result<Vec<u8>> {
     let slot = IndexedSaveSlot::open(path)?;
     let package = slot.active_world();
@@ -69,10 +69,8 @@ pub(crate) fn save(path: &Path) -> Result<Vec<u8>> {
         WORLD_FILE_KEY,
         resource(package, WORLD_FILE_KEY)?.into_owned(),
     );
-    let changes = Changes {
-        resources,
-        omitted: Default::default(),
-        photos: Default::default(),
-    };
-    encode_world(package, None, &changes)
+    let live = active_package()?.context("the slot is not mounted")?;
+    let mut changes = changes(&live)?;
+    changes.resources.extend(resources);
+    encode_world(&live, None, &changes)
 }

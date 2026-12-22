@@ -1318,22 +1318,46 @@ fn refused() -> Vec<u64> {
     refused
 }
 
+/// An empty save folder in the scratch directory.
+pub(super) fn scratch_slot(name: &str) -> std::path::PathBuf {
+    let scratch = std::env::var_os("OPENHOOD_BOOT_SCRATCH").unwrap();
+    let slot = std::path::PathBuf::from(scratch)
+        .join(name)
+        .with_extension("sims3");
+    let _ = std::fs::remove_dir_all(&slot);
+    std::fs::create_dir_all(&slot).unwrap();
+    slot
+}
+
+/// Saves the mounted world of `OPENHOOD_BOOT_SAVE` to a folder of its own.
+pub(super) fn write_to(slot: &std::path::Path) {
+    use crate::save_handles::is_own_world;
+    use oh_dbpf::Package;
+    let source = std::path::PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SAVE").unwrap());
+    let world = crate::native_writer::placements::replay::save(&source).unwrap();
+    for file in std::fs::read_dir(&source).unwrap() {
+        let file = file.unwrap();
+        let target = slot.join(file.file_name());
+        if file.path().extension().is_some_and(|e| e == "nhd") {
+            let original = std::fs::read(file.path()).unwrap();
+            assert!(!is_own_world(&Package::from_bytes(original).unwrap()));
+            assert!(is_own_world(&Package::from_bytes(world.clone()).unwrap()));
+            std::fs::write(target, &world).unwrap();
+        } else {
+            std::fs::copy(file.path(), target).unwrap();
+        }
+    }
+}
+
 /// Our own saves hold the routing data of the first one, so the shapes of
 /// moved and of bought objects have to come from their records.
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
 fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
-    use crate::save_handles::is_own_world;
     use crate::saved_native_reader::{add_object_to_managers, publish_object, stage_object};
-    use oh_dbpf::Package;
     use oh_world::native_objects::appearance::Appearance;
-    use std::path::PathBuf;
 
-    let source = PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SAVE").unwrap());
-    let scratch = PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SCRATCH").unwrap());
-    let slot = scratch.join("moved-and-bought.sims3");
-    let _ = std::fs::remove_dir_all(&slot);
-    std::fs::create_dir_all(&slot).unwrap();
+    let slot = scratch_slot("moved-and-bought");
     let mut saved = None;
     options::with_p01(|_| {
         let all = samples(false);
@@ -1378,19 +1402,7 @@ fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
         );
         assert_eq!(refused(), [0; 0]);
 
-        let world = crate::native_writer::placements::replay::save(&source).unwrap();
-        for file in std::fs::read_dir(&source).unwrap() {
-            let file = file.unwrap();
-            let target = slot.join(file.file_name());
-            if file.path().extension().is_some_and(|e| e == "nhd") {
-                let original = std::fs::read(file.path()).unwrap();
-                assert!(!is_own_world(&Package::from_bytes(original).unwrap()));
-                assert!(is_own_world(&Package::from_bytes(world.clone()).unwrap()));
-                std::fs::write(target, &world).unwrap();
-            } else {
-                std::fs::copy(file.path(), target).unwrap();
-            }
-        }
+        write_to(&slot);
         saved = Some((moved, model, id, [walker, waiter]));
     });
     let (moved, model, bought, [walker, waiter]) = saved.unwrap();
