@@ -1883,6 +1883,11 @@ impl SavedSceneRenderer {
         let focused_houseboat = focus
             .and_then(|state| self.lots.get(&state.focus))
             .map(|(_, lot, _)| lot.houseboat);
+        if live.is_some() {
+            for (_, (_, lot, _)) in self.lots.iter_mut().filter(|(&id, _)| id != lot_id) {
+                lot.release_rain();
+            }
+        }
         let (_, lot, sims) = self
             .lots
             .get_mut(&lot_id)

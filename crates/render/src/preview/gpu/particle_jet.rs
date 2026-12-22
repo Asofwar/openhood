@@ -9,14 +9,16 @@ use super::{CameraView, GpuMesh, PreviewRenderer, SceneInstances, COLOR, DEPTH};
 
 type Vertex = [[f32; 4]; 11];
 type Parameters = [[f32; 4]; 12];
-type Placement = [[f32; 4]; 4];
+pub(super) type Placement = [[f32; 4]; 4];
 
 pub(super) struct Part {
     pub ordinal: usize,
-    base: i32,
-    additive: bool,
-    stream: Buffer,
+    pub(super) base: i32,
+    pub(super) additive: bool,
+    pub(super) stream: Buffer,
     pub(super) binding: Option<BindGroup>,
+    /// Material parameters and color ramp of a bound part.
+    pub(super) inputs: Option<(Buffer, TextureView)>,
 }
 
 fn vertex(v: &JetVertex) -> Vertex {
@@ -73,32 +75,42 @@ fn parameters(m: &JetMaterial) -> Parameters {
     ]
 }
 
+pub(super) fn layout_entries() -> [BindGroupLayoutEntry; 2] {
+    [
+        BindGroupLayoutEntry {
+            binding: 12,
+            visibility: ShaderStages::VERTEX_FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: BufferSize::new(size_of::<Parameters>() as u64),
+            },
+            count: None,
+        },
+        BindGroupLayoutEntry {
+            binding: 13,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: true },
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+    ]
+}
+
 pub(super) fn layout(device: &Device) -> BindGroupLayout {
     device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("ParticleJet material"),
-        entries: &[
-            BindGroupLayoutEntry {
-                binding: 12,
-                visibility: ShaderStages::VERTEX_FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: BufferSize::new(size_of::<Parameters>() as u64),
-                },
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 13,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Float { filterable: true },
-                    view_dimension: TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
+        entries: &layout_entries(),
     })
+}
+
+/// Lengths of the view axes, which turn metres into clip units.
+pub(super) fn projection_scale(camera: &CameraView) -> [f32; 4] {
+    let [right, up] = [0, 1].map(|axis| camera.view_axes[axis].length());
+    [right, up, 0., 0.]
 }
 
 pub(super) fn pipelines(
@@ -107,13 +119,31 @@ pub(super) fn pipelines(
     preview: &PreviewRenderer,
     lighting: &BindGroupLayout,
 ) -> [RenderPipeline; 2] {
+    let layouts = (lighting, &preview.jet_layout);
+    stream_pipelines(
+        device,
+        shader,
+        preview,
+        layouts,
+        ["jet_vertex", "jet_fragment"],
+    )
+}
+
+/// Blended and additive pipelines over the jet vertex stream.
+pub(super) fn stream_pipelines(
+    device: &Device,
+    shader: &ShaderModule,
+    preview: &PreviewRenderer,
+    (lighting, material): (&BindGroupLayout, &BindGroupLayout),
+    [vertex, fragment]: [&str; 2],
+) -> [RenderPipeline; 2] {
     let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("ParticleJet layout"),
         bind_group_layouts: &[
             Some(&preview.view_layout),
             Some(&preview.material_layout),
             Some(lighting),
-            Some(&preview.jet_layout),
+            Some(material),
         ],
         immediate_size: 0,
     });
@@ -123,7 +153,7 @@ pub(super) fn pipelines(
             layout: Some(&layout),
             vertex: VertexState {
                 module: shader,
-                entry_point: Some("jet_vertex"),
+                entry_point: Some(vertex),
                 compilation_options: Default::default(),
                 buffers: &[
                     Some(VertexBufferLayout {
@@ -158,7 +188,7 @@ pub(super) fn pipelines(
             multisample: Default::default(),
             fragment: Some(FragmentState {
                 module: shader,
-                entry_point: Some("jet_fragment"),
+                entry_point: Some(fragment),
                 compilation_options: Default::default(),
                 targets: &[Some(ColorTargetState {
                     format: COLOR,
@@ -224,6 +254,7 @@ impl PreviewRenderer {
                 contents: bytemuck::cast_slice(&vertices),
                 usage: BufferUsages::VERTEX,
             });
+            let mut inputs = None;
             let binding = if atlas.is_none() || (jet.material.ramp.is_some() && ramp.is_none()) {
                 // Keep unbound quads out of the ordinary model pass as well.
                 None
@@ -244,7 +275,7 @@ impl PreviewRenderer {
                     contents: bytemuck::bytes_of(&parameters(&jet.material)),
                     usage: BufferUsages::UNIFORM,
                 });
-                Some(device.create_bind_group(&BindGroupDescriptor {
+                let binding = device.create_bind_group(&BindGroupDescriptor {
                     label: Some("ParticleJet color and motion"),
                     layout: &self.jet_layout,
                     entries: &[
@@ -257,7 +288,9 @@ impl PreviewRenderer {
                             resource: BindingResource::TextureView(view),
                         },
                     ],
-                }))
+                });
+                inputs = Some((buffer, view.clone()));
+                Some(binding)
             };
             parts.push(Part {
                 ordinal: jet.part,
@@ -265,6 +298,7 @@ impl PreviewRenderer {
                 additive: jet.material.additive,
                 stream,
                 binding,
+                inputs,
             });
         }
         mesh.particle_jets = parts;
@@ -313,12 +347,7 @@ impl PreviewRenderer {
         let mut data = queue
             .write_buffer_with(stream, 0, size)
             .context("cannot stage particle jets")?;
-        let axes = [
-            camera.view_axes[0].length(),
-            camera.view_axes[1].length(),
-            0.,
-            0.,
-        ];
+        let axes = projection_scale(camera);
         let mut offset = 0;
         for batch in batches {
             let transforms =

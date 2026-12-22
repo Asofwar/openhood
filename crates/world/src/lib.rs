@@ -25,5 +25,6 @@ pub mod native_objects;
 pub mod neighborhood;
 /// Runtime for particle effects loaded from installed game resources.
 pub mod particles;
+pub mod precipitation;
 /// Stable city streets, lot entrances, and deterministic directed routes.
 pub mod streets;
