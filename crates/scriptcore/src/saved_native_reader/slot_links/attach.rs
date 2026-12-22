@@ -416,13 +416,20 @@ fn attach_joint(
     let Some(frame) = frame else {
         return Ok(NO_BONE);
     };
+    let record = match (&joint, slot) {
+        (None, _) => None,
+        (Some(_), Some((_, frame))) => Some(frame),
+        (Some(joint), None) => Some(bone_record(reader, joint)?),
+    };
     let containment = slot.is_some_and(|(containment, _)| containment);
     let bases = super::super::motion::shape_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
-    let status = reader
-        .world
-        .attach_with_offset(child, local, frame, containment)
-        .context("unresolved bone attachment")?;
+    let world = &mut reader.world;
+    let status = match record {
+        Some(record) => world.attach_with_record(child, local, frame, record, containment, true),
+        None => world.attach_with_offset(child, local, frame, containment),
+    }
+    .context("unresolved bone attachment")?;
     super::super::motion::reindex_moved(reader, before);
     if status == SlotAttachment::Attached {
         attached(reader, child, link.guid, joint);
@@ -431,6 +438,25 @@ fn attach_joint(
     }
     super::super::motion::register_again(reader, bases);
     Ok(status_code(status))
+}
+
+/// The frame that the body of an object on a bone keeps. Animation moves only
+/// what is seen. The original takes the own frame of a slot that follows the
+/// bone, and without one the resting bone.
+fn bone_record(reader: &Reader, joint: &Joint) -> Result<[[f32; 4]; 3]> {
+    let world = &reader.world;
+    let owner = world
+        .handle_for_guid(joint.parent.guid)
+        .and_then(|handle| world.get(handle));
+    let table = owner
+        .and_then(|owner| owner.slot_resource)
+        .map(|key| crate::slots::find_slot_resource(key, |bytes| Ok(parse_slot_table(bytes)?)))
+        .transpose()?
+        .flatten();
+    if let Some(slot) = table.as_ref().and_then(|table| table.bone_slot(joint.bone)) {
+        return Ok(slot.matrix);
+    }
+    look_target::resting_joint(joint.rig, joint.bone)?.context("missing resting bone")
 }
 
 pub(crate) fn attach_to_slot(
