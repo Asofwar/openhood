@@ -80,7 +80,7 @@ impl Filter {
                     return Ok(None);
                 };
                 let p = lot.local(position);
-                let level = lot.nearest_level(p, false)?;
+                let level = lot.floor_level(p)?;
                 if !carpet && lot.wet_floor(p, level)? {
                     return Ok(Some(Hit::Material(37)));
                 }

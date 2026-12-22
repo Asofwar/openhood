@@ -8,7 +8,7 @@ use crate::route_search::{
     world_lot::tests::lot_package,
 };
 
-fn package(cell: [i32; 4], layer: i32, water: f32) -> Package {
+pub(crate) fn package(cell: [i32; 4], layer: i32, water: f32) -> Package {
     let mut writer = PackageWriter::new();
     let base = lot_package(0., [99, 0]);
     for entry in base.entries() {
@@ -38,7 +38,7 @@ fn package(cell: [i32; 4], layer: i32, water: f32) -> Package {
     Package::from_bytes(writer.finish().unwrap()).unwrap()
 }
 
-fn mounted<'a>(
+pub(crate) fn mounted<'a>(
     objects: &'a NativeObjects,
     package: &'a Package,
     sea: Option<f32>,
@@ -122,6 +122,10 @@ fn compatible_pool_products_cover_the_floor_even_with_a_higher_sea() {
     assert_eq!(view.foundation_kind([0, 0], 0), Ok(Some(3)));
     assert_eq!(view.point_in_pool([0.5, 5., 0.5]), Ok(true));
     assert_eq!(view.point_in_pool([0.5, 8., 0.5]), Ok(false));
+    // Just under the next floor a path in the pool keeps the pool's level.
+    let high = [0.5, 7.9, 0.5];
+    assert_eq!(view.nearest_level(view.local(high), true), Ok(1));
+    assert_eq!(world.level_of_curve(high), Ok(0));
     assert_eq!(world.ground_height(0.5, 0.5), Ok(7.75));
     assert_eq!(world.ground_height(1., 0.5), Ok(23.));
     assert_eq!(world.terrain_height(0.5, 0.5, 0), Ok(5.));

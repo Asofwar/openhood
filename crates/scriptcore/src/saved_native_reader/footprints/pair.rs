@@ -98,12 +98,18 @@ fn related(r: &Reader, first: u64, mut next: u64) -> bool {
     true
 }
 
-fn body(r: &Reader, id: u64, lot: &LotView, level: i32) -> Result<Vec<Point>, Unsupported> {
+fn body(
+    r: &Reader,
+    world: &SavedSearchWorld<'_>,
+    id: u64,
+    lot: &LotView,
+    level: i32,
+) -> Result<Vec<Point>, Unsupported> {
     let Some((item, _)) = sim_shape(r, id).and_then(|shape| sight::sim_record(r, id, shape)) else {
         return Ok(vec![]);
     };
     let pos = r.world.world_pose(id).ok_or(Unsupported)?.position;
-    if lot.nearest_level(lot.local(pos), true)? != level {
+    if world.body_level(lot, pos)? != level {
         return Ok(vec![]);
     }
     let relative = |x, z| {
@@ -210,7 +216,7 @@ impl Pair<'_> {
             |other: &[Point]| bounds(other).is_some_and(|b| overlap(outline, limits, other, b));
         if self.b.spatial.sim {
             if !shifted(self.a, &self.source)
-                && intersects(&body(self.r, self.b.guid, self.lot, level)?)
+                && intersects(&body(self.r, world, self.b.guid, self.lot, level)?)
             {
                 return self.decision(level);
             }

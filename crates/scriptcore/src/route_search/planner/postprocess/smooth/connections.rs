@@ -68,11 +68,7 @@ fn bend(before: Xz, after: Xz) -> Xz {
 
 fn level(checks: &World<'_, '_>, p: Position) -> Result<PlanPoint, Unsupported> {
     let [x, y, z, _] = p;
-    let floor = match checks.world.lot_containing(x, z)? {
-        Some(lot) => lot.nearest_level(lot.local([x, y, z]), true)?,
-        None => 0,
-    };
-    Ok(point([x, z], floor))
+    Ok(point([x, z], checks.world.level_of_curve([x, y, z])?))
 }
 
 fn sample(a: Xz, b: Xz, [start, end]: [Xz; 2], length: f32, t: f32) -> Xz {
