@@ -7,13 +7,13 @@ mod window;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     cmp::{Ordering, Reverse},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot::PlantGroup, speedtree, types};
-use oh_world::native_objects::rotate_vector;
+use oh_world::native_objects::{rotate_vector, NativeObjectState};
 
 use super::super::{
     ambience::Shown,
@@ -29,7 +29,7 @@ use super::super::{
         self,
         bridge::{object_bounds, ray_state},
     },
-    sim_shape, Reader,
+    sim_shape, IndexNode, Reader,
 };
 use crate::{
     route_plan::Unsupported,
@@ -43,6 +43,9 @@ type Lift = Option<(u64, i32)>;
 const SIGHT: u32 = LINE_OF_SIGHT_MASK | ENABLED;
 /// The bodies a wide model's placement box is tested against.
 const PLACEMENT: u32 = ENABLED | 0x70;
+/// Up to this many new records go to their places one by one. Beyond it one
+/// sort is cheaper.
+const FEW_RECORDS: usize = 16;
 
 /// The spatial index has one group for a tree placement, but a separate
 /// collision volume for each plant. Retain the local translations and scale.
@@ -114,7 +117,10 @@ impl Tree {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Record {
+    /// Node of the index and, within one node, the newest object first.
+    place: (IndexNode, Reverse<u32>),
     owner: u64,
     lot: u64,
     level: i32,
@@ -143,9 +149,9 @@ pub(crate) struct Buildings {
     modes: HashMap<Tgi, Option<u32>>,
     windows: HashMap<Tgi, bool>,
     /// Unplaced objects already traced as unreadable.
-    unreadable: std::collections::HashSet<u64>,
+    unreadable: HashSet<u64>,
     /// Bodies OpenHood cannot shape already traced as refusing a cast.
-    unshaped: std::collections::HashSet<u64>,
+    unshaped: HashSet<u64>,
 }
 
 impl Buildings {
@@ -192,12 +198,16 @@ pub(crate) type Refusal = (&'static str, u64);
 #[derive(Default)]
 pub(crate) struct RouteScene {
     mask: u32,
+    /// World and reader revisions of the bodies.
+    key: (u64, u64),
+    /// Bodies whose resources could not be read.
+    unsettled: HashSet<u64>,
     records: Vec<Record>,
     unknown: Vec<(u64, u64, i32, Point, f32)>,
     buildings: RefCell<Buildings>,
     levels: RefCell<HashMap<u64, i32>>,
     refusal: Cell<Option<Refusal>>,
-    catalogued: OnceCell<Vec<(u64, Option<Point>)>>,
+    catalogued: OnceCell<Vec<Catalogued>>,
     /// Whether refusals trace extra lines (`OPENHOOD_QUERY_TRACE`).
     trace: bool,
 }
@@ -210,6 +220,16 @@ fn catalog_key(reader: &Reader, owner: u64) -> Option<Tgi> {
         .and_then(|handle| reader.world.get(handle))
         .and_then(|object| object.catalog)
         .filter(|key| matches!(key.type_id, types::OBJD | types::OBJK))
+}
+
+/// An object with a catalog key, its world position and its lot.
+type Catalogued = (u64, Option<Point>, Option<u64>);
+
+fn catalogued_entry(reader: &Reader, object: &NativeObjectState) -> Option<Catalogued> {
+    catalog_key(reader, object.guid)?;
+    let pose = reader.world.transform_pose(object.guid);
+    let lot = reader.ray_lot(object.guid);
+    Some((object.guid, pose.map(|pose| pose.position), lot))
 }
 
 fn shown_level(lot: u64, top: i32, raised: Lift) -> i32 {
@@ -470,93 +490,169 @@ impl Reader {
     fn scene_for(&self, mask: u32) -> RouteScene {
         let mut scene = RouteScene {
             mask,
+            key: self.query_key(),
             trace: std::env::var_os("OPENHOOD_QUERY_TRACE").is_some(),
             ..RouteScene::default()
         };
-        let mut indexed = Vec::new();
         let mut plants = HashMap::new();
-        for (order, object) in self.world.iter().enumerate() {
-            let owner = object.guid;
-            if !object.spatial.query_visible
-                || object.spatial.physics_visible_for_los.is_none()
-                || (mask == SIGHT && !self.world.visible_for_los(owner))
-                || (mask & 0x40 == 0
-                    && (object.spatial.sim || self.spatial_shapes.contains_key(&owner)))
-            {
-                continue;
-            }
-            let Some(lot) = self.ray_lot(owner) else {
-                continue;
-            };
-            let level = object.location.map_or(i32::MAX, |loc| loc.level);
-            let mut add = |item: IndexItem| {
-                let reach = item.bound_squared.sqrt();
-                let Some(node) = index_node(item.center, reach) else {
-                    // The index refuses the record, and both the rays and the
-                    // box query of a wide placement only walk the index. A
-                    // model without geometry is one such record: its empty
-                    // box makes the reach infinite.
-                    return;
-                };
-                indexed.push((
-                    node,
-                    Reverse(order),
-                    Record {
-                        owner,
-                        lot,
-                        level,
-                        item,
-                    },
-                ));
-            };
-            match self.shape_for_ray(owner) {
-                Ok(Some(item)) => {
-                    add(item);
-                    continue;
-                }
-                Ok(None) if object.spatial.tree => {
-                    if let (Some(tree), Some(state)) = (
-                        self.components.get(&owner).and_then(|c| c.tree.as_deref()),
-                        ray_state(self, owner),
-                    ) {
-                        let collision = plants.entry(tree.key).or_insert_with(|| {
-                            let vfs = crate::resources::player_vfs().ok()?;
-                            let bytes = vfs.read(&vfs.find(&tree.key)?).ok()?;
-                            speedtree::collision(&bytes, tree.key).ok()
-                        });
-                        if let Some(shape) = *collision {
-                            for item in tree.items(state, shape) {
-                                add(item)
-                            }
-                            continue;
-                        }
-                    }
-                }
-                Ok(None) => continue,
-                Err(_) => {}
-            }
-            if let Some(pose) = self.world.transform_pose(owner) {
-                let reach = self
-                    .tree_bounds
-                    .get(&owner)
-                    .and_then(|group| group.reach)
-                    .unwrap_or(sight::UNSHAPED_REACH);
-                scene
-                    .unknown
-                    .push((owner, lot, level, pose.position, reach));
-            } else if let Some(transform) = object.transform {
-                scene
-                    .unknown
-                    .push((owner, lot, level, transform.position, sight::UNSHAPED_REACH));
-            }
+        for object in self.world.iter() {
+            scene.add_body(self, object, &mut plants);
         }
-        indexed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        scene.records = indexed.into_iter().map(|(_, _, record)| record).collect();
+        scene.records.sort_by(|a, b| a.place.cmp(&b.place));
         scene
     }
 }
 
 impl RouteScene {
+    /// Appends what the scene keeps of one object. `plants` holds the
+    /// collision volumes read so far.
+    fn add_body(
+        &mut self,
+        reader: &Reader,
+        object: &NativeObjectState,
+        plants: &mut HashMap<Tgi, Option<speedtree::Collision>>,
+    ) {
+        let owner = object.guid;
+        if !object.spatial.query_visible
+            || object.spatial.physics_visible_for_los.is_none()
+            || (self.mask == SIGHT && !reader.world.visible_for_los(owner))
+            || (self.mask & 0x40 == 0
+                && (object.spatial.sim || reader.spatial_shapes.contains_key(&owner)))
+        {
+            return;
+        }
+        let Some(lot) = reader.ray_lot(owner) else {
+            return;
+        };
+        let Some(handle) = reader.world.handle_for_guid(owner) else {
+            return;
+        };
+        if !sight::settled_bounds(reader, object) {
+            self.unsettled.insert(owner);
+        }
+        let level = object.location.map_or(i32::MAX, |loc| loc.level);
+        let records = &mut self.records;
+        let mut add = |item: IndexItem| {
+            let reach = item.bound_squared.sqrt();
+            // The index refuses a record without a node, and both the rays
+            // and the box query of a wide placement only walk the index. A
+            // model without geometry is one such record: its empty box makes
+            // the reach infinite.
+            if let Some(node) = index_node(item.center, reach) {
+                records.push(Record {
+                    place: (node, Reverse(handle)),
+                    owner,
+                    lot,
+                    level,
+                    item,
+                });
+            }
+        };
+        match reader.shape_for_ray(owner) {
+            Ok(Some(item)) => {
+                add(item);
+                return;
+            }
+            Ok(None) if object.spatial.tree => {
+                if let (Some(tree), Some(state)) = (
+                    reader
+                        .components
+                        .get(&owner)
+                        .and_then(|c| c.tree.as_deref()),
+                    ray_state(reader, owner),
+                ) {
+                    let collision = plants.entry(tree.key).or_insert_with(|| {
+                        let vfs = crate::resources::player_vfs().ok()?;
+                        let bytes = vfs.read(&vfs.find(&tree.key)?).ok()?;
+                        speedtree::collision(&bytes, tree.key).ok()
+                    });
+                    if let Some(shape) = *collision {
+                        tree.items(state, shape).into_iter().for_each(add);
+                        return;
+                    }
+                }
+            }
+            Ok(None) => return,
+            Err(_) => {}
+        }
+        // The next read of its resources may succeed without a change.
+        self.unsettled.insert(owner);
+        if let Some(pose) = reader.world.transform_pose(owner) {
+            let reach = reader
+                .tree_bounds
+                .get(&owner)
+                .and_then(|group| group.reach)
+                .unwrap_or(sight::UNSHAPED_REACH);
+            self.unknown.push((owner, lot, level, pose.position, reach));
+        } else if let Some(transform) = object.transform {
+            self.unknown
+                .push((owner, lot, level, transform.position, sight::UNSHAPED_REACH));
+        }
+    }
+
+    /// Brings the bodies up to the present revisions by building only the
+    /// changed objects again. `false` when some change did not name its
+    /// object: then the scene has to be built afresh.
+    fn refresh(&mut self, reader: &Reader) -> bool {
+        let key = reader.query_key();
+        if self.key == key {
+            return true;
+        }
+        let Some(changed) = reader.changed_since(self.key, &self.unsettled) else {
+            return false;
+        };
+        let mut changed: Vec<u64> = changed.into_iter().collect();
+        changed.sort_unstable();
+        let other = |guid: &u64| changed.binary_search(guid).is_err();
+        self.records.retain(|record| other(&record.owner));
+        self.unknown.retain(|body| other(&body.0));
+        if let Some(catalogued) = self.catalogued.get_mut() {
+            catalogued.retain(|entry| other(&entry.0));
+        }
+
+        let mut built = Self {
+            mask: self.mask,
+            ..Self::default()
+        };
+        let mut plants = HashMap::new();
+        // The world lists its objects by handle, and so do these lists.
+        let handle = |guid: u64| reader.world.handle_for_guid(guid);
+        for &guid in &changed {
+            let Some(object) = handle(guid).and_then(|handle| reader.world.get(handle)) else {
+                continue;
+            };
+            built.add_body(reader, object, &mut plants);
+            if let Some(catalogued) = self.catalogued.get_mut() {
+                if let Some(entry) = catalogued_entry(reader, object) {
+                    let at = catalogued.partition_point(|kept| handle(kept.0) < handle(guid));
+                    catalogued.insert(at, entry);
+                }
+            }
+        }
+        for body in built.unknown {
+            let at = self
+                .unknown
+                .partition_point(|kept| handle(kept.0) < handle(body.0));
+            self.unknown.insert(at, body);
+        }
+        if built.records.len() > FEW_RECORDS {
+            self.records.append(&mut built.records);
+            self.records.sort_by(|a, b| a.place.cmp(&b.place));
+        } else {
+            for record in built.records {
+                let at = self
+                    .records
+                    .partition_point(|kept| kept.place <= record.place);
+                self.records.insert(at, record);
+            }
+        }
+        self.unsettled = built.unsettled;
+        self.key = key;
+        #[cfg(test)]
+        self.assert_rebuilt(reader);
+        true
+    }
+
     /// Records why the current query is refused.
     fn refuse(&self, reason: &'static str, about: u64) -> Unsupported {
         self.refusal.set(Some((reason, about)));
@@ -573,6 +669,13 @@ impl RouteScene {
     pub(crate) fn unknown_at(&self, guid: u64) -> Option<Point> {
         let found = self.unknown.iter().find(|&&(owner, ..)| owner == guid)?;
         Some(found.3)
+    }
+
+    /// Where the window list keeps an object.
+    #[cfg(test)]
+    pub(crate) fn listed_at(&self, guid: u64) -> Option<Point> {
+        let listed = self.catalogued.get()?;
+        listed.iter().find(|entry| entry.0 == guid)?.1
     }
 
     /// Display levels can change without moving an object.
@@ -823,18 +926,13 @@ impl RouteScene {
         );
     }
 
-    /// Objects with a catalog key and their world positions, read once per
-    /// scene.
-    fn catalogued(&self, reader: &Reader) -> &[(u64, Option<Point>)] {
+    /// The objects a window can be among, read once per scene.
+    fn catalogued(&self, reader: &Reader) -> &[Catalogued] {
         self.catalogued.get_or_init(|| {
             reader
                 .world
                 .iter()
-                .filter(|object| catalog_key(reader, object.guid).is_some())
-                .map(|object| {
-                    let position = reader.world.transform_pose(object.guid);
-                    (object.guid, position.map(|pose| pose.position))
-                })
+                .filter_map(|object| catalogued_entry(reader, object))
                 .collect()
         })
     }
@@ -1079,12 +1177,12 @@ impl RouteScene {
         let point = window::wall_point(spot.ends, [spot.hit[0], spot.hit[2]]);
         let tile = window::wall_tile(spot.ends);
         let mut objects = Vec::new();
-        for &(guid, position) in self.catalogued(reader).iter() {
+        for &(guid, position, lot) in self.catalogued(reader) {
             let Some(position) = position else {
                 objects.push((guid, window::Placement::Unplaced, window::Listing::Doubtful));
                 continue;
             };
-            if reader.ray_lot(guid) != Some(spot.lot) || self.known_no_window(reader, guid) {
+            if lot != Some(spot.lot) || self.known_no_window(reader, guid) {
                 continue;
             }
             // Only an object the tile may list has its catalog read, and an
@@ -1207,7 +1305,6 @@ impl RouteScene {
 mod tests {
     use super::*;
     use crate::saved_native_reader::{sight::bridge_tests, READERS};
-    use oh_world::native_objects::NativeObjectState;
 
     fn sample(owner: u64, level: i32, x: f32) -> Record {
         let item = body(
@@ -1224,6 +1321,7 @@ mod tests {
         )
         .unwrap();
         Record {
+            place: (IndexNode(Vec::new()), Reverse(0)),
             owner,
             lot: 7,
             level,

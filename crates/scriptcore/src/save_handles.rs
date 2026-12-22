@@ -28,7 +28,7 @@ use crate::{
     save_stream_bridge,
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
-    saved_native_reader::{SavedNativeReader, SavedPlacedLocation},
+    saved_native_reader::{SavedNativeReader, SavedPlacedLocation, RUNNING_LOCATION},
     saved_world_objects::{self, deferred_scripts, resource_substitutions, SavedWorldObjects},
     saved_world_routing::SavedWorldRouting,
     scene_ray::{roofs::Roof as RoofPiece, WallBox},
@@ -2435,7 +2435,11 @@ fn saved_lot_at_position(
         ((0.0..=width).contains(&x) && (0.0..=depth).contains(&z)).then_some((id, lot, [x, z]))
     });
     let (id, lot, candidate) = matches.next()?;
-    if matches.next().is_some() || candidate != local {
+    // TS3W takes the point from the Transform again. The turn of the lot is
+    // rounded differently here than in the running world, so the last digits
+    // of the two may differ.
+    let same = |axis: usize| (candidate[axis] - local[axis]).abs() < 0.005;
+    if matches.next().is_some() || !same(0) || !same(1) {
         return None;
     }
     let [width, depth] = lot.dimensions.map(|size| size as f32);
@@ -2472,6 +2476,7 @@ fn saved_placed_locations(
                 .world_position()
                 .filter(|position| position[1].is_finite())?;
             let saved_local = [location.x, location.z];
+            let flags = location.flags & !RUNNING_LOCATION;
             let ordinary = root.group != global_group;
             // An attached object may belong to another group, such as a
             // household boat docked at a lot. TS3W still takes the root's Location.
@@ -2480,7 +2485,7 @@ fn saved_placed_locations(
                     return None;
                 }
                 // Bit 2 is a separate persisted boolean; the Location loader ignores it.
-                match location.flags {
+                match flags {
                     0x80 | 0x82 | 0x84 | 0x86 => {
                         footprints.get(&root.group)?.local_position(position)
                     }
@@ -2488,11 +2493,9 @@ fn saved_placed_locations(
                     _ => return None,
                 }
             } else {
-                if object.group != global_group
-                    || !object.spatial.sim
-                    || !root.spatial.sim
-                    || !matches!(location.flags, 0 | 2)
-                {
+                // The global manager holds Sims and what a Sim put down from
+                // an inventory. The place comes from the Transform.
+                if object.group != global_group || !matches!(flags, 0 | 2) {
                     return None;
                 }
                 saved_local
@@ -2504,7 +2507,7 @@ fn saved_placed_locations(
                 }
                 // Without 0x80 the loader still keeps the saved level; only the height is
                 // recomputed. A contradicting routing registration leaves it unresolved.
-                if matches!(location.flags, 0 | 2)
+                if matches!(flags, 0 | 2)
                     && !accepts_saved_level(root.guid, lot_id, local, location.level)
                 {
                     return None;
@@ -3587,6 +3590,36 @@ mod tests {
         Ok(())
     }
 
+    /// Times a Sim that starts and stops among others on a crowded lot.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn the_stop_of_a_sim_costs_the_next_search_little() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        staged
+            .reader
+            .initialize_grid(slot.active_world(), identity)?;
+        for others in [0, 20, 50] {
+            let [clear, start, register, stop] =
+                crate::saved_native_reader::route_speed::time_sim_stops(others);
+            println!(
+                "SIM_STOP others={others} clear={clear:.0?} search={start:.0?} register={register:.0?} search={stop:.0?}"
+            );
+        }
+        Ok(())
+    }
+
     /// Plans every saved route from its follower and from the other
     /// followers' positions, timing each plan. With `OPENHOOD_ROUTE_GOLDEN`
     /// set, the exact results are written to that file when it is absent
@@ -4023,6 +4056,33 @@ mod tests {
     fn saved_range_queries_answer_as_the_reference_after_every_edit() -> Result<()> {
         let _mount = mount_p01()?;
         crate::saved_native_reader::query_speed::time_range_queries();
+        Ok(())
+    }
+
+    /// Times sight queries after edits of the saved world.
+    /// `OPENHOOD_SIGHT_GOLDEN` names a file the answers are written to, or
+    /// compared with when it exists.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_sight_queries_answer_as_a_fresh_scene_after_every_edit() -> Result<()> {
+        let _mount = mount_p01()?;
+        let text = crate::saved_native_reader::query_speed::time_sight_queries();
+        if let Some(golden) = std::env::var_os("OPENHOOD_SIGHT_GOLDEN") {
+            match std::fs::read_to_string(&golden) {
+                Ok(expected) => assert!(expected == text, "sight answers differ"),
+                Err(_) => std::fs::write(&golden, &text)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// A session once ended because a script switched the lane of a platform.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_kind_of_saved_footprint_can_be_switched() -> Result<()> {
+        let _mount = mount_p01()?;
+        crate::saved_native_reader::footprints::saved_switches::switch_every_kind();
         Ok(())
     }
 
@@ -5388,7 +5448,22 @@ mod tests {
         let mut foreign = ordinary.clone();
         foreign.guid = 10;
         foreign.group = 777;
+        // A book from an inventory that a Sim put down on the lot: the global
+        // manager still holds it.
+        let mut book = states[0].clone();
+        book.guid = 11;
+        book.spatial.sim = false;
+        // The running flags of a live session say nothing about the place.
+        let mut running = states[0].clone();
+        running.guid = 12;
+        running.location.as_mut().unwrap().flags = 0x419;
+        let mut registered = flagged.clone();
+        registered.guid = 13;
+        registered.location.as_mut().unwrap().flags = 0x99;
         let world = NativeObjects::from_saved(states.into_iter().chain([
+            book,
+            running,
+            registered,
             attached,
             ordinary,
             mismatched,
@@ -5406,8 +5481,8 @@ mod tests {
                 [5, 6].contains(&guid) && id == lot_id && local == [1.75, 0.25] && level == 0
             },
         );
-        assert_eq!(locations.len(), 6);
-        for guid in [1, 2, 4, 5, 8, 9] {
+        assert_eq!(locations.len(), 9);
+        for guid in [1, 2, 4, 5, 8, 9, 11, 12, 13] {
             let location = &locations[&guid];
             assert_eq!(
                 (location.lot, location.level, location.room),
@@ -5433,6 +5508,11 @@ mod tests {
         let mut lots = HashMap::from([(42, lot)]);
         assert_eq!(
             saved_lot_at_position(&lots, position, local).map(|(id, _)| id),
+            Some(42)
+        );
+        let rounded = local.map(|v| f32::from_bits(v.to_bits() + 2));
+        assert_eq!(
+            saved_lot_at_position(&lots, position, rounded).map(|(id, _)| id),
             Some(42)
         );
         assert!(saved_lot_at_position(&lots, position, [3.0, 2.0]).is_none());

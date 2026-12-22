@@ -950,6 +950,7 @@ fn held_plate(model_instance: u64) -> SavedNativeReader {
     };
     let holder = NativeSpatialComponents {
         slots: true,
+        steering: true,
         ..Default::default()
     };
     let plate_parts = NativeSpatialComponents {
@@ -975,6 +976,12 @@ fn held_plate(model_instance: u64) -> SavedNativeReader {
     // Scripts create the food during play.
     let mut food = modelled(placed(0x82, [831., 0., 830.], model, None), LOTS[1]);
     food.managed_record = None;
+    // The list of windows holds whatever a catalog product can be read for.
+    food.catalog = Some(Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: 0x82,
+    });
     world.insert_dynamic(food).unwrap();
     for guid in [0x81, 0x82] {
         world.restore_appearance(guid, Appearance::from_catalog(true, true));
@@ -1162,6 +1169,92 @@ fn a_moved_holder_gives_new_records_to_every_object_down_the_chain() {
     query_speed::assert_range_follows("untouched", true, &[]);
     set_object_position(0x80, [850., 0., 840.]);
     query_speed::assert_range_follows("moved holder", true, &[0x81, 0x82]);
+}
+
+#[test]
+fn a_moved_holder_gives_new_sight_bodies_to_every_object_down_the_chain() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    route_candidates::open_sight();
+    route_candidates::assert_sight_follows("untouched", true, &[]);
+    set_object_position(0x80, [850., 0., 840.]);
+    route_candidates::assert_sight_follows("moved holder", true, &[0x81, 0x82]);
+}
+
+/// An animation shows what hangs from its bone elsewhere, and the sight scene
+/// is not told. Whatever it keeps stands on the static frame, until the holder
+/// itself walks or turns.
+#[test]
+fn an_advancing_bone_keeps_the_sight_bodies_and_a_walking_holder_moves_them() {
+    use oh_world::native_objects::{NativeLocation, NativeParent};
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    // Answers leave the lock before a comparison can fail and poison it.
+    fn world<R>(change: impl FnOnce(&mut NativeObjects) -> R) -> R {
+        change(&mut READERS.lock().unwrap().active.as_mut().unwrap().world)
+    }
+    let bone = NativeParent {
+        guid: 0x80,
+        slot_hash: 1,
+        flags: [0, 0],
+    };
+    let advance = |height: f32| {
+        let (before, moved, after) = world(|world| {
+            let shown = |world: &NativeObjects| world.world_pose(0x82).map(|pose| pose.position);
+            let frame = [[1., 0., 0., 0.], [0., 1., 0., height], [0., 0., 1., 0.]];
+            let before = shown(world);
+            let moved = world.update_slot_frame(0x81, bone, frame);
+            (before, moved, shown(world))
+        });
+        assert_eq!(moved, Some(true));
+        assert_ne!(before, after);
+    };
+    let nowhere = NativeLocation {
+        flags: 0,
+        x: 0.,
+        z: 0.,
+        level: 0,
+    };
+    let walk = |x: f32, rotation: [f32; 4]| {
+        let walked = world(|world| {
+            world.set_route_pose(0x80, [x, 0., 840.], rotation, |object, _| {
+                Some((object.group, object.location.unwrap_or(nowhere)))
+            })
+        });
+        assert_eq!(walked, Some(true));
+    };
+    let (ahead, back) = ([0., 0., 0., 1.], [0., 1., 0., 0.]);
+    let follows = route_candidates::assert_sight_follows;
+    let places = || route_candidates::kept_places(0x82);
+
+    route_candidates::open_sight();
+    advance(4.);
+    follows("known shape, bone", true, &[]);
+    assert_eq!(places(), [None, Some([840., 2.5, 843.])]);
+    walk(845., ahead);
+    follows("known shape, holder", true, &[0x81, 0x82]);
+    assert_eq!(places(), [None, Some([845., 2.5, 843.])]);
+
+    // The food two links below the holder takes a model without a proxy.
+    let missing = Tgi {
+        type_id: oh_formats::types::VPXY,
+        group: 0,
+        instance: 0x7117_DEAD,
+    };
+    world(|world| world.set_model_source(0x82, missing, Some(missing)));
+    follows("unknown shape", true, &[0x82]);
+    assert_eq!(places(), [Some([845., 2.5, 843.]); 2]);
+    advance(5.);
+    follows("unknown shape, bone", true, &[]);
+    assert_eq!(places(), [Some([845., 2.5, 843.]); 2]);
+    walk(850., back);
+    follows("unknown shape, holder", true, &[0x81, 0x82]);
+    assert_eq!(places(), [Some([850., 2.5, 837.]); 2]);
 }
 
 #[test]

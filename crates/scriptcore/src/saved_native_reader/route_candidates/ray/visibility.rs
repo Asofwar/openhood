@@ -2,7 +2,8 @@
 
 use super::{Point, Refusal, RouteScene, ENABLED, SIGHT};
 use crate::saved_native_reader::{
-    record_unimplemented_in, with_query_cache, QueryCache, Reader, READERS,
+    query_cache_mode, record_unimplemented_in, with_query_cache, QueryCache, QueryCacheMode,
+    Reader, READERS,
 };
 
 pub(super) const POINT: u32 = ENABLED | 0x013c;
@@ -22,10 +23,22 @@ fn point_segment(eye: Point, goal: Point) -> Option<[Point; 2]> {
     Some([start, [start[0] + x, start[1] + y, start[2] + z]])
 }
 
+/// Keeps the scene built afresh when the refreshed one differs, and says so.
+fn checked(scene: RouteScene, reader: &Reader) -> RouteScene {
+    let fresh = reader.scene_for(scene.mask);
+    let Some(difference) = scene.difference(&fresh, reader) else {
+        return scene;
+    };
+    let mask = scene.mask;
+    eprintln!("query cache mismatch in sight scene mask={mask:X}: {difference}");
+    fresh.with_buildings(scene.into_buildings())
+}
+
 impl QueryCache {
     /// The scene for sight probes, or for point probes, which admit
-    /// different bodies. Lot buildings carry over from the previous
-    /// revision; display levels are read afresh.
+    /// different bodies. Only the changed objects are built again. Lot
+    /// buildings depend on the saved package alone and stay; display levels
+    /// are read afresh.
     pub(in crate::saved_native_reader) fn sight_scene(
         &mut self,
         reader: &Reader,
@@ -33,9 +46,23 @@ impl QueryCache {
     ) -> &mut RouteScene {
         let index = usize::from(point);
         let mask = if point { POINT } else { SIGHT };
-        let kept = &mut self.buildings[index];
-        let scene = self.sight[index]
-            .get_or_insert_with(|| reader.scene_for(mask).with_buildings(std::mem::take(kept)));
+        let kept = match self.sight[index].take() {
+            Some(mut scene) => {
+                let current = scene.key == reader.query_key();
+                if scene.refresh(reader) {
+                    if current || query_cache_mode() != QueryCacheMode::Check {
+                        scene
+                    } else {
+                        checked(scene, reader)
+                    }
+                } else {
+                    let buildings = scene.into_buildings();
+                    reader.scene_for(mask).with_buildings(buildings)
+                }
+            }
+            None => reader.scene_for(mask),
+        };
+        let scene = self.sight[index].insert(kept);
         scene.begin_query();
         scene
     }
@@ -108,9 +135,187 @@ pub(crate) fn can_see_sky(position: Point) -> bool {
     visible([position, [x, y + 30., z]], None)
 }
 
+impl RouteScene {
+    /// The first body or window candidate that differs from a scene built
+    /// afresh.
+    fn difference(&self, fresh: &Self, reader: &Reader) -> Option<String> {
+        fn first<T>(
+            list: &str,
+            kept: &[T],
+            fresh: &[T],
+            owner: fn(&T) -> u64,
+            same: impl Fn(&T, &T) -> bool,
+        ) -> Option<String> {
+            let length = kept.len().max(fresh.len());
+            let at = (0..length).find(|&at| match (kept.get(at), fresh.get(at)) {
+                (Some(kept), Some(fresh)) => !same(kept, fresh),
+                _ => true,
+            })?;
+            let name = |entry: Option<&T>| {
+                entry.map_or_else(
+                    || "none".to_owned(),
+                    |entry| format!("{:016X}", owner(entry)),
+                )
+            };
+            let (cached, reference) = (name(kept.get(at)), name(fresh.get(at)));
+            Some(format!(
+                "first={list}[{at}] cached={cached} reference={reference}"
+            ))
+        }
+        first(
+            "bodies",
+            &self.records,
+            &fresh.records,
+            |r| r.owner,
+            |a, b| a == b,
+        )
+        // An unknown body can stand at a position that is no number.
+        .or_else(|| {
+            first(
+                "unknown",
+                &self.unknown,
+                &fresh.unknown,
+                |b| b.0,
+                |a, b| format!("{a:?}") == format!("{b:?}"),
+            )
+        })
+        .or_else(|| {
+            let kept = self.catalogued.get()?;
+            first(
+                "windows",
+                kept,
+                fresh.catalogued(reader),
+                |c| c.0,
+                |a, b| format!("{a:?}") == format!("{b:?}"),
+            )
+        })
+    }
+
+    /// Compares a scene brought up to date in part with one built afresh.
+    #[cfg(test)]
+    pub(super) fn assert_rebuilt(&self, reader: &Reader) {
+        if !crate::saved_native_reader::query_speed::timed() {
+            let difference = self.difference(&reader.scene_for(self.mask), reader);
+            assert_eq!(difference, None, "a sight record kept past a change");
+        }
+    }
+}
+
+/// Brings the sight scene up to date. `partly` tells whether only changed
+/// objects may be built, `changed` which bodies come, go or differ, by GUID.
+/// What it keeps must equal a scene built afresh, also when no change counted.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn assert_sight_follows(
+    what: &str,
+    partly: bool,
+    changed: &[u64],
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let bodies = |scene: &RouteScene| {
+        let mut bodies = BTreeMap::<u64, String>::new();
+        for record in &scene.records {
+            *bodies.entry(record.owner).or_default() += &format!("{record:?}");
+        }
+        for body in &scene.unknown {
+            *bodies.entry(body.0).or_default() += &format!("{body:?}");
+        }
+        bodies
+    };
+    // A failed comparison must not poison the lock for the other tests.
+    let (refreshed, before, after, difference) = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        with_query_cache(reader, |cache| {
+            let mut scene = cache.sight[0].take().expect("sight scene in use");
+            let before = bodies(&scene);
+            let refreshed = scene.refresh(reader);
+            if !refreshed {
+                scene = reader.scene_for(SIGHT);
+            }
+            // The next step then has a list of windows to keep.
+            scene.catalogued(reader);
+            let after = bodies(&scene);
+            let difference = scene.difference(&reader.scene_for(SIGHT), reader);
+            cache.sight[0] = Some(scene);
+            (refreshed, before, after, difference)
+        })
+    };
+    assert_eq!(refreshed, partly, "{what}");
+    assert_eq!(difference, None, "{what}");
+    let known: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let differ = known
+        .into_iter()
+        .filter(|&id| before.get(id) != after.get(id));
+    assert_eq!(differ.copied().collect::<Vec<_>>(), changed, "{what}");
+}
+
+/// Makes the sight scene of the mounted world.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn open_sight() {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    with_query_cache(reader, |cache| {
+        cache.sight_scene(reader, false).catalogued(reader);
+    });
+}
+
+/// Where the kept sight scene has an object: as a body of unknown shape and in
+/// its list of windows.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn kept_places(guid: u64) -> [Option<Point>; 2] {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let cache = reader.query_cache.borrow();
+    let scene = cache.sight[0].as_ref().expect("sight scene in use");
+    [scene.unknown_at(guid), scene.listed_at(guid)]
+}
+
+/// The answer of a sight scene built afresh. `kept` holds the lot buildings,
+/// which only depend on the saved package.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn fresh_sight(
+    reader: &Reader,
+    eye: Point,
+    target: u64,
+    pass_through: bool,
+    kept: &mut super::Buildings,
+) -> Result<bool, Option<Refusal>> {
+    let scene = reader.scene_for(SIGHT).with_buildings(std::mem::take(kept));
+    let seen = scene.sees(reader, eye, target, pass_through);
+    let seen = seen.map_err(|_| scene.refusal());
+    *kept = scene.into_buildings();
+    seen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saved_native_reader::sight::bridge_tests;
+
+    #[test]
+    fn a_scene_that_missed_a_change_gives_way_to_a_fresh_one() {
+        let sim = |guid, x| bridge_tests::object(guid, [x, 1., 30.], true);
+        let human = |guid| (guid, crate::saved_native_reader::SavedSpatialShape::Human);
+        let objects = vec![sim(17, 30.), sim(18, 40.)];
+        let (same, difference, owners) =
+            bridge_tests::mounted(objects, &[human(17), human(18)], |_| {
+                let readers = READERS.lock().unwrap();
+                let reader = readers.active.as_ref().unwrap();
+                let mut scene = reader.scene_for(SIGHT);
+                let same = scene.difference(&reader.scene_for(SIGHT), reader);
+                scene.records.retain(|record| record.owner != 17);
+                let difference = scene.difference(&reader.scene_for(SIGHT), reader);
+                let kept = checked(scene, reader);
+                let mut owners: Vec<_> = kept.records.iter().map(|r| r.owner).collect();
+                owners.sort_unstable();
+                (same, difference, owners)
+            });
+        assert_eq!(same, None);
+        let difference = difference.unwrap();
+        assert!(difference.starts_with("first=bodies["), "{difference}");
+        assert_eq!(owners, [17, 18]);
+    }
 
     #[test]
     fn a_refusal_line_names_the_entry_reason_and_inputs() {
