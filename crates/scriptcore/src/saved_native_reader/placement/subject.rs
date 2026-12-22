@@ -192,6 +192,7 @@ impl PlacementSubject {
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
                 roofs: Default::default(),
+                stairs: Default::default(),
                 areas,
             })
         };
