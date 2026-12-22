@@ -2,7 +2,7 @@
 
 use super::{Reader, Unsupported};
 use crate::saved_native_reader::{
-    camera, manager_for_position, motion::clear_lot_place, SavedPlacedLocation,
+    camera, clear_lot_place, manager_for_position, SavedPlacedLocation,
 };
 use std::io::Write;
 
@@ -142,7 +142,7 @@ mod tests {
         },
     };
     use oh_world::native_objects::{
-        NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects,
+        NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects, NativeParent,
         NativeSpatialComponents, NativeTransform,
     };
     use std::collections::HashMap;
@@ -241,6 +241,62 @@ mod tests {
         let handle = reader.world.handle_for_guid(1).unwrap();
         assert_eq!(reader.world.get(handle).unwrap().location, Some(empty));
         assert_eq!(reader.manager_adds, adds);
+        drop(readers);
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// A car that drives off its lot takes the place of its passenger along.
+    #[test]
+    fn a_passenger_loses_the_lot_place_with_the_car() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut car = walker(1);
+        car.spatial.sim = false;
+        car.spatial.slots = true;
+        let mut passenger = walker(2);
+        passenger.transform = Some(NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: 1,
+                slot_hash: 7,
+                flags: [1, 0],
+            }),
+        });
+        let seat = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let place = || SavedPlacedLocation {
+            lot: LOT,
+            level: 0,
+            room: Some(0),
+        };
+        let mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved_with_slots([car, passenger], [((1, 7), seat)])?,
+            [],
+            Vec::new(),
+            GLOBAL,
+            vec![SavedLotBinding {
+                id: LOT,
+                editable: 1,
+                reserved: 0,
+            }],
+            HashMap::from([(1, place()), (2, place())]),
+            Some(crate::saved_world_routing::routing_fixture(0, false)),
+        )?;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        assert!(super::apply(reader, 1, [20., 0., 20.], [0., 0., 0., 1.]).is_ok());
+        for guid in [1, 2] {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            let location = reader.world.get(handle).unwrap().location.unwrap();
+            assert_eq!(
+                (location.flags, location.x, location.z, location.level),
+                (0, 0., 0., i32::MAX),
+                "{guid}"
+            );
+            assert_eq!(reader.locations[&guid].lot, 0, "{guid}");
+        }
         drop(readers);
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())

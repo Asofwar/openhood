@@ -1256,15 +1256,6 @@ fn collect_children(
     Some(())
 }
 
-/// What a Location keeps when it leaves its lot for the world outside.
-#[cfg(native_stubs)]
-pub(super) fn clear_lot_place(location: &mut NativeLocation) {
-    location.flags &= !0x3080;
-    location.x = 0.;
-    location.z = 0.;
-    location.level = i32::MAX;
-}
-
 #[cfg(native_stubs)]
 fn location_at(
     mut location: NativeLocation,
@@ -1275,7 +1266,7 @@ fn location_at(
 ) -> Option<(NativeLocation, Option<SavedPlacedLocation>)> {
     if destination == global {
         if on_lot {
-            clear_lot_place(&mut location);
+            super::clear_lot_place(&mut location);
         }
         return Some((location, None));
     }
