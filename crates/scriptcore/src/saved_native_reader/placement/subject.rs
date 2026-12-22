@@ -3,7 +3,8 @@
 use super::{
     answered,
     areas::{
-        idle_in_slot, sectors, side_box, surface_passes, OwnArea, OwnAreas, FREE_SIDES, GROUND,
+        idle_in_slot, known_surface, sectors, side_box, surface_passes, OwnArea, OwnAreas,
+        FREE_SIDES, GROUND,
     },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
@@ -617,7 +618,7 @@ fn own_area_subject(
         ));
     }
     if let Some(area) = areas.iter().find(|a| {
-        !matches!(a.surface, 0x1..=0x3 | 0x40)
+        !known_surface(a.surface)
             || a.intersection & !0x8 != 0
             || a.attributes & !7 != 0
             || a.points.is_empty()

@@ -27,6 +27,7 @@ use crate::{
         footprints::scripted,
         line_of_sight::{IndexItem, Shape},
         map_tag::{self, Bounds},
+        roof_above::open_sky,
         roofs::points::Pieces,
         sight, sim_shape, Reader,
     },
@@ -42,6 +43,14 @@ const TERRAIN: u32 = 0x1;
 const FLOOR: u32 = 0x2;
 pub(super) const GROUND: u32 = TERRAIN | FLOOR;
 const AIR: u32 = 0x40;
+/// Surface bits of conditions that a sector meets besides its ground: no roof
+/// or floor over it, and no door, gate or the like on its tile.
+const OPEN_SKY: u32 = 0x1000;
+const CLEAR_TILE: u32 = 0x2000;
+/// Catalog flags of what a clear tile lacks: a door and a gate, and the
+/// secondary flag of objects that Sims enter.
+const DOORS: u32 = 0x8 | 0x20;
+const ENTERED: u32 = 0x1000;
 /// Area surface attributes: inside a room, outside rooms.
 const INSIDE: u32 = 1;
 const OUTSIDE: u32 = 2;
@@ -158,6 +167,41 @@ pub(super) fn surface_passes(
         AIR => Some(sector.sea || !(terrain || floor || sector.pool_here || sector.pond)),
         _ => None,
     }
+}
+
+/// Whether the ground bits of an area's surface have established rules.
+pub(super) fn known_surface(mask: u32) -> bool {
+    matches!(mask & !(OPEN_SKY | CLEAR_TILE), TERRAIN..=GROUND | AIR)
+}
+
+/// Whether a shown door, gate or entered object other than `owner` has a
+/// placement area on the tile.
+fn doors_on(
+    reader: &Reader,
+    world: &SavedSearchWorld<'_>,
+    lot: u64,
+    tile: [i32; 2],
+    level: i32,
+    owner: u64,
+) -> Result<bool, Unsupported> {
+    let [x, z] = tile.map(|v| v as f32);
+    let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
+    for other in world.lot_placement_ids(lot, &square, level)? {
+        let handle = reader.world.handle_for_guid(other);
+        let shown = handle
+            .and_then(|handle| reader.world.get(handle))
+            .is_some_and(|object| object.spatial.query_visible)
+            && reader.world.has_visual_state(other);
+        if other == owner || !shown {
+            continue;
+        }
+        if world.catalog(other)?.is_some_and(|catalog| {
+            catalog.object_flags & DOORS != 0 || catalog.secondary_flags & ENTERED != 0
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Room rule of the area attributes for the room of definition 0. A room
@@ -393,7 +437,7 @@ impl OwnAreas {
                 verdict.fail(Some((2, 0)), "area_outside", || check.detail(owner, ""));
                 continue;
             }
-            self.surface(&mut verdict, &check, sea)?;
+            self.surface(&mut verdict, reader, &check, sea)?;
             if verdict.fail.is_none() {
                 self.contents(&mut verdict, reader, &check, ignore)?;
             }
@@ -475,6 +519,7 @@ impl OwnAreas {
     fn surface(
         &self,
         verdict: &mut Verdict,
+        reader: Option<&Reader>,
         check: &AreaTest,
         sea: f32,
     ) -> Result<(), Unsupported> {
@@ -494,9 +539,11 @@ impl OwnAreas {
                 detail(&format!("tile={tile:?} sector={side}"))
             })?);
         }
+        let ground = area.surface & !(OPEN_SKY | CLEAR_TILE);
+        let reader = reader.ok_or(Unsupported);
+        let mut cleared = None;
         for (&(tile, side), sector) in check.sectors.iter().zip(&facts) {
-            let mut passes =
-                surface_passes(area.surface, at, lot.special, test.has(IN_SEA), sector);
+            let mut passes = surface_passes(ground, at, lot.special, test.has(IN_SEA), sector);
             if self.water && passes == Some(false) {
                 if sector.pond || sector.sea {
                     passes = Some(true);
@@ -507,7 +554,38 @@ impl OwnAreas {
                 }
             }
             match passes {
-                Some(true) => {}
+                Some(true) => {
+                    let about = || detail(&format!("tile={tile:?} sector={side}"));
+                    if area.surface & OPEN_SKY != 0 {
+                        match reader.and_then(|reader| open_sky(reader, lot, tile, at, side)) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                verdict.fail(None, "area_covered", about);
+                                break;
+                            }
+                            Err(Unsupported) => {
+                                verdict.unknown("area_covered", about);
+                                break;
+                            }
+                        }
+                    }
+                    if area.surface & CLEAR_TILE != 0 && cleared.replace(tile) != Some(tile) {
+                        let doors = reader.and_then(|reader| {
+                            doors_on(reader, world, test.lot, tile, at, self.owner)
+                        });
+                        match doors {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                verdict.fail(None, "area_doors", about);
+                                break;
+                            }
+                            Err(Unsupported) => {
+                                verdict.unknown("area_doors", about);
+                                break;
+                            }
+                        }
+                    }
+                }
                 Some(false) => {
                     verdict.fail(None, "area_surface", || {
                         detail(&format!("tile={tile:?} sector={side} {sector:?}"))

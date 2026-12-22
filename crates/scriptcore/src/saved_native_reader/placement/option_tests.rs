@@ -520,6 +520,73 @@ fn a_wall_under_the_area_has_the_code_of_its_kind() {
     }
 }
 
+/// An object with one area of half size `half` on this kind of ground.
+fn on_ground(surface: u32, half: f32) -> u64 {
+    let object = jig(FREE_MODEL);
+    with_areas(object, vec![area(7, half, surface)]);
+    object
+}
+
+/// The scripts let Sims build a snowman and an igloo wherever it snows.
+#[test]
+fn a_snowman_stands_under_the_open_sky() {
+    const UNDER: [f32; 3] = [3.5, 5., 1.5];
+    const OPEN: u32 = 0x1003;
+    with_lot_scene(FRAME, false, &Scene::default(), |_| {
+        assert_eq!(pose_answer(on_ground(OPEN, 0.4), 0, UNDER), YES);
+    });
+    for (level, upper) in [(0, false), (1, true)] {
+        let mut replaced = basement::roof(level, 1.);
+        if upper {
+            replaced.extend(upper_storey());
+        }
+        let scene = Scene {
+            replaced,
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let snowman = on_ground(OPEN, 0.4);
+            assert_eq!(pose_answer(snowman, 0, UNDER), NO, "{level}");
+            // The floor of a storey covers the whole lot, a roof its tiles.
+            let beside = if upper { NO } else { YES };
+            assert_eq!(pose_answer(snowman, 0, FREE_SPOT), beside, "{level}");
+            assert_eq!(pose_answer(on_ground(3, 0.4), 0, UNDER), YES, "{level}");
+        });
+    }
+}
+
+/// The tile of a door is taken whole, not only the area of the door.
+#[test]
+fn a_child_makes_no_snow_angel_on_the_tile_of_a_door() {
+    // The door's area ends at 1.2 and 0.2.
+    const AT_DOOR: [f32; 3] = [1.1, 5., 0.1];
+    const BESIDE: [f32; 3] = [0.9, 5., 0.1];
+    for (flags, secondary, door) in [
+        (0x8, 0, true),
+        (0x20, 0, true),
+        (0, 0x1000, true),
+        (0, 0, false),
+    ] {
+        let catalog = catalog_definition(0x1a, &[flags, secondary, 0, 0x1c, 0, 0]);
+        let scene = Scene {
+            replaced: vec![(JIG_MODEL, catalog)],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            neighbour(JIG_MODEL, 1);
+            let angel = on_ground(0x3003, 0.05);
+            let taken = if door { NO } else { YES };
+            assert_eq!(
+                pose_answer(angel, 0, AT_DOOR),
+                taken,
+                "{flags:#x} {secondary:#x}"
+            );
+            assert_eq!(pose_answer(angel, 0, BESIDE), YES);
+            assert_eq!(pose_answer(on_ground(0x1003, 0.05), 0, AT_DOOR), YES);
+        });
+    }
+}
+
 #[test]
 fn a_sim_on_the_area_is_left_to_managed_code() {
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
