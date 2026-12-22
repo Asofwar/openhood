@@ -339,14 +339,22 @@ fn mount_shape_owner_with(
     level: i32,
     others: impl IntoIterator<Item = NativeObjectState>,
 ) -> anyhow::Result<SavedNativeReader> {
-    let others = Vec::from_iter(others);
-    use crate::footprints::{FootprintState, SavedFootprint};
-    use oh_formats::footprint::{Area, Footprint};
-
     let spatial = NativeSpatialComponents {
         footprint: true,
         ..Default::default()
     };
+    mount_shape_owner_as(spatial, level, others)
+}
+
+fn mount_shape_owner_as(
+    spatial: NativeSpatialComponents,
+    level: i32,
+    others: impl IntoIterator<Item = NativeObjectState>,
+) -> anyhow::Result<SavedNativeReader> {
+    let others = Vec::from_iter(others);
+    use crate::footprints::{FootprintState, SavedFootprint};
+    use oh_formats::footprint::{Area, Footprint};
+
     let owner = placed(17, [30., 0., 40.5], spatial, None);
     let lot = 5;
     let locations = [17]
@@ -2091,6 +2099,99 @@ fn a_parent_outside_every_lot_leaves_its_children_without_shapes() -> anyhow::Re
     assert_eq!(registered_place(), None);
     let on_the_stage = outline_on_the_stage().map(|[x, z]| [x + 3.75, z + 0.75]);
     assert_outline(&shape_outline(), &on_the_stage);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The lot that the owner's shape is registered on and its outline there.
+/// An owner has at most one.
+fn standing() -> Option<(u64, Vec<Vec<[f32; 2]>>)> {
+    let lot = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        if routing.owner_removed(17) {
+            return None;
+        }
+        routing.settled().get(&17).map_or(5, |settled| settled.lot)
+    };
+    Some((lot, shape_outline()))
+}
+
+/// A vehicle that hangs on nothing keeps its footprint where it was last
+/// registered: SetPosition, turning and driving on the lot leave it there.
+/// Another lot, a parking space, hiding and showing register it again.
+#[test]
+fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    const ELSEWHERE: u64 = 22;
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mut other = stage(Default::default());
+    other.guid = ELSEWHERE;
+    other.managed_record = Some(ELSEWHERE as u32);
+    let mut space = stage(Default::default());
+    for (stage, x) in [(&mut space, 30.25), (&mut other, 60.25)] {
+        if let Some(transform) = &mut stage.transform {
+            transform.position = [x, 0., 40.25];
+        }
+    }
+    let vehicle = NativeSpatialComponents {
+        footprint: true,
+        steering: true,
+        ..Default::default()
+    };
+    let mounted = mount_shape_owner_as(vehicle, 0, [space, other])?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        reader.locations.get_mut(&ELSEWHERE).unwrap().lot = 99;
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+    }
+    let put = |x: f32| set_position_of(17, [x, 0., 40.5]);
+    // The saved owner is not in the manager of its lot yet.
+    put(30.5);
+    attach_to(STAGE);
+    let parked = standing();
+    let on_the_space = outline_on_the_stage().map(|[x, z]| [x + 3.75, z + 0.75]);
+    assert_outline(&parked.as_ref().unwrap().1, &on_the_space);
+    // Out of the space and along the drive.
+    detach_from_parent(17);
+    assert_eq!(standing(), parked);
+    put(31.);
+    assert_eq!(standing(), parked, "SetPosition");
+    motion::set_object_rotation(17, 1.);
+    assert_eq!(standing(), parked, "SetRotation");
+    // Another lot takes it over, where it stays put again.
+    put(60.5);
+    let visiting = standing();
+    assert_eq!(visiting.as_ref().map(|(lot, _)| *lot), Some(99));
+    put(61.);
+    assert_eq!(standing(), visiting);
+    assert_eq!(
+        crate::slots::attach_to_slot(17, ELSEWHERE, STAGE_SLOT, 1, 0),
+        0
+    );
+    let (lot, outline) = standing().unwrap();
+    assert_eq!(lot, 99);
+    assert_outline(&outline, &on_the_space);
+    // Sent out of the world, and back to another place at home.
+    detach_from_parent(17);
+    put(-200.);
+    assert_eq!(standing(), None);
+    put(30.5);
+    let back = standing();
+    assert_eq!(back.as_ref().map(|(lot, _)| *lot), Some(5));
+    // Hidden it blocks nothing; it is shown where it stands by then.
+    set_hidden(true);
+    put(31.);
+    assert_eq!(standing(), None);
+    set_hidden(false);
+    let shown = back.unwrap().1.remove(0);
+    let shown: Vec<_> = shown.into_iter().map(|[x, z]| [x + 0.5, z]).collect();
+    assert_outline(&standing().unwrap().1, &shown);
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
