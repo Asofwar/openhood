@@ -195,10 +195,7 @@ impl<'a> Area<'a> {
         if level(reader.location_fields(object, location)?.level) != self.level {
             return Some(false);
         }
-        let pose = reader
-            .world
-            .saved_world_transform(guid)
-            .or_else(|| object.world_transform())?;
+        let pose = reader.world.current_rigid_transform(guid)?;
         Some(self.contains(pose.position, expansion))
     }
 

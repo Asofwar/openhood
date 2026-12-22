@@ -2,10 +2,7 @@
 use super::{between, boundary, flooded, tile, LotPoint, SavedSearchWorld, Unsupported, Water};
 use crate::{
     road_network::RoadPlace,
-    route_search::planner::{
-        job::{GoalRecord, PlanCall, PlanOutput, PlanParams, PlanPoint, StartRecord},
-        path::{segments::orientation, PathWorld},
-    },
+    route_search::planner::{job::PlanPoint, path::segments::orientation},
 };
 
 type Point = [f32; 2];
@@ -68,41 +65,18 @@ impl SavedSearchWorld<'_> {
         Ok(true)
     }
 
-    /// If the landing has no exterior component the origin must reach
-    /// it by an internal route in this same lot.
+    /// A place is good if it reaches the outside of its lot through any doors,
+    /// or else if the origin walks to it without one. The original passes no
+    /// plan parameters here, so door locks do not count.
     fn accessible(&self, lot: u64, from: Point, to: Point) -> Result<bool, Unsupported> {
-        let params = PlanParams::default();
-        let goal = PlanPoint {
-            x: to[0],
-            z: to[1],
-            level: 0,
-        };
-        if !self.reached_exits(lot, &params, goal, true)?.is_empty() {
+        let [from, to] = [from, to].map(|[x, z]| PlanPoint { x, z, level: 0 });
+        self.trace_stage("shore.exits");
+        let world = self.lot_portals(lot, None).ok_or(Unsupported)?;
+        if !world.reached_exits(None, to, true)?.is_empty() {
             return Ok(true);
         }
-        let call = PlanCall {
-            params: &params,
-            starts: &[StartRecord {
-                x: from[0],
-                z: from[1],
-                height: -999.,
-                ..Default::default()
-            }],
-            goals: &[GoalRecord {
-                x: goal.x,
-                z: goal.z,
-                ..Default::default()
-            }],
-            goal,
-            weight: 0.,
-            flags: 0,
-            mode: 0,
-        };
-        Ok(self
-            .portal_path(lot, &call, PlanOutput::Plan)?
-            .answer
-            .status
-            == 0)
+        self.trace_stage("shore.walk");
+        world.walkable(from, to)
     }
 
     fn shore_crossing(

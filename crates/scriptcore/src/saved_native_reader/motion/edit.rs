@@ -133,7 +133,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     if changed {
         let position = reader.world.world_pose(guid)?.position;
         reindex_moved(reader, before);
-        pose_changed(reader, guid, pose);
+        pose_changed(reader, guid, pose, false);
         super::register_again(reader, bases);
         reader
             .sounds

@@ -69,6 +69,7 @@ impl Locations {
     }
 
     #[cfg(native_stubs)]
+    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, guid: &u64) -> Option<&mut SavedPlacedLocation> {
         if self.placed.contains_key(guid) {
             self.touch(*guid);

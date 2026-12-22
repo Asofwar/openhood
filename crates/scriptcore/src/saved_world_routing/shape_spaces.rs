@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{ensure, Result};
-use oh_formats::lot_routing::{Geometry, LevelGeometryRef, LevelMaskNode, LotRouting};
+use oh_formats::lot_routing::{Geometry, LevelGeometryRef, LotRouting};
 
 #[cfg(native_stubs)]
 use super::SavedWorldRouting;
@@ -9,6 +9,7 @@ use super::SavedWorldRouting;
 pub(super) struct ShapeSpace {
     pub(super) floor: i32,
     pub(super) entries: Vec<LevelGeometryRef>,
+    #[cfg(test)]
     pub(super) candidates: Vec<u32>,
 }
 
@@ -23,28 +24,34 @@ pub(super) struct LotShapeSpaces {
     pub(super) locks: HashMap<u32, u64>,
 }
 
+/// The records that the leaves of a floor's tree refer to.
+#[cfg(test)]
+fn leaf_candidates(level: &oh_formats::lot_routing::RoutingLevel<'_>) -> Vec<u32> {
+    let mut candidates = Vec::new();
+    for node in &level.nodes {
+        if let oh_formats::lot_routing::LevelMaskNode::Leaf(leaf) = node {
+            candidates.extend(
+                leaf.references()
+                    .map(|reference| level.geometry[reference.level_index as usize].geometry_id),
+            );
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
 impl LotShapeSpaces {
     pub(super) fn read(lot: &LotRouting<'_>) -> Result<Self> {
         let geometry = lot.geometry()?;
         let levels: Vec<_> = lot
             .levels(&geometry)?
             .into_iter()
-            .map(|level| {
-                let mut candidates = Vec::new();
-                for node in &level.nodes {
-                    if let LevelMaskNode::Leaf(leaf) = node {
-                        candidates.extend(leaf.references().map(|reference| {
-                            level.geometry[reference.level_index as usize].geometry_id
-                        }));
-                    }
-                }
-                candidates.sort_unstable();
-                candidates.dedup();
-                ShapeSpace {
-                    floor: level.floor,
-                    entries: level.geometry,
-                    candidates,
-                }
+            .map(|level| ShapeSpace {
+                floor: level.floor,
+                #[cfg(test)]
+                candidates: leaf_candidates(&level),
+                entries: level.geometry,
             })
             .collect();
         let mut floors = HashSet::with_capacity(levels.len());

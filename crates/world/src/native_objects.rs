@@ -378,7 +378,11 @@ type Affine = [[f32; 4]; 3];
 #[derive(Clone, Copy)]
 struct SavedPose {
     matrix: Affine,
+    /// The shown pose; an animated joint above the object moves it.
     transform: NativeTransform,
+    /// The pose the static slot frames of every link above compose.
+    body: NativeTransform,
+    /// `body` at the last insertion of the physics body.
     indexed: NativeTransform,
 }
 

@@ -42,11 +42,7 @@ impl SavedSearchWorld<'_> {
                 }
             }
             // An agent outside the world, without a pose, cannot occupy the point.
-            let Some(pose) = self
-                .objects
-                .saved_world_transform(guid)
-                .or_else(|| object.world_transform())
-            else {
+            let Some(pose) = self.objects.current_rigid_transform(guid) else {
                 trace_failure(guid, "transform");
                 continue;
             };

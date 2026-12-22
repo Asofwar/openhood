@@ -9,7 +9,7 @@ use crate::{
         geometry::LotGeometry,
         options::RouteOptions,
         planner::{
-            components::ComponentWorld,
+            components::{self, ComponentWorld},
             connectivity::{refresh_area, ConnectivityWorld, LotConnectivity, PortalGoal},
             find_link::find_link,
             job::{self, PlanPoint},
@@ -81,7 +81,11 @@ impl LotPortalWorld<'_> {
     fn trace_cell_refused(&self, _: &PortalCheckCache, _: NodePoint) {}
 
     pub(crate) fn plan_cache(&self, params: &job::PlanParams) -> PortalCheckCache {
-        let mut cache = PortalCheckCache::new(Some(PlanParams {
+        self.search_cache(Some(params))
+    }
+
+    fn search_cache(&self, params: Option<&job::PlanParams>) -> PortalCheckCache {
+        let mut cache = PortalCheckCache::new(params.map(|params| PlanParams {
             path_type: self.path_type.unwrap_or(params.path_type),
             router: params.follower,
         }));
@@ -239,9 +243,11 @@ impl LotPortalWorld<'_> {
         Ok(group.first().map_or(index, |link| index.min(link.portal)))
     }
 
+    /// The exits that the point reaches. A search that belongs to no plan has
+    /// no parameters: it passes every door and asks no script about one.
     pub(crate) fn reached_exits(
         &self,
-        params: &job::PlanParams,
+        params: Option<&job::PlanParams>,
         point: PlanPoint,
         strict: bool,
     ) -> Result<Vec<u16>, Unsupported> {
@@ -270,7 +276,7 @@ impl LotPortalWorld<'_> {
         {
             refresh_area(self, lot.to_mut(), area)?;
         }
-        let mut cache = self.plan_cache(params);
+        let mut cache = self.search_cache(params);
         lot.seed_geometry(&mut cache);
         let link = find_link(self, cache.params, &lot, area, local, strict)?;
         if link == u16::MAX {
@@ -285,6 +291,16 @@ impl LotPortalWorld<'_> {
             self.cost_key(),
         )?;
         Ok(found.into_iter().map(|node| node as u16).collect())
+    }
+
+    /// Whether open cells lead from one point to the other. The walk uses no
+    /// portal and belongs to no plan.
+    pub(crate) fn walkable(&self, from: PlanPoint, to: PlanPoint) -> Result<bool, Unsupported> {
+        let lot = &self.lot.connectivity;
+        let start = lot.local(from);
+        let lot = self.current(self.area(start)?)?;
+        let mut cache = self.search_cache(None);
+        Ok(components::leg(self, &lot, &mut cache, start, lot.local(to))?.status == 0)
     }
 }
 

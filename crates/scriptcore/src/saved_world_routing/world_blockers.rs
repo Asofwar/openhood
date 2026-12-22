@@ -376,6 +376,11 @@ mod tests {
             self.footings.insert(id, footing);
             Ok(())
         }
+
+        /// The lot keeps its place, but no shape can be registered on it.
+        pub(crate) fn drop_fixture_spaces(&mut self, id: u64) {
+            self.shape_spaces.remove(&id);
+        }
     }
 
     /// A Sim stays in the manager of her home while her shape is on the lot

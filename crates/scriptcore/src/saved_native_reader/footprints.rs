@@ -499,7 +499,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
                 exterior_polygons(state, pose, context.copies),
             );
         } else {
-            routing.suspend_shapes(guid, None);
+            routing.suspend_shapes(guid, None, None);
         }
         return;
     }
@@ -531,7 +531,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
             shape_pose.base = shape_pose.saved;
         }
         if uncarried {
-            routing.suspend_shapes(guid, None);
+            routing.suspend_shapes(guid, None, None);
         }
         return;
     }
@@ -564,7 +564,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
                     shape_pose.base = pose;
                 }
                 if uncarried {
-                    routing.suspend_shapes(guid, None);
+                    routing.suspend_shapes(guid, None, None);
                 }
             }
         }

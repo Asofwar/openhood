@@ -84,8 +84,11 @@ pub(super) fn reindex_moved(
 
 /// The object moved from the world pose `before`. Its routing shapes
 /// follow it as the original registers its footprint again at the new pose.
+///
+/// The original leaves the footprint of a vehicle that hangs on nothing
+/// where it is, unless the vehicle has `joined` another manager.
 #[cfg(native_stubs)]
-fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>) {
+fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
     if !reader
         .routing
@@ -100,7 +103,9 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>)
                 .shape_poses
                 .entry(guid)
                 .or_insert(ShapePose::at(before));
-            carry_shapes(reader, guid);
+            if joined || !is_loose_vehicle(reader, guid) {
+                carry_shapes(reader, guid);
+            }
         }
         None => {
             if let Some(routing) = reader.routing.as_mut() {
@@ -109,6 +114,19 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>)
             carry_shapes(reader, guid);
         }
     }
+}
+
+/// An object with Steering that is no Sim and is attached to nothing.
+#[cfg(native_stubs)]
+fn is_loose_vehicle(reader: &Reader, guid: u64) -> bool {
+    let object = reader.world.handle_for_guid(guid);
+    object
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| {
+            let spatial = &object.spatial;
+            let loose = object.transform.is_some_and(|t| t.parent.is_none());
+            spatial.steering && !spatial.sim && loose
+        })
 }
 
 /// Where the saved shapes of a moved routing owner were built, and where
@@ -286,7 +304,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         if was_stale {
             let reach =
                 after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
-            routing.suspend_shapes(guid, reach);
+            routing.suspend_shapes(guid, lot, reach);
         }
         return;
     };
@@ -349,7 +367,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 .then_some(poses.base);
             let reach =
                 after.and_then(|after| shape_reach(routing, guid, base, footprint, copies, after));
-            routing.suspend_shapes(guid, reach);
+            routing.suspend_shapes(guid, lot, reach);
         }
     }
 }
@@ -429,8 +447,12 @@ pub(super) fn carry_stale_subtree(reader: &mut Reader, guid: u64) {
         .as_ref()
         .is_some_and(|r| !r.stale_shapes().is_empty())
     {
-        let owners = subtree_insertions(reader, guid);
-        carry_stale(reader, owners.into_iter().map(|(id, _)| id));
+        // A vehicle on the road leaves its footprint behind, and so the
+        // place that is refused for it.
+        let left = is_loose_vehicle(reader, guid);
+        let owners = subtree_insertions(reader, guid).into_iter();
+        let owners = owners.map(|(id, _)| id);
+        carry_stale(reader, owners.filter(|&id| !left || id != guid));
     }
 }
 
@@ -729,7 +751,7 @@ pub(super) fn set_position(
         update.apply(reader);
     }
     if moved && !root_changed {
-        pose_changed(reader, guid, pose);
+        pose_changed(reader, guid, pose, false);
     }
     if moved || root_changed {
         register_again(reader, bases);
@@ -778,7 +800,7 @@ impl Placement {
             super::index_managed_body(reader, self.handle, guid);
             reindex(reader, guid);
         }
-        pose_changed(reader, guid, self.pose);
+        pose_changed(reader, guid, self.pose, self.join);
     }
 }
 
@@ -861,6 +883,13 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
         update.apply(reader);
         register_again(reader, bases);
     }
+    // The original registers every object of a rebuilt lot again, also the
+    // vehicles that have left their footprints behind.
+    for guid in super::lot_roster::contents(reader, lot) {
+        if is_loose_vehicle(reader, guid) {
+            carry_shapes(reader, guid);
+        }
+    }
     Ok(())
 }
 
@@ -925,6 +954,15 @@ fn collect_children(
     Some(())
 }
 
+/// What a Location keeps when it leaves its lot for the world outside.
+#[cfg(native_stubs)]
+pub(super) fn clear_lot_place(location: &mut NativeLocation) {
+    location.flags &= !0x3080;
+    location.x = 0.;
+    location.z = 0.;
+    location.level = i32::MAX;
+}
+
 #[cfg(native_stubs)]
 fn location_at(
     mut location: NativeLocation,
@@ -935,10 +973,7 @@ fn location_at(
 ) -> Option<(NativeLocation, Option<SavedPlacedLocation>)> {
     if destination == global {
         if on_lot {
-            location.flags &= !0x3080;
-            location.x = 0.;
-            location.z = 0.;
-            location.level = i32::MAX;
+            clear_lot_place(&mut location);
         }
         return Some((location, None));
     }

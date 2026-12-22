@@ -2128,6 +2128,34 @@ fn junkyard_room_and_roof_query_resolves_saved_levels() -> Result<()> {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn outside_rooms_continue_above_the_ground_of_saved_lots() -> Result<()> {
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    // Goals the nightly stuck check picked in a live session, all in the air.
+    for (lot, x, z, picked) in [
+        (0xae66_0050_4969_05f0, 1515.4489, 1467.376, 3),
+        (0xae66_0050_4969_0a40, 1193.7792, 1626.0332, 2),
+        (0xae66_0050_4969_0a40, 1197.1266, 1633.5134, 4),
+        (0xae66_0050_4969_0b70, 706.2868, 1181.2631, 4),
+        (0xae66_0050_4969_0920, 1220.3229, 1508.7672, 2),
+    ] {
+        let (tile, ..) = lot_location_on_lot(&package, lot, [x, 0., z], 0)?;
+        for level in 0..=picked {
+            assert_eq!(
+                room_at_lot_tile(&package, lot, tile, level, 0)?,
+                0,
+                "lot {lot:016X} at {x},{z} level {level}"
+            );
+        }
+        // Past the saved layers there is no room at all.
+        assert_eq!(room_at_lot_tile(&package, lot, tile, i8::MAX, 0)?, -1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires the Aurora Skies P01 saved world and installed catalog"]
 fn junkyard_garage_door_preserves_directed_rooms_for_each_cutout_pair() -> Result<()> {
     let save = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
@@ -3588,12 +3616,13 @@ mod tests {
         replay(&plans, |index, done| {
             let row = &rows[index];
             println!(
-                "REPLAY {} live={}/{} now={:?} lots={:X?} nodes={} trace={}",
+                "REPLAY {} live={}/{} now={:?} lots={:X?} goal={:X?} nodes={} trace={}",
                 row[0],
                 row[1],
                 row[2],
                 done.status,
                 done.lots,
+                done.goal_cell,
                 done.nodes.len(),
                 done.trace
             );
@@ -3754,8 +3783,21 @@ mod tests {
         Ok(())
     }
 
+    /// The scripts of a pool edge ask this before a Sim crosses it.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn script_segments_are_answered_on_every_saved_lot() -> Result<()> {
+        let _mount = mount_p01()?;
+        let (codes, stopped) = crate::saved_native_reader::route_replay::blocker_answers();
+        println!("codes {codes:?}, stopped by a Sim {stopped}");
+        assert_eq!(codes[9], 0, "refused");
+        assert!(codes[0] > 0 && codes[3] > 0 && codes[4] > 0, "{codes:?}");
+        assert!(stopped > 0);
+        Ok(())
+    }
+
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
-    fn mount_p01() -> Result<(impl Sized, impl Sized)> {
+    fn mount_p01() -> Result<(StagedNativeWorld, impl Sized)> {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
@@ -3849,7 +3891,7 @@ mod tests {
             (0xAE66_0050_4B91_68C0, 0x8B09_0051_4BB8_3C80),
         ];
         for ((stair, sim), height) in FLIGHTS.into_iter().zip([3., 0.75]) {
-            let slots = crate::saved_native_reader::rooms::stair_slots(stair)?;
+            let slots = crate::saved_native_reader::rooms::built_slots(stair)?;
             assert_eq!(slots.len(), 4);
             let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
             let (top, bottom) = (place(TOP, 0), place(BOTTOM, 1));
@@ -3888,6 +3930,125 @@ mod tests {
             }
         }
         assert!(staged.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// A script counts the lanes of a platform or a pool by its routing
+    /// slots. Without a lane it ends the route of a Sim who stands beside it.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn saved_platforms_and_pools_have_a_lane_for_each_portal() -> Result<()> {
+        use crate::saved_native_reader::{placement::is_on_platform, rooms::lanes};
+        let (staged, _mount) = mount_p01()?;
+        let mut faults = Vec::new();
+        let mut kinds = std::collections::BTreeMap::<_, [usize; 3]>::new();
+        for owner in lanes::owners() {
+            let guid = owner.guid;
+            let slots = crate::saved_native_reader::rooms::built_slots(guid)?;
+            let kind = owner.kind;
+            let row = kinds
+                .entry((kind.unwrap_or("other"), owner.table.is_some()))
+                .or_default();
+            row[0] += 1;
+            row[1] += owner.portals.len();
+            row[2] += slots.len();
+            if slots.is_empty() && owner.table.unwrap_or_default() == 0 {
+                faults.push(format!("{guid:016X} {kind:?} {:?} has none", owner.catalog));
+            }
+            let Some(kind) = kind else {
+                continue;
+            };
+            let run = if kind == "Platform" { 0.4 } else { 0.975 };
+            if slots.len() != owner.portals.len() * 2 {
+                faults.push(format!("{guid:016X} {kind} {} slots", slots.len()));
+                continue;
+            }
+            for (lane, portal) in owner.portals.iter().enumerate() {
+                let [[a, b], [c, d]] = [portal[0].0, portal[1].0];
+                if ((a - c).hypot(b - d) - run).abs() > 0.01 {
+                    faults.push(format!("{guid:016X} {kind} {lane} {portal:?}"));
+                }
+                for (side, exit, (xz, _)) in
+                    [("Outside", false, portal[0]), ("Inside", true, portal[1])]
+                {
+                    let at = lanes::position(guid, lanes::slot(kind, side, lane), exit);
+                    let away = (at[0] - xz[0]).hypot(at[2] - xz[1]);
+                    let raised = is_on_platform(at) != 0;
+                    if away > 0.01 || (kind == "Platform" && raised != exit) {
+                        faults.push(format!("{guid:016X} {kind} {side}{lane} {at:?} {xz:?}"));
+                    }
+                }
+            }
+        }
+        println!("LANES (kind, table) [objects, portals, slots] {kinds:?}");
+        assert!(faults.is_empty(), "{} {faults:#?}", faults.len());
+        assert!(staged.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// Prints the lanes a script may use at each platform on the paths of
+    /// the plans in `OPENHOOD_REPLAY` (see `replays_traced_plans`).
+    /// A row starts with `label:GUID of the Sim:count`.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_REPLAY"]
+    fn traced_plans_find_a_lane_at_their_platforms() -> Result<()> {
+        use crate::{
+            route_search::planner::job::PlanPoint,
+            saved_native_reader::{
+                rooms::lanes,
+                route_replay::{replay, TracedPlan},
+            },
+        };
+        let mount = mount_p01()?;
+        let list = std::fs::read_to_string(std::env::var("OPENHOOD_REPLAY")?)?;
+        let rows: Vec<Vec<&str>> = list.lines().map(|l| l.split(' ').collect()).collect();
+        let mut plans = Vec::new();
+        for row in &rows {
+            let point = |i: usize| -> Result<PlanPoint> {
+                Ok(PlanPoint {
+                    x: row[i].parse()?,
+                    z: row[i + 1].parse()?,
+                    level: row[i + 2].parse()?,
+                })
+            };
+            plans.push(TracedPlan {
+                start: point(3)?,
+                goal: point(6)?,
+                flags: u32::from_str_radix(row[10], 16)?,
+                mode: row[11].parse()?,
+            });
+        }
+        let mut paths = Vec::new();
+        replay(&plans, |_, done| paths.push((done.status, done.nodes)));
+        let platforms: Vec<_> = lanes::owners()
+            .into_iter()
+            .filter(|owner| owner.kind == Some("Platform"))
+            .map(|owner| owner.guid)
+            .collect();
+        for (row, (status, nodes)) in rows.iter().zip(paths) {
+            println!("LANE {} {status:?} nodes={}", row[0], nodes.len());
+            let mut found = None;
+            for (index, (at, level, owner)) in nodes.iter().enumerate() {
+                if *owner == 0 {
+                    continue;
+                }
+                let from = nodes[index.saturating_sub(1)].0;
+                if !platforms.contains(owner) {
+                    continue;
+                }
+                let start = std::time::Instant::now();
+                let free = lanes::platform_lanes(*owner, from, *at);
+                let time = start.elapsed();
+                let sim = row[0].split(':').nth(1).context("missing Sim")?;
+                let sim = u64::from_str_radix(sim, 16)?;
+                let clear = lanes::clear_lanes(*owner, from, &free, sim);
+                println!("  {index} {owner:016X} {at:?} level={level} {time:?} lanes={free:?} clear={clear:?}");
+                found = Some(found.unwrap_or(false) || !clear.is_empty());
+            }
+            assert_ne!(found, Some(false), "{}", row[0]);
+        }
+        let unsupported = mount.0.reader.unsupported_calls()?;
+        anyhow::ensure!(unsupported.is_empty(), "{unsupported:?}");
         Ok(())
     }
 
@@ -4005,6 +4166,30 @@ mod tests {
         Ok(())
     }
 
+    /// The shore search asks no script about a door and counts no lock, also
+    /// on a lot whose scripts want to be asked.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_shore_search_asks_no_script_about_a_door() -> Result<()> {
+        use crate::saved_native_reader::{set_object_position, shore_places};
+        let _mount = mount_p01()?;
+        let walker = 0x8B09_0051_4BB8_4020;
+        set_object_position(walker, [1442.3689, 12.934647, 1720.8027]);
+        let search = |(sim, water)| shore_places::places_on_shore(sim, water);
+        let cases = [
+            (walker, [1445.3689, 12.934647, 1723.8027]),
+            // All 31 refusals of the scout-q session.
+            (0x880F_00E0_8440_75D0, [982.839, 10.6539955, 1701.1073]),
+        ];
+        let quiet = cases.map(search);
+        assert!(quiet.iter().flatten().any(|places| !places.is_empty()));
+        shore_places::ask_scripts_everywhere();
+        let asking = cases.map(search);
+        assert!(asking.iter().all(Option::is_some));
+        assert_eq!(asking, quiet);
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
@@ -4082,6 +4267,15 @@ mod tests {
         assert_eq!(
             crate::saved_native_reader::can_see_object(eye, sim, true),
             0
+        );
+        // The scout-q stop at tick 12302: a walking Sim looks down at himself
+        // from inside a wall, with a run of 2.4e-6 along it. That is more
+        // than none, so the index does not meet the wall.
+        crate::saved_native_reader::set_object_position(target, [1503.1748, 11.729401, 1638.6322]);
+        let eye = [1503.1713, 13.420448, 1638.6375];
+        assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, target, true),
+            Ok(false)
         );
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);

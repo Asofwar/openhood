@@ -18,6 +18,7 @@ use crate::{
     saved_world_objects::SavedWorldObject,
 };
 
+#[cfg(test)]
 mod blocker;
 pub(crate) mod rails;
 mod settled;
@@ -161,6 +162,8 @@ pub(crate) struct Reach {
 }
 
 struct Misplaced {
+    /// The lot it was to be registered on, when known.
+    lot: Option<u64>,
     /// `None` when it may be anywhere.
     reach: Option<Reach>,
     /// The base outline still describes the footprint: only the place the
@@ -268,9 +271,15 @@ impl SavedWorldRouting {
         self.shape_spaces.remove(&id);
         self.stairs.retain(|(lot, _), _| *lot != id);
         let visitors = self.settled.iter();
-        let visitors = visitors.filter(|&(&owner, s)| s.lot == id && !self.owner_removed(owner));
+        let visitors = visitors.filter(|&(_, settled)| settled.lot == id);
+        let refused = self.misplaced.iter();
+        let refused = refused.filter(|&(_, found)| found.lot == Some(id));
+        let owners = visitors
+            .map(|(&owner, _)| owner)
+            .chain(refused.map(|(&owner, _)| owner));
+        let owners = owners.filter(|&owner| !self.owner_removed(owner));
         // They now stand outside every lot, not where they were saved.
-        for owner in visitors.map(|(&owner, _)| owner).collect::<Vec<_>>() {
+        for owner in owners.collect::<Vec<_>>() {
             self.wait_for_place(owner);
         }
         self.settled.retain(|_, settled| settled.lot != id);
@@ -339,14 +348,14 @@ impl SavedWorldRouting {
     }
 
     /// The owner's shapes left their old place, but could not be registered
-    /// where it stands now. Queries that may meet it within `reach` stay
+    /// on `lot`, where it stands now. Queries that may meet it within `reach` stay
     /// unsupported until a later carry succeeds.
     ///
     /// Without a reach it may be anywhere, unless its outline was already
     /// unknown before: that owner is treated as standing at its old place.
     #[track_caller]
     #[cfg(native_stubs)]
-    pub(crate) fn suspend_shapes(&mut self, owner: u64, reach: Option<Reach>) {
+    pub(crate) fn suspend_shapes(&mut self, owner: u64, lot: Option<u64>, reach: Option<Reach>) {
         if self.owner_removed(owner) {
             self.mark_shapes_stale(owner);
             return;
@@ -361,7 +370,8 @@ impl SavedWorldRouting {
         let misplaced = (known || reach.is_some()) && shaped;
         if misplaced {
             let based = known;
-            self.misplaced.insert(owner, Misplaced { reach, based });
+            self.misplaced
+                .insert(owner, Misplaced { lot, reach, based });
         } else {
             self.misplaced.take(&owner);
         }
@@ -699,6 +709,7 @@ impl SavedWorldRouting {
     /// The owner is stale, but a later carry may use its base outline.
     fn keep_base(&mut self, owner: u64) {
         let found = Misplaced {
+            lot: None,
             reach: None,
             based: true,
         };

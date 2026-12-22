@@ -147,7 +147,7 @@ fn saved_exterior_links_match_the_target_component() -> Result<()> {
         );
     }
     let reached = portals
-        .reached_exits(&params, point, true)
+        .reached_exits(Some(&params), point, true)
         .map_err(|_| anyhow::anyhow!("target flood needs mounted state"))?;
     let mut unrestricted = BTreeSet::new();
     let mut passable = BTreeSet::new();
