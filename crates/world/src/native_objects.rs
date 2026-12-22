@@ -2335,7 +2335,7 @@ mod tests {
         for guid in [1, 2] {
             world.restore_appearance(guid, Appearance::from_catalog(true, true));
         }
-        world.restore_snow_reasons(1, false, false);
+        world.restore_snow_reasons(1, Some(false), false);
         assert_eq!(world.set_leaf_snow(1, false, true), Some(true));
         assert_eq!(world.set_leaf_snow(1, false, true), Some(false));
         assert_eq!(world.snow_blocked(1), Some(true));
@@ -2487,7 +2487,7 @@ mod tests {
         assert_eq!(world.model_draw_state(owner).unwrap().revision, 3);
         assert!(!world.set_never_fade(owner + 1, true));
         assert!(world.remove_visual_override(owner, 8));
-        assert!(!world.restore_snow_reasons(owner, false, false));
+        assert!(!world.restore_snow_reasons(owner, Some(false), false));
         world.set_leaf_snow(owner, false, true);
         let draw = world.model_draw_state(owner).unwrap();
         assert!(draw.propagate_fade);
@@ -2497,7 +2497,7 @@ mod tests {
         );
         assert_eq!(draw.shader_switches.get(&0x7bfe_f7db), Some(&true));
         assert_eq!(draw.shader_switches.get(&0x38dd_71a4), Some(&true));
-        assert!(world.restore_snow_reasons(owner, false, true));
+        assert!(world.restore_snow_reasons(owner, Some(false), true));
         world.set_leaf_snow(owner, true, true);
         assert_eq!(
             world
@@ -2507,7 +2507,10 @@ mod tests {
                 .get(&0x7bfe_f7db),
             Some(&true)
         );
-        world.restore_snow_reasons(owner, false, false);
+        // Without a definition the loaded catalog reason stays.
+        assert!(world.restore_snow_reasons(owner, Some(true), false));
+        assert!(world.restore_snow_reasons(owner, None, false));
+        assert!(!world.restore_snow_reasons(owner, Some(false), false));
         world.set_leaf_snow(owner, false, true);
         world.set_leaf_snow(owner, true, true);
         assert_eq!(

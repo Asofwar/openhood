@@ -1445,6 +1445,21 @@ pub(crate) fn scratch_object(guid: u64, enabled: bool) {
     }
 }
 
+/// The catalog's own snow exclusion, read from the object definition.
+/// `None` keeps the reason as loaded: an object without a definition (an
+/// effect, an OBJK prop, or no catalog key) has nothing to read it from.
+#[cfg(any(native_stubs, test))]
+fn catalog_snow_block<'a>(
+    catalog: Option<Tgi>,
+    read: impl FnOnce(Tgi) -> Result<Option<std::borrow::Cow<'a, [u8]>>>,
+) -> Result<Option<bool>> {
+    let Some(key) = catalog.filter(|key| key.type_id == oh_formats::types::OBJD) else {
+        return Ok(None);
+    };
+    let bytes = read(key)?.with_context(|| format!("missing object definition {key}"))?;
+    Ok(Some(oh_formats::objd::catalog_blocks_snow(&bytes)?))
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
     let Ok(mut readers) = READERS.lock() else {
@@ -1469,14 +1484,9 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
                 .handle_for_guid(current)
                 .and_then(|h| reader.world.get(h))
                 .context("missing attachment")?;
-            let catalog = obj.catalog.context("missing visual object catalog")?;
-            ensure!(
-                catalog.type_id == oh_formats::types::OBJD,
-                "unresolved snow exclusion of {current:#018X} ({catalog:?})"
-            );
-            let bytes = crate::object_factory::saved_or_catalog(catalog)?
-                .context("missing object definition")?;
-            chain.push((current, oh_formats::objd::catalog_blocks_snow(&bytes)?));
+            let blocks = catalog_snow_block(obj.catalog, crate::object_factory::saved_or_catalog)
+                .with_context(|| format!("snow exclusion of {current:#018X}"))?;
+            chain.push((current, blocks));
             let Some(parent) = obj.transform.and_then(|t| t.parent) else {
                 break;
             };
@@ -1519,20 +1529,9 @@ pub(crate) fn set_object_snow(guid: u64, enabled: bool) {
                     "cycle in snow attachment children"
                 );
                 visited.push(child);
-                let catalog = catalog.context("missing visual object catalog")?;
-                // Effect objects have no definition flags; their catalog reason stays as loaded.
                 let catalog_blocks =
-                    if catalog.type_id == oh_world::native_objects::effect::EFFECT_OBJECT {
-                        None
-                    } else {
-                        ensure!(
-                            catalog.type_id == oh_formats::types::OBJD,
-                            "unresolved snow exclusion of child {child:#018X} ({catalog:?})"
-                        );
-                        let bytes = crate::object_factory::saved_or_catalog(catalog)?
-                            .context("missing object definition")?;
-                        Some(oh_formats::objd::catalog_blocks_snow(&bytes)?)
-                    };
+                    catalog_snow_block(catalog, crate::object_factory::saved_or_catalog)
+                        .with_context(|| format!("snow exclusion of child {child:#018X}"))?;
                 if reader
                     .world
                     .inherit_parent_snow(child, catalog_blocks, blocked, seasons)
@@ -7279,6 +7278,26 @@ mod light_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_an_object_definition_answers_the_catalog_snow_reason() {
+        use super::catalog_snow_block;
+        use oh_formats::types::{OBJD, OBJK};
+        let key = |type_id| {
+            Some(oh_dbpf::Tgi {
+                type_id,
+                group: 0,
+                instance: 1,
+            })
+        };
+        let effect = oh_world::native_objects::effect::EFFECT_OBJECT;
+        for catalog in [None, key(OBJK), key(effect)] {
+            let read = |_| -> anyhow::Result<_> { panic!("nothing to read") };
+            assert_eq!(catalog_snow_block(catalog, read).unwrap(), None);
+        }
+        // A definition that is named but missing stays a refusal.
+        assert!(catalog_snow_block(key(OBJD), |_| Ok(None)).is_err());
+    }
+
     #[test]
     fn rotations_turn_about_y_by_the_angle() {
         use super::y_rotation;
