@@ -987,7 +987,10 @@ impl SavedWorldRouting {
         let load = |type_id| resource(saved, installed, type_id);
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
         let components = Components::new(&graph);
-        let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
+        let bounds = match find_resource(saved, installed, world_bounds::TYPE_ID)? {
+            Some(bytes) => world_bounds::parse(&bytes)?,
+            None => world_bounds::WorldBounds::open(graph.dimensions.map(|t| t as usize * 32)),
+        };
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
         let terrain = crate::route_search::height::terrain::Terrain::read_named(
             saved, installed, &heightmap, name,
@@ -1145,20 +1148,34 @@ fn ponds(saved: &Package, installed: &Package) -> Result<Vec<world_pond::WorldPo
     Ok(ponds.into_values().collect())
 }
 
-fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Result<Cow<'a, [u8]>> {
-    let key = Tgi {
+fn world_key(type_id: u32) -> Tgi {
+    Tgi {
         type_id,
         group: 0,
         instance: 1,
-    };
+    }
+}
+
+fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Result<Cow<'a, [u8]>> {
+    find_resource(saved, installed, type_id)?
+        .with_context(|| format!("missing routing resource {}", world_key(type_id)))
+}
+
+fn find_resource<'a>(
+    saved: &'a Package,
+    installed: &'a Package,
+    type_id: u32,
+) -> Result<Option<Cow<'a, [u8]>>> {
+    let key = world_key(type_id);
     for package in [saved, installed] {
         let mut entries = package.entries().iter().filter(|entry| entry.tgi == key);
         if let Some(entry) = entries.next() {
             ensure!(entries.next().is_none(), "duplicate routing resource {key}");
-            return package.read(entry).with_context(|| format!("read {key}"));
+            let bytes = package.read(entry).with_context(|| format!("read {key}"))?;
+            return Ok(Some(bytes));
         }
     }
-    anyhow::bail!("missing routing resource {key}")
+    Ok(None)
 }
 
 /// Each saved contour has an area of its own with the same vertices in any

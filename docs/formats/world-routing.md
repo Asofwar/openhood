@@ -42,7 +42,7 @@ The field and edge layouts were verified against the local installed resource. T
 
 Resource `05DA8AF6:00000000:0000000000000001` supplies the WBND mask. The observed one-layer version starts with the little-endian marker `0xA5FF0300`, width and height at offsets 4 and 8, and two 16-cell block dimensions at 12 and 16. The layer count at 20 is 1. The layer byte count at 24 is measured from offset 28. Offset 28 holds the number of explicit blocks and offset 32 has a zero marker. Records start at 33.
 
-A block stores a big-endian 16-bit block number and a byte mode. Block numbering advances along X before Z. Mode 0 stores all 256 row-major cells and mode 1 stores a uniform value. The native writer omits zero-filled blocks. A zero permits walking, `0x80` permits the camera and restricts walking, and `0xff` is outside the routing area. [World Boundaries format reference](https://modthesims.info/wiki.php?title=Sims_3%3A0x05DA8AF6)
+A block stores a big-endian 16-bit block number and a byte mode. Block numbering advances along X before Z. Mode 0 stores all 256 row-major cells and mode 1 stores a uniform value. The native writer omits zero-filled blocks, and the whole resource when no block remains. A world without it has no restrictions. A zero permits walking, `0x80` permits the camera and restricts walking, and `0xff` is outside the routing area. [World Boundaries format reference](https://modthesims.info/wiki.php?title=Sims_3%3A0x05DA8AF6)
 
 ## Saved-route diagnostic
 

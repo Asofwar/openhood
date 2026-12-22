@@ -91,7 +91,7 @@ impl Reader<'_> {
     }
 }
 
-/// Read a portal from section version 6 or later.
+/// Read a portal from section version 5 or later.
 fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
     let owner = reader.u64()?;
     let number = reader.u32()?;
@@ -109,7 +109,12 @@ fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
     reader.skip(8)?;
     let sides = [reader.u16()?, reader.u16()?];
     let flags = reader.u16()?;
-    let permissions = reader.u64()?;
+    let permissions = if version >= 6 {
+        reader.u64()?
+    } else {
+        reader.skip(4)?;
+        u64::MAX
+    };
     let waypoint = reader.u32()?;
     let waypoint_position = [reader.f32()?, reader.f32()?];
     let door = if version >= 10 {
@@ -117,7 +122,7 @@ fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
     } else {
         None
     };
-    let count = reader.count()?;
+    let count = if version >= 6 { reader.count()? } else { 0 };
     if count > reader.bytes.len().saturating_sub(reader.at) / 56 {
         return None;
     }
@@ -336,11 +341,11 @@ fn read_portals(section: &[u8]) -> Option<Portals> {
         at: 0,
     };
     let version = reader.u32()?;
-    if !(6..=10).contains(&version) {
+    if !(5..=10).contains(&version) {
         return None;
     }
     let count = reader.count()?;
-    if count > section.len().saturating_sub(reader.at) / 98 {
+    if count > section.len().saturating_sub(reader.at) / 90 {
         return None;
     }
     let mut portals = HashMap::with_capacity(count);
@@ -590,6 +595,35 @@ mod tests {
             assert_eq!(world.portal(5, 2), None);
             assert!(lot.area_current(5));
         }
+    }
+
+    /// Such portals are open to every path and have no door and no variants.
+    #[test]
+    fn reads_the_portals_of_the_oldest_shipped_worlds() {
+        let mut section = Vec::new();
+        word(&mut section, 5);
+        word(&mut section, 2);
+        for (id, owner) in [(2, 0xAA), (1, 0xBB)] {
+            let mut record = Vec::new();
+            portal_record(&mut record, id, owner, [5, 3], 2);
+            // The permissions are one word, which the game skips.
+            record.splice(74..82, 7u32.to_le_bytes());
+            record.truncate(90);
+            section.extend(record);
+        }
+        let portals = read_portals(&section).unwrap();
+        let portal = &portals[&1];
+        assert_eq!((portal.owner, portal.cost, portal.tag), (0xBB, 2.5, 0xb828));
+        assert_eq!((portal.sides, portal.flags), ([5, 3], 2));
+        assert_eq!(portal.permissions, u64::MAX);
+        assert_eq!(portal.waypoint, 0x0081_4006);
+        assert_eq!(portal.waypoint_position, [8.5, 7.25]);
+        assert_eq!(portal.door, None);
+        assert!(portal.variants.is_empty());
+        section.pop();
+        assert!(read_portals(&section).is_none());
+        section[0] = 4;
+        assert!(read_portals(&section).is_none());
     }
 
     #[test]
