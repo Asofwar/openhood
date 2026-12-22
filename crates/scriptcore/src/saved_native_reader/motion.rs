@@ -448,8 +448,8 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
         (_, None, _) => Err("no_lot"),
         (_, _, None) => Err("no_level"),
         (Some(pose), Some(lot), Some(level)) => {
-            footprints::first_shape(reader, guid, pose, lot, level)
-                .map(|first| first.map(|first| ((lot, level), first)))
+            footprints::first_shapes(reader, guid, pose, lot, level)
+                .map(|shapes| (!shapes.is_empty()).then_some(((lot, level), shapes)))
         }
     };
     let Some(routing) = reader.routing.as_mut() else {
@@ -457,7 +457,15 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     };
     let refused = match first {
         Ok(None) => return routing.withdraw_created(guid),
-        Ok(Some((place, first))) => routing.register_created(guid, place, first).err(),
+        Ok(Some((place, shapes))) => match routing.register_created(guid, place, shapes) {
+            Ok(complete) => {
+                if !complete {
+                    trace_carry_refused(guid, "missing_floor", None, after, lot, level);
+                }
+                return;
+            }
+            Err(cause) => Some(cause),
+        },
         Err(cause) => Some(cause),
     };
     if let Some(cause) = refused {
