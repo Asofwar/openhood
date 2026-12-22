@@ -121,7 +121,51 @@ fn subject(gpu: Gpu<'_>, lot: &OpenLot, sims: &sims::Scene, guid: u64) -> Result
     found.transpose()
 }
 
+/// Why the drawn lot has no model to frame for a photo subject.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Absence {
+    /// The renderer never drew the active lot.
+    Lot,
+    /// Neither an actor nor an object model of the lot. A lot id is always so.
+    Model,
+    /// The actor is loaded, but the last frame did not draw it on this lot.
+    Hidden,
+}
+
+impl std::fmt::Display for Absence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lot => "the lot is not resident",
+            Self::Model => "no model on the lot",
+            Self::Hidden => "its actor is not drawn on the lot",
+        })
+    }
+}
+
+fn absence_line(lot: u64, absent: &[(u64, Absence)]) -> String {
+    let absent: Vec<_> = absent
+        .iter()
+        .map(|(guid, why)| format!("{guid:016X} ({why})"))
+        .collect();
+    format!("photo on active lot {lot:016X} lacks {}", absent.join(", "))
+}
+
 impl SavedSceneRenderer {
+    /// Names every subject [`Self::has_photo_subject`] rejects, with the reason.
+    pub(super) fn absent_photo_subjects(&self, active_lot: u64, subjects: &[u64]) -> String {
+        let why = |guid: u64| match self.lots.get(&active_lot) {
+            None => Some(Absence::Lot),
+            Some(_) if self.has_photo_subject(active_lot, &[guid]) => None,
+            Some((_, _, sims)) if sims.photo_actor(guid).is_some() => Some(Absence::Hidden),
+            Some(_) => Some(Absence::Model),
+        };
+        let absent: Vec<_> = subjects
+            .iter()
+            .filter_map(|&guid| Some((guid, why(guid)?)))
+            .collect();
+        absence_line(active_lot, &absent)
+    }
+
     /// Whether the active lot holds a model of any photo subject. The test
     /// follows the choice [`subject`] makes, without touching the GPU.
     pub(super) fn has_photo_subject(&self, active_lot: u64, subjects: &[u64]) -> bool {
@@ -208,5 +252,20 @@ impl SavedSceneRenderer {
         })();
         finish_gpu_work(&self.device, scope)?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{absence_line, Absence};
+
+    #[test]
+    fn an_ended_wait_names_each_absent_subject_and_the_reason() {
+        assert_eq!(
+            absence_line(0x20, &[(7, Absence::Hidden), (0x20, Absence::Model)]),
+            "photo on active lot 0000000000000020 lacks \
+             0000000000000007 (its actor is not drawn on the lot), \
+             0000000000000020 (no model on the lot)"
+        );
     }
 }

@@ -802,7 +802,7 @@ impl SavedSceneWorker {
                             }
                         }
                         SceneRequest::AbandonPhotos => {
-                            end_photo_waits(waiting_photos.close(), photo_queue::WaitEnded::Aborted);
+                            end_photo_waits(&renderer, active_lot, waiting_photos.close(), photo_queue::WaitEnded::Aborted);
                         }
                         SceneRequest::GroupPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -891,7 +891,7 @@ impl SavedSceneWorker {
                             let _ = request.reply.send(result);
                             if !drawn {
                                 // No later frame is promised, and a waiting photo blocks detach.
-                                end_photo_waits(waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
+                                end_photo_waits(&renderer, active_lot, waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
                             } else if live.is_some() && lot_id == active_lot {
                                 let released = waiting_photos.after_frame(|subjects| {
                                     has_photo_subject(&renderer, active_lot, subjects)
@@ -899,7 +899,7 @@ impl SavedSceneWorker {
                                 for (request, reply) in released.capture {
                                     let _ = reply.send(capture_photo(&mut renderer, active_lot, &request, live));
                                 }
-                                end_photo_waits(released.expired, photo_queue::WaitEnded::Expired);
+                                end_photo_waits(&renderer, active_lot, released.expired, photo_queue::WaitEnded::Expired);
                             }
                         }
                         SceneRequest::Detail(request) => {
@@ -1093,13 +1093,20 @@ fn has_photo_subject(
     matches!(renderer, Some(Ok(renderer)) if renderer.has_photo_subject(active_lot, subjects))
 }
 
-/// Answers photos that left the wait without a capture.
+/// Answers photos that left the wait without a capture, naming why each
+/// subject could not be framed.
 fn end_photo_waits(
+    renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
+    active_lot: u64,
     photos: Vec<(photo_queue::Request, Sender<Result<Vec<u8>>>)>,
     ended: photo_queue::WaitEnded,
 ) {
-    for (_, reply) in photos {
-        let _ = reply.send(Err(ended.into()));
+    for (request, reply) in photos {
+        let absent = match renderer {
+            Some(Ok(renderer)) => renderer.absent_photo_subjects(active_lot, &request.subjects),
+            _ => "no open renderer".to_owned(),
+        };
+        let _ = reply.send(Err(anyhow::Error::new(ended).context(absent)));
     }
 }
 

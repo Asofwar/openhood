@@ -39,8 +39,13 @@ impl<'a> Obstacles<'a> {
             {
                 continue;
             }
-            let shape = sim_shape(reader, id).context("unavailable Sim collision shape")?;
-            let (body, _) = sight::sim_record(reader, id, shape).context("missing Sim body")?;
+            let named = |problem: &str| {
+                let flags = super::outfit_sim_flags(id).unwrap_or_default();
+                format!("{problem} of {id:016X} (outfit flags {flags:08X}) in the way of the photo camera")
+            };
+            let shape = sim_shape(reader, id).with_context(|| named("no collision shape"))?;
+            let (body, _) =
+                sight::sim_record(reader, id, shape).with_context(|| named("no Sim body"))?;
             sims.push(body);
         }
         Ok(Self {
