@@ -1,5 +1,5 @@
-//! The saved-scene worker owns a single GPU for its entire lifetime. Keep
-//! composed maps across lot changes and release them when that worker exits.
+//! The saved-scene worker owns a single GPU at a time. Keep composed maps across
+//! lot changes and release them with that GPU.
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -281,6 +281,11 @@ fn select<T>(levels: &[T], extent: [u32; 2], edge: impl Fn(&T) -> u32) -> Option
         .rev()
         .find(|map| edge(map) >= size)
         .or_else(|| levels.first())
+}
+
+/// Drops the textures of a lost device. The Sims compose their own meanwhile.
+pub(in crate::saved_scene) fn forget() {
+    CACHE.with(|state| *state.borrow_mut() = Cache::default());
 }
 
 pub(super) fn lookup(appearance: &Appearance, extent: [u32; 2]) -> Option<Colors> {
