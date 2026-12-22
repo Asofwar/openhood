@@ -1,5 +1,7 @@
 //! VisualState visibility gates and the messages to attached objects.
 
+use bevy_ecs::entity::Entity;
+
 use super::{Appearance, ModelDrawState, NativeObjects, SceneAction, SceneMessage};
 use crate::native_objects::effect::Effect;
 use crate::native_objects::NativeObjectState;
@@ -130,6 +132,31 @@ impl NativeObjects {
         self.change_visibility(guid, SCENE, shown)
     }
 
+    /// Shows or hides the scene model alone. The gates keep their state and
+    /// overrule this at their next change. Returns whether there is a model.
+    pub fn show_scene_model(&mut self, guid: u64, shown: bool) -> bool {
+        let entity = self
+            .handle_for_guid(guid)
+            .and_then(|h| self.entity_for_handle(h));
+        let sent = entity.is_some_and(|entity| self.send_visibility(entity, shown));
+        if sent {
+            self.bump_revision();
+        }
+        sent
+    }
+
+    fn send_visibility(&mut self, entity: Entity, shown: bool) -> bool {
+        let drawn = self.world.get::<ModelDrawState>(entity).is_some()
+            || self.world.get::<Effect>(entity).is_some();
+        if drawn {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Visibility(shown),
+            });
+        }
+        drawn
+    }
+
     /// Recheck the immediate Transform parent. Missing VisualState on the
     /// parent opens this gate, even when a more distant ancestor is hidden.
     pub fn reset_parent_visibility(&mut self, guid: u64) -> bool {
@@ -175,14 +202,7 @@ impl NativeObjects {
             };
             state.spatial.query_visible = flags.own();
             let slots = state.has_slots();
-            if self.world.get::<ModelDrawState>(entity).is_some()
-                || self.world.get::<Effect>(entity).is_some()
-            {
-                self.material_messages.push_back(SceneMessage {
-                    entity,
-                    action: SceneAction::Visibility(flags.shown()),
-                });
-            }
+            self.send_visibility(entity, flags.shown());
             if slots {
                 pending.extend(
                     self.children(owner)

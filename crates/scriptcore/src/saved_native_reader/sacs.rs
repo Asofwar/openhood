@@ -1,11 +1,15 @@
 //! Schedule driver mutations while the world is borrowed. Run script
 //! delegates only after releasing it, including for synchronous notifications.
 
+#[cfg(native_stubs)]
+use super::component_queries::{SavedComponents, RUNS_IN_REALTIME};
 use super::{live_driver, record_unimplemented, Reader, READERS, SACS_ENTER_STATE};
 use crate::route_search::scoring::NativeRandom;
 #[cfg(native_stubs)]
 use crate::saved_sacs::TrackChange;
-use crate::saved_sacs::{Bridge, ClipEvent, EnterRelease, Frame, Listener, Refusal, SavedDriver};
+use crate::saved_sacs::{
+    Bridge, ClipAction, ClipEvent, EnterRelease, Frame, Listener, Refusal, SavedDriver,
+};
 use oh_dbpf::Tgi;
 #[cfg(native_stubs)]
 use oh_world::native_objects::effect::EffectCommand;
@@ -329,7 +333,7 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
                 let applied = components.apply_sacs(change, listener);
                 // The original starts and stops clips before it reports
                 // the state, so these come before the events of this pass.
-                let fired = components.take_clip_events();
+                let fired = components.take_clip_events(object);
                 let events = fired.into_iter().map(|event| (frame.committed, event));
                 frame.clip_events.extend(events);
                 applied
@@ -362,7 +366,8 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
 /// Passes the script event of a clip through the filters of its driver.
 fn heard_clip_event(
     reader: &mut Reader,
-    ClipEvent { listener, id }: ClipEvent,
+    listener: Listener,
+    id: u32,
 ) -> Option<crate::saved_event_queues::Event> {
     let driver = match listener {
         Listener::Live(handle) => driver(reader, handle),
@@ -379,7 +384,7 @@ fn heard_clip_event(
     event
 }
 
-/// Turns the waiting clip events of the drivers that are `leaving` into
+/// Turns the waiting script events of the drivers that are `leaving` into
 /// events of the frame. Such a driver is gone when the frame is delivered.
 #[cfg(native_stubs)]
 fn settle_clip_events(
@@ -390,18 +395,22 @@ fn settle_clip_events(
     let mut added = 0;
     for (older, event) in std::mem::take(&mut frame.clip_events) {
         let at = older + added;
-        if !leaving(reader, event.listener) {
-            frame.clip_events.push((at, event));
-        } else if let Some(event) = heard_clip_event(reader, event) {
-            frame.events.insert(at, event);
-            added += 1;
+        match event.action {
+            ClipAction::Script { listener, id } if leaving(reader, listener) => {
+                if let Some(event) = heard_clip_event(reader, listener, id) {
+                    frame.events.insert(at, event);
+                    added += 1;
+                }
+            }
+            _ => frame.clip_events.push((at, event)),
         }
     }
     frame.committed += added;
 }
 
-/// Sends the script event of a clip. The filters are read only now, because
-/// the handler of an earlier event can change them, the driver or the world.
+/// Carries out one event of a clip. A script event reads the filters only
+/// now, because the handler of an earlier event can change them, the driver
+/// or the world.
 pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
     let event = {
         let Ok(mut readers) = READERS.lock() else {
@@ -410,10 +419,46 @@ pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
         let Some(reader) = readers.active.as_mut() else {
             return;
         };
-        heard_clip_event(reader, clip_event)
+        match clip_event.action {
+            ClipAction::Script { listener, id } => heard_clip_event(reader, listener, id),
+            #[cfg(native_stubs)]
+            ClipAction::Show(shown) => {
+                show_object(reader, clip_event.object, shown);
+                None
+            }
+            // Only a mounted world plays clips.
+            #[cfg(not(native_stubs))]
+            ClipAction::Show(_) => None,
+        }
     };
     if event.is_some_and(|event| !event.dispatch()) {
         record_unimplemented("EventQueue_OnNativeEvent");
+    }
+}
+
+/// The visibility event of a clip. It opens or closes the gate that scripts
+/// reach through `World_ObjectSetHiddenFlags`, without a fade, and leaves the
+/// footprint alone.
+#[cfg(native_stubs)]
+fn show_object(reader: &mut Reader, object: u64, shown: bool) {
+    if query_trace() {
+        eprintln!("CLIP_EVENT_SHOW object={object:016X} shown={shown}");
+    }
+    let components = reader.components.get(&object);
+    if components
+        .and_then(SavedComponents::animation_flags)
+        .is_some_and(|flags| flags & RUNS_IN_REALTIME != 0)
+    {
+        // Objects of the interface only change the model in the scene.
+        reader.world.show_scene_model(object, shown);
+        return;
+    }
+    let is_sim = components.is_some_and(SavedComponents::is_sim);
+    if reader.world.set_object_visible(object, shown) {
+        reader.query_revision = reader.query_revision.wrapping_add(1);
+    }
+    if is_sim && !shown {
+        super::scene_media::detach_in(reader, object, false);
     }
 }
 

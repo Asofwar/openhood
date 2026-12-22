@@ -64,7 +64,7 @@ pub(crate) struct Frame {
     pub enter_releases: Vec<EnterRelease>,
     #[cfg(native_stubs)]
     pub changed: BTreeSet<u64>,
-    /// Script events of the clips the changes stopped or started, each with
+    /// Events of the clips the changes stopped or started, each with
     /// the number of `events` that are older.
     pub clip_events: Vec<(usize, ClipEvent)>,
     /// How many of `events` belong to changes that were applied before.
@@ -83,11 +83,20 @@ pub(crate) enum Listener {
     Saved(usize),
 }
 
-/// A script event of a clip whose time has come.
+/// An event of a clip whose time has come.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ClipEvent {
-    pub listener: Listener,
-    pub id: u32,
+    /// The object that plays the clip.
+    pub object: u64,
+    pub action: ClipAction,
+}
+
+// Only the mounted world plays clips; plain tests have no player.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClipAction {
+    Script { listener: Listener, id: u32 },
+    Show(bool),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -116,6 +116,30 @@ fn the_default_lead_depends_on_the_type() {
 }
 
 #[test]
+fn a_visibility_event_only_shows_or_hides() {
+    let fade = Record {
+        kind: 6,
+        payload: 4,
+        ..script(1, 0.)
+    };
+    let mut bytes = resource(0x103, 2, &[fade, script(2, 0.)]);
+    let opacity = 64 + 28 + 8;
+    for (value, shown) in [
+        (0., Some(false)),
+        (1. / 65536., Some(false)),
+        (-1., Some(false)),
+        (0.25, Some(true)),
+        (1., Some(true)),
+        (f32::NAN, None),
+    ] {
+        bytes[opacity..opacity + 4].copy_from_slice(&f32::to_le_bytes(value));
+        let table = parse_events(&bytes).unwrap();
+        assert_eq!(table.events[0].shows(), shown, "{value}");
+        assert_eq!(table.events[1].shows(), None);
+    }
+}
+
+#[test]
 fn old_tables_decide_by_type_which_events_survive_a_stop() {
     let visibility = Record {
         kind: 6,

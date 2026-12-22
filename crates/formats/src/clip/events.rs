@@ -3,8 +3,9 @@ use super::{float, records, word, Error};
 const HEADER: usize = 20;
 const RECORD: usize = 28;
 const TYPE: u32 = 0xc1e4_0000;
-/// Shorter intervals in a record mean "use the default".
-const SHORTEST: f32 = 1. / 65536.;
+/// Values up to this one count as zero. An interval then takes its default,
+/// and an opacity hides its object.
+const ZERO: f32 = 1. / 65536.;
 
 /// What an event asks its listener to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,6 +76,17 @@ impl Event<'_> {
     /// The event is delivered even when playback stops before its time.
     pub fn survives_stop(&self) -> bool {
         self.flags & 4 != 0
+    }
+
+    /// Whether a visibility event shows its object or hides it. The stored
+    /// opacity only says that much. `None` for the other types.
+    pub fn shows(&self) -> Option<bool> {
+        if self.kind != EventKind::Visibility {
+            return None;
+        }
+        float(self.payload, 0, "event opacity")
+            .ok()
+            .map(|opacity| opacity > ZERO)
     }
 }
 
@@ -157,7 +169,7 @@ fn event(data: &[u8], version: u32) -> Result<(Event<'_>, &[u8]), Error> {
     let time = float(data, 8, "event time")?;
     let interval = |offset, default| {
         float(data, offset, "event interval")
-            .map(|value| if value > SHORTEST { value } else { default })
+            .map(|value| if value > ZERO { value } else { default })
     };
     let default_lead = match kind {
         EventKind::Sound => 0.3,

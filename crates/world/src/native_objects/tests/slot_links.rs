@@ -158,6 +158,27 @@ fn parent_visibility_uses_the_immediate_parent_and_propagates_only_changed_bits(
 }
 
 #[test]
+fn the_scene_model_alone_can_be_hidden_until_a_gate_changes() -> Result<()> {
+    use crate::native_objects::appearance::Appearance;
+    let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [0, 0]), owner(3)])?;
+    for id in [1, 2] {
+        world.restore_appearance(id, Appearance::from_catalog(true, true));
+    }
+    assert!(world.show_scene_model(1, false));
+    // The third object has no model and the fourth does not exist.
+    assert!(!world.show_scene_model(3, false));
+    assert!(!world.show_scene_model(4, false));
+    world.advance_material_blends(0.);
+    assert!(world.model_draw_state(1).unwrap().hidden);
+    assert!(!world.model_draw_state(2).unwrap().hidden);
+    assert!(!world.object_hidden(1));
+    assert!(world.show_scene_model(1, true));
+    world.advance_material_blends(0.);
+    assert!(!world.model_draw_state(1).unwrap().hidden);
+    Ok(())
+}
+
+#[test]
 fn parent_visibility_is_independent_of_self_hiding_and_the_scene_only_gate() -> Result<()> {
     use crate::native_objects::appearance::Appearance;
     let mut bare = owner(3);

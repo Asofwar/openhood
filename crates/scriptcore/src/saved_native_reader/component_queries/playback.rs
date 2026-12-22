@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use oh_formats::clip::EventKind;
 
-use crate::saved_sacs::{ActiveClip, ClipEvent, Listener};
+use crate::saved_sacs::{ActiveClip, ClipAction, ClipEvent, Listener};
 
 use super::{
     key_from_bytes, record_unimplemented, refuse_animation, with_components, AnimationTracks,
@@ -62,7 +62,7 @@ pub(crate) fn dispatch_finished(guid: u64) -> bool {
     match with_components(guid, |components| {
         components
             .animation_mut()
-            .map(|tracks| (tracks.take_clip_events(), tracks.take_finished()))
+            .map(|tracks| (tracks.take_clip_events(guid), tracks.take_finished()))
             .unwrap_or_default()
     }) {
         Known::Saved((fired, count)) => {
@@ -124,7 +124,7 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
                     offsets.push((owner, offset));
                 }
                 let count = tracks.take_finished();
-                let fired = tracks.take_clip_events();
+                let fired = tracks.take_clip_events(owner);
                 if count != 0 || !fired.is_empty() {
                     finished.push((owner, count, fired));
                 }
@@ -166,25 +166,23 @@ fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
     Ok((f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame)
 }
 
-/// Script events a clip still has to send, in the order of their times.
+/// Events a clip still has to send, in the order of their times.
 #[derive(Clone, Debug, PartialEq)]
-struct ScriptEvents {
-    listener: Listener,
-    pending: VecDeque<ScriptEvent>,
-}
+struct PendingEvents(VecDeque<PendingEvent>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ScriptEvent {
-    id: u32,
+struct PendingEvent {
     time: f32,
     /// A clip that stops early sends this event at once.
     survives_stop: bool,
+    action: ClipAction,
 }
 
-impl ScriptEvents {
+impl PendingEvents {
     /// A clip whose table cannot be read plays without events. Neither
-    /// playback nor the state machine depends on them.
-    fn read(key: Tgi, bytes: &[u8], listener: Listener) -> Option<Self> {
+    /// playback nor the state machine depends on them. Script events need a
+    /// `listener`, the others act on the object that plays the clip.
+    fn read(key: Tgi, bytes: &[u8], listener: Option<Listener>) -> Option<Self> {
         let trace = |error: &oh_formats::clip::Error| {
             if super::super::sacs::query_trace() {
                 eprintln!(
@@ -200,24 +198,30 @@ impl ScriptEvents {
         let pending: VecDeque<_> = table
             .events
             .iter()
-            .filter(|event| event.kind == EventKind::Script)
-            .map(|event| ScriptEvent {
-                id: event.id,
-                time: event.time,
-                survives_stop: event.survives_stop(),
+            .filter_map(|event| {
+                let action = match event.kind {
+                    EventKind::Script => ClipAction::Script {
+                        listener: listener?,
+                        id: event.id,
+                    },
+                    EventKind::Visibility => ClipAction::Show(event.shows()?),
+                    _ => return None,
+                };
+                Some(PendingEvent {
+                    time: event.time,
+                    survives_stop: event.survives_stop(),
+                    action,
+                })
             })
             .collect();
-        (!pending.is_empty()).then_some(Self { listener, pending })
+        (!pending.is_empty()).then_some(Self(pending))
     }
 
     /// Everything up to and including `time`, however long the frame was.
-    fn reach(&mut self, time: f32, fired: &mut Vec<ClipEvent>) {
-        while let Some(event) = self.pending.front().filter(|event| event.time <= time) {
-            fired.push(ClipEvent {
-                listener: self.listener,
-                id: event.id,
-            });
-            self.pending.pop_front();
+    fn reach(&mut self, time: f32, fired: &mut Vec<ClipAction>) {
+        while let Some(event) = self.0.front().filter(|event| event.time <= time) {
+            fired.push(event.action);
+            self.0.pop_front();
         }
     }
 }
@@ -233,7 +237,7 @@ struct Actor {
     notify: bool,
     interruptible: bool,
     procedural: Option<procedural::Motion>,
-    script: Option<ScriptEvents>,
+    events: Option<PendingEvents>,
 }
 
 impl Actor {
@@ -253,10 +257,9 @@ impl Actor {
         let key = clip_key(key);
         let bytes = crate::object_factory::saved_or_catalog(key)?;
         let duration = bytes.as_deref().map(duration).transpose()?;
-        let script = bytes
+        let events = bytes
             .as_deref()
-            .zip(listener)
-            .and_then(|(bytes, listener)| ScriptEvents::read(key, bytes, listener));
+            .and_then(|bytes| PendingEvents::read(key, bytes, listener));
         Ok(Self {
             key,
             duration,
@@ -266,28 +269,28 @@ impl Actor {
             notify,
             interruptible: true,
             procedural: None,
-            script,
+            events,
         })
     }
 
     /// Reaches the clip's present time. A clip does this when it starts too.
-    fn fire(&mut self, fired: &mut Vec<ClipEvent>) {
+    fn fire(&mut self, fired: &mut Vec<ClipAction>) {
         let ended = self
             .duration
             .filter(|&end| !self.looping && self.seconds > end);
-        if let Some(script) = &mut self.script {
+        if let Some(events) = &mut self.events {
             // The end also sends what lies up to a second behind it.
-            script.reach(ended.map_or(self.seconds, |end| end + 1.), fired);
+            events.reach(ended.map_or(self.seconds, |end| end + 1.), fired);
         }
     }
 
     /// Ends a clip that has started, whether or not it reached its end.
-    fn stop(self, fired: &mut Vec<ClipEvent>) {
-        let (Some(end), Some(mut script)) = (self.duration, self.script) else {
+    fn stop(self, fired: &mut Vec<ClipAction>) {
+        let (Some(end), Some(mut events)) = (self.duration, self.events) else {
             return;
         };
-        script.pending.retain(|event| event.survives_stop);
-        script.reach(end + 1., fired);
+        events.0.retain(|event| event.survives_stop);
+        events.reach(end + 1., fired);
     }
 
     fn contributes(&self) -> Option<Tgi> {
@@ -340,7 +343,7 @@ impl Track {
         samples: &mut Arc<[SimSampleV1]>,
         occupied: &mut BTreeSet<u32>,
         priority: u32,
-        fired: &mut Vec<ClipEvent>,
+        fired: &mut Vec<ClipAction>,
     ) {
         let Some(mut next) = self.next.take() else {
             return;
@@ -359,7 +362,7 @@ impl Track {
 pub(super) struct Playback {
     tracks: BTreeMap<u32, Track>,
     finished: usize,
-    fired: Vec<ClipEvent>,
+    fired: Vec<ClipAction>,
     movement: [f32; 3],
 }
 
@@ -431,11 +434,14 @@ impl super::SavedComponents {
 }
 
 impl super::SavedComponents {
-    /// Script events that came due since the last call.
+    /// Events that came due on the tracks of `object` since the last call.
     #[cfg(native_stubs)]
-    pub(in crate::saved_native_reader) fn take_clip_events(&mut self) -> Vec<ClipEvent> {
+    pub(in crate::saved_native_reader) fn take_clip_events(
+        &mut self,
+        object: u64,
+    ) -> Vec<ClipEvent> {
         self.animation_mut()
-            .map(AnimationTracks::take_clip_events)
+            .map(|tracks| tracks.take_clip_events(object))
             .unwrap_or_default()
     }
 }
@@ -450,8 +456,11 @@ impl AnimationTracks {
                 .any(|&priority| self.has(priority))
     }
 
-    fn take_clip_events(&mut self) -> Vec<ClipEvent> {
+    fn take_clip_events(&mut self, object: u64) -> Vec<ClipEvent> {
         std::mem::take(&mut self.playback.fired)
+            .into_iter()
+            .map(|action| ClipEvent { object, action })
+            .collect()
     }
 
     fn take_finished(&mut self) -> usize {
@@ -747,4 +756,5 @@ mod tests;
 #[cfg(test)]
 pub(in crate::saved_native_reader) use tests::{
     resource as fixture_clip, resource_with_events as fixture_clip_with_events,
+    resource_with_table as fixture_clip_with_table,
 };
