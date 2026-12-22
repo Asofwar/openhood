@@ -123,7 +123,8 @@ impl Slots {
     fn publish(&self) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         let pending = self.root.join(format!("slots-{}.tmp", std::process::id()));
-        let mut out = fs::File::create_new(&pending)?;
+        // A killed process may have left one, and its ID may come back.
+        let mut out = fs::File::create(&pending)?;
         let result = (|| -> Result<()> {
             serde_json::to_writer(&mut out, &self.entries)?;
             out.flush()?;
@@ -454,7 +455,7 @@ pub(crate) fn publish_world(name: &str, bytes: &[u8]) -> Result<()> {
     let dir = dest.parent().context("missing world directory")?;
     fs::create_dir_all(dir)?;
     let temporary = dir.join(format!("world-{}.tmp", std::process::id()));
-    let mut stream = fs::File::create_new(&temporary)?;
+    let mut stream = fs::File::create(&temporary)?;
     let result = (|| -> Result<()> {
         stream.write_all(bytes)?;
         stream.sync_all()?;
@@ -541,6 +542,21 @@ pub(crate) fn metadata(name: &OsStr, change: impl FnOnce(&Path) -> Result<()>) -
     Ok(())
 }
 
+/// The file work of one game save and its menu data, below `root`.
+#[cfg(test)]
+pub(crate) fn publish_copy(source: &Path, root: &Path, world: &[u8]) -> Result<()> {
+    let mut slots = Slots::open(None, root.join("saved-slots"))?;
+    let name = source
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("slot name")?;
+    let saved = slots.publish_slot(source, name, true, |dir| {
+        Ok(fs::write(dir.join("world.nhd"), world)?)
+    })?;
+    slots.publish_slot(&saved, name, false, |_| Ok(()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +609,40 @@ mod tests {
         assert_eq!(fs::read(previous.join("away.nhd"))?, b"travel");
         assert!(fs::read_dir(&active)?.next().is_none());
         assert_eq!(reset_working_directory(&slots.root, 10)?, None);
+        Ok(())
+    }
+
+    /// The process ended while it wrote a revision and then the index.
+    #[test]
+    fn what_a_killed_save_leaves_neither_replaces_a_save_nor_stops_the_next() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("Live.sims3");
+        fs::create_dir(&source)?;
+        fs::write(source.join("world.nhd"), b"first")?;
+        let root = tmp.path().join("private");
+        let write =
+            |text: &'static [u8]| move |dir: &Path| Ok(fs::write(dir.join("world.nhd"), text)?);
+        let good = Slots::open(None, root.clone())?.publish_slot(
+            &source,
+            "Live.sims3",
+            true,
+            write(b"good"),
+        )?;
+        let half = root.join("version-3/data.sims3");
+        fs::create_dir_all(&half)?;
+        fs::write(half.join("world.nhd"), b"ha")?;
+        let pending = root.join(format!("slots-{}.tmp", std::process::id()));
+        fs::write(&pending, b"{\"live.sims3\":{\"na")?;
+        let mut slots = Slots::open(None, root.clone())?;
+        assert_eq!(slots.lookup("Live.sims3")?, Some(good.clone()));
+        let next = slots.publish_slot(&good, "Live.sims3", true, write(b"next"))?;
+        assert_ne!(next, half);
+        let slots = Slots::open(None, root)?;
+        assert_eq!(slots.lookup("Live.sims3")?, Some(next.clone()));
+        assert_eq!(fs::read(next.join("world.nhd"))?, b"next");
+        let backup = slots.lookup("Live.sims3.backup")?.context("a backup")?;
+        assert_eq!(fs::read(backup.join("world.nhd"))?, b"good");
+        assert!(!pending.exists());
         Ok(())
     }
 
