@@ -2,6 +2,7 @@
 
 use super::*;
 use anyhow::Context;
+use oh_world::native_objects;
 
 fn member(guid: u64, parent: Option<u64>) -> NativeObjectState {
     let mut object = placed(guid, [0.5, 0.0, 0.5], Default::default(), parent);
@@ -663,18 +664,51 @@ fn slot_children_follow_an_inventory_item_to_its_manager() {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut child = inventory(8);
-    child.transform.as_mut().unwrap().parent = placed(1, [0.; 3], Default::default(), Some(9))
-        .transform
-        .unwrap()
-        .parent;
-    let world = NativeObjects::from_saved([inventory(9), child, inventory(7)]).unwrap();
+    let slotted = |guid, owner| {
+        let mut item = inventory(guid);
+        item.spatial.slots = true;
+        item.transform.as_mut().unwrap().parent = owner;
+        item
+    };
+    let slot = |guid| native_objects::NativeParent {
+        guid,
+        slot_hash: guid as u32,
+        flags: [0; 2],
+    };
+    // A saved child and its own child, and the same two created in the game.
+    let saved = [
+        slotted(9, None),
+        slotted(8, Some(slot(9))),
+        slotted(6, Some(slot(8))),
+        inventory(7),
+    ];
+    let mut world = NativeObjects::from_saved(saved).unwrap();
+    for (guid, owner) in [(5, 9), (4, 5)] {
+        let mut created = slotted(guid, None);
+        created.managed_record = None;
+        world.insert_dynamic(created).unwrap();
+        let frame = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let attached = world.attach_to_slot(guid, slot(owner), frame, true);
+        assert_eq!(attached, Some(native_objects::SlotAttachment::Attached));
+    }
     let _reader = mount(world, HashMap::new());
+    for guid in [5, 4] {
+        let mut registry = READERS.lock().unwrap();
+        registry.active.as_mut().unwrap().dynamic.insert(
+            guid,
+            DynamicObject {
+                manager: Some(GLOBAL),
+                published: true,
+                ..Default::default()
+            },
+        );
+    }
+    let family = [9, 8, 6, 5, 4];
     for manager in [LOTS[0], LOTS[1], GLOBAL] {
         move_object_to_manager(9, manager);
-        assert_eq!([9, 8].map(object_manager_id), [manager; 2]);
+        assert_eq!(family.map(object_manager_id), [manager; 5]);
         let lot = if manager == GLOBAL { 0 } else { manager };
-        assert_eq!([9, 8].map(object_lot_id), [lot; 2]);
+        assert_eq!(family.map(object_lot_id), [lot; 5]);
         assert_eq!(object_manager_id(7), GLOBAL);
     }
 }
