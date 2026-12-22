@@ -135,6 +135,8 @@ pub(in crate::saved_native_reader) enum Refusal {
 /// Keep the catalog and attachment checks out of the per-facing loop.
 pub(in crate::saved_native_reader) struct PlacementSubject {
     owner: u64,
+    /// Everything attached to the subject, at any depth.
+    contents: Vec<u64>,
     pub(super) level: i32,
     pub(super) sim_outline: bool,
     own: Option<OwnAreas>,
@@ -183,6 +185,7 @@ impl PlacementSubject {
         };
         Ok(Self {
             owner,
+            contents: contents(reader, owner),
             level,
             sim_outline: subject.spatial.sim,
             own,
@@ -247,7 +250,8 @@ impl PlacementSubject {
         if !test.angle.is_finite() {
             return refuse("subject_angle", about);
         }
-        let ignore = |id| id == self.owner || test.ignored.contains(&id);
+        let ignore =
+            |id| id == self.owner || self.contents.contains(&id) || test.ignored.contains(&id);
         if let Some(own) = &self.own {
             return own.refusal(world.reader(), world, lot, test, level, ignore);
         }
@@ -544,6 +548,18 @@ fn own_area_subject(
         return fail(format!("area={:08X}", area.name));
     }
     Ok(())
+}
+
+/// Everything attached to an object, at any depth. No test of the object
+/// meets it, whatever its slot says.
+fn contents(reader: &Reader, owner: u64) -> Vec<u64> {
+    let mut found: Vec<u64> = reader.world.children(owner).map(|c| c.guid).collect();
+    let mut next = 0;
+    while let Some(&holder) = found.get(next) {
+        found.extend(reader.world.children(holder).map(|c| c.guid));
+        next += 1;
+    }
+    found
 }
 
 /// The original places an object in a slot of the subject on its own only

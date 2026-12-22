@@ -61,12 +61,12 @@ impl Pieces {
         })
     }
 
-    /// Whether a piece of storey `level` or of the one below, or any higher
-    /// one, lies over the point, eaves included.
+    /// Whether a piece of storey `level` or of the one below lies over the
+    /// point, eaves included.
     pub(crate) fn over(&self, point: [f32; 2], level: i32) -> bool {
         self.list
             .iter()
-            .any(|piece| piece.level >= level - 1 && piece.covers(point))
+            .any(|piece| (level - 1..=level).contains(&piece.level) && piece.covers(point))
     }
 
     /// The highest roof surface at the point between the storey below `level`

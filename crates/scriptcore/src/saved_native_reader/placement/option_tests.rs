@@ -734,6 +734,67 @@ fn a_roof_stops_a_model_that_reaches_through_it() {
     });
 }
 
+/// The grids of the lot with a floored storey three metres above the ground.
+fn upper_storey() -> Vec<(Tgi, Vec<u8>)> {
+    use oh_formats::lot::rooms;
+    let grid = |[width, depth]: [u32; 2], ground: &[u8], upper: &[u8]| {
+        let mut data = words(&[1, width, depth, 2]);
+        let cells = (width * depth) as usize;
+        data.extend(ground.repeat(cells));
+        data.extend(upper.repeat(cells));
+        data
+    };
+    let heights = grid([7, 5], &[0; 4], &3_f32.to_le_bytes());
+    let mut resources = vec![
+        (floors::height_grid_key(LOT), heights),
+        (floors::floor_mask_key(LOT), grid([6, 4], &[15], &[15])),
+        (
+            floors::deck_foundation_key(LOT),
+            grid([6, 4], &[0xff; 16], &[0xff; 16]),
+        ),
+    ];
+    let painted = [3, 0].repeat(4);
+    resources.push((
+        floors::floor_pattern_key(LOT),
+        grid([7, 5], &[0; 8], &painted),
+    ));
+    for kind in [0, 2, 3] {
+        resources.push((
+            rooms::definition_key(LOT, kind),
+            grid([6, 4], &[0; 8], &[0; 8]),
+        ));
+    }
+    let mut description = 69_u16.to_le_bytes().to_vec();
+    description.extend([0; 36]);
+    description.extend(FRAME.iter().flat_map(|v| v.to_le_bytes()));
+    description.extend(words(&[6, 4, 0, 1]));
+    description.extend([0; 63]);
+    let key = Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: LOT,
+    };
+    resources.push((key, description));
+    resources
+}
+
+/// A roof two storeys up leaves the storey between to stop the model.
+#[test]
+fn a_roof_above_the_next_storey_does_not_hide_that_storey() {
+    const UNDER: [f32; 3] = [3.5, 5., 1.5];
+    for (level, answer) in [(0, YES), (1, NO)] {
+        let mut scene = Scene::default();
+        scene.replaced = basement::roof(level, 1.);
+        scene.replaced.extend(upper_storey());
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let object = jig(JIG_MODEL);
+            // Above the lower roof, or below the upper one.
+            set_model_box(object, [[-0.2, 1.5, -0.2], [0.2, 3.2, 0.2]]);
+            assert_eq!(pose_answer(object, 0, UNDER), answer, "{level}");
+        });
+    }
+}
+
 /// Below ground the storey above is three metres up.
 #[test]
 fn the_ground_stops_a_model_taller_than_the_basement() {
@@ -811,6 +872,39 @@ fn an_object_in_a_slot_of_the_subject_is_tested_only_when_its_catalog_asks() {
             let child = model_request(catalog).object;
             assert_eq!(slot_links::attach_to_slot(child, jig, 45, 0, 0), 0);
             assert_eq!(pose_answer(jig, 0, FREE_SPOT), answer);
+        });
+    }
+}
+
+/// What the subject holds, at any depth, is no obstacle to it: here a Sim in
+/// its slot, and an object on a carried tray that would count by itself.
+#[test]
+fn the_contents_of_a_subject_never_stand_in_its_way() {
+    use crate::saved_native_reader::slot_links::attach_to_slot;
+    let mut marked = catalog_definition(0x1a, &[0; 6]);
+    let at = marked.len() - 40;
+    marked[at..at + 4].copy_from_slice(&0x800_0000_u32.to_le_bytes());
+    let scene = Scene {
+        replaced: vec![(JIG_MODEL, marked)],
+        ..Scene::default()
+    };
+    for (plate, held) in [(false, true), (true, true), (false, false), (true, false)] {
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let [subject, tray, other] = [Some(LOT); 3].map(slot_holder);
+            with_areas(subject, vec![area(7, 0.4, 3)]);
+            set_model_box(subject, [[f32::MAX; 3], [f32::MIN; 3]]);
+            human_sims();
+            let holder = if held { subject } else { other };
+            stand(holder, FREE_SPOT);
+            if plate {
+                assert_eq!(attach_to_slot(tray, holder, 45, 0, 0), 0);
+                let plate = neighbour(JIG_MODEL, 1);
+                assert_eq!(attach_to_slot(plate, tray, 45, 0, 0), 0);
+            } else {
+                hold(small_dog(), holder, false, [0., 0.4, 0.], None);
+            }
+            let answer = pose_answer(subject, 0, FREE_SPOT).0;
+            assert_eq!(answer, i8::from(held), "{plate} {held}");
         });
     }
 }
