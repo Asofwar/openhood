@@ -106,6 +106,8 @@ fn plan_once(package: Option<&Package>, slot: usize, handle: u32, request: Reque
         ask_batch(&mut calls, writes, handler);
     };
     let elapsed = started.elapsed();
+    // Following the route smooths the connections of its parts.
+    super::follow::lists::smooth(handle);
     let readers = lock();
     let reader = readers.active.as_ref().expect("mounted reader");
     let route = route_at(reader, slot);

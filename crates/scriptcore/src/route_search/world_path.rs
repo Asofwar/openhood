@@ -109,8 +109,6 @@ impl SavedSearchWorld<'_> {
     }
 
     fn protected_obstacle(&self, object: u64) -> Result<bool, Unsupported> {
-        // Lowercase FNV-1 instance of the StairsHelper catalog object.
-        const STAIRS_HELPER: u64 = 0x7825_E2DF_EB8F_6D0F;
         let key = self
             .objects
             .handle_for_guid(object)
@@ -119,7 +117,8 @@ impl SavedSearchWorld<'_> {
         if key.is_some_and(|key| {
             key.type_id == oh_formats::types::OBJD
                 && key.group == 0
-                && key.instance == STAIRS_HELPER
+                && key.instance != 0
+                && key.instance == crate::resources::guid_by_name(Some("StairsHelper"))
         }) {
             return Ok(true);
         }

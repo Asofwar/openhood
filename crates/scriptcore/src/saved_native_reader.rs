@@ -1111,6 +1111,7 @@ impl SavedNativeReader {
         reader.animation_rigs = animation_rigs;
         reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.look_bindings.get_mut().clear();
+        slot_links::follow_saved_bones(reader);
         Ok(())
     }
 
@@ -2191,6 +2192,8 @@ pub(super) fn attach_effect_to_slot(
     Ok(attached)
 }
 
+/// The static pose of the owner: the original composes slots with the
+/// Transform, not with an animated joint above it.
 #[cfg(native_stubs)]
 pub(super) fn object_slot_pose(
     guid: u64,
@@ -2202,7 +2205,7 @@ pub(super) fn object_slot_pose(
     let world = &readers.active.as_ref()?.world;
     let object = world.get(world.handle_for_guid(guid)?)?;
     object.transform?;
-    Some((object.slot_resource, world.world_pose(guid)))
+    Some((object.slot_resource, world.transform_pose(guid)))
 }
 
 #[cfg(native_stubs)]
@@ -3302,32 +3305,74 @@ fn manager_for_position(
     if position == DETACHED_POSITION {
         return (global != 0).then_some(global);
     }
+    let lot = lot_among(&routing?.lots, position).ok()?;
+    lot.or((global != 0).then_some(global))
+}
+
+/// What the routing rectangle of a lot tells about the lot's own frame.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FrameSide {
+    Inside,
+    Outside,
+    /// Only the frame can tell. The rectangle has an opinion on a border and
+    /// none when it is stored without its margin.
+    Open(Option<bool>),
+}
+
+/// Compares a point in lot coordinates with a stored routing rectangle, which
+/// carries half a tile of margin around whole tiles. Four lots of Isla
+/// Paradiso are stored without it, so the rectangle says nothing about them.
+#[cfg(native_stubs)]
+fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> FrameSide {
+    let (width, depth) = (max_x - 0.5, max_z - 0.5);
+    if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+        return FrameSide::Open(None);
+    }
+    let sides = [x, width - x, z, depth - z];
+    let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
+    if inside.abs() < LOT_EDGE {
+        FrameSide::Open(Some(inside >= 0.))
+    } else if inside > 0. {
+        FrameSide::Inside
+    } else {
+        FrameSide::Outside
+    }
+}
+
+/// The lot whose own frame holds X and Z, as TS3W picks it; the height takes
+/// no part. The order of TS3W's lot list is not established, so a point that
+/// two frames hold stays undecided. The error names the check that failed.
+#[cfg(native_stubs)]
+fn lot_among(
+    lots: &[oh_formats::lot_routing::LotPlacement],
+    position: [f32; 3],
+) -> Result<Option<u64>, String> {
     let [x, _, z] = position;
     let mut selected = None;
-    for lot in &routing?.lots {
-        if !lot.contains_world_xz([x, 0.0, z]) {
-            continue;
-        }
-        let [min_x, min_z, max_x, max_z] = lot.local_bounds();
-        let (width, depth) = (max_x - 0.5, max_z - 0.5);
-        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
-            return None;
-        }
-        let [local_x, _, local_z] = lot.world_to_local([x, 0.0, z]);
-        let sides = [local_x, width - local_x, local_z, depth - local_z];
-        let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
-        let package = (inside.abs() < LOT_EDGE).then(crate::save_resource_scope::active_package);
-        let holds = match package.transpose().ok()?.flatten() {
-            Some(package) => {
-                crate::save_handles::lot_frame_holds(&package, lot.id(), position).ok()?
+    for lot in lots {
+        let id = lot.id();
+        let holds = match frame_side(lot.local_bounds(), lot.world_to_local([x, 0.0, z])) {
+            FrameSide::Inside => true,
+            FrameSide::Outside => false,
+            FrameSide::Open(guess) => {
+                let package = crate::save_resource_scope::active_package();
+                match package.map_err(|_| "save_scope".to_owned())? {
+                    Some(package) => crate::save_handles::lot_frame_holds(&package, id, position)
+                        .map_err(|error| {
+                        format!("lot_frame lot={id:016X} error=\"{error:#}\"")
+                    })?,
+                    None => guess.ok_or_else(|| format!("lot_bounds lot={id:016X}"))?,
+                }
             }
-            None => inside >= 0.,
         };
-        if holds && selected.replace(lot.id()).is_some() {
-            return None;
+        if holds {
+            if let Some(first) = selected.replace(id) {
+                return Err(format!("two_lots lots={first:016X},{id:016X}"));
+            }
         }
     }
-    selected.or((global != 0).then_some(global))
+    Ok(selected)
 }
 
 /// `World_IsPosInsideGreenhouseImpl` tests a circle on the lot under the point
@@ -3672,11 +3717,7 @@ type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
 /// The lot `World_GetLotLocationImpl` reports for a world position, or the
 /// name of the check that could not decide it. `Ok(None)` is a point on no lot.
 ///
-/// TS3W takes the first lot whose own frame holds X and Z; the height takes
-/// no part. The routing placement, padded by half a tile, only preselects
-/// the lots to test, because its matrix rounds differently at the border.
-/// The order of TS3W's lot list is not established, so a point two frames
-/// hold stays undecided.
+/// Without a mounted save there is no lot either.
 #[cfg(native_stubs)]
 fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> {
     let [x, _, z] = position;
@@ -3688,45 +3729,13 @@ fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> 
     else {
         return Ok(None);
     };
-    let candidates = {
+    let lot = {
         let readers = READERS.lock().map_err(|_| "reader_lock".to_owned())?;
         let reader = readers.active.as_ref().ok_or("no_reader")?;
         let routing = reader.routing.as_ref().ok_or("no_routing")?;
-        frame_candidates(routing.lots.iter().map(|lot| {
-            let near = lot.contains_world_xz([x, 0.0, z]);
-            (lot.id(), lot.local_bounds(), near)
-        }))?
+        lot_among(&routing.lots, position)?
     };
-    let mut selected = None;
-    for id in candidates {
-        let holds = crate::save_handles::lot_frame_holds(&package, id, position)
-            .map_err(|error| format!("lot_frame lot={id:016X} error=\"{error:#}\""))?;
-        if holds {
-            if let Some(first) = selected.replace(id) {
-                return Err(format!("two_lots lots={first:016X},{id:016X}"));
-            }
-        }
-    }
-    Ok(selected.map(|lot| (package, lot)))
-}
-
-/// The lots whose padded routing rectangle is near the point, from each
-/// lot's id, routing bounds and nearness. The preselection is sound only
-/// while every rectangle carries the half-tile margin around whole tiles,
-/// so any other rectangle refuses the query, whichever lot it belongs to.
-#[cfg(native_stubs)]
-fn frame_candidates(lots: impl Iterator<Item = (u64, [f32; 4], bool)>) -> Result<Vec<u64>, String> {
-    let mut near_lots = Vec::new();
-    for (id, [min_x, min_z, max_x, max_z], near) in lots {
-        let (width, depth) = (max_x - 0.5, max_z - 0.5);
-        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
-            return Err(format!("lot_bounds lot={id:016X}"));
-        }
-        if near {
-            near_lots.push(id);
-        }
-    }
-    Ok(near_lots)
+    Ok(lot.map(|lot| (package, lot)))
 }
 
 /// `World_GetRoomIdAtPosImpl` finds the lot as `World_GetLotLocationImpl`
@@ -7162,6 +7171,10 @@ fn range_query_candidates(
     radius: f32,
     kind: QueryKind,
 ) -> Option<QueryCandidates> {
+    let entry = match kind {
+        QueryKind::Collect => "Query_GetObjectsInRange",
+        QueryKind::Count => "Query_CountObjectsInRange",
+    };
     if radius < 0.0 {
         return None;
     }
@@ -7174,10 +7187,6 @@ fn range_query_candidates(
         || center.into_iter().any(f32::is_nan)
         || (infinite && !(radius * radius).is_finite())
     {
-        let entry = match kind {
-            QueryKind::Collect => "Query_GetObjectsInRange",
-            QueryKind::Count => "Query_CountObjectsInRange",
-        };
         // How the index walks such a query circle is not known yet.
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
             eprintln!(
@@ -7195,7 +7204,9 @@ fn range_query_candidates(
                 let mut reference = candidates.clone();
                 range_candidates_reference(reader, center, radius, &mut reference);
                 range_candidates_cached(reader, center, radius, candidates);
-                check_cached("range query", candidates, reference);
+                check_cached(candidates, reference, || {
+                    format!("{entry} center={center:?} radius={radius}")
+                });
             }
         }
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
@@ -7339,18 +7350,42 @@ fn query_cache_mode() -> QueryCacheMode {
 }
 
 /// Keeps the reference answer when the cached one differs, and says so.
+/// `call` names the query and its place.
 #[cfg(native_stubs)]
-fn check_cached(what: &str, cached: &mut QueryCandidates, reference: QueryCandidates) {
-    if cached.confirmed != reference.confirmed || cached.uncertain != reference.uncertain {
-        eprintln!(
-            "query cache mismatch in {what}: cached {} confirmed / {} uncertain, reference {} / {}",
-            cached.confirmed.len(),
-            cached.uncertain.len(),
-            reference.confirmed.len(),
-            reference.uncertain.len(),
-        );
+fn check_cached(
+    cached: &mut QueryCandidates,
+    reference: QueryCandidates,
+    call: impl FnOnce() -> String,
+) {
+    if let Some(difference) = cache_difference(cached, &reference) {
+        eprintln!("query cache mismatch in {}: {difference}", call());
         *cached = reference;
     }
+}
+
+/// The first object that differs between two answers, and their sizes.
+#[cfg(native_stubs)]
+fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Option<String> {
+    let lists = [
+        ("confirmed", &cached.confirmed, &reference.confirmed),
+        ("uncertain", &cached.uncertain, &reference.uncertain),
+    ];
+    let (list, at, [kept, fresh]) = lists.into_iter().find_map(|(name, kept, fresh)| {
+        (0..kept.len().max(fresh.len()))
+            .map(|at| (name, at, [kept.get(at), fresh.get(at)]))
+            .find(|(_, _, [kept, fresh])| kept != fresh)
+    })?;
+    let object =
+        |guid: Option<&u64>| guid.map_or_else(|| "none".to_owned(), |guid| format!("{guid:016X}"));
+    Some(format!(
+        "first={list}[{at}] cached={} reference={}, cached {} confirmed / {} uncertain, reference {} / {}",
+        object(kept),
+        object(fresh),
+        cached.confirmed.len(),
+        cached.uncertain.len(),
+        reference.confirmed.len(),
+        reference.uncertain.len(),
+    ))
 }
 
 /// Derived query data of the active reader, valid for one pair of world

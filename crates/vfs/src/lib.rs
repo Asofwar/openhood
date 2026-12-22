@@ -32,7 +32,9 @@ pub struct Source {
 }
 
 impl Source {
-    /// Creates a source. Higher priorities override lower priorities.
+    /// Creates a source. Higher priorities override lower priorities; among
+    /// equal ones the source given first wins, as the package the game
+    /// mounted first does.
     pub fn new(path: impl Into<PathBuf>, priority: i32) -> Self {
         let path = path.into();
         let label = path.display().to_string();
@@ -272,6 +274,13 @@ impl Vfs {
             "resource is not in this VFS"
         );
         self.read_indexed(resource)
+    }
+
+    /// Whether the winning package only marks the resource as removed, as the
+    /// patches do. The key stays in the index and hides the older copies, but
+    /// [`Self::read`] fails.
+    pub fn is_removed(&self, resource: &ResourceRef) -> Result<bool> {
+        Ok(!self.locate(resource)?.2.has_stream())
     }
 
     /// The resource to read later, apart from this VFS. It shares the open
@@ -523,14 +532,13 @@ fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usiz
             assign(&mut owners, path, source.priority, source_id);
         }
     }
+    // The last file wins.
     let mut ordered: Vec<_> = owners.into_iter().collect();
-    ordered.sort_unstable_by(|(path_a, rule_a), (path_b, rule_b)| {
-        rule_a.cmp(rule_b).then_with(|| path_a.cmp(path_b))
-    });
+    ordered.sort_by_cached_key(|(path, rule)| (*rule, Reverse(mount_order(path))));
 
     let mut package_counts = BTreeMap::new();
     let mut files = Vec::with_capacity(ordered.len());
-    for (path, (priority, source_id)) in ordered {
+    for (path, (priority, Reverse(source_id))) in ordered {
         *package_counts
             .entry(sources[source_id].label.clone())
             .or_default() += 1;
@@ -546,14 +554,22 @@ fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usiz
 }
 
 fn assign(
-    owners: &mut HashMap<PathBuf, (i32, usize)>,
+    owners: &mut HashMap<PathBuf, (i32, Reverse<usize>)>,
     path: PathBuf,
     priority: i32,
     source_id: usize,
 ) {
-    let rule = (priority, source_id);
+    let rule = (priority, Reverse(source_id));
     let owner = owners.entry(path).or_insert(rule);
     *owner = (*owner).max(rule);
+}
+
+/// The order in which a wildcard of the game's configuration meets the
+/// packages: that of an NTFS directory, by name without regard to case.
+fn mount_order(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
+        .collect()
 }
 
 fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
@@ -570,6 +586,9 @@ fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
             paths.push(item.into_path());
         }
     }
+    // The order decides which of two equal files wins, and not every file
+    // system lists a directory by name.
+    paths.sort_by_cached_key(|path| mount_order(path));
     Ok(paths)
 }
 

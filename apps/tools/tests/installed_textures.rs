@@ -57,6 +57,9 @@ fn installed_cas_part_texture_payloads_decode() -> Result<()> {
     let vfs = Vfs::new(install.sources().to_vec())?;
     let mut keys = BTreeSet::new();
     for resource in vfs.iter_type(types::CASP) {
+        if vfs.is_removed(&resource)? {
+            continue;
+        }
         let bytes = vfs.read(&resource)?;
         let part = casp::parse(&bytes).with_context(|| format!("CASP {}", resource.tgi()))?;
         for link in part.links {
@@ -167,7 +170,8 @@ fn installed_packages_probe_rle_texture_candidates() -> anyhow::Result<()> {
     let mut candidates = BTreeMap::new();
     for source in install.sources() {
         let package = Package::open(source.path())?;
-        for entry in package.entries() {
+        // An entry without a stream only hides an older resource.
+        for entry in package.entries().iter().filter(|entry| entry.has_stream()) {
             let bytes = package.read(entry)?;
             inspected += 1;
             let kind = entry.tgi.type_id;

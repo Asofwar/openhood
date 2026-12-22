@@ -564,6 +564,25 @@ fn an_object_in_a_slot_on_the_lot_closes_the_cells_around_its_holder() {
     });
 }
 
+/// The original builds the shape at the static place of the object. A joint
+/// that shows it elsewhere closes no cells there.
+#[test]
+fn an_object_on_a_joint_closes_the_cells_of_its_static_place() {
+    with_floor(|package| {
+        let holder = options::slot_holder(None);
+        set_object_position(holder, THERE);
+        let object = created(vec![area(6, 0)]);
+        let shown = std::array::from_fn(|axis| HERE[axis] - THERE[axis]);
+        options::hold(object, holder, false, shown, Some([0.; 3]));
+        for shown in [false, true] {
+            let mut readers = READERS.lock().unwrap();
+            footprints::set_registered(readers.active.as_mut().unwrap(), object, shown);
+        }
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(free(package, THERE), Ok(false));
+    });
+}
+
 /// An area that a script enables on an object saved without one makes the
 /// object an obstacle, as in the original, which builds the shape anew at
 /// every registration.

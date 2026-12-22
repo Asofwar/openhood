@@ -71,10 +71,11 @@ fn resolve(sources: &BTreeMap<u32, Source>) -> BTreeMap<u64, (i32, String)> {
             let Some(entries) = bytes.ok().and_then(|data| names_in(&data, &wanted)) else {
                 return;
             };
-            for (instance, text) in entries {
+            // The winner comes last among equals; a table names a key once.
+            for (instance, text) in entries.into_iter().rev() {
                 if result
                     .get(&instance)
-                    .map_or(true, |(old, _)| *old < priority)
+                    .map_or(true, |(old, _)| *old <= priority)
                 {
                     result.insert(instance, (priority, text));
                 }

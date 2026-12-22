@@ -680,6 +680,10 @@ fn move_to(x: f32) {
 }
 
 fn move_to_height(x: f32, y: f32) {
+    move_object_to(17, x, y);
+}
+
+fn move_object_to(guid: u64, x: f32, y: f32) {
     let rows: [[f32; 4]; 4] = [
         [1., 0., 0., 0.],
         [0., 1., 0., 0.],
@@ -690,7 +694,7 @@ fn move_to_height(x: f32, y: f32) {
     for (at, value) in rows.into_iter().flatten().enumerate() {
         bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
-    motion::set_object_transform(17, bytes);
+    motion::set_object_transform(guid, bytes);
 }
 
 /// Pretends the owner's Location is on lot `lot`, where its shape cannot follow.
@@ -1274,6 +1278,83 @@ fn a_transform_takes_the_location_along_and_keeps_the_manager() -> anyhow::Resul
     motion::set_object_rotation(17, 1.);
     assert_eq!(place(60.25, 0.), (99, 0, home, vec![]));
     assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The point on the shared border of two lots belongs to both frames. TS3W
+/// takes the lot that its list names first, and that order is not known: the
+/// object keeps its place, and the refusal names the check.
+#[test]
+fn a_transform_onto_the_shared_border_of_two_lots_keeps_the_place() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 32.)])?;
+    let mounted = mount_shape_owner_with(0, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [32., 40.])?;
+    }
+    let refused = || mounted.unsupported_calls().map(Vec::from_iter);
+    for (x, lot, refusals) in [
+        (31., 5, 0),
+        (31.999, 5, 0),
+        (32., 5, 1),
+        (32.001, 99, 1),
+        (32., 99, 2),
+    ] {
+        move_to(x);
+        let placed = READERS.lock().unwrap().active.as_ref().unwrap().locations[&17].lot;
+        assert_eq!(placed, lot, "{x}");
+        let expected = [("OnObjectLotUpdate_Lot", refusals)];
+        let expected = if refusals == 0 { &[] } else { &expected[..] };
+        assert_eq!(refused()?, expected, "{x}");
+    }
+    Ok(())
+}
+
+/// A chair in the slot of a table follows it to another lot, floor or the
+/// street, whichever call moves the table.
+#[test]
+fn an_object_in_a_slot_copies_every_new_place_of_its_holder() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let _mounted = mount_owner_on_a_stage_at(0.)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+    }
+    let places = || {
+        let readers = READERS.lock().unwrap();
+        let locations = &readers.active.as_ref().unwrap().locations;
+        let place = |guid| {
+            let placed: Option<&SavedPlacedLocation> = locations.get(&guid);
+            placed.map(|placed| (placed.lot, placed.level))
+        };
+        [place(STAGE), place(17)]
+    };
+    for (x, y, place) in [
+        (30.5, 0., (5, 0)),
+        (30.5, 3.1, (5, 1)),
+        (60.5, 0., (99, 0)),
+        (50., 0., (0, i32::MAX)),
+        (30.5, 0., (5, 0)),
+    ] {
+        move_object_to(STAGE, x, y);
+        assert_eq!(places(), [Some(place); 2], "transform {x} {y}");
+        set_object_position(STAGE, [40., 0., 40.5]);
+        assert_eq!(places(), [Some((0, i32::MAX)); 2], "position");
+        set_object_position(STAGE, [x, y, 40.5]);
+        assert_eq!(places(), [Some(place); 2], "position {x} {y}");
+    }
     Ok(())
 }
 

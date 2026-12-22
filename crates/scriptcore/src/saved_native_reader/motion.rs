@@ -170,7 +170,7 @@ pub(super) fn shape_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPo
         .filter(|&(id, _)| {
             routing.has_owner(id) || routing.owner_removed(id) || builds_shape(reader, id)
         })
-        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?)))
+        .filter_map(|(id, _)| Some((id, reader.world.transform_pose(id)?)))
         .collect()
 }
 
@@ -186,7 +186,7 @@ pub(super) fn remember_shape_poses(reader: &mut Reader, guid: u64) {
         if !reader.shape_poses.contains_key(&id)
             && (routing.has_lot_shape(id) || routing.blockers.exterior_info(id).is_some())
         {
-            if let Some(pose) = reader.world.world_pose(id) {
+            if let Some(pose) = reader.world.transform_pose(id) {
                 reader.shape_poses.insert(id, ShapePose::at(pose));
             }
         }
@@ -400,7 +400,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         super::footprints::load_saved(reader, guid);
     }
     let on_carrier = super::footprints::on_carrier(reader, guid);
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let (lot, level) = standing_place(reader, guid);
     let Some(routing) = reader
         .routing
@@ -543,7 +543,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
 /// does after every change of it, where its saved shapes do not tell them.
 #[cfg(native_stubs)]
 fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i32>) {
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let built = match (after, lot, level) {
         (None, ..) => Err("no_pose"),
         (_, None | Some(0), _) => Err("no_lot"),
@@ -609,7 +609,7 @@ pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option
     match reader.locations.get(&root) {
         Some(placed) => (Some(placed.lot), Some(placed.level)),
         None => {
-            let position = reader.world.world_pose(root).map(|pose| pose.position);
+            let position = reader.world.transform_pose(root).map(|pose| pose.position);
             let group = position.and_then(|position| {
                 manager_for_position(
                     global,
@@ -674,7 +674,7 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     }
     footprints::load_saved(reader, guid);
     footprints::load_created(reader, guid);
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let (lot, level) = standing_place(reader, guid);
     // The original registers a footprint without a level on level 0.
     let level = level.map(|level| if level == i32::MAX { 0 } else { level });
@@ -920,7 +920,7 @@ pub(super) fn lag_bases(reader: &Reader, guid: u64) -> Vec<(u64, [f32; 3])> {
     }
     subtree_insertions(reader, guid)
         .into_iter()
-        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?.position)))
+        .filter_map(|(id, _)| Some((id, reader.world.transform_pose(id)?.position)))
         .collect()
 }
 
@@ -936,7 +936,7 @@ pub(super) fn trace_footprint_lag(reader: &mut Reader, bases: Vec<(u64, [f32; 3]
         {
             continue;
         }
-        let Some(pose) = reader.world.world_pose(id) else {
+        let Some(pose) = reader.world.transform_pose(id) else {
             continue;
         };
         let registered = reader.shape_poses.get(&id).map(|p| p.registered.position);
@@ -1070,7 +1070,7 @@ pub(super) fn set_position(
     let changed = current.position != requested;
     let dynamic = reader.dynamic.contains_key(&guid);
     let before = subtree_insertions(reader, guid);
-    let pose = reader.world.world_pose(guid);
+    let pose = reader.world.transform_pose(guid);
     let bases = child_bases(reader, guid);
     let mut updates = Vec::new();
 
@@ -1146,6 +1146,9 @@ pub(super) fn set_position(
     let root_changed = updates.first().is_some_and(|p| p.guid == guid);
     for update in updates {
         update.apply(reader);
+    }
+    if root_changed {
+        place_children(reader, guid);
     }
     if moved && !root_changed {
         pose_changed(reader, guid, pose, false);
@@ -1268,12 +1271,14 @@ fn place_at(
 /// as TS3W does whenever its pose is set. Its manager stays: a book from an
 /// inventory that a Sim puts down still belongs to the global one. Only
 /// `Objects_SetPosition` changes that. The error names the check that could
-/// not decide the place, which then stays the old one.
+/// not decide the place, which then stays the old one: the name it is counted
+/// under and the detail for the trace.
 #[cfg(native_stubs)]
 pub(super) fn relocate(
     reader: &mut Reader,
     guid: u64,
-) -> Result<Option<SavedPlacedLocation>, String> {
+) -> Result<Option<SavedPlacedLocation>, (&'static str, String)> {
+    let failed = |entry, check: &str| (entry, check.to_owned());
     let handle = reader.world.handle_for_guid(guid);
     let Some(object) = handle.and_then(|handle| reader.world.get(handle)) else {
         return Ok(None);
@@ -1282,15 +1287,42 @@ pub(super) fn relocate(
         return Ok(None);
     };
     let (group, sim) = (object.group, object.spatial.sim);
-    let position = object.world_position().ok_or("no_pose")?;
+    let position = object.world_position();
+    let position = position.ok_or_else(|| failed("OnObjectLotUpdate_Pose", "no_pose"))?;
     let global = reader.global_object_group;
     let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
-    let lot = manager_for_position(global, lots, routing, 0, position).ok_or("lot")?;
-    let (location, placed) = place_at(reader, guid, location, lot, position, sim)
-        .ok_or_else(|| format!("floor lot={lot:016X}"))?;
+    let lot = manager_for_position(global, lots, routing, 0, position)
+        .ok_or_else(|| failed("OnObjectLotUpdate_Lot", "lot"))?;
+    let (location, placed) =
+        place_at(reader, guid, location, lot, position, sim).ok_or_else(|| {
+            let check = format!("floor lot={lot:016X}");
+            ("OnObjectLotUpdate_Floor", check)
+        })?;
     let set = reader.world.set_placement(guid, group, location);
-    set.ok_or("location")?;
+    set.ok_or_else(|| failed("OnObjectLotUpdate_Location", "location"))?;
     Ok(placed)
+}
+
+/// Everything attached to a moved object copies its place, a parent before
+/// its children.
+#[cfg(native_stubs)]
+fn place_children(reader: &mut Reader, root: u64) {
+    let mut pending = vec![root];
+    while let Some(owner) = pending.pop() {
+        let children = reader.world.children(owner);
+        let children: Vec<_> = children.map(|child| child.guid).collect();
+        for guid in children {
+            let placed = {
+                let handle = reader.world.handle_for_guid(guid);
+                let object = handle.and_then(|handle| reader.world.get(handle));
+                object.and_then(|object| reader.location_fields(object, object.location?))
+            };
+            if let Some(placed) = placed {
+                reader.locations.insert(guid, placed);
+            }
+            pending.push(guid);
+        }
+    }
 }
 
 /// Walls or floors of a lot changed under its objects. None of them moved, but
@@ -1326,7 +1358,7 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
         updates.push(Placement {
             guid,
             handle,
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             group: object.group,
             location,
             placed: Some(SavedPlacedLocation {
@@ -1339,8 +1371,9 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
     }
     updates.sort_unstable_by_key(|update| update.guid);
     for update in updates {
-        let bases = child_bases(reader, update.guid);
+        let (bases, guid) = (child_bases(reader, update.guid), update.guid);
         update.apply(reader);
+        place_children(reader, guid);
         register_again(reader, bases);
     }
     // The original registers every object that stands on a rebuilt lot again,
@@ -1408,7 +1441,7 @@ fn collect_children(
         updates.push(Placement {
             guid,
             handle,
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             group: manager,
             location,
             placed,

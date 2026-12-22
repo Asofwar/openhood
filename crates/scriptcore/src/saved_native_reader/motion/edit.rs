@@ -125,7 +125,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     let before = subtree_insertions(reader, guid);
     let bases = super::child_bases(reader, guid);
     let world = &mut reader.world;
-    let pose = world.world_pose(guid);
+    let pose = world.transform_pose(guid);
     if changed {
         world.write_edit_pose(guid, local)?
     }
@@ -158,10 +158,12 @@ fn update_location(reader: &mut Reader, guid: u64) {
         Ok(None) => {
             reader.locations.remove(&guid);
         }
-        Err(check) => {
-            crate::saved_native_reader::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
+        Err((entry, check)) => {
+            crate::saved_native_reader::refuse_place_in(reader, entry, guid, &check);
+            return;
         }
     }
+    super::place_children(reader, guid);
 }
 
 fn levelled(pose: NativeTransform) -> Option<NativeTransform> {

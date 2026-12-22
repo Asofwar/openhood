@@ -104,7 +104,7 @@ fn skin_tint(vfs: &Vfs, material: &Complate) -> Option<FaceLayer> {
 fn image(vfs: &Vfs, material: &Complate, name: &str) -> Option<Tgi> {
     material
         .texture(name)
-        .filter(|key| key.type_id == types::DDS && vfs.get(key).is_some())
+        .filter(|key| key.type_id == types::DDS && vfs.find(key).is_some())
 }
 
 fn opacity(material: &Complate) -> Option<f32> {
@@ -162,7 +162,7 @@ fn eye_paint(vfs: &Vfs, material: &Complate) -> Result<Option<EyePaint>> {
             let Some(pattern) = material.patterns.get("Pattern A") else {
                 return Ok(None);
             };
-            let Some(template) = pattern.template.and_then(|key| vfs.get(&key)) else {
+            let Some(template) = pattern.template.and_then(|key| vfs.find(&key)) else {
                 return Ok(None);
             };
             let Some(paint) = parse_pattern_paint(&vfs.read(&template)?, pattern)?
