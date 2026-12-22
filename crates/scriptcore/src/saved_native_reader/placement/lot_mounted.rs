@@ -466,7 +466,7 @@ impl Placement {
                     Some(roofs) => Ok(roofs),
                     none => read().map(|roofs| none.insert(roofs)),
                 }
-                .and_then(|roofs| roofs.covers(package, centre, level, true))
+                .map(|roofs| roofs.covers(package, centre, level, true))
                 .map_err(|_| Unsupported);
                 if Step::LotRoof.named(covered, about)? {
                     continue;

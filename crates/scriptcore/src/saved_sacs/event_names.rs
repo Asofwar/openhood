@@ -18,6 +18,12 @@ pub(crate) struct EventNames {
 }
 
 impl EventNames {
+    /// Whether the graph has this role and it had an object by then.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub fn is_assigned(&self, role: u32) -> bool {
+        self.assigned.contains(&role)
+    }
+
     /// The roles of a clip by its names. A name that is not here is the name
     /// of a role itself. The table of the graph comes before the parameters
     /// and has the clip by its key or else by the name of its `source` file.

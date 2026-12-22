@@ -395,6 +395,64 @@ fn request() -> mounted::Request {
     }
 }
 
+/// Only the changed object and what hangs from it get new range records, and
+/// every answer is that of records built afresh.
+#[test]
+fn range_records_follow_each_change_of_an_object() {
+    use crate::saved_native_reader::{
+        destroy_saved, detach_from_parent, motion::set_object_rotation,
+        query_speed::assert_range_follows, range_query_candidates, set_object_hidden,
+        set_object_position, tool_edit, QueryKind, Reader,
+    };
+    with_lot(|_| {
+        let edit = |change: &dyn Fn(&mut Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        edit(&|reader| {
+            reader.pending_adds_started = true;
+            reader.lot_ids.insert(LOT);
+        });
+        assert!(range_query_candidates([0.; 3], 5., QueryKind::Collect).is_some());
+        assert_range_follows("untouched", true);
+        set_object_position(9, [9., 5., 6.]);
+        assert_range_follows("moved", true);
+        set_object_rotation(9, 0.75);
+        assert_range_follows("turned", true);
+        assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
+        assert_range_follows("attached", true);
+        set_object_position(9, [11., 5., 6.]);
+        assert_range_follows("moved with an attached object", true);
+        set_object_hidden(9, u32::MAX);
+        assert_range_follows("hidden with an attached object", true);
+        set_object_hidden(9, 0);
+        assert_range_follows("shown", true);
+        edit(&|reader| reader.world.invalidate_resting_attachment_bones(9));
+        assert_range_follows("another rig", true);
+        assert_eq!(detach_from_parent(8), 1);
+        assert_range_follows("detached", true);
+        edit(&|reader| {
+            let key = Tgi {
+                type_id: types::VPXY,
+                group: 0,
+                instance: 0,
+            };
+            reader.world.set_model_source(8, key, Some(key));
+        });
+        assert_range_follows("another model", true);
+        edit(&|reader| reader.world.advance_material_blends(0.1));
+        assert_range_follows("drawing only", true);
+        let suspended = tool_edit::suspend(8);
+        assert_range_follows("taken out by an edit", true);
+        tool_edit::restore_suspended(suspended);
+        assert_range_follows("undone", true);
+        // A change that names no object, such as an edit of a lot.
+        edit(&|reader| reader.query_revision += 1);
+        assert_range_follows("unnamed", false);
+        assert!(destroy_saved(8).unwrap().is_some());
+        assert_range_follows("destroyed", true);
+    });
+}
+
 fn with_lot(run: impl FnOnce(&Package)) {
     with_lot_frame([0., 5., 0., 0.], run);
 }

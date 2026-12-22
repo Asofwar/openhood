@@ -94,7 +94,7 @@ impl NativeObjects {
             return false;
         }
         visual.visibility.0 ^= HIGHLIGHT;
-        self.bump_revision();
+        self.touch(guid);
         true
     }
 
@@ -107,7 +107,7 @@ impl NativeObjects {
             let flags = &mut appearance.visual.as_mut()?.visibility.0;
             *flags = (*flags & !SCULPTURE) | if enabled { SCULPTURE } else { 0 };
         }
-        self.bump_revision();
+        self.touch(owner);
         Some(())
     }
 
@@ -140,7 +140,7 @@ impl NativeObjects {
             .and_then(|h| self.entity_for_handle(h));
         let sent = entity.is_some_and(|entity| self.send_visibility(entity, shown));
         if sent {
-            self.bump_revision();
+            self.touch(guid);
         }
         sent
     }
@@ -211,7 +211,7 @@ impl NativeObjects {
             }
         }
         if changed {
-            self.bump_revision();
+            self.touch(guid);
         }
         changed
     }

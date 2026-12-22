@@ -112,9 +112,11 @@ fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
     let permissions = reader.u64()?;
     let waypoint = reader.u32()?;
     let waypoint_position = [reader.f32()?, reader.f32()?];
-    if version >= 10 {
-        reader.skip(4)?; // +0x6C
-    }
+    let door = if version >= 10 {
+        Some(reader.u32()?).filter(|&door| door != u32::MAX)
+    } else {
+        None
+    };
     let count = reader.count()?;
     if count > reader.bytes.len().saturating_sub(reader.at) / 56 {
         return None;
@@ -149,6 +151,7 @@ fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
         waypoint_position,
         sides,
         flags: flags as u8,
+        door,
         permissions,
         variants,
     })
