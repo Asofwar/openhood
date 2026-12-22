@@ -253,25 +253,26 @@ fn catalog_shape(object: &oh_world::native_objects::NativeObjectState) -> (i8, u
     })
 }
 
-/// What the shape of a created object at `pose` is built from. `None` when
-/// none of its areas takes part in routing, and an error when the original's
-/// shape is not established.
-pub(super) fn first_shape(
+/// What the shapes of a created object at `pose` are built from, one for each
+/// floor with an area that takes part in routing. An error when the
+/// original's shape is not established.
+pub(super) fn first_shapes(
     reader: &super::Reader,
     guid: u64,
     pose: NativeWorldPose,
     lot: u64,
     level: i32,
-) -> Result<Option<crate::saved_world_routing::FirstShape>, &'static str> {
+) -> Result<Vec<crate::saved_world_routing::FirstShape>, &'static str> {
     let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
         return Err("no_footprint");
     };
-    let level_offset = match state.shape_levels() {
-        (levels, false) if levels.is_empty() => return Ok(None),
-        (levels, false) if levels.len() == 1 => levels[0],
-        (_, false) => return Err("several_shapes"),
+    let levels = match state.shape_levels() {
+        (levels, false) => levels,
         (_, true) => return Err("slot_areas"),
     };
+    if levels.is_empty() {
+        return Ok(Vec::new());
+    }
     let object = reader
         .world
         .handle_for_guid(guid)
@@ -312,21 +313,22 @@ pub(super) fn first_shape(
         let top = top + raised;
         options |= u8::from(top <= 1.54) << 1 | u8::from(top <= 1.9) << 2;
     }
-    let on = level.wrapping_add(i32::from(level_offset));
-    if on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0) {
-        options |= 8;
-    }
     let copies = frames(reader, guid);
-    let outlines = state.shape_outlines(false, level_offset).map(|areas| {
-        let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
-        copied.map(|points| to_world(pose, &points)).collect()
-    });
-    Ok(Some(crate::saved_world_routing::FirstShape {
-        outlines,
-        level_offset,
-        selector,
-        options,
-    }))
+    let shape = |level_offset| {
+        let on = level.wrapping_add(i32::from(level_offset));
+        let marked = on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0);
+        let outlines = state.shape_outlines(false, level_offset).map(|areas| {
+            let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
+            copied.map(|points| to_world(pose, &points)).collect()
+        });
+        crate::saved_world_routing::FirstShape {
+            outlines,
+            level_offset,
+            selector,
+            options: options | u8::from(marked) << 3,
+        }
+    };
+    Ok(levels.into_iter().map(shape).collect())
 }
 
 fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {

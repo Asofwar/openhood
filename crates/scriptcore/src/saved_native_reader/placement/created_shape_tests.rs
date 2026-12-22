@@ -12,7 +12,7 @@ use crate::{
 };
 use oh_formats::{
     footprint::{Area, Footprint},
-    lot_routing::GeometryData,
+    lot_routing::{GeometryData, ObjectShape},
 };
 
 const AREA: u32 = 0xB2;
@@ -264,6 +264,37 @@ fn the_first_shape_has_the_structure_of_the_saved_ones() {
     });
 }
 
+/// The original builds one shape for each floor with a routing area.
+#[test]
+fn an_object_over_several_floors_has_a_shape_on_each() {
+    with_floor(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.add_floor(LOT, 1);
+        }
+        let object = created(vec![area(6, 0), area(6, 1), area(0xE, 1), area(2, 2)]);
+        set_object_position(object, HERE);
+        let settled = settled(object).unwrap();
+        assert_eq!((settled.lot, settled.level), (LOT, 0));
+        let shapes = settled.geometry.object_shapes().map(|shape| {
+            let contours = shape.groups.iter().map(|g| g.contours.len());
+            let on = (shape.flags >> 16) as u8;
+            (shape.index, shape.level_offset, on, contours.collect())
+        });
+        let expected = [(1, 0, 0, vec![1, 0, 0]), (3, 1, 1, vec![1, 1, 0])];
+        assert_eq!(shapes.collect::<Vec<_>>(), expected);
+        assert_eq!(settled.geometry.proxies(1), Some(&[2][..]));
+        assert_eq!(settled.geometry.proxies(3), Some(&[][..]));
+        let entries = settled.entries.iter();
+        let mut entries = entries
+            .map(|(floor, e)| (*floor, e.geometry_id))
+            .collect::<Vec<_>>();
+        entries.dedup();
+        assert_eq!(entries, [(0, 1), (0, 2), (1, 3)]);
+    });
+}
+
 /// The original marks what ends low enough above the floor of its level.
 #[test]
 fn the_options_tell_how_high_above_the_floor_the_object_ends() {
@@ -292,7 +323,7 @@ fn an_object_without_an_enabled_routing_area_has_no_shape() {
 #[test]
 fn a_shape_that_is_not_established_is_unknown_only_around_its_object() {
     with_floor(|package| {
-        // The original builds one shape for each of these floors.
+        // The lot has no routing data for the second floor.
         let object = created(vec![area(6, 0), area(6, 1)]);
         set_object_position(object, HERE);
         assert_eq!(settled(object), None);
@@ -354,8 +385,8 @@ fn a_created_loose_vehicle_leaves_its_shape_where_it_was_registered() {
     });
 }
 
-/// The floor under a shape that is refused for a floor the lot lacks, or for
-/// several floors, stays known.
+/// The floor under a shape that is refused for a floor the lot lacks stays
+/// known, unless the object has an area there as well.
 #[test]
 fn a_refused_shape_is_unknown_only_on_its_own_floors() {
     with_floor(|package| {
@@ -421,7 +452,7 @@ fn a_deleted_lot_takes_shapes_and_refusals_along() {
 }
 
 /// Builds the shape of every saved object the way a created one gets its own
-/// and compares it with the one shape that the original saved.
+/// and compares it with what the original saved, one shape for each floor.
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
 fn the_first_shape_is_the_one_that_the_original_saved() {
@@ -458,55 +489,66 @@ fn the_first_shape_is_the_one_that_the_original_saved() {
             let pose = reader.world.world_pose(guid).unwrap();
             let (lot, level) = standing_place(reader, guid);
             let (lot, level) = (lot.unwrap(), level.unwrap());
-            let first = match footprints::first_shape(reader, guid, pose, lot, level) {
-                Ok(Some(first)) => first,
-                Ok(None) => {
+            let built = match footprints::first_shapes(reader, guid, pose, lot, level) {
+                Ok(built) if built.is_empty() => {
                     tally.entry("no area").or_default().push(guid);
                     continue;
                 }
+                Ok(built) => built,
                 Err(cause) => {
                     tally.entry(cause).or_default().push(guid);
                     continue;
                 }
             };
-            let [(placement, shape)] = &shapes[..] else {
-                panic!("{} shapes of {guid:x}", shapes.len());
-            };
-            // A plant has each of its contours twice in the save.
-            let outlines = first
-                .outlines
+            let mut floors = shapes
                 .iter()
-                .zip(&shape.groups)
-                .all(|(built, saved)| {
-                    let local = built.iter().map(|contour| {
-                        let local = contour.iter().map(|&[x, z]| {
-                            let [x, _, z] = placement.world_to_local([x, 0., z]);
-                            [x, z]
+                .map(|(_, s)| s.level_offset)
+                .collect::<Vec<_>>();
+            floors.sort_unstable();
+            if !built.iter().map(|b| b.level_offset).eq(floors) {
+                tally.entry("floors").or_default().push(guid);
+                continue;
+            }
+            let mut differs = built.into_iter().filter_map(|first| {
+                let on = |(_, s): &&(_, ObjectShape)| s.level_offset == first.level_offset;
+                let (placement, shape) = shapes.iter().find(on).unwrap();
+                // A plant has each of its contours twice in the save.
+                let outlines = first
+                    .outlines
+                    .iter()
+                    .zip(&shape.groups)
+                    .all(|(built, saved)| {
+                        let local = built.iter().map(|contour| {
+                            let local = contour.iter().map(|&[x, z]| {
+                                let [x, _, z] = placement.world_to_local([x, 0., z]);
+                                [x, z]
+                            });
+                            local.collect::<Vec<_>>()
                         });
-                        local.collect::<Vec<_>>()
-                    });
-                    let local = local.collect::<Vec<_>>();
-                    local
-                        .iter()
-                        .all(|a| saved.contours.iter().any(|b| near(a, b)))
-                        && saved
-                            .contours
+                        let local = local.collect::<Vec<_>>();
+                        local
                             .iter()
-                            .all(|b| local.iter().any(|a| near(a, b)))
-                });
-            let what = if !outlines {
-                "outlines"
-            } else if first.options != shape.options {
-                "options"
-            } else if first.selector != shape.selector() {
-                "selector"
-            } else if first.level_offset != shape.level_offset || lot != shape.lot {
-                "place"
-            } else if shape.clearance != 0. {
-                "clearance"
-            } else {
-                "same"
-            };
+                            .all(|a| saved.contours.iter().any(|b| near(a, b)))
+                            && saved
+                                .contours
+                                .iter()
+                                .all(|b| local.iter().any(|a| near(a, b)))
+                    });
+                if !outlines {
+                    Some("outlines")
+                } else if first.options != shape.options {
+                    Some("options")
+                } else if first.selector != shape.selector() {
+                    Some("selector")
+                } else if lot != shape.lot {
+                    Some("place")
+                } else if shape.clearance != 0. {
+                    Some("clearance")
+                } else {
+                    None
+                }
+            });
+            let what = differs.next().unwrap_or("same");
             tally.entry(what).or_default().push(guid);
         }
         for (what, owners) in tally.iter().filter(|(&what, _)| what != "same") {
@@ -522,8 +564,7 @@ fn the_first_shape_is_the_one_that_the_original_saved() {
                 ("no area", 1),
                 ("options", 10),
                 ("outlines", 5),
-                ("same", 7545),
-                ("several_shapes", 7)
+                ("same", 7552),
             ]
         );
     });
