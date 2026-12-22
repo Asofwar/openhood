@@ -155,6 +155,108 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
 
 /// The owner's shape and placement are on `level`; `others` stand beside it
 /// on the same level.
+/// Loads a footprint for the owner whose areas have these flags and floor
+/// offsets. Area `n` is named `n + 1`; the first one makes the saved shape.
+fn load_areas(areas: &[(u32, i8)]) -> anyhow::Result<()> {
+    use crate::footprints::{FootprintState, SavedFootprint};
+    use oh_formats::footprint::{Area, Footprint};
+
+    let resource = Footprint {
+        version: 6,
+        areas: (0_u8..)
+            .zip(areas)
+            .map(|(n, &(flags, level_offset))| {
+                let [x, far] = [0.2, 1.2].map(|x| x + f32::from(n) * 1.5);
+                Area {
+                    name: u32::from(n) + 1,
+                    priority: 0,
+                    flags,
+                    points: vec![[x, -0.2], [far, -0.2], [far, 0.8], [x, 0.8]],
+                    intersection: 0,
+                    surface_type: 0,
+                    extra_mask: None,
+                    surface_attributes: 0,
+                    level_offset,
+                    height: None,
+                    bounds: [x, -0.2, far, 0.8],
+                }
+            })
+            .collect(),
+        slots: Vec::new(),
+    };
+    let saved = SavedFootprint {
+        registered: true,
+        angle: None,
+        resources: [None; 2],
+        states: [areas.iter().map(|area| area.0).collect(), Vec::new()],
+    };
+    let state = FootprintState::new(saved, [Some(&resource), None]).context("footprint state")?;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader
+        .footprints
+        .insert(17, footprints::ObjectFootprint::Loaded(state));
+    Ok(())
+}
+
+/// The saved flags of a chair at a table enable an area that its saved shape
+/// lacks. The shape it does have still tells where the areas are.
+#[test]
+fn a_saved_shape_without_one_of_the_enabled_areas_can_be_rebuilt() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    load_areas(&[(0x7, 0), (0x7, 0), (0x2, 0)])?;
+    footprints::enable(17, 2, false);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    footprints::enable(17, 1, false);
+    assert!(shape_outline().is_empty());
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    // A shape that none of the areas makes says nothing about them.
+    footprints::enable(17, 2, true);
+    load_areas(&[(0x2, 1), (0x6, 0)])?;
+    footprints::enable(17, 2, false);
+    assert!(is_stale());
+    Ok(())
+}
+
+/// A shape is for one floor and has no areas for the others.
+#[test]
+fn an_area_of_another_floor_does_not_belong_to_the_shape() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    load_areas(&[(0x6, 0), (0x6, 1)])?;
+    footprints::enable(17, 2, false);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    footprints::enable(17, 1, false);
+    assert!(shape_outline().is_empty());
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    Ok(())
+}
+
+/// Areas with this flag make the second group of the shape. OpenHood does
+/// not rebuild that group, so a change of it refuses.
+#[test]
+fn an_area_of_the_second_group_stays_out_of_the_first() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    load_areas(&[(0x6, 0), (0xe, 0), (0x2, 0)])?;
+    footprints::enable(17, 3, true);
+    assert_eq!(shape_outline().len(), 2);
+    footprints::enable(17, 2, false);
+    assert!(is_stale());
+    footprints::enable(17, 2, true);
+    assert_eq!(shape_outline().len(), 2);
+    Ok(())
+}
+
 fn mount_shape_owner_with(
     level: i32,
     others: impl IntoIterator<Item = NativeObjectState>,

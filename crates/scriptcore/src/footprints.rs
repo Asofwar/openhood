@@ -24,6 +24,10 @@ pub(crate) struct SavedFootprint {
 /// `AREA_ENABLED` set.
 pub(crate) const AREA_ROUTING: u32 = 0x2;
 
+/// Moves an enabled area to the second group of the owner's shape.
+#[cfg(native_stubs)]
+const AREA_SECOND_GROUP: u32 = 0x8;
+
 /// Placement properties of a single object-local outline.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AreaShape {
@@ -255,6 +259,38 @@ impl FootprintState {
             .zip(states)
             .filter(|(_, &state)| state & ROUTING == ROUTING)
             .map(|(shape, _)| shape.points.as_slice())
+    }
+
+    /// The outlines of all areas for the floor `level`, enabled or not.
+    #[cfg(native_stubs)]
+    pub(crate) fn floor_outlines(&self, level: i8) -> Vec<&[[f32; 2]]> {
+        let shapes = self.lists[0].shapes.iter();
+        shapes
+            .filter(|shape| shape.level == level)
+            .map(|shape| shape.points.as_slice())
+            .collect()
+    }
+
+    /// The outlines that the original puts in the first two groups of the
+    /// owner's shape for the floor `level` above the object.
+    #[cfg(native_stubs)]
+    pub(crate) fn shape_outlines(&self, saved: bool, level: i8) -> [Vec<&[[f32; 2]]>; 2] {
+        const FIRST: u32 = AREA_ROUTING | AREA_ENABLED;
+        const SECOND: u32 = AREA_SECOND_GROUP | AREA_ENABLED;
+        let list = &self.lists[0];
+        let states = if saved { &self.saved[0] } else { &list.states };
+        let areas = || {
+            list.shapes
+                .iter()
+                .zip(states)
+                .filter(|(s, _)| s.level == level)
+        };
+        let first = areas().filter(|(_, &flags)| flags & (FIRST | AREA_SECOND_GROUP) == FIRST);
+        let second = areas().filter(|(_, &flags)| flags & SECOND == SECOND);
+        [
+            first.map(|(shape, _)| shape.points.as_slice()).collect(),
+            second.map(|(shape, _)| shape.points.as_slice()).collect(),
+        ]
     }
 
     /// Only the primary placement list supplies hashes. Keep first occurrence

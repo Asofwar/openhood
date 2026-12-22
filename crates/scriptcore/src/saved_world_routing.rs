@@ -401,6 +401,13 @@ impl SavedWorldRouting {
         self.lots.iter().find(|lot| lot.id() == id)
     }
 
+    /// The floor above the owner that its only shape is for.
+    #[cfg(native_stubs)]
+    pub(crate) fn shape_level(&self, owner: u64) -> i8 {
+        self.only_shape(owner)
+            .map_or(0, |(_, shape)| shape.level_offset)
+    }
+
     /// The largest padding a registered shape of the owner may get.
     #[cfg(native_stubs)]
     pub(crate) fn largest_padding(&self, owner: u64) -> Option<f32> {
@@ -433,18 +440,19 @@ impl SavedWorldRouting {
 
     /// Replaces the first-group outline of the owner's only object shape.
     ///
-    /// `saved` and `current` are world XZ outlines built from the saved and
-    /// the current footprint flags. The replacement is accepted only when the
-    /// saved outlines reproduce the cached group; otherwise the owner's saved
-    /// shapes stay unusable until its flags return to the saved ones.
+    /// `areas` are the world XZ outlines of its areas at the saved pose and
+    /// `current` those of the enabled ones where it stands. The replacement is
+    /// accepted only when areas make up the cached group; otherwise the
+    /// owner's saved shapes stay unusable until its flags return to the saved
+    /// ones.
     #[track_caller]
     pub(crate) fn replace_owner_outline(
         &mut self,
         owner: u64,
-        saved: &[Vec<[f32; 2]>],
+        areas: &[Vec<[f32; 2]>],
         current: &[Vec<[f32; 2]>],
     ) -> bool {
-        let replaced = self.rebuilt_outline(owner, saved, current);
+        let replaced = self.rebuilt_outline(owner, areas, current);
         self.mark_shapes_stale(owner);
         let Some((key, outline)) = replaced else {
             return false;
@@ -559,7 +567,7 @@ impl SavedWorldRouting {
     fn rebuilt_outline(
         &self,
         owner: u64,
-        saved: &[Vec<[f32; 2]>],
+        areas: &[Vec<[f32; 2]>],
         current: &[Vec<[f32; 2]>],
     ) -> Option<((u64, u32), Outline)> {
         let (lot_id, shape) = self.only_shape(owner).ok()?;
@@ -579,8 +587,7 @@ impl SavedWorldRouting {
                 .collect()
         };
         let group = shape.groups.first().filter(|group| group.cached)?;
-        same_outlines(&group.contours, &local(saved))
-            .then(|| ((lot_id, shape.index), local(current)))
+        built_from(&group.contours, &local(areas)).then(|| ((lot_id, shape.index), local(current)))
     }
 
     /// The owner's registered type-4 shapes put it on another level, or disagree.
@@ -1027,23 +1034,26 @@ fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Res
     anyhow::bail!("missing routing resource {key}")
 }
 
-/// Each saved contour has a rebuilt outline with the same vertices in any order.
-fn same_outlines(saved: &[Vec<[f32; 2]>], rebuilt: &[Vec<[f32; 2]>]) -> bool {
+/// Each saved contour has an area of its own with the same vertices in any
+/// order.
+///
+/// The flags do not tell which areas a saved shape has: in the P01 save a few
+/// shapes lack an enabled area or have a disabled one.
+fn built_from(saved: &[Vec<[f32; 2]>], areas: &[Vec<[f32; 2]>]) -> bool {
     let close = |a: &[f32; 2], b: &[f32; 2]| {
         (a[0] - b[0]).abs() <= OUTLINE_TOLERANCE && (a[1] - b[1]).abs() <= OUTLINE_TOLERANCE
     };
     let matches = |a: &[[f32; 2]], b: &[[f32; 2]]| {
         a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| close(p, q)))
     };
-    let mut unused: Vec<_> = rebuilt.iter().collect();
-    saved.len() == rebuilt.len()
-        && saved.iter().all(|contour| {
-            unused
-                .iter()
-                .position(|outline| matches(contour, outline))
-                .map(|index| unused.swap_remove(index))
-                .is_some()
-        })
+    let mut unused: Vec<_> = areas.iter().collect();
+    saved.iter().all(|contour| {
+        unused
+            .iter()
+            .position(|outline| matches(contour, outline))
+            .map(|index| unused.swap_remove(index))
+            .is_some()
+    })
 }
 
 /// Finds the first portal owned by `index << 16 | 0x1205`, the identifier built
@@ -1077,7 +1087,7 @@ fn add_new_portal(
 
 #[cfg(test)]
 mod tests {
-    use super::same_outlines;
+    use super::built_from;
 
     #[test]
     fn only_a_change_moves_a_tracked_revision() {
@@ -1108,20 +1118,24 @@ mod tests {
         let square = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let rotated = vec![[1.004, 1.0], [0.0, 0.996], [0.0, 0.0], [1.0, 0.0]];
         let other = vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]];
-        assert!(!same_outlines(
+        assert!(built_from(
             &[square.clone(), other.clone()],
             &[other.clone(), rotated]
         ));
-        assert!(same_outlines(
+        assert!(built_from(
             std::slice::from_ref(&square),
             &[square.clone(), other.clone()]
         ));
-        assert!(!same_outlines(
+        assert!(!built_from(
+            &[square.clone(), other.clone()],
+            std::slice::from_ref(&square)
+        ));
+        assert!(!built_from(
             &[square.clone(), square.clone()],
             &[square.clone(), other]
         ));
         let shifted = vec![[0.05, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        assert!(!same_outlines(&[square], &[shifted]));
-        assert!(same_outlines(&[], &[]));
+        assert!(!built_from(&[square], &[shifted]));
+        assert!(built_from(&[], &[]));
     }
 }

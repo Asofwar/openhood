@@ -505,9 +505,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
     // The outline is rebuilt on its saved lot and level, and carried from there.
     let uncarried = routing.is_uncarried(guid) || routing.settled().contains_key(&guid);
     let upright = super::motion::upright;
-    let world = |pose: &NativeWorldPose, saved: bool| -> Vec<Vec<[f32; 2]>> {
-        state
-            .routing_outlines(saved)
+    let level = routing.shape_level(guid);
+    let world = |pose: &NativeWorldPose, outlines: Vec<&[[f32; 2]]>| -> Vec<Vec<[f32; 2]>> {
+        outlines
             .into_iter()
             .map(|outline| {
                 outline
@@ -520,7 +520,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
             })
             .collect()
     };
-    // The saved flags reproduce the cached group only at the saved pose.
+    // The areas reproduce the cached group only at the saved pose.
     let mut shape_pose = context.shape_pose;
     let saved_pose = shape_pose.as_ref().map(|p| p.saved).or(context.pose);
     if state.matches_saved() && saved_pose == context.pose {
@@ -534,10 +534,17 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
+    // Only the first group can be rebuilt.
+    let [first, second] = state.shape_outlines(false, level);
+    if second != state.shape_outlines(true, level)[1] {
+        routing.mark_shapes_stale(guid);
+        return;
+    }
     match (saved_pose.filter(upright), context.pose.filter(upright)) {
         (Some(saved), Some(pose)) => {
-            let current = world(&pose, false);
-            if routing.replace_owner_outline(guid, &world(&saved, true), &current) {
+            let current = world(&pose, first);
+            let areas = world(&saved, state.floor_outlines(level));
+            if routing.replace_owner_outline(guid, &areas, &current) {
                 if let Some(shape_pose) = shape_pose.as_mut() {
                     shape_pose.registered = pose;
                     shape_pose.base = pose;
