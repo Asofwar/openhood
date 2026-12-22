@@ -28,7 +28,9 @@ use crate::{
     save_stream_bridge,
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
-    saved_native_reader::{SavedNativeReader, SavedPlacedLocation, RUNNING_LOCATION},
+    saved_native_reader::{
+        clear_lot_place, SavedNativeReader, SavedPlacedLocation, RUNNING_LOCATION,
+    },
     saved_world_objects::{self, deferred_scripts, resource_substitutions, SavedWorldObjects},
     saved_world_routing::SavedWorldRouting,
     scene_ray::{roofs::Roof as RoofPiece, WallBox},
@@ -2428,7 +2430,7 @@ fn saved_lot_at_position(
     footprints: &HashMap<u64, SavedLotFootprint>,
     position: [f32; 3],
     local: [f32; 2],
-) -> Option<(u64, SavedLotFootprint)> {
+) -> Option<(u64, SavedLotFootprint, [f32; 2])> {
     let mut matches = footprints.iter().filter_map(|(&id, &lot)| {
         let [x, z] = lot.local_position(position);
         let [width, depth] = lot.dimensions.map(|size| size as f32);
@@ -2443,8 +2445,41 @@ fn saved_lot_at_position(
         return None;
     }
     let [width, depth] = lot.dimensions.map(|size| size as f32);
-    let [x, z] = local;
-    (x > 0.0 && z > 0.0 && x < width && z < depth).then_some((id, lot))
+    let [x, z] = candidate;
+    (x > 0.0 && z > 0.0 && x < width && z < depth).then_some((id, lot, candidate))
+}
+
+/// Empties the Location of every object of the global manager that stands on
+/// no lot, as the loader of TS3W does. Older versions of OpenHood saved a Sim
+/// or a car on the street with its world coordinates and floor 0.
+fn clear_street_places(
+    objects: &mut [NativeObjectState],
+    global_group: u64,
+    footprints: &HashMap<u64, SavedLotFootprint>,
+) {
+    for object in objects {
+        let Some(transform) = object.transform.filter(|t| t.parent.is_none()) else {
+            continue;
+        };
+        let Some(location) = object.location.as_mut() else {
+            continue;
+        };
+        if object.group != global_group
+            || location.flags & 0x80 != 0
+            || location.level == i32::MAX
+            || !transform.position.iter().all(|value| value.is_finite())
+        {
+            continue;
+        }
+        let on_lot = footprints.values().any(|lot| {
+            let [x, z] = lot.local_position(transform.position);
+            let [width, depth] = lot.dimensions.map(|size| size as f32);
+            (0.0..=width).contains(&x) && (0.0..=depth).contains(&z)
+        });
+        if !on_lot {
+            clear_lot_place(location);
+        }
+    }
 }
 
 fn saved_placed_locations(
@@ -2500,7 +2535,7 @@ fn saved_placed_locations(
                 }
                 saved_local
             };
-            let (lot_id, lot) = saved_lot_at_position(footprints, position, local)?;
+            let (lot_id, lot, point) = saved_lot_at_position(footprints, position, local)?;
             if ordinary {
                 if lot_id != root.group {
                     return None;
@@ -2526,7 +2561,7 @@ fn saved_placed_locations(
                         .entry(lot_id)
                         .or_insert_with(|| saved_room_bytes(package, lot_id))
                         .as_deref()
-                        .and_then(|bytes| lot.room(bytes, local, location.level)),
+                        .and_then(|bytes| lot.room(bytes, point, location.level)),
                 },
             ))
         })
@@ -2758,6 +2793,9 @@ pub(crate) fn stage_native_world(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    if lot_footprints.len() == saved_lots.len() {
+        clear_street_places(&mut objects, global_object_group, &lot_footprints);
+    }
     let settled = SavedWorldRouting::settle_stairs(slot.active_world(), &mut objects);
     if settled != 0 {
         let _ = writeln!(
@@ -5460,8 +5498,16 @@ mod tests {
         let mut registered = flagged.clone();
         registered.guid = 13;
         registered.location.as_mut().unwrap().flags = 0x99;
+        // The saved point and the Transform lie on two sides of a cell edge.
+        let mut edge = states[0].clone();
+        edge.guid = 14;
+        edge.transform.as_mut().unwrap().position[0] = 1.001;
+        edge.location.as_mut().unwrap().x = 0.999;
+        let edge_rooms = [0.999, 1.001].map(|x| lot.room(&bytes, [x, 0.25], 0));
+        assert_ne!(edge_rooms[0], edge_rooms[1]);
         let world = NativeObjects::from_saved(states.into_iter().chain([
             book,
+            edge,
             running,
             registered,
             attached,
@@ -5481,7 +5527,8 @@ mod tests {
                 [5, 6].contains(&guid) && id == lot_id && local == [1.75, 0.25] && level == 0
             },
         );
-        assert_eq!(locations.len(), 9);
+        assert_eq!(locations.len(), 10);
+        assert_eq!(locations[&14].room, edge_rooms[1]);
         for guid in [1, 2, 4, 5, 8, 9, 11, 12, 13] {
             let location = &locations[&guid];
             assert_eq!(
@@ -5490,6 +5537,71 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_street_place_of_an_older_save_is_emptied() {
+        let lot = SavedLotFootprint {
+            frame: NativeGroupFrame::default(),
+            dimensions: [10, 10],
+            level_range: [0, 1],
+        };
+        let object = |guid, group, x: f32, flags| NativeObjectState {
+            guid,
+            group,
+            group_origin: [0.0; 3],
+            group_heading: 0.0,
+            destination_frame: None,
+            spatial: NativeSpatialComponents::default(),
+            sacs: false,
+            audio: false,
+            lighting_dimmer: None,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: Some(NativeTransform {
+                position: [x, 0.0, 5.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent: None,
+            }),
+            location: Some(NativeLocation {
+                flags,
+                x,
+                z: 5.0,
+                level: 0,
+            }),
+        };
+        let mut rider = object(5, 90, 50.0, 0);
+        rider.transform.as_mut().unwrap().parent = Some(NativeParent {
+            guid: 1,
+            slot_hash: 0,
+            flags: [0, 0],
+        });
+        // A car on the street, a Sim on the lot, an object of the lot itself,
+        // a kept placement and a rider, whose place follows the car.
+        let mut objects = [
+            object(1, 90, 50.0, 0x19),
+            object(2, 90, 5.0, 0),
+            object(3, 42, 50.0, 0),
+            object(4, 90, 50.0, 0x80),
+            rider,
+        ];
+        let before = objects.clone();
+        super::clear_street_places(&mut objects, 90, &HashMap::from([(42, lot)]));
+        assert_eq!(
+            objects[0].location,
+            Some(NativeLocation {
+                flags: 0x19,
+                x: 0.0,
+                z: 0.0,
+                level: i32::MAX,
+            })
+        );
+        for index in 1..5 {
+            assert_eq!(objects[index].location, before[index].location);
+        }
     }
 
     #[test]
@@ -5507,12 +5619,12 @@ mod tests {
         assert!((local[0] - 2.0).abs() < 0.0001 && (local[1] - 3.0).abs() < 0.0001);
         let mut lots = HashMap::from([(42, lot)]);
         assert_eq!(
-            saved_lot_at_position(&lots, position, local).map(|(id, _)| id),
+            saved_lot_at_position(&lots, position, local).map(|(id, ..)| id),
             Some(42)
         );
         let rounded = local.map(|v| f32::from_bits(v.to_bits() + 2));
         assert_eq!(
-            saved_lot_at_position(&lots, position, rounded).map(|(id, _)| id),
+            saved_lot_at_position(&lots, position, rounded).map(|(id, ..)| id),
             Some(42)
         );
         assert!(saved_lot_at_position(&lots, position, [3.0, 2.0]).is_none());
