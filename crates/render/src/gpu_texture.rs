@@ -97,7 +97,11 @@ pub(crate) fn upload_levels(
             bytes,
             TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(size[0] * 4),
+                bytes_per_row: Some(match data.layout {
+                    PixelLayout::Bc1 => size[0].div_ceil(4) * 8,
+                    PixelLayout::Bc3 => size[0].div_ceil(4) * 16,
+                    PixelLayout::Rgba8 => size[0] * 4,
+                }),
                 rows_per_image: None,
             },
             extent(*size),

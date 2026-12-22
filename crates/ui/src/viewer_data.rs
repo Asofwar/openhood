@@ -326,7 +326,27 @@ fn load_dds_cube(
     Ok((PreparedCube { faces }, byte_count))
 }
 
+/// Reads all visible levels of a model for a view of that model alone. Fails for a
+/// plant without a picture, since only a lot draws grown plants.
 pub(crate) fn load_geometry(
+    vfs: &Vfs,
+    catalog: &Catalog<'_>,
+    key: Tgi,
+) -> Result<(Tgi, String, Vec<ColorLod>)> {
+    let (model, name, mut lods) = load_placed_geometry(vfs, catalog, key)?;
+    lods.retain(|lod| {
+        let plant = lod.vertical_billboard.as_ref();
+        plant.is_none_or(|plant| !plant.frames.is_empty())
+    });
+    ensure!(
+        !lods.is_empty(),
+        "SpeedTree model {model} has no baked vertical billboard"
+    );
+    Ok((model, name, lods))
+}
+
+/// [`load_geometry`] that also returns plants without a picture.
+pub(crate) fn load_placed_geometry(
     vfs: &Vfs,
     catalog: &Catalog<'_>,
     key: Tgi,

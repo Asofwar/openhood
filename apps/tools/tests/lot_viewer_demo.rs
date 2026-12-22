@@ -544,11 +544,14 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         println!("{issue}");
     }
     assert_eq!(status.drawn, 93, "{:?}", status.issues);
-    assert!(status
-        .issues
-        .iter()
-        .any(|issue| issue.contains("SpeedTree model")
-            && issue.contains("no baked vertical billboard")));
+    assert!(
+        !status
+            .issues
+            .iter()
+            .any(|issue| issue.contains("SpeedTree model")),
+        "{:?}",
+        status.issues
+    );
     println!("{} objects with authored diffuse", status.authored_diffuse);
     assert_eq!(status.authored_diffuse, 50, "{:?}", status.issues);
     assert_eq!(texture_issues, 0, "{:?}", status.issues);
