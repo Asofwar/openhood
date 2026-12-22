@@ -132,16 +132,7 @@ pub(super) fn catalog_index() -> Option<&'static Vfs> {
 fn installed_name_guids() -> Option<&'static NameGuidLookup> {
     let resources = XML_RESOURCES.get()?;
     // Enabling the lookup has mounted the packages of the player.
-    let packages = player_vfs().ok()?;
-    Some(resources.name_guids.get_or_init(|| {
-        NameGuidLookup::read(packages).unwrap_or_else(|error| {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot prepare catalog name lookup: {error:#}"
-            );
-            NameGuidLookup::default()
-        })
-    }))
+    NameGuidLookup::cached(&resources.name_guids, player_vfs().ok()?)
 }
 
 pub(crate) fn guid_by_name(name: Option<&str>) -> u64 {

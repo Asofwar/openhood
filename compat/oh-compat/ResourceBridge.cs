@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Xml;
 
@@ -33,6 +34,26 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to parse an installed XML resource: " + error.GetType().FullName);
         }
 
+        /// The encoding of the XML declaration, unless the bytes contradict it.
+        private static Encoding DeclaredEncoding(byte[] bytes)
+        {
+            string start = Encoding.ASCII.GetString(bytes, 0, Math.Min(bytes.Length, 200));
+            Match name = Regex.Match(start, "^<\\?xml[^>]*\\sencoding\\s*=\\s*['\"]([^'\"]+)");
+            try
+            {
+                Encoding declared = name.Success ? Encoding.GetEncoding(name.Groups[1].Value) : Encoding.UTF8;
+                return declared.GetString(bytes, 0, Math.Min(bytes.Length, 5)) == "<?xml" ? declared : Encoding.UTF8;
+            }
+            catch (ArgumentException)
+            {
+                return Encoding.UTF8;
+            }
+            catch (NotSupportedException)
+            {
+                return Encoding.UTF8;
+            }
+        }
+
         private static IntPtr Parse(IntPtr data, UIntPtr length, IntPtr source)
         {
             try
@@ -60,7 +81,7 @@ namespace OpenHood.Compat
                 {
                     // The settings refuse every document type, also a correct one.
                     string text;
-                    using (var reader = new StreamReader(new MemoryStream(bytes, false), Encoding.UTF8, true))
+                    using (var reader = new StreamReader(new MemoryStream(bytes, false), DeclaredEncoding(bytes), true))
                         text = reader.ReadToEnd();
                     var partial = new DamagedXml(text);
                     document = partial.Read();

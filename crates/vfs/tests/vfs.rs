@@ -779,6 +779,7 @@ fn a_bad_line_of_the_mod_config_leaves_out_the_mods_and_not_the_game() {
         ("Priority 0x1F4", "Mods/Packages/a"),
         ("Priority -99999999999", "game"),
         ("Priority abc", "game"),
+        ("Priority 500 ; my mods", "game"),
         ("Priority", "game"),
         ("Priority 500\nPackedFile \"Packages/a.package", "game"),
         (

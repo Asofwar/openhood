@@ -292,7 +292,10 @@ fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
         }
         let args = args.trim();
         if directive.eq_ignore_ascii_case("priority") {
-            priority = leading_number(args).with_context(|| {
+            // The game takes exactly one word here.
+            let mut words = args.split_whitespace();
+            let number = words.next().filter(|_| words.next().is_none());
+            priority = number.and_then(leading_number).with_context(|| {
                 format!("invalid priority at {}:{}", path.display(), line_index + 1)
             })?;
         }

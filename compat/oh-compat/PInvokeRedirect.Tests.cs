@@ -508,6 +508,10 @@ internal static class PInvokeRedirectTests
             Require(document != null && document.OuterXml == sample[1],
                 "damaged XML " + sample[0] + " gives " + (document == null ? "no document" : document.OuterXml));
         }
+        byte[] latin = Encoding.GetEncoding("iso-8859-1").GetBytes(
+            "<?xml version='1.0' encoding='iso-8859-1'?><!DOCTYPE a><a>\u00e9</a>");
+        var accented = marshaler.MarshalNativeToManaged(ParseXml(parse, latin)) as XmlDocument;
+        Require(accented != null && accented.InnerText == "\u00e9", "a document type keeps the declared encoding");
         var levels = new StringBuilder();
         while (levels.Length < 2000000)
             levels.Append("<a>");

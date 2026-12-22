@@ -480,7 +480,8 @@ impl Vfs {
     /// Visits every mounted copy of a resource type, including shadowed keys.
     ///
     /// The visitor receives the source priority, the exact key and bytes or a
-    /// resource read error. An unopened package is held only during its visit.
+    /// resource read error. An unopened package is held only during its visit,
+    /// and one of the player that no longer opens is left out.
     pub fn visit_physical_type(
         &self,
         type_id: u32,
@@ -491,7 +492,10 @@ impl Vfs {
             let package = if let Some(package) = file.package.get() {
                 package
             } else {
-                opened = file.open()?;
+                let Some(package) = kept(file.optional, &file.path, file.open())? else {
+                    continue;
+                };
+                opened = package;
                 &opened
             };
             for entry in package
@@ -600,11 +604,14 @@ fn assign(
 }
 
 /// The order in which a wildcard of the game's configuration meets the
-/// packages: that of an NTFS directory, by name without regard to case.
-fn mount_order(path: &Path) -> Vec<String> {
-    path.components()
+/// packages: that of an NTFS directory, by name without regard to case. The
+/// path itself decides where a file system tells the cases apart.
+fn mount_order(path: &Path) -> (Vec<String>, PathBuf) {
+    let names = path
+        .components()
         .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
-        .collect()
+        .collect();
+    (names, path.to_owned())
 }
 
 fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
@@ -673,7 +680,9 @@ fn kept<T>(optional: bool, path: &Path, value: Result<T>) -> Result<Option<T>> {
 }
 
 /// Leaves out the packages of the player that do not open. The mods stay
-/// open, as in the game; the engine writes to some of the other files.
+/// open, so that a copy chosen here can be read to the end of the session. The
+/// game opens a package on first use and closes a small one that is idle. The
+/// engine writes to some of the other files, so that these are closed again.
 fn open_optional(files: Vec<File>) -> Result<Vec<File>> {
     let opened: Vec<_> = files
         .par_iter()

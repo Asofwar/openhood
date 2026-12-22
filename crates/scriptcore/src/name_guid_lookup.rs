@@ -2,11 +2,33 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::sync::{Once, OnceLock};
 
 #[derive(Default)]
 pub(super) struct NameGuidLookup(HashMap<u64, u64>);
 
 impl NameGuidLookup {
+    /// The table of the session. After an error in a package of the game there
+    /// is none yet, and the next query reads again.
+    pub(super) fn cached<'a>(cell: &'a OnceLock<Self>, vfs: &oh_vfs::Vfs) -> Option<&'a Self> {
+        static NAMED: Once = Once::new();
+        if let Some(lookup) = cell.get() {
+            return Some(lookup);
+        }
+        match Self::read(vfs) {
+            Ok(lookup) => Some(cell.get_or_init(|| lookup)),
+            Err(error) => {
+                NAMED.call_once(|| {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "Cannot prepare catalog name lookup: {error:#}"
+                    );
+                });
+                None
+            }
+        }
+    }
+
     /// The game searches the tables package by package, from the highest
     /// priority down and among equals from the one mounted first. The first
     /// row with the name answers, also when it holds zero.
@@ -119,6 +141,50 @@ mod tests {
         assert_eq!(lookup.by_hash(5), 50);
         assert_eq!(lookup.by_hash(6), 0, "a row with zero answers too");
         assert_eq!(lookup.by_hash(7), 70, "the store has names of its own");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_locked_after_the_mount_costs_only_its_own_names() -> anyhow::Result<()> {
+        use oh_dbpf::{PackageWriter, Tgi};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir()?;
+        let table = |file: &str, hash: u64| -> anyhow::Result<_> {
+            let mut table = [1_u32.to_le_bytes(), 1_u32.to_le_bytes()].concat();
+            table.extend(hash.to_le_bytes());
+            table.extend((hash * 10).to_le_bytes());
+            let mut writer = PackageWriter::new();
+            let key = Tgi {
+                type_id: oh_formats::name_guid_map::TYPE_ID,
+                group: 0,
+                instance: hash,
+            };
+            writer.add(key, &table, false)?;
+            let path = root.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("a folder"))?;
+            std::fs::write(&path, writer.finish()?)?;
+            Ok(path)
+        };
+        let game = table("game/GameData/a.package", 1)?;
+        let store = table("user/DCCache/a.dbc", 2)?;
+        table("user/Library/a.package", 3)?;
+        let install = oh_vfs::GameInstall::discover(&root.path().join("game"))?
+            .with_user_content(&root.path().join("user"))?;
+        let index = root.path().join("index");
+        let vfs = oh_vfs::Vfs::with_cache(install.sources().to_vec(), &index)?;
+        let mut lock = std::fs::OpenOptions::new();
+        lock.read(true).write(true).share_mode(0);
+
+        let cell = OnceLock::new();
+        let held = lock.open(&game)?;
+        assert!(NameGuidLookup::cached(&cell, &vfs).is_none());
+        drop(held);
+
+        let _held = lock.open(&store)?;
+        let lookup = NameGuidLookup::cached(&cell, &vfs).expect("the names of the game");
+        assert_eq!([1, 2, 3].map(|hash| lookup.by_hash(hash)), [10, 0, 30]);
         Ok(())
     }
 }
