@@ -4043,6 +4043,15 @@ mod tests {
             crate::saved_native_reader::can_see_object(eye, sim, true),
             0
         );
+        // The scout-q stop at tick 12302: a walking Sim looks down at himself
+        // from inside a wall, with a run of 2.4e-6 along it. That is more
+        // than none, so the index does not meet the wall.
+        crate::saved_native_reader::set_object_position(target, [1503.1748, 11.729401, 1638.6322]);
+        let eye = [1503.1713, 13.420448, 1638.6375];
+        assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, target, true),
+            Ok(false)
+        );
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
         Ok(())
