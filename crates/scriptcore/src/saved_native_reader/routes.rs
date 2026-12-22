@@ -333,7 +333,8 @@ fn run_plan(
         if calls.pending().is_some() {
             return Err(Unsupported);
         }
-        attempt = Attempt::unavailable("plan.portal-lock");
+        attempt.outcome = Err(Unsupported);
+        attempt.stage = calls.refusal();
     }
     if let (Some(trace), Some(slot)) = (&reader.routes.trace, slot) {
         trace.record(slot, &attempt);

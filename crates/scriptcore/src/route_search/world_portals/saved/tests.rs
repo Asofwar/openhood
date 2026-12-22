@@ -380,6 +380,41 @@ fn the_trace_lists_each_closed_portal_and_cause_once() {
     );
 }
 
+/// A door's lock question comes just before its ends are classified, so the
+/// refusal of the classification must not be reported as one of the question.
+#[cfg(native_stubs)]
+#[test]
+fn an_unreadable_shape_at_a_door_is_named_instead_of_the_answered_lock_question() {
+    use crate::route_search::{planner::portal_state::LOCKED, world_callbacks::PortalCalls};
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let calls = PortalCalls::new(1);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let mut lot = exterior(1);
+    lot.geometry.as_mut().unwrap().mark_stale(101);
+    world.portals = Arc::from([(0x77, lot)]);
+    world.plan_trace = Some(std::cell::RefCell::default());
+    world.callbacks = Some(&calls);
+    let map = world.lot_portals(0x77, Some(0x110)).unwrap();
+    world.trace_stage("filter.portal_search");
+    assert_eq!(world.portal_locked(0x77, 1, 120, 0, 1, true), Ok(LOCKED));
+    assert_eq!(world.last_stage(), "filter.portal_search");
+
+    let end = map.lot.portal(4, 1).unwrap().ends[0];
+    let cache = PortalCheckCache::new(None);
+    for _ in 0..2 {
+        assert_eq!(map.cell_class(&cache, end), Err(Unsupported));
+    }
+    assert_eq!(world.last_stage(), "filter.portal_search");
+    assert_eq!(map.exit_root(0), Err(Unsupported));
+    assert_eq!(
+        world.plan_trace.as_ref().unwrap().borrow().as_str(),
+        " lot_refused=lot:0000000000000077,cause:shape:0000000000000065,at:1.5,0.5,-1 \
+         lot_refused=lot:0000000000000077,cause:shape:0000000000000065,at:0.5,0.5,-1"
+    );
+}
+
 #[cfg(native_stubs)]
 #[test]
 fn the_trace_lists_at_most_four_closed_filter_searches() {

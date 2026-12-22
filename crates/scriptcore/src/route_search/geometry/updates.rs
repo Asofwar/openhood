@@ -58,6 +58,35 @@ impl LotGeometry {
         Ok(shape)
     }
 
+    /// Diagnostics: the owner whose unreadable shape makes the cell at `point`
+    /// unsupported.
+    #[cfg(native_stubs)]
+    pub(in crate::route_search) fn unreadable_owner(
+        &self,
+        point: super::NodePoint,
+        cache: &PortalCheckCache,
+    ) -> Option<u64> {
+        let level = self.active_level(point.level, cache).ok()??;
+        let sample = self.sample(&level, point, false)?;
+        let mask = sample.masks.iter().find(|mask| {
+            self.group_info(&level, mask.level_index, cache, false)
+                .is_err()
+        })?;
+        let entry = level.entries.get(mask.level_index as usize)?;
+        let owner = self.register.owner(entry.geometry_id)?;
+        // A proxy is registered under the complement of its owner.
+        Some(if self.updates.stale.contains(&!owner) {
+            !owner
+        } else {
+            owner
+        })
+    }
+
+    #[cfg(all(test, native_stubs))]
+    pub(in crate::route_search) fn mark_stale(&mut self, owner: u64) {
+        Arc::make_mut(&mut self.updates).stale.insert(owner);
+    }
+
     /// Applies the changes to this lot's copy. A shape that cannot be
     /// rebuilt only makes queries that reach its owner unsupported.
     pub(super) fn update(
