@@ -6,7 +6,9 @@ use anyhow::{ensure, Context, Result};
 use oh_formats::lot::{parse_slot_table, StaticSlot};
 use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
 
-use super::super::{look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS};
+use super::super::{
+    is_new_clip_failure, look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS,
+};
 
 pub(super) const BAD_CHILD: i32 = 1001;
 pub(super) const BAD_PARENT: i32 = 1002;
@@ -24,6 +26,8 @@ pub(in crate::saved_native_reader) struct Joint {
     /// Sim has no model yet. Set before the first wait is traced.
     waiting: bool,
     traced: bool,
+    /// An event of a clip made this link, so no script waits for it.
+    of_clip: bool,
 }
 
 /// A Sim is posed by its model, which needs the outfit's bone adjustments.
@@ -55,6 +59,7 @@ impl Joint {
             samples,
             waiting: lacks_model(reader, parent.guid),
             traced: false,
+            of_clip: false,
         })
     }
 
@@ -196,6 +201,13 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
         }
         match binding.update(reader, child) {
             Ok(active) => active,
+            Err(error) if binding.of_clip => {
+                let name = format!("follow {child:016X}");
+                if is_new_clip_failure(reader, &format!("{error:#}"), &name) {
+                    eprintln!("Cannot {name} after a clip event: {error:#}");
+                }
+                true
+            }
             Err(error) => {
                 let entry = if binding.parent.flags[1] != 0 {
                     "Slots_AttachToBoneWithOffsetImpl"
@@ -314,7 +326,7 @@ pub(crate) fn attach_bone(child: u64, local: NativeTransform, force: bool) -> i3
         return BAD_CHILD;
     };
     match attach_bone_in(reader, child, local, force) {
-        Ok(code) => code,
+        Ok(code) => linked_by_script(reader, child, code),
         Err(error) => {
             record_unimplemented_in(reader, "Slots_AttachToBoneWithOffsetImpl");
             let _ = writeln!(
@@ -388,7 +400,13 @@ pub(in crate::saved_native_reader) fn attach_to_joint(
         }),
         ..offset
     };
-    attach_joint(reader, child, local, bone, slot)
+    let code = attach_joint(reader, child, local, bone, slot)?;
+    if code == 0 {
+        if let Some(joint) = reader.slot_joints.get_mut(&child) {
+            joint.of_clip = true;
+        }
+    }
+    Ok(code)
 }
 
 /// The slot of the table that follows `bone`.
@@ -468,7 +486,7 @@ pub(crate) fn attach_to_slot(
         flags: [u8::from(occupy != 0), 0],
     };
     match attach(reader, child, link, force_bind_pose != 0, None) {
-        Ok(code) => code,
+        Ok(code) => linked_by_script(reader, child, code),
         Err(error) => {
             record_unimplemented_in(reader, "Slots_AttachToSlotImpl");
             let _ = writeln!(
@@ -494,7 +512,7 @@ pub(crate) fn attach_with_offset(child: u64, local: NativeTransform, force_bind:
         return BAD_PARENT;
     };
     match attach(reader, child, link, force_bind, Some((local, true))) {
-        Ok(code) => code,
+        Ok(code) => linked_by_script(reader, child, code),
         Err(error) => {
             record_unimplemented_in(reader, "Slots_AttachToSlotWithOffsetImpl");
             let _ = writeln!(
@@ -682,6 +700,17 @@ fn follow_holder(reader: &mut Reader, child: u64) {
         // A non-finite pose leaves the stored Location.
         let _ = world.set_placement(guid, group, location);
     }
+}
+
+/// A script that finds the object where a clip has put it relies on the link
+/// from then on.
+fn linked_by_script(reader: &mut Reader, child: u64, code: i32) -> i32 {
+    if code == status_code(SlotAttachment::Unchanged) {
+        if let Some(joint) = reader.slot_joints.get_mut(&child) {
+            joint.of_clip = false;
+        }
+    }
+    code
 }
 
 fn status_code(status: SlotAttachment) -> i32 {
