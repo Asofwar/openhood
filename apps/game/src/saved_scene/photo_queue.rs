@@ -21,8 +21,8 @@ pub(super) struct Request {
 /// observed, and a model still being built takes more.
 const WAIT_FRAMES: u32 = 300;
 
-/// The same wait for a lot outside the window, which only starts to load for
-/// the photo: a lot of 250 objects took over 12 seconds.
+/// The same wait on a lot outside the window that is open and loads the
+/// models of its objects. Until it is open no frame counts.
 const LOAD_FRAMES: u32 = 1800;
 
 /// The wait on a lot with nothing left to load, and the frames a lot with a
@@ -39,6 +39,9 @@ const KEEP_FRAMES: u32 = 3600;
 pub(super) enum Models {
     /// The window's lot, photographed as the player sees it.
     Unknown,
+    /// The lot itself is not open yet. Such frames show no model whatever the
+    /// photo does, so they count neither as its tries nor to any limit.
+    Opening,
     Loading,
     Settled,
 }
@@ -47,6 +50,7 @@ impl Models {
     /// The live frames a photo waits for a subject in all.
     fn limit(self) -> u32 {
         match self {
+            Self::Opening => u32::MAX,
             Self::Unknown => WAIT_FRAMES,
             Self::Loading => LOAD_FRAMES,
             Self::Settled => TRIES,
@@ -147,6 +151,9 @@ impl<R> Waiting<R> {
             capture: Vec::new(),
             expired: Vec::new(),
         };
+        if models == Models::Opening {
+            return released;
+        }
         for (request, reply, frames) in std::mem::take(&mut self.queue) {
             let tried = frames + 1;
             if request.lot != lot {
@@ -533,6 +540,36 @@ mod tests {
         serve_other_lot(&mut waiting, &mut kept, HOME, &mut scene);
         assert_eq!(scene.log, ["draw 5", "capture 5", "close 5"]);
         assert!(!kept.holds(5));
+    }
+
+    #[test]
+    fn the_frames_of_an_opening_lot_cost_a_photo_nothing() {
+        let (mut waiting, mut kept) = (Waiting::default(), Kept::default());
+        let mut scene = Fake {
+            models: Some(Models::Opening),
+            subject: true,
+            ..Fake::default()
+        };
+        let answer = ask(&mut waiting, 5);
+        for _ in 0..LOAD_FRAMES * 2 {
+            serve_other_lot(&mut waiting, &mut kept, HOME, &mut scene);
+            assert!(
+                kept.holds(5),
+                "the scripts' eviction does not stop the load"
+            );
+        }
+        assert!(answer.try_recv().is_err());
+        // Open now, but the Sim arrives with the last frame that counts.
+        scene.log.clear();
+        scene.models = Some(Models::Loading);
+        scene.subject = false;
+        for _ in 1..LOAD_FRAMES {
+            serve_other_lot(&mut waiting, &mut kept, HOME, &mut scene);
+        }
+        assert!(answer.try_recv().is_err());
+        scene.subject = true;
+        serve_other_lot(&mut waiting, &mut kept, HOME, &mut scene);
+        assert_eq!(answer.recv().unwrap().unwrap(), [1]);
     }
 
     #[test]

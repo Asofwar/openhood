@@ -449,6 +449,7 @@ pub struct OpenLot {
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
+    lighting_budget: Duration,
     profile_bloom: Option<bool>,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
@@ -547,8 +548,12 @@ pub fn open_lot_with_edits(
 }
 
 /// Threads that compose the wall and floor textures of one lot, which take
-/// most of the time to open it. The result does not depend on the number.
-const TEXTURE_THREADS: usize = 4;
+/// most of the time to open it. Half of a small processor stays free for the
+/// simulation and the frames. The result does not depend on the number.
+fn texture_threads() -> usize {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    (processors / 2).clamp(1, 4)
+}
 
 fn ensure_wanted(stop: &AtomicBool) -> Result<()> {
     ensure!(!stop.load(Ordering::Relaxed), "the lot is no longer wanted");
@@ -1367,7 +1372,7 @@ fn prepare_open_lot(
     .map(|structures| -> Result<_> {
         // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
         let mut prepared =
-            structures.prepare_textures(TEXTURE_THREADS, stop, |key| load_texture(key, textures));
+            structures.prepare_textures(texture_threads(), stop, |key| load_texture(key, textures));
         ensure_wanted(stop)?;
         let (mesh, issues) = structures.upload(device, queue, preview, |key| {
             // Two materials can share a texture; the second prepares its own.
@@ -1502,6 +1507,7 @@ fn prepare_open_lot(
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
+        lighting_budget: oh_world::lot_lighting_job::FRAME_BUDGET,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
         neighborhood_lods,
         saved_exterior,
@@ -2280,10 +2286,16 @@ impl OpenLot {
             });
             job.set_window_daylight(direction.to_array(), camera.sun_color(), sky);
             if !job.settled() {
-                job.frame(oh_world::lot_lighting_job::FRAME_BUDGET);
+                job.frame(self.lighting_budget);
             }
         }
         Ok(())
+    }
+
+    /// Shortens the time that one frame may spend on solving room light. A
+    /// frame solves at least one room.
+    pub fn set_lighting_budget(&mut self, budget: Duration) {
+        self.lighting_budget = budget;
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
@@ -3589,7 +3601,7 @@ mod camera_tests {
         let parallel = crate::lot_data::prepare_lot_textures(
             materials,
             &used,
-            TEXTURE_THREADS,
+            4,
             &AtomicBool::new(false),
             prepare,
         );

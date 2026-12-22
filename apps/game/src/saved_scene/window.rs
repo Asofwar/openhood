@@ -2072,7 +2072,9 @@ mod tests {
             (&renderer.device, &renderer.queue),
             &renderer.preview,
         )?;
-        renderer.lots.insert(7, (0, lot, sims::Scene::default()));
+        renderer
+            .lots
+            .insert(7, (Default::default(), lot, sims::Scene::default()));
         surface.lock()?.image = Some((
             RenderTarget::new(&renderer.device, [160, 90]),
             egui::TextureId::default(),
