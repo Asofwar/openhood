@@ -5,7 +5,7 @@ use crate::saved_native_reader::{
     SavedNativeReader, SavedPlacedLocation, SavedSpatialShape, READERS, TEST_WORLD,
 };
 use oh_formats::footprint::{self, Footprint};
-use oh_world::native_objects::NativeObjects;
+use oh_world::native_objects::{NativeObjects, NativeParent, SlotAttachment};
 
 const POSE: NativeTransform = NativeTransform {
     position: [10., 3., 20.],
@@ -252,6 +252,76 @@ fn the_index_filters_by_sim_and_visibility_before_unordered_rejection() -> anyho
     tables.destroy(2);
     crate::simulator_table::install(tables);
     assert_eq!(ids(7, 0.125), [9, 3]);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A Sim that moved in during play sits in a slot of the object asked about,
+/// and another one stands beside it.
+#[test]
+fn a_sim_created_in_play_counts_at_the_slot_that_holds_it() -> anyhow::Result<()> {
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sim = |guid| {
+        let mut sim = object(guid);
+        sim.managed_record = (guid == 2).then_some(guid as u32);
+        sim.spatial.sim = true;
+        sim.spatial.query_visible = true;
+        sim.spatial.physics_visible_for_los = Some(false);
+        sim
+    };
+    let mut chair = object(1);
+    chair.spatial.slots = true;
+    let mut world = NativeObjects::from_saved([chair, sim(2)])?;
+    let mut sitting = sim(3);
+    sitting.transform.as_mut().unwrap().position = [0.; 3];
+    world.insert_dynamic(sitting)?;
+    let parent = NativeParent {
+        guid: 1,
+        slot_hash: 7,
+        flags: [1, 0],
+    };
+    let seat = [[1., 0., 0., 0.5], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+    assert_eq!(
+        world.attach_to_slot(3, parent, seat, true),
+        Some(SlotAttachment::Attached)
+    );
+    let location = || SavedPlacedLocation {
+        lot: 42,
+        level: 0,
+        room: None,
+    };
+    let mounted = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        42,
+        vec![],
+        [1, 2, 3].map(|guid| (guid, location())).into(),
+        None,
+    )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        for guid in [2, 3] {
+            reader.spatial_shapes.insert(guid, SavedSpatialShape::Human);
+        }
+        reader.spatial_guids.push(3);
+        let state = footprint(vec![shape(0, [-1., -1., 1., 1.])], vec![]);
+        reader.footprints.insert(1, ObjectFootprint::Loaded(state));
+    }
+    let mut tables =
+        crate::simulator_table::SimulatorTables::after_pending_adds(mounted.handle(), &[2])
+            .unwrap();
+    tables.add_created(3).unwrap();
+    crate::simulator_table::install(tables);
+    let Lookup::Known(mut hits) = candidates(1, 7, 0.) else {
+        panic!("one Sim in a slot leaves the whole question open")
+    };
+    hits.confirmed.sort_unstable();
+    assert_eq!(hits.confirmed, [2, 3]);
+    assert!(hits.uncertain.is_empty());
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
