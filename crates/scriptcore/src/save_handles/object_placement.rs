@@ -12,8 +12,8 @@ use std::borrow::Cow;
 pub(crate) struct RoomLocator<'a> {
     lot: LotView,
     dimensions: [u32; 3],
-    /// Room membership uses the second room definition. The enclosure bits
-    /// instead follow the first definition and the floors above the object.
+    /// Room membership uses definition 2. The enclosure bits instead follow
+    /// definition 1 and the floors above the object.
     member: Cow<'a, [u8]>,
     enclosure: Cow<'a, [u8]>,
 }
@@ -24,13 +24,11 @@ impl<'a> RoomLocator<'a> {
         let dimensions = lot
             .grid_dimensions()
             .map_err(|_| anyhow!("invalid lot size"))?;
-        let read =
-            |definition| read_lot_resource(package, rooms::definition_key(lot_id, definition));
         Ok(Self {
             lot,
             dimensions,
-            member: read(2)?,
-            enclosure: read(1)?,
+            member: read_lot_resource(package, rooms::location_key(lot_id))?,
+            enclosure: read_lot_resource(package, rooms::definition_key(lot_id, 1))?,
         })
     }
 

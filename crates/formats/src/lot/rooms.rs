@@ -25,6 +25,15 @@ pub fn definition_key(lot_id: u64, definition: i32) -> Tgi {
     }
 }
 
+/// The definition that gives an object's Location its room. Scripts name
+/// rooms by the same definition when they limit the goals of a route.
+pub const LOCATION: i32 = 2;
+
+/// Identifies the grid of the [`LOCATION`] definition.
+pub fn location_key(lot_id: u64) -> Tgi {
+    definition_key(lot_id, LOCATION)
+}
+
 /// Identifies the companion room grid used to decide whether to scan higher levels.
 pub fn upper_scan_key(lot_id: u64) -> Tgi {
     definition_key(lot_id, 1)

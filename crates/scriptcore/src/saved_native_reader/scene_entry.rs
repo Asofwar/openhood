@@ -502,13 +502,18 @@ mod tests {
             false,
         )?;
         package.add(lot::floors::height_grid_key(lot), &height, false)?;
-        package.add(lot::rooms::resource_key(lot), &rooms, false)?;
+        package.add(lot::rooms::definition_key(lot, 2), &rooms, false)?;
+        // The rooms the scene draws have their own numbers.
+        let mut drawn = rooms[..16].to_vec();
+        drawn.extend([5_i16; 4].into_iter().flat_map(i16::to_le_bytes));
+        package.add(lot::rooms::definition_key(lot, 0), &drawn, false)?;
         let package = Package::from_bytes(package.finish()?)?;
-        // A Location also needs the room and enclosure maps.
-        let maps = [1, 2].map(|map| (lot::rooms::definition_key(lot, map), Some(rooms.clone())));
-        let complete = package.with_overlay(maps)?;
+        // A Location also needs the enclosure map.
+        let complete =
+            package.with_overlay([(lot::rooms::definition_key(lot, 1), Some(rooms.clone()))])?;
+        let undrawn = complete.with_overlay([(lot::rooms::definition_key(lot, 0), None)])?;
         let mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
-        let _world = reader::SavedNativeReader::mount(
+        let world = reader::SavedNativeReader::mount(
             NativeObjects::from_saved([])?,
             [],
             vec![],
@@ -562,7 +567,7 @@ mod tests {
 
         // Entering the manager locates the object and tells its script.
         drop(mount);
-        let _mount = save_resource_scope::mount_saved_world(complete.into(), None, None)?;
+        let mount = save_resource_scope::mount_saved_world(complete.into(), None, None)?;
         let object = reserve(false)?;
         {
             let mut readers = READERS.lock().unwrap();
@@ -586,6 +591,32 @@ mod tests {
             update.map(|u| (u.object, u.lot, u.level, u.room)),
             Some((object.guid, lot, 0, 7))
         );
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        for (kind, room) in [(0, 5), (1, 5), (2, 5), (3, 7), (4, 5)] {
+            reader::world_weather::marker(reader, object.guid, kind, true);
+            assert_eq!(
+                reader.room_markers.rooms(kind, lot),
+                Some(&[room].into()),
+                "marker kind {kind}"
+            );
+        }
+        drop(readers);
+        let refused = || {
+            let calls = world.unsupported_calls()?;
+            anyhow::Ok(calls.contains_key("World_SetRoomMarkerSeed"))
+        };
+        assert!(!refused()?);
+
+        // Without the rooms of the scene the marker is refused by name.
+        drop(mount);
+        let _mount = save_resource_scope::mount_saved_world(undrawn.into(), None, None)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader::world_weather::marker(reader, object.guid, 0, true);
+        }
+        assert!(refused()?);
         Ok(())
     }
 
