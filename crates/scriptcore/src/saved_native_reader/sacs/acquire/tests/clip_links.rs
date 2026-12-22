@@ -745,6 +745,37 @@ fn only_a_script_link_that_loses_its_rig_is_a_refusal() -> Result<()> {
     Ok(())
 }
 
+/// A clip puts the item on `bone`, and a script asks for the same place.
+fn a_script_takes_over(bone: u32, script: fn(NativeTransform) -> i32) -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(bone))]);
+    count_refusals();
+    enter(handle);
+    let place = active(|reader| {
+        let item = reader.world.handle_for_guid(ITEM).unwrap();
+        reader.world.get(item).unwrap().transform.unwrap()
+    });
+    assert_eq!(place.parent.map(|link| link.guid), Some(HOST));
+    // It is there already.
+    assert_eq!(script(place), 1);
+    lose_rig();
+    play(0.125);
+    let entry = if bone == BARE {
+        "Slots_AttachToBoneWithOffsetImpl"
+    } else {
+        "Slots_AttachToSlotImpl"
+    };
+    assert_eq!(unsupported(), [entry]);
+    Ok(())
+}
+
+#[test]
+fn a_script_that_repeats_the_link_of_a_clip_takes_it_over() -> Result<()> {
+    use reader::slot_links::{attach_bone, attach_to_slot, attach_with_offset};
+    a_script_takes_over(HELD, |_| attach_to_slot(ITEM, HOST, SLOT, 0, 0))?;
+    a_script_takes_over(HELD, |place| attach_with_offset(ITEM, place, false))?;
+    a_script_takes_over(BARE, |place| attach_bone(ITEM, place, false))
+}
+
 #[test]
 fn a_clip_stopped_with_its_driver_still_attaches() -> Result<()> {
     stage!(handle, &[(PARENT, 1, 0.5, &to_bone(HELD))]);
@@ -973,6 +1004,33 @@ fn an_effect_without_a_role_ends_with_its_clip() -> Result<()> {
     assert_ne!(first, second);
     play_out();
     assert!(driver_lives(handle));
+    assert_eq!(effect(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_graph_that_holds_poses_keeps_the_effect_of_an_ended_clip() -> Result<()> {
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks(HELD))],
+        |graph: &mut GraphDefinitions| graph.flags |= 8
+    );
+    enter(handle);
+    let first = effect().expect("an effect");
+    play_out();
+    assert_eq!(effect(), Some(first));
+    assert!(started(first));
+    // Another clip takes the track.
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    enter(handle);
+    play(0.125);
+    let second = effect().expect("an effect");
+    assert_ne!(first, second);
+    play_out();
+    assert_eq!(effect(), Some(second));
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    play_out();
     assert_eq!(effect(), None);
     assert_eq!(unsupported(), [""; 0]);
     Ok(())

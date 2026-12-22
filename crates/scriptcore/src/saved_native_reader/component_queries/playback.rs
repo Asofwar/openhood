@@ -179,6 +179,8 @@ struct PendingEvents {
     queue: VecDeque<PendingEvent>,
     /// Shared with the effects that end with the clip.
     clip: Arc<()>,
+    /// The track keeps `clip` after the end, until it is replaced.
+    outlasts: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -353,7 +355,11 @@ impl PendingEvents {
                 })
             })
             .collect();
-        (!queue.is_empty()).then_some(Self { queue, clip: token })
+        (!queue.is_empty()).then_some(Self {
+            queue,
+            clip: token,
+            outlasts: driver.is_some_and(|(_, clip)| clip.holds_pose),
+        })
     }
 
     fn name_roles(&self) -> bool {
@@ -521,6 +527,8 @@ struct Track {
     // a clip releases its own waiter, including same-key replacements.
     sacs: Option<Arc<ActiveClip>>,
     next_sacs: Option<Arc<ActiveClip>>,
+    /// Of an ended clip whose effects stay with its held pose.
+    held: Option<Arc<()>>,
 }
 
 impl Track {
@@ -545,6 +553,7 @@ impl Track {
         };
         replace_sample(samples, occupied, priority, next.contributes());
         next.fire(fired);
+        self.held = None;
         self.current = Some(next);
         self.sacs = self.next_sacs.take();
         if let Some(ticket) = &self.sacs {
@@ -897,6 +906,8 @@ impl AnimationTracks {
                     }
                     track.sacs = None;
                     if let Some(actor) = track.current.take() {
+                        let events = actor.events.as_ref().filter(|events| events.outlasts);
+                        track.held = events.map(|events| Arc::clone(&events.clip));
                         actor.stop(&mut self.playback.fired);
                     }
                 }

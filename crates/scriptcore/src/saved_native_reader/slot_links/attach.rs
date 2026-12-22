@@ -324,7 +324,7 @@ pub(crate) fn attach_bone(child: u64, local: NativeTransform, force: bool) -> i3
         return BAD_CHILD;
     };
     match attach_bone_in(reader, child, local, force) {
-        Ok(code) => code,
+        Ok(code) => linked_by_script(reader, child, code),
         Err(error) => {
             record_unimplemented_in(reader, "Slots_AttachToBoneWithOffsetImpl");
             let _ = writeln!(
@@ -470,7 +470,7 @@ pub(crate) fn attach_to_slot(
         flags: [u8::from(occupy != 0), 0],
     };
     match attach(reader, child, link, force_bind_pose != 0, None) {
-        Ok(code) => code,
+        Ok(code) => linked_by_script(reader, child, code),
         Err(error) => {
             record_unimplemented_in(reader, "Slots_AttachToSlotImpl");
             let _ = writeln!(
@@ -496,7 +496,7 @@ pub(crate) fn attach_with_offset(child: u64, local: NativeTransform, force_bind:
         return BAD_PARENT;
     };
     match attach(reader, child, link, force_bind, Some((local, true))) {
-        Ok(code) => code,
+        Ok(code) => linked_by_script(reader, child, code),
         Err(error) => {
             record_unimplemented_in(reader, "Slots_AttachToSlotWithOffsetImpl");
             let _ = writeln!(
@@ -684,6 +684,17 @@ fn follow_holder(reader: &mut Reader, child: u64) {
         // A non-finite pose leaves the stored Location.
         let _ = world.set_placement(guid, group, location);
     }
+}
+
+/// A script that finds the object where a clip has put it relies on the link
+/// from then on.
+fn linked_by_script(reader: &mut Reader, child: u64, code: i32) -> i32 {
+    if code == status_code(SlotAttachment::Unchanged) {
+        if let Some(joint) = reader.slot_joints.get_mut(&child) {
+            joint.of_clip = false;
+        }
+    }
+    code
 }
 
 fn status_code(status: SlotAttachment) -> i32 {

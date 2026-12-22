@@ -43,6 +43,8 @@ const SYNC: u32 = 64;
 const JOIN: u32 = 0x80;
 const EXPLICIT: u32 = 0x100;
 const CONTROL_ACTIVE_ACTORS: u32 = 1;
+/// A graph with this flag holds the last pose of its clips.
+const HOLD_POSES: u32 = 8;
 
 /// `Play` and `Stop` nodes: which clip of an entry leads it. Both bits
 /// together leave the choice to the other nodes.
@@ -1792,6 +1794,7 @@ impl SavedDriver {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
                                 names,
+                                holds_pose: self.graph.flags & HOLD_POSES != 0,
                                 ..ActiveClip::default()
                             }),
                         }
