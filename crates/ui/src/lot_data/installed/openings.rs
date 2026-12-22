@@ -9,7 +9,10 @@ use oh_render::preview::PixelLayout;
 use oh_vfs::Vfs;
 use oh_world::lot::{LotSpec, ObjectSpec, Opening};
 
-use crate::{lot_data::objects, viewer_data::TextureOptions};
+use crate::{
+    lot_data::objects::{self, place_line, Line, Stand, WallObjects},
+    viewer_data::TextureOptions,
+};
 
 const GRID_EPSILON: f32 = 0.001;
 // Matches the alpha-test threshold in the object and shadow preview shaders.
@@ -27,7 +30,7 @@ struct Definition {
 
 fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing OBJD {key}"))?;
     let bytes = vfs.read(&entry)?;
     let object = objd::catalog_entry(&bytes)?;
@@ -42,6 +45,29 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
         walls: object.wall_cutouts,
         floor,
     })
+}
+
+impl Definition {
+    /// Lines the product touches its walls with, if it hides with them.
+    fn wall_lines(&self) -> Option<Vec<Line>> {
+        self.hangs.then(|| {
+            let mut holes = (self.walls.iter())
+                .filter(|cut| cut.mask.is_some())
+                .peekable();
+            if holes.peek().is_none() {
+                return vec![[[-0.5, BACK], [0.5, BACK]]];
+            }
+            holes
+                .filter(|cut| cut.mode == 0)
+                .map(|cut| [cut.start, cut.end])
+                .collect()
+        })
+    }
+}
+
+/// The lines a catalog object touches its walls with, if it hides with them.
+pub(in crate::lot_data) fn wall_lines(vfs: &Vfs, key: Tgi) -> Option<Vec<Line>> {
+    read_cutouts(vfs, key).ok()?.wall_lines()
 }
 
 /// Retain only the resolved initial placements. An owner's live rows
@@ -83,13 +109,18 @@ pub(in crate::lot_data) struct Geometry {
     pub gates: BTreeSet<u32>,
 }
 
+/// Where the back of a wall object without a mask touches its wall, in tiles from the
+/// object along its own Z axis.
+const BACK: f32 = -0.5;
+
+/// Collects the holes objects cut, and the walls of every object that hides with them.
 pub(in crate::lot_data) fn collect(
-    lot: &LotSpec,
+    (lot, gables): (&LotSpec, &[GableWall]),
     vfs: &Vfs,
     lowest: i32,
     locations: &BTreeMap<u32, PlacementLocation>,
     owners: &BTreeMap<u32, u64>,
-) -> (Saved, BTreeSet<u32>, Vec<String>) {
+) -> (Saved, WallObjects, Vec<String>) {
     let mut saved = Saved::default();
     for w in &lot.walls {
         if !w.openings.is_empty() {
@@ -98,7 +129,7 @@ pub(in crate::lot_data) fn collect(
     }
     let mut definitions = BTreeMap::new();
     let mut issues = Vec::new();
-    let mut on_wall = BTreeSet::new();
+    let mut on_wall = WallObjects::new(lot, gables);
     for object in &lot.objects {
         let key = object.model.0;
         let Ok(def) = definitions
@@ -109,8 +140,23 @@ pub(in crate::lot_data) fn collect(
         };
         let owner = owners.get(&object.id).copied().unwrap_or_default();
         let location = locations.get(&object.id).copied();
+        on_wall.learn(key, || def.wall_lines());
         if def.hangs {
-            on_wall.insert(object.id);
+            let [x, _, z] = object.position;
+            let drawn = Stand {
+                level: object.level,
+                origin: Vec2::new(x, z),
+                yaw: object.yaw,
+                scale: object.scale,
+            };
+            // Few saved Locations are off the walls that their models are drawn on.
+            let walls = [stand(object, location, lowest), Some(drawn)]
+                .into_iter()
+                .flatten()
+                .filter_map(|stand| on_wall.behind(key, stand))
+                .find(|walls| !walls.is_empty())
+                .unwrap_or_default();
+            on_wall.insert_saved(object.id, walls);
         }
         if def.door && owner != 0 {
             saved.doors.insert(owner, object.id);
@@ -305,6 +351,17 @@ fn cut_line(
     if cut.mode != 0 {
         return None;
     }
+    let stand = stand(object, location, lowest_level)?;
+    let (a, b) = place_line(stand, [cut.start, cut.end])?;
+    Some((stand.level, a, b))
+}
+
+/// Where an object meets its walls.
+fn stand(
+    object: &ObjectSpec,
+    location: Option<PlacementLocation>,
+    lowest_level: i32,
+) -> Option<Stand> {
     let (level, origin) = match location {
         // A saved object cuts at its saved Location tile and level.
         Some(location) => {
@@ -317,21 +374,12 @@ fn cut_line(
         }
         None => return None,
     };
-    let ([ax, az], [bx, bz]) = (cut.start, cut.end);
-    let rotation = Mat2::from_angle(-object.yaw);
-    let map = |x, z| {
-        (origin + rotation * Vec2::new(x, z) * object.scale).map(|value| {
-            let snapped = value.round();
-            if (value - snapped).abs() <= GRID_EPSILON {
-                snapped
-            } else {
-                value
-            }
-        })
-    };
-    let (a, b) = (map(ax, az), map(bx, bz));
-    (a.is_finite() && b.is_finite() && a.distance_squared(b) > GRID_EPSILON.powi(2))
-        .then_some((level, a, b))
+    Some(Stand {
+        level,
+        origin,
+        yaw: object.yaw,
+        scale: object.scale,
+    })
 }
 
 fn wall_coordinates([from, to]: [[u32; 2]; 2], cell: f32, a: Vec2, b: Vec2) -> Option<[f32; 2]> {
@@ -552,8 +600,8 @@ mod tests {
         let mut sources = install.sources().to_vec();
         sources.push(oh_vfs::Source::new(world, 0));
         let vfs = Vfs::new(sources)?;
-        let (saved, _, mut issues) = collect(
-            &installed.spec,
+        let (saved, on_wall, mut issues) = collect(
+            (&installed.spec, &[]),
             &vfs,
             installed.catalog.lowest_level,
             &installed.catalog.object_appearance.wall_locations,
@@ -570,6 +618,32 @@ mod tests {
                 )
                 .issues,
         );
+        // An object that has not moved finds the same walls by its pose, as it will
+        // after a move, as by its saved Location.
+        let mut bound = 0;
+        let mut strays = Vec::new();
+        for object in &installed.spec.objects {
+            let Some(walls) = on_wall.walls(object.id) else {
+                continue;
+            };
+            let [x, _, z] = object.position;
+            let stand = Stand {
+                level: object.level,
+                origin: Vec2::new(x, z),
+                yaw: object.yaw,
+                scale: object.scale,
+            };
+            bound += usize::from(!walls.is_empty());
+            let found = on_wall.behind(object.model.0, stand);
+            if found.as_deref() != Some(walls) {
+                strays.push((object.id, object.position, walls, found));
+            }
+        }
+        eprintln!(
+            "{bound} objects on walls, {} strays: {strays:?}",
+            strays.len()
+        );
+        assert!(bound > 0 && strays.is_empty());
         let opened = installed
             .spec
             .walls

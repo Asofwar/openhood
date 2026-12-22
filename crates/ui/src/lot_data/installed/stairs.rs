@@ -272,7 +272,7 @@ impl Stairs {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let source = vfs
-                        .get(&key)
+                        .find(&key)
                         .with_context(|| format!("missing stair style {key}"))?;
                     entry.insert(objd::parse_modular_models(
                         key.type_id,
@@ -290,7 +290,7 @@ impl Stairs {
                 return Ok(Some(model));
             }
             let source = vfs
-                .get(&proxy)
+                .find(&proxy)
                 .with_context(|| format!("missing stair proxy {proxy}"))?;
             let model = super::proxy_model(vfs, &vfs.read(&source)?)?
                 .with_context(|| format!("no model for stair proxy {proxy}"))?;

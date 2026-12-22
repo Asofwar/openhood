@@ -4,7 +4,7 @@ use glam::{Mat3, Quat, Vec3};
 use oh_dbpf::Tgi;
 use oh_render::preview::wgpu;
 
-use super::{objects::CreatedPlacement, OpenLot};
+use super::{installed::openings, objects::CreatedPlacement, OpenLot};
 
 /// One published Model node. Its transform is in world space, including any parent.
 #[derive(Clone, Copy)]
@@ -12,6 +12,8 @@ pub struct CreatedModel {
     pub guid: u64,
     pub handle: u32,
     pub key: Tgi,
+    /// The object's catalog key, if it is known.
+    pub catalog: Option<Tgi>,
     pub world: [[f32; 3]; 4],
     pub level: i32,
     pub in_room: bool,
@@ -51,6 +53,10 @@ impl OpenLot {
                 }
             }
         }
+        for product in local.iter().filter_map(|node| node.catalog) {
+            let vfs = self.assets.vfs();
+            (self.objects).learn_wall_object(product, || openings::wall_lines(vfs, product));
+        }
         let count = self.objects.set_created_models(&local)?;
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.set_created_models(&local)?;
@@ -84,6 +90,7 @@ fn place(
         guid: node.guid,
         handle: node.handle,
         key: node.key,
+        catalog: node.catalog,
         position,
         scale,
         yaw,
@@ -189,6 +196,7 @@ mod tests {
             guid,
             handle,
             key: lot.objects[0].model.0,
+            catalog: None,
             world: [
                 basis.x_axis.to_array(),
                 basis.y_axis.to_array(),
@@ -312,6 +320,7 @@ mod tests {
                 group: 0x1800_0000,
                 instance: 10_001_853,
             },
+            catalog: None,
             world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [13., -10., 10.]],
             level: 1,
             in_room: false,

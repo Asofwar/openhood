@@ -92,7 +92,7 @@ pub(in crate::lot_data) fn load(
                 .read(entry)
                 .with_context(|| format!("read {key} in selected world"));
         }
-        let resource = vfs.get(&key).with_context(|| format!("missing {key}"))?;
+        let resource = vfs.find(&key).with_context(|| format!("missing {key}"))?;
         vfs.read(&resource).with_context(|| format!("read {key}"))
     };
     let mut textures = Vec::with_capacity(sets.len() * 3);
