@@ -7,7 +7,7 @@ use oh_world::native_objects::{NativeLocation, NativeObjectState};
 use std::sync::Arc;
 
 /// A steering Sim standing at `origin` in the test group.
-fn walker(guid: u64, origin: [f32; 3]) -> NativeObjectState {
+pub(super) fn walker(guid: u64, origin: [f32; 3]) -> NativeObjectState {
     let mut object = NativeObjectState {
         guid,
         group: 99,

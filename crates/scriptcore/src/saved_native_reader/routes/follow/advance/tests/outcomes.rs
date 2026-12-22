@@ -1,0 +1,165 @@
+//! What the scripts are told at the end of a run of a visible Sim.
+
+use super::animated::walker;
+use super::*;
+use crate::saved_native_reader::{
+    component_queries::SavedComponents, route_animation::Timeline, routes::follow::motion::Motion,
+    SavedNativeReader, TEST_WORLD,
+};
+use std::sync::{Arc, MutexGuard};
+
+const SIM: u64 = 213;
+const STEP: f32 = 0.125;
+
+struct Scene {
+    _mount: SavedNativeReader,
+    _guard: MutexGuard<'static, ()>,
+}
+
+/// A visible Sim at `x` on a straight path of `length` metres along Z.
+fn scene(length: f32, x: f32) -> Scene {
+    let guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut route = saved_routes::tests::fixture(None);
+    saved_routes::tests::assign_follower(&mut route, SIM);
+    let plan = route.prepare_start([0; 16]).0;
+    plan.subpaths = Arc::from([RoutingPath {
+        nodes: vec![PathNode {
+            point: [1000., 0., 0., 1000.],
+            direction: [0., 0., 1., 0.],
+            length,
+            flags: 8,
+            ..Default::default()
+        }],
+        length,
+        ..Default::default()
+    }]);
+    plan.end = Some(RouteEnd {
+        position: [1000., 0., length],
+        forward: None,
+    });
+    plan.active = true;
+    plan.following = Some(0);
+    let paths = Arc::clone(&plan.subpaths);
+    let mut sim = walker(SIM, [x, 0., 0.]);
+    // The camera and obstruction queries need a mounted package. They belong
+    // to the Sim kind alone, while the body is chosen below.
+    sim.spatial.steering_kind = 0;
+    let mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([sim]).unwrap(),
+        [],
+        vec![Some(SavedPayload::Route(Box::new(route).into()))],
+        99,
+        vec![],
+        Default::default(),
+        Some(crate::saved_world_routing::routing_fixture(7, false)),
+    )
+    .unwrap();
+    let mut readers = READERS.lock().unwrap();
+    let r = readers.active.as_mut().unwrap();
+    r.components.insert(
+        SIM,
+        SavedComponents::created_sim(
+            oh_dbpf::Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 1,
+            },
+            true,
+        ),
+    );
+    r.routes.followers.insert(
+        SIM,
+        Follower {
+            slot: 0,
+            run: 1,
+            motion: Motion::synthetic(3),
+            segments: Segments::new(false, None),
+            paths,
+            index: 0,
+            body: Body::Animated,
+            animation: Timeline::test_animation(3),
+            flags: 3,
+            options: 0,
+            stop: Default::default(),
+        },
+    );
+    drop(readers);
+    Scene {
+        _mount: mount,
+        _guard: guard,
+    }
+}
+
+fn actor<T>(edit: impl FnOnce(&mut Follower) -> T) -> T {
+    let mut readers = READERS.lock().unwrap();
+    let r = readers.active.as_mut().unwrap();
+    edit(r.routes.followers.get_mut(&SIM).unwrap())
+}
+
+/// Play frames until the follower is gone and return every event's kind and
+/// first data word.
+fn finish(mut each: impl FnMut(u64, &Event)) -> Vec<(u16, u32)> {
+    let mut seen = Vec::new();
+    for frame in 1..200 {
+        let Some(&run) = runs().unwrap().first() else {
+            return seen;
+        };
+        run.play(frame, STEP, &mut |event| {
+            seen.push((event.kind, event.data[0]));
+            each(frame, &event);
+            Ok(())
+        })
+        .unwrap();
+    }
+    panic!("the follower never finished: {seen:?}");
+}
+
+/// Kind 6 has no sender in the original engine, and a stop reason 1 belongs
+/// to a refused turn alone.
+fn assert_no_failure(seen: &[(u16, u32)]) {
+    assert!(
+        seen.iter()
+            .all(|&(kind, data)| kind != 6 && (kind, data) != (3, 1)),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn an_undisturbed_route_ends_with_an_arrival_and_no_failure() {
+    let _scene = scene(3., 1000.);
+    let seen = finish(|_, _| ());
+    assert_no_failure(&seen);
+    assert_eq!(seen, [(15, u32::MAX), (3, 6), (5, 0)]);
+}
+
+#[test]
+fn a_cancelled_route_reports_the_stop_alone() {
+    let _scene = scene(6., 1000.);
+    // The request arrives between two frames, as a script would send it.
+    let run = runs().unwrap()[0];
+    run.play(1, STEP, &mut |_| Ok(())).unwrap();
+    actor(|a| assert!(a.request().is_some()));
+    actor(|a| a.stop.mode = Some(0));
+    let seen = finish(|_, _| ());
+    assert_no_failure(&seen);
+    assert_eq!(seen, [(3, 2)]);
+}
+
+#[test]
+fn a_route_replaced_from_a_callback_reports_nothing_more_of_the_old_run() {
+    let _scene = scene(3., 1000.);
+    let mut after = Vec::new();
+    let run = runs().unwrap()[0];
+    run.play(1, STEP, &mut |event| {
+        after.push((event.kind, event.data[0]));
+        actor(|a| a.run = 2);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(after, [(15, u32::MAX)]);
+    let seen = finish(|_, _| ());
+    assert_no_failure(&seen);
+    assert_eq!(seen.last(), Some(&(5, 0)));
+}
