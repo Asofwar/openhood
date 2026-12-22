@@ -5,6 +5,7 @@ use std::{
 
 use super::super::{particle_jet, precipitation, sea};
 use super::gamma::GammaBlit;
+use super::plants::PlantPipelines;
 use super::sky::SkyPass;
 use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts,
@@ -73,9 +74,16 @@ pub(super) const FADED: BlendState = BlendState {
     },
 };
 
+/// Keeps a caster of a shadow cascade off its own surface.
+const CASCADE_BIAS: DepthBiasState = DepthBiasState {
+    constant: 2,
+    slope_scale: 2.,
+    clamp: 0.,
+};
+
 /// Leaves the target as it is: a colour program then writes only its depth,
 /// with its own alpha test.
-const DEPTH_ONLY: BlendState = {
+pub(super) const DEPTH_ONLY: BlendState = {
     let keep = BlendComponent {
         src_factor: BlendFactor::Zero,
         dst_factor: BlendFactor::One,
@@ -98,7 +106,7 @@ const COVERED: BlendState = BlendState {
 };
 
 /// How a pipeline treats what is already in the target.
-struct Mixing {
+pub(super) struct Mixing {
     blend: Option<BlendState>,
     stencil: StencilState,
     /// The faces it leaves out.
@@ -183,6 +191,7 @@ pub(super) struct Resources {
     pub interior: RenderPipeline,
     pub faded_billboards: RenderPipeline,
     pub faded_model: FadedModel,
+    pub plants: PlantPipelines,
     pub faded_sim: FadedSim,
     pub hair_edges: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
@@ -247,7 +256,9 @@ impl Resources {
                     "\n",
                     include_str!("particle_models.wgsl"),
                     "\n",
-                    include_str!("burnt.wgsl")
+                    include_str!("burnt.wgsl"),
+                    "\n",
+                    include_str!("plants.wgsl")
                 )
                 .into(),
             ),
@@ -439,11 +450,7 @@ impl Resources {
             &depth_layout,
             &shader,
             "shadow_caster",
-            Some(DepthBiasState {
-                constant: 2,
-                slope_scale: 2.,
-                clamp: 0.,
-            }),
+            Some(CASCADE_BIAS),
             None,
         );
         let mut terrain_depth = scene_pipelines(
@@ -485,6 +492,12 @@ impl Resources {
             interior,
             faded_billboards,
             faded_model,
+            plants: PlantPipelines::new(
+                device,
+                &shader,
+                &color_layout,
+                (&depth_layout, CASCADE_BIAS),
+            ),
             faded_sim,
             hair_edges,
             terrain_bloom,
@@ -833,7 +846,7 @@ fn scene_pipelines(
     }
 }
 
-fn scene_pipeline(
+pub(super) fn scene_pipeline(
     device: &Device,
     layout: &PipelineLayout,
     shader: &ShaderModule,

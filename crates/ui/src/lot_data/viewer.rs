@@ -3465,6 +3465,7 @@ impl OpenLot {
                         .then(|| self.rain.draw(&precipitation, &rain_cover))
                         .flatten(),
                     fallback: fallback.as_deref(),
+                    plants: prepared.plants(),
                 },
             ),
         )?;
@@ -3472,7 +3473,10 @@ impl OpenLot {
             gpu,
             preview,
             (camera, target.size, probe),
-            &batches,
+            &SceneBatches {
+                surfaces: &surfaces,
+                objects: Some(prepared.pick_instances(self.individual_object_draws)),
+            },
             particles,
         )?;
         let metrics = self.assets.metrics();
@@ -4389,6 +4393,94 @@ mod camera_tests {
         assert!((near - 0.9).abs() < 0.01, "{near}");
         assert_eq!(opacity_at(cushion + 7.)?, 0.);
         assert_eq!(opacity_at(cushion + 11.)?, 1.);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed game, Aurora save, and a wgpu adapter"]
+    fn grown_plants_replace_the_pictures_near_the_camera() -> Result<()> {
+        use anyhow::Context;
+        use glam::Vec3;
+        use oh_render::preview::{CascadeSettings, SceneLight, SceneRenderer};
+        use std::path::Path;
+
+        let package =
+            std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let spec = format!("world:{package}#D063545B:00000000:AE66005049690AF0");
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                ..Default::default()
+            }))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let target = RenderTarget::new(&device, [960, 540]);
+        let mut lot = open_lot_with_install(
+            &spec,
+            &[],
+            (Some(Path::new(&game)), None),
+            0,
+            256 << 20,
+            (&device, &queue),
+            &preview,
+        )?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::ExteriorOnly,
+            light: SceneLight::default(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let settle = |lot: &mut OpenLot, eye: Vec3, at: Vec3| {
+            let camera = CameraView::look_at(eye.to_array(), at.to_array(), 16. / 9., [0.1, 300.])?;
+            loop {
+                let (status, _) = lot.draw(
+                    (&device, &queue),
+                    &preview,
+                    &renderer,
+                    &target,
+                    &camera,
+                    &options,
+                )?;
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                if status.loading == 0
+                    && status.pending_resources == 0
+                    && status
+                        .next_animation_frame
+                        .is_none_or(|next| next > Duration::from_millis(16))
+                {
+                    return anyhow::Ok(status);
+                }
+                ensure!(Instant::now() < deadline, "the lot did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let start = Vec3::from_array(lot.start.view(target.size)?.eye());
+        settle(&mut lot, start, Vec3::ZERO)?;
+        let bushes = lot.objects.plants_without_picture();
+        let bush = *bushes.first().context("no plant without a picture")?;
+        let eye = bush + Vec3::new(9., 3.5, 0.);
+        let fading = lot.objects.tree_fading();
+        lot.objects.set_tree_fading(fading.pictures_only());
+        let flat = settle(&mut lot, eye, bush)?;
+        lot.objects.set_tree_fading(fading);
+        let grown = settle(&mut lot, eye, bush)?;
+        println!(
+            "{} plants without a picture, {} and {} MB on the GPU, {} hidden, then {}",
+            bushes.len(),
+            flat.object_gpu_bytes >> 20,
+            grown.object_gpu_bytes >> 20,
+            flat.hidden,
+            grown.hidden,
+        );
+        assert!(grown.hidden < flat.hidden);
+        assert_eq!(grown.over_budget, 0);
+        assert_eq!(grown.detail_load_failures, flat.detail_load_failures);
         Ok(())
     }
 }

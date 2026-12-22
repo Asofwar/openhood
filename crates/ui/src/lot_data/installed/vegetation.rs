@@ -1,10 +1,10 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     f32::consts::TAU,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
-use anyhow::{ensure, Context, Error, Result};
+use anyhow::{bail, Context, Error, Result};
 use glam::Vec3;
 use oh_dbpf::Tgi;
 use oh_formats::{rcol::Mesh, speedtree, types};
@@ -13,8 +13,13 @@ use oh_vfs::Vfs;
 
 use crate::viewer_data::ColorLod;
 
+mod grown;
+pub(crate) use grown::{Grown, Portion};
+
 pub(crate) struct VerticalBillboard {
+    /// Empty for a plant that has no picture and is only drawn grown.
     pub(crate) frames: Vec<[[f32; 2]; 4]>,
+    pub(crate) grown: Option<Arc<Grown>>,
     pub(crate) plant_type: speedtree::PlantType,
     bounds: [[f32; 3]; 2],
 }
@@ -24,6 +29,7 @@ impl VerticalBillboard {
     pub(crate) fn of_bounds(bounds: [[f32; 3]; 2]) -> Self {
         Self {
             frames: vec![[[0.; 2]; 4]],
+            grown: None,
             plant_type: speedtree::PlantType::Large,
             bounds,
         }
@@ -61,6 +67,9 @@ impl VerticalBillboard {
         direction_world: [f32; 3],
         yaw_world: f32,
     ) -> Instance {
+        if self.frames.is_empty() {
+            return transform;
+        }
         let (first, second, fraction) = self.frame_selection(direction_world, yaw_world);
         let Some(primary) = frame_transform(self.frames[0], self.frames[first]) else {
             return transform;
@@ -123,16 +132,18 @@ fn definition(model: Tgi) -> Tgi {
     }
 }
 
-/// What the picture of a plant needs from its definition.
+/// What a plant needs from its definition.
 struct Definition {
     plant_type: speedtree::PlantType,
     picture: Option<speedtree::Billboard>,
+    grown: Option<Grown>,
 }
 
 fn parse(spt: &[u8], group: u32) -> Result<Definition> {
     Ok(Definition {
         plant_type: speedtree::plant_type(spt)?,
         picture: speedtree::billboard(spt, group)?,
+        grown: None,
     })
 }
 
@@ -166,7 +177,23 @@ fn report_missing(model: Tgi, reason: &Error) {
     }
 }
 
-/// Builds a camera-facing plane with the original vertical atlas frames.
+/// Triangles of a kind, one copy for all models that draw it: every plant without
+/// a definition draws the same fallback.
+fn share(plant: Tgi, grown: Grown) -> Arc<Grown> {
+    static KINDS: Mutex<BTreeMap<Tgi, Weak<Grown>>> = Mutex::new(BTreeMap::new());
+    let mut kinds = KINDS.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = kinds.get(&plant).and_then(Weak::upgrade);
+    if let Some(held) = held.filter(|held| held.is_like(&grown)) {
+        return held;
+    }
+    kinds.retain(|_, kind| kind.strong_count() > 0);
+    let grown = Arc::new(grown);
+    kinds.insert(plant, Arc::downgrade(&grown));
+    grown
+}
+
+/// Grows a plant and builds a camera-facing plane with its original vertical atlas
+/// frames for the distance. A plant without such a picture gets an empty plane.
 pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
     let requested = model;
     let (model, plant, failure) = drawn_plant(requested, |model| {
@@ -174,21 +201,31 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         let entry = vfs
             .find(&spt)
             .with_context(|| format!("missing SpeedTree definition {spt}"))?;
-        parse(&vfs.read(&entry)?, model.group)
-            .with_context(|| format!("damaged SpeedTree definition {spt}"))
+        let bytes = vfs.read(&entry)?;
+        let read = || -> Result<Definition> {
+            Ok(Definition {
+                grown: Grown::new(&bytes, model.group, |key| vfs.find(key).is_some())?,
+                ..parse(&bytes, model.group)?
+            })
+        };
+        read().with_context(|| format!("damaged SpeedTree definition {spt}"))
     })?;
     if let Some(reason) = failure {
         report_missing(requested, &reason);
     }
-    let atlas = plant
-        .picture
-        .with_context(|| format!("SpeedTree model {model} has no baked vertical billboard"))?;
-    ensure!(
-        !atlas.frames.is_empty(),
-        "SpeedTree model {model} has no baked vertical billboard"
-    );
-    vfs.find(&atlas.texture)
-        .with_context(|| format!("missing SpeedTree billboard image {}", atlas.texture))?;
+    let picture = plant.picture.filter(|picture| !picture.frames.is_empty());
+    let picture = picture.map(|picture| {
+        vfs.find(&picture.texture)
+            .with_context(|| format!("missing SpeedTree billboard image {}", picture.texture))?;
+        Ok((picture.frames, vec![picture.texture]))
+    });
+    let (frames, colors) = match picture.transpose() {
+        Ok(Some(picture)) => picture,
+        // The grown form alone is enough.
+        _ if plant.grown.is_some() => Default::default(),
+        Ok(None) => bail!("SpeedTree model {model} has no baked vertical billboard"),
+        Err(error) => return Err(error),
+    };
 
     let entry = vfs
         .find(&model)
@@ -203,7 +240,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
             [right, base, 0.],
         ],
         normals: vec![[0., 0., 1.]; 4],
-        uvs: atlas.frames[0].to_vec(),
+        uvs: frames.first().copied().unwrap_or_default().to_vec(),
         indices: vec![0, 1, 2, 0, 2, 3],
         ..Mesh::default()
     })?;
@@ -216,14 +253,15 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         source_groups: Box::default(),
         overlay_slots: Box::default(),
         mesh,
-        colors: vec![vec![atlas.texture]],
+        colors: vec![colors],
         placement_diffuse: vec![false],
         mirror_parts: Vec::new(),
         fullbright_parts: Box::default(),
         particle_jets: Vec::new(),
         vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {
-            frames: atlas.frames,
+            frames,
+            grown: plant.grown.map(|grown| share(model, grown)),
             plant_type: plant.plant_type,
             bounds,
         }),
@@ -240,6 +278,7 @@ mod tests {
     fn culling_bounds_rotate_an_asymmetric_box_at_the_authored_scale() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]],
+            grown: None,
             plant_type: speedtree::PlantType::Large,
             bounds: [[-2., -1., 3.], [4., 5., 8.]],
         };
@@ -259,6 +298,7 @@ mod tests {
     fn vertical_frames_follow_camera_azimuth_and_instance_yaw() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]; 7],
+            grown: None,
             plant_type: speedtree::PlantType::Large,
             bounds: [[-1.; 3], [1.; 3]],
         };
@@ -281,6 +321,7 @@ mod tests {
     fn one_frame_selects_the_same_rectangle_twice() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]],
+            grown: None,
             plant_type: speedtree::PlantType::Large,
             bounds: [[-1.; 3], [1.; 3]],
         };
@@ -355,15 +396,18 @@ mod tests {
         assert!(vfs.find(&definition(store)).is_none());
         let tree = load(&vfs, store)?;
         let fallback = load(&vfs, FALLBACK)?;
-        assert_eq!((tree.key, tree.colors), (FALLBACK, fallback.colors));
+        assert_eq!((tree.key, &tree.colors), (FALLBACK, &fallback.colors));
         let frames = |lod: &Option<VerticalBillboard>| lod.as_ref().map(|tree| tree.frames.len());
         assert_eq!(frames(&tree.vertical_billboard), Some(9));
+        let grown = |lod: ColorLod| lod.vertical_billboard.and_then(|tree| tree.grown);
+        let [tree, fallback] = [tree, fallback].map(|lod| grown(lod).expect("a grown tree"));
+        assert!(Arc::ptr_eq(&tree, &fallback));
         Ok(())
     }
 
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]
-    fn reads_baked_silhouette_and_reports_hedge_without_one() -> Result<()> {
+    fn reads_the_baked_silhouette_and_grows_a_hedge_without_one() -> Result<()> {
         let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
         let install = GameInstall::discover(std::path::Path::new(&root))?;
         let vfs = Vfs::new(install.sources().to_vec())?;
@@ -408,11 +452,44 @@ mod tests {
             tree.colors,
             vec![vec!["00B2D882:00000000:EB549544D3DEE627".parse()?]]
         );
-        assert!(load(&vfs, model("319E4F1D:00000000:0000000000000471")?)
-            .err()
-            .context("unexpected hedge billboard")?
-            .to_string()
-            .contains("no baked vertical billboard"));
+        let hedge = load(&vfs, model("319E4F1D:00000000:0000000000000471")?)?;
+        let hedge = hedge.vertical_billboard.context("missing prepared hedge")?;
+        assert!(hedge.frames.is_empty());
+        let grown = hedge.grown.context("the hedge did not grow")?;
+        let (near, picture) = grown.portions(1.);
+        assert!(!near.is_empty() && picture == 0.);
+        assert!(grown.portions(0.).0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing at an installation"]
+    fn all_installed_kinds_together_grow_into_little_memory() -> Result<()> {
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(std::path::Path::new(&game))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let (mut kinds, mut bytes) = (0, 0);
+        let mut total = std::time::Duration::ZERO;
+        let mut longest = total;
+        for entry in vfs.iter_type(speedtree::SPT) {
+            let key = entry.tgi();
+            let data = vfs.read(&entry)?;
+            let started = std::time::Instant::now();
+            let Some(grown) = Grown::new(&data, key.group, |key| vfs.find(key).is_some())? else {
+                println!("{key} lacks a texture");
+                continue;
+            };
+            let time = started.elapsed();
+            total += time;
+            longest = time.max(longest);
+            kinds += 1;
+            bytes += grown.bytes();
+        }
+        println!("{kinds} kinds, {bytes} bytes, {total:?}, longest {longest:?}");
+        assert!(kinds > 0);
+        // A lot holds a kind once, so without store content none can need more and
+        // the triangles stay in memory with their models.
+        assert!(bytes < 64 << 20);
         Ok(())
     }
 }

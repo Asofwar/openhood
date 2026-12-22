@@ -23,7 +23,7 @@ use oh_world::lot_detail::{ModelNode, PrimaryModel};
 use super::interior_lightmap_solver::SolverLightmaps;
 use super::interior_lightmaps::{LightmapRooms, LightmapSource, DEFAULT_AMBIENT};
 use crate::viewer_data::{
-    load_geometry, object_recipe, read_texture, ColorLod, PartFullBright, TextureOptions,
+    load_placed_geometry, object_recipe, read_texture, ColorLod, PartFullBright, TextureOptions,
 };
 
 mod animation;
@@ -33,9 +33,11 @@ pub use clocks::ClockPose;
 use clocks::{ClockBindings, PosedClock};
 pub(super) use created::CreatedPlacement;
 use created::Pose;
+use plants::{PlantInstance, PlantState};
 mod gpu;
 mod materials;
 mod media;
+mod plants;
 mod tree_fade;
 mod wall_objects;
 use animation::TextureSequence;
@@ -139,12 +141,13 @@ fn register_decoders(
     recipes: BTreeMap<Tgi, Recipe>,
 ) -> Result<()> {
     let image_budget = server.metrics().budget_bytes;
+    plants::register(server, textures)?;
     server.register(move |vfs, key| {
         let catalog = Catalog::with_localization(vfs, &localization);
         let generated = if demo { super::demo::model(key)? } else { None };
         let lods = match generated {
             Some(lods) => lods,
-            None => load_geometry(vfs, &catalog, key)?.2,
+            None => load_placed_geometry(vfs, &catalog, key)?.2,
         };
         let radius = lods
             .iter()
@@ -170,10 +173,10 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.vertex_colors.as_ref())
                     + std::mem::size_of_val(lod.placement_diffuse.as_slice())
                     + std::mem::size_of_val(lod.mirror_parts.as_slice())
-                    + lod
-                        .vertical_billboard
-                        .as_ref()
-                        .map_or(0, |atlas| std::mem::size_of_val(atlas.frames.as_slice()))
+                    + lod.vertical_billboard.as_ref().map_or(0, |atlas| {
+                        std::mem::size_of_val(atlas.frames.as_slice())
+                            + atlas.grown.as_ref().map_or(0, |grown| grown.bytes())
+                    })
                     + lod
                         .colors
                         .iter()
@@ -304,6 +307,9 @@ pub struct ObjectInstance {
     opacity: f32,
     /// A tree that is about to disappear lets clicks through.
     clickable: bool,
+    /// Share of the picture that is left beside a grown plant. At zero it only
+    /// takes the clicks.
+    picture: f32,
     distance: f32,
 }
 
@@ -409,6 +415,7 @@ pub struct ObjectFrame {
     pub(super) pending_levels: BTreeSet<u32>,
     /// A tree is changing its opacity, so the next frame differs without input.
     trees_fading: bool,
+    plants: plants::PlantFrame,
     pub groups: Vec<ObjectGroup>,
     pub objects: BTreeMap<u32, ObjectStatus>,
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
@@ -460,7 +467,9 @@ impl ObjectFrame {
         self.images
             .values()
             .filter_map(|image| image.next_frame)
-            .chain(self.trees_fading.then_some(Duration::from_millis(16)))
+            .chain(
+                (self.trees_fading || self.plants.pending()).then_some(Duration::from_millis(16)),
+            )
             .min()
     }
 }
@@ -516,6 +525,7 @@ pub struct LotObjects {
     /// Requested replacements survive culling while the previous LOD remains bound.
     switching_lods: BTreeMap<u32, usize>,
     images: BTreeMap<Tgi, ImageRequest>,
+    plant_images: BTreeMap<Tgi, Handle<plants::PlantImage>>,
     lod_distance: f32,
     world_heading: f32,
     /// Walls of the objects hidden with lowered walls, by placement ID.
@@ -577,6 +587,7 @@ impl LotObjects {
             models: BTreeMap::new(),
             switching_lods: BTreeMap::new(),
             images: BTreeMap::new(),
+            plant_images: BTreeMap::new(),
             lod_distance,
             world_heading: 0.,
             wall_objects: WallObjects::default(),
@@ -733,12 +744,21 @@ impl LotObjects {
         {
             return;
         }
-        for instance in frame
+        let pictures = frame
             .groups
             .iter_mut()
             .flat_map(|group| &mut group.instances)
-        {
-            let placement = &self.placements[instance.placement_index];
+            .map(|instance| {
+                let plant = instance.transform.uses_billboard_frames();
+                (instance.placement_index, plant, &mut instance.transform)
+            });
+        let plants = frame
+            .plants
+            .instances
+            .iter_mut()
+            .map(|plant| (plant.placement_index, true, &mut plant.transform));
+        for (placement_index, plant, transform) in pictures.chain(plants) {
+            let placement = &self.placements[placement_index];
             let model = placement.native_id.and_then(|guid| {
                 let index = weather
                     .models
@@ -756,12 +776,12 @@ impl LotObjects {
             } else {
                 env.snow
             };
-            let weights = if instance.transform.uses_billboard_frames() {
+            let weights = if plant {
                 [snow, env.leaf_loss, env.foliage_color]
             } else {
                 [snow, 0., 0.]
             };
-            instance.transform = instance.transform.with_weather(color, weights);
+            *transform = transform.with_weather(color, weights);
         }
     }
 
@@ -1151,6 +1171,25 @@ impl LotObjects {
     }
 
     #[cfg(test)]
+    pub(super) fn tree_fading(&self) -> TreeFading {
+        self.tree_fading
+    }
+
+    /// Positions of the loaded plants that have no picture.
+    #[cfg(test)]
+    pub(super) fn plants_without_picture(&self) -> Vec<Vec3> {
+        let bare = |placement: &&Placement| {
+            matches!(self.models.get(&placement.key).map(Handle::state), Some(AssetState::Ready(model))
+                if model.lods[0].vertical_billboard.as_ref().is_some_and(|atlas| atlas.frames.is_empty()))
+        };
+        self.placements
+            .iter()
+            .filter(bare)
+            .map(|placement| placement.position)
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn tree_opacity(&self, id: u32) -> f32 {
         self.tree_opacity.get(&id).copied().unwrap_or(1.)
     }
@@ -1408,11 +1447,13 @@ impl LotObjects {
                 let distance = eye.distance(placement.position);
                 let volume = CullVolume::of(placement, model);
                 let (mut opacity, mut clickable) = (1., true);
-                if let [ColorLod {
-                    vertical_billboard: Some(atlas),
-                    ..
-                }] = model.lods.as_slice()
-                {
+                let mut picture = 1.;
+                let atlas = match model.lods.as_slice() {
+                    [lod] => lod.vertical_billboard.as_ref(),
+                    _ => None,
+                };
+                let kind = model.lods[0].key;
+                if let Some(atlas) = atlas {
                     // Trees out of view fade too, so none appears half-faded.
                     let by_distance = self.tree_fading.by_distance(
                         atlas.plant_type,
@@ -1435,6 +1476,44 @@ impl LotObjects {
                 // Probe captures have no dynamic shadow map of their own.
                 let meteor = placement.transform.is_meteor_shadow();
                 if (meteor && world_direction.is_some()) || (!meteor && visible(volume)) {
+                    // Shadow and probe frames keep the pictures.
+                    let grown = atlas
+                        .filter(|_| assets.fade.is_some())
+                        .and_then(|atlas| Some((atlas, atlas.grown.as_ref()?, assets.gpu?)));
+                    let mut plant_status = if assets.gpu.is_some() {
+                        ObjectStatus::Hidden
+                    } else {
+                        ObjectStatus::Missing("no baked vertical billboard".into())
+                    };
+                    if let Some((atlas, grown, gpu)) = grown {
+                        let closeness = self.tree_fading.closeness(atlas.plant_type, distance);
+                        match gpu.plant_state(kind) {
+                            _ if closeness <= 0. => {}
+                            PlantState::Ready => {
+                                let (portions, share) = grown.portions(closeness);
+                                picture = share;
+                                plant_status = ObjectStatus::Ready;
+                                frame.plants.instances.push(PlantInstance {
+                                    kind,
+                                    placement_index,
+                                    distance,
+                                    transform: placement.transform,
+                                    portions,
+                                    opacity: opacity * faded,
+                                });
+                            }
+                            state => {
+                                if state == PlantState::Waiting {
+                                    plant_status = ObjectStatus::Loading;
+                                }
+                                frame.plants.want(kind, grown, distance, state);
+                            }
+                        }
+                    }
+                    if atlas.is_some_and(|atlas| atlas.frames.is_empty()) {
+                        frame.objects.insert(placement.id, plant_status);
+                        continue;
+                    }
                     let lod = if self.exterior_lod {
                         model.lods.len() - 1
                     } else if self.force_high_lod {
@@ -1497,6 +1576,7 @@ impl LotObjects {
                             placement_index,
                             opacity: opacity * faded,
                             clickable,
+                            picture,
                             distance,
                         },
                     );
@@ -1526,6 +1606,7 @@ impl LotObjects {
                             placement_index,
                             opacity: faded,
                             clickable: true,
+                            picture: 1.,
                             distance: eye.distance(placement.position),
                         },
                     );
@@ -1535,6 +1616,10 @@ impl LotObjects {
         }
         self.tree_opacity = tree_opacity;
         self.switching_lods.clear();
+        if assets.fade.is_some() {
+            let missing = frame.plants.load_images(server, &mut self.plant_images);
+            frame.missing_textures.extend(missing);
+        }
         let mut active_images = BTreeSet::new();
         let mut groups: Vec<_> = grouped.into_values().collect();
         groups.sort_by(|a, b| a.distance.total_cmp(&b.distance));
@@ -2431,7 +2516,7 @@ mod tests {
             if !expected.contains(&object.model.0.instance) {
                 continue;
             }
-            let (tree, _, lods) = load_geometry(&vfs, &catalog, placement.key)?;
+            let (tree, _, lods) = load_placed_geometry(&vfs, &catalog, placement.key)?;
             assert_eq!(tree.type_id, types::SPT2);
             let lod = &lods[0];
             assert!(lod.vertical_billboard.is_some());

@@ -12,12 +12,13 @@ pub use gpu::{
     GpuMaterials, GpuMesh, HeadDraw, HeadLights, HeadPipeline, IndicatorDraw, Influence,
     InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting,
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
-    PendingSceneTiming, PickSample, PickedGeometry, PortraitProgram, PortraitSurface,
-    PrecipitationDraw, PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneEffects, SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneSurface,
-    SceneTimes, SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch,
-    TerrainPaintLayer, TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk,
-    WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint, SHADOWLESS, SOLID,
+    PendingSceneTiming, PickSample, PickedGeometry, PlantDraw, PlantInstances, PlantMesh,
+    PlantPart, PlantVertex, PortraitProgram, PortraitSurface, PrecipitationDraw,
+    PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects,
+    SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneSurface, SceneTimes,
+    SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer,
+    TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
+    WorldTerrainNormalMaps, WorldTerrainPaint, SHADOWLESS, SOLID,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};
@@ -178,7 +179,8 @@ pub struct PreparedTexture {
     pub data: Vec<u8>,
 }
 
-/// The smaller levels of an image, largest first: size and packed RGBA8 data.
+/// The smaller levels of an image, largest first: size and packed data in the
+/// layout of the image.
 pub type MipLevels = Vec<([u32; 2], Vec<u8>)>;
 
 impl PreparedTexture {
@@ -332,6 +334,32 @@ pub fn prepare_texture(bytes: &[u8], compressed: bool) -> Result<PreparedTexture
         layout: PixelLayout::Rgba8,
         data: texture.to_rgba8(0)?,
     })
+}
+
+/// [`prepare_texture`] with the smaller levels: those of the file for BC data,
+/// otherwise [`PreparedTexture::srgb_mip_chain`].
+pub fn prepare_texture_levels(
+    bytes: &[u8],
+    compressed: bool,
+) -> Result<(PreparedTexture, MipLevels)> {
+    let base = prepare_texture(bytes, compressed)?;
+    if base.layout == PixelLayout::Rgba8 {
+        let levels = base.srgb_mip_chain();
+        return Ok((base, levels));
+    }
+    let texture = texture::parse(bytes)?;
+    let mut size = base.size;
+    let mut levels = MipLevels::new();
+    for mip in texture.mips().iter().skip(1) {
+        size = size.map(|side| side / 2);
+        let (width, height) = mip.dimensions();
+        // The GPU takes only whole blocks here.
+        if [width, height] != size || size.iter().any(|side| *side == 0 || side % 4 != 0) {
+            break;
+        }
+        levels.push((size, mip.data().to_vec()));
+    }
+    Ok((base, levels))
 }
 
 #[cfg(test)]

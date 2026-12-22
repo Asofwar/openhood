@@ -4,7 +4,8 @@
 use anyhow::Result;
 use oh_formats::rcol::{JetMaterial, JetVertex, Mesh, MeshPart, ParticleJet, PRECIPITATION_SHADER};
 use oh_render::preview::{
-    prepare_mesh, wgpu, CameraView, CascadeSettings, PixelLayout, PrecipitationDraw,
+    prepare_mesh, wgpu, CameraView, CascadeSettings, Instance, InstanceBuffer, PixelLayout,
+    PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PrecipitationDraw,
     PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects, SceneLight,
     SceneRenderer, StaticBatch,
 };
@@ -76,7 +77,7 @@ fn roof(height: f32) -> Mesh {
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]
-fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
+fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
     let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
@@ -118,7 +119,8 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
                 thinning,
                 places: &[[f32; 3]],
                 cover: &[StaticBatch<'_>],
-                sheets: &[[[f32; 3]; 3]]| {
+                sheets: &[[[f32; 3]; 3]],
+                plants: Option<PlantInstances<'_>>| {
         let scene = SceneBatches {
             surfaces: &[],
             objects: None,
@@ -144,6 +146,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
                         cover,
                         sheets,
                     }),
+                    plants,
                     ..Default::default()
                 },
             ),
@@ -168,7 +171,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
         anyhow::Ok(red)
     };
     let draw = |seconds, thinning, places: &[[f32; 3]], cover: &[StaticBatch<'_>]| {
-        shot(seconds, thinning, places, cover, &[])
+        shot(seconds, thinning, places, cover, &[], None)
     };
     let roofed = |mesh| [StaticBatch { mesh, parts: None }];
     let here = [[0.; 3]];
@@ -181,11 +184,55 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
     // from above, so a tree needs the disc of its crown.
     let sheet = |y| [[-2., y, -2.], [2., y, -2.], [0., y, 2.]];
     let mut many = vec![sheet(-2.); 40];
-    assert_eq!(shot(0.25, 1., &here, &[], &many)?, wet);
+    assert_eq!(shot(0.25, 1., &here, &[], &many, None)?, wet);
     many.push(sheet(2.));
-    assert_eq!(shot(0.25, 1., &here, &[], &many)?, dry);
+    assert_eq!(shot(0.25, 1., &here, &[], &many, None)?, dry);
     let upright = [[-2., 3., 0.], [2., 3., 0.], [0., 2., 0.]];
-    assert_eq!(shot(0.25, 1., &here, &[], &[upright])?, wet);
+    assert_eq!(shot(0.25, 1., &here, &[], &[upright], None)?, wet);
+    // The leaf card of a grown plant covers too, though the camera sees it upright.
+    let corners = [[1., 1.], [-1., 1.], [-1., -1.], [1., -1.]].map(|corner| PlantVertex {
+        position: [0.; 3],
+        corner,
+        normal: [0., 1., 0.],
+        uv: [0.5; 2],
+        color: [1.; 3],
+    });
+    let leaf = PreparedTexture {
+        size: [1; 2],
+        row_pitch: 4,
+        layout: PixelLayout::Rgba8,
+        data: vec![0, 255, 0, 128],
+    };
+    let atlas = preview.upload_image(&device, &queue, &leaf);
+    let mesh = PlantMesh::new(&device, &corners, &[0, 1, 2, 0, 2, 3], [None, Some(atlas)])?;
+    let buffer = InstanceBuffer::new_with_billboards(&device, 1)?;
+    let below_plant = |height, threshold, opacity| {
+        let unit = [0., 0., 1., 1.];
+        let transforms = [Instance::new([0., height, 0.], 1., 0.)
+            .with_billboard_frames(unit, unit, 0., threshold)];
+        let parts = [PlantPart {
+            indices: 0..6,
+            bark: false,
+            instances: 0..1,
+        }];
+        let draws = [PlantDraw {
+            mesh: &mesh,
+            parts: &parts,
+            opacity,
+        }];
+        let plants = PlantInstances {
+            buffer: &buffer,
+            transforms: &transforms,
+            draws: &draws,
+        };
+        shot(0.25, 1., &here, &[], &[], Some(plants))
+    };
+    assert_eq!(below_plant(5., 0.33, 1.)?, dry);
+    // One that faded near the camera still keeps the rain out.
+    assert_eq!(below_plant(5., 0.33, 0.)?, dry);
+    assert_eq!(below_plant(-5., 0.33, 1.)?, wet);
+    // Rain falls through where the leaf is cut away.
+    assert_eq!(below_plant(5., 0.9, 1.)?, wet);
     // At half density the births up to the twenty-fifth of fifty fall.
     for (birth, falls) in [
         (0., true),

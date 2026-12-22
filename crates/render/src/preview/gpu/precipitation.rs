@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
 use wgpu::*;
 
-use super::{particle_jet, CameraView, GpuMesh, Instance, PreviewRenderer};
+use super::{particle_jet, CameraView, GpuMesh, Instance, PlantInstances, PreviewRenderer};
 
 /// Edge of the square cover map in texels.
 const COVER_TEXELS: u32 = 1024;
@@ -31,6 +31,7 @@ pub struct PrecipitationDraw<'a> {
     /// How many times thinner the rain is than the model.
     pub thinning: f32,
     /// Buildings that keep the rain out, also those the view leaves out.
+    /// The grown plants of [`super::SceneEffects`] do so too.
     pub cover: &'a [super::StaticBatch<'a>],
     /// Triangles that do the same for what is no building, in scene metres.
     pub sheets: &'a [[[f32; 3]; 3]],
@@ -192,11 +193,17 @@ impl Precipitation {
     /// Draws the cover in few long ranges: recorded part by part, a house
     /// takes the processor several milliseconds. The ground is not a cover,
     /// for it hides the drops below it by itself.
+    ///
+    /// The plants come with the pipeline of the shadow maps, so the cards of
+    /// their leaves lie flat for this view.
     pub(super) fn encode_cover(
         &self,
         pipelines: &Pipelines,
         encoder: &mut CommandEncoder,
-        rain: &PrecipitationDraw<'_>,
+        (rain, plants): (
+            &PrecipitationDraw<'_>,
+            Option<(&PlantInstances<'_>, &RenderPipeline)>,
+        ),
         times: Option<RenderPassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -228,6 +235,9 @@ impl Precipitation {
         }
         pass.set_vertex_buffer(0, self.sheets.slice(..));
         pass.draw(0..3 * rain.sheets.len() as u32, 0..1);
+        if let Some((plants, pipeline)) = plants {
+            plants.draw(&mut pass, pipeline, true);
+        }
     }
 
     pub(super) fn draw(

@@ -4,7 +4,7 @@ use std::{io::ErrorKind, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use glam::Vec3;
-use oh_formats::speedtree::PlantType;
+use oh_formats::speedtree::{closeness, PlantType};
 use oh_render::preview::SOLID;
 
 /// Opacity below this counts as hidden.
@@ -22,8 +22,8 @@ pub(in crate::lot_data) struct TreeFading {
     threshold: f32,
     /// Seconds between opaque and transparent.
     time: f32,
-    /// Distances from which large and small trees are flat pictures.
-    pictures: [f32; 2],
+    /// Where each category starts to lose detail and where it is a flat picture.
+    ranges: [[f32; 2]; 4],
 }
 
 impl Default for TreeFading {
@@ -34,7 +34,7 @@ impl Default for TreeFading {
             small: [0.35, 0.1],
             threshold: 0.8,
             time: 0.75,
-            pictures: tree_pictures(None),
+            ranges: detail_ranges(None),
         }
     }
 }
@@ -48,14 +48,15 @@ pub(super) struct Step {
     pub clickable: bool,
 }
 
-/// Where the original shows only the flat picture of large and small trees, by
-/// the `TreeQuality` option. Without the option the high quality applies.
-fn tree_pictures(quality: Option<u8>) -> [f32; 2] {
+/// The distances of `GraphicsRules.sgr` for large and small trees, shrubs and
+/// ground cover, by the `TreeQuality` option. Without the option the high quality
+/// applies. The low one never shows a plant in full detail.
+fn detail_ranges(quality: Option<u8>) -> [[f32; 2]; 4] {
     match quality {
-        Some(1) => [80., 60.],
-        Some(2) => [200., 175.],
-        Some(4) => [400., 350.],
-        _ => [300., 250.],
+        Some(1) => [[-100., 80.], [-100., 60.], [-100., 60.], [-100., 30.]],
+        Some(2) => [[30., 200.], [30., 175.], [30., 150.], [15., 45.]],
+        Some(4) => [[30., 400.], [30., 350.], [30., 300.], [15., 80.]],
+        _ => [[30., 300.], [30., 250.], [30., 200.], [15., 60.]],
     }
 }
 
@@ -71,7 +72,7 @@ impl TreeFading {
 
     pub(in crate::lot_data) fn with_quality(self, tree_quality: Option<u8>) -> Self {
         Self {
-            pictures: tree_pictures(tree_quality),
+            ranges: detail_ranges(tree_quality),
             ..self
         }
     }
@@ -109,6 +110,30 @@ impl TreeFading {
         result
     }
 
+    /// Shows only the flat pictures, as if every plant were far away.
+    #[cfg(test)]
+    pub(in crate::lot_data) fn pictures_only(self) -> Self {
+        Self {
+            ranges: [[-1., -0.5]; 4],
+            ..self
+        }
+    }
+
+    fn range(&self, plant: PlantType) -> [f32; 2] {
+        self.ranges[match plant {
+            PlantType::Large => 0,
+            PlantType::Small => 1,
+            PlantType::Shrub => 2,
+            PlantType::Cover => 3,
+        }]
+    }
+
+    /// How close a plant is: 1 for all details, 0 for the flat picture alone.
+    pub(super) fn closeness(&self, plant: PlantType, distance: f32) -> f32 {
+        let [near, far] = self.range(plant);
+        closeness(distance, near, far)
+    }
+
     /// Opacity by position alone for a tree of the given width along the world X
     /// axis. Height does not count. Shrubs, ground cover and trees so far away
     /// that they are flat pictures do not fade.
@@ -119,11 +144,12 @@ impl TreeFading {
         position: Vec3,
         width: f32,
     ) -> Option<f32> {
-        let ([cushion, rate], picture) = match plant {
-            PlantType::Large => (self.large, self.pictures[0]),
-            PlantType::Small => (self.small, self.pictures[1]),
+        let [cushion, rate] = match plant {
+            PlantType::Large => self.large,
+            PlantType::Small => self.small,
             PlantType::Shrub | PlantType::Cover => return None,
         };
+        let [_, picture] = self.range(plant);
         if eye.distance(position) >= picture {
             return None;
         }
@@ -164,7 +190,7 @@ mod tests {
         small: [0.5, 0.1],
         threshold: 0.8,
         time: 0.5,
-        pictures: [300., 250.],
+        ranges: [[30., 300.], [30., 250.], [30., 200.], [15., 60.]],
     };
 
     #[test]
@@ -218,6 +244,19 @@ mod tests {
                 assert_eq!(above(picture), None);
             }
         }
+    }
+
+    #[test]
+    fn every_category_loses_detail_over_its_own_distances() {
+        let at =
+            |quality, plant, distance| INSTALLED.with_quality(quality).closeness(plant, distance);
+        assert_eq!(at(None, PlantType::Large, 30.), 1.);
+        assert_eq!(at(None, PlantType::Shrub, 115.), 0.5);
+        assert_eq!(at(None, PlantType::Cover, 60.), 0.);
+        assert_eq!(at(Some(4), PlantType::Small, 350.), 0.);
+        assert!(at(Some(4), PlantType::Small, 349.) > 0.);
+        // The low quality never reaches the full detail.
+        assert!(at(Some(1), PlantType::Large, 0.) < 0.5);
     }
 
     #[test]

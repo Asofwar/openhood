@@ -29,9 +29,10 @@ pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
     BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticleModel, ParticleModelDraw,
-    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow,
-    SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes,
-    StaticBatch, TerrainShadowFrame,
+    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw,
+    PlantInstances, PlantMesh, PlantPart, PlantVertex, PreparedTerrainShadow, SceneBatches,
+    SceneEffects, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
+    TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};

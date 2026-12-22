@@ -8,13 +8,18 @@ use crate::{
     types,
 };
 
+mod detail;
 mod growth;
 mod recipe;
 
-pub use growth::{grow, Plant, Ring, Shoot, Shoots};
+pub use detail::{closeness, Detail};
+pub use growth::{
+    grow, Foliage, Plant, PlantLeaf, PlantSurface, Ribbon, Ring, Shoot, Shoots, SurfaceVertex,
+};
 pub use recipe::{
-    recipe, Bumps, ControlPoint, Curve, Details, Flares, Floor, Frond, FrondRule, Growth, Leaf,
-    Level, Recipe, Roots, Snap,
+    recipe, Atlas, Bark, Bumps, ControlPoint, Crowding, Curve, Details, Flares, Floor, Frond,
+    FrondRule, FrondShape, Growth, Leaf, LeafDetails, LeafFade, LeafMesh, LeafRule, LeafVertex,
+    Level, Recipe, Rectangle, Roots, Snap,
 };
 
 /// Resource holding the legacy SpeedTree procedural definition and image atlas metadata.
@@ -205,23 +210,36 @@ pub fn billboard(spt: &[u8], group: u32) -> Result<Option<Billboard>, Error> {
     expect_tag(&mut map, 70_001)?;
     let path =
         std::str::from_utf8(filename).map_err(|_| Error::Invalid("SPT billboard map path"))?;
-    let basename = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let (name, _) = basename
-        .rsplit_once('.')
-        .filter(|(name, extension)| !name.is_empty() && extension.eq_ignore_ascii_case("tga"))
+    let texture = path
+        .to_ascii_lowercase()
+        .ends_with(".tga")
+        .then(|| texture(path, group))
+        .flatten()
         .ok_or(Error::Invalid("SPT billboard map filename"))?;
-    let instance = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-        hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte.to_ascii_lowercase())
-    });
     Ok(Some(Billboard {
-        texture: Tgi {
-            type_id: types::DDS,
-            group,
-            instance,
-        },
+        texture,
         frames,
         horizontal,
     }))
+}
+
+/// Key of the texture that an authoring path names, in the group of the SPT.
+/// `None` for a path without a file name.
+#[must_use]
+pub fn texture(path: &str, group: u32) -> Option<Tgi> {
+    let basename = path.rsplit(['/', '\\']).next()?;
+    let name = basename.rsplit_once('.').map_or(basename, |(name, _)| name);
+    if name.is_empty() {
+        return None;
+    }
+    let instance = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte.to_ascii_lowercase())
+    });
+    Some(Tgi {
+        type_id: types::DDS,
+        group,
+        instance,
+    })
 }
 
 fn has_horizontal_billboard(data: &[u8]) -> Result<bool, Error> {

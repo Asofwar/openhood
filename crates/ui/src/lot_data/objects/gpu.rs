@@ -5,12 +5,18 @@ use std::{
 };
 
 use anyhow::{ensure, Result};
+use oh_dbpf::Tgi;
 use oh_render::preview::{
     wgpu, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch,
-    InstanceBuffer, MirrorMode, PreviewRenderer, RenderTarget, SceneInstances,
+    InstanceBuffer, MirrorMode, PlantDraw, PlantInstances, PreviewRenderer, RenderTarget,
+    SceneInstances,
 };
 
-use super::{clocks::PosedClock, BatchKey, ObjectFrame, TextureFrame, Upload};
+use super::{
+    clocks::PosedClock,
+    plants::{PlantCache, PlantState},
+    BatchKey, ObjectFrame, ObjectInstance, TextureFrame, Upload,
+};
 use crate::viewer_data::ColorLod;
 use oh_render::preview::{Influence, SceneSurface, Skinning, SkinningPipeline, Vertex};
 
@@ -44,13 +50,18 @@ pub struct LotObjectGpu {
     mirror_mode: MirrorMode,
     scene_probe_bytes: u64,
     indicator_bytes: u64,
+    plants: PlantCache,
 }
 
 /// A prepared and budgeted instance stream for the common scene passes.
 pub struct PreparedObjectDraw<'a> {
     buffer: &'a InstanceBuffer,
     transforms: &'a [Instance],
+    /// The drawn batches and after them those that only take clicks.
     batches: Vec<InstanceBatch<'a>>,
+    drawn: usize,
+    plants: &'a PlantCache,
+    plant_draws: Vec<PlantDraw<'a>>,
     pub stats: ObjectDrawStats,
 }
 
@@ -65,11 +76,24 @@ impl PreparedObjectDraw<'_> {
         individual_draws: bool,
     ) -> SceneInstances<'_> {
         SceneInstances {
+            batches: &self.batches[..self.drawn],
+            ..self.pick_instances(individual_draws)
+        }
+    }
+
+    /// The instances for the cursor, also where a grown plant replaces its picture.
+    pub(in crate::lot_data) fn pick_instances(&self, individual_draws: bool) -> SceneInstances<'_> {
+        SceneInstances {
             buffer: self.buffer,
             transforms: self.transforms,
             batches: &self.batches,
             individual_draws,
         }
+    }
+
+    /// Plants with branches and leaves for [`oh_render::preview::SceneEffects`].
+    pub(in crate::lot_data) fn plants(&self) -> Option<PlantInstances<'_>> {
+        self.plants.instances(&self.plant_draws)
     }
 }
 
@@ -78,6 +102,10 @@ struct DrawPlan {
     batches: BTreeMap<BatchKey, Range<u32>>,
     /// Each fading object has a batch of its own.
     fading: Vec<FadingObject>,
+    /// Pictures of grown plants, each drawn by its share.
+    pictures: Vec<Picture>,
+    /// Pictures that only take clicks.
+    pick_only: Vec<(BatchKey, Range<u32>)>,
     stats: ObjectDrawStats,
 }
 
@@ -86,6 +114,35 @@ struct FadingObject {
     instance: u32,
     opacity: f32,
     distance: f32,
+}
+
+struct Picture {
+    object: FadingObject,
+    placement_index: usize,
+    /// How much of the picture the grown plant leaves.
+    share: f32,
+}
+
+impl DrawPlan {
+    /// Draws the pictures by their share. A plant whose triangles did not fit
+    /// into this frame shows its whole picture instead.
+    fn place_pictures(&mut self, dropped: &BTreeSet<usize>) {
+        for picture in std::mem::take(&mut self.pictures) {
+            let share = if dropped.contains(&picture.placement_index) {
+                1.
+            } else {
+                picture.share
+            };
+            let mut object = picture.object;
+            if share > 0. {
+                object.opacity *= share;
+                self.fading.push(object);
+            } else {
+                let instances = object.instance..object.instance + 1;
+                self.pick_only.push((object.key, instances));
+            }
+        }
+    }
 }
 
 struct CachePlan<'a> {
@@ -170,10 +227,13 @@ impl<'a> CachePlan<'a> {
                     .or_insert_with(|| frame.planned_image(image));
             }
             let start = transforms.len() as u32;
-            let (opaque, fading): (Vec<_>, Vec<_>) = group.instances[..count]
+            let (pictures, shown): (Vec<_>, Vec<_>) = group.instances[..count]
                 .iter()
+                .partition(|instance| instance.picture < 1.);
+            let (opaque, fading): (Vec<_>, Vec<_>) = shown
+                .into_iter()
                 .partition(|instance| instance.opacity >= 1.);
-            for instance in opaque.iter().chain(&fading) {
+            for instance in opaque.iter().chain(&fading).chain(&pictures) {
                 if let Some(indices) = placements.as_deref_mut() {
                     indices.push(if instance.clickable {
                         instance.placement_index
@@ -184,12 +244,19 @@ impl<'a> CachePlan<'a> {
                 transforms.push(instance.transform);
             }
             let end = start + opaque.len() as u32;
-            plan.fading
-                .extend((end..).zip(&fading).map(|(instance, object)| FadingObject {
-                    key: key.clone(),
-                    instance,
-                    opacity: object.opacity,
-                    distance: object.distance,
+            let object = |(instance, object): (u32, &&ObjectInstance)| FadingObject {
+                key: key.clone(),
+                instance,
+                opacity: object.opacity,
+                distance: object.distance,
+            };
+            plan.fading.extend((end..).zip(&fading).map(object));
+            let first = end + fading.len() as u32;
+            plan.pictures
+                .extend((first..).zip(&pictures).map(|(index, instance)| Picture {
+                    object: object((index, instance)),
+                    placement_index: instance.placement_index,
+                    share: instance.picture,
                 }));
             if !opaque.is_empty() {
                 plan.batches.insert(key, start..end);
@@ -275,6 +342,10 @@ impl LotObjectGpu {
             .flatten()
     }
 
+    pub(super) fn plant_state(&self, kind: Tgi) -> PlantState {
+        self.plants.state(kind)
+    }
+
     pub(in crate::lot_data) fn set_budget(&mut self, bytes: u64) {
         self.budget = bytes;
     }
@@ -302,6 +373,7 @@ impl LotObjectGpu {
             mirror_mode: MirrorMode::Sharp,
             scene_probe_bytes: 0,
             indicator_bytes: 0,
+            plants: PlantCache::default(),
         })
     }
 
@@ -419,6 +491,7 @@ impl LotObjectGpu {
             images: BTreeMap::new(),
             bytes: self.fixed_bytes() - self.buffer.bytes() + transform_bytes,
         };
+        shared.bytes -= self.plants.bytes();
         self.transforms.clear();
         self.shadow_transforms.clear();
         let limits = (self.capacity, self.budget);
@@ -463,6 +536,9 @@ impl LotObjectGpu {
             .filter(|(key, _)| !self.images.contains_key(*key))
             .map(|(_, (bytes, _))| *bytes)
             .sum();
+        // Grown plants take what the other objects leave.
+        let plant_limit = self.budget.saturating_sub(shared.bytes);
+        self.plants.shrink_to(plant_limit, &frame.plants);
         // Scene images carry a distinct revision in the high-bit namespace.
         // Drop superseded video frames without waiting for budget pressure.
         self.images.retain(|key, _| {
@@ -476,6 +552,10 @@ impl LotObjectGpu {
                 .any(|image| image.index & super::media::LIVE_BIT != 0)
                 || shared.meshes.contains_key(key)
         });
+        main.stats.omitted_by_budget +=
+            self.plants
+                .prepare(gpu, renderer, &frame.plants, (self.capacity, plant_limit))?;
+        main.place_pictures(&self.plants.dropped(&frame.plants));
         self.draws += 1;
         for key in shared.meshes.keys() {
             if let Some((_, (_, used), _)) = self.meshes.get_mut(key) {
@@ -656,6 +736,8 @@ impl LotObjectGpu {
         let DrawPlan {
             batches,
             mut fading,
+            pictures: _,
+            pick_only,
             mut stats,
         } = plan;
         // Blended objects go from far to near.
@@ -664,10 +746,15 @@ impl LotObjectGpu {
             let instances = object.instance..object.instance + 1;
             (object.key, instances, object.opacity)
         });
+        let drawn = batches.len() + fading.len();
+        let pick_only = pick_only
+            .into_iter()
+            .map(|(key, instances)| (key, instances, 0.));
         let batches: Vec<_> = batches
             .into_iter()
             .map(|(key, instances)| (key, instances, 1.))
             .chain(fading)
+            .chain(pick_only)
             .map(|(key, instances, opacity)| InstanceBatch {
                 mesh: &self.meshes[&key].0,
                 instances,
@@ -675,12 +762,15 @@ impl LotObjectGpu {
             })
             .collect();
         stats.instances = transforms.len();
-        stats.batches = batches.len();
+        stats.batches = drawn;
         stats.resident_bytes = self.resident_bytes();
         PreparedObjectDraw {
             buffer: &self.buffer,
             transforms,
             batches,
+            drawn,
+            plants: &self.plants,
+            plant_draws: self.plants.draws(),
             stats,
         }
     }
@@ -703,6 +793,7 @@ impl LotObjectGpu {
         self.buffer.bytes()
             + self.scene_probe_bytes
             + self.indicator_bytes
+            + self.plants.bytes()
             + self
                 .reflection_probe
                 .as_ref()
@@ -1037,6 +1128,7 @@ mod tests {
             placement_index,
             opacity,
             clickable,
+            picture: 1.,
             distance: 0.,
         };
         let frame = ObjectFrame {
@@ -1050,6 +1142,14 @@ mod tests {
                     instance(6, 1., true),
                     instance(7, 0.9, true),
                     instance(8, 0.4, false),
+                    ObjectInstance {
+                        picture: 0.,
+                        ..instance(9, 1., true)
+                    },
+                    ObjectInstance {
+                        picture: 0.5,
+                        ..instance(10, 0.8, true)
+                    },
                 ],
                 lod_index: 0,
                 distance: 0.,
@@ -1066,21 +1166,35 @@ mod tests {
             bytes: 0,
         };
         let (mut transforms, mut placements) = (Vec::new(), Vec::new());
-        let plan = cache.draw(
-            &frame,
-            (8, u64::MAX),
-            &mut transforms,
-            Some(&mut placements),
-        );
+        let mut plan = |dropped: &[usize]| {
+            transforms.clear();
+            placements.clear();
+            let mut plan = cache.draw(
+                &frame,
+                (8, u64::MAX),
+                &mut transforms,
+                Some(&mut placements),
+            );
+            plan.place_pictures(&dropped.iter().copied().collect());
+            let fading: Vec<_> = plan
+                .fading
+                .iter()
+                .map(|tree| (tree.instance, tree.opacity))
+                .collect();
+            let clicks: Vec<_> = plan.pick_only.into_iter().map(|(_, range)| range).collect();
+            assert_eq!(plan.batches.into_values().next(), Some(0..1));
+            (fading, clicks)
+        };
+        // The picture behind a grown plant only takes clicks.
+        let (fading, clicks) = plan(&[]);
+        assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4), (5, 0.4)]);
+        assert_eq!((clicks.len(), &clicks[0]), (1, &(4..5)));
+        // Without room for the triangles the pictures are back in the same frame.
+        let (fading, clicks) = plan(&[9, 10]);
+        assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4), (4, 1.), (5, 0.8)]);
+        assert!(clicks.is_empty());
         let skip = crate::lot_data::objects::UNCLICKABLE;
-        assert_eq!(placements, [6, skip, 7, skip]);
-        assert_eq!(plan.batches.into_values().next(), Some(0..1));
-        let fading: Vec<_> = plan
-            .fading
-            .iter()
-            .map(|tree| (tree.instance, tree.opacity))
-            .collect();
-        assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4)]);
+        assert_eq!(placements, [6, skip, 7, skip, 9, 10]);
         Ok(())
     }
 

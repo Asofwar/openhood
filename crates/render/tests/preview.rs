@@ -90,3 +90,35 @@ fn srgb_mip_chain_averages_in_linear_light_down_to_one_texel() {
     assert!(block.srgb_mip_chain().is_empty());
     assert_eq!(block.srgb_upload_bytes(), 8);
 }
+
+#[test]
+fn a_compressed_texture_keeps_the_whole_blocks_of_its_smaller_levels() {
+    use oh_render::preview::prepare_texture_levels;
+    // 16, 8 and 4 texels wide, then two levels that are smaller than a block.
+    let mut dds = vec![0; 128];
+    dds[..4].copy_from_slice(b"DDS ");
+    for (offset, value) in [
+        (4, 124_u32),
+        (8, 0x0002_1007),
+        (12, 16),
+        (16, 16),
+        (20, 128),
+        (28, 5),
+        (76, 32),
+        (80, 4),
+        (108, 0x0040_1008),
+    ] {
+        dds[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    dds[84..88].copy_from_slice(b"DXT1");
+    for (level, blocks) in [16, 4, 1, 1, 1].into_iter().enumerate() {
+        dds.resize(dds.len() + blocks * 8, level as u8);
+    }
+    let (base, levels) = prepare_texture_levels(&dds, true).unwrap();
+    assert_eq!((base.size, base.layout), ([16; 2], PixelLayout::Bc1));
+    assert_eq!(levels, [([8; 2], vec![1; 32]), ([4; 2], vec![2; 8])]);
+    // Without support for blocks the levels are made from the pixels.
+    let (base, levels) = prepare_texture_levels(&dds, false).unwrap();
+    assert_eq!(base.layout, PixelLayout::Rgba8);
+    assert_eq!(levels.len(), 4);
+}
