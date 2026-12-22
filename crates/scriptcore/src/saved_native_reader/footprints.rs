@@ -379,6 +379,7 @@ fn with_footprint<R>(
                     pose: reader.world.world_pose(guid),
                     shape_pose: reader.shape_poses.get_mut(&guid),
                     created: reader.dynamic.contains_key(&guid),
+                    revision: &mut reader.query_revision,
                 },
             )
         },
@@ -474,8 +475,10 @@ pub(super) struct ShapeContext<'a> {
     pub(super) pose: Option<NativeWorldPose>,
     /// Where its saved shapes were built and stand, when the owner has moved.
     pub(super) shape_pose: Option<&'a mut super::motion::ShapePose>,
-    /// Created lot shapes still require the lot geometry builder.
+    /// A created object on a lot has no routing shape to rebuild.
     pub(super) created: bool,
+    /// Changed flags invalidate answers that read them.
+    pub(super) revision: &'a mut u64,
     pub(super) exterior: Option<(bool, i8)>,
     pub(super) copies: &'a [PlantFrame],
 }
@@ -487,6 +490,7 @@ pub(super) struct ShapeContext<'a> {
 /// The outline of an owner that could not be carried is rebuilt as well, but
 /// stays unusable until [`super::motion::recarry`] finds a place for it.
 pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
+    *context.revision = context.revision.wrapping_add(1);
     let Some(routing) = context.routing else {
         return;
     };
@@ -501,6 +505,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         } else {
             routing.suspend_shapes(guid, None, None);
         }
+        return;
+    }
+    if context.created {
         return;
     }
     // The outline is rebuilt on its saved lot and level, and carried from there.
@@ -575,9 +582,6 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
 /// Applies an enable request and reports whether the managed event is due.
 pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
     let lookup = with_footprint(guid, ENABLE, |state, context| {
-        if context.created && context.exterior.is_none() && state.enable_changes(name, enable) {
-            return None;
-        }
         let changed = state.enable(name, enable);
         if changed {
             mark_shapes(guid, state, context);
@@ -612,9 +616,6 @@ pub(crate) fn is_enabled(guid: u64, name: u32) -> i8 {
 
 pub(crate) fn reset(guid: u64) -> i8 {
     let lookup = with_footprint(guid, RESET, |state, context| {
-        if context.created && context.exterior.is_none() && state.reset_changes() {
-            return None;
-        }
         if state.reset() {
             mark_shapes(guid, state, context);
         }

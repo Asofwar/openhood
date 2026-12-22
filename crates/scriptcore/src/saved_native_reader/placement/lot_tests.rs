@@ -569,6 +569,11 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
 }
 
 fn model_request(key: Tgi) -> mounted::Request {
+    footprint_request(key, None)
+}
+
+/// A created object, with the Footprint component when it has resource keys.
+fn footprint_request(key: Tgi, footprint: Option<[Option<Tgi>; 2]>) -> mounted::Request {
     use crate::saved_native_reader::{
         add_object_to_managers, publish_object, stage_object, DETACHED_POSITION,
     };
@@ -577,7 +582,7 @@ fn model_request(key: Tgi) -> mounted::Request {
         key,
         None,
         None,
-        None,
+        footprint,
         true,
         Appearance::from_catalog(true, true),
     )
@@ -1923,22 +1928,24 @@ extern "system" fn overlap_answer(first: u64, second: u64, matrix: &[[f32; 4]; 4
 fn scripted_neighbour(tile: [f32; 2], half: f32) -> u64 {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
-    let object = model_request(MOVABLE_MODEL).object;
+    let object = footprint_request(MOVABLE_MODEL, Some([None; 2])).object;
+    // A placement area and a routing area of the same outline.
+    let area = |name, kind| Area {
+        name,
+        priority: 0,
+        flags: kind | AREA_ENABLED,
+        intersection: 0,
+        surface_type: 1,
+        extra_mask: None,
+        surface_attributes: 0,
+        level_offset: 0,
+        height: None,
+        bounds: [-half, -half, half, half],
+        points: vec![[-half, -half], [half, -half], [half, half], [-half, half]],
+    };
     let resource = Footprint {
         version: 6,
-        areas: vec![Area {
-            name: 0xB1,
-            priority: 0,
-            flags: 1 | AREA_ENABLED,
-            intersection: 0,
-            surface_type: 1,
-            extra_mask: None,
-            surface_attributes: 0,
-            level_offset: 0,
-            height: None,
-            bounds: [-half, -half, half, half],
-            points: vec![[-half, -half], [half, -half], [half, half], [-half, half]],
-        }],
+        areas: vec![area(0xB1, 1), area(0xB2, 2)],
         slots: vec![],
     };
     let mut state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
@@ -2315,6 +2322,35 @@ fn routable_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
 /// The same without any option.
 fn plain_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
     pose_answer(object, 0, point)
+}
+
+#[test]
+fn a_script_can_switch_an_area_of_a_created_object() {
+    use crate::saved_native_reader::footprints;
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    const AREA: u32 = 0xB1;
+    with_lot(|_| {
+        let object = scripted_neighbour([1., 0.], 0.3);
+        assert_eq!(plain_answer(7, SPOT), (0, None));
+        // 2 raises the managed event, 1 is an answer without a change.
+        assert_eq!(footprints::enable(object, AREA, false), 2);
+        assert_eq!(footprints::is_enabled(object, AREA), 0);
+        assert_eq!(plain_answer(7, SPOT), (1, None));
+        assert_eq!(footprints::enable(object, AREA, false), 1);
+        assert_eq!(footprints::reset(object), 1);
+        assert_eq!(footprints::is_enabled(object, AREA), 1);
+        assert_eq!(plain_answer(7, SPOT), (0, None));
+        // `BunkBedContainer.SetEnabledFootprints` switches every area.
+        for name in [AREA, 0xB2] {
+            assert_eq!(footprints::enable(object, name, false), 2);
+            assert_eq!(footprints::is_enabled(object, name), 0);
+        }
+        assert_eq!(plain_answer(7, SPOT), (1, None));
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(reader.dynamic.contains_key(&object));
+        assert!(reader.unimplemented.is_empty());
+    });
 }
 
 #[allow(unsafe_code)]

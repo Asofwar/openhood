@@ -172,16 +172,6 @@ impl FootprintState {
         )
     }
 
-    /// Whether an enable request would change a flag word.
-    pub(crate) fn enable_changes(&self, name: u32, enable: bool) -> bool {
-        self.clone().enable(name, enable)
-    }
-
-    /// Whether a reset would change a flag word.
-    pub(crate) fn reset_changes(&self) -> bool {
-        self.lists.iter().any(|list| list.states != list.authored)
-    }
-
     /// Sets or clears the enabled bit of every area with the name.
     ///
     /// The slot list is searched only when no placement area has the name.
@@ -518,7 +508,6 @@ pub(crate) fn load_created(resources: [Option<Tgi>; 2]) -> anyhow::Result<Option
 
 #[cfg(native_stubs)]
 pub(crate) fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
-    use crate::{resources, save_resource_scope};
     use anyhow::{ensure, Context};
 
     let read = |key: Tgi| -> anyhow::Result<Option<Footprint>> {
@@ -529,12 +518,8 @@ pub(crate) fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<F
         let decode = |bytes: &[u8]| {
             oh_formats::footprint::parse(bytes).with_context(|| format!("footprint {key}"))
         };
-        if let Some(footprint) = save_resource_scope::with_resource(&key, decode)? {
-            return Ok(Some(footprint));
-        }
-        let vfs = resources::player_vfs()?;
-        vfs.get(&key)
-            .map(|entry| decode(&vfs.read(&entry)?))
+        crate::object_factory::saved_or_catalog(key)?
+            .map(|bytes| decode(&bytes))
             .transpose()
     };
     let mut loaded: [Option<Footprint>; 2] = Default::default();
@@ -780,16 +765,17 @@ mod tests {
     fn a_created_component_takes_authored_placement_flags_and_zero_slot_flags() {
         let placement = resource(vec![area(1, 0x6), area(2, 0x2)], vec![]);
         let slots = resource(vec![], vec![area(7, 0x4)]);
-        let state =
+        let mut state =
             FootprintState::created([None, None], [Some(&placement), Some(&slots)]).expect("lists");
         assert_eq!(state.lists[0].states, [0x6, 0x2]);
         assert_eq!(state.lists[1].states, [0]);
         assert!(state.is_enabled(1) && !state.is_enabled(7));
-        assert!(state.enable_changes(1, false));
-        assert!(!state.enable_changes(2, false));
-        assert!(state.reset_changes());
+        assert!(!state.clone().enable(2, false));
+        // A reset gives the slot area its authored flag.
+        assert!(state.clone().reset());
+        assert!(state.enable(1, false));
         assert!(FootprintState::created([None, None], [None, None])
-            .is_some_and(|state| !state.reset_changes()));
+            .is_some_and(|mut state| !state.reset()));
     }
 
     #[test]

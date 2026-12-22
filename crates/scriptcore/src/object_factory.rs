@@ -663,7 +663,7 @@ pub(super) fn catalog_parts(
         ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
     };
     let vpxy = match visual.filter(|key| key.type_id == types::VPXY) {
-        Some(key) => catalog_resource(key)?,
+        Some(key) => saved_or_catalog(key)?,
         None => None,
     };
     let footprint = catalog_footprint(object_key, vpxy.as_deref())?;
@@ -1204,6 +1204,22 @@ pub(crate) mod tests {
             assert_ne!(boxes[0], boxes[1], "{key}");
             let initial = [-0.5_f32, 0., -0.5, 0.5, 1., 0.5];
             assert_eq!(boxes[1].to_vec(), initial.map(f32::to_le_bytes).concat());
+            // SetEnabledFootprints: the helper keeps the areas of the model
+            // that the catalog names, and the script switches them all.
+            let areas = catalog_parts(&objk, false, false, None)?.0.footprint;
+            let state = crate::footprints::load_created(areas.context("no footprint")?)?;
+            let names = state.and_then(|state| Some(state.primary_names()?.to_vec()));
+            let names = names.context("no areas")?;
+            assert!(!names.is_empty(), "{key}");
+            for enabled in [false, true, false] {
+                for &name in &names {
+                    reader::footprints::enable(helper, name, enabled);
+                    assert_eq!(
+                        reader::footprints::is_enabled(helper, name),
+                        i8::from(enabled)
+                    );
+                }
+            }
             for guid in [bed, helper] {
                 destroy(guid);
                 assert_eq!(reader::object_is_valid(guid), 0);
@@ -1647,6 +1663,119 @@ pub(crate) mod tests {
             of(&named, Some(model))?,
             Some([Some(area(1)), Some(area(3))])
         );
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_created_object_reads_the_areas_that_its_model_names() -> Result<()> {
+        reads_model_areas(|key| key)
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn a_created_object_finds_its_areas_under_the_paired_key() -> Result<()> {
+        // The game's packages are asked for the exact key first.
+        reads_model_areas(|key| oh_vfs::paired_key(key).expect("no pair"))
+    }
+
+    /// Reads the areas of a model that names one FTPT key, stored under
+    /// `stored`.
+    #[cfg(native_stubs)]
+    fn reads_model_areas(stored: impl Fn(Tgi) -> Tgi) -> Result<()> {
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let model = Tgi {
+            type_id: types::VPXY,
+            group: 0,
+            instance: 5,
+        };
+        let area = Tgi {
+            type_id: oh_formats::footprint::TYPE_ID,
+            ..model
+        };
+        // The key table of an OBJK or a VPXY with one key.
+        let keyed = |version: u32, body: &[u8], key: Tgi| {
+            let mut data = words(&[version, 4 + body.len() as u32, 20]);
+            data.extend(body);
+            data.extend(words(&[1, key.type_id, key.group, 5, 0]));
+            data
+        };
+        let mut body = vec![0, 1];
+        body.extend(words(&[8]));
+        body.extend(b"modelKey\x01");
+        body.extend(words(&[0]));
+        let objk = keyed(7, &body, model);
+        // One reference, then the bounds and no slot area resource.
+        let mut body = vec![1, 1, 0, 0, 0, 0, 2];
+        body.resize(body.len() + 29, 0);
+        let vpxy = [b"VPXY".to_vec(), keyed(4, &body, area)].concat();
+        // One enabled area with no vertices.
+        let mut block = b"FTPT".to_vec();
+        block.extend(words(&[6]));
+        block.extend([1, 7, 0, 0, 0, 0, 7]);
+        block.resize(block.len() + 3 + 1 + 12 + 1 + 16 + 1, 0);
+        let mut ftpt = words(&[3, 1, 0, 0, 1, 5, 0, area.type_id, 0, 44, block.len() as u32]);
+        ftpt.extend(block);
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(model, &vpxy, false)?;
+        writer.add(stored(area), &ftpt, false)?;
+        let package = oh_dbpf::Package::from_bytes(writer.finish()?)?;
+        let _mount = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+
+        let keys = catalog_parts(&objk, false, false, None)?.0.footprint;
+        assert_eq!(keys, Some([Some(area), None]));
+        let state = crate::footprints::load_created(keys.context("no component")?)?;
+        assert!(state.context("no state")?.is_enabled(7));
+        Ok(())
+    }
+
+    /// `Newspaper.OnCreation` switches this area off.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn the_installed_newspaper_can_switch_its_flat_area_off() -> Result<()> {
+        use oh_world::native_objects::NativeObjects;
+        use reader::footprints::{enable, is_enabled, reset};
+        const FLAT: &[u8] = b"newspaperpetflat_ftp_placementpathingshape";
+        let area = FLAT.iter().fold(0x811C_9DC5_u32, |hash, &byte| {
+            hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+        });
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            42,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let vfs = player_vfs()?;
+        let (catalog, objk) = vfs
+            .iter_type(types::OBJD)
+            .find_map(|entry| {
+                let link = objd::parse(&vfs.read(&entry).ok()?).ok()?.model_link?;
+                let objk = catalog_resource(link).ok()??;
+                let class = objd::parse_objk_script_class(&objk).ok()??;
+                class.ends_with(".Newspaper").then_some((entry.tgi(), objk))
+            })
+            .context("no newspaper")?;
+        let (model, _, animation) = catalog_parts(&objk, false, false, None)?;
+        let object = reader::stage_catalog_object(catalog, model, animation)?.guid;
+        assert_eq!(is_enabled(object, area), 1);
+        assert_eq!(enable(object, area, false), 2);
+        assert_eq!(is_enabled(object, area), 0);
+        assert_eq!(reset(object), 1);
+        assert_eq!(is_enabled(object, area), 1);
+        assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }
 
