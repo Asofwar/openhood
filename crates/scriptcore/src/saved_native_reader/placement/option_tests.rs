@@ -340,6 +340,94 @@ fn a_known_wall_or_fence_under_the_area_is_an_established_failure() {
     });
 }
 
+/// The front of a cookie maker takes no wall or fence along its tile.
+#[test]
+fn a_side_that_must_stay_free_takes_no_wall() {
+    const FRONT: u32 = 0x200;
+    // One segment along the front of tile (1, 1), from (1, 2) to (2, 2).
+    let graph = words(&[
+        1,
+        0,
+        7,
+        5,
+        0,
+        0,
+        0,
+        2,
+        1,
+        1_f32.to_bits(),
+        2_f32.to_bits(),
+        0,
+        2,
+        2_f32.to_bits(),
+        2_f32.to_bits(),
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        2,
+        0,
+    ]);
+    let wall = Tgi {
+        type_id: oh_formats::catalog_wall::TYPE,
+        ..FENCE
+    };
+    let unread = (0, Some("whole_wall".to_owned()));
+    let scene = |product: Option<(Tgi, u32)>, sides: u32| {
+        let mut scene = match product {
+            Some((key, _)) => walled(key),
+            None => Scene::default(),
+        };
+        if let Some((key, flags)) = product.filter(|(key, _)| *key == wall) {
+            let mut data = wall_product(1);
+            let at = data.len() - 24;
+            data[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+            scene.replaced.push((key, data));
+        }
+        let query = Tgi {
+            type_id: types::LOT_WALL,
+            group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
+            instance: LOT,
+        };
+        let catalog = catalog_definition(0x1a, &[0, 0, sides, 0x1c, 0, 0]);
+        scene
+            .replaced
+            .extend([(query, graph.clone()), (JIG_MODEL, catalog)]);
+        scene
+    };
+    let answers = |product, sides, spot: [f32; 3], half: f32| {
+        let mut answer = None;
+        with_lot_scene(FRAME, false, &scene(product, sides), |_| {
+            let jig = jig(JIG_MODEL);
+            with_areas(jig, vec![area(7, half, 3)]);
+            answer = Some(pose_answer(jig, 0, spot));
+        });
+        answer.unwrap()
+    };
+    let [behind, before] = [[1.5, 5., 1.5], [1.5, 5., 2.5]];
+    // The rim of a platform has a product without the flag.
+    for (product, with_front) in [
+        (Some((FENCE, 0)), NO),
+        (Some((wall, 0x100)), NO),
+        (Some((wall, 0)), YES),
+        (None, unread),
+    ] {
+        assert_eq!(
+            answers(product, FRONT, behind, 0.4),
+            with_front,
+            "{product:?}"
+        );
+        assert_eq!(answers(product, 0, behind, 0.4), YES, "{product:?}");
+        // The other sides of that tile, and the wall at the back.
+        assert_eq!(answers(product, 0x1c0, behind, 0.4), YES, "{product:?}");
+        assert_eq!(answers(product, FRONT, before, 0.4), YES, "{product:?}");
+    }
+    assert_eq!(answers(Some((FENCE, 0)), 0x80, before, 0.4), NO);
+}
+
 #[test]
 fn a_sim_on_the_area_is_left_to_managed_code() {
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
@@ -1587,6 +1675,26 @@ fn a_dug_hole_finds_bare_ground_beside_the_dog() {
             let found = mounted::find(query, Some(package), |_, _| Ok(true));
             assert!(matches!(found, Ok(Some(_))), "{flags:#x}");
         }
+    });
+}
+
+/// A cookie maker from a scrap heap takes no wall along its front.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_broken_cookie_maker_finds_a_place_on_the_scrap_yard() {
+    // The OBJD of `fortuneCookieMaker`.
+    const MAKER: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0x0800_0000,
+        instance: 0x98_975A,
+    };
+    with_p01(|package| {
+        let maker = installed(MAKER);
+        let mut query = request();
+        (query.object, query.start) = (maker, [1497.3578, 10.60672, 1400.1254]);
+        (query.lot.facings, query.radius) = (0xff, 1e7);
+        let found = mounted::find(query, Some(package), |_, _| Ok(true));
+        assert!(matches!(found, Ok(Some(_))));
     });
 }
 
