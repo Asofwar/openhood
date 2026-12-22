@@ -631,6 +631,9 @@ fn write_instance_stream<T: bytemuck::Pod>(
 pub struct InstanceBatch<'a> {
     pub mesh: &'a GpuMesh,
     pub instances: std::ops::Range<u32>,
+    /// One for a solid batch. The scene pass blends a billboard batch below one
+    /// over the solid geometry. At zero it only casts a shadow.
+    pub opacity: f32,
 }
 
 enum InstanceDraw {
@@ -1835,7 +1838,7 @@ impl PreviewRenderer {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
                     pass.set_pipeline(&self.filled);
                     buffer.bind_billboards(&mut pass, &self.filled_billboards);
-                    for batch in batches {
+                    for batch in batches.iter().filter(|batch| batch.opacity > 0.) {
                         self.draw_solid(
                             &mut pass,
                             batch.mesh,
