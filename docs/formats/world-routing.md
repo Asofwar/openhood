@@ -1,6 +1,6 @@
 # World routing graph
 
-Resource `05CD4BB3` in the installed world stores the graph used for routing between regions of the world. The selected Aurora Skies save leaves this resource in its installed `.world` package. The decoder supports the version 2 resource accounted for by that installation.
+Resource `05CD4BB3` in the installed world stores the graph used for routing between regions of the world. The selected Aurora Skies save leaves this resource in its installed `.world` package. Aurora Skies and most other worlds store version 2, Sunset Valley and Riverview store version 1. The decoder reads both.
 
 ## Version 2 layout
 
@@ -18,6 +18,17 @@ All integer fields are little-endian. Offsets are in bytes.
 Tile coordinates advance along X first. The vertex target packs the target's local vertex index in bits 0–9, the target tile's X offset plus 3 in bits 10–12, and the target tile's Z offset plus 3 in bits 13–15. The offsets are relative to the source tile. The decoder resolves each target to an index in the decoded graph.
 
 For each horizontal axis, the native coordinate conversion uses `world_origin + 32 * tile_coordinate + 0.125 * local_coordinate`. Neither local coordinate stores height. The raw path kind describes the class of the connection. The community reference lists classes for paths through a lot, road segments, footpaths, object footprints and the general routing mesh. The decoder retains vertex usage and path kinds as read. The graph by itself establishes connectivity between vertices. A route from an arbitrary world point to a vertex or from a vertex to an exact destination also needs the corresponding terrain and lot routing data.
+
+## Version 1 layout
+
+The header, the tile index and the target packing are those of version 2. A vertex differs in two fields:
+
+- `usage` is a single byte, so the vertex header takes four bytes.
+- The path kinds are present only when bit `0x40` of `usage` is set. Every vertex of the two installed worlds has it.
+
+The game widens `usage` when it loads the graph. The high byte is the ground surface: 40 for vertex kind 1, 10 for kind 7 and 31 for kind 13, where the kind is `usage & 0x1F`. For the other kinds the game asks the terrain. Version 2 graphs of the installed worlds store the same three values and zero for all other kinds, so the decoder uses zero there. No OpenHood code reads the high byte yet.
+
+Sunset Valley decodes to 39,265 vertices and 159,662 directed connections.
 
 ## Local verification
 

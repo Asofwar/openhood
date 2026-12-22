@@ -1,4 +1,4 @@
-//! The version 2 tiled world routing graph.
+//! The tiled world routing graph.
 
 use thiserror::Error;
 
@@ -21,7 +21,7 @@ pub struct Node {
     pub tile: [u32; 2],
     /// Quantized position inside the tile.
     pub point: [u8; 2],
-    /// Serialized vertex usage.
+    /// Vertex kind and flags in the low byte, the ground surface in the high one.
     pub usage: u16,
     /// Outgoing paths.
     pub edges: Vec<Edge>,
@@ -32,7 +32,8 @@ pub struct Node {
 pub struct Edge {
     /// Dense target index in the graph's node list.
     pub target: usize,
-    /// Raw path kind byte. The graph consumer determines its admissibility.
+    /// Raw path kind byte, zero when a version 1 vertex stores none. The graph
+    /// consumer determines its admissibility.
     pub kind: u8,
 }
 
@@ -56,15 +57,16 @@ pub enum Error {
 const HEADER: usize = 12;
 const TILE_INDEX_BYTES: usize = 4;
 const VERTEX_INDEX_BYTES: usize = 2;
-const VERTEX_HEADER: usize = 5;
 const MAX_TILE_VERTICES: usize = 1024;
 
-/// Decodes a version 2 world routing graph and validates all cross-tile endpoints.
+/// Decodes a world routing graph of version 1 or 2 and validates all cross-tile endpoints.
 pub fn parse(data: &[u8]) -> Result<Graph, Error> {
     let version = word32(data, 0).ok_or(Error::Truncated)?;
-    if version != 2 {
-        return Err(Error::Version(version));
-    }
+    let layout = match version {
+        1 => Layout::First,
+        2 => Layout::Second,
+        _ => return Err(Error::Version(version)),
+    };
     let dimensions = [
         word32(data, 4).ok_or(Error::Truncated)?,
         word32(data, 8).ok_or(Error::Truncated)?,
@@ -97,11 +99,11 @@ pub fn parse(data: &[u8]) -> Result<Graph, Error> {
         }
         let coords = [(tile % columns) as u32, (tile / columns) as u32];
         for vertex in 0..vertex_count {
-            let entry = vertex_bytes(bytes, data_start, tile, vertex, vertex_count)?;
+            let entry = layout.vertex(bytes, data_start, tile, vertex, vertex_count)?;
             nodes.push(Node {
                 tile: coords,
-                point: [entry[3], entry[4]],
-                usage: u16::from_le_bytes([entry[1], entry[2]]),
+                point: entry.point,
+                usage: entry.usage,
                 edges: Vec::new(),
             });
         }
@@ -113,12 +115,10 @@ pub fn parse(data: &[u8]) -> Result<Graph, Error> {
         let vertex_count = tile_starts[tile + 1] - tile_starts[tile];
         let data_start = 2 + VERTEX_INDEX_BYTES * vertex_count;
         for vertex in 0..vertex_count {
-            let entry = vertex_bytes(bytes, data_start, tile, vertex, vertex_count)?;
-            let count = usize::from(entry[0]);
-            let mut edges = Vec::with_capacity(count);
-            for edge in 0..count {
-                let target =
-                    word16(entry, VERTEX_HEADER + edge * 2).ok_or(Error::Vertex(tile, vertex))?;
+            let entry = layout.vertex(bytes, data_start, tile, vertex, vertex_count)?;
+            let mut edges = Vec::with_capacity(entry.targets.len() / 2);
+            for (edge, target) in entry.targets.chunks_exact(2).enumerate() {
+                let target = u16::from_le_bytes([target[0], target[1]]);
                 let dx = isize::from(((target >> 10) & 7) as u8) - 3;
                 let dz = isize::from((target >> 13) as u8) - 3;
                 let x = (tile % columns)
@@ -137,7 +137,7 @@ pub fn parse(data: &[u8]) -> Result<Graph, Error> {
                 }
                 edges.push(Edge {
                     target: target_index,
-                    kind: entry[VERTEX_HEADER + count * 2 + edge],
+                    kind: entry.kinds.get(edge).copied().unwrap_or_default(),
                 });
             }
             nodes[tile_starts[tile] + vertex].edges = edges;
@@ -161,27 +161,72 @@ fn first_vertex_offset(bytes: &[u8], count: usize) -> Option<usize> {
     }
 }
 
-fn vertex_bytes(
-    bytes: &[u8],
-    data_start: usize,
-    tile: usize,
-    vertex: usize,
-    vertex_count: usize,
-) -> Result<&[u8], Error> {
-    let offset = 2 + vertex * VERTEX_INDEX_BYTES;
-    let error = || Error::Vertex(tile, vertex);
-    let start = usize::from(word16(bytes, offset).ok_or_else(error)?);
-    let end = if vertex + 1 == vertex_count {
-        bytes.len()
-    } else {
-        usize::from(word16(bytes, offset + VERTEX_INDEX_BYTES).ok_or_else(error)?)
-    };
-    let entry = bytes.get(start..end).ok_or_else(error)?;
-    let count = usize::from(*entry.first().ok_or_else(error)?);
-    if start < data_start || entry.len() != VERTEX_HEADER + 3 * count {
-        return Err(error());
+/// The two serialized vertex layouts.
+#[derive(Clone, Copy)]
+enum Layout {
+    First,
+    Second,
+}
+
+struct Vertex<'a> {
+    usage: u16,
+    point: [u8; 2],
+    targets: &'a [u8],
+    kinds: &'a [u8],
+}
+
+impl Layout {
+    fn vertex(
+        self,
+        bytes: &[u8],
+        data_start: usize,
+        tile: usize,
+        vertex: usize,
+        vertex_count: usize,
+    ) -> Result<Vertex<'_>, Error> {
+        let offset = 2 + vertex * VERTEX_INDEX_BYTES;
+        let error = || Error::Vertex(tile, vertex);
+        let start = usize::from(word16(bytes, offset).ok_or_else(error)?);
+        let end = if vertex + 1 == vertex_count {
+            bytes.len()
+        } else {
+            usize::from(word16(bytes, offset + VERTEX_INDEX_BYTES).ok_or_else(error)?)
+        };
+        let entry = bytes.get(start..end).ok_or_else(error)?;
+        let (usage, point, paths, has_kinds) = match (self, entry) {
+            (Self::First, &[_, usage, x, z, ref paths @ ..]) => {
+                (first_version_usage(usage), [x, z], paths, usage & 0x40 != 0)
+            }
+            (Self::Second, &[_, low, high, x, z, ref paths @ ..]) => {
+                (u16::from_le_bytes([low, high]), [x, z], paths, true)
+            }
+            _ => return Err(error()),
+        };
+        let count = usize::from(entry[0]);
+        let kinds = if has_kinds { count } else { 0 };
+        if start < data_start || paths.len() != 2 * count + kinds {
+            return Err(error());
+        }
+        let (targets, kinds) = paths.split_at(2 * count);
+        Ok(Vertex {
+            usage,
+            point,
+            targets,
+            kinds,
+        })
     }
-    Ok(entry)
+}
+
+/// The original widens the usage of version 1 on load. For the other kinds it
+/// asks the terrain for the surface, which is zero in every version 2 graph.
+fn first_version_usage(usage: u8) -> u16 {
+    let surface = match usage & 0x1f {
+        1 => 40,
+        7 => 10,
+        13 => 31,
+        _ => 0,
+    };
+    u16::from_le_bytes([usage, surface])
 }
 
 fn word16(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -222,6 +267,42 @@ mod tests {
         assert_eq!(right.tile, [1, 0]);
         assert_eq!(right.point, [8, 64]);
         assert_eq!(right.edges, [Edge { target: 0, kind: 1 }]);
+    }
+
+    /// The first version keeps one usage byte in a vertex.
+    fn first_version() -> Vec<u8> {
+        let mut graph = Vec::new();
+        for field in [1u32, 2, 1, 0, 11] {
+            graph.extend_from_slice(&field.to_le_bytes());
+        }
+        graph.extend_from_slice(&[1, 0, 4, 0, 1, 0x4d, 248, 64, 0, 0x70, 2]);
+        // Without usage bit 6 the vertex stores no path kinds.
+        graph.extend_from_slice(&[1, 0, 4, 0, 1, 0x10, 8, 64, 0, 0x68]);
+        graph
+    }
+
+    #[test]
+    fn reads_the_first_version_as_the_second() {
+        let graph = parse(&first_version()).unwrap();
+        assert_eq!(graph.dimensions, [2, 1]);
+        let [left, right] = &graph.nodes[..] else {
+            panic!("two vertices");
+        };
+        assert_eq!((left.usage, left.point), (0x1f4d, [248, 64]));
+        assert_eq!(left.edges, [Edge { target: 1, kind: 2 }]);
+        assert_eq!((right.usage, right.point), (0x10, [8, 64]));
+        assert_eq!(right.edges, [Edge { target: 0, kind: 0 }]);
+
+        for (usage, stored) in [(0x41, 0x2841), (0x47, 0x0a47), (0x50, 0x50), (0xcd, 0x1fcd)] {
+            let mut bytes = first_version();
+            bytes[25] = usage;
+            assert_eq!(parse(&bytes).unwrap().nodes[0].usage, stored);
+        }
+        let mut bytes = first_version();
+        bytes.pop();
+        assert_eq!(parse(&bytes).unwrap_err(), Error::Vertex(1, 0));
+        bytes[0] = 3;
+        assert_eq!(parse(&bytes).unwrap_err(), Error::Version(3));
     }
 
     #[test]

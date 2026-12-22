@@ -53,13 +53,10 @@ fn installed_worlds_connect_routing_vertices_to_road_lanes() -> Result<()> {
             ) else {
                 continue;
             };
-            let graph = match world_routing::parse(&package.read(graph)?) {
-                Err(world_routing::Error::Version(1)) => {
-                    older += 1;
-                    continue;
-                }
-                other => other.with_context(|| format!("routing graph of {}", path.display()))?,
-            };
+            let graph = package.read(graph)?;
+            older += usize::from(graph[0] == 1);
+            let graph = world_routing::parse(&graph)
+                .with_context(|| format!("routing graph of {}", path.display()))?;
             let components = Components::new(&graph);
             let extents =
                 world_extents(&package.read(description)?, 1.).context("world extents")?;
@@ -83,7 +80,7 @@ fn installed_worlds_connect_routing_vertices_to_road_lanes() -> Result<()> {
     eprintln!(
         "{worlds} world graphs, {vertices} vertices, {runs} lane pairs, {older} version-1 graphs"
     );
-    assert!(worlds > 0 && vertices > 0 && runs > 0);
+    assert!(worlds > 0 && older > 0 && vertices > 0 && runs > 0);
     Ok(())
 }
 
