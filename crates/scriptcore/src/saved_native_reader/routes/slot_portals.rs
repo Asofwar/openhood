@@ -10,11 +10,11 @@ use crate::{
 };
 use oh_formats::{
     lot_routing::{PortalCost, PortalEndpoint as End},
-    types,
+    objd, types,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Pool,
     Ladder,
     Stairs,
@@ -29,22 +29,27 @@ impl Kind {
             3 => Some(Self::Stairs),
             5 => Some(Self::Board),
             6 => Some(Self::Slide),
-            _ => {
-                let key = key.filter(|k| k.type_id == types::OBJD && k.group == 0)?;
-                [
-                    ("PoolHelper", Self::Pool),
-                    ("PoolLadder", Self::Ladder),
-                    ("StairsHelper", Self::Stairs),
-                    ("PlatformHelper", Self::Platform),
-                    ("FountainHelper", Self::Fountain),
-                ]
-                .into_iter()
-                .find_map(|(name, kind)| {
-                    (crate::clip_ids::name_hash(name.as_bytes()) == key.instance).then_some(kind)
-                })
-            }
+            _ => Self::of_helper(key),
         }
     }
+
+    /// The kind of an engine-made helper object, by its catalog key. The
+    /// installed name table leads from the helper's name to that key.
+    pub(super) fn of_helper(key: Option<oh_dbpf::Tgi>) -> Option<Self> {
+        let key = key.filter(|k| k.type_id == types::OBJD && k.group == 0 && k.instance != 0)?;
+        [
+            ("PoolHelper", Self::Pool),
+            ("PoolLadder", Self::Ladder),
+            ("StairsHelper", Self::Stairs),
+            ("PlatformHelper", Self::Platform),
+            ("FountainHelper", Self::Fountain),
+        ]
+        .into_iter()
+        .find_map(|(name, kind)| {
+            (crate::resources::guid_by_name(Some(name)) == key.instance).then_some(kind)
+        })
+    }
+
     fn one_way(self) -> bool {
         matches!(self, Self::Board | Self::Slide)
     }
@@ -80,16 +85,16 @@ impl Kind {
     }
 }
 
-struct Generated {
+pub(super) struct Generated {
     pair: PortalCost,
-    permissions: u64,
-    variants: Vec<([End; 4], u64)>,
+    pub(super) permissions: u64,
+    pub(super) variants: Vec<([End; 4], u64)>,
 }
 
 impl Generated {
     /// `in_water` tells whether a point lies in the pool or fountain that
     /// the kind leads into.
-    fn new(
+    pub(super) fn new(
         kind: Kind,
         pair: PortalCost,
         pets: bool,
@@ -100,29 +105,17 @@ impl Generated {
             permissions: u64::MAX,
             variants: Vec::new(),
         };
-        if !pets || kind == Kind::Ladder {
+        if !pets {
             return Ok(generated);
         }
         generated.permissions = if kind == Kind::Fountain { 0 } else { 0x7ff };
-        if kind.one_way() {
+        if kind.one_way() || kind == Kind::Ladder {
             return Ok(generated);
         }
-        let a = pair.start;
-        let b = pair.end;
-        let dx = b.x - a.x;
-        let dz = b.z - a.z;
-        let norm = dx * dx + dz * dz;
-        if norm <= 0. || !norm.is_finite() {
+        let Some(legs) = legs(pair) else {
             return Ok(generated);
-        }
-        let inv = crate::estimates::inverse_sqrt(norm, 2);
-        let shift = |p: End, d: f32| End {
-            x: p.x + d * (dx * inv),
-            z: p.z + d * (dz * inv),
-            ..p
         };
-        // Four offsets run along the portal axis. The return leg starts at
-        // the opposite endpoint, so its offsets have the opposite sign.
+        let (dx, dz) = (pair.end.x - pair.start.x, pair.end.z - pair.start.z);
         let offsets: &[([f32; 4], u64)] = match kind {
             Kind::Stairs if quarters_over_landing(dx, dz) != 1. => {
                 &[([0.359, 0., 0., 0.], 0xdb_0780)]
@@ -149,8 +142,8 @@ impl Generated {
             ],
             _ => &[],
         };
-        for &([s, e, t, u], mask) in offsets {
-            let points = [shift(a, s), shift(b, e), shift(b, -t), shift(a, -u)];
+        for &(offset, mask) in offsets {
+            let points = legs(offset);
             if kind == Kind::Stairs
                 || (in_water(points[1])?
                     && in_water(points[2])?
@@ -162,6 +155,53 @@ impl Generated {
         }
         Ok(generated)
     }
+
+    /// The passage of a door with Pets installed.
+    pub(super) fn door(pair: PortalCost, record: &objd::Routing) -> Self {
+        // Bit 8 of the build categories opens the default ends to one more
+        // class of path types.
+        let mut permissions = 0xffff_ffff_c0e7_8fff;
+        permissions |= u64::from(record.build_categories >> 8 & 1) << 26;
+        let mut variants = Vec::new();
+        if let Some(legs) = legs(pair) {
+            variants.push((legs([0.066, 0.271, 0.066, 0.271]), 0x18_0780));
+            // A gate two tiles wide that the catalog does not close to large
+            // animals.
+            if record.build_categories & (1 << 3) != 0
+                && record.passage_width == 2
+                && record.secondary_flags & (1 << 4) == 0
+            {
+                variants.push((legs([-0.325, 1.6, -0.325, 1.6]), 0x100_7780));
+                variants.push((legs([-0.325, 3.5, -0.325, 3.5]), 0x2000_0780));
+            }
+        }
+        Self {
+            pair,
+            permissions,
+            variants,
+        }
+    }
+}
+
+/// Four offsets along the axis of the pair make the two points of the way
+/// there and the two of the return leg. That one starts at the opposite end,
+/// so its offsets have the opposite sign.
+fn legs(pair: PortalCost) -> Option<impl Fn([f32; 4]) -> [End; 4]> {
+    let PortalCost {
+        start: a, end: b, ..
+    } = pair;
+    let (dx, dz) = (b.x - a.x, b.z - a.z);
+    let norm = dx * dx + dz * dz;
+    if norm <= 0. || !norm.is_finite() {
+        return None;
+    }
+    let inv = crate::estimates::inverse_sqrt(norm, 2);
+    let shift = move |p: End, d: f32| End {
+        x: p.x + d * (dx * inv),
+        z: p.z + d * (dz * inv),
+        ..p
+    };
+    Some(move |[s, e, t, u]: [f32; 4]| [shift(a, s), shift(b, e), shift(b, -t), shift(a, -u)])
 }
 
 /// How many quarter metres a stair pair is longer than 0.83 m, to the
@@ -173,7 +213,7 @@ fn quarters_over_landing(dx: f32, dz: f32) -> f32 {
     (((length - f64::from(0.83f32)) * 4.) as f32).round_ties_even()
 }
 
-fn in_water(view: &LotView, kind: Kind, p: End) -> Result<bool, Unsupported> {
+pub(super) fn in_water(view: &LotView, kind: Kind, p: End) -> Result<bool, Unsupported> {
     let point = LotPoint {
         x: p.x,
         y: 0.,
@@ -214,7 +254,8 @@ fn generate(
             Ok(End {
                 x: p.x,
                 z: p.z,
-                level: view.nearest_level(p, false)?,
+                // A ladder's slots lie nearer to the floor above.
+                level: view.floor_level(p)?,
             })
         };
         let mut generated = Vec::new();
@@ -237,7 +278,11 @@ fn generate(
     })
 }
 
-fn reconcile(reader: &mut Reader, owner: u64, explicit: u8) -> Result<bool, Unsupported> {
+pub(super) fn reconcile(
+    reader: &mut Reader,
+    owner: u64,
+    explicit: u8,
+) -> Result<bool, Unsupported> {
     let Some(object) = reader
         .world
         .handle_for_guid(owner)
@@ -359,6 +404,35 @@ mod tests {
         assert!(!matches_pair(&a, &b));
     }
 
+    #[test]
+    #[ignore = "requires the installed game"]
+    fn the_installed_name_table_names_every_helper() {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        for (instance, kind) in [
+            (2295, Kind::Pool),
+            (1603, Kind::Stairs),
+            (10_003_078, Kind::Platform),
+            (10_003_475, Kind::Fountain),
+        ] {
+            let key = oh_dbpf::Tgi {
+                type_id: types::OBJD,
+                group: 0,
+                instance,
+            };
+            assert_eq!(Kind::of_helper(Some(key)), Some(kind));
+            assert_eq!(Kind::resolve(0, Some(key)), Some(kind));
+        }
+        let door = oh_dbpf::Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 1811,
+        };
+        assert_eq!(Kind::of_helper(Some(door)), None);
+    }
+
     fn stairs(start: End, end: End) -> Generated {
         let pair = PortalCost {
             owner: 1,
@@ -367,6 +441,36 @@ mod tests {
             cost: Kind::Stairs.cost(),
         };
         Generated::new(Kind::Stairs, pair, true, |_| unreachable!()).unwrap()
+    }
+
+    #[test]
+    fn with_pets_installed_every_kind_restricts_its_default_ends() {
+        let pair = PortalCost {
+            end: End {
+                x: 1.08,
+                ..End::default()
+            },
+            ..PortalCost::default()
+        };
+        // (kind, permissions, number of variants)
+        for (kind, permissions, variants) in [
+            (Kind::Pool, 0x7ff, 2),
+            (Kind::Ladder, 0x7ff, 0),
+            (Kind::Stairs, 0x7ff, 2),
+            (Kind::Platform, 0x7ff, 4),
+            (Kind::Board, 0x7ff, 0),
+            (Kind::Slide, 0x7ff, 0),
+            (Kind::Fountain, 0, 2),
+        ] {
+            // Water begins halfway between the ends.
+            let water = |point: End| Ok(point.x > 0.54);
+            let made = Generated::new(kind, pair, true, water).unwrap();
+            assert_eq!(made.permissions, permissions, "{kind:?}");
+            assert_eq!(made.variants.len(), variants, "{kind:?}");
+            let made = Generated::new(kind, pair, false, water).unwrap();
+            assert_eq!(made.permissions, u64::MAX, "{kind:?}");
+            assert!(made.variants.is_empty(), "{kind:?}");
+        }
     }
 
     #[test]
