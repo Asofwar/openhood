@@ -33,8 +33,10 @@ use oh_formats::{lot, objd, types};
 use oh_world::native_objects::{rotate_vector, NativeObjectState};
 use std::cell::RefCell;
 
-/// Surface masks with established sector rules.
-pub(super) const GROUND: u32 = 0x3;
+/// Surface bits with established sector rules.
+const TERRAIN: u32 = 0x1;
+const FLOOR: u32 = 0x2;
+pub(super) const GROUND: u32 = TERRAIN | FLOOR;
 const AIR: u32 = 0x40;
 /// Area surface attributes: inside a room, outside rooms.
 const INSIDE: u32 = 1;
@@ -146,7 +148,7 @@ pub(super) fn surface_passes(
         _ if in_sea && sector.sea => Some(true),
         // Sea water on a special lot is also read one level up.
         _ if special && (0..=1).contains(&level) => None,
-        GROUND => Some(terrain || floor),
+        TERRAIN..=GROUND => Some((mask & TERRAIN != 0 && terrain) || (mask & FLOOR != 0 && floor)),
         AIR => Some(sector.sea || !(terrain || floor || sector.pool_here || sector.pond)),
         _ => None,
     }
@@ -1286,6 +1288,22 @@ mod tests {
 
     fn sector() -> AreaSector {
         AreaSector::default()
+    }
+
+    #[test]
+    fn one_ground_bit_takes_only_its_own_kind_of_ground() {
+        let bare = sector();
+        let painted = AreaSector { finish: 3, ..bare };
+        let pond = AreaSector { pond: true, ..bare };
+        for (mask, answers) in [(1, [true, false]), (2, [false, true])] {
+            for (sector, answer) in [bare, painted].iter().zip(answers) {
+                let passes = surface_passes(mask, 0, false, false, sector);
+                assert_eq!(passes, Some(answer), "{mask} {sector:?}");
+            }
+            assert_eq!(surface_passes(mask, 0, false, false, &pond), Some(false));
+            assert_eq!(surface_passes(mask, 0, true, false, &bare), None);
+        }
+        assert_eq!(surface_passes(4, 0, false, false, &bare), None);
     }
 
     #[test]

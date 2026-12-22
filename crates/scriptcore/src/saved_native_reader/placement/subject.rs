@@ -560,7 +560,7 @@ fn own_area_subject(
         ));
     }
     if let Some(area) = areas.iter().find(|a| {
-        !matches!(a.surface, 0x3 | 0x40)
+        !matches!(a.surface, 0x1..=0x3 | 0x40)
             || a.intersection & !0x8 != 0
             || a.attributes & !7 != 0
             || a.points.is_empty()
