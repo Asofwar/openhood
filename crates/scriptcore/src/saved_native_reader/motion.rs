@@ -232,6 +232,11 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         place_created(reader, guid);
         return;
     }
+    let routing = reader.routing.as_ref();
+    let outgrown = routing.is_some_and(|routing| routing.outgrows_carry(guid));
+    if outgrown {
+        super::footprints::load_saved(reader, guid);
+    }
     let on_carrier = super::footprints::on_carrier(reader, guid);
     let after = reader.world.world_pose(guid);
     let (lot, level) = standing_place(reader, guid);
@@ -284,12 +289,12 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     drop(misplaced);
     let anew = exterior.is_none()
         && footprint.is_some_and(|state| {
-            super::footprints::needs_new_shapes(state, &routing.shape_levels(guid))
+            outgrown || super::footprints::needs_new_shapes(state, &routing.shape_levels(guid))
         });
     if anew {
         let poses = reader.shape_poses.get(&guid);
         let moved = poses.is_some_and(|poses| after != Some(poses.registered));
-        if was_stale || changed_space || moved {
+        if was_stale || changed_space || moved || routing.is_uncarried(guid) {
             build_anew(reader, guid, lot, level);
         }
         return;

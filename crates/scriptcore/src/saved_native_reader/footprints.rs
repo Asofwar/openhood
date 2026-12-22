@@ -336,6 +336,23 @@ fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     points.iter().map(project).collect()
 }
 
+/// Reads the areas of a saved object whose flags nothing has asked for yet.
+#[cfg(native_stubs)]
+pub(super) fn load_saved(reader: &mut super::Reader, guid: u64) {
+    let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&guid) else {
+        return;
+    };
+    let Ok(resources) = footprints::read_resources(saved.resources) else {
+        return;
+    };
+    let resources = resources.each_ref().map(Option::as_ref);
+    if let Some(state) = FootprintState::new(saved.clone(), resources) {
+        reader
+            .footprints
+            .insert(guid, ObjectFootprint::Loaded(state));
+    }
+}
+
 /// Reads the areas of a created object that no query needed so far.
 pub(super) fn load_created(reader: &mut super::Reader, guid: u64) {
     if let Some(ObjectFootprint::Created(keys, active)) = reader.footprints.get(&guid) {
@@ -727,7 +744,8 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    if needs_new_shapes(state, &levels) {
+    let left_behind = saved_pose != context.pose && routing.outgrows_carry(guid);
+    if left_behind || needs_new_shapes(state, &levels) {
         // The next carry builds them.
         routing.mark_shapes_stale(guid);
         return;
