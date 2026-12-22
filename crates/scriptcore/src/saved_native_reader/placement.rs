@@ -13,7 +13,7 @@ mod depth;
 mod interop;
 mod lot;
 #[cfg(native_stubs)]
-mod lot_mounted;
+pub(super) mod lot_mounted;
 #[cfg(native_stubs)]
 pub(super) mod mounted;
 mod platform;

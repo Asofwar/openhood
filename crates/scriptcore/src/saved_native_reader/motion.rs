@@ -646,26 +646,38 @@ pub(crate) fn set_object_rotation(guid: u64, angle: f32) {
 }
 
 /// Whether SetPosition leaves the object in its manager: a Sim, a boat, a
-/// train, and a stroller unless it goes out into the world.
+/// train, and a stroller unless it goes out into the world. `None` when the
+/// product that tells a stroller from a car cannot be read.
 #[cfg(native_stubs)]
-fn keeps_manager(object: &super::NativeObjectState, into_world: bool) -> bool {
+fn keeps_manager(object: &super::NativeObjectState, into_world: bool) -> Option<bool> {
     const CAR: u32 = 2;
     let spatial = &object.spatial;
     let stroller = || {
-        object
+        let Some(key) = object
             .catalog
             .filter(|key| key.type_id == oh_formats::types::OBJD)
-            .and_then(|key| crate::object_factory::saved_or_catalog(key).ok().flatten())
-            .and_then(|bytes| oh_formats::objd::catalog_is_stroller(&bytes).ok())
-            .unwrap_or(false)
+        else {
+            return Ok(false);
+        };
+        match crate::object_factory::saved_or_catalog(key)? {
+            Some(product) => Ok(oh_formats::objd::catalog_is_stroller(&product)?),
+            None => Ok(false),
+        }
     };
-    spatial.sim
-        || spatial.steering
-            && match spatial.steering_kind {
-                1 | 4 | 5 => true,
-                CAR => !into_world && stroller(),
-                _ => false,
-            }
+    if spatial.sim || !spatial.steering {
+        return Some(spatial.sim);
+    }
+    match spatial.steering_kind {
+        1 | 4 | 5 => Some(true),
+        CAR if !into_world => stroller()
+            .or_else(|error: anyhow::Error| {
+                super::placement::refuse("set_position", || {
+                    format!("object={:016X} reason=product {error:#}", object.guid)
+                })
+            })
+            .ok(),
+        _ => Some(false),
+    }
 }
 
 #[cfg(native_stubs)]
@@ -707,7 +719,7 @@ pub(super) fn set_position(
             position,
         )?;
         let held = super::manager_of_object(reader, guid)?;
-        let follows = keeps_manager(state, destination == global);
+        let follows = keeps_manager(state, destination == global)?;
         let manager = if follows || held == 0 {
             held
         } else {

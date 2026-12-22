@@ -25,7 +25,7 @@ use std::{cell::OnceCell, collections::HashSet};
 
 #[cfg(test)]
 #[path = "lot_tests.rs"]
-mod tests;
+pub(in crate::saved_native_reader) mod tests;
 
 const STAY_IN_ROOM: u32 = 2;
 const CHECK_TILE: u32 = 4;

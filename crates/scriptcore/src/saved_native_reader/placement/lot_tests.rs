@@ -67,7 +67,10 @@ fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn catalog_definition(version: u32, placement: &[u32]) -> Vec<u8> {
+pub(in crate::saved_native_reader) fn catalog_definition(
+    version: u32,
+    placement: &[u32],
+) -> Vec<u8> {
     level_key_definition(version, placement, 0)
 }
 
