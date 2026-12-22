@@ -38,6 +38,11 @@ pub struct Recipe {
     pub leaf_rule: LeafRule,
     /// Levels of detail of the leaves.
     pub leaf_details: LeafDetails,
+    /// Half of the [`closeness`](super::closeness) over which one level or the
+    /// far picture replaces another.
+    pub fade_radius: f32,
+    /// Power of the fade.
+    pub fade_power: f32,
     /// Frond kinds.
     pub fronds: Vec<Frond>,
     /// Which shoots become fronds.
@@ -308,6 +313,19 @@ pub struct LeafDetails {
     pub dropped: f32,
     /// Growth of the cards at each further level.
     pub growth: f32,
+    /// How one level turns into the next.
+    pub fade: LeafFade,
+}
+
+/// How the leaves change between their levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafFade {
+    /// The levels change at once.
+    Sudden,
+    /// Two levels dissolve into each other.
+    Smooth,
+    /// The nearest level stays until the picture replaces the plant.
+    Never,
 }
 
 /// One frond kind.
@@ -418,9 +436,16 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
         },
         leaf_details: LeafDetails {
             count: word(9011, 1)?,
-            dropped: number(9010, 0.)?,
-            growth: number(9009, 0.)?,
+            dropped: number(9010, 0.3)?,
+            growth: number(9009, 0.5)?,
+            fade: match word(9002, 1)? {
+                1 => LeafFade::Smooth,
+                3 => LeafFade::Never,
+                _ => LeafFade::Sudden,
+            },
         },
+        fade_radius: number(9003, 0.07)?,
+        fade_power: number(9004, 0.7)?,
         fronds: (0..plant.len(14_002))
             .map(|index| {
                 Ok(Frond {

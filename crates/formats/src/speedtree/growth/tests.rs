@@ -2,7 +2,8 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::speedtree::recipe::{
-    Bumps, ControlPoint, Crowding, Curve, Flares, FrondRule, Leaf, LeafDetails, LeafRule, Roots,
+    Bumps, ControlPoint, Crowding, Curve, Flares, FrondRule, Leaf, LeafDetails, LeafFade, LeafRule,
+    Roots,
 };
 
 fn flat(value: f32, variance: f32) -> Curve {
@@ -97,7 +98,10 @@ fn plant() -> Recipe {
             count: 1,
             dropped: 0.,
             growth: 0.,
+            fade: LeafFade::Smooth,
         },
+        fade_radius: 0.05,
+        fade_power: 1.,
         fronds: Vec::new(),
         frond_rule: FrondRule {
             enabled: false,
@@ -464,6 +468,7 @@ fn a_farther_level_joins_neighbors_and_enlarges_the_cards() {
         count: 3,
         dropped: 0.,
         growth: 0.25,
+        fade: LeafFade::Smooth,
     };
     let plant = grow(&recipe).unwrap();
     let scales: Vec<_> = plant.leaves.iter().map(|level| level.scale).collect();
@@ -508,8 +513,56 @@ fn leaves_use_the_budget_of_the_plant() {
         count: u32::MAX,
         dropped: 0.,
         growth: 0.,
+        fade: LeafFade::Smooth,
     };
     assert!(grow_within(&recipe, 50_000).is_err());
+}
+
+#[test]
+fn a_distance_chooses_the_levels_and_the_picture() {
+    assert_eq!(
+        [20., 30., 165., 300., 900.].map(|far| crate::speedtree::closeness(far, 30., 300.)),
+        [1., 1., 0.5, 0., 0.]
+    );
+    let mut recipe = plant();
+    recipe.branch_details.count = 2;
+    recipe.frond_details.count = 4;
+    recipe.leaf_details.count = 2;
+    let near = recipe.detail(1.);
+    assert_eq!(
+        (near.branches, near.leaves, near.picture),
+        (Some((0, 0.)), [Some((0, 0.)), None], 0.)
+    );
+    let far = recipe.detail(0.);
+    assert_eq!(
+        (far.branches, far.fronds, far.leaves, far.picture),
+        (None, None, [None; 2], 1.)
+    );
+    assert_eq!(recipe.detail(f32::NAN), far);
+
+    let middle = recipe.detail(0.4);
+    assert_eq!(
+        (middle.branches, middle.fronds),
+        (Some((1, 0.)), Some((2, 0.)))
+    );
+    // The nearest leaves only show up to the near distance. The change to them
+    // takes the last tenth before it.
+    assert_eq!(recipe.detail(0.15).leaves, [Some((1, 0.)), None]);
+    assert_eq!(recipe.detail(0.85).leaves, [Some((1, 0.)), None]);
+    let [Some((0, nearer)), Some((1, farther))] = recipe.detail(0.95).leaves else {
+        panic!("{:?}", recipe.detail(0.95));
+    };
+    assert!(close(nearer, 0.5) && close(farther, 0.5));
+    // The picture is complete before the plant is gone.
+    let last = recipe.detail(0.05);
+    assert!(close(last.picture, 0.75) && close(last.branches.unwrap().1, 0.5));
+    assert_eq!(recipe.detail(0.01).picture, 1.);
+
+    recipe.leaf_details.fade = LeafFade::Sudden;
+    assert_eq!(recipe.detail(0.55).leaves, [Some((0, 0.)), None]);
+    assert_eq!(recipe.detail(0.45).leaves, [Some((1, 0.)), None]);
+    recipe.leaf_details.fade = LeafFade::Never;
+    assert_eq!(recipe.detail(0.01).leaves, [Some((0, 0.)), None]);
 }
 
 proptest! {
@@ -568,7 +621,16 @@ proptest! {
             light_ancestor: words[1],
             bend: None,
         };
-        recipe.leaf_details = LeafDetails { count: words[5], dropped: 0.5, growth: exponent };
+        recipe.leaf_details = LeafDetails { count: words[5], dropped: 0.5, growth: exponent, fade: LeafFade::Smooth };
+        recipe.fade_radius = radius;
+        recipe.fade_power = exponent;
+        for step in 0..=20 {
+            let detail = recipe.detail(step as f32 / 20.);
+            let fades = [detail.branches, detail.fronds, detail.leaves[0], detail.leaves[1]];
+            for (_, fade) in fades.into_iter().flatten() {
+                prop_assert!((0. ..=1.).contains(&fade), "{detail:?}");
+            }
+        }
         if let Ok(plant) = grow_within(&recipe, 100_000) {
             prop_assert!(plant.size.is_finite());
             for leaf in plant.leaves.iter().flat_map(|level| &level.leaves) {
