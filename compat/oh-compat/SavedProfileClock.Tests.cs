@@ -168,12 +168,28 @@ public static class SavedProfileClockTests
         Require(log.Count == 1 && logged("the reaper 0x0000000000000033: situation " + typeof(Household).FullName
             + ", runs nothing, Sim 31 0x0000000000000031 runs Sims3.Gameplay.Objects.Urnstone+KillSim"),
             "name the step the death is in");
+        log.Clear();
+        var reaping = new Sims3.Gameplay.Services.GrimReaperSituation.ReapSoul { Target = walker };
+        reaper.CurrentInteraction = reaping;
+        observe.Invoke(meteor, new object[] { 377L });
+        Require(log.Count == 1 && logged("runs " + reaping.GetType().FullName
+            + " of Sim 31 0x0000000000000031 (NormalStarted)"), "name whose soul is reaped");
+        // The second reaping of a victim that is already gone.
+        reaping.Target = new Sims3.Gameplay.Actors.Sim(0x31) { SimDescription = null };
+        observe.Invoke(meteor, new object[] { 378L });
+        Require(log.Count == 2 && logged(" of a removed Sim 0x0000000000000031"), "survive a removed target");
         Sims3.Gameplay.Services.GrimReaper.Instance = null;
         home.AllActors.Remove(walker);
-        Sims3.SimIFace.Queries.Urnstones = 1;
+        var urnstones = Sims3.SimIFace.Queries.Urnstones;
+        urnstones.Add(new Sims3.Gameplay.Objects.Urnstone(0x41) { DeadSimsDescription = walker.SimDescription });
         observe.Invoke(meteor, new object[] { 450L });
-        Require(logged("Sim 31 0x0000000000000031 left") && logged("urnstones in the world: 1"),
-            "report the end of the death");
+        Require(logged("Sim 31 0x0000000000000031 left") && logged("urnstones in the world: 1")
+            && logged("a new urnstone 0x0000000000000041 of Sim 31"), "report the end of the death");
+        log.Clear();
+        urnstones.Add(new Sims3.Gameplay.Objects.Urnstone(0x42));
+        observe.Invoke(meteor, new object[] { 500L });
+        Require(log.Count == 2 && logged("urnstones in the world: 2")
+            && logged("a new urnstone 0x0000000000000042 of nobody"), "report only the new urnstone");
 
         // Script errors reach the log while the request lives.
         log.Clear();
@@ -426,10 +442,10 @@ namespace Sims3.SimIFace
 
     public static class Queries
     {
-        public static uint Urnstones { get; set; }
-        public static uint CountObjects(Type type)
+        public static readonly List<object> Urnstones = new List<object>();
+        public static Array GetObjects(Type type)
         {
-            return type == typeof(Sims3.Gameplay.Objects.Urnstone) ? Urnstones : 0;
+            return type == typeof(Sims3.Gameplay.Objects.Urnstone) ? Urnstones.ToArray() : null;
         }
     }
 
@@ -479,7 +495,7 @@ namespace Sims3.Gameplay.Actors
             InWorld = true;
         }
 
-        public CAS.SimDescription SimDescription { get; private set; }
+        public CAS.SimDescription SimDescription { get; set; }
         public ActorSystems.OccultManager OccultManager { get; private set; }
         public ActorSystems.InteractionQueue InteractionQueue { get; set; }
         public Core.Lot LotCurrent { get; private set; }
@@ -579,6 +595,17 @@ namespace Sims3.Gameplay.Services
         public object Child { get; set; }
     }
 
+    public sealed class GrimReaperSituation
+    {
+        public sealed class ReapSoul
+        {
+            private enum DeathProgress { NormalStarted }
+            private readonly DeathProgress mDeathProgress = DeathProgress.NormalStarted;
+            public Actors.Sim Target { get; set; }
+            public override string ToString() { return mDeathProgress.ToString(); }
+        }
+    }
+
     public sealed class GrimReaper
     {
         public static GrimReaper Instance { get; set; }
@@ -590,6 +617,10 @@ namespace Sims3.Gameplay.Objects
 {
     public class Urnstone
     {
+        public Urnstone(ulong id) { ObjectId = new SimIFace.ObjectGuid { mValue = id }; }
+        public SimIFace.ObjectGuid ObjectId { get; private set; }
+        public CAS.SimDescription DeadSimsDescription { get; set; }
+
         public sealed class KillSim
         {
             public sealed class Definition { }

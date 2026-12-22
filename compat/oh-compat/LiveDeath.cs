@@ -32,7 +32,7 @@ namespace OpenHood.Compat
         private FieldInfo errorField;
         private Delegate errorListener;
         private long nextCount;
-        private long graves = -1;
+        private HashSet<string> graves;
         private bool started;
         private bool watching = true;
 
@@ -193,14 +193,31 @@ namespace OpenHood.Compat
             if (elapsed < nextCount)
                 return;
             nextCount = checked(elapsed + minuteTicks);
-            var count = simInterface.GetType("Sims3.SimIFace.Queries", true)
-                .GetMethod("CountObjects", new[] { typeof(Type) });
-            if (count == null)
-                throw new MissingMethodException("Sims3.SimIFace.Queries", "CountObjects");
+            WatchGraves();
+        }
+
+        private void WatchGraves()
+        {
+            var query = simInterface.GetType("Sims3.SimIFace.Queries", true)
+                .GetMethod("GetObjects", new[] { typeof(Type) });
+            if (query == null)
+                throw new MissingMethodException("Sims3.SimIFace.Queries", "GetObjects");
             var urnstone = gameplay.GetType("Sims3.Gameplay.Objects.Urnstone", true);
-            long found = Convert.ToInt64(count.Invoke(null, new object[] { urnstone }));
-            if (found != graves)
-                Report("urnstones in the world: " + found);
+            var found = new HashSet<string>();
+            var added = new List<string>();
+            foreach (object grave in (IEnumerable)query.Invoke(null, new object[] { urnstone }) ?? new object[0])
+            {
+                string id = Id(grave);
+                found.Add(id);
+                if (graves == null || graves.Contains(id))
+                    continue;
+                object owner = Get(grave, "DeadSimsDescription");
+                added.Add("a new urnstone 0x" + id + " of "
+                    + (owner == null ? "nobody" : (string)Get(owner, "FullName")));
+            }
+            if (graves == null || found.Count != graves.Count)
+                Report("urnstones in the world: " + found.Count);
+            added.ForEach(Report);
             graves = found;
         }
 
@@ -220,7 +237,7 @@ namespace OpenHood.Compat
                     continue;
                 object situation = find.Invoke(null, new[] { reaper });
                 string state = "situation " + TypeName(situation == null ? null : Get(situation, "Child"))
-                    + ", runs " + TypeName(Get(reaper, "CurrentInteraction"));
+                    + ", runs " + Reaping(Get(reaper, "CurrentInteraction"));
                 foreach (object sim in Actors())
                     if ((bool)Get(Get(sim, "SimDescription"), "IsDead"))
                         state += ", " + Name(sim) + " runs " + TypeName(Get(sim, "CurrentInteraction"));
@@ -230,6 +247,18 @@ namespace OpenHood.Compat
                 reapers[reaper] = state;
                 Report("the reaper 0x" + Id(reaper) + ": " + state);
             }
+        }
+
+        // The reaper may turn to the same victim again, so the target is named.
+        private string Reaping(object interaction)
+        {
+            string name = TypeName(interaction);
+            if (!gameplay.GetType("Sims3.Gameplay.Services.GrimReaperSituation", true)
+                .GetNestedType("ReapSoul").IsInstanceOfType(interaction))
+                return name;
+            object target = Get(interaction, "Target");
+            return name + " of " + (target == null ? "nobody" : Name(target))
+                + " (" + Get(interaction, "mDeathProgress") + ")";
         }
 
         private static string TypeName(object value)
@@ -340,7 +369,8 @@ namespace OpenHood.Compat
 
         private static string Name(object sim)
         {
-            return Get(Get(sim, "SimDescription"), "FullName") + " 0x" + Id(sim);
+            object description = Get(sim, "SimDescription");
+            return (description == null ? "a removed Sim" : Get(description, "FullName")) + " 0x" + Id(sim);
         }
 
         private static string Id(object sim)
