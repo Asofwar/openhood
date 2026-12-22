@@ -21,6 +21,8 @@ mod created_shapes;
 mod lanes;
 #[path = "option_tests.rs"]
 mod options;
+#[path = "sight_tests.rs"]
+mod sight;
 #[path = "special_lot_tests.rs"]
 mod special_lot;
 
@@ -1446,13 +1448,13 @@ fn a_refusal_of_the_world_walk_or_a_crossed_lot_is_recorded_under_the_innermost_
     use crate::saved_native_reader::placement::{Step, REFUSED};
 
     with_lot_frame([6., 1., 8., 0.], |package| {
-        let walk = |world_only, initial, refuse_lot: bool| {
+        let walk = |world_only, facings, refuse_lot: bool| {
             let mut query = request();
             query.start = [5.75, 20., 9.25];
             query.flags = 0;
             query.radius = 2.;
             query.world_only = world_only;
-            query.initial = initial;
+            query.lot.facings = facings;
             refused_steps();
             REFUSED.with(|refused| refused.borrow_mut().take());
             let found = mounted::find(query, Some(package), |point, _| {
@@ -1466,11 +1468,11 @@ fn a_refusal_of_the_world_walk_or_a_crossed_lot_is_recorded_under_the_innermost_
             assert_eq!(found, Err(Unsupported));
             refused_steps()
         };
-        assert_eq!(walk(true, -1, false), [Step::WorldValidator]);
+        assert_eq!(walk(true, 1, false), [Step::WorldValidator]);
         // The walk moves on to the lot, whose own step is the only one named.
-        assert_eq!(walk(false, -1, true), [Step::LotValidator]);
+        assert_eq!(walk(false, 1, true), [Step::LotValidator]);
         // A lot rule that names itself leaves the crossing step silent.
-        assert_eq!(walk(false, 0, true), []);
+        assert_eq!(walk(false, 0x100, true), []);
         let rule = REFUSED.with(|refused| refused.borrow_mut().take());
         assert_eq!(rule.as_deref(), Some("lot_options"));
     });

@@ -239,6 +239,7 @@ steps! {
     LotMissing => "search_lot_missing",
     LotStorey => "search_lot_storey",
     LotWalls => "search_lot_walls",
+    LotSight => "search_lot_sight",
     LotTileBlocked => "search_lot_tile_blocked",
     LotRoom => "search_lot_room",
     LotFloor => "search_lot_floor",

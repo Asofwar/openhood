@@ -276,6 +276,9 @@ fn a_roof_of_the_same_level_covers_its_tiles_and_eaves() {
             search(0, ground),
             Ok(expected(|t| open(t).filter(|_| !under(t))))
         );
+        // AllowPlacementInRoofs drops the test.
+        let covered = roofed(package, 0);
+        assert_eq!(offered(&covered, model, ground, 0x20), Ok(expected(open)));
         // The storey under the roof keeps its tiles.
         assert_eq!(search(0, below), Ok(expected(|_| Some(2.))));
     });
