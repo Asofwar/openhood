@@ -10,7 +10,7 @@ use crate::route_plan::Unsupported;
 
 /// Find the first nonzero attachment before looking up its object. A missing
 /// object does not let a later destination take its place.
-pub(super) fn target(goal: &RouteGoal) -> Option<u64> {
+pub(crate) fn target(goal: &RouteGoal) -> Option<u64> {
     goal.destinations.iter().find_map(|destination| {
         let id = match &destination.shape {
             DestinationShape::Radial { target_id, .. } => *target_id,

@@ -88,6 +88,12 @@ pub(in crate::saved_native_reader) struct Request {
     pub(in crate::saved_native_reader) rear: f32,
     /// The scripts take over when the goal is out of reach of one step.
     pub(in crate::saved_native_reader) replans: bool,
+    /// The scripts may forbid a quadruped's last turn or step.
+    pub(in crate::saved_native_reader) guarded: bool,
+    /// The path belongs to the end of the whole route.
+    pub(in crate::saved_native_reader) last: bool,
+    /// The path prescribes the final orientation.
+    pub(in crate::saved_native_reader) oriented: bool,
 }
 
 /// What the scripts must hear before the last movement is chosen. The caller
@@ -96,6 +102,10 @@ pub(in crate::saved_native_reader) struct Request {
 pub(in crate::saved_native_reader) enum Ask {
     /// The body is too far from the goal for one step.
     OffPath,
+    /// May the Sim turn to the final orientation?
+    Turn,
+    /// May the Sim step to the goal the way it stands now?
+    Step,
 }
 
 /// How the final alignment was reached.
@@ -200,7 +210,8 @@ pub(in crate::saved_native_reader) struct Timeline {
     last_correction: Option<f32>,
     entry: Entry,
     question: Option<Ask>,
-    replies: [Option<bool>; 1],
+    replies: [Option<bool>; 3],
+    refused: bool,
 }
 
 impl Timeline {
@@ -251,7 +262,8 @@ impl Timeline {
             last_correction: None,
             entry: Entry::Arrival,
             question: None,
-            replies: [None; 1],
+            replies: [None; 3],
+            refused: false,
         })
     }
 
@@ -325,6 +337,11 @@ impl Timeline {
 
     pub(in crate::saved_native_reader) fn reply(&mut self, ask: Ask, allowed: bool) {
         self.replies[ask as usize] = Some(allowed);
+    }
+
+    /// The scripts forbade the last movement, so the Sim stays where it is.
+    pub(in crate::saved_native_reader) fn refused(&self) -> bool {
+        self.refused
     }
 
     /// Use up the reply, or leave the question for the caller.

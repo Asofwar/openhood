@@ -245,3 +245,109 @@ fn a_route_stopped_or_replaced_by_the_off_path_handler_does_not_arrive() {
     .unwrap();
     assert_eq!((seen, asked.borrow().len()), (vec![15], 1));
 }
+
+/// Turn the walker into a horse whose path prescribes a quarter turn.
+fn horse(quarter: bool) -> [f32; 4] {
+    let side = std::f32::consts::FRAC_1_SQRT_2;
+    let rotation = if quarter {
+        [0., side, 0., side]
+    } else {
+        [0.; 4]
+    };
+    actor(|a| {
+        a.motion.set_species(0x200);
+        let mut paths = a.paths.to_vec();
+        paths[0].rotation = rotation;
+        a.paths = paths.into();
+    });
+    let mut readers = READERS.lock().unwrap();
+    let r = readers.active.as_mut().unwrap();
+    let Some(SavedPayload::Route(route)) = r.payloads[0].as_mut() else {
+        unreachable!()
+    };
+    let paths = Arc::clone(&r.routes.followers[&SIM].paths);
+    route.get_mut().prepare_start([0; 16]).0.subpaths = paths;
+    rotation
+}
+
+fn turned() -> f32 {
+    let readers = READERS.lock().unwrap();
+    let pose = transform(readers.active.as_ref().unwrap(), SIM).unwrap();
+    pose.rotation[1].abs()
+}
+
+#[test]
+fn a_refused_final_turn_fails_the_route_and_leaves_the_horse_as_it_stands() {
+    let _scene = scene(3., 1000.);
+    let rotation = horse(true);
+    let asked = listen(false, || ());
+    let seen = finish(|_, _| ());
+    assert_eq!(seen, [(15, u32::MAX), (3, 1), (5, 0)]);
+    assert_eq!(
+        *asked.borrow(),
+        [Question::Turn {
+            follower: SIM,
+            target: 0,
+            position: [1000., 0., 3.],
+            rotation,
+            ignored: [vec![7], vec![23]],
+            whole: false,
+        }]
+    );
+    assert!(turned() < 1e-3);
+}
+
+#[test]
+fn a_refusal_that_rests_on_an_unsupported_native_call_does_not_fail_the_route() {
+    let _scene = scene(3., 1000.);
+    horse(true);
+    let asked = listen(false, || {
+        crate::saved_native_reader::record_unimplemented("World_TestObjectPlacementPQEI");
+    });
+    let seen = finish(|_, _| ());
+    assert_no_failure(&seen);
+    assert_eq!(seen.last(), Some(&(5, 0)));
+    assert_eq!(asked.borrow().len(), 1);
+}
+
+#[test]
+fn a_permitted_final_turn_is_played_and_the_route_succeeds() {
+    let _scene = scene(3., 1000.);
+    horse(true);
+    let asked = listen(true, || ());
+    let seen = finish(|_, _| ());
+    assert_no_failure(&seen);
+    assert_eq!(seen, [(15, u32::MAX), (3, 6), (5, 0)]);
+    assert_eq!(asked.borrow().len(), 1);
+    assert!((turned() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+}
+
+#[test]
+fn a_step_without_a_final_orientation_is_tested_with_the_whole_body() {
+    let _scene = scene(0.5, 1000.);
+    horse(false);
+    let asked = listen(false, || ());
+    let seen = finish(|_, _| ());
+    assert_eq!(seen, [(15, u32::MAX), (3, 1), (5, 0)]);
+    let asked = asked.borrow();
+    let [Question::Turn {
+        position,
+        rotation,
+        whole: true,
+        ..
+    }] = asked[..]
+    else {
+        panic!("{asked:?}")
+    };
+    assert_eq!((position, rotation), ([1000., 0., 0.5], [0., 0., 0., 1.]));
+}
+
+#[test]
+fn a_stop_requested_while_the_turn_is_refused_stays_a_cancellation() {
+    let _scene = scene(3., 1000.);
+    horse(true);
+    let asked = listen(false, || actor(|a| a.stop.mode = Some(0)));
+    let seen = finish(|_, _| ());
+    assert_eq!(seen, [(15, u32::MAX), (3, 2)]);
+    assert_eq!(asked.borrow().len(), 1);
+}

@@ -20,6 +20,19 @@ public static class RouteQueryBridgeTests
         throw new InvalidOperationException("off path fixture");
     }
 
+    private static bool turnAnswer;
+
+    private static bool Turn(ulong router, ulong target, float x, float y, float z, float ox, float oy, float oz,
+        float n, ulong[] ignored, ulong[] turnIgnored, bool whole)
+    {
+        Check(router == actor && target == 5, "actor and target");
+        Check(x == 1 && y == 2 && z == 3 && ox == 4 && oy == 5 && oz == 6 && n == 7, "position and rotation");
+        Check(ignored.Length == 2 && ignored[0] == ulong.MaxValue && ignored[1] == 9, "objects ignored by the route");
+        Check(turnIgnored.Length == 0 && whole, "no objects ignored by the turn");
+        calls++;
+        return turnAnswer;
+    }
+
     private static readonly Assembly compat = Assembly.Load("oh-compat");
 
     private static MethodInfo Method(string type, string name)
@@ -59,6 +72,24 @@ public static class RouteQueryBridgeTests
         Check((ulong)received[0] == actor && (bool)received[1], "the router and a forced replan");
         Register(58, "Broken");
         Check(Errors(offPath).Contains("off path fixture"), "a script failure is reported and stays inside");
+
+        var pose = System.Runtime.InteropServices.GCHandle.Alloc(new float[] { 1, 2, 3, 4, 5, 6, 7 },
+            System.Runtime.InteropServices.GCHandleType.Pinned);
+        var list = System.Runtime.InteropServices.GCHandle.Alloc(new ulong[] { ulong.MaxValue, 9 },
+            System.Runtime.InteropServices.GCHandleType.Pinned);
+        Func<int> ask = () => (int)Method("RouteQueryBridge", "AllowTurn").Invoke(null, new object[] { actor, 5UL,
+            pose.AddrOfPinnedObject(), list.AddrOfPinnedObject(), 2u, IntPtr.Zero, 0u, 1u });
+        calls = 0;
+        Check(ask() == 1 && calls == 0, "without a handler the turn is allowed");
+        Register(60, "Turn");
+        Check(ask() == 0 && calls == 1, "a refusal is passed on");
+        turnAnswer = true;
+        Check(ask() == 1 && calls == 2, "a permission is passed on");
+        Register(60, "Broken");
+        Check(Errors(() => Check(ask() == 1, "a broken handler does not forbid")).Contains("Final turn query failed"),
+            "the failure is reported");
+        pose.Free();
+        list.Free();
     }
 
     private static void Check(bool condition, string message)

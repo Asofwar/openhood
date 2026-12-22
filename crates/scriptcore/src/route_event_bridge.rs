@@ -106,12 +106,34 @@ pub extern "system" fn oh_save_enable_route_off_path(callback: Option<OffPath>) 
     i32::from(callback.is_some_and(|delegate| OFF_PATH.set(delegate).is_ok()))
 }
 
+/// Actor, target object, position and rotation, two lists of objects to ignore
+/// and whether the body is tested as a whole. Zero forbids the movement.
+type TurnQuery =
+    extern "system" fn(u64, u64, &[f32; 7], *const u64, u32, *const u64, u32, u32) -> i32;
+
+static TURN: OnceLock<TurnQuery> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_save_enable_route_turn(callback: Option<TurnQuery>) -> i32 {
+    i32::from(callback.is_some_and(|delegate| TURN.set(delegate).is_ok()))
+}
+
 /// A world event whose handler decides how the route goes on. No reader or
 /// payload borrow may be held while it is asked.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Question {
     /// World event 58 with an empty obstacle list and a forced replan.
     OffPath { follower: u64 },
+    /// World event 60 before the last turn or step of a quadruped.
+    Turn {
+        follower: u64,
+        target: u64,
+        position: [f32; 3],
+        rotation: [f32; 4],
+        /// Objects ignored by the route, then by its final turn.
+        ignored: [Vec<u64>; 2],
+        whole: bool,
+    },
 }
 
 impl Question {
@@ -128,6 +150,26 @@ impl Question {
                 }
                 true
             }
+            Self::Turn {
+                follower,
+                target,
+                position: [x, y, z],
+                rotation: [qx, qy, qz, qw],
+                ignored: [route, turn],
+                whole,
+            } => TURN.get().map_or(true, |query| {
+                let pose = [*x, *y, *z, *qx, *qy, *qz, *qw];
+                query(
+                    *follower,
+                    *target,
+                    &pose,
+                    route.as_ptr(),
+                    route.len() as u32,
+                    turn.as_ptr(),
+                    turn.len() as u32,
+                    u32::from(*whole),
+                ) != 0
+            }),
         }
     }
 }

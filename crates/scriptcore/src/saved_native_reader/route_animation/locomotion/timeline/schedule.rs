@@ -166,6 +166,31 @@ impl Timeline {
         (self.transitions(start, true) * scale).max(self.program.profile.step_length)
     }
 
+    /// Horses, deer and grown large dogs need room to turn. The others and
+    /// people are never tested.
+    fn guarded(&self, request: Request) -> bool {
+        let profile = &self.program.profile.variant.profile;
+        request.guarded
+            && match profile.species {
+                0x200 | 0x600 => true,
+                0x400 => profile.age != 2,
+                _ => false,
+            }
+    }
+
+    /// Return whether the movement is allowed now. Otherwise the timeline
+    /// either waits for the reply or has ended the route.
+    fn allowed(&mut self, ask: Ask) -> bool {
+        match self.consult(ask) {
+            Some(false) => {
+                self.refused = true;
+                self.stage = Stage::Done;
+                false
+            }
+            reply => reply.is_some(),
+        }
+    }
+
     /// The scripts replan when the goal is farther than this. The scale does
     /// not depend on the style, unlike the one that begins a movement.
     fn out_of_reach(&self, request: Request) -> bool {
@@ -326,14 +351,14 @@ impl Timeline {
                 }
                 Stage::Align => {
                     self.stage = Stage::Step;
-                    if self.stopping.is_none()
-                        && request.final_turn.abs() >= 2f32.to_radians()
-                        && self.select(
-                            Phase::Turn,
-                            Style::Requested,
-                            [0., 0., request.final_turn],
-                        )?
-                    {
+                    if self.stopping.is_some() || request.final_turn.abs() < 2f32.to_radians() {
+                        continue;
+                    }
+                    if request.last && self.guarded(request) && !self.allowed(Ask::Turn) {
+                        return Ok(());
+                    }
+                    let turn = [0., 0., request.final_turn];
+                    if self.select(Phase::Turn, Style::Requested, turn)? {
                         self.entry = Entry::Arrival;
                     }
                 }
@@ -343,6 +368,11 @@ impl Timeline {
                         if self.out_of_reach(request) {
                             // The answer is not used: the route ends either way.
                             self.consult(Ask::OffPath);
+                            return Ok(());
+                        }
+                        let direct = self.entry == Entry::Short
+                            || self.entry == Entry::Arrival && !request.oriented;
+                        if direct && self.guarded(request) && !self.allowed(Ask::Step) {
                             return Ok(());
                         }
                         self.select(

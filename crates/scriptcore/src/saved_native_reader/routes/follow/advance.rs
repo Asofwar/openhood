@@ -2,8 +2,10 @@
 //! runs while the reader or a payload borrow is held.
 
 use super::{
-    motion::Progress, placement, route_animation, segments, Body, Follower, Reader, RoutingPath,
-    SavedPayload, Unsupported, READERS,
+    motion::{Motion, Progress},
+    placement,
+    route_animation::{self, Ask},
+    segments, Body, Follower, Reader, RoutingPath, SavedPayload, Unsupported, READERS,
 };
 use crate::{
     route_event_bridge::{Event, Question},
@@ -330,16 +332,47 @@ fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>
     actor.segments.changes(path, index, simple)
 }
 
+/// Native calls refused so far. A script that met one while it answered took
+/// the refusal for a "no", so its own "no" says nothing about the world.
+fn refused_calls(reader: &Reader) -> usize {
+    reader.unimplemented.values().sum()
+}
+
 enum Advanced {
     /// Nothing has changed yet: the scripts must be asked first.
-    Asked(route_animation::Ask, Question),
+    Asked(Ask, Question),
     Moved(Progress, Option<Notice>, bool),
 }
 
-fn question(guid: u64, ask: route_animation::Ask) -> Question {
-    match ask {
-        route_animation::Ask::OffPath => Question::OffPath { follower: guid },
-    }
+/// Describe the last movement of `motion` to the scripts.
+fn question(
+    reader: &Reader,
+    guid: u64,
+    motion: &Motion,
+    ask: Ask,
+    facing: [f32; 4],
+) -> Result<Question, Unsupported> {
+    let actor = &reader.routes.followers[&guid];
+    let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
+    let (position, rotation) = match ask {
+        Ask::OffPath => return Ok(Question::OffPath { follower: guid }),
+        Ask::Turn => (path.end_point().ok_or(Unsupported)?, path.rotation),
+        Ask::Step => (motion.goal(path)?, facing),
+    };
+    let Some(SavedPayload::Route(route)) = reader.payloads.get(actor.slot).and_then(Option::as_ref)
+    else {
+        return Err(Unsupported);
+    };
+    let route = route.try_borrow().map_err(|_| Unsupported)?;
+    let (target, ignored) = route.turn_exclusions();
+    Ok(Question::Turn {
+        follower: guid,
+        target,
+        position,
+        rotation,
+        ignored,
+        whole: ask == Ask::Step,
+    })
 }
 
 fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Advanced, Failure> {
@@ -360,7 +393,8 @@ fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Ad
     let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
     let p = at("step", step)?;
     if let Some(ask) = motion.question() {
-        return Ok(Advanced::Asked(ask, question(guid, ask)));
+        let question = question(reader, guid, &motion, ask, old.rotation);
+        return Ok(Advanced::Asked(ask, at("question", question)?));
     }
     // Every lookup that can refuse the step comes before the object moves,
     // so a retried step starts from the same pose.
@@ -429,13 +463,13 @@ fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Ad
     let notice = if p.stopped {
         Some(Notice::Stopped(2))
     } else if p.finished {
-        Some(Notice::Stopped(
-            if actor.body == Body::Animated && actor.index + 1 == actor.paths.len() {
-                6
-            } else {
-                3
-            },
-        ))
+        Some(Notice::Stopped(if actor.motion.refused() {
+            1
+        } else if actor.body == Body::Animated && actor.index + 1 == actor.paths.len() {
+            6
+        } else {
+            3
+        }))
     } else if reader
         .routes
         .intervals
@@ -578,8 +612,10 @@ impl Run {
                 None => return Ok(()),
                 Some(Advanced::Moved(progress, notice, lost)) => break (progress, notice, lost),
                 Some(Advanced::Asked(ask, question)) => {
+                    let before = self.with(|r| Ok::<_, Failure>(refused_calls(r)))?;
                     let allowed = question.ask();
                     self.with(|reader| {
+                        let allowed = allowed || before != Some(refused_calls(reader));
                         let actor = reader.routes.followers.get_mut(&self.guid);
                         actor.ok_or(Unsupported)?.motion.reply(ask, allowed);
                         Ok::<_, Failure>(())

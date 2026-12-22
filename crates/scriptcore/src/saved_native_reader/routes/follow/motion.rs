@@ -216,6 +216,18 @@ impl Motion {
         }
     }
 
+    /// The scripts forbade the last turn or step.
+    pub(super) fn refused(&self) -> bool {
+        matches!(&self.drive, Drive::Animated(body) if body.timeline.refused())
+    }
+
+    pub(super) fn goal(&self, path: &RoutingPath) -> Result<[f32; 3], Unsupported> {
+        match &self.drive {
+            Drive::Animated(body) => body.goal(path),
+            _ => Err(Unsupported),
+        }
+    }
+
     pub(super) fn reply(&mut self, ask: Ask, allowed: bool) {
         if let Some(body) = self.track() {
             body.timeline.reply(ask, allowed);
