@@ -1016,14 +1016,8 @@ impl SavedSceneWorker {
                                 .lock()
                                 .ok()
                                 .and_then(|details| details.requested_revision(request.lot));
-                            let live_frames = view
-                                .as_ref()
-                                .is_some_and(|view| view.draws(request.lot, shown));
-                            if live_frames {
-                                // The next live frame draws it with its live state.
-                                if let Ok(mut details) = worker_details.lock() {
-                                    details.finish_frame(request, Status::Pending);
-                                }
+                            if left_to_live_frames(view.as_ref(), &worker_details, request, shown) {
+                                // It stays pending until such a frame claims it.
                             } else if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
                                 let result = if request.lot == shown {
@@ -1157,6 +1151,23 @@ fn pending_nodes(status: &LotFrameStatus, sim_building: bool) -> u32 {
         0
     };
     sims | objects
+}
+
+/// Gives a claimed lot back when the next live frame draws it anyway, with the
+/// live state that this request does not have.
+fn left_to_live_frames(
+    view: Option<&view_lot::View>,
+    details: &Mutex<LotDetails>,
+    request: DetailRequest,
+    shown: u64,
+) -> bool {
+    let left = view.is_some_and(|view| view.draws(request.lot, shown));
+    if left {
+        if let Ok(mut details) = details.lock() {
+            details.finish_frame(request, Status::Pending);
+        }
+    }
+    left
 }
 
 fn complete_detail_frame(

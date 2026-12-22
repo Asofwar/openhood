@@ -527,6 +527,24 @@ mod tests {
         assert!(view.draws(HOME, HOME) && !view.draws(NEXT, HOME));
         view.settling = Some((NEXT, Instant::now()));
         assert!(view.draws(NEXT, HOME) && !view.draws(FAR, HOME));
+
+        // A request for such a lot leaves it pending for the next live frame.
+        let details = Mutex::new(LotDetails::new([HOME, NEXT, FAR], HOME));
+        let claim = |lot| details.lock().unwrap().next_frame(lot);
+        let left = |view, request| super::super::left_to_live_frames(view, &details, request, HOME);
+        let request = claim(HOME).unwrap();
+        assert_eq!(claim(HOME), None);
+        assert!(left(Some(&view), request));
+        let request = claim(HOME).unwrap();
+        // Before the first live frame there is nothing to leave it to.
+        assert!(!left(None, request));
+        assert_eq!(claim(HOME), None);
+        details
+            .lock()
+            .unwrap()
+            .finish_frame(request, Status::Complete);
+        details.lock().unwrap().set_priority(FAR, 1);
+        assert!(!left(Some(&view), claim(FAR).unwrap()));
     }
 
     fn home_only(lot: u64) -> u32 {

@@ -12,6 +12,9 @@ pub(in crate::saved_scene) struct Elsewhere {
     actors: BTreeMap<u32, (Actor, GpuMesh)>,
     /// Handles of the current models of the Sims last asked for.
     current: Vec<u32>,
+    /// Models that could not be loaded. A Sim gets another one with its next
+    /// outfit, so none of them is tried again while the HUD asks for it.
+    failed: BTreeMap<u32, u64>,
     pipelines: Option<Pipelines>,
     pub(in crate::saved_scene) error: Option<String>,
 }
@@ -19,6 +22,7 @@ pub(in crate::saved_scene) struct Elsewhere {
 impl Elsewhere {
     /// Reads which models the Sims have now and loads one that is neither held
     /// here nor `open` on a lot. One upload in a frame keeps the frame short.
+    /// An error leaves the other Sims to the next frames.
     pub(in crate::saved_scene) fn refresh(
         &mut self,
         visit: impl FnOnce(NeedSimModelV1, SimSinkV2, *mut c_void) -> i32,
@@ -27,15 +31,37 @@ impl Elsewhere {
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<()> {
-        let actors = &self.actors;
-        let spent = Cell::new(false);
+        let asked = Cell::new(None);
+        let loaded = self.load_one(visit, open, &asked, vfs, gpu, preview);
+        if let Some((handle, guid)) = asked.get().filter(|_| loaded.is_err()) {
+            self.failed.insert(handle, guid);
+            return loaded.with_context(|| format!("load the model of Sim {guid:016X}"));
+        }
+        loaded
+    }
+
+    fn load_one(
+        &mut self,
+        visit: impl FnOnce(NeedSimModelV1, SimSinkV2, *mut c_void) -> i32,
+        open: impl Fn(u32, u64) -> bool,
+        asked: &Cell<Option<(u32, u64)>>,
+        vfs: &Vfs,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+    ) -> Result<()> {
+        let (actors, failed) = (&self.actors, &self.failed);
         let mut collector = Collector {
             vfs,
             has_root: &|_| false,
             active: &|handle, guid| {
-                open(handle, guid)
+                let held = open(handle, guid)
                     || actors.get(&handle).is_some_and(|(a, _)| a.guid == guid)
-                    || spent.replace(true)
+                    || failed.get(&handle) == Some(&guid)
+                    || asked.get().is_some();
+                if !held {
+                    asked.set(Some((handle, guid)));
+                }
+                held
             },
             inputs: BTreeMap::new(),
             heads: Vec::new(),
@@ -56,6 +82,7 @@ impl Elsewhere {
         );
         let inputs = collector.inputs;
         self.current = inputs.keys().copied().collect();
+        self.failed.retain(|handle, _| inputs.contains_key(handle));
         self.actors
             .retain(|handle, (actor, _)| inputs.contains_key(handle) && !open(*handle, actor.guid));
         for (handle, input) in inputs {
