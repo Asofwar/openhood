@@ -350,4 +350,37 @@ mod tests {
         assert!(Camera::parse(b"[DefaultLot]\nView=(1,2,nan)\n").is_err());
         Ok(())
     }
+
+    /// Prints what one picture costs. The machine decides the numbers.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_BOOT_SAVE and a GPU"]
+    fn the_saved_home_is_drawn_for_its_picture() -> Result<()> {
+        let _test = super::super::INSTALLED_SCENE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let home = SavedLotSelection::open(Path::new(&save))?;
+        let renderer = SavedSceneRenderer::open()?;
+        let frame = LotThumbnailV1 {
+            lot: home.key.instance,
+            extent: [256, 256],
+            first: 1,
+            last: 1,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let start = Instant::now();
+            let mut resident = Resident::load(&renderer, Path::new(&game), &home, None)?;
+            let loaded = start.elapsed();
+            let pixels = resident.pixels(&renderer, frame)?;
+            eprintln!(
+                "opened in {loaded:.1?}, drawn in {:.1?}",
+                start.elapsed() - loaded
+            );
+            assert_eq!(pixels.len(), 256 * 256 * 4);
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel != &pixels[..4]));
+        }
+        Ok(())
+    }
 }

@@ -341,6 +341,10 @@ fn read_saved_objects(id: u32) -> Result<()> {
     if let Some(travel) = slot.travel_database() {
         mount.add_travel_photos(travel)?;
     }
+    match slot.installed_base_package() {
+        Ok(base) => mount.set_base_pictures(base),
+        Err(error) => eprintln!("Cannot read the pictures of the installed world: {error:#}"),
+    }
     save_resource_scope::set_file_name(slot.active_world_file_name());
     match crate::world_load::metadata::for_save(slot) {
         Ok(key) => save_resource_scope::set_world_name_key(key),
