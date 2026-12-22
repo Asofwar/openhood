@@ -131,8 +131,10 @@ pub const BUILD_MODE_SYMBOL_V1: &[u8] = b"openhood_build_mode_v1\0";
 pub type DoorRuleV1 = extern "system" fn(u64) -> u64;
 pub const DOOR_RULE_SYMBOL_V1: &[u8] = b"openhood_door_rule_v1\0";
 
-/// Whether a door stays in sight in live mode while its wall is down. The answer can
-/// come from the scripts, so it is asked for once when the wall goes down.
+/// Whether a door stays in sight in live mode while its wall is down, or a negative
+/// number when that cannot be told now. The answer can come from the scripts: only the
+/// thread that runs the steps may ask, between two steps and without a lock, once for
+/// each time the wall goes down.
 pub type DoorStaysV1 = extern "system" fn(u64) -> i32;
 pub const DOOR_STAYS_SYMBOL_V1: &[u8] = b"openhood_door_stays_v1\0";
 

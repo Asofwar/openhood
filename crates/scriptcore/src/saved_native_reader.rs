@@ -3786,15 +3786,6 @@ pub(crate) fn door_rooms_to(
     })
 }
 
-/// The rooms on both sides of a door, or none where they cannot be read.
-#[cfg(native_stubs)]
-fn door_room_ids(guid: u64, definition: i32) -> Vec<u32> {
-    door_sides(guid, definition)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-}
-
 /// `None` without a mounted save or for an unknown object.
 #[cfg(native_stubs)]
 fn door_sides(guid: u64, definition: i32) -> Result<Option<Vec<u32>>> {

@@ -790,6 +790,7 @@ mod tests {
                 }
                 gpu.last_view = Some(LastView {
                     lot: shown,
+                    door_rule: 0,
                     camera: None,
                     focus: None,
                     live_view: None,
@@ -907,6 +908,7 @@ mod tests {
             );
             gpu.last_view = Some(LastView {
                 lot: shown,
+                door_rule: 0,
                 camera: None,
                 focus: model,
                 live_view: None,

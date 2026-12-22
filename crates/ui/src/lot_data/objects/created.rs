@@ -410,41 +410,69 @@ mod tests {
     }
 
     #[test]
-    fn a_door_is_asked_about_once_each_time_its_wall_goes_down() -> Result<()> {
-        use std::cell::RefCell;
-        thread_local! {
-            static ASKED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-            static ANSWER: RefCell<i32> = const { RefCell::new(1) };
-        }
-        extern "system" fn ask(door: u64) -> i32 {
-            ASKED.with_borrow_mut(|asked| asked.push(door));
-            ANSWER.with_borrow(|answer| *answer)
-        }
-        let asked = || ASKED.take();
+    fn a_door_keeps_what_it_showed_until_its_answer_comes() -> Result<()> {
+        let down = |door: &mut LotObjects| hides(door, [false; 2], false);
+        let waiting = |door: &LotObjects| door.waiting_doors().collect::<Vec<_>>();
         let mut door = door_between_walls()?;
-        door.set_live_doors(1, Some(ask));
+        door.set_live_doors(Some(1), &[]);
+        assert!(waiting(&door).is_empty());
+        // The door was in sight when its wall went down.
+        assert!(!down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        door.set_live_doors(Some(1), &[(77, false)]);
         for _ in 0..3 {
-            assert!(!hides(&mut door, [false; 2], false));
+            assert!(down(&mut door));
+            assert!(waiting(&door).is_empty());
+            door.set_live_doors(Some(1), &[]);
         }
-        assert_eq!(asked(), [77]);
-        // The wall comes up and goes down again.
+        // A new rule asks again. The door does not flash until then.
+        door.set_live_doors(Some(2), &[]);
+        assert!(down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        door.set_live_doors(Some(2), &[(77, true)]);
+        assert!(!down(&mut door));
+        door.set_live_doors(Some(3), &[]);
+        assert!(!down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        // The same when the wall comes up and goes down again.
+        door.set_live_doors(Some(3), &[(77, false)]);
+        assert!(down(&mut door));
         door.set_lowered_walls(None);
-        ANSWER.set(0);
-        assert!(hides(&mut door, [false; 2], false));
-        assert!(hides(&mut door, [false; 2], false));
-        assert_eq!(asked(), [77]);
-        // New answers are asked for when the rule of the lot changes.
-        ANSWER.set(1);
-        door.set_live_doors(2, Some(ask));
-        assert!(!hides(&mut door, [false; 2], false));
-        assert_eq!(asked(), [77]);
-        // Nobody is asked where every door hides, nor about a window.
-        door.set_live_doors(0, Some(ask));
-        assert!(hides(&mut door, [false; 2], false));
+        assert!(waiting(&door).is_empty());
+        // An answer that comes while the wall is up is of no use.
+        door.set_live_doors(Some(3), &[(77, false)]);
+        assert!(!down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        // Nobody is asked where every door hides. One that did stays hidden when the
+        // scripts begin to decide.
+        door.set_live_doors(Some(0), &[]);
+        assert!(down(&mut door));
+        assert!(waiting(&door).is_empty());
+        door.set_live_doors(Some(4), &[]);
+        assert!(down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        // Nobody is asked about a window.
         let (mut window, _) = window_between_walls()?;
-        window.set_live_doors(1, Some(ask));
-        assert!(hides(&mut window, [false; 2], false));
-        assert!(asked().is_empty());
+        window.set_live_doors(Some(1), &[]);
+        assert!(down(&mut window));
+        assert!(waiting(&window).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_beside_the_window_leaves_the_doors_as_they_are() -> Result<()> {
+        let mut door = door_between_walls()?;
+        door.set_live_doors(Some(1), &[]);
+        assert!(!hides(&mut door, [false; 2], false));
+        door.set_live_doors(Some(1), &[(77, false)]);
+        // A detail view draws the whole lot with its walls up, or with others down.
+        door.set_live_doors(None, &[]);
+        door.set_lowered_walls(None);
+        assert!(hides(&mut door, [false; 2], false));
+        assert_eq!(door.waiting_doors().count(), 0);
+        door.set_live_doors(Some(1), &[]);
+        assert!(hides(&mut door, [false; 2], false));
+        assert_eq!(door.waiting_doors().count(), 0);
         Ok(())
     }
 

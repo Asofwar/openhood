@@ -21,6 +21,11 @@ public static class WorldEventBridgeTests
         return door == 8;
     }
 
+    private static bool FailingQuestion(ulong door)
+    {
+        throw new InvalidOperationException("A question that fails.");
+    }
+
     private static int DepreciatedValue(ulong guid)
     {
         return (int)guid + 1;
@@ -91,6 +96,9 @@ public static class WorldEventBridgeTests
         ExpectAnswer(69, 8, 1, 1);
         ExpectAnswer(69, 9, 1, 0);
         ExpectAnswer(48, 9, 1, 10);
+        // A question that fails has no answer and does not unwind into the native caller.
+        Register(69, "FailingQuestion");
+        ExpectAnswer(69, 8, -2, 0);
         Console.WriteLine("World event bridge tests passed.");
         return 0;
     }

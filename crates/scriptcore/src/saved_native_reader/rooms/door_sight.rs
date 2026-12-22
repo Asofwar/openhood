@@ -3,6 +3,7 @@
 use std::{
     collections::{hash_map::DefaultHasher, BTreeSet},
     hash::{Hash, Hasher},
+    sync::{Mutex, PoisonError},
 };
 
 use super::READERS;
@@ -40,7 +41,7 @@ pub(crate) fn rule(lot: u64) -> u64 {
     };
     let forced = reader.build_changes.doors_forced(lot);
     let tombs = reader.room_markers.rooms(TOMB_ROOM, lot);
-    if !forced && tombs.is_none_or(BTreeSet::is_empty) {
+    if !forced && tombs.map_or(true, BTreeSet::is_empty) {
         return 0;
     }
     let fogged = reader.room_markers.rooms(FOG_OF_EXPLORATION, lot);
@@ -49,36 +50,56 @@ pub(crate) fn rule(lot: u64) -> u64 {
     hasher.finish().max(1)
 }
 
-fn stays_by(guid: u64, ask: impl FnOnce(u64) -> bool) -> bool {
-    // The room grids are read before the reader lock is taken.
-    let sides: Vec<_> = super::super::door_room_ids(guid, 0)
-        .into_iter()
-        .map(|room| room as i16)
-        .collect();
-    let sight = {
-        let Ok(readers) = READERS.lock() else {
-            return false;
-        };
-        let Some(reader) = readers.active.as_ref() else {
-            return false;
-        };
-        let Some(lot) = super::super::manager_of_object(reader, guid) else {
-            return false;
-        };
-        let none = BTreeSet::new();
-        let marked = |kind| reader.room_markers.rooms(kind, lot).unwrap_or(&none);
-        sight(
+/// `sides` reads the rooms on both sides of the door, which only a tomb needs. A door
+/// whose rooms cannot be read stays in sight.
+fn decide(
+    force: bool,
+    tombs: &BTreeSet<i16>,
+    fogged: &BTreeSet<i16>,
+    sides: impl FnOnce() -> Option<Vec<i16>>,
+) -> Sight {
+    let sides = match tombs.is_empty() {
+        true => Some(Vec::new()),
+        false => sides(),
+    };
+    sides.map_or(Sight::Stays, |sides| sight(force, tombs, fogged, &sides))
+}
+
+/// The rooms on both sides of a door. A door without readable rooms is noted once.
+fn sides_of(guid: u64) -> Option<Vec<i16>> {
+    static NOTED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    let error = match super::super::door_sides(guid, 0) {
+        Ok(Some(rooms)) => return Some(rooms.into_iter().map(|room| room as i16).collect()),
+        Ok(None) => anyhow::anyhow!("the door is unknown"),
+        Err(error) => error,
+    };
+    let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if noted.insert(guid) {
+        eprintln!("DOOR_SIGHT_ROOMS_UNREAD door={guid:016X} error=\"{error:#}\"");
+        super::super::record_unimplemented("ShouldDoorBeVisibleInLiveMode rooms");
+    }
+    None
+}
+
+/// `None` while no world is open or the lot of the door is unknown.
+fn stays_by(guid: u64, ask: impl FnOnce(u64) -> bool) -> Option<bool> {
+    let (force, tombs, fogged) = {
+        let readers = READERS.lock().ok()?;
+        let reader = readers.active.as_ref()?;
+        let lot = super::super::manager_of_object(reader, guid)?;
+        let marked = |kind| reader.room_markers.rooms(kind, lot).cloned();
+        (
             reader.build_changes.doors_forced(lot),
-            marked(TOMB_ROOM),
-            marked(FOG_OF_EXPLORATION),
-            &sides,
+            marked(TOMB_ROOM).unwrap_or_default(),
+            marked(FOG_OF_EXPLORATION).unwrap_or_default(),
         )
     };
-    match sight {
+    // The room grids and the scripts are reached without the reader lock.
+    Some(match decide(force, &tombs, &fogged, || sides_of(guid)) {
         Sight::Stays => true,
         Sight::AskScript => ask(guid),
         Sight::Hides => false,
-    }
+    })
 }
 
 /// See [`crate::lot_focus::DoorRuleV1`].
@@ -92,7 +113,7 @@ pub extern "system" fn openhood_door_rule_v1(lot: u64) -> u64 {
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn openhood_door_stays_v1(guid: u64) -> i32 {
-    i32::from(stays_by(guid, crate::script_events::door_stays_in_sight))
+    stays_by(guid, crate::script_events::door_stays_in_sight).map_or(-1, i32::from)
 }
 
 #[cfg(test)]
@@ -120,6 +141,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_tomb_needs_the_rooms_and_a_door_without_them_stays() {
+        let none = BTreeSet::new();
+        let tomb = BTreeSet::from([5]);
+        let unasked = || panic!("read the rooms of an ordinary door");
+        assert_eq!(decide(false, &none, &none, unasked), Sight::Hides);
+        assert_eq!(decide(true, &none, &tomb, unasked), Sight::AskScript);
+        assert_eq!(decide(false, &tomb, &none, || None), Sight::Stays);
+        assert_eq!(decide(true, &tomb, &none, || None), Sight::Stays);
+        assert_eq!(
+            decide(false, &tomb, &none, || Some(vec![0, 3])),
+            Sight::Hides
+        );
+        assert_eq!(
+            decide(false, &tomb, &none, || Some(vec![5, 3])),
+            Sight::AskScript
+        );
+    }
+
+    #[test]
     fn the_rule_changes_with_the_flag_and_the_markers_in_live_mode_only() -> anyhow::Result<()> {
         use super::super::super::{SavedLotBinding, SavedNativeReader, TEST_WORLD};
         use crate::user_tools::PlayMode;
@@ -142,7 +182,11 @@ mod tests {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
         assert_eq!(rule(lot), 0);
+        assert_eq!(stays_by(1, |_| true), None, "an unknown door");
         update(&|reader| reader.build_changes.force_doors(lot, true));
+        // The flag is no change of the building.
+        let first = super::super::changes::frame(lot, 0).map(|frame| frame.revision);
+        assert_eq!(first.unwrap_or_default(), 0);
         let forced = rule(lot);
         assert_ne!(forced, 0);
         assert_eq!(rule(lot), forced);

@@ -270,6 +270,7 @@ fn step(
     read_speed: bool,
     profile: Option<NativeProfile>,
 ) -> Result<Completed> {
+    surface.doors.ask();
     if follow {
         let selected = driver.selected_actor()?;
         if let Some(follow) = &mut surface.lock().follow {
@@ -386,6 +387,43 @@ mod tests {
             calls: Vec::new(),
             fail: false,
         }
+    }
+
+    #[test]
+    fn doors_are_asked_about_before_the_step_without_the_viewport() -> Result<()> {
+        static SURFACE: Mutex<Option<Surface>> = Mutex::new(None);
+        static ASKED: Mutex<Vec<thread::ThreadId>> = Mutex::new(Vec::new());
+        extern "system" fn rule(_: u64) -> u64 {
+            1
+        }
+        extern "system" fn stays(_: u64) -> i32 {
+            let surface = SURFACE.lock().unwrap().clone().unwrap();
+            drop(surface.lock());
+            ASKED.lock().unwrap().push(thread::current().id());
+            1
+        }
+        struct Driver;
+        impl WindowDriver for Driver {
+            fn advance(&mut self, _: i32) -> Result<i64> {
+                assert_eq!(*ASKED.lock().unwrap(), [thread::current().id()]);
+                Ok(25)
+            }
+            fn current_speed(&mut self) -> Result<i32> {
+                Ok(1)
+            }
+            fn selected_actor(&mut self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+        }
+        let surface = Surface::new(7, no_display);
+        *SURFACE.lock().unwrap() = Some(surface.clone());
+        surface.doors.connect((rule, stays));
+        surface.doors.wait(7, 1, vec![9]);
+        for _ in 0..2 {
+            step(&mut Driver, &surface, -1, false, false, None)?;
+        }
+        assert_eq!(surface.doors.take_answers(7, 1), [(9, true)]);
+        Ok(())
     }
 
     #[test]

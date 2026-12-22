@@ -2107,9 +2107,7 @@ mod picking;
 mod room_light;
 mod terrain_update;
 mod weather;
-pub use super::objects::{
-    AskDoor, ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay,
-};
+pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
@@ -3011,7 +3009,7 @@ impl OpenLot {
             structures.visible_parts_from(
                 gaze,
                 options.view,
-                &lowered,
+                (&lowered, self.objects.build_mode()),
                 options.roofs,
                 &mut self.visible_parts,
             )?;

@@ -63,12 +63,10 @@ impl State {
         self.0.get(&id).is_some_and(|lot| lot.force)
     }
 
+    /// The doors are asked about by [`super::door_sight::rule`], so the building has not
+    /// changed.
     pub(super) fn force_doors(&mut self, id: u64, enabled: bool) {
-        let lot = self.0.entry(id).or_default();
-        if lot.force != enabled {
-            lot.force = enabled;
-            lot.changed();
-        }
+        self.0.entry(id).or_default().force = enabled;
     }
 
     pub(super) fn bulldozed(&mut self, id: u64) {

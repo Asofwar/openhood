@@ -57,6 +57,7 @@ mod clocks;
 mod created_models;
 mod debug_lines;
 mod device;
+mod doors;
 mod export_portrait;
 mod floor_marks;
 mod hud;
@@ -1591,6 +1592,7 @@ struct SavedSceneRenderer {
 #[derive(Clone, Copy)]
 struct LastView {
     lot: u64,
+    door_rule: u64,
     camera: Option<SavedCameraProjection>,
     focus: Option<sims::Focus>,
     live_view: Option<LiveViewV1>,
@@ -2011,9 +2013,20 @@ impl SavedSceneRenderer {
         }
         lot.set_tool_model(live.map_or(0, |(sources, _)| (sources.tool_model)()));
         lot.set_build_mode(live.is_some_and(|(sources, _)| (sources.build_mode)() != 0));
+        // Only the window asks about doors. Other views leave them as they are.
+        let doors = (self.window.as_ref())
+            .filter(|_| viewport.is_some())
+            .zip(live)
+            .map(|(window, (sources, _))| {
+                window
+                    .doors
+                    .connect((sources.door_rule, sources.door_stays));
+                (&window.doors, (sources.door_rule)(lot_id))
+            });
+        let answers = doors.map(|(doors, rule)| doors.take_answers(lot_id, rule));
         lot.set_live_doors(
-            live.map_or(0, |(sources, _)| (sources.door_rule)(lot_id)),
-            live.map(|(sources, _)| sources.door_stays),
+            doors.map(|(_, rule)| rule),
+            answers.as_deref().unwrap_or_default(),
         );
         let (bound, overlays, faded) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
@@ -2135,6 +2148,7 @@ impl SavedSceneRenderer {
         if has_ui {
             self.last_view = Some(LastView {
                 lot: lot_id,
+                door_rule: doors.map_or(0, |(_, rule)| rule),
                 camera: applied,
                 focus,
                 live_view,
@@ -2193,6 +2207,9 @@ impl SavedSceneRenderer {
         drop(submission);
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
+        if let Some((doors, rule)) = doors {
+            doors.wait(lot_id, rule, lot.waiting_doors());
+        }
         if let Some((epoch, publish)) = coverage {
             let words = lot.object_coverage()?;
             // SAFETY: the synchronous publisher copies these words before returning.
@@ -2274,6 +2291,8 @@ impl SavedSceneRenderer {
             light: last.light,
         };
         let settings = last.settings;
+        // The doors keep their last answers. New ones wait for the next step.
+        lot.set_live_doors(Some(last.door_rule), &[]);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.renderer
             .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
@@ -2312,6 +2331,7 @@ impl SavedSceneRenderer {
         }
         finish_gpu_work(&self.device, validation)?;
         frame.context("redraw the saved lot for the window camera")?;
+        (window.doors).wait(last.lot, last.door_rule, lot.waiting_doors());
         Ok(true)
     }
 }
