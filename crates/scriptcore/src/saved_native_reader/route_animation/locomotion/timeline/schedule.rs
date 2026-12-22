@@ -60,7 +60,9 @@ impl Timeline {
     }
 
     /// An ordinary stop can leave too much path for one final step.
-    /// Retry in the initial style, keeping the original step threshold.
+    /// Set out again in the initial style, which decides about the rest as at
+    /// the start of a route. Every pass plays its clips, so none is endless
+    /// within a frame.
     fn correct_shortfall(&mut self, remaining: f32) -> Result<(), Unsupported> {
         let profile = &self.program.profile;
         if profile.step_length.abs() < 1. / 65536.
@@ -68,13 +70,6 @@ impl Timeline {
         {
             return Ok(());
         }
-        if self
-            .last_correction
-            .is_some_and(|before| remaining >= before)
-        {
-            return Err(Unsupported);
-        }
-        self.last_correction = Some(remaining);
         if self.program.base.style != profile.variant.style {
             let program = Arc::make_mut(&mut self.program);
             let cycle = *program.base.phases.get(&Phase::Cycle).ok_or(Unsupported)?;
@@ -289,7 +284,6 @@ impl Timeline {
         self.target = 0;
         self.played = 0;
         self.refit = false;
-        self.last_correction = None;
         self.fresh = true;
         self.stage = Stage::Begin;
     }
@@ -306,7 +300,7 @@ impl Timeline {
                 Stage::Begin => {
                     let start = p.start;
                     let minimum = self.minimum(start);
-                    let short = self.last_correction.is_none() && request.remaining < minimum;
+                    let short = request.remaining < minimum;
                     if short || request.remaining <= 0. {
                         self.entry = if !short {
                             Entry::Arrival
