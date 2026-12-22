@@ -28,6 +28,7 @@ namespace OpenHood.Compat
         private readonly long minuteTicks;
         private readonly bool direct;
         private readonly Dictionary<object, string> states = new Dictionary<object, string>();
+        private readonly Dictionary<object, string> reapers = new Dictionary<object, string>();
         private FieldInfo errorField;
         private Delegate errorListener;
         private long nextCount;
@@ -188,6 +189,7 @@ namespace OpenHood.Compat
                 states.Remove(sim);
                 Report(Name(sim) + " left the household's Sims in the world");
             }
+            WatchReapers();
             if (elapsed < nextCount)
                 return;
             nextCount = checked(elapsed + minuteTicks);
@@ -200,6 +202,39 @@ namespace OpenHood.Compat
             if (found != graves)
                 Report("urnstones in the world: " + found);
             graves = found;
+        }
+
+        // A death that stops half way stops in one of these interactions.
+        private void WatchReapers()
+        {
+            object service = gameplay.GetType("Sims3.Gameplay.Services.GrimReaper", true)
+                .GetProperty("Instance", Static).GetValue(null, null);
+            if (service == null)
+                return;
+            var find = Method(gameplay.GetType("Sims3.Gameplay.Services.ServiceSituation", true),
+                "FindServiceSituationInvolving");
+            foreach (object description in (IEnumerable)Get(service, "Pool"))
+            {
+                object reaper = Get(description, "CreatedSim");
+                if (reaper == null)
+                    continue;
+                object situation = find.Invoke(null, new[] { reaper });
+                string state = "situation " + TypeName(situation == null ? null : Get(situation, "Child"))
+                    + ", runs " + TypeName(Get(reaper, "CurrentInteraction"));
+                foreach (object sim in Actors())
+                    if ((bool)Get(Get(sim, "SimDescription"), "IsDead"))
+                        state += ", " + Name(sim) + " runs " + TypeName(Get(sim, "CurrentInteraction"));
+                string known;
+                if (reapers.TryGetValue(reaper, out known) && known == state)
+                    continue;
+                reapers[reaper] = state;
+                Report("the reaper 0x" + Id(reaper) + ": " + state);
+            }
+        }
+
+        private static string TypeName(object value)
+        {
+            return value == null ? "nothing" : value.GetType().FullName;
         }
 
         private void Note(object sim, string refusal)
@@ -305,9 +340,13 @@ namespace OpenHood.Compat
 
         private static string Name(object sim)
         {
+            return Get(Get(sim, "SimDescription"), "FullName") + " 0x" + Id(sim);
+        }
+
+        private static string Id(object sim)
+        {
             object id = Get(sim, "ObjectId");
-            return Get(Get(sim, "SimDescription"), "FullName") + " 0x"
-                + ((ulong)id.GetType().GetField("mValue", Instance).GetValue(id)).ToString("X16");
+            return ((ulong)id.GetType().GetField("mValue", Instance).GetValue(id)).ToString("X16");
         }
 
         private static object Call(object target, string name)

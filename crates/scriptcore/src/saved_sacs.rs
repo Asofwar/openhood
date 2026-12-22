@@ -14,6 +14,8 @@ mod props;
 mod request;
 #[cfg(native_stubs)]
 pub(super) use props::{PropOutcome, Scene};
+#[cfg(native_stubs)]
+pub(super) use request::Place;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
 pub(super) use request::{Bridge, EnterRelease, Frame, Refusal};

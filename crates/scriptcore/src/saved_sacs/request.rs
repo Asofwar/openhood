@@ -9,6 +9,10 @@ use std::collections::{BTreeSet, VecDeque};
 pub(super) mod closing;
 #[cfg(native_stubs)]
 mod snapshot;
+#[cfg(native_stubs)]
+mod waiting;
+#[cfg(native_stubs)]
+pub(crate) use waiting::Place;
 
 const CLEAR: u32 = 1;
 const INTERRUPT: u32 = 2;

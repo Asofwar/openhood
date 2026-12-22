@@ -1906,6 +1906,8 @@ pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) 
     }
 }
 
+#[cfg(native_stubs)]
+pub(crate) use sacs::long_wait::check as long_sacs_waits;
 pub(crate) use sacs::{enter_sacs_state, update_sacs};
 
 /// A driver acquired at runtime or restored from the save.

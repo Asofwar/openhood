@@ -151,6 +151,24 @@ public static class SavedProfileClockTests
         walker.InteractionQueue.Killing = true;
         observe.Invoke(meteor, new object[] { 374L });
         Require(logged("cannot be killed: KillSim is already queued"), "an accepted Kill is visible");
+
+        // The scene is named by its actors' interactions, once per change.
+        log.Clear();
+        var reaper = new Sims3.Gameplay.Actors.Sim(0x33);
+        reaper.SimDescription.CreatedSim = reaper;
+        Sims3.Gameplay.Services.GrimReaper.Instance = new Sims3.Gameplay.Services.GrimReaper();
+        Sims3.Gameplay.Services.GrimReaper.Instance.Pool.AddRange(
+            new[] { reaper.SimDescription, parent.SimDescription });
+        Sims3.Gameplay.Services.ServiceSituation.Current =
+            new Sims3.Gameplay.Services.Situation { Child = new Household() };
+        walker.SimDescription.IsDead = true;
+        walker.CurrentInteraction = new Sims3.Gameplay.Objects.Urnstone.KillSim();
+        observe.Invoke(meteor, new object[] { 375L });
+        observe.Invoke(meteor, new object[] { 376L });
+        Require(log.Count == 1 && logged("the reaper 0x0000000000000033: situation " + typeof(Household).FullName
+            + ", runs nothing, Sim 31 0x0000000000000031 runs Sims3.Gameplay.Objects.Urnstone+KillSim"),
+            "name the step the death is in");
+        Sims3.Gameplay.Services.GrimReaper.Instance = null;
         home.AllActors.Remove(walker);
         Sims3.SimIFace.Queries.Urnstones = 1;
         observe.Invoke(meteor, new object[] { 450L });
@@ -477,6 +495,7 @@ namespace Sims3.Gameplay.Actors
         public bool OnJob { get; set; }
         public bool Killable { get; set; }
         public int Deaths { get; private set; }
+        public object CurrentInteraction { get; set; }
 
         public bool CanBeKilled()
         {
@@ -551,6 +570,19 @@ namespace Sims3.Gameplay.Services
     public static class ServiceSituation
     {
         public static bool IsSimOnJob(Actors.Sim sim) { return sim.OnJob; }
+        public static Situation Current;
+        public static Situation FindServiceSituationInvolving(Actors.Sim sim) { return Current; }
+    }
+
+    public sealed class Situation
+    {
+        public object Child { get; set; }
+    }
+
+    public sealed class GrimReaper
+    {
+        public static GrimReaper Instance { get; set; }
+        public readonly List<CAS.SimDescription> Pool = new List<CAS.SimDescription>();
     }
 }
 
@@ -670,6 +702,8 @@ namespace Sims3.Gameplay.CAS
         public bool IsGhost { get; set; }
         public bool CanBeKilledOnJob { get; set; }
         public DeathType DeathStyle { get { return DeathType.None; } }
+        public bool IsDead { get; set; }
+        public Actors.Sim CreatedSim { get; set; }
     }
 }
 

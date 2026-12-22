@@ -6,6 +6,8 @@ use oh_world::native_objects::{NativeObjectState, NativeObjects};
 const HOST: u64 = 0xfedc_ba98_7654_3210;
 
 #[cfg(native_stubs)]
+mod long_wait;
+#[cfg(native_stubs)]
 mod props;
 #[cfg(native_stubs)]
 mod release;
