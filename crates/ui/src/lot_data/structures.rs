@@ -16,6 +16,7 @@ mod roof_edits;
 mod walls;
 
 pub(super) use gables::GableWall;
+pub(super) use walls::HALF_WALL_HEIGHT;
 use walls::{wall_joins, WallGeometry, WALL_TOP_COLOR};
 
 use super::interior_lightmaps::{self, LightmapAnchor, LightmapRooms, LightmapSource};
@@ -414,6 +415,8 @@ pub(super) enum WallSide {
 pub(super) struct WallHeights {
     pub bottom: [f32; 2],
     pub top: [f32; 2],
+    /// The fence preset whose own low wall this is; `None` for an ordinary wall.
+    pub half_wall: Option<Tgi>,
 }
 
 /// Room data that decides how building surfaces are cut away and lit.
@@ -631,10 +634,11 @@ pub(super) fn prepare_with_openings(
             WallHeights {
                 bottom: [elevation; 2],
                 top: [elevation + wall.height; 2],
+                half_wall: None,
             }
         })
     };
-    let joins = wall_joins(&lot.walls, lot.cell_size, |wall| wall_heights(wall).bottom);
+    let joins = wall_joins(&lot.walls, lot.cell_size, wall_heights);
     // Flat floors as (level, plane height, min corner, max corner), for wall caps.
     let flat_floors: Vec<_> = lot
         .floors
@@ -2002,6 +2006,7 @@ mod tests {
                 WallHeights {
                     bottom: [0.75; 2],
                     top: [0.75 + lot.walls[0].height; 2],
+                    half_wall: None,
                 },
             )]),
         )?

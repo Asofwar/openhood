@@ -794,9 +794,15 @@ fn prepare_open_lot(
         object_appearance = parts.object_appearance;
         let mut bindings = parts.finishes;
         let stilts = std::mem::take(&mut bindings.stilts);
+        let fences = std::mem::take(&mut bindings.fences);
         finishes = installed::apply_surface_finishes(&mut lot, bindings, parts.ground_floors);
         wall_heights = parts.wall_heights;
         wall_geometry = parts.wall_geometry;
+        let fence_issues = fences.apply(&mut lot, &mut wall_heights, &vfs, &mut object_appearance);
+        if !fence_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
+            wall_geometry = LotDetailStatus::Unknown;
+        }
+        structure_issues.extend(fence_issues);
         if let Some(ground) = parts.world_ground {
             let ground_color = installed::world_ground::close_color(
                 &vfs, &ground, lot.size, dimensions,
@@ -3633,6 +3639,9 @@ mod camera_tests {
         let mut dropped = Vec::new();
         let (mut compared, mut differ) = (0, 0);
         let (mut windows, mut stray) = (0, 0);
+        // Fence edges without a wall, half walls, and lots with half walls.
+        let mut fences = [0; 3];
+        let mut built_fences = 0;
         let (mut heights, mut holes) = (BTreeSet::new(), Vec::new());
         for key in lots {
             let read = match installed::read_lot_edit(save, key, base, Vec::new()) {
@@ -3642,11 +3651,27 @@ mod camera_tests {
                     continue;
                 }
             };
-            let (mut spec, parts) = (read.spec, read.catalog);
+            let (mut spec, mut parts) = (read.spec, read.catalog);
+            let (edges, objects) = (spec.walls.len(), spec.objects.len());
+            let mut issues = std::mem::take(&mut parts.finishes.fences).apply(
+                &mut spec,
+                &mut parts.wall_heights,
+                &vfs,
+                &mut parts.object_appearance,
+            );
+            built_fences += spec.objects.len() - objects;
             let built = spec.walls.len();
+            let halves = (parts.wall_heights.values())
+                .filter(|heights| heights.half_wall.is_some())
+                .count();
+            fences[0] += edges - built;
+            fences[1] += halves;
+            fences[2] += usize::from(halves > 0);
             // Walls without a floor plane above them.
             let mut upper: Vec<_> = (spec.walls.iter())
                 .filter(|wall| wall.level > 0 && wall.id & 0x8000_0000 == 0)
+                // A half wall ends inside a sheet of a full storey, by its cutout.
+                .filter(|wall| parts.wall_heights[&wall.id].half_wall.is_none())
                 .filter(|wall| spec.levels.iter().all(|level| level.id != wall.level + 1))
                 .filter_map(|wall| {
                     let heights = parts.wall_heights.get(&wall.id)?;
@@ -3655,11 +3680,11 @@ mod camera_tests {
                 .collect();
             let finishes =
                 installed::apply_surface_finishes(&mut spec, parts.finishes, parts.ground_floors);
-            let mut issues: Vec<_> = read
-                .issues
-                .into_iter()
-                .filter(|issue| issue.contains("wall") && !issue.contains("identified"))
-                .collect();
+            issues.extend(
+                read.issues
+                    .into_iter()
+                    .filter(|issue| issue.contains("wall") && !issue.contains("identified")),
+            );
             let mut open = 0;
             let appearance = &parts.object_appearance;
             let (saved, ..) = installed::openings::collect(
@@ -3729,7 +3754,9 @@ mod camera_tests {
         }
         eprintln!("compared {compared} tops, {differ} differ");
         assert!(dropped.is_empty(), "{dropped:?}");
-        assert!(compared > 3900, "{compared}");
+        assert_eq!(fences, [5081, 837, 21]);
+        eprintln!("{built_fences} fence segments and posts");
+        assert!(compared > 2700, "{compared}");
         // Two walls of AE66005049690B40 start under the end of a higher roof;
         // the original raises them to it there.
         assert_eq!(differ, 6);
