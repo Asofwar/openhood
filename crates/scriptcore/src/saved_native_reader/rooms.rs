@@ -141,8 +141,7 @@ fn portals<T: Default>(
     f(&map)
 }
 
-/// Like [`portals`], but leaves the tables of the other lots alone unless
-/// one of them awaits a rebuild.
+/// Like [`portals`], but leaves the tables of the other lots alone.
 fn lot_slots<T: Default>(
     reader: &Reader,
     package: &Package,
@@ -156,7 +155,8 @@ fn lot_slots<T: Default>(
         return Ok(T::default());
     }
     let ground = |x, z| ground_height(reader, package, x, z);
-    let world = SavedSearchWorld::for_slot_queries(reader, package, &reader.routes.cache, &ground)
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::for_slot_queries(reader, package, cache, &ground, lot)
         .context("missing lot routing")?;
     let current = world.current_lot(lot);
     let current = current.map_err(|_| anyhow!("invalid portal updates"))?;

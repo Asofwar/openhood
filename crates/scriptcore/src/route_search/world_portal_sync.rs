@@ -75,44 +75,34 @@ impl super::world::SavedSearchWorld<'_> {
         Ok(true)
     }
 
-    /// Whether some lot's portals changed since its tables were last built.
-    pub(super) fn awaits_rebuild(&self) -> bool {
-        self.reader.is_some_and(|reader| {
-            let lots = &reader.portal_edits.lots;
-            let mut tables = self.portals.iter();
-            tables.any(|(id, _)| lots.get(id).is_some_and(LotEdits::awaits_rebuild))
-        })
+    /// Whether the lot's portals changed since its tables were last built.
+    pub(super) fn awaits_rebuild(&self, lot: u64) -> bool {
+        let edits = self.reader.map(|reader| &reader.portal_edits.lots);
+        let changes = edits.and_then(|lots| lots.get(&lot));
+        changes.is_some_and(LotEdits::awaits_rebuild)
     }
 
     /// The portals of a lot as [`Self::refresh_portals`] would leave them,
-    /// without copying the tables of every edited lot. A rebuild can fail on
-    /// any lot, which refuses the question here as it does there.
+    /// without copying the tables of every edited lot. Unlike there, only a
+    /// failed rebuild of this lot refuses: its slots do not depend on others.
     pub(crate) fn current_lot(&self, lot: u64) -> Result<CurrentLot<'_>, Unsupported> {
         let edits = &self.reader.ok_or(Unsupported)?.portal_edits;
         let locks = &self.routing.ok_or(Unsupported)?.portal_locks;
-        let mut rebuilt = None;
-        for (id, tables) in self.portals.iter() {
-            let enabled = *locks.get(id).ok_or(Unsupported)?;
-            let Some(changes) = edits.lots.get(id).filter(|c| c.awaits_rebuild()) else {
-                continue;
-            };
-            let mut current = tables.connectivity.clone();
-            current.lock_callbacks = enabled;
-            self.replay_lot(*id, &mut current, edits, changes)?;
-            if *id == lot {
-                rebuilt = Some(current);
-            }
-        }
+        let enabled = *locks.get(&lot).ok_or(Unsupported)?;
         let tables = self.lot_portals(lot, None).ok_or(Unsupported)?.lot;
-        let changes = edits.lots.get(&lot);
-        let snapshot = changes.and_then(|changes| changes.rebuilt.as_deref());
-        let (connectivity, permissions) = match (rebuilt, snapshot) {
-            (Some(current), _) => (Cow::Owned(current), None),
-            (None, Some(snapshot)) => (Cow::Borrowed(snapshot), None),
-            (None, None) => (
-                Cow::Borrowed(&tables.connectivity),
-                changes.map(|changes| &changes.permissions),
-            ),
+        let saved = Cow::Borrowed(&tables.connectivity);
+        let (connectivity, permissions) = match edits.lots.get(&lot) {
+            None => (saved, None),
+            Some(changes) if changes.awaits_rebuild() => {
+                let mut current = saved.into_owned();
+                current.lock_callbacks = enabled;
+                self.replay_lot(lot, &mut current, edits, changes)?;
+                (Cow::Owned(current), None)
+            }
+            Some(changes) => match changes.rebuilt.as_deref() {
+                Some(snapshot) => (Cow::Borrowed(snapshot), None),
+                None => (saved, Some(&changes.permissions)),
+            },
         };
         Ok(CurrentLot {
             connectivity,

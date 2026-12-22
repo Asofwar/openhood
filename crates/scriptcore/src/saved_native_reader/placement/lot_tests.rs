@@ -2743,16 +2743,132 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
         });
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         let suspended = tool_edit::suspend(8);
-        assert_eq!(ask(), refreshed());
+        assert_eq!([ask(), refreshed()], [snapped; 2]);
         tool_edit::restore_suspended(suspended);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
-        // In the slot of an object outside every lot, then back on its own.
+        // In the slot of an object outside every lot, then back on its lot.
         assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
         assert_eq!(ask(), at);
         assert_eq!(detach_from_parent(8), 1);
-        edit(&|reader| reader.locations.get_mut(&8).unwrap().lot = LOT);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         assert!(destroy_saved(8).unwrap().is_some());
         assert_eq!(ask(), at);
+    });
+}
+
+/// The rebuild of a lot answers for the objects on that lot only.
+#[test]
+fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
+    use crate::{
+        route_search::world::SearchCache,
+        saved_native_reader::{
+            rooms::{built_slots, portal_slot},
+            SavedPlacedLocation,
+        },
+        saved_world_objects::edit_lot_manager,
+    };
+    use oh_formats::lot::{ModularStairPlacement, ModularStairPoint};
+    use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+    const OTHER: u64 = LOT + 1;
+    with_lot(|package| {
+        // A second lot with the resources of the first.
+        let mut writer = PackageWriter::new();
+        for entry in package.entries() {
+            let bytes = package.read(entry).unwrap();
+            writer.add(entry.tgi, &bytes, false).unwrap();
+            if entry.tgi.instance == LOT {
+                let key = Tgi {
+                    instance: OTHER,
+                    ..entry.tgi
+                };
+                let mut bytes = bytes.into_owned();
+                if key.type_id == types::LOT_LOCATION {
+                    bytes[20..28].copy_from_slice(&OTHER.to_le_bytes());
+                }
+                writer.add(key, &bytes, false).unwrap();
+            }
+        }
+        let roots = Tgi {
+            type_id: 0x9062_0000,
+            group: 1,
+            instance: 1,
+        };
+        writer.add(roots, &[2, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
+        let mut both = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        for lot in [LOT, OTHER] {
+            let (key, list) = edit_lot_manager(&both, lot, true).unwrap();
+            both = both.with_overlay(vec![(key, Some(list))]).unwrap();
+        }
+        let end = |x, z| PortalEndpoint { x, z, level: 0 };
+        let nowhere = |owner| PortalCost {
+            owner,
+            cost: 1.,
+            start: end(f32::NAN, 0.),
+            end: end(0.5, 0.5),
+        };
+        let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        edit(&|reader| {
+            reader.routes.cache = SearchCache::of_lots(&both, [LOT, OTHER]);
+            let entries = both.entries().iter();
+            let mut locations = entries.filter(|e| e.tgi.type_id == types::LOT_LOCATION);
+            let other = locations.find(|e| e.tgi.instance == OTHER).unwrap();
+            let routing = reader.routing.as_mut().unwrap();
+            routing.add_lot(&both.read(other).unwrap()).unwrap();
+            // A flight of two lanes, which names its slots without a table.
+            let flight = ModularStairPlacement {
+                id: 1,
+                owner: 8,
+                orientation: 0,
+                from: ModularStairPoint {
+                    x: 0.5,
+                    z: 2.,
+                    level: 0,
+                },
+                to: ModularStairPoint {
+                    x: 1.25,
+                    z: 0.,
+                    level: 0,
+                },
+                state: None,
+            };
+            routing.edit_stair(LOT, flight, &[], true);
+            reader.lot_ids.insert(LOT);
+            let placed = SavedPlacedLocation {
+                lot: LOT,
+                level: 0,
+                room: None,
+            };
+            reader.locations.insert(8, placed);
+            // Its portal leads from the slot to a variant beside it.
+            let portal = PortalCost {
+                owner: 8,
+                start: end(1.5, 1.5),
+                ..nowhere(8)
+            };
+            let handle = reader.portal_edits.add(LOT, portal, 1, 0, 0);
+            let beside = [end(1.25, 1.5), end(0.5, 0.5), end(0.5, 0.5), end(1.5, 1.5)];
+            assert!(reader.portal_edits.add_variant(handle, beside, u64::MAX));
+        });
+        let ask = || {
+            let built = built_slots(8).ok().map(|slots| slots.len());
+            let point = portal_slot(8, [1.5, 5., 1.5, 1.], 0x120, false).ok();
+            (point, built)
+        };
+        let answered = (Some([1.25, 5., 1.5, 1.]), Some(4));
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.portal_edits.add(OTHER, nowhere(9), 1, 0, 0);
+        });
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.routing.as_mut().unwrap().portal_locks.remove(&OTHER);
+        });
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.portal_edits.add(LOT, nowhere(9), 1, 0, 0);
+        });
+        assert_eq!(ask(), (None, None));
     });
 }

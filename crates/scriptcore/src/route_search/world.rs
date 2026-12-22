@@ -482,7 +482,7 @@ impl<'a> SavedSearchWorld<'a> {
         Some(world)
     }
 
-    /// A world for questions about the slots of single objects. Its portal
+    /// A world for questions about the slots of objects on `lot`. Its portal
     /// tables stay as saved; [`Self::current_lot`] reads the edited ones.
     #[cfg(native_stubs)]
     pub(crate) fn for_slot_queries(
@@ -490,10 +490,11 @@ impl<'a> SavedSearchWorld<'a> {
         package: &'a Package,
         cache: &SearchCache,
         ground: GroundHeight<'a>,
+        lot: u64,
     ) -> Option<Self> {
         let mut world = Self::for_lot_queries(reader, package, cache, ground)?;
         // Only a rebuild reads the shapes, and these take long to update.
-        if world.awaits_rebuild() {
+        if world.awaits_rebuild(lot) {
             world.portals = cache.edited_portals(world.routing?)?;
         }
         Some(world)
