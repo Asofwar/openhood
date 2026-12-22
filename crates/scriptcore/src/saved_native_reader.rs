@@ -5778,10 +5778,35 @@ impl Reader {
         self.query_changes.note(self.query_revision, Some(guid));
     }
 
-    /// Steps the query revision for a change no range record depends on.
+    /// Steps the query revision for a change no range or sight record
+    /// depends on.
     fn touch_none(&mut self) {
         self.query_revision = self.query_revision.wrapping_add(1);
         self.query_changes.note(self.query_revision, None);
+    }
+
+    /// World and reader revisions.
+    #[cfg(native_stubs)]
+    fn query_key(&self) -> (u64, u64) {
+        (self.world.revision(), self.query_revision)
+    }
+
+    /// The objects changed since `key`, the `unsettled` ones and all that
+    /// hang from them. `None` when some change did not name its object.
+    #[cfg(native_stubs)]
+    fn changed_since(&self, key: (u64, u64), unsettled: &HashSet<u64>) -> Option<HashSet<u64>> {
+        let mut changed = self.world.changed_since(key.0)?;
+        changed.extend(self.query_changes.objects(key.1, self.query_revision)?);
+        changed.extend(unsettled);
+        let mut pending: Vec<u64> = changed.iter().copied().collect();
+        while let Some(owner) = pending.pop() {
+            for child in self.world.children(owner) {
+                if changed.insert(child.guid) {
+                    pending.push(child.guid);
+                }
+            }
+        }
+        Some(changed)
     }
 }
 
@@ -7423,7 +7448,8 @@ fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Op
 }
 
 /// Derived query data of the active reader, valid for one pair of world
-/// and reader revisions. The range records have a key of their own.
+/// and reader revisions. The range records and the sight scenes have keys of
+/// their own.
 #[cfg(native_stubs)]
 #[derive(Default)]
 struct QueryCache {
@@ -7432,27 +7458,15 @@ struct QueryCache {
     lots: Option<LotCache>,
     // Point and sky probes have different physics admission rules.
     sight: [Option<route_candidates::RouteScene>; 2],
-    /// Lot buildings of the sight scenes, kept across revisions.
-    buildings: [route_candidates::Buildings; 2],
 }
 
 #[cfg(native_stubs)]
 fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) -> R {
     let mut cache = reader.query_cache.borrow_mut();
-    let key = (reader.world.revision(), reader.query_revision);
+    let key = reader.query_key();
     if cache.key != Some(key) {
-        // Lot buildings depend only on the saved package, not on objects.
-        let [sight, point] = std::mem::take(&mut cache.sight);
-        let [sight_kept, point_kept] = std::mem::take(&mut cache.buildings);
-        let keep = |scene: Option<route_candidates::RouteScene>, kept| {
-            scene.map_or(kept, route_candidates::RouteScene::into_buildings)
-        };
-        *cache = QueryCache {
-            key: Some(key),
-            range: cache.range.take(),
-            buildings: [keep(sight, sight_kept), keep(point, point_kept)],
-            ..QueryCache::default()
-        };
+        cache.key = Some(key);
+        cache.lots = None;
     }
     f(&mut cache)
 }
@@ -7632,7 +7646,7 @@ impl RangeCache {
 
     fn new(reader: &Reader) -> Self {
         let mut cache = Self {
-            key: (reader.world.revision(), reader.query_revision),
+            key: reader.query_key(),
             guids: Vec::new(),
             visible: Vec::new(),
             records: Vec::new(),
@@ -7650,21 +7664,11 @@ impl RangeCache {
     /// The cache brought up to the present revisions, or `None` when some
     /// change since did not name its object.
     fn refreshed(mut self, reader: &Reader) -> Option<Self> {
-        let key = (reader.world.revision(), reader.query_revision);
+        let key = reader.query_key();
         if self.key == key {
             return Some(self);
         }
-        let mut changed = reader.world.changed_since(self.key.0)?;
-        changed.extend(reader.query_changes.objects(self.key.1, key.1)?);
-        changed.extend(&self.unsettled);
-        let mut pending: Vec<u64> = changed.iter().copied().collect();
-        while let Some(owner) = pending.pop() {
-            for child in reader.world.children(owner) {
-                if changed.insert(child.guid) {
-                    pending.push(child.guid);
-                }
-            }
-        }
+        let changed = reader.changed_since(self.key, &self.unsettled)?;
 
         // An insertion always goes to the end of the order. Undo can put an
         // object back in the middle: then all that follow it move behind it.

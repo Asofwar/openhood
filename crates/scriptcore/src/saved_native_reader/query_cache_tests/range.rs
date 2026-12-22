@@ -945,6 +945,7 @@ fn food_on_a_held_plate() -> SavedNativeReader {
     };
     let holder = NativeSpatialComponents {
         slots: true,
+        steering: true,
         ..Default::default()
     };
     let plate_parts = NativeSpatialComponents {
@@ -1065,6 +1066,76 @@ fn a_moved_holder_gives_new_records_to_every_object_down_the_chain() {
     query_speed::assert_range_follows("untouched", true, &[]);
     set_object_position(0x80, [850., 0., 840.]);
     query_speed::assert_range_follows("moved holder", true, &[0x81, 0x82]);
+}
+
+#[test]
+fn a_moved_holder_gives_new_sight_bodies_to_every_object_down_the_chain() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    route_candidates::open_sight();
+    route_candidates::assert_sight_follows("untouched", true, &[]);
+    set_object_position(0x80, [850., 0., 840.]);
+    route_candidates::assert_sight_follows("moved holder", true, &[0x81, 0x82]);
+}
+
+/// An animation shows what hangs from its bone elsewhere. A body stays on the
+/// static frame, but one of unknown shape is kept where it is shown.
+#[test]
+fn an_advancing_pose_moves_the_sight_bodies_that_stand_where_they_are_shown() {
+    use oh_world::native_objects::{NativeLocation, NativeParent};
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    // Answers leave the lock before a comparison can fail and poison it.
+    fn world<R>(change: impl FnOnce(&mut NativeObjects) -> R) -> R {
+        change(&mut READERS.lock().unwrap().active.as_mut().unwrap().world)
+    }
+    let bone = NativeParent {
+        guid: 0x80,
+        slot_hash: 1,
+        flags: [0, 0],
+    };
+    let advance = |height: f32| {
+        let (before, moved, after) = world(|world| {
+            let shown = |world: &NativeObjects| world.world_pose(0x82).map(|pose| pose.position);
+            let frame = [[1., 0., 0., 0.], [0., 1., 0., height], [0., 0., 1., 0.]];
+            let before = shown(world);
+            let moved = world.update_slot_frame(0x81, bone, frame);
+            (before, moved, shown(world))
+        });
+        assert_eq!(moved, Some(true));
+        assert_ne!(before, after);
+    };
+    route_candidates::open_sight();
+    advance(4.);
+    route_candidates::assert_sight_follows("known shapes", true, &[]);
+    // The food two links below the holder takes a model without a proxy.
+    let missing = Tgi {
+        type_id: oh_formats::types::VPXY,
+        group: 0,
+        instance: 0x7117_DEAD,
+    };
+    world(|world| world.set_model_source(0x82, missing, Some(missing)));
+    route_candidates::assert_sight_follows("unknown shape", true, &[0x82]);
+    advance(5.);
+    route_candidates::assert_sight_follows("bone advanced", true, &[0x82]);
+    let nowhere = NativeLocation {
+        flags: 0,
+        x: 0.,
+        z: 0.,
+        level: 0,
+    };
+    let walked = world(|world| {
+        world.set_route_pose(0x80, [845., 0., 840.], [0., 0., 0., 1.], |object, _| {
+            Some((object.group, object.location.unwrap_or(nowhere)))
+        })
+    });
+    assert_eq!(walked, Some(true));
+    route_candidates::assert_sight_follows("holder walked on", true, &[0x81, 0x82]);
 }
 
 #[test]
