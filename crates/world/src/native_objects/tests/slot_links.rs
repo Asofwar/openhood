@@ -1,4 +1,6 @@
-use super::{object, NativeObjectState, NativeObjects, NativeParent, NativeTransform, Result};
+use super::{
+    object, NativeLocation, NativeObjectState, NativeObjects, NativeParent, NativeTransform, Result,
+};
 use crate::native_objects::{attachment::NativeSlotFrame, effect::Effect};
 
 const SEAT: u32 = 0x8401_0000;
@@ -367,6 +369,12 @@ fn an_effect_is_hidden_while_its_parent_is_faded_out() -> Result<()> {
     assert_eq!(world.detach_from_parent(3), Some(true));
     world.advance_material_blends(0.);
     assert!(!world.effect(3).unwrap().hidden);
+    // A parent that never fades keeps its effects.
+    fade(&mut world, 1., 0., &[0.]);
+    assert!(world.attach_effect_to_saved_slot(3, link, frame));
+    world.advance_material_blends(0.);
+    world.set_never_fade(1, true);
+    assert_eq!(fade(&mut world, 0., 0., &[0.]), [false]);
     Ok(())
 }
 
@@ -489,6 +497,10 @@ fn a_body_composes_the_static_frames_of_every_link_above_it() -> Result<()> {
 /// and grandchild 3 in the child's plain slot. The joint shows the child one
 /// metre up; its static frame is ten metres up and three forward.
 fn turned_holder() -> Result<NativeObjects> {
+    located_holder(None)
+}
+
+fn located_holder(location: Option<NativeLocation>) -> Result<NativeObjects> {
     use crate::native_objects::SlotAttachment::Attached;
     let lift = |up, forward| [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., forward]];
     let local = |parent| NativeTransform {
@@ -501,7 +513,11 @@ fn turned_holder() -> Result<NativeObjects> {
     let transform = root.transform.as_mut().unwrap();
     transform.position = [20., 0., 30.];
     transform.rotation = [0., 1., 0., 0.];
-    let mut world = NativeObjects::from_saved([root, owner(2), owner(3)])?;
+    let held = |guid| NativeObjectState {
+        location,
+        ..owner(guid)
+    };
+    let mut world = NativeObjects::from_saved([root, held(2), held(3)])?;
     assert_eq!(
         world.attach_with_record(2, local(1), lift(1., 0.), lift(10., 3.), true, false),
         Some(Attached)
@@ -525,6 +541,48 @@ fn a_turned_holder_and_a_route_step_carry_the_static_chain() -> Result<()> {
     );
     assert_eq!(bodies(&world), [[40., 10., 33.], [40., 10.5, 34.]]);
     assert_eq!(world.world_pose(2).unwrap().position, [40., 1., 30.]);
+    Ok(())
+}
+
+#[test]
+fn a_route_step_locates_what_a_joint_carries_at_its_static_pose() -> Result<()> {
+    let place = NativeLocation {
+        flags: 0,
+        x: 0.,
+        z: 0.,
+        level: 0,
+    };
+    let mut world = located_holder(Some(place))?;
+    let locate = |object: &NativeObjectState, [x, _, z]: [f32; 3]| {
+        let location = object.location?;
+        Some((object.group, NativeLocation { x, z, ..location }))
+    };
+    assert_eq!(
+        world.set_route_pose(1, [40., 0., 30.], [0., 0., 0., 1.], locate),
+        Some(true)
+    );
+    for (id, z) in [(2, 33.), (3, 34.)] {
+        let object = world.get(world.handle_for_guid(id).unwrap()).unwrap();
+        let location = object.location.unwrap();
+        assert_eq!((location.x, location.z), (40., z));
+    }
+    Ok(())
+}
+
+/// The first joint frame of a saved link leaves the saved frame to the body.
+#[test]
+fn a_joint_frame_of_a_saved_link_moves_only_the_shown_pose() -> Result<()> {
+    let slot = |height| [[1., 0., 0., 0.], [0., 1., 0., height], [0., 0., 1., 0.]];
+    let objects = [owner(1), child(2, 1, SEAT, [0, 1])];
+    let mut world = NativeObjects::from_saved_with_links(objects, [((1, SEAT, true), slot(5.))])?;
+    let link = child(2, 1, SEAT, [0, 1]).transform.unwrap().parent.unwrap();
+    let body = world.transform_pose(2).unwrap().position;
+    for height in [6., 7.] {
+        assert_eq!(world.update_slot_frame(2, link, slot(height)), Some(true));
+        let shown = world.world_pose(2).unwrap().position;
+        assert_eq!(shown, [body[0], body[1] + height - 5., body[2]]);
+        assert_eq!(world.transform_pose(2).unwrap().position, body);
+    }
     Ok(())
 }
 

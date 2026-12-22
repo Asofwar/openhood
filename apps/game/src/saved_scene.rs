@@ -131,7 +131,7 @@ struct LiveSceneSources {
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
-    created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
+    created_models: oh_scriptcore::model_frame::VisitModelFrameV3,
     tool_model: extern "system" fn() -> u64,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,

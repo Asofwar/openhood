@@ -1,18 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
-use glam::Vec2;
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, lot::room_grid, types};
 use oh_vfs::Vfs;
-use oh_world::lot::{GridRect, LotSpec, RoomSpec, WallSpec};
+use oh_world::lot::{GridRect, LotSpec, RoomSpec};
 use oh_world::lot_lighting::{cell_rooms, LightingCell, LightingRoof};
 use oh_world::lot_lighting_job::LevelInput;
 
 use super::resource;
 use super::room_lights::{self, RoomLights};
 use super::wall_lighting::{self, WallLighting};
-use crate::lot_data::structures::{RoomSurfaces, WallSide};
+use crate::lot_data::structures::RoomSurfaces;
 
 pub(in crate::lot_data) struct RoomMembership {
     size: [u32; 2],
@@ -52,7 +51,7 @@ impl RoomLighting {
         let issues = match &self.walls {
             Ok(walls) => walls
                 .apply(&mut levels, roofs, |key| match vfs {
-                    Some(vfs) => wall_lighting::installed_wall(vfs, key),
+                    Some(vfs) => wall_lighting::installed_lit_wall(vfs, key),
                     None => wall_lighting::Lookup::Missing,
                 })
                 .issues(),
@@ -159,13 +158,12 @@ pub(super) fn read(
         walls: wall_lighting::read(package, key).map_err(|error| format!("{error:#}")),
         lights: None,
     };
-    let wall_cutaways = spec
-        .walls
+    // A side without a room label shows the cutaway nothing.
+    let inside_walls = wall_labels
         .iter()
-        .filter_map(|wall| {
-            let labels = *wall_labels.get(&wall.id)?;
-            let side = exterior_wall_side(&grid, wall, labels, &exterior)?;
-            Some((wall.id, side))
+        .map(|(&id, &labels)| {
+            let [front, back] = interior_wall_sides(labels, &exterior);
+            (id, [front && labels[0] != 0, back && labels[1] != 0])
         })
         .collect();
     let interior_walls = wall_labels
@@ -175,7 +173,8 @@ pub(super) fn read(
     let membership = RoomMembership {
         size: grid.size,
         surfaces: RoomSurfaces {
-            wall_cutaways,
+            inside_walls,
+            wall_classes: BTreeMap::new(),
             interior_walls,
             size: grid.size,
             interior_cells,
@@ -237,46 +236,6 @@ fn interior_cell(ids: [u16; 4], exterior: &BTreeSet<u16>) -> bool {
 /// A label outside the room ID range counts as exterior.
 fn interior_wall_sides(labels: [u32; 2], exterior: &BTreeSet<u16>) -> [bool; 2] {
     labels.map(|label| u16::try_from(label).is_ok_and(|id| !exterior.contains(&id)))
-}
-
-fn exterior_wall_side(
-    grid: &room_grid::RoomGrid<'_>,
-    wall: &WallSpec,
-    labels: [u32; 2],
-    exterior: &BTreeSet<u16>,
-) -> Option<WallSide> {
-    let [front, back] = [
-        u16::try_from(labels[0]).ok()?,
-        u16::try_from(labels[1]).ok()?,
-    ];
-    let from = Vec2::from_array(wall.from.map(|value| value as f32));
-    let to = Vec2::from_array(wall.to.map(|value| value as f32));
-    let along = to - from;
-    if along.abs().element_sum() != 1. {
-        return None;
-    }
-    let center = (from + to) * 0.5;
-    let offset = along.perp() * 0.25;
-    let room_at = |point: Vec2| {
-        if point.cmplt(Vec2::ZERO).any()
-            || point
-                .cmpge(Vec2::from_array(grid.size.map(|value| value as f32)))
-                .any()
-        {
-            return Some(0);
-        }
-        let [x, z] = point.to_array().map(|value| value.floor() as u32);
-        let ids = grid.cell(wall.level, x, z)?;
-        (ids == [ids[0]; 4]).then_some(ids[0])
-    };
-    if room_at(center + offset) != Some(front) || room_at(center - offset) != Some(back) {
-        return None;
-    }
-    match (exterior.contains(&front), exterior.contains(&back)) {
-        (true, false) => Some(WallSide::Front),
-        (false, true) => Some(WallSide::Back),
-        _ => None,
-    }
 }
 
 impl RoomMembership {

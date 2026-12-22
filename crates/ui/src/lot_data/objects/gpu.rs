@@ -1149,7 +1149,8 @@ mod tests {
         objects.bind_native_ids(&ids, &Default::default());
         let center = objects.placements[0].position;
         let camera = CameraView::look_at(
-            (center + Vec3::Z * 2.).to_array(),
+            // The clock keeps its movable hands only in the LOD of the nearest 1.6 m.
+            (center + Vec3::Z).to_array(),
             center.to_array(),
             1.,
             [0.01, 30.],
@@ -1296,6 +1297,7 @@ mod tests {
             guid: 1,
             handle: 1,
             key: lot.objects[0].model.0,
+            catalog: None,
             position: Vec3::new(5., 0., 5.),
             scale: 1.,
             yaw: 0.,

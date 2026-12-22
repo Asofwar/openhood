@@ -179,6 +179,15 @@ impl SearchCache {
         Some(level == 0 && view.submerged || level == 1 && view.special)
     }
 
+    /// The level of the lot nearest to a world position, without the floor
+    /// test. The outer `None` means that the lot's view is not read yet.
+    #[cfg(native_stubs)]
+    pub(crate) fn nearest_level(&self, lot: u64, position: [f32; 3]) -> Option<Option<i32>> {
+        let data = self.0.get()?.as_ref()?;
+        let view = data.lots.iter().find(|view| view.id == lot)?;
+        Some(view.nearest_level(view.local(position), false).ok())
+    }
+
     /// Read the lot views of the routing lots once, as the lot queries of a
     /// mounted reader do. The package is requested only while none are read,
     /// and a world without routing lots needs none.
@@ -196,6 +205,15 @@ impl SearchCache {
             let ids = routing.lots.iter().map(|lot| lot.id());
             self.0
                 .get_or_init(|| SavedLots::read_mounted(&package, ids, routing));
+        }
+    }
+
+    /// Puts the ground of every lot under the sea.
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn submerge(&mut self) {
+        let lots = self.0.get_mut().and_then(Option::as_mut).expect("lots");
+        for view in Arc::get_mut(&mut lots.lots).expect("lots in use") {
+            view.submerged = true;
         }
     }
 

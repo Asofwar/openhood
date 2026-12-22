@@ -59,6 +59,7 @@ cargo run --release -p oh-tools --bin viewer -- --lot demo:courtyard
 - [Архитектура](docs/architecture.md)
 - [Правила clean-room](docs/clean-room.md): обязательны для всех, кто присылает код
 - [Дорожная карта](docs/roadmap.md)
+- [Проверка на установленной игре](docs/installed-tests.md)
 - [AGENTS.md](AGENTS.md): правила для ИИ-агентов (Codex и др.)
 - [prompts/](prompts/): готовые задачи для агентов по этапам
 
