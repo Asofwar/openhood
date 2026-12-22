@@ -133,6 +133,13 @@ namespace OpenHood.Compat
                 && (method.Name == "Simulate" || method.Name.EndsWith(".Simulate", StringComparison.Ordinal));
         }
 
+        private static bool Simulation(MethodBase method)
+        {
+            var info = method as MethodInfo;
+            return info != null && info.ReturnType == typeof(void) && info.GetParameters().Length == 0
+                && (info.Name == "Simulate" || info.Name.EndsWith(".Simulate", StringComparison.Ordinal));
+        }
+
         private static bool Sleep(MethodReference method)
         {
             return method.Name == "Sleep" && method.DeclaringType.FullName == "Sims3.SimIFace.Simulator"
@@ -637,7 +644,8 @@ namespace OpenHood.Compat
         internal static bool Describe(Activation[] chain, out SavedTaskFrame[] frames)
         {
             frames = new SavedTaskFrame[chain.Length];
-            bool complete = true;
+            // An outer call outside the instrumented graph leaves only the inner part of the stack.
+            bool complete = Simulation(chain[0].Method);
             for (int i = 0; i < frames.Length; ++i)
             {
                 var entry = chain[i];
