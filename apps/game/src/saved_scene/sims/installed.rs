@@ -272,4 +272,4 @@ fn check_vertices((device, queue): Gpu<'_>, skin: &Skinning, rest: &[Vertex]) ->
     Ok(())
 }
 
-mod lot_frame;
+pub(super) mod lot_frame;

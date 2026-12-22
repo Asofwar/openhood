@@ -9,7 +9,7 @@ use oh_world::lot_build::{Opening, Snapshot};
 use std::collections::BTreeMap;
 
 use super::{portals, query, record_unimplemented, READERS};
-use crate::saved_native_reader::{manager_of_object, Reader};
+use crate::saved_native_reader::{manager_of_object, record_unimplemented_in, Reader};
 
 #[derive(Default)]
 struct Changes {
@@ -314,6 +314,44 @@ pub(crate) fn spatial(guid: u64, entry: &'static str) {
         entry == "Objects_DoPostReachingValidSpatialConfiguration",
         entry,
     );
+}
+
+/// Cuts the wall or floor where an object that a tool placed, moved or
+/// restored now stands. What the hand holds cuts nothing.
+pub(crate) fn follow(reader: &mut Reader, guid: u64) {
+    let stands = !reader.hand.holds(guid);
+    refresh(reader, guid, stands);
+}
+
+/// Closes the cut of an object that is about to leave its lot.
+pub(crate) fn close(reader: &mut Reader, guid: u64) {
+    refresh(reader, guid, false);
+}
+
+fn refresh(reader: &mut Reader, guid: u64, open: bool) {
+    if update(reader, guid, None, open).is_err() {
+        record_unimplemented_in(reader, "wall or floor cut of an object that a tool moved");
+    }
+    remember(reader, guid, open);
+}
+
+/// Location says whether the cut is open, and the save keeps it: the
+/// original opens the cut of a loaded object only then. The calls of
+/// scripts leave it alone.
+fn remember(reader: &mut Reader, guid: u64, open: bool) {
+    const OPEN: u32 = 2;
+    let on_lot = manager_of_object(reader, guid).is_some_and(|lot| reader.lot_ids.contains(&lot));
+    let object = reader.world.handle_for_guid(guid);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    let Some((group, mut at)) = object
+        .filter(|_| on_lot)
+        .and_then(|object| Some((object.group, object.location?)))
+    else {
+        return;
+    };
+    at.flags = (at.flags & !OPEN) | if open { OPEN } else { 0 };
+    // Only a place that is not finite is refused, and no move leaves one.
+    let _ = reader.world.set_placement(guid, group, at);
 }
 
 #[cfg(test)]

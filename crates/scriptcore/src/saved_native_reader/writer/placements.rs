@@ -15,6 +15,9 @@ mod components;
 #[cfg(test)]
 pub(crate) mod replay;
 
+#[cfg(test)]
+pub(in crate::saved_native_reader) use components::written_location;
+
 const OBJN: u32 = 0x4d1a_5589;
 const KEYS: u32 = 0x05ed_1226;
 const GROUP: u32 = 0x00f0_b54d;

@@ -121,6 +121,9 @@ fn parcel_color(input: VertexOutput, rgb: vec3<f32>) -> vec3<f32> {
     return rgb;
 }
 
+// A fragment below this alpha is left out.
+var<private> cutout: f32 = 0.3;
+
 // Lights a main-pass surface with the exterior rig once the diffuse probe exists:
 // probe ambient plus the authored sun color times the cosine term.
 fn shade_exterior_material(
@@ -130,7 +133,7 @@ fn shade_exterior_material(
     let face_normal = cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let lot_normal = select(-normal, normal, front);
-    if color.a < 0.3 { discard; }
+    if color.a < cutout { discard; }
     let cosine = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0);
     if sunlight.diffuse_probe.x <= 0.0 {
         let fallback = 0.58 * cosine * sunlight.sun_color.w;
@@ -202,8 +205,7 @@ fn sculpture_lighting(
     return color * light + probe * (fresnel * fresnel * fresnel);
 }
 
-@fragment
-fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn scene_color(input: VertexOutput, front: bool) -> vec4<f32> {
     var bloom_alpha = 0.0;
     if sunlight.raw_color.y != 0.0 && authored_material.bloom_and_tint.x > 0.0 {
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
@@ -236,7 +238,7 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         // An object inside a room on the minimum shader level (Phong with OPT_INTERIOR):
         // the vertex light is the room's directional term plus its ambient, without the sun
         // or the exterior probe, and the pixel shader doubles the clamped half-scaled light.
-        if color.a < 0.3 { discard; }
+        if color.a < cutout { discard; }
         lit = color.rgb * (2.0 * input.interior_light);
     } else if lighting != 0.0 {
         // Room floors and wall sides without a light map (see `shaded_interior`) keep the
@@ -253,6 +255,34 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     }
     if input.world.y < input.waterline { discard; }
     return encode_scene_lighting(parcel_color(input, lit), bloom_alpha);
+}
+
+@fragment
+fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return scene_color(input, front);
+}
+
+// The original draws the hair of Sims twice: what is dense like any solid surface, then
+// the soft edges blended over the scene.
+const DENSE_HAIR: f32 = 254.0 / 255.0;
+
+@fragment
+fn shaded_hair(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    cutout = DENSE_HAIR - 0.001;
+    return scene_color(input, front);
+}
+
+// The alpha is the coverage here, the bloom mask of the target stays.
+@fragment
+fn shaded_hair_edge(
+    input: VertexOutput, @builtin(front_facing) front: bool,
+) -> @location(0) vec4<f32> {
+    let coverage = sample_object_color(input).a;
+    // Dense and empty pixels are most of the hair, so they go before the lighting.
+    if coverage >= DENSE_HAIR - 0.001 || coverage < 0.002 { discard; }
+    cutout = 0.0;
+    let color = scene_color(input, front);
+    return vec4(color.rgb, coverage);
 }
 
 @vertex

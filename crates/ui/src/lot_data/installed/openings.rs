@@ -623,6 +623,70 @@ mod tests {
         Ok(())
     }
 
+    /// A wall that is taken down and built again gets the cut of a door that
+    /// stayed, whatever its new number is.
+    #[test]
+    fn a_wall_built_again_has_the_cut_of_its_door() -> Result<()> {
+        let mask: Tgi = "00B2D882:00000000:0000000000000001".parse()?;
+        // Two pixels of 32 bits: an open one and a closed one.
+        let mut dds = vec![0; 128];
+        dds[..4].copy_from_slice(b"DDS ");
+        for (offset, value) in [
+            (4, 124_u32),
+            (12, 1),
+            (16, 2),
+            (76, 32),
+            (80, 0x41),
+            (88, 32),
+            (92, 0xff),
+            (96, 0xff00),
+            (100, 0xff_0000),
+            (104, 0xff00_0000),
+        ] {
+            dds[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        dds.extend([0, 0, 0, 0, 0, 0, 0, 255]);
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(mask, &dds, false)?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("mask.package");
+        std::fs::write(&path, writer.finish()?)?;
+        let vfs = Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(1);
+        lot.walls[0].openings.clear();
+        let wall = lot.walls[0].clone();
+        let [a, b] = [wall.from, wall.to].map(|p| p.map(|c| c as f32 * lot.cell_size));
+        let door = Live {
+            owner: 5,
+            kind: Live::WALL,
+            level: wall.level as i32,
+            a,
+            b,
+            ..Live::default()
+        }
+        .with_mask(mask);
+        let saved = Saved::default();
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[door]);
+        assert!(cuts.issues.is_empty(), "{:?}", cuts.issues);
+        let open = lot.walls[0].openings.clone();
+        assert_eq!(open.len(), 1);
+
+        lot.walls.clear();
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[door]);
+        assert_eq!(cuts.issues.len(), 1);
+
+        lot.walls.push(oh_world::lot::WallSpec {
+            id: wall.id + 100,
+            ..wall
+        });
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[door]);
+        assert!(cuts.issues.is_empty(), "{:?}", cuts.issues);
+        assert_eq!(lot.walls[0].openings, open);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires installed game and the Aurora Skies NHD"]
     fn aurora_wall_masks_follow_the_saved_location() -> Result<()> {

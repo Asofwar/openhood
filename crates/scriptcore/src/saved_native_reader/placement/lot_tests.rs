@@ -19,6 +19,8 @@ mod basement;
 mod built_lots;
 #[path = "created_shape_tests.rs"]
 mod created_shapes;
+#[path = "cut_tests.rs"]
+mod cuts;
 #[path = "door_tests.rs"]
 mod doors;
 #[path = "edited_lot_tests.rs"]
