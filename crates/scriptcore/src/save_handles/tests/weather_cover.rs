@@ -1,7 +1,7 @@
 //! Which quarter tiles of a lot rain, snow and falling leaves reach.
 
 use super::{puddle_lot_fixture, PuddleLot};
-use crate::rain_puddles::{Part, PuddleLot as _};
+use crate::rain_puddles::{admissible_parts, Noise, Part, PuddleLot as _};
 use oh_dbpf::{Package, PackageWriter, Tgi};
 use oh_formats::types;
 
@@ -117,11 +117,41 @@ fn a_roof_without_a_product_leaves_the_others_standing() {
 }
 
 #[test]
-fn a_lot_with_bad_roofs_is_named_once() {
+fn each_roof_failure_of_a_lot_is_named_once() {
+    let named = |id: u64| {
+        let failures = super::super::ROOF_FAILURES.lock().unwrap();
+        failures.iter().filter(|(lot, _)| *lot == id).count()
+    };
+    let ask = |id: u64, roof: Option<&[u8]>| {
+        let mut lot = lot(&[(0, [0., 0.], [4., 4.], 1)], &[0]);
+        lot.lot_id = id;
+        let mut writer = PackageWriter::new();
+        for entry in lot.package.entries() {
+            let bytes = lot.package.read(entry).unwrap();
+            let bytes = match roof {
+                Some(bad) if entry.tgi.type_id == types::LOT_ROOF => bad,
+                _ => &bytes,
+            };
+            let tgi = Tgi {
+                instance: id,
+                ..entry.tgi
+            };
+            writer.add(tgi, bytes, false).unwrap();
+        }
+        lot.package = Package::from_bytes(writer.finish().unwrap())
+            .unwrap()
+            .into();
+        assert!(open(&lot, part([1, 1], 1, 0)));
+    };
     let id = 0x5EED_0000_0000_0123;
-    assert!(super::super::first_roof_failure(id));
-    assert!(!super::super::first_roof_failure(id));
-    assert!(super::super::first_roof_failure(id + 1));
+    ask(id, None);
+    ask(id, None);
+    assert_eq!(named(id), 1);
+    // The table itself becomes unreadable later.
+    ask(id, Some(&[5]));
+    ask(id, Some(&[5]));
+    assert_eq!(named(id), 2);
+    assert_eq!(named(id + 1), 0);
 }
 
 #[test]
@@ -152,6 +182,24 @@ fn only_leaves_stop_at_the_eaves_of_a_higher_roof() {
     let same = lot(&[(5, [2., 2.], [10., 10.], 0)], &[0]);
     assert!(open(&same, eave));
     assert!(same.uncovered_for_leaves(eave));
+}
+
+#[test]
+fn a_roof_dries_the_whole_puddle_around_it() {
+    let noise = Noise::new(1, vec![255]).unwrap();
+    let count = |pieces: &[Piece]| {
+        let mut lot = lot(pieces, &[0]);
+        lot.heights = words(&[1, SIDE + 1, SIDE + 1, LEVELS]);
+        for level in 0..LEVELS {
+            let height = (level as f32 * 3.).to_le_bytes();
+            let vertices = (SIDE + 1) * (SIDE + 1);
+            lot.heights.extend(height.repeat(vertices as usize));
+        }
+        admissible_parts(&lot, &noise).len()
+    };
+    assert_eq!(count(&[]), (SIDE * SIDE * 4) as usize);
+    // One wet surface covers the lot and reaches under the roof.
+    assert_eq!(count(&[(5, [4., 4.], [6., 6.], 1)]), 0);
 }
 
 /// The original marks the columns under full roofs once for all levels.
