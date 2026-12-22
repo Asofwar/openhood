@@ -35,7 +35,7 @@ use crate::{
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, objd, types};
 use oh_world::native_objects::{rotate_vector, NativeObjectState};
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 /// Surface bits with established sector rules.
 const TERRAIN: u32 = 0x1;
@@ -85,6 +85,8 @@ pub(super) struct OwnAreas {
     pub(super) restricted_editor: bool,
     /// Roofs of the lot that was tested last.
     pub(super) roofs: RefCell<Option<(u64, Pieces)>>,
+    /// Stair flights of the lot that was tested last.
+    pub(super) stairs: RefCell<Option<(u64, Rc<[Flight]>)>>,
 }
 
 /// Collects the outcome of every check in the original order.
@@ -436,7 +438,7 @@ impl OwnAreas {
                     verdict.fail(Some((0xe8, 0)), "area_stairs", || detail("no model bounds"))
                 }
                 Some(true) => {
-                    let flights = stair_flights(world.package(), test.lot);
+                    let flights = self.stair_flights(world.package(), test.lot);
                     let flights = answered("area_stairs_resource", flights, || detail(""))?;
                     match self.corners {
                         // Without flights there is nothing to meet.
@@ -544,6 +546,16 @@ impl OwnAreas {
             && self
                 .corners
                 .is_some_and(|[low, high]| (0..3).all(|i| low[i] > high[i]))
+    }
+
+    fn stair_flights(&self, package: &Package, lot: u64) -> Result<Rc<[Flight]>, Unsupported> {
+        let mut cache = self.stairs.borrow_mut();
+        if let Some((_, flights)) = cache.as_ref().filter(|(id, _)| *id == lot) {
+            return Ok(Rc::clone(flights));
+        }
+        let flights = Rc::from(stair_flights(package, lot)?);
+        *cache = Some((lot, Rc::clone(&flights)));
+        Ok(flights)
     }
 
     /// Calls `answer` with the roof pieces of the tested lot.
@@ -667,7 +679,7 @@ impl OwnAreas {
             Ok(hits) => {
                 for id in hits {
                     let helper = test.has(PLATFORM_WALLS);
-                    let other = other_object(reader, id, self, (at, place), helper);
+                    let other = other_object(world, reader, id, self, (at, place), helper);
                     let other = answered("area_object_state", other, || {
                         detail(&format!("other={id:016X}"))
                     })?;
@@ -702,9 +714,8 @@ impl OwnAreas {
         let disc = answered("area_sim_disc", disc, || detail(""))?;
         let query = SimQuery::new(lot, shape, disc, at);
         let query = answered("area_sim_floor", query, || detail(""))?;
-        for object in reader.world.iter() {
-            let id = object.guid;
-            if !object.spatial.sim || ignore(id) {
+        for &id in world.sims() {
+            if ignore(id) {
                 continue;
             }
             match sim_overlap(reader, world, lot, id, &query, at, shape) {
@@ -939,6 +950,7 @@ fn is_platform_helper(key: Tgi) -> bool {
 /// The per-object filters of the original for a subject without object flags
 /// other than 17, build categories or wall placement.
 fn other_object(
+    world: &SavedSearchWorld<'_>,
     reader: &Reader,
     id: u64,
     subject: &OwnAreas,
@@ -960,17 +972,14 @@ fn other_object(
     if skip_helper && is_platform_helper(key) {
         return Ok(Other::Skip);
     }
-    let Some(data) = crate::object_factory::saved_or_catalog(key).ok().flatten() else {
-        return Ok(Other::Unknown("catalog"));
-    };
-    let Ok(catalog) = objd::routing(&data) else {
+    let Ok(Some(catalog)) = world.catalog(id) else {
         return Ok(Other::Unknown("catalog"));
     };
     // An object in a slot counts only when the slot or its catalog says so.
     if state.transform.and_then(|t| t.parent).is_some() {
-        match slot_child_counts(reader, state, &data) {
-            Some(true) => {}
-            Some(false) => return Ok(Other::Skip),
+        match world.idle_in_slot(id) {
+            Some(false) => {}
+            Some(true) => return Ok(Other::Skip),
             None => return Ok(Other::Unknown("slot")),
         }
     }
@@ -1158,7 +1167,7 @@ fn storeys(level: i32, high: f32) -> i32 {
 
 /// The lot-local box of a stair flight and the storeys at its two ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Flight {
+pub(super) struct Flight {
     /// `[left, top, right, bottom]`.
     limits: [f32; 4],
     levels: [i32; 2],

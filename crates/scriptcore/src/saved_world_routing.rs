@@ -83,6 +83,11 @@ impl<K: Eq + std::hash::Hash, V> Tracked<HashMap<K, V>> {
 }
 
 impl<T> Tracked<T> {
+    #[cfg(native_stubs)]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     fn touch(&mut self) {
         self.revision = next_revision();
     }

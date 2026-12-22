@@ -3,9 +3,13 @@
 use super::{LotGrids, SavedSearchWorld, Unsupported};
 use crate::route_search::candidate::OCCUPYING_OBJECT;
 use crate::route_search::planner::world_grid::{bounds, overlap};
+#[cfg(native_stubs)]
+use crate::route_search::world_candidate::area_queries::WallCache;
 use oh_formats::objd::Routing;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeObjectState;
+#[cfg(native_stubs)]
+use std::{cell::OnceCell, rc::Rc};
 use std::{cell::RefCell, collections::HashMap};
 
 type Point = [f32; 2];
@@ -91,6 +95,29 @@ fn standing_lot(
 
 pub(in crate::route_search) type PlacementCache =
     RefCell<HashMap<(u64, i32, bool, OtherAreas), Floor>>;
+
+#[cfg(native_stubs)]
+pub(in crate::route_search) type IdleCache = RefCell<HashMap<u64, Option<bool>>>;
+
+/// What the searches of one placement query worked out, for the next world
+/// that the query builds after a script had its turn.
+#[cfg(native_stubs)]
+#[derive(Default)]
+pub(crate) struct Learned {
+    /// The mounted save it belongs to.
+    save: u32,
+    objects: Option<Objects>,
+    /// Read from the package of the search alone.
+    walls: Rc<WallCache>,
+}
+
+#[cfg(native_stubs)]
+struct Objects {
+    state: crate::saved_native_reader::PlacementState,
+    placements: Rc<PlacementCache>,
+    idle: Rc<IdleCache>,
+    sims: Rc<OnceCell<Vec<u64>>>,
+}
 
 impl LotGrids {
     fn touches_grid(&self, limits: [f32; 4], level: i32) -> bool {
@@ -188,6 +215,54 @@ fn project(points: &[Point], [x, z]: Point, angle: f32, [u, v]: Point) -> Vec<Po
 }
 
 impl SavedSearchWorld<'_> {
+    /// Share what earlier worlds of the same search read. What depends on
+    /// objects is dropped when anything about them may have changed.
+    #[cfg(native_stubs)]
+    pub(crate) fn share(&mut self, learned: &mut Learned) {
+        let Some(reader) = self.reader else {
+            return;
+        };
+        let (save, state) = reader.placement_state();
+        if learned.save != save {
+            *learned = Learned {
+                save,
+                ..Learned::default()
+            };
+        }
+        self.candidate.walls = Rc::clone(&learned.walls);
+        let kept = learned.objects.take().filter(|kept| kept.state == state);
+        let objects = learned.objects.insert(kept.unwrap_or_else(|| Objects {
+            state,
+            placements: Rc::clone(&self.candidate.placements),
+            idle: Rc::clone(&self.candidate.idle),
+            sims: Rc::clone(&self.candidate.sims),
+        }));
+        self.candidate.placements = Rc::clone(&objects.placements);
+        self.candidate.idle = Rc::clone(&objects.idle);
+        self.candidate.sims = Rc::clone(&objects.sims);
+    }
+
+    /// The Sims among the objects, in the order of the registry.
+    #[cfg(native_stubs)]
+    pub(crate) fn sims(&self) -> &[u64] {
+        self.candidate.sims.get_or_init(|| {
+            let sims = self.objects.iter().filter(|object| object.spatial.sim);
+            sims.map(|object| object.guid).collect()
+        })
+    }
+
+    /// `placement::idle_in_slot`, asked once for every object.
+    #[cfg(native_stubs)]
+    pub(crate) fn idle_in_slot(&self, object: u64) -> Option<bool> {
+        let reader = self.reader?;
+        *self
+            .candidate
+            .idle
+            .borrow_mut()
+            .entry(object)
+            .or_insert_with(|| crate::saved_native_reader::placement::idle_in_slot(reader, object))
+    }
+
     /// A placed object stores compact yaw relative to its own lot. When
     /// moving from a different group the search uses the world pose directly.
     #[cfg(native_stubs)]
@@ -501,7 +576,9 @@ impl SavedSearchWorld<'_> {
                 if let Some(lanes) = lanes {
                     lanes
                 } else {
-                    match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
+                    let loaded =
+                        footprints::load_from(&reader.resources().footprints, saved.clone());
+                    match loaded.map_err(|_| Unsupported)? {
                         Some(state) => pending = state,
                         None => {
                             return self.generated_projection(state, level, mask, &saved.states)
@@ -514,7 +591,7 @@ impl SavedSearchWorld<'_> {
                 if registered_only && !registered {
                     return Ok(Projection::default());
                 }
-                pending = footprints::load_created(*keys)
+                pending = footprints::load_created_from(&reader.resources().footprints, *keys)
                     .map_err(|_| Unsupported)?
                     .ok_or(Unsupported)?;
                 &pending
@@ -824,10 +901,8 @@ impl SavedSearchWorld<'_> {
                 // when `other` selects the routing areas for the overlap.
                 return Ok((!object.projection.tile_exempt).then_some(object.owner));
             }
-            let reader = self.reader.ok_or(Unsupported)?;
             if self.skipped(object, area, skip)?
-                || crate::saved_native_reader::placement::idle_in_slot(reader, object.owner)
-                    .ok_or(Unsupported)?
+                || self.idle_in_slot(object.owner).ok_or(Unsupported)?
             {
                 return Ok(None);
             }

@@ -1196,6 +1196,93 @@ fn a_contour_takes_only_the_tile_of_its_owner() {
     }
 }
 
+/// A search keeps what it read of the lot between two answers of the script,
+/// but the script may have changed the objects meanwhile. The rest of the
+/// search has to answer like a new one.
+#[test]
+fn a_search_sees_what_its_script_changed() {
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
+    use crate::saved_native_reader::{destroy_dynamic, footprints, set_object_position};
+    type Change = fn(u64, [f32; 3]);
+    let changes: [(&str, Change, bool); 6] = [
+        (
+            "move",
+            |other, last| set_object_position(other, last),
+            false,
+        ),
+        (
+            "create",
+            |_, last| {
+                let new = neighbour(FREE_MODEL, 1);
+                set_object_position(new, last);
+            },
+            false,
+        ),
+        (
+            "destroy",
+            |other, _| assert!(destroy_dynamic(other).is_some()),
+            true,
+        ),
+        (
+            "switch off",
+            |other, _| assert_eq!(footprints::enable(other, 0xB1, false), 2),
+            true,
+        ),
+        (
+            "contour",
+            |other, last| assert!(script_contour(other, last, 0.4, true)),
+            false,
+        ),
+        ("nothing", |_, _| {}, true),
+    ];
+    for (name, change, last_free) in changes {
+        // Moving an object reads one more room grid.
+        let mut rooms = words(&[1, 6, 4, 1]);
+        rooms.extend([0; 6 * 4 * 4 * 2]);
+        let scene = Scene {
+            replaced: vec![(oh_formats::lot::rooms::definition_key(LOT, 1), rooms)],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |package| {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(FREE_MODEL, 1);
+            // A contour is kept in the frame of its owner.
+            stand(other, NEAR_OWNER);
+            let offered = |change: &dyn Fn()| {
+                let mut query = request();
+                (query.object, query.flags) = (subject, 0x4);
+                (query.lot.facings, query.radius) = (1, 1e7);
+                let mut spots = Vec::new();
+                let found = mounted::find(query, Some(package), |spot, _| {
+                    if spots.is_empty() {
+                        change();
+                    }
+                    spots.push(spot);
+                    Ok(false)
+                });
+                assert_eq!(found, Ok(None));
+                spots
+            };
+            let before = offered(&|| {});
+            assert!(before.len() > 2, "{before:?}");
+            let last = *before.last().unwrap();
+            let during = offered(&|| change(other, last));
+            let after = offered(&|| {});
+            assert_eq!(during[0], before[0], "{name}");
+            let rest = |spots: &[[f32; 3]]| -> Vec<_> {
+                spots
+                    .iter()
+                    .filter(|&&spot| spot != before[0])
+                    .copied()
+                    .collect()
+            };
+            assert_eq!(rest(&during), rest(&after), "{name}");
+            assert_eq!(during.contains(&last), last_free, "{name}");
+            assert_eq!(during == before, name == "nothing", "{name}");
+        });
+    }
+}
+
 /// The lot with a room below tile (0, 0), and a catalog with `flags`.
 fn over_a_basement(flags: u32, test: impl FnOnce()) {
     // Moving an object reads one more room grid.

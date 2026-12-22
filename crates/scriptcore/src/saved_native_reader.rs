@@ -308,6 +308,9 @@ pub(crate) struct Reader {
     visual_bindings: HashMap<u64, VisualBinding>,
     #[cfg(native_stubs)]
     refreshed_boxes: map_tag::RefreshedBoxes,
+    /// Catalog words and footprints the placement and route queries read.
+    #[cfg(native_stubs)]
+    resources: placement::Resources,
     #[cfg(native_stubs)]
     animation_rigs: HashMap<u64, (Tgi, bool)>,
     #[cfg(native_stubs)]
@@ -903,6 +906,8 @@ impl SavedNativeReader {
             visual_bindings: HashMap::new(),
             #[cfg(native_stubs)]
             refreshed_boxes: Default::default(),
+            #[cfg(native_stubs)]
+            resources: Default::default(),
             #[cfg(native_stubs)]
             animation_rigs: HashMap::new(),
             #[cfg(native_stubs)]
@@ -5703,6 +5708,9 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
     }
 }
 
+#[cfg(native_stubs)]
+pub(crate) type PlacementState = ([u64; 4], Option<([u64; 4], u64)>);
+
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 impl Reader {
     /// Steps the query revision for a change of `guid` and of what hangs
@@ -5720,6 +5728,32 @@ impl Reader {
 }
 
 impl Reader {
+    /// The mounted save, and everything the areas and slots of its placed
+    /// objects are derived from: the object registry, the reader's own
+    /// tables, their resources and the routing shapes. Equal values mean
+    /// equal answers.
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_state(&self) -> (u32, PlacementState) {
+        let routing = self.routing.as_ref();
+        let state = (
+            [
+                self.world.revision(),
+                self.query_revision,
+                self.locations.revision(),
+                crate::save_resource_scope::revision(),
+            ],
+            routing.map(|routing| (routing.shape_revisions(), routing.reach_revision())),
+        );
+        (self.handle, state)
+    }
+
+    /// The resources read so far, empty again after an edit of the world.
+    #[cfg(native_stubs)]
+    pub(crate) fn resources(&self) -> &placement::Resources {
+        self.resources.refresh();
+        &self.resources
+    }
+
     /// A saved placement may establish the lot and level before its room is known.
     fn own_location_fields(
         &self,

@@ -22,6 +22,7 @@ mod placement;
 #[cfg(native_stubs)]
 pub(crate) use area_queries::Crossing;
 #[cfg(native_stubs)]
+pub(crate) use placement::Learned;
 pub(crate) use placement::{OtherAreas, Skip};
 mod probe;
 mod water;
@@ -231,9 +232,15 @@ pub(crate) struct CandidateData<'a> {
     pub(super) lots: std::sync::Arc<[LotGrids]>,
     pub(super) sources: WorldSources<'a>,
     pub(super) contours: map::ContourCache,
-    pub(super) placements: placement::PlacementCache,
+    pub(super) placements: std::rc::Rc<placement::PlacementCache>,
     #[cfg(native_stubs)]
-    pub(super) walls: area_queries::WallCache,
+    pub(super) walls: std::rc::Rc<area_queries::WallCache>,
+    /// Answers of `placement::idle_in_slot` by object.
+    #[cfg(native_stubs)]
+    pub(super) idle: std::rc::Rc<placement::IdleCache>,
+    /// The Sims of the world in its order.
+    #[cfg(native_stubs)]
+    pub(super) sims: std::rc::Rc<std::cell::OnceCell<Vec<u64>>>,
     #[cfg(native_stubs)]
     pub(super) scene:
         std::cell::OnceCell<std::rc::Rc<crate::saved_native_reader::route_candidates::RouteScene>>,
@@ -254,6 +261,10 @@ impl<'a> SavedSearchWorld<'a> {
             placements: Default::default(),
             #[cfg(native_stubs)]
             walls: Default::default(),
+            #[cfg(native_stubs)]
+            idle: Default::default(),
+            #[cfg(native_stubs)]
+            sims: Default::default(),
             #[cfg(native_stubs)]
             scene: Default::default(),
             lots: lot_ids
