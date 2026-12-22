@@ -68,8 +68,9 @@ mod tests {
     use super::super::super::{world::tests::object, world_lot::tests::lot_package};
     use super::*;
     use crate::route_search::world_slots::local_matrix;
-    use oh_formats::lot::ModularStairPoint;
-    use oh_world::native_objects::NativeObjects;
+    use crate::saved_native_reader::world_facing_rotation;
+    use oh_formats::{lot::ModularStairPoint, lot_routing::PortalEndpoint};
+    use oh_world::native_objects::{NativeObjects, NativeTransform};
 
     fn close(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
@@ -129,6 +130,184 @@ mod tests {
         assert_eq!(world.routing_slot(25, 0xc6fb_8b48), Ok(None));
     }
 
+    /// `lot_package` turned by `heading`.
+    fn turned_package(heading: f32) -> oh_dbpf::Package {
+        let package = lot_package(0., [0; 2]);
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| entry.tgi.type_id == oh_formats::types::LDES)
+            .unwrap();
+        let mut ldes = package.read(entry).unwrap().into_owned();
+        // The heading follows the version, 36 bytes of header and the origin.
+        ldes[50..54].copy_from_slice(&heading.to_le_bytes());
+        package.with_overlay(vec![(entry.tgi, Some(ldes))]).unwrap()
+    }
+
+    /// One flight two lanes wide and three quarters of a tile long, each way.
+    fn flights() -> [ModularStairPlacement; 4] {
+        [
+            (0, [0.5, 2.], [1.25, 0.]),
+            (2, [2., 1.5], [0., 0.75]),
+            (4, [1.5, 0.], [0.75, 2.]),
+            (6, [0., 0.5], [2., 1.25]),
+        ]
+        .map(|(orientation, from, to)| ModularStairPlacement {
+            id: 1,
+            owner: 24,
+            orientation,
+            from: ModularStairPoint {
+                x: from[0],
+                z: from[1],
+                level: 1,
+            },
+            to: ModularStairPoint {
+                x: to[0],
+                z: to[1],
+                level: 0,
+            },
+            state: None,
+        })
+    }
+
+    fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4)
+    }
+
+    /// Check a flight's slots in the world, given the pose of its object.
+    fn assert_slots_at_portals(
+        view: &LotView,
+        stair: &ModularStairPlacement,
+        pose: NativeTransform,
+        tolerance: f32,
+    ) {
+        let slots = rows(view, stair).unwrap();
+        let lanes = SavedWorldRouting::stair_lanes(stair).unwrap();
+        assert_eq!(slots.len(), lanes.len() * 2);
+        for (lane, portal) in lanes.iter().enumerate() {
+            let world = |end: PortalEndpoint| {
+                let point = LotPoint {
+                    x: end.x,
+                    y: 0.,
+                    z: end.z,
+                };
+                let y = view.routing_floor(point, end.level, true).unwrap();
+                let [x, z] = view.world_xz([end.x, end.z]);
+                [x, y, z]
+            };
+            let ends = [world(portal.end), world(portal.start)];
+            for (i, end) in ["Top", "Bottom"].into_iter().enumerate() {
+                let name = name_hash(end, lane);
+                let slot = slots.iter().find(|slot| slot.name_hash == name).unwrap();
+                let [x, y, z] = slot.matrix;
+                let at = |offset: [f32; 3]| {
+                    let child = NativeTransform {
+                        position: offset,
+                        rotation: [0., 0., 0., 1.],
+                        parent: None,
+                    };
+                    pose.compose_child(child).position
+                };
+                let place = at([x[3], y[3], z[3]]);
+                let ahead = at([x[3] + x[2], y[3] + y[2], z[3] + z[2]]);
+                let near = |a: [f32; 3], b: [f32; 3]| {
+                    a.iter().zip(b).all(|(a, b)| (a - b).abs() < tolerance)
+                };
+                assert!(
+                    near(place, ends[i]),
+                    "{:016X} {} {end}{lane} {place:?} {:?}",
+                    stair.owner,
+                    stair.orientation,
+                    ends[i]
+                );
+                // The slot looks along the flight, at the other slot.
+                let other = ends[1 - i];
+                let run = (other[0] - place[0]).hypot(other[2] - place[2]);
+                let toward = [
+                    place[0] + (other[0] - place[0]) / run,
+                    place[1],
+                    place[2] + (other[2] - place[2]) / run,
+                ];
+                assert!(
+                    near(ahead, toward),
+                    "{:016X} {end}{lane} {ahead:?}",
+                    stair.owner
+                );
+            }
+        }
+    }
+
+    fn pose_of(view: &LotView, stair: &ModularStairPlacement) -> NativeTransform {
+        let to_world = |[x, y, z]: [f32; 3]| {
+            let [x, z] = view.world_xz([x, z]);
+            [x, y, z]
+        };
+        let (position, facing) = SavedWorldRouting::stair_pose(stair, 5., to_world).unwrap();
+        NativeTransform {
+            position,
+            rotation: world_facing_rotation(facing).unwrap(),
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn a_built_flight_has_its_slots_at_the_portals_whichever_way_it_runs() {
+        for heading in [0., 0.6, -2.] {
+            let view = LotView::read(&turned_package(heading), 0x77).unwrap();
+            for stair in flights() {
+                assert_slots_at_portals(&view, &stair, pose_of(&view, &stair), 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_flight_left_at_its_top_corner_is_moved_when_a_save_opens() {
+        let mut package = turned_package(0.6);
+        let view = LotView::read(&package, 0x77).unwrap();
+        for stair in flights() {
+            let mut bytes: Vec<u8> = [6_u32, 1, stair.id]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            bytes.extend([0; 8]);
+            bytes.extend(stair.owner.to_le_bytes());
+            bytes.extend(stair.orientation.to_le_bytes());
+            for point in [stair.from, stair.to] {
+                bytes.extend(point.x.to_le_bytes());
+                bytes.extend(point.z.to_le_bytes());
+                bytes.extend(point.level.to_le_bytes());
+            }
+            bytes.extend([0; 8]);
+            let key = oh_dbpf::Tgi {
+                type_id: oh_formats::lot::MODULAR_STAIRS_TYPE,
+                group: 0,
+                instance: 0x77,
+            };
+            package = package.with_overlay(vec![(key, Some(bytes))]).unwrap();
+            let [x, z] = view.world_xz([stair.from.x, stair.from.z]);
+            let object = |position, level| {
+                let mut state = object(24, position, Some(level));
+                state.group = 0x77;
+                state
+            };
+            let right = pose_of(&view, &stair);
+            let mut wrong = [object([x, 8., z], 1)];
+            assert_eq!(SavedWorldRouting::settle_stairs(&package, &mut wrong), 1);
+            let settled = wrong[0].transform.unwrap();
+            assert!(near(settled.position, right.position));
+            assert_slots_at_portals(&view, &stair, settled, 1e-4);
+            assert_eq!(wrong[0].location.unwrap().level, 0);
+            let mut kept = [
+                object(right.position, 0),
+                object([x + 0.1, 8., z], 1),
+                object([x, 7., z], 1),
+            ];
+            let before = kept.clone();
+            assert_eq!(SavedWorldRouting::settle_stairs(&package, &mut kept), 0);
+            assert_eq!(kept, before);
+        }
+    }
+
     #[test]
     #[ignore = "requires the P01 Aurora Skies save"]
     fn every_saved_stair_stands_in_its_first_bottom_slot() -> anyhow::Result<()> {
@@ -155,7 +334,6 @@ mod tests {
                     .context("missing stair")?;
                 assert_eq!(state.slots, None, "{owner:016X}");
                 let view = view.as_ref().context("missing lot")?;
-                let slots = rows(view, &stair).ok().context("stair slots")?;
                 let lane = SavedWorldRouting::stair_lanes(&stair).context("lanes")?[0].start;
                 let point = LotPoint {
                     x: lane.x,
@@ -170,7 +348,16 @@ mod tests {
                     at.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.01),
                     "{owner:016X} {at:?} {expected:?}"
                 );
-                assert!(slots.len() >= 2);
+                let transform = state.transform.as_ref().context("missing pose")?;
+                let pose = NativeTransform {
+                    position: transform.position,
+                    rotation: transform.rotation,
+                    parent: None,
+                };
+                assert_slots_at_portals(view, &stair, pose, 0.01);
+                let location = state.location.context("missing location")?;
+                assert_eq!(location.level, lane.level, "{owner:016X}");
+                assert!((location.x - lane.x).abs() < 0.01 && (location.z - lane.z).abs() < 0.01);
                 checked += 1;
             }
         }

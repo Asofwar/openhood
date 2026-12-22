@@ -2651,7 +2651,7 @@ fn stage_native_world(
         .iter()
         .map(|group| (group.key.instance, (group.origin, group.heading)))
         .collect();
-    let objects = saved
+    let mut objects = saved
         .objects
         .iter()
         .map(|object| {
@@ -2693,6 +2693,13 @@ fn stage_native_world(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let settled = SavedWorldRouting::settle_stairs(slot.active_world(), &mut objects);
+    if settled != 0 {
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tMoved saved stairs to their bottom slots ({settled})"
+        );
+    }
     let slots = saved_static_slots(&saved, |key| {
         crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
     });

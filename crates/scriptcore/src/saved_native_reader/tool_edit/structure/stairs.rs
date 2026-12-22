@@ -246,6 +246,20 @@ impl Workspace {
         Ok(path)
     }
 
+    /// The first bottom slot can lie past the lot's edge. It then takes the
+    /// height of the edge.
+    fn stair_pose(&self, path: &Flight) -> Result<([f32; 3], [f32; 3])> {
+        let lanes = SavedWorldRouting::stair_lanes(path).context("invalid stair width")?;
+        let start = lanes.first().context("stair without lanes")?.start;
+        let [x, z] =
+            std::array::from_fn(|axis| [start.x, start.z][axis].clamp(0., self.size[axis] as f32));
+        let height = lot::floors::HeightGrid::parse(&self.heights)?
+            .height([x, z], self.layer(start.level)?)
+            .context("point outside elevation grid")? as f32;
+        SavedWorldRouting::stair_pose(path, height, |at| self.plot.local_to_world(at))
+            .context("invalid stair direction")
+    }
+
     fn rail_edit(
         &mut self,
         groups: &mut [Group],
@@ -412,11 +426,7 @@ impl Workspace {
             let id = object_factory::create_pinned(product, &[]);
             ensure!(id != 0, "failed to create stair owner");
             helper.0 = Some(id);
-            let position = self.point(origin(path), path.from.level)?;
-            let down = axes(path.orientation).context("stair direction")?[1];
-            let near = self.plot.local_to_world([down[0], 0., down[1]]);
-            let base = self.plot.local_to_world([0.; 3]);
-            let facing = [near[0] - base[0], 0., near[2] - base[2]];
+            let (position, facing) = self.stair_pose(&path)?;
             ensure!(
                 add_object_to_managers(id, lot_id, position, facing) != 0,
                 "stair helper placement failed"

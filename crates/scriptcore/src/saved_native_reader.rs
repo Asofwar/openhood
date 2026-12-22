@@ -3777,7 +3777,7 @@ pub(crate) fn door_rooms_to(
 }
 
 #[cfg(native_stubs)]
-fn world_facing_rotation([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
+pub(crate) fn world_facing_rotation([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
     let horizontal = x.hypot(z);
     if !horizontal.is_finite() || !y.is_finite() || horizontal == 0.0 {
         return None;
