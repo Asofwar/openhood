@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 
 use anyhow::{ensure, Result};
 
-const VARIABLE: &str = "OPENHOOD_LIVE_WEATHER";
+pub(super) const VARIABLE: &str = "OPENHOOD_LIVE_WEATHER";
 
 /// One request in the game's own numbers; the other field is zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

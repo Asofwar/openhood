@@ -38,7 +38,7 @@ mod speed;
 mod step;
 mod weather;
 
-pub(crate) use death::{requested as requested_death, LiveDeath};
+pub(crate) use death::{interventions, requested as requested_death, LiveDeath};
 pub(crate) use speed::requested as requested_speed;
 pub(crate) use weather::{requested as requested_weather, LiveWeather};
 
@@ -671,14 +671,11 @@ impl LiveWindow {
                             app.steps.speeds.kept = kept;
                             app.device = window_loss;
                             app.samples = std::env::var_os("OPENHOOD_LIVE_INTERVALS")
-                                .map(|p| {
-                                    std::fs::OpenOptions::new()
-                                        .create_new(true)
-                                        .write(true)
-                                        .open(p)
+                                .map(|path| {
+                                    let requests = interventions(|name| std::env::var_os(name));
+                                    create_samples(path.as_ref(), &requests)
                                 })
-                                .transpose()?
-                                .map(std::io::BufWriter::new);
+                                .transpose()?;
                             Ok(Box::new(app))
                         }),
                     )
@@ -1022,6 +1019,20 @@ impl eframe::App for LiveApp<'_> {
     }
 }
 
+/// Creates the table of frame times. It has no header, but a session that a
+/// developer request changed starts with one comment line for each request.
+fn create_samples(
+    path: &std::path::Path,
+    requests: &[String],
+) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
+    use std::io::Write;
+    let mut file = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+    for request in requests {
+        writeln!(file, "# {request}")?;
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{speed::tests::Game, *};
@@ -1032,6 +1043,21 @@ mod tests {
         structures::RoofVisibility,
         viewer::{open_courtyard, LotFrameOptions},
     };
+
+    #[test]
+    fn a_changed_session_marks_its_frame_times() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for (name, requests, expected) in [
+            ("plain", vec![], ""),
+            ("death", vec!["A=kill:5".to_owned()], "# A=kill:5\n"),
+        ] {
+            let path = directory.path().join(name);
+            drop(create_samples(&path, &requests)?);
+            assert_eq!(std::fs::read_to_string(&path)?, expected);
+            assert!(create_samples(&path, &requests).is_err(), "never overwrite");
+        }
+        Ok(())
+    }
 
     #[test]
     fn display_tracks_target_pixels_monitor_refresh_and_fullscreen_independently() {
