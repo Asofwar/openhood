@@ -414,6 +414,37 @@ fn a_radial_goal_is_stored_in_the_frame_of_a_target_that_stands_in_a_slot() {
     assert_eq!(center_point, [1.0, 0.5, -4.0]);
 }
 
+/// The slot of the holder has no known frame, so the goal has no frame either.
+#[test]
+fn a_radial_goal_around_a_target_without_a_readable_pose_is_refused() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = |parent| NativeTransform {
+        position: [1.0, 2.0, 3.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        parent,
+    };
+    let holder = NativeParent {
+        guid: 1,
+        slot_hash: 7,
+        flags: [1, 0],
+    };
+    let objects =
+        NativeObjects::from_saved([placed(1, at(None)), placed(2, at(Some(holder)))]).unwrap();
+    let world =
+        SavedNativeReader::mount(objects, [], vec![], 59, vec![], HashMap::new(), None).unwrap();
+    let handle = create(19, 0);
+    assert!(
+        add(handle, 5, 1.0, Some(None), radial(99)),
+        "no such object"
+    );
+    assert!(!add(handle, 5, 1.0, Some(None), radial(2)));
+    assert_eq!(goal(handle).destinations.len(), 1);
+    let refused = world.unsupported_calls().unwrap();
+    assert_eq!(refused.get(ADD_RADIAL), Some(&1));
+}
+
 #[test]
 fn inverse_rotation_keeps_the_last_bit_of_the_reciprocal_estimate() {
     let pose = NativeTransform {
