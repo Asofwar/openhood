@@ -278,9 +278,10 @@ fn shaded_hair_edge(
     input: VertexOutput, @builtin(front_facing) front: bool,
 ) -> @location(0) vec4<f32> {
     let coverage = sample_object_color(input).a;
+    // Dense and empty pixels are most of the hair, so they go before the lighting.
+    if coverage >= DENSE_HAIR - 0.001 || coverage < 0.002 { discard; }
     cutout = 0.0;
     let color = scene_color(input, front);
-    if coverage >= DENSE_HAIR - 0.001 { discard; }
     return vec4(color.rgb, coverage);
 }
 

@@ -35,6 +35,9 @@ pub(super) mod tcc;
 mod installed;
 
 #[cfg(test)]
+mod parts_test;
+
+#[cfg(test)]
 mod photo_test;
 
 #[cfg(test)]
@@ -366,7 +369,7 @@ impl Pipelines {
             &model.influences,
             model.rig.skeleton.joints().len() + 1,
         )?;
-        mesh.set_sim(&model.appearance.hair_parts());
+        mesh.set_sim(&model.appearance.hair_parts(), &model.two_sided_parts());
         let actor = Actor {
             guid,
             coverage: mosaic::Coverage::new(&model.mesh.vertices, &model.influences),

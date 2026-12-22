@@ -197,11 +197,18 @@ fn an_actor_shows_only_its_front_faces() -> Result<()> {
         (&[(RED_PAINT, 0.), (GREEN_PAINT, 0.5)], red),
     ] {
         let mut actor = fixture.sides(2, 1., layers, Some(1))?;
-        actor.set_sim(&[]);
+        actor.set_sim(&[], &[]);
         assert_eq!(draw(&[&wall, &actor])?, expected);
         actor.set_opacity(0.5, [0.; 3]);
         assert_close(draw(&[&wall, &actor])?, mix(back, expected, 0.5));
     }
+    // Eyelashes keep both sides.
+    let mut lash = fixture.sides(2, 1., &[(RED_PAINT, 0.)], Some(0))?;
+    lash.set_sim(&[], &[0]);
+    let solid = draw(&[&wall, &lash])?;
+    assert_ne!(solid, back);
+    lash.set_opacity(0.5, [0.; 3]);
+    assert_close(draw(&[&wall, &lash])?, mix(back, solid, 0.5));
     Ok(())
 }
 
@@ -222,7 +229,7 @@ fn the_edges_of_hair_are_mixed_with_the_scene_until_the_actor_fades() -> Result<
         (102, mix(back, red, 0.4), back),
     ] {
         let mut actor = fixture.squares(2, 1., &[([r, g, b, alpha], 0.)])?;
-        actor.set_sim(&[0]);
+        actor.set_sim(&[0], &[]);
         // The scene behind the hair may come after it.
         assert_close(draw(&[&actor, &wall])?, solid);
         actor.set_opacity(0.5, [0.; 3]);
@@ -233,7 +240,7 @@ fn the_edges_of_hair_are_mixed_with_the_scene_until_the_actor_fades() -> Result<
     let green = draw(&[&far])?;
     far.set_opacity(0.5, [0., 0., -0.5]);
     let mut actor = fixture.squares(2, 1., &[([r, g, b, 102], 0.)])?;
-    actor.set_sim(&[0]);
+    actor.set_sim(&[0], &[]);
     let expected = mix(mix(back, green, 0.5), red, 0.4);
     assert_close(draw(&[&wall, &actor, &far])?, expected);
     Ok(())

@@ -1000,7 +1000,14 @@ fn draw_sim(
     pipelines: &SimPipelines,
     bloom: bool,
 ) {
-    for (pipeline, parts) in [(&pipelines.body, &sim.body), (&pipelines.hair, &sim.hair)] {
+    for (pipeline, parts) in [
+        (&pipelines.body, &sim.body),
+        (&pipelines.two_sided, &sim.two_sided),
+        (&pipelines.hair, &sim.hair),
+    ] {
+        if parts.is_empty() {
+            continue;
+        }
         pass.set_pipeline(pipeline);
         let instances = InstanceDraw::Batched(0..1);
         preview.draw_solid(pass, mesh, Some(parts), instances, bloom, None);

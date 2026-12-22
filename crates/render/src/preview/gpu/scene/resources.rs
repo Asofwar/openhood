@@ -138,6 +138,7 @@ fn once_per_pixel() -> StencilState {
 /// The skin and clothes of a Sim, and the hair, which has soft edges.
 pub(super) struct SimPipelines {
     pub body: RenderPipeline,
+    pub two_sided: RenderPipeline,
     pub hair: RenderPipeline,
 }
 
@@ -286,11 +287,11 @@ impl Resources {
             &vertex_layouts(false),
             None,
         );
-        let front_faces = |entry, blend, stencil, writes_depth| {
+        let sim_pipeline = |entry, cull, blend, stencil, writes_depth| {
             let mixing = Mixing {
                 blend,
                 stencil,
-                cull: Some(Face::Back),
+                cull,
                 writes_depth,
             };
             scene_pipeline(
@@ -303,16 +304,18 @@ impl Resources {
                 Some(mixing),
             )
         };
+        let back = Some(Face::Back);
         let sims = |blend: Option<BlendState>, stencil: StencilState| SimPipelines {
-            body: front_faces("shaded_scene", blend, stencil.clone(), true),
-            hair: front_faces("shaded_hair", blend, stencil, true),
+            body: sim_pipeline("shaded_scene", back, blend, stencil.clone(), true),
+            two_sided: sim_pipeline("shaded_scene", None, blend, stencil.clone(), true),
+            hair: sim_pipeline("shaded_hair", back, blend, stencil, true),
         };
         let no_stencil = StencilState::default;
         let faded_sim = FadedSim {
             depth: sims(Some(DEPTH_ONLY), no_stencil()),
             color: sims(Some(FADED), once_per_pixel()),
         };
-        let hair_edges = front_faces("shaded_hair_edge", Some(COVERED), no_stencil(), false);
+        let hair_edges = sim_pipeline("shaded_hair_edge", back, Some(COVERED), no_stencil(), false);
         let color = MaterialPipelines {
             sims: Some(sims(None, no_stencil())),
             baked_lot: Some(baked_lot.clone()),

@@ -112,6 +112,8 @@ struct SimParts {
     body: Vec<usize>,
     /// Hair has soft edges.
     hair: Vec<usize>,
+    /// These show their back faces too.
+    two_sided: Vec<usize>,
 }
 
 /// Model geometry and material bindings resident on the GPU.
@@ -333,11 +335,17 @@ impl GpuMesh {
         self.place = position.into();
     }
 
-    /// Draws the mesh the way the original draws Sims: without back faces and
-    /// with soft edges on the `hair` parts. Shadow maps keep both sides.
-    pub fn set_sim(&mut self, hair: &[usize]) {
-        let (hair, body) = (0..self.draws.len()).partition(|part| hair.contains(part));
-        self.sim = Some(SimParts { body, hair });
+    /// Draws the mesh the way the original draws Sims: without back faces, except
+    /// on the `two_sided` parts, and with soft edges on the `hair` parts. Shadow
+    /// maps keep both sides.
+    pub fn set_sim(&mut self, hair: &[usize], two_sided: &[usize]) {
+        let (hair, rest): (_, Vec<_>) = (0..self.draws.len()).partition(|part| hair.contains(part));
+        let (two_sided, body) = rest.into_iter().partition(|part| two_sided.contains(part));
+        self.sim = Some(SimParts {
+            body,
+            hair,
+            two_sided,
+        });
     }
 
     fn has_solid_part(&self, part: usize) -> bool {
