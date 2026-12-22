@@ -1400,8 +1400,8 @@ namespace OpenHood.Compat
             var interrupt = module.ImportReference(typeof(ManagedTaskBridge).GetMethod("InterruptRemovedSleep"));
             if (connector)
             {
-                // The original branch already skips reset on false. Deliver the
-                // exact exception tracked by the worker, only on task removal.
+                // The original throws on true. The bridge knows whether this
+                // worker is to be reset and throws the exception it tracks.
                 var ctor = code[3].Operand as MethodReference;
                 if ((code[2].OpCode != OpCodes.Brfalse_S && code[2].OpCode != OpCodes.Brfalse)
                     || code[2].Operand != code[5] || code[3].OpCode != OpCodes.Newobj
@@ -1409,6 +1409,8 @@ namespace OpenHood.Compat
                     || ctor.DeclaringType.FullName != "Sims3.SimIFace.ResetException"
                     || code[4].OpCode != OpCodes.Throw || code[5].OpCode != OpCodes.Ret)
                     throw new InvalidOperationException("Unexpected " + owner + ".Sleep reset branch.");
+                code[2].OpCode = OpCodes.Pop;
+                code[2].Operand = null;
                 code[3].OpCode = OpCodes.Ldtoken;
                 code[3].Operand = ctor.DeclaringType;
                 code[4].OpCode = OpCodes.Call;
@@ -1419,8 +1421,6 @@ namespace OpenHood.Compat
             if (facade == null || code[2].OpCode != OpCodes.Pop || code[3].OpCode != OpCodes.Ret)
                 throw new InvalidOperationException("Unexpected " + owner + ".Sleep adapter.");
             var done = code[3];
-            code[2].OpCode = OpCodes.Brtrue_S;
-            code[2].Operand = done;
             var il = sleep.Body.GetILProcessor();
             il.InsertBefore(done, il.Create(OpCodes.Ldtoken, facade));
             il.InsertBefore(done, il.Create(OpCodes.Call, interrupt));

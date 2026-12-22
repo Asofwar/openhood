@@ -18,6 +18,7 @@ namespace OpenHood.Compat
         private static readonly StringBuilder trace = new StringBuilder();
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
         private static readonly LegacyRemoval legacyRemoval = RemoveLegacy;
+        private static readonly ResetRequest resetRequest = RequestReset;
         private static readonly LegacyLookup legacyLookup = FindLegacy;
         private static readonly Dictionary<ulong, LegacyTask> legacyTasks = new Dictionary<ulong, LegacyTask>();
         private static readonly Queue<ulong> pendingRemovals = new Queue<ulong>();
@@ -176,6 +177,9 @@ namespace OpenHood.Compat
         private delegate int LegacyRemoval(ulong id);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ResetRequest(ulong id, int status);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr LegacyLookup(ulong id);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -290,6 +294,8 @@ namespace OpenHood.Compat
             RequireSuccess(Native.SetYieldDispatch(Marshal.GetFunctionPointerForDelegate(dispatchYield)),
                 "bind yield observer");
             RequireSuccess(TaskControlBridge.Register(), "bind task context operations");
+            RequireSuccess(Native.SetResetRequest(Marshal.GetFunctionPointerForDelegate(resetRequest)),
+                "bind object resets");
             RequireSuccess(Native.SetEnumQuery(Marshal.GetFunctionPointerForDelegate(enumQuery)),
                 "bind enum field lookup");
             RequireSuccess(Native.SetCommandDispatch(Marshal.GetFunctionPointerForDelegate(commandDispatch)),
@@ -426,7 +432,7 @@ namespace OpenHood.Compat
         /// <summary>Starts the script of a saved object that has no stack to continue.</summary>
         internal static Thread StartSaved(ulong id, object proxy)
         {
-            return StartParked(id, ProxyScript(proxy).Run);
+            return StartParked(id, ProxyScript(id, proxy).Run);
         }
 
         internal static Thread StartCreated(ulong id, object proxy, int execution)
@@ -436,11 +442,11 @@ namespace OpenHood.Compat
             if (execution < 2 || execution > 4)
                 throw new ArgumentOutOfRangeException("execution");
             Thread worker;
-            StartCore(id, ProxyScript(proxy).Run, null, out worker, execution);
+            StartCore(id, ProxyScript(id, proxy).Run, null, out worker, execution);
             return worker;
         }
 
-        private static Script ProxyScript(object proxy)
+        private static Script ProxyScript(ulong id, object proxy)
         {
             Type type = proxy.GetType();
             var execution = type.GetProperty("ExecuteType");
@@ -449,6 +455,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The object's simulation entry is unavailable.");
             return new Script
             {
+                Id = id,
                 Owner = proxy,
                 Execution = Convert.ToInt32(execution.GetValue(proxy, null)),
                 Simulate = (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate)
@@ -517,15 +524,17 @@ namespace OpenHood.Compat
             }
         }
 
-        private static Thread StartWorker(ulong id, Action action)
+        private static Thread StartWorker(ulong id, Action action, Script saved = null)
         {
-            var worker = new Thread(() => Run(id, action)) { IsBackground = true };
+            var worker = new Thread(() => Run(id, action, saved)) { IsBackground = true };
             worker.Start();
             return worker;
         }
 
         internal static void RunInitialization(ulong id, Action callback)
         {
+            lock (scripts)
+                loadingReset = 0;
             var worker = new System.Threading.Tasks.Task(() => Run(id, callback));
             lock (dispatchSync)
             {
@@ -571,15 +580,28 @@ namespace OpenHood.Compat
                         RequireSuccess(Native.Abandon(id), "release rejected saved worker");
                         return null;
                     }
-                    var script = ProxyScript(proxy);
+                    var script = ProxyScript(id, proxy);
+                    script.Hold();
+                    lock (scripts)
+                    {
+                        if (loadingReset == id)
+                        {
+                            loadingReset = 0;
+                            script.ResetRequested = true;
+                            script.ResetRequester = loadingRequester;
+                            resetQueue.Add(id);
+                        }
+                    }
                     return StartWorker(id, () => script.RunFrom(() =>
                     {
                         if (!SavedTaskResume.RunCommitted(proxy))
                             throw new BridgeFailure("The saved worker lost its stack: " + id.ToString("X16") + ".");
-                    }));
+                    }), script);
                 }
                 catch
                 {
+                    lock (scripts)
+                        scripts.Remove(id);
                     SavedTaskResume.Discard(id);
                     Native.Abandon(id);
                     throw;
@@ -598,6 +620,8 @@ namespace OpenHood.Compat
                 if (Native.Cancel(id) < 0 || !worker.Join(StartupTimeoutMillis()))
                     throw new InvalidOperationException("A saved worker could not be retired: " + id + ".");
             }
+            lock (scripts)
+                scripts.Remove(id);
             SavedTaskResume.Discard(id);
         }
 
@@ -642,11 +666,137 @@ namespace OpenHood.Compat
         public static void InterruptRemovedSleep(RuntimeTypeHandle simulator)
         {
             var removal = CurrentRemoval();
-            if (removal == null || removal.Reset != null)
+            if (removal == null)
+            {
+                var script = Script.Current;
+                if (script != null)
+                    script.DeliverReset(simulator);
                 return;
-            var type = Type.GetTypeFromHandle(simulator).Assembly.GetType("Sims3.SimIFace.ResetException", true);
-            removal.Reset = (Exception)Activator.CreateInstance(type);
+            }
+            if (removal.Reset != null)
+                return;
+            removal.Reset = NewReset(simulator);
             throw removal.Reset;
+        }
+
+        private static Exception NewReset(RuntimeTypeHandle simulator)
+        {
+            var type = Type.GetTypeFromHandle(simulator).Assembly.GetType("Sims3.SimIFace.ResetException", true);
+            return (Exception)Activator.CreateInstance(type);
+        }
+
+        // Objects with a stack, by ID. Only these can be reset. The original
+        // keeps the request with the stack and drops both together.
+        private static readonly Dictionary<ulong, Script> scripts = new Dictionary<ulong, Script>();
+        // Requests in the order they came.
+        private static readonly List<ulong> resetQueue = new List<ulong>();
+        // An object that asked for itself in PostLoad, before its saved stack is restored.
+        private static ulong loadingReset;
+        private static string loadingRequester;
+        private static volatile bool servingResets;
+
+        /// <summary>The handler of a reset may remove its own object. Its worker cannot join itself.</summary>
+        internal static bool ServingResets { get { return servingResets; } }
+
+        private static int RequestReset(ulong id, int status)
+        {
+            try
+            {
+                if (status != 0 && status != 1)
+                    return 0;
+                lock (scripts)
+                {
+                    Script script;
+                    if (!scripts.TryGetValue(id, out script))
+                    {
+                        if (CurrentTask() == id && Script.Current == null)
+                        {
+                            loadingReset = status == 1 ? id : 0;
+                            loadingRequester = ScriptResets.Requester();
+                        }
+                        return 1;
+                    }
+                    if (status == 1 && !script.ResetRequested)
+                        script.ResetRequester = ScriptResets.Requester();
+                    script.ResetRequested = status == 1;
+                    if (status == 0)
+                        return 1;
+                    if (!resetQueue.Contains(id))
+                        resetQueue.Add(id);
+                }
+                // A sleeper that gets its turn before the next pass is reset there.
+                if (Native.Wake(id, 0) < 0)
+                    throw new BridgeFailure("Native task operation failed: wake for a reset");
+                return 1;
+            }
+            catch (Exception error)
+            {
+                ReportFailure(id, error);
+                return 1;
+            }
+        }
+
+        /// <summary>
+        /// A script on this thread called native code, which now calls a script
+        /// function. No exception can cross the native frames between the two.
+        /// </summary>
+        internal static void EnterCallback()
+        {
+            if (Script.Current != null)
+                ++Script.Current.Nested;
+        }
+
+        internal static void LeaveCallback()
+        {
+            if (Script.Current != null)
+                --Script.Current.Nested;
+        }
+
+        // The original looks for requests before it runs any script of the
+        // frame or tick. A wait on something other than sleep stays whole. Its
+        // request is served at the next sleep.
+        private static void ServeResets(int timeoutMillis)
+        {
+            var waiting = new List<ulong>();
+            bool served = false;
+            while (true)
+            {
+                Script script;
+                lock (scripts)
+                {
+                    if (resetQueue.Count == 0)
+                    {
+                        resetQueue.AddRange(waiting);
+                        break;
+                    }
+                    ulong id = resetQueue[0];
+                    resetQueue.RemoveAt(0);
+                    if (!scripts.TryGetValue(id, out script) || !script.ResetRequested)
+                        continue;
+                    // The script behind a sleeping callback goes on when the
+                    // callback ends. It needs a permit for that, so the
+                    // sleeper is woken and reset on its own turn.
+                    bool nested = script.Nested != 0;
+                    bool sleeps = Native.CanInterrupt(id) == 1;
+                    if (nested && sleeps && Native.Wake(id, 0) < 0)
+                        throw new BridgeFailure("Native task operation failed: wake a callback for a reset");
+                    if (nested || !sleeps)
+                    {
+                        waiting.Add(id);
+                        continue;
+                    }
+                    script.ResetRequested = false;
+                }
+                servingResets = true;
+                try { script.Interrupt(timeoutMillis); }
+                finally { servingResets = false; }
+                served = true;
+            }
+            if (!served)
+                return;
+            CheckFailures();
+            BootTrace.RetireDestroyedWorkers();
+            RetireLegacyTasks(false);
         }
 
         /// <summary>Dispatches tasks up to an absolute game tick with bounded worker waits.</summary>
@@ -696,6 +846,7 @@ namespace OpenHood.Compat
 
             BootTrace.RetireDestroyedWorkers();
             RetireLegacyTasks(true);
+            ServeResets(timeoutMillis);
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
             int count = 0;
@@ -891,10 +1042,37 @@ namespace OpenHood.Compat
             internal const int Threaded = 3;
             internal const int Task = 4;
 
+            [ThreadStatic] private static Script current;
+
+            internal ulong Id;
             internal object Owner;
             internal Action Simulate;
             internal int Execution;
             internal volatile bool InCall;
+            // Script functions below native calls of this script. Written by its worker only.
+            internal volatile int Nested;
+            // Guarded by the script table.
+            internal bool ResetRequested;
+            // The method that asked, for the trace.
+            internal string ResetRequester;
+            private volatile Interruption interruption;
+            private Exception delivered;
+
+            internal static Script Current { get { return current; } }
+
+            private sealed class Interruption
+            {
+                internal readonly ManualResetEvent Left = new ManualResetEvent(false);
+                internal readonly ManualResetEvent Continue = new ManualResetEvent(false);
+                internal volatile bool Ended;
+                internal bool Delivered;
+
+                internal void Leave(bool ended)
+                {
+                    Ended = ended;
+                    Left.Set();
+                }
+            }
 
             internal void Run()
             {
@@ -904,31 +1082,171 @@ namespace OpenHood.Compat
             // A restored stack is the first call, and only once.
             internal void RunFrom(Action call)
             {
-                while (true)
+                // A standalone task learns its ID when it is registered.
+                if (Id == 0)
+                    Id = CurrentTask();
+                current = this;
+                try
                 {
-                    string end = "returned";
-                    long started = Now();
-                    InCall = true;
-                    try { call(); }
-                    catch (Exception error)
+                    while (true)
+                    {
+                        Hold();
+                        long started = Now();
+                        InCall = true;
+                        string end;
+                        try { end = Call(call); }
+                        finally
+                        {
+                            InCall = false;
+                            Release();
+                        }
+                        bool polled = end == "returned" && Now() == started;
+                        if (interruption != null ? !Reenter() : Execution < Threaded || !WaitForTurn())
+                            return;
+                        // Standalone Task objects are polls that return every time.
+                        if (Execution == Threaded || end != "returned")
+                            ScriptRestarts.Record(Owner, Id, Now(), end, polled);
+                        call = Simulate;
+                    }
+                }
+                finally
+                {
+                    current = null;
+                    var pass = interruption;
+                    if (pass != null)
+                        pass.Leave(true);
+                }
+            }
+
+            private string Call(Action call)
+            {
+                delivered = null;
+                try
+                {
+                    call();
+                }
+                catch (Exception error)
+                {
+                    var pass = interruption;
+                    var removal = CurrentRemoval();
+                    bool withoutTask = pass != null && pass.Delivered || removal != null && removal.Reset != null;
+                    bool cut = pass != null && error is TaskCancelled
+                        || withoutTask && ScriptFailures.NoteResetYield(Owner, error);
+                    if (!cut && !(delivered != null && ReferenceEquals(error, delivered)))
                     {
                         if (error is TaskCancelled || IsRemovalReset(error)
                             || EndsSession(error))
                             throw;
-                        ScriptFailures.Record(Owner, CurrentTask(), Now(), error);
-                        if (!keepPlaying)
+                        ScriptFailures.Record(Owner, Id, Now(), error);
+                        // Resets also run while a save loads. The original only
+                        // prints what leaves their handler, so loading goes on.
+                        if (!keepPlaying && delivered == null)
                             throw;
-                        end = "failed with " + error.GetBaseException().GetType().FullName;
+                        return "failed with " + error.GetBaseException().GetType().FullName;
                     }
-                    finally { InCall = false; }
-                    bool polled = end == "returned" && Now() == started;
-                    if (Execution < Threaded || !WaitForTurn())
-                        return;
-                    // Standalone Task objects are polls that return every time.
-                    if (Execution == Threaded || end != "returned")
-                        ScriptRestarts.Record(Owner, CurrentTask(), Now(), end, polled);
-                    call = Simulate;
                 }
+                return delivered == null ? "returned" : "was reset";
+            }
+
+            // A callback ended with the reset of its script. The request is
+            // made again, so that the script behind it is reset as well. It is
+            // served like one that a script makes for itself.
+            internal void RepeatReset(Exception error)
+            {
+                if (delivered == null || !ReferenceEquals(error, delivered))
+                    return;
+                lock (scripts)
+                {
+                    ResetRequested = true;
+                    if (!resetQueue.Contains(Id))
+                        resetQueue.Add(Id);
+                }
+            }
+
+            // The object has a stack from here on, so that it can be reset.
+            internal void Hold()
+            {
+                lock (scripts)
+                    scripts[Id] = this;
+            }
+
+            // A request still open belongs to the stack that has just ended.
+            private void Release()
+            {
+                lock (scripts)
+                {
+                    scripts.Remove(Id);
+                    ResetRequested = false;
+                }
+            }
+
+            // Runs at the sleep that a reset interrupts.
+            internal void DeliverReset(RuntimeTypeHandle simulator)
+            {
+                var pass = interruption;
+                if (pass == null)
+                {
+                    lock (scripts)
+                    {
+                        if (!ResetRequested)
+                            return;
+                        ResetRequested = false;
+                    }
+                }
+                else if (pass.Delivered)
+                    // The pass gives the stack one run. The original drops
+                    // whatever is left when the handler waits.
+                    throw new TaskCancelled();
+                else
+                    pass.Delivered = true;
+                delivered = NewReset(simulator);
+                ScriptResets.Record(Owner, Id, Now(), pass != null ? "in the reset pass"
+                    : Nested != 0 ? "inside a callback" : "on its turn",
+                    ResetRequester);
+                throw delivered;
+            }
+
+            // Called by the dispatcher between two permits. The worker unwinds
+            // without a permit, so the handler sees no current task.
+            internal void Interrupt(int timeoutMillis)
+            {
+                var pass = new Interruption();
+                interruption = pass;
+                if (Native.Cancel(Id) != 1)
+                    throw new BridgeFailure("The object could not be interrupted: " + Id.ToString("X16") + ".");
+                if (!pass.Left.WaitOne(timeoutMillis))
+                    throw new TimeoutException("The reset of object " + Id.ToString("X16") + " did not finish within "
+                        + timeoutMillis + " ms.");
+                if (pass.Ended)
+                    return;
+                RequireSuccess(Execution == Task ? Native.RegisterIdle(Id) : Native.Register(Id), "register after a reset");
+                pass.Continue.Set();
+            }
+
+            // Gives the unwound stack back and waits for the first permit of the next one.
+            private bool Reenter()
+            {
+                var pass = interruption;
+                SavedTaskResume.Discard(Id);
+                if (Native.Finish() < 0)
+                    throw new BridgeFailure("Native task operation failed: finish after a reset");
+                bool ends = Execution < Threaded;
+                interruption = null;
+                pass.Leave(ends);
+                if (ends)
+                    return false;
+                pass.Continue.WaitOne();
+                int status = Native.Enter(Id);
+                if (status == 0)
+                    return false;
+                RequireSuccess(status, "enter after a reset");
+                return true;
+            }
+
+            // The permit of a saved stack was withdrawn before its first run.
+            internal bool InterruptedBeforeEntry
+            {
+                get { return interruption != null; }
             }
 
             // False when the object was removed in the meantime.
@@ -1110,7 +1428,7 @@ namespace OpenHood.Compat
             }
         }
 
-        private static void Run(ulong id, Action action)
+        private static void Run(ulong id, Action action, Script saved = null)
         {
             bool entered = false;
             try
@@ -1119,7 +1437,12 @@ namespace OpenHood.Compat
                 if (status == 0)
                 {
                     if (CurrentRemoval() != null)
-                        SavedTaskResume.InterruptBeforeEntry(id);
+                        SavedTaskResume.InterruptBeforeEntry(id, false);
+                    else if (saved != null && saved.InterruptedBeforeEntry)
+                    {
+                        entered = true;
+                        saved.RunFrom(() => SavedTaskResume.InterruptBeforeEntry(id, true));
+                    }
                     return;
                 }
                 RequireSuccess(status, "enter");
@@ -1198,8 +1521,12 @@ namespace OpenHood.Compat
                 ReportFailure(id, error);
             else if (cause is TaskCancelled || IsRemovalReset(cause)
                 || cause.GetType().FullName == "Sims3.SimIFace.ResetException")
+            {
                 Console.Error.WriteLine("The task of callback " + callback + " ended inside it, object "
                     + id.ToString("X16"));
+                if (Script.Current != null)
+                    Script.Current.RepeatReset(cause);
+            }
             else
                 ScriptFailures.RecordAs("callback " + callback, id, Now(), error);
         }
@@ -1329,6 +1656,12 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_set_tick_publisher", ExactSpelling = true)]
             internal static extern int SetTickPublisher(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_set_reset_request", ExactSpelling = true)]
+            internal static extern int SetResetRequest(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_can_interrupt", ExactSpelling = true)]
+            internal static extern int CanInterrupt(ulong id);
 
             [DllImport(Module, EntryPoint = "oh_task_finish", ExactSpelling = true)]
             internal static extern int Finish();

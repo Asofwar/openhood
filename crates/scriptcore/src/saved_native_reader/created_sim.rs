@@ -141,7 +141,6 @@ pub(super) fn remove(reader: &mut Reader, guid: u64) {
     };
     reader.animation_rigs.remove(&guid);
     reader.spatial_shapes.remove(&guid);
-    reader.reset_requests.remove(&guid);
     super::forget_sim_flags(guid);
     super::release_sacs_drivers(reader, guid);
     if components.is_sim() {

@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 type Pointer = *mut c_void;
 type Dispatch = extern "system" fn(u32, u64, Pointer, Pointer, i32, u32) -> Pointer;
 static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
-static NATIVE_WAITS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+pub(super) static NATIVE_WAITS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 #[repr(u32)]
 enum Operation {
@@ -84,6 +84,10 @@ pub(super) fn capture_native(callback: Pointer) -> Option<Snapshot> {
     Some(Snapshot { id, native: true })
 }
 
+pub(super) fn in_native_wait(id: u64) -> bool {
+    NATIVE_WAITS.lock().is_ok_and(|waits| waits.contains(&id))
+}
+
 pub(crate) fn get(id: u64, methods_only: i32, context: Pointer) -> i32 {
     let (Some(dispatch), Ok(state)) = (DISPATCH.get(), tasks().runtime.suspension(id)) else {
         return 0;
@@ -99,7 +103,7 @@ pub(crate) fn get(id: u64, methods_only: i32, context: Pointer) -> i32 {
         Some(Suspension::Sleeping(ticks)) => i32::try_from(ticks).unwrap_or(i32::MAX),
         Some(Suspension::Waiting) => -2,
     };
-    let handle = if NATIVE_WAITS.lock().is_ok_and(|waits| waits.contains(&id)) {
+    let handle = if in_native_wait(id) {
         let handle = yielding::external();
         if handle == 0 {
             return 0;

@@ -118,7 +118,9 @@ namespace OpenHood.Compat
                 if (target == null)
                     return 1;
                 string text = length == 0 ? string.Empty : Marshal.PtrToStringUni(message, length);
-                target.DynamicInvoke(type, subtype, id, text);
+                ManagedTaskBridge.EnterCallback();
+                try { target.DynamicInvoke(type, subtype, id, text); }
+                finally { ManagedTaskBridge.LeaveCallback(); }
                 return 1;
             }
             catch (Exception error)

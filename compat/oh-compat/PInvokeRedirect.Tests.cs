@@ -409,10 +409,10 @@ internal static class PInvokeRedirectTests
                 Require(simulation[5].PInvokeInfo.EntryPoint == "oh_Simulator_SleepImpl"
                     && simulation[5].PInvokeInfo.Module.Name == native.Name, "connector sleep keeps module and token alias");
                 var code = simulation[6].Body.Instructions;
-                Require(code[2].OpCode == OpCodes.Brfalse_S && code[2].Operand == code[5]
+                Require(code[2].OpCode == OpCodes.Pop
                     && code[3].OpCode == OpCodes.Ldtoken && ((TypeReference)code[3].Operand).FullName == "Sims3.SimIFace.ResetException"
                     && code[4].OpCode == OpCodes.Call && ((MethodReference)code[4].Operand).Name == "InterruptRemovedSleep"
-                    && code[5].OpCode == OpCodes.Ret, "connector sleep checks worker removal on true only");
+                    && code[5].OpCode == OpCodes.Ret, "connector sleep checks for a reset after every wait");
             }
         }
     }

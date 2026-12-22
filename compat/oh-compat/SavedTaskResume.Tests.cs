@@ -29,6 +29,9 @@ namespace Sims3.SimIFace
         {
             if (Wait == null)
                 throw new InvalidOperationException("Repeated the saved sleep.");
+            // CheckYieldingContext of the game.
+            if (ManagedTaskBridge.CurrentTask() == 0)
+                throw new Exception("Attempting to yield in a non-yielding context - ");
             Wait(ticks);
         }
     }
@@ -131,6 +134,9 @@ public static class SavedTaskResumeTests
     [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_task_park", ExactSpelling = true)]
     private static extern sbyte Park();
 
+    [DllImport("OpenHoodTaskBridge", EntryPoint = "ScriptProxy_SetResetState", ExactSpelling = true)]
+    private static extern void SetResetState(ulong id, int status);
+
     [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_task_cancel", ExactSpelling = true)]
     private static extern int Cancel(ulong id);
 
@@ -178,6 +184,9 @@ public static class SavedTaskResumeTests
         VerifyRestarts();
         VerifyProxyModes();
         VerifyScriptlessDisposal();
+        VerifyResets();
+        VerifyFailingResetHandlers();
+        VerifyResetInsideCallback();
         VerifyLostPermit();
         VerifyResetFailure();
     }
@@ -373,6 +382,141 @@ public static class SavedTaskResumeTests
         Sims3.SimIFace.Simulator.Wait = null;
     }
 
+    private static void VerifyResets()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        var workers = (IDictionary)scope.GetType().GetField("Workers", Instance).GetValue(scope);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = SleepAdapter();
+        current.SetValue(null, scope);
+
+        // Between two passes nobody runs. The reset comes first in the next one.
+        var sleeper = Restore(90, 2, false, "RestoreObjectStack", 3);
+        ManagedTaskBridge.AdvanceTo(tick += 3);
+        Require(sleeper.Resumes == 1 && sleeper.Entries == 1, "the sleeper has a stack of its own");
+        var thread = (System.Threading.Thread)workers[90UL];
+        SetResetState(90, 1);
+        Require(sleeper.Resets == 0, "a request alone runs nothing");
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(sleeper.Resets == 1 && sleeper.ResetTask == 0 && sleeper.Resumes == 1 && sleeper.Leaves == 2,
+            "a sleeping script is reset outside its task");
+        Require(sleeper.Entries == 2 && ReferenceEquals(thread, workers[90UL]) && thread.IsAlive,
+            "the script starts again in the same tick");
+        ManagedTaskBridge.AdvanceTo(tick += 10);
+        Require(sleeper.Resets == 1 && sleeper.Resumes == 2 && sleeper.Worker == 90, "the new stack runs normally");
+
+        // Another script asks. The sleeper takes its turn in the same pass.
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(sleeper.Entries == 3, "asleep again");
+        ManagedTaskBridge.Start(91, () => { SetResetState(90, 1); SetResetState(90, 1); });
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(sleeper.Resets == 2 && sleeper.ResetTask == 90 && sleeper.Entries == 3, "a reset on its own turn");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(sleeper.Resets == 2 && sleeper.Entries == 4, "one reset, then a new start on the next tick");
+
+        // A withdrawn request, and one for an object that has no stack now.
+        ManagedTaskBridge.Start(92, () => { SetResetState(90, 1); SetResetState(90, 0); });
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(sleeper.Resets == 2 && sleeper.Resumes == 3, "a withdrawn request only wakes the sleeper");
+        SetResetState(90, 1);
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(sleeper.Resets == 2 && sleeper.Entries == 5, "nothing to reset between two starts");
+
+        // A script resets itself. It goes on to its next sleep.
+        bool continued = false;
+        sleeper.AfterResume = () =>
+        {
+            sleeper.AfterResume = null;
+            SetResetState(90, 1);
+            continued = true;
+            Sims3.SimIFace.Simulator.Sleep(100);
+            continued = false;
+        };
+        ManagedTaskBridge.AdvanceTo(tick += 10);
+        Require(continued && sleeper.Resets == 2, "a script runs on after its own request");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(continued && sleeper.Resets == 3 && sleeper.ResetTask == 0 && sleeper.Entries == 6,
+            "its next sleep is interrupted");
+
+        // A second request while the handler runs belongs to a stack that ends.
+        sleeper.OnReset = () => { sleeper.OnReset = null; SetResetState(90, 1); };
+        SetResetState(90, 1);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(sleeper.Resets == 4 && sleeper.Entries == 7, "a request from the handler ends with its stack");
+
+        // Outside its task the handler cannot wait. The rest of the stack is dropped.
+        Failures("StartSession");
+        bool woke = false;
+        sleeper.OnReset = () => { sleeper.OnReset = null; Sims3.SimIFace.Simulator.Sleep(1); woke = true; };
+        SetResetState(90, 1);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(!woke && sleeper.Resets == 5 && sleeper.Entries == 8, "a wait in the handler drops the stack");
+        Require(Failures("TakeSummary") == null, "a refused wait in the reset pass is no script failure");
+        Require(Failures("TakeResetYields").StartsWith("SCRIPT_RESET_YIELD total 1; ScriptCore.ScriptProxy in SavedTaskResumeTests"),
+            "it has a line of its own");
+
+        // On its own turn it can, and a second reset then breaks that wait.
+        sleeper.OnReset = () => { sleeper.OnReset = null; Sims3.SimIFace.Simulator.Sleep(4); woke = true; };
+        ManagedTaskBridge.Start(93, () => SetResetState(90, 1));
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(tick += 4);
+        Require(woke && sleeper.Resets == 6 && sleeper.Entries == 8, "the handler may wait on its own turn");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        woke = false;
+        sleeper.OnReset = () => { sleeper.OnReset = null; Sims3.SimIFace.Simulator.Sleep(4); woke = true; };
+        ManagedTaskBridge.Start(94, () => SetResetState(90, 1));
+        ManagedTaskBridge.AdvanceTo(tick);
+        SetResetState(90, 1);
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(!woke && sleeper.Resets == 7 && sleeper.Entries == 10, "a reset of a waiting handler ends the stack");
+
+        // The handler destroys its own object.
+        sleeper.OnReset = () => remove.Invoke(null, new object[] { 90UL });
+        SetResetState(90, 1);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(sleeper.Resets == 8 && sleeper.Entries == 10 && sleeper.Disposals == 1 && !thread.IsAlive,
+            "an object destroyed by its handler does not start again");
+
+        // Destroyed with a request pending: one reset for both.
+        var doomed = Restore(95, 2, false, "RestoreObjectStack", 3);
+        ManagedTaskBridge.AdvanceTo(tick += 3);
+        SetResetState(95, 1);
+        Require((int)remove.Invoke(null, new object[] { 95UL }) == 1, "the flagged object is destroyed");
+        ManagedTaskBridge.AdvanceTo(tick += 20);
+        Require(doomed.Resets == 1 && doomed.Disposals == 1 && doomed.Entries == 1, "one reset and no new start");
+
+        // A saved stack that has not run yet is reset at its saved sleep.
+        var parked = Restore(96, 50, false, "RestoreObjectStack", 3);
+        SetResetState(96, 1);
+        int continued96 = Continued();
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(Continued() == continued96 + 1, "a reset enters the saved stack at its sleep");
+        Require(parked.Resets == 1 && parked.Resumes == 0 && parked.Entries == 1, "a parked saved stack is reset");
+        Require((int)remove.Invoke(null, new object[] { 96UL }) == 1, "remove it");
+
+        // PostLoad asks for its own object. The restored stack inherits the request.
+        typeof(ManagedTaskBridge).GetMethod("RunInitialization", Statics).Invoke(null,
+            new object[] { 97UL, (Action)(() => SetResetState(97, 1)) });
+        var loaded = Restore(97, 50, false, "RestoreObjectStack", 3);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(loaded.Resets == 1 && loaded.Resumes == 0 && loaded.Entries == 1, "a request from PostLoad is served");
+        Require((int)remove.Invoke(null, new object[] { 97UL }) == 1, "remove it too");
+        ManagedTaskBridge.AdvanceTo(++tick);
+
+        var tally = typeof(ManagedTaskBridge).Assembly.GetType("OpenHood.Compat.ScriptResets", true)
+            .GetMethod("TakeSummary", Statics);
+        var totals = (string)tally.Invoke(null, null);
+        // The ten handlers above and the one that a second reset broke off.
+        Require(totals.StartsWith("SCRIPT_RESET total 11; ") && totals.Contains(
+            "; ScriptCore.ScriptProxy in the reset pass by SavedTaskResumeTests.VerifyResets 6; "),
+            "resets by class, place and caller: " + totals);
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
+    }
+
     // The managed facade drops the I1 result. Exercise that exact boundary
     // with a synthetic adapter and the native export from the generated bindings.
     private static Action<uint> SleepAdapter()
@@ -559,6 +703,114 @@ public static class SavedTaskResumeTests
     }
 
     // Last: the bridge must keep this script failure visible to the host.
+    private static string Failures(string method)
+    {
+        return (string)typeof(ManagedTaskBridge).Assembly.GetType("OpenHood.Compat.ScriptFailures", true)
+            .GetMethod(method, Statics).Invoke(null, null);
+    }
+
+    private static int Continued()
+    {
+        return (int)typeof(SavedTaskResume).GetProperty("Continued", Statics).GetValue(null, null);
+    }
+
+    // Resets already run while a save loads, before a failing script may be
+    // played over. The original only prints what leaves the handler.
+    private static void VerifyFailingResetHandlers()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = SleepAdapter();
+        current.SetValue(null, scope);
+        Failures("StartSession");
+        var parked = Restore(101, 50, false, "RestoreObjectStack", 3);
+        parked.OnReset = () => { throw new ArgumentException("handler"); };
+        SetResetState(101, 1);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(parked.Resets == 1 && parked.Entries == 1, "the loading goes on after a failing handler");
+        // The same on its own turn.
+        ManagedTaskBridge.Start(102, () => SetResetState(101, 1));
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(parked.Resets == 2 && parked.Entries == 2, "and on the turn of the object");
+        Require(Failures("TakeSummary").StartsWith(
+            "SCRIPT_TASK_FAILED total 2; ScriptCore.ScriptProxy System.ArgumentException 2"), "the log has both");
+
+        // An error of the bridge stays fatal, wherever it surfaces.
+        var broken = typeof(ManagedTaskBridge).GetNestedType("BridgeFailure", BindingFlags.NonPublic);
+        parked.OnReset = () =>
+        {
+            throw (Exception)Activator.CreateInstance(broken, Instance, null, new object[] { "bridge" }, null);
+        };
+        SetResetState(101, 1);
+        string message = null;
+        // The worker reports its end shortly after the pass has let it go.
+        for (int i = 0; i < 100 && message == null; ++i)
+        {
+            try { ManagedTaskBridge.AdvanceTo(tick); System.Threading.Thread.Sleep(10); }
+            catch (InvalidOperationException error) { message = error.Message; }
+        }
+        Require(message != null && message.Contains("BridgeFailure: bridge"), "a bridge error ends the session: " + message);
+        typeof(ManagedTaskBridge).GetField("firstFailure", Statics).SetValue(null, null);
+        remove.Invoke(null, new object[] { 101UL });
+        ManagedTaskBridge.AdvanceTo(++tick);
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
+    }
+
+    private delegate void QueueHandler(uint type, uint subtype, uint id, string message);
+
+    // A script enters a state, and native code sends it an event at once. Its
+    // handler sleeps, and the reset arrives there. No exception can cross the
+    // native frames, so the script itself is reset at its next sleep.
+    private static void VerifyResetInsideCallback()
+    {
+        const uint queue = 0x22fffff1;
+        var events = typeof(ManagedTaskBridge).Assembly.GetType("OpenHood.Compat.SacsEventBridge", true);
+        var dispatch = events.GetMethod("Dispatch", Statics);
+        var register = events.GetMethod("RegisterQueue", Statics);
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = SleepAdapter();
+        current.SetValue(null, scope);
+        bool handled = false, went = false, overslept = false;
+        ulong returnedIn = 0;
+        QueueHandler handler = (type, subtype, id, message) =>
+        {
+            Sims3.SimIFace.Simulator.Sleep(50);
+            handled = true;
+        };
+        IntPtr pointer = Marshal.GetIUnknownForObject(handler);
+        Require((int)register.Invoke(null, new object[] { queue, pointer }) == 1, "queue");
+        var script = Restore(103, 1, false, "RestoreObjectStack", 3);
+        script.AfterResume = () =>
+        {
+            script.AfterResume = null;
+            dispatch.Invoke(null, new object[] { queue, 80u, 3u, 1u, IntPtr.Zero, 0 });
+            went = true;
+            returnedIn = ManagedTaskBridge.CurrentTask();
+            Sims3.SimIFace.Simulator.Sleep(50);
+            overslept = true;
+        };
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(!went && !handled, "the handler sleeps inside the native call");
+        SetResetState(103, 1);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(!handled && went && returnedIn == 103, "the native call returns and the script keeps its turn");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(!overslept && script.Resets == 1 && script.Entries == 1, "the reset reaches the script itself");
+        ManagedTaskBridge.AdvanceTo(tick += 10);
+        Require(script.Resets == 1 && script.Resumes == 2, "it is reset once");
+        Marshal.Release(pointer);
+        GC.KeepAlive(handler);
+        remove.Invoke(null, new object[] { 103UL });
+        ManagedTaskBridge.AdvanceTo(++tick);
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
+    }
+
     private static void VerifyResetFailure()
     {
         var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);

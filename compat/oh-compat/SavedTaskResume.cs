@@ -173,7 +173,8 @@ namespace OpenHood.Compat
 
         // A restored stack already has a suspended call even when the new
         // worker has not taken its first permit. Unwind from that call.
-        internal static void InterruptBeforeEntry(ulong id)
+        // A reset enters the stack there. A removal retires it before entry.
+        internal static void InterruptBeforeEntry(ulong id, bool entered)
         {
             Resume resume;
             lock (pending)
@@ -181,6 +182,8 @@ namespace OpenHood.Compat
                 if (!pending.TryGetValue(id, out resume))
                     return;
                 pending.Remove(id);
+                if (entered)
+                    Interlocked.Increment(ref continued);
                 Volatile.Write(ref nextCheck, 0);
             }
             resume.Stack.Run();

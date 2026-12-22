@@ -1842,7 +1842,7 @@ namespace OpenHood.Compat
         internal static void RetireDestroyedWorkers()
         {
             var scope = Volatile.Read(ref postLoadProxyScope);
-            if (scope == null)
+            if (scope == null || ManagedTaskBridge.ServingResets)
                 return;
             lock (scope.Workers)
             {
