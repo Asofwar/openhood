@@ -1344,6 +1344,44 @@ fn a_contour_with_an_unread_listing_refuses_only_the_places_it_covers() {
     }
 }
 
+/// The queries that take the outlines themselves, for the neighbours of an
+/// object and for a pair, get no answer from a contour of unknown level. The
+/// larger square that stands for it could name objects it does not touch.
+#[test]
+fn a_contour_that_was_not_worked_out_has_no_outline() {
+    use crate::saved_native_reader::lot_queries::with_world;
+    use oh_world::native_objects::DynamicFootprintKind::Discourage;
+    let kind = Discourage {
+        high_impassable: true,
+        placement: true,
+    };
+    for (offset, count) in [(Some(0), Ok(1)), (None, Err(Unsupported))] {
+        with_lot(|package| {
+            let other = neighbour(FREE_MODEL, 1);
+            with_areas(other, vec![]);
+            stand(other, NEAR_OWNER);
+            let [x, y, z] = NEAR_OWNER;
+            let corners = square(0.4)
+                .into_iter()
+                .map(|[dx, dz]| [x + dx, y, z + dz])
+                .collect::<Vec<_>>();
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let world = &mut reader.world;
+            assert!(world.add_dynamic_footprint(other, kind, &corners, offset));
+            let counts = with_world(reader, Some(package), |world| {
+                Ok([
+                    world.pair_outlines(other, 0).map(|found| found.len()),
+                    world
+                        .placement_outlines(other, 0, 5)
+                        .map(|found| found.len()),
+                ])
+            });
+            assert_eq!(counts, Ok([count; 2]), "{offset:?}");
+        });
+    }
+}
+
 /// The contour lies on the level of its first vertex, here in a basement.
 #[test]
 fn a_contour_from_a_script_keeps_its_own_level() {

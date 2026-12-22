@@ -27,6 +27,13 @@ struct Area {
     listed: Option<Result<Tiles, Unsupported>>,
 }
 
+impl Area {
+    /// Whether the area only stands for a contour that was not worked out.
+    fn unread(&self) -> bool {
+        self.listed.as_ref().is_some_and(Result::is_err)
+    }
+}
+
 /// First X and Z, then the ends past the last ones.
 type Tiles = [i32; 4];
 
@@ -34,6 +41,16 @@ type Tiles = [i32; 4];
 struct Projection {
     tile_exempt: bool,
     areas: Vec<Area>,
+}
+
+impl Projection {
+    /// The areas for a query that needs their exact outlines.
+    fn read(self) -> Result<Vec<Area>, Unsupported> {
+        if self.areas.iter().any(Area::unread) {
+            return Err(Unsupported);
+        }
+        Ok(self.areas)
+    }
 }
 
 #[derive(Clone)]
@@ -707,7 +724,7 @@ impl SavedSearchWorld<'_> {
     ) -> Result<Vec<(Vec<Point>, u32)>, Unsupported> {
         Ok(self
             .projection(object, level, 5, true)?
-            .areas
+            .read()?
             .into_iter()
             .map(|a| (a.points, a.intersection))
             .collect())
@@ -721,7 +738,7 @@ impl SavedSearchWorld<'_> {
     ) -> Result<Vec<Vec<Point>>, Unsupported> {
         Ok(self
             .projection(object, level, mask, false)?
-            .areas
+            .read()?
             .into_iter()
             .map(|area| area.points)
             .collect())
@@ -1000,7 +1017,7 @@ impl SavedSearchWorld<'_> {
                 }) && overlap(polygon, limits, &area.points, area.bounds)
                 {
                     if let Some(hit) = select(object, area)? {
-                        if listed.is_some_and(Result::is_err) {
+                        if area.unread() {
                             #[cfg(native_stubs)]
                             crate::saved_native_reader::placement::trace("unread_contour", || {
                                 format!("object={:016X} lot={lot:016X} level={level}", object.owner)
