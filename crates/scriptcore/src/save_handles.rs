@@ -3592,6 +3592,32 @@ mod tests {
         Ok(())
     }
 
+    /// The scripts of pools, ladders, platforms and fountains ask for their
+    /// passages again when the save starts.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn starting_the_saved_helpers_keeps_their_passages() -> Result<()> {
+        let _mount = mount_p01()?;
+        let ends = crate::saved_native_reader::route_replay::stair_ends();
+        let counts = crate::saved_native_reader::route_replay::reconcile_helpers();
+        println!("helpers as saved, changed and refused: {counts:?}");
+        for kind in ["Pool", "Ladder", "Platform", "Fountain", "Stairs"] {
+            let [kept, changed, refused] = counts[kind];
+            assert!(kept > 0, "{kind}");
+            assert_eq!([changed, refused], [0, 0], "{kind}");
+        }
+        // The ends of the stairs stay open and on their level.
+        assert_eq!(ends.len(), 1024);
+        let closed: Vec<_> = ends
+            .iter()
+            .filter(|(.., class)| !matches!(class, Some(0 | 1 | 13)))
+            .collect();
+        assert!(closed.is_empty(), "{closed:?}");
+        let after = crate::saved_native_reader::route_replay::stair_ends();
+        assert_eq!(after, ends);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]
