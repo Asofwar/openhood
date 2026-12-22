@@ -127,6 +127,7 @@ impl Track {
                     clip_instance: key.instance,
                     seconds: to,
                     weight,
+                    mirror: u32::from(*mirror),
                     ..Default::default()
                 });
                 Ok(movement)

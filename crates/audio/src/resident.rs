@@ -3,11 +3,27 @@ use std::sync::Arc;
 use crate::stretch::{Frame, Stretch};
 use crate::{Clip, SAMPLE_RATE};
 
+/// A sound the mixer decodes in blocks while it plays.
+pub trait PcmStream: Send + Sync {
+    /// Decode the interleaved frames from `first` on into `out`, the same
+    /// samples whatever the range. The mixer asks only for frames inside the
+    /// sound, and only for those it mixes: a voice that merely advances
+    /// decodes nothing.
+    fn read(&self, first: usize, out: &mut [f32]);
+}
+
+#[derive(Clone)]
+enum Samples {
+    Decoded(Arc<[f32]>),
+    Stream(Arc<dyn PcmStream>),
+}
+
 /// Shared f32 PCM at the source's authored rate: one to six interleaved
 /// channels in the mixer's order.
 #[derive(Clone)]
 pub struct ResidentPcm {
-    samples: Arc<[f32]>,
+    samples: Samples,
+    frames: usize,
     channels: usize,
     rate: u32,
     loop_start: Option<usize>,
@@ -26,26 +42,52 @@ impl ResidentPcm {
         rate: u32,
         loop_start: Option<usize>,
     ) -> Option<Self> {
-        if samples.is_empty()
-            || !(1..=6).contains(&channels)
+        if !(1..=6).contains(&channels)
             || samples.len() % channels != 0
-            || rate == 0
-            || loop_start.is_some_and(|i| i >= samples.len() / channels)
             || !samples.iter().all(|s| s.is_finite())
         {
             return None;
         }
-        Some(Self {
+        let frames = samples.len() / channels;
+        Self::checked(
+            Samples::Decoded(samples),
+            frames,
+            channels,
+            rate,
+            loop_start,
+        )
+    }
+
+    /// `frames` interleaved frames of `channels` samples that `stream`
+    /// decodes on demand; `loop_start` counts frames.
+    pub fn stream(
+        stream: Arc<dyn PcmStream>,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        loop_start: Option<usize>,
+    ) -> Option<Self> {
+        Self::checked(Samples::Stream(stream), frames, channels, rate, loop_start)
+    }
+
+    fn checked(
+        samples: Samples,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        loop_start: Option<usize>,
+    ) -> Option<Self> {
+        let valid = frames > 0
+            && (1..=6).contains(&channels)
+            && rate > 0
+            && loop_start.map_or(true, |start| start < frames);
+        valid.then_some(Self {
             samples,
+            frames,
             channels,
             rate,
             loop_start,
         })
-    }
-
-    /// Memory of the shared samples.
-    pub fn bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.samples)
     }
 
     /// Channels per frame.
@@ -57,8 +99,41 @@ impl ResidentPcm {
 /// Most source frames the resampler reads per output frame.
 const MAX_RATIO: f64 = 4.;
 
+/// Frames a stream decodes at a time, 0.2 seconds at 48 kHz.
+const BLOCK: usize = 9_216;
+
+/// The blocks of a stream around the cursor. Interpolation at a loop reads
+/// the last frame and the loop start in turn, hence two.
+#[derive(Default)]
+struct Window {
+    blocks: [(usize, Vec<f32>); 2],
+    recent: usize,
+}
+
+impl Window {
+    fn sample(&mut self, clip: &ResidentPcm, stream: &dyn PcmStream, at: usize, ch: usize) -> f32 {
+        let first = at - at % BLOCK;
+        let held = |block: &(usize, Vec<f32>)| block.0 == first && !block.1.is_empty();
+        if !held(&self.blocks[self.recent]) {
+            self.recent = 1 - self.recent;
+            let block = &mut self.blocks[self.recent];
+            if !held(block) {
+                block.0 = first;
+                block.1.clear();
+                let frames = BLOCK.min(clip.frames - first);
+                block.1.resize(frames * clip.channels, 0.);
+                stream.read(first, &mut block.1);
+                for sample in block.1.iter_mut().filter(|s| !s.is_finite()) {
+                    *sample = 0.;
+                }
+            }
+        }
+        self.blocks[self.recent].1[(at - first) * clip.channels + ch]
+    }
+}
+
 enum Source {
-    Resident(ResidentPcm),
+    Resident(ResidentPcm, Window),
     Pcm16(Clip),
 }
 
@@ -77,6 +152,13 @@ impl Ramp {
     }
 }
 
+struct Stretched {
+    stretch: Stretch,
+    /// The output frame it has ready, `None` past the end.
+    frame: Option<Frame>,
+    started: bool,
+}
+
 pub(crate) struct Voice {
     source: Source,
     rate: u32,
@@ -91,9 +173,10 @@ pub(crate) struct Voice {
     /// Source position gained per output frame, in the same units: the
     /// source rate times the playback pitch.
     step: u128,
-    /// The time stretch that keeps the length of a shifted voice, and the
-    /// output frame it has ready.
-    stretch: Option<Box<(Stretch, Option<Frame>)>>,
+    /// The time stretch that keeps the length of a shifted voice.
+    stretch: Option<Box<Stretched>>,
+    /// The mixer took the current frame.
+    heard: bool,
     /// Pitch shift the stretch compensates; it multiplies the source rate.
     shift: f32,
 }
@@ -102,7 +185,7 @@ impl Voice {
     pub(crate) fn resident(clip: ResidentPcm, gain: f32) -> Self {
         Self {
             rate: clip.rate,
-            length: clip.samples.len() / clip.channels,
+            length: clip.frames,
             loop_start: clip.loop_start,
             gain,
             ramp: None,
@@ -110,8 +193,9 @@ impl Voice {
             phase: 0,
             step: u128::from(clip.rate),
             stretch: None,
+            heard: false,
             shift: 1.,
-            source: Source::Resident(clip),
+            source: Source::Resident(clip, Window::default()),
         }
     }
 
@@ -126,6 +210,7 @@ impl Voice {
             phase: 0,
             step: u128::from(SAMPLE_RATE),
             stretch: None,
+            heard: false,
             shift: 1.,
             source: Source::Pcm16(clip),
         }
@@ -154,14 +239,17 @@ impl Voice {
             return;
         };
         self.shift = shift;
-        self.stretch = Some(Box::new((stretch, None)));
+        self.stretch = Some(Box::new(Stretched {
+            stretch,
+            frame: None,
+            started: false,
+        }));
         self.set_pitch(self.pitch);
-        self.refill();
     }
 
     /// The source frame at the cursor, reconstructed linearly between
     /// adjacent source frames, without gain.
-    fn source_frame(&self) -> Frame {
+    fn source_frame(&mut self) -> Frame {
         let mut frame = [0.; 6];
         for (channel, value) in frame.iter_mut().enumerate().take(self.channels()) {
             *value = self.interpolated(channel);
@@ -187,8 +275,10 @@ impl Voice {
         }
     }
 
-    /// Bring the stretch's next output frame up.
-    fn refill(&mut self) {
+    /// Bring the stretch's next output frame up. For a voice nobody hears
+    /// the source is not read but counted as silence; when the mixer picks
+    /// it up later, the 16 ms already in the stretch stay silent.
+    fn refill(&mut self, heard: bool) {
         let Some(mut state) = self.stretch.take() else {
             return;
         };
@@ -197,11 +287,12 @@ impl Voice {
             if ended {
                 return None;
             }
-            let frame = self.source_frame();
+            let frame = if heard { self.source_frame() } else { [0.; 6] };
             ended = !self.step_source();
             Some(frame)
         };
-        state.1 = state.0.peek(&mut pull);
+        state.frame = state.stretch.peek(&mut pull);
+        state.started = true;
         self.stretch = Some(state);
     }
 
@@ -248,7 +339,9 @@ impl Voice {
         let source =
             u64::try_from(end.saturating_sub(self.phase).div_ceil(self.step)).unwrap_or(u64::MAX);
         match &self.stretch {
-            Some(state) => (source as f64 * state.0.factor()) as u64 + state.0.buffered() as u64,
+            Some(state) => {
+                (source as f64 * state.stretch.factor()) as u64 + state.stretch.buffered() as u64
+            }
             None => source,
         }
     }
@@ -256,29 +349,36 @@ impl Voice {
     /// Channels per frame.
     pub(crate) fn channels(&self) -> usize {
         match &self.source {
-            Source::Resident(clip) => clip.channels,
+            Source::Resident(clip, _) => clip.channels,
             Source::Pcm16(_) => 1,
         }
     }
 
-    fn sample(&self, index: usize, channel: usize) -> f32 {
-        match &self.source {
-            Source::Resident(clip) => clip.samples[index * clip.channels + channel],
+    fn sample(&mut self, index: usize, channel: usize) -> f32 {
+        match &mut self.source {
+            Source::Resident(clip, window) => match &clip.samples {
+                Samples::Decoded(samples) => samples[index * clip.channels + channel],
+                Samples::Stream(stream) => window.sample(clip, &**stream, index, channel),
+            },
             Source::Pcm16(clip) => clip.sample(index).expect("valid playback cursor"),
         }
     }
 
     /// Linear reconstruction of one channel for dry output between
     /// adjacent source frames.
-    pub(crate) fn current(&self, channel: usize) -> f32 {
+    pub(crate) fn current(&mut self, channel: usize) -> f32 {
         let gain = self.gain * self.ramp.as_ref().map_or(1., Ramp::gain);
+        if self.stretch.as_ref().is_some_and(|state| !state.started) {
+            self.refill(true);
+        }
+        self.heard = true;
         if let Some(state) = &self.stretch {
-            return state.1.map_or(0., |frame| frame[channel]) * gain;
+            return state.frame.map_or(0., |frame| frame[channel]) * gain;
         }
         self.interpolated(channel) * gain
     }
 
-    fn interpolated(&self, channel: usize) -> f32 {
+    fn interpolated(&mut self, channel: usize) -> f32 {
         let denominator = u128::from(SAMPLE_RATE);
         let index = (self.phase / denominator) as usize;
         let a = self.sample(index, channel);
@@ -312,13 +412,17 @@ impl Voice {
                 }
             }
         }
-        if self.stretch.is_some() {
+        let heard = std::mem::take(&mut self.heard);
+        if let Some(started) = self.stretch.as_ref().map(|state| state.started) {
+            if !started {
+                self.refill(heard);
+            }
             for played in 1..=frames {
                 if let Some(state) = &mut self.stretch {
-                    state.0.pop();
+                    state.stretch.pop();
                 }
-                self.refill();
-                if !self.stretch.as_ref().is_some_and(|state| state.1.is_some()) {
+                self.refill(heard);
+                if !(self.stretch.as_ref()).is_some_and(|state| state.frame.is_some()) {
                     return Some(release_end.map_or(played, |t| t.min(played)));
                 }
             }
@@ -341,6 +445,108 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Stereo samples that count the blocks read.
+    struct Counted(Vec<f32>, AtomicUsize);
+
+    impl PcmStream for Counted {
+        fn read(&self, first: usize, out: &mut [f32]) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            out.copy_from_slice(&self.0[2 * first..2 * first + out.len()]);
+        }
+    }
+
+    fn streamed(frames: usize, loop_start: Option<usize>) -> (Arc<Counted>, [ResidentPcm; 2]) {
+        let samples: Vec<f32> = (0..2 * frames).map(|i| (i % 977) as f32 / 977.).collect();
+        let stream = Arc::new(Counted(samples.clone(), AtomicUsize::new(0)));
+        let whole = ResidentPcm::interleaved(samples.into(), 2, 44_100, loop_start).unwrap();
+        let read = Arc::clone(&stream) as Arc<dyn PcmStream>;
+        let clip = ResidentPcm::stream(read, frames, 2, 44_100, loop_start).unwrap();
+        (stream, [clip, whole])
+    }
+
+    #[test]
+    fn a_stream_plays_as_its_decoded_samples() {
+        for (frames, loop_start) in [(40_000, None), (20_000, Some(9_000)), (300, Some(0))] {
+            for (pitch, shift) in [(1., None), (0.3, None), (2.5, None), (1., Some(1.5))] {
+                let (_, clips) = streamed(frames, loop_start);
+                let [mut stream, mut whole] = clips.map(|clip| {
+                    let mut voice = Voice::resident(clip, 0.7);
+                    if let Some(shift) = shift {
+                        voice.set_shift(shift);
+                    }
+                    voice.set_pitch(pitch);
+                    voice.attack(100);
+                    voice
+                });
+                for step in 0..60_000u64 {
+                    for channel in 0..2 {
+                        assert_eq!(stream.current(channel), whole.current(channel));
+                    }
+                    assert_eq!(stream.remaining_frames(), whole.remaining_frames());
+                    // Now and then the voice skips ahead unheard.
+                    let frames = if step % 10_000 == 9_999 { 3_333 } else { 1 };
+                    let ended = stream.advance(frames);
+                    assert_eq!(ended, whole.advance(frames));
+                    if ended.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_decodes_only_what_is_mixed() {
+        let (stream, [clip, _]) = streamed(10 * BLOCK, Some(5));
+        let reads = || stream.1.load(Ordering::Relaxed);
+        let mut voice = Voice::resident(clip, 1.);
+        // Hours of silent play and its loops read nothing.
+        assert_eq!(voice.advance(1 << 32), None);
+        voice.set_pitch(2.);
+        voice.release(1_000);
+        assert_eq!(voice.advance(2_000), Some(1_000));
+        assert_eq!(reads(), 0);
+        // The last frame of the loop is blended with its first.
+        voice.phase = u128::from(SAMPLE_RATE) * (10 * BLOCK as u128 - 1) + 1;
+        voice.step = 1;
+        for _ in 0..1_000 {
+            voice.current(0);
+            voice.current(1);
+            voice.advance(1);
+        }
+        assert_eq!(reads(), 2);
+    }
+
+    #[test]
+    fn a_shifted_voice_nobody_hears_reads_nothing_and_ends_on_time() {
+        // The last stretched samples are silent, which must not shorten it.
+        let mut samples = vec![0.5; 2 * 30_000];
+        samples[2 * 28_000..].fill(0.);
+        let ends = [true, false].map(|heard| {
+            let stream = Arc::new(Counted(samples.clone(), AtomicUsize::new(0)));
+            let read = Arc::clone(&stream) as Arc<dyn PcmStream>;
+            let clip = ResidentPcm::stream(read, 30_000, 2, 44_100, None).unwrap();
+            let mut voice = Voice::resident(clip, 1.);
+            voice.set_shift(1.3);
+            assert_eq!(stream.1.load(Ordering::Relaxed), 0);
+            let mut played = 0;
+            let end = loop {
+                if heard {
+                    voice.current(0);
+                }
+                let step = if heard { 1 } else { 800 };
+                if let Some(end) = voice.advance(step) {
+                    break played + end;
+                }
+                played += step;
+            };
+            assert_eq!(stream.1.load(Ordering::Relaxed) > 0, heard);
+            end
+        });
+        assert_eq!(ends[0], ends[1]);
+    }
 
     #[test]
     fn the_resampler_reads_at_most_four_source_frames_per_output_frame() {

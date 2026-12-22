@@ -107,6 +107,10 @@ impl Scene for DriverScene<'_> {
         self.reader.lacks_animation(guid)
     }
 
+    fn has_clip(&self, key: Tgi) -> bool {
+        object_factory::clip_exists(key).unwrap_or(true)
+    }
+
     fn random(&mut self) -> f64 {
         self.reader.sacs_random.unit()
     }

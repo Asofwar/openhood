@@ -23,6 +23,8 @@ mod motion;
 pub(crate) use motion::obstacles::{find_route_obstacles, native_route_obstacles};
 mod placement;
 pub(in crate::saved_native_reader) mod stairs;
+#[cfg(all(test, native_stubs))]
+pub(crate) mod walk;
 
 pub(in crate::saved_native_reader) use advance::TravelClock;
 pub(crate) use advance::{advance_routes, routing_motion, set_travel_interval};
@@ -278,15 +280,11 @@ fn launch(
     let mut fallback: Option<&'static str> = None;
     // Only Sim bodies switch with visibility. Vehicles do not depend on the camera.
     let animated = kind == 1
-        && (reader
-            .components
-            .get(&guid)
-            .is_some_and(|c| c.forced_animation())
-            || super::super::camera::steering_visible(reader, guid).unwrap_or_else(|_| {
-                advance::fallback(reader, guid, "begin-camera", "fallback=Simple");
-                fallback = Some("begin-camera");
-                false
-            }));
+        && super::super::camera::steering_visible(reader, guid).unwrap_or_else(|_| {
+            advance::fallback(reader, guid, "begin-camera", "fallback=Simple");
+            fallback = Some("begin-camera");
+            false
+        });
     let mut body = Body::select(kind, animated);
     if reader.routes.trace.is_some() {
         let [style, age, gender, species] = route_animation::decode_spec(spec);

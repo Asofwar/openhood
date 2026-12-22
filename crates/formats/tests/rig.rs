@@ -39,12 +39,23 @@ fn reads_parent_indices_stored_hashes_and_local_transforms() {
         let tip = &rig.bones[0];
         assert_eq!(tip.name, "tip");
         assert_eq!(tip.parent, Some(1));
+        assert_eq!((tip.opposite, tip.flags), (None, 3));
         assert_eq!(tip.hash, 0x8123_abcd);
         assert_eq!(tip.translation, [1.25, 2., 3.]);
         assert_eq!(tip.rotation, [0., 0., 0., 1.]);
         assert_eq!(tip.scale, [1., 2., 1.]);
         assert_eq!(rig.bones[1].parent, None);
         assert_eq!(rig.name, if major == 3 { "" } else { "example" });
+    }
+}
+
+#[test]
+fn reads_the_bone_of_the_other_side() {
+    let mut bytes = fixture(4);
+    let opposite = 12 + 40 + 4 + "tip".len();
+    for (stored, expected) in [(1u32, Some(1)), (0, Some(0)), (2, None)] {
+        bytes[opposite..][..4].copy_from_slice(&stored.to_le_bytes());
+        assert_eq!(rig::parse(&bytes).unwrap().bones[0].opposite, expected);
     }
 }
 

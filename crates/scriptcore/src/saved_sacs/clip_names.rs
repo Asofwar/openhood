@@ -175,8 +175,8 @@ impl SavedDriver {
 
     /// Under `OPENHOOD_QUERY_TRACE`, names a Play that ended on the diagnostic
     /// animation: the Sim then plays it with no refusal anywhere in the log.
-    /// The first few times for each graph, node and role; `state` is found
-    /// and the line is built only for those.
+    /// The first few times for each graph, node, role and clip name; `state`
+    /// is found and the line is built only for those.
     pub(super) fn trace_missing_animation(
         &self,
         state: &State,
@@ -186,15 +186,21 @@ impl SavedDriver {
         source: &ClipSource,
         selected: Tgi,
     ) {
-        static SEEN: Mutex<BTreeMap<(u64, u32, u32), u32>> = Mutex::new(BTreeMap::new());
+        static SEEN: Mutex<BTreeMap<(u64, u32, u32, String), u32>> = Mutex::new(BTreeMap::new());
         if !crate::saved_native_reader::sacs::query_trace() || !self.fell_back(source, selected) {
             return;
         }
         let graph = self.graph_key();
+        let name = match source {
+            ClipSource::Key(_) => String::new(),
+            ClipSource::Template(template) => self.expand_name(template).unwrap_or_default(),
+        };
         let mut seen = SEEN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = seen.entry((graph.instance, node, actor)).or_default();
+        let count = seen
+            .entry((graph.instance, node, actor, name.clone()))
+            .or_default();
         *count += 1;
         if *count > TRACE_REPEATS {
             return;
@@ -207,7 +213,7 @@ impl SavedDriver {
         let place = (graph, state, node, actor, object);
         eprintln!(
             "{}",
-            missing_animation_line(place, source, selected, *count)
+            missing_animation_line(place, source, &name, selected, *count)
         );
     }
 }
@@ -223,6 +229,7 @@ fn same_clip(a: u64, b: u64) -> bool {
 fn missing_animation_line(
     (graph, state, node, actor, object): (Tgi, u32, u32, u32, u64),
     source: &ClipSource,
+    name: &str,
     selected: Tgi,
     count: u32,
 ) -> String {
@@ -234,7 +241,7 @@ fn missing_animation_line(
     };
     let asked = match source {
         ClipSource::Key(asked) => format!("key={}", key(*asked)),
-        ClipSource::Template(template) => format!("template={template:?}"),
+        ClipSource::Template(template) => format!("template={template:?} name={name:?}"),
     };
     format!(
         "SACS_MISSING_ANIMATION graph={} state={state:08X} node={node:08X} actor={actor:08X} \
@@ -512,10 +519,11 @@ mod tests {
         };
         let place = (graph, 0xc9fb_4bdd, 0x1000_013a, X, 0xf000_0000_0000_7830);
         assert_eq!(
-            missing_animation_line(place, &template, child, 2),
+            missing_animation_line(place, &template, "a_sing_overlay_x", child, 2),
             "SACS_MISSING_ANIMATION graph=02D5DF13:00000000:E9A2077ED45629FF state=C9FB4BDD \
              node=1000013A actor=050C5D67 object=F000000000007830 \
-             template=\"{AnimationName}\" clip=6B20C4F3:00000000:CAE0E4C3BF24BFFB seen=2/4"
+             template=\"{AnimationName}\" name=\"a_sing_overlay_x\" \
+             clip=6B20C4F3:00000000:CAE0E4C3BF24BFFB seen=2/4"
         );
         Ok(())
     }

@@ -370,6 +370,16 @@ fn merge<const N: usize>(current: &mut Option<[f32; N]>, incoming: [f32; N]) {
     }
 }
 
+fn replaced(rig: Tgi) -> Tgi {
+    Tgi {
+        instance: RIG_ALIASES
+            .iter()
+            .find(|(from, _)| *from == rig.instance)
+            .map_or(rig.instance, |&(_, to)| to),
+        ..rig
+    }
+}
+
 impl DynamicAvoidanceDefinitions {
     /// Reads version 7 resources. Within each resource, the last row for a key wins.
     pub fn read<'a>(resources: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
@@ -458,13 +468,7 @@ impl DynamicAvoidanceDefinitions {
     /// reads. Otherwise, or when a row's rig depends on mount order, the
     /// result is `None`.
     pub fn rig_flags(&self, rig: Tgi) -> Option<u32> {
-        let rig = Tgi {
-            instance: RIG_ALIASES
-                .iter()
-                .find(|(from, _)| *from == rig.instance)
-                .map_or(rig.instance, |&(_, to)| to),
-            ..rig
-        };
+        let rig = replaced(rig);
         if self.rows.values().any(|row| row.rig_conflict) {
             return None;
         }
@@ -517,6 +521,19 @@ impl DynamicAvoidanceDefinitions {
         let mut found = leading.into_iter();
         let (key, traits) = found.next()?;
         found.all(|(_, other)| other == traits).then_some(key)
+    }
+
+    /// Whether the rows of a rig name a species other than human. A rig without
+    /// a row counts as human.
+    pub fn is_animal_rig(&self, rig: Tgi) -> bool {
+        let rig = Some(replaced(rig));
+        let installed = self.rows.iter().map(|(&key, row)| (key, row.rig));
+        let added = self.built_in.iter().map(|&(key, rig)| (key, Some(rig)));
+        let mut keys = installed
+            .chain(added)
+            .filter_map(|(key, named)| (named == rig).then_some(key))
+            .peekable();
+        keys.peek().is_some() && keys.all(|key| !is_human(key))
     }
 
     /// Returns the two consecutive foot boundary Vector2 values in the native Rect layout.
@@ -643,6 +660,14 @@ mod tests {
         assert_eq!(all.rig_flags(rig("acrig")), Some(0x720));
         // A rig without a row gives no flags at all.
         assert_eq!(all.rig_flags(rig("unknown")), Some(0));
+        for (name, animal) in [
+            ("aurig", false),
+            ("adrig", true),
+            ("acrig", true),
+            ("unknown", false),
+        ] {
+            assert_eq!(all.is_animal_rig(rig(name)), animal, "{name}");
+        }
         let alias = Tgi {
             instance: 0xb203_a38d_f358_5286,
             ..rig("paddleboat_rig")

@@ -17,6 +17,7 @@ use super::{
     lot_context::{self, DistanceSources},
     resource,
     roof_grid::RoofSurfaceGrid,
+    wall_lighting::Lookup,
 };
 use crate::lot_data::structures::{GableWall, RoofDetails, RoofSurface, RoofWallFace, RoofWalls};
 
@@ -24,11 +25,65 @@ const DISTANCE_MODEL_GROUP: u32 = 0x00b0_c507;
 
 mod edited;
 
+/// A wall that a roof of its storey may cut. It is also an ordinary wall of the
+/// lot until [`RoofResources::active_gables`] replaces it.
+#[derive(Clone, Copy)]
 pub(crate) struct UpperEdge {
     /// Wall graph edge ID, which also keys the edge's side finishes.
     pub id: u32,
     pub level: u32,
     pub points: [[u32; 2]; 2],
+    /// Height of the ordinary wall, which maps the finish and the window masks.
+    pub height: f32,
+    /// Catalog wall of the edge.
+    pub product: Tgi,
+}
+
+/// The lot's key table and roof pieces, which tell the walls a roof may cut. Either is
+/// empty when it cannot be read; [`read`] reports the damage.
+pub(super) fn cutting(package: &Package, key: Tgi) -> (BTreeMap<u16, Tgi>, Vec<lot::RoofPiece>) {
+    let read = |kind| resource(package, lot::companion_key(key, kind));
+    let keys = read(types::LOT_KEYS).and_then(|bytes| Ok(lot::parse_key_table(&bytes)?.keys));
+    let roofs = read(types::LOT_ROOF).and_then(|bytes| Ok(lot::parse_roof(&bytes)?.pieces));
+    (keys.unwrap_or_default(), roofs.unwrap_or_default())
+}
+
+/// Whether a wall lies under `roof`. The corners of a diagonal roof do not span its
+/// outline, so a diagonal wall counts under any roof of its floor.
+pub(super) fn may_cut(roof: &lot::RoofPiece, floor: i32, ends: [[f32; 2]; 2]) -> bool {
+    let diagonal = (0..2).all(|i| ends[0][i] != ends[1][i]);
+    let within = |i: usize| {
+        let [low, high] = [
+            roof.start[i].min(roof.end[i]),
+            roof.start[i].max(roof.end[i]),
+        ];
+        ends.iter().all(|point| (low..=high).contains(&point[i]))
+    };
+    roof.floors[0] == floor && (diagonal || (0..2).all(within))
+}
+
+/// The walls a roof cuts: those whose catalog wall has kind 2, like `Attic`.
+/// Unknown products are counted in `skipped` and stay ordinary walls.
+fn attic_edges(
+    edges: &[UpperEdge],
+    mut lookup: impl FnMut(Tgi) -> Lookup,
+    skipped: &mut BTreeMap<&'static str, usize>,
+) -> Vec<UpperEdge> {
+    let mut known = BTreeMap::new();
+    let mut attic = Vec::new();
+    for edge in edges {
+        let wall = known
+            .entry(edge.product)
+            .or_insert_with(|| lookup(edge.product));
+        match wall {
+            Lookup::Found(wall) if wall.kind == 2 => attic.push(*edge),
+            Lookup::Found(_) => {}
+            Lookup::Missing | Lookup::Unreadable => {
+                *skipped.entry("unknown wall product").or_insert(0) += 1;
+            }
+        }
+    }
+    attic
 }
 
 pub(crate) struct RoofResources {
@@ -48,7 +103,8 @@ pub(crate) struct Gables {
     pub walls: Vec<RoofWalls>,
     /// Gable ends built as walls from their finished wall graph edges.
     pub near: Vec<GableWall>,
-    pub skipped: usize,
+    /// Edges that stay ordinary walls although a roof should cut them, by reason.
+    pub skipped: BTreeMap<&'static str, usize>,
     /// Distance-model atlas with its background padded around the model's triangles.
     pub atlas: Option<(Tgi, PreparedTexture)>,
 }
@@ -210,7 +266,7 @@ impl RoofResources {
                 }
                 continue;
             }
-            match self.surface(world, vfs, piece, style) {
+            match self.surface(world, vfs, piece, elevation.map(|(level, _)| level), style) {
                 Ok((mut roof, texture)) => {
                     let material = world.materials.len() as u32;
                     world.materials.push(MaterialSpec {
@@ -236,11 +292,7 @@ impl RoofResources {
                     }
                     world.roofs.push(roof);
                 }
-                Err(_)
-                    if self.is_saved_world()
-                        && style.flags == 0
-                        && matches!(style.kind, 1..=14 | 17..=30) =>
-                {
+                Err(_) if self.is_saved_world() && matches!(style.kind, 1..=14 | 17..=30) => {
                     let verified = (|| -> Result<_> {
                         let (level, base) = elevation.context("missing authored roof elevation")?;
                         let shape = projection(base).context("invalid authored roof shape")?;
@@ -369,15 +421,16 @@ impl RoofResources {
     /// The original near lot renderer draws these edges as walls with the finishes in
     /// `finishes` and a sloped top; their contour is read from the distance model, which
     /// the game renders from the same walls. An end whose edges lack finishes falls back
-    /// to the distance-model triangles and their atlas.
+    /// to the distance-model triangles and their atlas. Also returns the edges built.
     pub(in crate::lot_data) fn gable_walls(
         &self,
         world: &mut LotSpec,
         edges: &[UpperEdge],
         finishes: &BTreeMap<u32, [u32; 2]>,
-    ) -> Result<Gables> {
-        if edges.is_empty() {
-            return Ok(Gables::default());
+    ) -> Result<(Gables, BTreeSet<u32>)> {
+        let gable = |roof: &RoofSpec| matches!(roof.shape, RoofShape::GableSurface { .. });
+        if edges.is_empty() || !world.roofs.iter().any(gable) {
+            return Ok(Default::default());
         }
         let atlas = Tgi {
             type_id: types::DDS,
@@ -439,15 +492,7 @@ impl RoofResources {
                     used[index] = true;
                 }
                 let span = [roof.bounds.min[span_axis], roof.bounds.max[span_axis]];
-                let wall_height = world
-                    .levels
-                    .iter()
-                    .map(|level| level.elevation)
-                    .filter(|&elevation| elevation < base)
-                    .max_by(f32::total_cmp)
-                    .map(|below| base - below);
-                if let (Some(height), Some(top), true) = (
-                    wall_height,
+                if let (Some(top), true) = (
                     gable_contour(&outer, span_axis, span),
                     chain
                         .iter()
@@ -469,9 +514,10 @@ impl RoofResources {
                             to,
                             base,
                             top: edge.points.map(|point| top(point[span_axis] as f32)),
-                            height,
+                            height: edge.height,
                             front_outside: perp[axis] * outward > 0.,
                             free: edge.points.map(|point| span.contains(&point[span_axis])),
+                            openings: Vec::new(),
                         });
                     }
                     continue;
@@ -493,7 +539,9 @@ impl RoofResources {
                 }
             }
         }
-        let skipped = used.iter().filter(|used| !**used).count();
+        let built = std::iter::zip(edges, used)
+            .filter_map(|(edge, used)| used.then_some(edge.id))
+            .collect();
         let atlas = if walls.is_empty() {
             None
         } else {
@@ -505,12 +553,13 @@ impl RoofResources {
             });
             Some((atlas, data))
         };
-        Ok(Gables {
+        let gables = Gables {
             walls,
             near,
-            skipped,
+            skipped: BTreeMap::new(),
             atlas,
-        })
+        };
+        Ok((gables, built))
     }
 
     fn surface(
@@ -518,6 +567,7 @@ impl RoofResources {
         world: &LotSpec,
         vfs: &Vfs,
         piece: &lot::RoofPiece,
+        level: Option<u32>,
         style: objd::RoofStyle,
     ) -> Result<(RoofSpec, Tgi)> {
         ensure!(
@@ -525,12 +575,9 @@ impl RoofResources {
             "unsupported roof shape {}",
             style.kind
         );
-        let level = u32::try_from(piece.floors[0])?;
-        ensure!(
-            piece.floors[0] == piece.floors[1]
-                && world.levels.iter().any(|floor| floor.id == level),
-            "roof needs a matching floor plane"
-        );
+        let level = level
+            .filter(|level| world.levels.iter().any(|floor| floor.id == *level))
+            .context("roof needs a matching floor plane")?;
         let a = grid_point(piece.start, world.size).context("unsupported roof start point")?;
         let b = grid_point(piece.end, world.size).context("unsupported roof end point")?;
         let span = [a[0].abs_diff(b[0]), a[1].abs_diff(b[1])];
@@ -600,11 +647,43 @@ impl RoofResources {
         edges: &[UpperEdge],
         finishes: &BTreeMap<u32, [u32; 2]>,
         details: &RoofDetails,
+        vfs: &Vfs,
     ) -> Result<Gables> {
-        if self.edited {
-            return Ok(edited::gables(world, edges, finishes, details));
-        }
-        self.gable_walls(world, edges, finishes)
+        let mut unknown = BTreeMap::new();
+        let lookup = |key| super::wall_lighting::installed_wall(vfs, key);
+        let edges = &attic_edges(edges, lookup, &mut unknown);
+        let (mut gables, built) = if self.edited {
+            Default::default()
+        } else {
+            self.gable_walls(world, edges, finishes)?
+        };
+        gables.skipped.append(&mut unknown);
+        let roofs: Vec<_> = std::iter::zip(&self.roof.pieces, &self.elevations)
+            .filter_map(|(piece, elevation)| Some((elevation.as_ref()?.0, piece.id)))
+            .filter_map(|(level, id)| Some((id, level, details.pieces.get(&id)?)))
+            .collect();
+        let profiles = details.profiles.as_ref();
+        edited::gables(
+            world,
+            edges,
+            &built,
+            finishes,
+            (&roofs, profiles),
+            &mut gables,
+        );
+        Ok(gables)
+    }
+
+    /// The vertical triangles of the original's distance model of the lot.
+    #[cfg(test)]
+    pub(in crate::lot_data) fn distance_walls(&self) -> Result<Vec<[Vec3; 3]>> {
+        let sources = DistanceSources::open(&self.world, self.base_world.as_deref())?;
+        let mesh = lot_context::read_opaque_distance(&sources, self.instance)?.mesh;
+        let faces = mesh.indices.as_chunks::<3>().0.iter();
+        Ok(faces
+            .map(|face| face.map(|index| Vec3::from_array(mesh.positions[index as usize])))
+            .filter(|[a, b, c]| (b - a).cross(c - a).normalize_or_zero().y.abs() < 0.001)
+            .collect())
     }
 
     fn style(&self, vfs: &Vfs, piece: &lot::RoofPiece) -> Result<objd::RoofStyle> {
@@ -982,6 +1061,78 @@ fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wall_is_cut_for_its_catalog_kind_under_a_roof_of_its_floor() {
+        let product = |instance| Tgi {
+            type_id: oh_formats::catalog_wall::TYPE,
+            group: 0,
+            instance,
+        };
+        let edges = [1, 2, 3, 2].map(|instance| UpperEdge {
+            id: instance as u32,
+            level: 1,
+            points: [[2, 3], [2, 4]],
+            height: 3.,
+            product: product(instance),
+        });
+        let wall = |kind| {
+            Lookup::Found(oh_formats::catalog_wall::CatalogWall {
+                version: 2,
+                name: String::new(),
+                kind,
+                field_8c: 0,
+                flags: 0,
+                shape: 0,
+                tail: [0; 4],
+            })
+        };
+        let mut skipped = BTreeMap::new();
+        // A mod's own attic wall counts like the game's.
+        let attic = attic_edges(
+            &edges,
+            |key| match key.instance {
+                1 => wall(0),
+                2 => wall(2),
+                _ => Lookup::Missing,
+            },
+            &mut skipped,
+        );
+        assert_eq!(attic.iter().map(|e| e.id).collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(skipped, BTreeMap::from([("unknown wall product", 1)]));
+
+        let roof = lot::RoofPiece {
+            id: 1,
+            start: [8., 2.],
+            end: [2., 6.],
+            floors: [1, 1],
+            height: 0.3,
+            shape_ref: 0,
+        };
+        assert!(may_cut(&roof, 1, [[2., 3.], [2., 4.]]));
+        assert!(!may_cut(&roof, 0, [[2., 3.], [2., 4.]]));
+        assert!(!may_cut(&roof, 1, [[1., 3.], [2., 3.]]));
+        assert!(may_cut(&roof, 1, [[0., 0.], [1., 1.]]));
+    }
+
+    #[test]
+    fn a_lot_without_a_readable_roof_or_key_table_has_nothing_to_cut_walls() -> Result<()> {
+        let folder = std::env::temp_dir().join(format!("oh-ui-roofless-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join("lot.package");
+        let key = Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: 5,
+        };
+        let mut package = oh_dbpf::PackageWriter::new();
+        package.add(lot::companion_key(key, types::LOT_ROOF), &[9; 40], false)?;
+        std::fs::write(&path, package.finish()?)?;
+        let (keys, roofs) = cutting(&Package::open(&path)?, key);
+        assert!(keys.is_empty() && roofs.is_empty());
+        std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the Aurora Skies P01 save and installed roof catalog"]

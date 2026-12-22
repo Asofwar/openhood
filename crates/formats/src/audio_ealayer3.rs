@@ -14,7 +14,8 @@ use crate::{
 /// Samples a standard Layer III decoder outputs before the first encoded
 /// sample: the filter bank delay (529) and one granule of encoder lead-in.
 const LEAD_IN: usize = 529 + GRANULE;
-const RATES: [u32; 3] = [44_100, 48_000, 32_000];
+pub(crate) const MAX_CHANNELS: usize = 2;
+pub(crate) const RATES: [u32; 3] = [44_100, 48_000, 32_000];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
@@ -43,7 +44,7 @@ fn word(data: &[u8], offset: usize) -> Result<u32, Error> {
 ///
 /// Header: format word (version 0, codec 5, channels − 1 in bits 18–23,
 /// sample rate in the low 18 bits), info word (storage 0 in bits 30–31,
-/// loop flag in bit 29, frame count below), a zero loop start when
+/// loop flag in bit 29, frame count below), the first frame of the loop when
 /// looping, then data blocks (`flag << 24 | size`, frame count, payload).
 pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
     decode_sample(bytes, None)
@@ -56,155 +57,273 @@ pub fn decode_stream(snr: &[u8], sns: &[u8]) -> Result<Decoded, Error> {
 }
 
 fn decode_sample(snr: &[u8], sns: Option<&[u8]>) -> Result<Decoded, Error> {
-    let format = word(snr, 0)?;
-    let info = word(snr, 4)?;
-    if format >> 24 != 0x05 || info >> 30 != u32::from(sns.is_some()) {
-        return Err(Error::Unsupported);
-    }
-    let channels = ((format >> 18) & 0x3f) as usize + 1;
-    if channels > 2 {
-        return Err(Error::Unsupported);
-    }
-    let sample_rate = format & 0x3_ffff;
-    let frames = (info & 0x1fff_ffff) as usize;
-    if frames == 0 {
-        return Err(Error::Layout);
-    }
-    let looping = info & 0x2000_0000 != 0;
-    let mut loop_start = looping.then_some(0);
-    let segment = |bytes: &[u8], count: usize| {
-        decode_segment(bytes, count, channels, sample_rate, sns.is_some())
-    };
-    let samples = if let Some(bytes) = sns {
-        let (start, offset) = match (looping, snr.len()) {
-            (false, 8) => (0, 0),
-            (true, 16) => (word(snr, 8)? as usize, word(snr, 12)? as usize),
-            _ => return Err(Error::Layout),
-        };
-        if start >= frames || offset >= bytes.len() || (start == 0) != (offset == 0) {
+    let stream = Stream::open(snr, sns)?;
+    let mut samples = vec![0.; stream.frames * stream.channels];
+    stream.read(0, &mut samples)?;
+    Ok(Decoded {
+        sample_rate: stream.sample_rate,
+        channels: stream.channels,
+        samples,
+        loop_start: stream.loop_start,
+    })
+}
+
+/// An EA Layer 3 sound with a checked layout, decoded range by range.
+#[derive(Debug)]
+pub struct Stream {
+    sample_rate: u32,
+    channels: usize,
+    frames: usize,
+    loop_start: Option<usize>,
+    rate_index: usize,
+    segments: Vec<Segment>,
+}
+
+/// A run of granules with its own filter history and lead-in.
+#[derive(Debug)]
+struct Segment {
+    /// First frame of the sound that comes from this segment.
+    first: usize,
+    payload: Vec<u8>,
+    /// Payload offset of each granule.
+    granules: Vec<u32>,
+    /// Uncompressed samples that open the segment, interleaved.
+    head: Vec<f32>,
+}
+
+impl Stream {
+    /// Check the headers and the block and granule layout, with the stream
+    /// of an external sample in `sns`. Only corrupt granule data is left for
+    /// [`Self::read`] to find.
+    pub fn open(snr: &[u8], sns: Option<&[u8]>) -> Result<Self, Error> {
+        let format = word(snr, 0)?;
+        let info = word(snr, 4)?;
+        if format >> 24 != 0x05 || info >> 30 != u32::from(sns.is_some()) {
+            return Err(Error::Unsupported);
+        }
+        let channels = ((format >> 18) & 0x3f) as usize + 1;
+        if channels > MAX_CHANNELS {
+            return Err(Error::Unsupported);
+        }
+        let sample_rate = format & 0x3_ffff;
+        let frames = (info & 0x1fff_ffff) as usize;
+        if frames == 0 {
             return Err(Error::Layout);
         }
-        if start == 0 {
-            segment(bytes, frames)?
+        let looping = info & 0x2000_0000 != 0;
+        let mut loop_start = looping.then_some(0);
+        let segment = |bytes: &[u8], first: usize, count: usize| {
+            Segment::open(bytes, first, count, channels, sample_rate, sns.is_some())
+        };
+        let (bytes, start, offset) = if let Some(bytes) = sns {
+            let (start, offset) = match (looping, snr.len()) {
+                (false, 8) => (0, 0),
+                (true, 16) => (word(snr, 8)? as usize, word(snr, 12)? as usize),
+                _ => return Err(Error::Layout),
+            };
+            if offset >= bytes.len() {
+                return Err(Error::Layout);
+            }
+            (bytes, start, offset)
+        } else if looping {
+            let start = word(snr, 8)? as usize;
+            let blocks = &snr[12..];
+            (blocks, start, loop_block(blocks, start)?)
+        } else {
+            (&snr[8..], 0, 0)
+        };
+        if start >= frames || (start == 0) != (offset == 0) {
+            return Err(Error::Layout);
+        }
+        let segments = if start == 0 {
+            vec![segment(bytes, 0, frames)?]
         } else {
             // The introduction and the repeating part have independent
             // filter histories, each with its own lead-in and PCM prefix.
             loop_start = Some(start);
-            let mut intro = segment(&bytes[..offset], start)?;
-            intro.extend(segment(&bytes[offset..], frames - start)?);
-            intro
+            vec![
+                segment(&bytes[..offset], 0, start)?,
+                segment(&bytes[offset..], start, frames - start)?,
+            ]
+        };
+        Ok(Self {
+            sample_rate,
+            channels,
+            frames,
+            loop_start,
+            rate_index: rate_index(sample_rate)?,
+            segments,
+        })
+    }
+
+    /// Decode the interleaved frames from `first` on into `out`, the same
+    /// samples whatever the range. The range must lie inside the sound.
+    pub fn read(&self, first: usize, out: &mut [f32]) -> Result<(), Error> {
+        let end = first + out.len() / self.channels;
+        if end > self.frames {
+            return Err(Error::Layout);
         }
-    } else {
-        if looping && word(snr, 8)? != 0 {
-            return Err(Error::Unsupported);
+        let mut limit = self.frames;
+        for segment in self.segments.iter().rev() {
+            let (from, to) = (first.max(segment.first), end.min(limit));
+            if from < to {
+                let range = (from - first) * self.channels..(to - first) * self.channels;
+                segment.read(
+                    from - segment.first,
+                    &mut out[range],
+                    self.channels,
+                    self.rate_index,
+                )?;
+            }
+            limit = segment.first;
         }
-        segment(&snr[if looping { 12 } else { 8 }..], frames)?
-    };
-    Ok(Decoded {
-        sample_rate,
-        channels,
-        samples,
-        loop_start,
-    })
+        Ok(())
+    }
 }
 
-fn decode_segment(
-    bytes: &[u8],
-    frames: usize,
-    channels: usize,
-    sample_rate: u32,
-    streamed: bool,
-) -> Result<Vec<f32>, Error> {
-    let mut at = 0;
-    let mut payload = Vec::new();
-    let mut counted = 0;
-    let mut final_stream_block = None;
-    while counted < frames {
-        let block = word(bytes, at)?;
-        let last = match block >> 24 {
-            0x00 => false,
-            0x80 => true,
-            _ => return Err(Error::Unsupported),
-        };
-        let size = (block & 0xff_ffff) as usize;
-        let block_frames = word(bytes, at + 4)? as usize;
-        if size < 8 || block_frames > frames - counted || bytes.len() < at + size {
+/// Offset of the data block that begins with frame `start`. A resident
+/// header has only the frame of the loop, which opens a block.
+fn loop_block(bytes: &[u8], start: usize) -> Result<usize, Error> {
+    let (mut at, mut frames) = (0, 0);
+    while frames < start {
+        let size = (word(bytes, at)? & 0xff_ffff) as usize;
+        if size < 8 {
             return Err(Error::Layout);
         }
-        if streamed && last {
-            final_stream_block = Some(payload.len());
-        }
-        payload.extend_from_slice(&bytes[at + 8..at + size]);
-        counted += block_frames;
+        frames += word(bytes, at + 4)? as usize;
         at += size;
-        if last && counted < frames {
-            return Err(Error::Layout);
-        }
     }
-    if at != bytes.len() || (streamed && final_stream_block.is_none()) {
+    if frames != start {
         return Err(Error::Layout);
     }
-    let rate_index = RATES
+    Ok(at)
+}
+
+fn rate_index(sample_rate: u32) -> Result<usize, Error> {
+    RATES
         .iter()
         .position(|&r| r == sample_rate)
-        .ok_or(Error::Unsupported)?;
-    let stream = decode_frames(&payload, channels, rate_index, final_stream_block)?;
-    // Reuse the larger buffer. A streamed music clip can have millions
-    // of samples. The PCM prefix replaces the first decoded samples.
-    let mut samples = stream.decoded;
-    let delay = LEAD_IN * channels;
-    let length = frames * channels;
-    if samples.len() < delay + length {
-        return Err(Error::Layout);
+        .ok_or(Error::Unsupported)
+}
+
+impl Segment {
+    fn open(
+        bytes: &[u8],
+        first: usize,
+        frames: usize,
+        channels: usize,
+        sample_rate: u32,
+        streamed: bool,
+    ) -> Result<Self, Error> {
+        let mut at = 0;
+        let mut payload = Vec::with_capacity(bytes.len());
+        let mut counted = 0;
+        let mut final_stream_block = None;
+        while counted < frames {
+            let block = word(bytes, at)?;
+            let last = match block >> 24 {
+                0x00 => false,
+                0x80 => true,
+                _ => return Err(Error::Unsupported),
+            };
+            let size = (block & 0xff_ffff) as usize;
+            let block_frames = word(bytes, at + 4)? as usize;
+            if size < 8 || block_frames > frames - counted || bytes.len() < at + size {
+                return Err(Error::Layout);
+            }
+            if streamed && last {
+                final_stream_block = Some(payload.len());
+            }
+            payload.extend_from_slice(&bytes[at + 8..at + size]);
+            counted += block_frames;
+            at += size;
+            if last && counted < frames {
+                return Err(Error::Layout);
+            }
+        }
+        if at != bytes.len() || (streamed && final_stream_block.is_none()) {
+            return Err(Error::Layout);
+        }
+        let rate_index = rate_index(sample_rate)?;
+        let (granules, head) = index_granules(&payload, channels, rate_index, final_stream_block)?;
+        if granules.len() * GRANULE < LEAD_IN + frames {
+            return Err(Error::Layout);
+        }
+        Ok(Self {
+            first,
+            payload,
+            granules,
+            head,
+        })
     }
-    samples.copy_within(delay..delay + length, 0);
-    samples.truncate(length);
-    let head = length.min(stream.head.len());
-    samples[..head].copy_from_slice(&stream.head[..head]);
-    Ok(samples)
+
+    fn read(
+        &self,
+        first: usize,
+        out: &mut [f32],
+        channels: usize,
+        rate_index: usize,
+    ) -> Result<(), Error> {
+        let mut decoder = Decoder::new(rate_index).ok_or(Error::Unsupported)?;
+        let mut pcm = [[0f32; GRANULE]; 2];
+        let from = LEAD_IN + first;
+        let end = from + out.len() / channels;
+        // The filter bank remembers two granules. The scalefactors a second
+        // granule keeps are those of the first one of its pair.
+        let primed = (from / GRANULE).saturating_sub(2) & !1;
+        for (index, &at) in self.granules.iter().enumerate().skip(primed) {
+            let start = index * GRANULE;
+            if start >= end {
+                break;
+            }
+            let mut granule = Granule::read(&self.payload[at as usize..], channels, rate_index)?;
+            decoder.granule(
+                granule.second,
+                granule.mode,
+                granule.scfsi,
+                &granule.sides[..channels],
+                &mut granule.main,
+                &mut pcm,
+            )?;
+            for frame in from.max(start)..end.min(start + GRANULE) {
+                let to = (frame - from) * channels;
+                for (out, pcm) in out[to..to + channels].iter_mut().zip(&pcm) {
+                    *out = pcm[frame - start];
+                }
+            }
+        }
+        let head = self.head.get(first * channels..).unwrap_or_default();
+        for (out, &sample) in out.iter_mut().zip(head) {
+            *out = sample;
+        }
+        Ok(())
+    }
 }
 
-struct Stream {
-    /// Uncompressed samples that open the sound, interleaved.
-    head: Vec<f32>,
-    /// Every decoded granule, interleaved, including the decoder lead-in.
-    decoded: Vec<f32>,
-}
-
-/// Walk the EA frames: flag byte (0x00, or 0xEE when a PCM block follows),
-/// then the granule: version, rate index, channel mode and mode extension
+/// One EA frame: flag byte (0x00, or 0xEE when a PCM block follows), then
+/// the granule: version, rate index, channel mode and mode extension
 /// (2 bits each, as in an MPEG header), the granule bit, the scalefactor
 /// selection (second granule only, 4 bits per channel), 59 bits of side
 /// information per channel and the main data, padded to a byte.
-fn decode_frames(
-    payload: &[u8],
-    channels: usize,
-    rate_index: usize,
-    final_stream_block: Option<usize>,
-) -> Result<Stream, Error> {
-    let mut decoder = Decoder::new(rate_index).ok_or(Error::Unsupported)?;
-    let mut stream = Stream {
-        head: Vec::new(),
-        decoded: Vec::with_capacity(payload.len() * 12),
-    };
-    let mut out = [[0f32; GRANULE]; 2];
-    let mut pos = 0;
-    let mut granules = 0usize;
-    while pos < payload.len() {
-        // Only the last SNS block pads its final complete pair to the
-        // stream boundary. Never discard a granule's own trailing zeros.
-        if final_stream_block.is_some_and(|start| pos > start)
-            && granules % 2 == 0
-            && payload.len() - pos <= 64
-            && payload[pos..].iter().all(|&byte| byte == 0)
-        {
-            break;
-        }
-        let flag = payload[pos];
+struct Granule<'a> {
+    pcm_follows: bool,
+    second: bool,
+    mode: Mode,
+    scfsi: [u8; 2],
+    sides: [ChannelSide; 2],
+    /// Positioned at the main data.
+    main: Bits<'a>,
+    /// Bytes up to the PCM block or the next frame.
+    size: usize,
+}
+
+impl<'a> Granule<'a> {
+    fn read(bytes: &'a [u8], channels: usize, rate_index: usize) -> Result<Self, Error> {
+        let flag = *bytes.first().ok_or(Error::Layout)?;
         if flag != 0x00 && flag != 0xee {
             return Err(Error::Layout);
         }
-        let mut bits = Bits::new(&payload[pos + 1..]);
+        let mut bits = Bits::new(&bytes[1..]);
         let version = bits.read(2)?;
         let rate = bits.read(2)? as usize;
         let channel_mode = bits.read(2)?;
@@ -229,9 +348,6 @@ fn decode_frames(
             return Err(Error::Layout);
         }
         let second = bits.bit()? == 1;
-        if second != (granules % 2 == 1) {
-            return Err(Error::Layout);
-        }
         let mut scfsi = [0u8; 2];
         if second {
             for s in &mut scfsi[..channels] {
@@ -246,19 +362,49 @@ fn decode_frames(
             .iter()
             .map(|s| s.part2_3_length as usize)
             .sum();
-        let common = (bits.position() + main_bits).div_ceil(8);
-        if pos + 1 + common > payload.len() {
+        let size = 1 + (bits.position() + main_bits).div_ceil(8);
+        if size > bytes.len() {
             return Err(Error::Layout);
         }
-        decoder.granule(second, mode, scfsi, &sides[..channels], &mut bits, &mut out)?;
-        for i in 0..GRANULE {
-            stream
-                .decoded
-                .extend(out[..channels].iter().map(|ch| ch[i]));
+        Ok(Self {
+            pcm_follows: flag == 0xee,
+            second,
+            mode,
+            scfsi,
+            sides,
+            main: bits,
+            size,
+        })
+    }
+}
+
+/// Offset of every granule and the PCM block that may open the segment.
+fn index_granules(
+    payload: &[u8],
+    channels: usize,
+    rate_index: usize,
+    final_stream_block: Option<usize>,
+) -> Result<(Vec<u32>, Vec<f32>), Error> {
+    let mut granules = Vec::new();
+    let mut opening = Vec::new();
+    let mut pos = 0;
+    while pos < payload.len() {
+        // Only the last SNS block pads its final complete pair to the
+        // stream boundary. Never discard a granule's own trailing zeros.
+        if final_stream_block.is_some_and(|start| pos > start)
+            && granules.len() % 2 == 0
+            && payload.len() - pos <= 64
+            && payload[pos..].iter().all(|&byte| byte == 0)
+        {
+            break;
         }
-        granules += 1;
-        pos += 1 + common;
-        if flag == 0xee {
+        let granule = Granule::read(&payload[pos..], channels, rate_index)?;
+        if granule.second != (granules.len() % 2 == 1) {
+            return Err(Error::Layout);
+        }
+        granules.push(u32::try_from(pos).map_err(|_| Error::Layout)?);
+        pos += granule.size;
+        if granule.pcm_follows {
             // PCM block: sample offset (u16), sample count (u16), a zero
             // word, then big-endian 16-bit samples, channel after channel.
             let header = payload.get(pos..pos + 8).ok_or(Error::Layout)?;
@@ -266,13 +412,13 @@ fn decode_frames(
             let count = usize::from(u16::from_be_bytes([header[2], header[3]]));
             let extra = u32::from_be_bytes(header[4..8].try_into().unwrap());
             // Only the opening block of the first frame is understood.
-            if offset != 0 || extra != 0 || granules != 2 || !stream.head.is_empty() {
+            if offset != 0 || extra != 0 || granules.len() != 2 || !opening.is_empty() {
                 return Err(Error::Unsupported);
             }
             let block = payload
                 .get(pos + 8..pos + 8 + 2 * count * channels)
                 .ok_or(Error::Layout)?;
-            stream.head = (0..count * channels)
+            opening = (0..count * channels)
                 .map(|i| {
                     let (frame, ch) = (i / channels, i % channels);
                     let at = 2 * (ch * count + frame);
@@ -282,5 +428,5 @@ fn decode_frames(
             pos += 8 + block.len();
         }
     }
-    Ok(stream)
+    Ok((granules, opening))
 }

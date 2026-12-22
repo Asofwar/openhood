@@ -42,6 +42,11 @@ pub struct Bone<'a> {
     pub name: Cow<'a, str>,
     /// Index into the original bone table. A root stores no parent.
     pub parent: Option<usize>,
+    /// The bone that takes this one's place in a mirrored pose: the other hand
+    /// for a hand, the bone itself on the middle line. A Granny rig names none.
+    pub opposite: Option<usize>,
+    /// How a mirrored pose changes the bone, see [`mirror`].
+    pub flags: u32,
     /// Stored identifier used by GEOM skinning palettes.
     pub hash: u32,
     pub translation: [f32; 3],
@@ -52,6 +57,15 @@ pub struct Bone<'a> {
     pub scale_shear: Option<[[f32; 3]; 3]>,
     /// The authored column-major inverse model-space bind matrix.
     pub inverse_bind: Option<[[f32; 4]; 4]>,
+}
+
+/// Bits of [`Bone::flags`]. Only one bone of a pair carries the swaps.
+pub mod mirror {
+    pub const REFLECT_TRANSLATION: u32 = 1;
+    pub const REFLECT_ROTATION: u32 = 1 << 1;
+    pub const SWAP_TRANSLATION: u32 = 1 << 2;
+    pub const SWAP_ROTATION: u32 = 1 << 3;
+    pub const SWAP_SCALE: u32 = 1 << 4;
 }
 
 /// Skeleton data from a clear resource or a supported Granny container.
@@ -106,7 +120,7 @@ fn read_skeleton(data: &[u8]) -> Result<(Rig<'_>, Reader<'_>), Error> {
             return Err(Error::Transform(bone));
         }
         let name = reader.name("bone name")?;
-        reader.word("opposing bone index")?;
+        let opposite = reader.word("opposing bone index")? as usize;
         let parent = reader.word("parent bone index")? as i32;
         let parent = match parent {
             -1 => None,
@@ -116,10 +130,12 @@ fn read_skeleton(data: &[u8]) -> Result<(Rig<'_>, Reader<'_>), Error> {
             _ => return Err(Error::Parent { bone, parent }),
         };
         let hash = reader.word("bone hash")?;
-        reader.word("bone flags")?;
+        let flags = reader.word("bone flags")?;
         bones.push(Bone {
             name: name.into(),
             parent,
+            opposite: (opposite < count).then_some(opposite),
+            flags,
             hash,
             translation,
             rotation,

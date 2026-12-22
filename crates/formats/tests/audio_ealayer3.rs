@@ -313,3 +313,118 @@ proptest! {
         let _ = decode_stream(&payload, &bytes);
     }
 }
+
+/// A granule whose spectrum is a run of random bits in the fixed-length
+/// code for groups of four small values.
+fn noisy_frame(channels: usize, second: bool, random: &mut impl FnMut() -> u32) -> Vec<u8> {
+    const MAIN: u32 = 600;
+    let mut fields = vec![(3, 2), (0, 2), (if channels == 1 { 3 } else { 1 }, 2)];
+    fields.extend([(if channels == 1 { 0 } else { 2 }, 2), (second as u32, 1)]);
+    if second {
+        fields.extend((0..channels).map(|_| (random() & 15, 4)));
+    }
+    for _ in 0..channels {
+        // Length, no large values, gain, four-bit scalefactors.
+        fields.extend([
+            (MAIN, 12),
+            (0, 9),
+            (190 + random() % 20, 8),
+            (15, 4),
+            (0, 1),
+        ]);
+        fields.extend([(0, 22), (0, 2), (1, 1)]);
+    }
+    fields.extend((0..MAIN * channels as u32).map(|_| (random() & 1, 1)));
+    let mut frame = vec![0];
+    frame.extend(pack(&fields));
+    frame
+}
+
+#[test]
+fn a_stream_reads_any_range_as_the_whole_sound() {
+    let mut state = 1u32;
+    let mut random = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state >> 16
+    };
+    for channels in [1usize, 2] {
+        let mut block = |frames: u32| {
+            let granules = (frames as usize + 1_105).div_ceil(1_152) * 2;
+            let payload: Vec<u8> = (0..granules)
+                .flat_map(|g| noisy_frame(channels, g % 2 == 1, &mut random))
+                // The last code may run past its granule.
+                .chain([0; 4])
+                .collect();
+            let mut bytes = (0x8000_0000 | (8 + payload.len() as u32))
+                .to_be_bytes()
+                .to_vec();
+            bytes.extend(frames.to_be_bytes());
+            bytes.extend(payload);
+            bytes
+        };
+        // An introduction of 5000 frames and a loop with its own history.
+        let (intro, repeated) = (block(5_000), block(9_000));
+        let mut snr = Vec::new();
+        let format = 0x0500_0000 | (channels as u32 - 1) << 18 | 44_100;
+        for word in [format, 0x6000_0000 | 14_000, 5_000, intro.len() as u32] {
+            snr.extend(word.to_be_bytes());
+        }
+        let sns = [intro, repeated].concat();
+        let whole = decode_stream(&snr, &sns).unwrap();
+        assert!(whole.samples.iter().filter(|s| s.abs() > 1e-6).count() > 10_000);
+        let stream = audio_snr::Stream::open(&snr, Some(&sns)).unwrap();
+        let header = audio_snr::Header::read(&snr).unwrap();
+        let expected = audio_snr::Header {
+            sample_rate: whole.sample_rate,
+            channels,
+            frames: 14_000,
+            loop_start: whole.loop_start,
+            streamed: true,
+        };
+        assert_eq!((header, header.loop_start), (expected, Some(5_000)));
+        for first in (0..14_000).step_by(97) {
+            for count in [1, 700, 6_000] {
+                let count = count.min(14_000 - first);
+                let mut out = vec![f32::NAN; channels * count];
+                stream.read(first, &mut out).unwrap();
+                assert_eq!(
+                    out,
+                    whole.samples[channels * first..channels * (first + count)]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_resident_loop_after_an_introduction_starts_at_its_own_block() {
+    let block = |head: i16| {
+        let sound = Snr {
+            channels: 1,
+            rate: 44_100,
+            frames: 1_000,
+            looping: false,
+            granules: 4,
+            head: vec![head; 47],
+        };
+        sound.bytes()[8..].to_vec()
+    };
+    let resident = |start: u32| {
+        let mut bytes = (0x0500_0000u32 | 44_100).to_be_bytes().to_vec();
+        bytes.extend((0x2000_0000u32 | 2_000).to_be_bytes());
+        bytes.extend(start.to_be_bytes());
+        bytes.extend([block(1_000), block(2_000)].concat());
+        bytes
+    };
+    let audio = decode(&resident(1_000)).unwrap();
+    assert_eq!(
+        (audio.samples.len(), audio.loop_start),
+        (2_000, Some(1_000))
+    );
+    // Both parts open with their own PCM block.
+    assert_eq!(audio.samples[0], 1_000. / 32_768.);
+    assert_eq!(audio.samples[1_000], 2_000. / 32_768.);
+    for start in [999, 1_001, 2_000] {
+        assert_eq!(decode(&resident(start)).unwrap_err(), Error::Layout);
+    }
+}

@@ -6,6 +6,8 @@ fn bone(name: &'static str, parent: Option<usize>, translation: [f32; 3]) -> Bon
         name: name.into(),
         hash: wheel_id(name),
         parent,
+        opposite: None,
+        flags: 0,
         translation,
         rotation: [0., 0., 0., 1.],
         scale: [1.; 3],

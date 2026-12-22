@@ -443,6 +443,14 @@ fn a_failed_camera_test_at_start_uses_the_simple_body() -> anyhow::Result<()> {
     let guid = 218;
     // No projection: the script view cannot be built.
     let (_mount, handle) = mount_sim(guid, false)?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .camera_visibility
+        .test_no_view();
     let started = start_route(handle, [0; 16], 0);
     use_test_table(None);
     assert!(started);
@@ -617,6 +625,12 @@ fn a_stair_pass_reports_a_refused_start_and_keeps_the_facing_of_the_flight() -> 
         Default::default(),
         Some(crate::saved_world_routing::routing_fixture(7, false)),
     )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.camera_visibility.test_view();
+    }
+    camera::set_position_and_target([1000., 0., -10.], from);
     let sim = |present: bool| {
         let mut readers = READERS.lock().unwrap();
         let r = readers.active.as_mut().unwrap();
@@ -626,9 +640,8 @@ fn a_stair_pass_reports_a_refused_start_and_keeps_the_facing_of_the_flight() -> 
                 group: 0,
                 instance: 1,
             };
-            let mut sim = SavedComponents::created_sim(key, true);
-            sim.force_animation();
-            r.components.insert(guid, sim);
+            r.components
+                .insert(guid, SavedComponents::created_sim(key, true));
         } else {
             r.components.remove(&guid);
         }

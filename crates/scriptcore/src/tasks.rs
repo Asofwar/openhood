@@ -811,8 +811,10 @@ mod tests {
 
     #[test]
     fn idle_task_waits_for_each_pass_at_a_frozen_simulation_tick() {
-        let _guard = NATIVE.lock().unwrap();
-        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _guard = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         const ID: u64 = 0x1_0000_00a0;
         let tick = oh_task_now();
         assert_eq!(oh_task_register_idle(0), ERROR);
@@ -849,8 +851,10 @@ mod tests {
 
     #[test]
     fn only_a_sleeping_worker_can_be_interrupted() {
-        let _guard = NATIVE.lock().unwrap();
-        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _guard = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         const ID: u64 = 0x1_0000_00a1;
         let tick = oh_task_now();
         assert_eq!(oh_task_can_interrupt(0), ERROR);
@@ -881,7 +885,7 @@ mod tests {
 
     #[test]
     fn created_registration_rejects_invalid_modes_and_can_be_withdrawn_before_publication() {
-        let _guard = NATIVE.lock().unwrap();
+        let _guard = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         let id = u64::from(u32::MAX) + 17;
         for execution in [-1, 0, 1, 5, 258] {
             assert_eq!(oh_task_register_created(id, execution), ERROR);
@@ -955,7 +959,9 @@ mod tests {
             1
         }
 
-        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let package = Package::from_bytes(PackageWriter::new().finish()?)?;
         let mount = save_resource_scope::mount_saved_world(Arc::new(package), None, None)?;
         assert_eq!(photo_capture::oh_set_photo_producer_v2(Some(renderer)), 1);
@@ -1049,7 +1055,7 @@ mod tests {
 
     #[test]
     fn restores_a_parked_worker_through_the_native_bridge() {
-        let _guard = NATIVE.lock().unwrap();
+        let _guard = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         const ID: u64 = 41;
         const RESTORE_AT: u64 = u32::MAX as u64 + 1;
         assert_eq!(oh_task_register(ID), 1);

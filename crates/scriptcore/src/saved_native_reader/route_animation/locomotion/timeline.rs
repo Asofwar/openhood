@@ -207,11 +207,12 @@ pub(in crate::saved_native_reader) struct Timeline {
     active: Option<Playing>,
     refit: bool,
     stopping: Option<i32>,
-    last_correction: Option<f32>,
     entry: Entry,
     question: Option<Ask>,
     replies: [Option<bool>; 3],
     refused: bool,
+    /// Nothing has been played since the Sim set out.
+    fresh: bool,
 }
 
 impl Timeline {
@@ -259,11 +260,11 @@ impl Timeline {
             active: None,
             refit: false,
             stopping: None,
-            last_correction: None,
             entry: Entry::Arrival,
             question: None,
             replies: [None; 3],
             refused: false,
+            fresh: true,
         })
     }
 

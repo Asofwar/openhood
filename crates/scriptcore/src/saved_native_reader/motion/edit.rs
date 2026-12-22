@@ -121,6 +121,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         return None;
     }
     let before = subtree_insertions(reader, guid);
+    let bases = super::child_bases(reader, guid);
     let world = &mut reader.world;
     let pose = world.world_pose(guid);
     if changed {
@@ -133,6 +134,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         let position = reader.world.world_pose(guid)?.position;
         reindex_moved(reader, before);
         pose_changed(reader, guid, pose);
+        super::register_again(reader, bases);
         reader
             .sounds
             .place_owner(guid, crate::object_audio::audio_position(position));

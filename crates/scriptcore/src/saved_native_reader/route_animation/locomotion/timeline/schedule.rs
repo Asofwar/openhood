@@ -60,7 +60,9 @@ impl Timeline {
     }
 
     /// An ordinary stop can leave too much path for one final step.
-    /// Retry in the initial style, keeping the original step threshold.
+    /// Set out again in the initial style, which decides about the rest as at
+    /// the start of a route. Every pass plays its clips, so none is endless
+    /// within a frame.
     fn correct_shortfall(&mut self, remaining: f32) -> Result<(), Unsupported> {
         let profile = &self.program.profile;
         if profile.step_length.abs() < 1. / 65536.
@@ -68,13 +70,6 @@ impl Timeline {
         {
             return Ok(());
         }
-        if self
-            .last_correction
-            .is_some_and(|before| remaining >= before)
-        {
-            return Err(Unsupported);
-        }
-        self.last_correction = Some(remaining);
         if self.program.base.style != profile.variant.style {
             let program = Arc::make_mut(&mut self.program);
             let cycle = *program.base.phases.get(&Phase::Cycle).ok_or(Unsupported)?;
@@ -252,6 +247,7 @@ impl Timeline {
         if !rate.is_finite() || rate <= 0. || !gain.is_finite() {
             return Err(Unsupported);
         }
+        self.fresh = false;
         self.active = Some(Playing {
             phase,
             track: Arc::new(track),
@@ -266,9 +262,30 @@ impl Timeline {
     fn movement(&mut self, phase: Phase, style: Style, length: f32) -> Result<(), Unsupported> {
         let distance = self.fit.scale * length;
         if !self.select(phase, style, [distance, 0., 0.])? {
-            return Err(Unsupported);
+            self.start_over();
         }
         Ok(())
+    }
+
+    /// With no clip for the next movement the Sim sets out anew in the style
+    /// it was asked for, without the transitions between styles. The styles
+    /// that follow a stumble need it: nothing leads out of them. A Sim that
+    /// cannot set out at all has finished its route.
+    fn start_over(&mut self) {
+        if self.fresh || self.stopping.is_some() {
+            self.stage = Stage::Done;
+            return;
+        }
+        let program = Arc::make_mut(&mut self.program);
+        program.base = program.profile.variant.clone();
+        program.profile.progression.clear();
+        program.profile.target = 0;
+        self.current = 0;
+        self.target = 0;
+        self.played = 0;
+        self.refit = false;
+        self.fresh = true;
+        self.stage = Stage::Begin;
     }
 
     pub(super) fn schedule(&mut self, request: Request) -> Result<(), Unsupported> {
@@ -283,7 +300,7 @@ impl Timeline {
                 Stage::Begin => {
                     let start = p.start;
                     let minimum = self.minimum(start);
-                    let short = self.last_correction.is_none() && request.remaining < minimum;
+                    let short = request.remaining < minimum;
                     if short || request.remaining <= 0. {
                         self.entry = if !short {
                             Entry::Arrival

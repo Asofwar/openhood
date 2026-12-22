@@ -1,8 +1,12 @@
 use std::{borrow::Cow, cell::Cell};
 
 use anyhow::Result;
-use oh_anim::{ik, Transform};
-use oh_formats::{morphs::BoneDelta, rig::IkChain, types};
+use oh_anim::{ik, Skeleton, Transform};
+use oh_formats::{
+    morphs::BoneDelta,
+    rig::{Bone, IkChain, Rig},
+    types,
+};
 
 use crate::sim_frame::{
     pose::{sample_pose, sample_pose_with_tracks, tests::linear_clip, with_ik_layers},
@@ -104,6 +108,60 @@ fn per_joint_coverage_survives_a_masked_crossfade_between_two_priorities() -> Re
         assert_eq!(low.remaining, Some(&[0., 0.375, 0.28125][..]));
         Ok(())
     })
+}
+
+/// The clip moves the right hand only. Mirrored, it must move the left one,
+/// with the mask of the right one, and leave the pose below it alone.
+#[test]
+fn a_mirrored_sample_moves_the_other_hand_over_the_lower_layers() -> Result<()> {
+    let bone = |hash, parent, opposite, flags| Bone {
+        name: format!("bone{hash}").into(),
+        parent,
+        opposite: Some(opposite),
+        flags,
+        hash,
+        translation: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        scale: [1.; 3],
+        scale_shear: None,
+        inverse_bind: None,
+    };
+    let skeleton = Skeleton::from_rig(&Rig {
+        major: 4,
+        minor: 2,
+        name: "hands".into(),
+        bones: vec![
+            bone(1, None, 0, 0b11),
+            bone(2, Some(0), 2, 0b11111),
+            bone(3, Some(0), 1, 0b11),
+        ],
+    })?;
+    let (_, clip) = linear_clip()?;
+    let weights = mask(&[0., 0., 0.5]);
+    let read = |key: oh_dbpf::Tgi| {
+        Ok(Cow::Borrowed(if key.type_id == types::CLIP {
+            clip.as_slice()
+        } else {
+            weights.as_slice()
+        }))
+    };
+    let mut upper = sample(2, 1., 1., 0);
+    for (mirror, mask, hands) in [(0, 0, [0., 4.]), (1, 0, [4., 2.]), (1, 1, [2., 2.])] {
+        upper.mirror = mirror;
+        upper.mask = sample(0, 0., 0., mask).mask;
+        let samples = [sample(1, 0.5, 1., 0), upper];
+        let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &[], read)?;
+        let height = |joint: usize| pose.local()[joint].translation.y;
+        assert_eq!(
+            [height(1), height(2)],
+            hands,
+            "mirror {mirror}, mask {mask}"
+        );
+        if mask != 0 {
+            assert_eq!(tracks[1].mask.as_deref(), Some(&[0., 0.5, 0.][..]));
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -3639,6 +3639,121 @@ mod tests {
         Ok(())
     }
 
+    /// Sims of the scout-o session who stood upstairs on a lot for 51 hours
+    /// while every plan home was refused: where they stood and their home.
+    const LOCKED_IN: [(&str, u64, [f32; 3], u64); 14] = [
+        (
+            "Gundrun Beaker",
+            0x8B09_0051_4BB8_3D70,
+            [1222.6989, 11.7706, 1455.9717],
+            0xAE66_0050_4969_09B0,
+        ),
+        (
+            "Bjorn Beaker",
+            0x880F_00E0_9466_D5A0,
+            [1222.0116, 11.7706, 1458.2452],
+            0xAE66_0050_4969_09B0,
+        ),
+        (
+            "Jessie Clark",
+            0x8B09_0051_4BB8_3E00,
+            [1214.3436, 11.7706, 1457.5975],
+            0xAE66_0050_4969_09A0,
+        ),
+        (
+            "Wanda Clark",
+            0x8B09_0051_4BB8_3E20,
+            [1214.4436, 11.7706, 1455.3635],
+            0xAE66_0050_4969_09A0,
+        ),
+        (
+            "Stefan Svard",
+            0x8B09_0051_4BB8_3BC0,
+            [1484.4498, 11.7317, 1420.1443],
+            0xAE66_0050_4969_0920,
+        ),
+        (
+            "Stein Svard",
+            0x8B09_0051_4BB8_3BE0,
+            [1482.717, 11.7317, 1420.0736],
+            0xAE66_0050_4969_0920,
+        ),
+        (
+            "Viktor Valquist",
+            0x8B09_0051_4BB8_3C10,
+            [1502.7609, 11.1, 1688.1655],
+            0xAE66_0050_4969_0910,
+        ),
+        (
+            "Jesper Sandstrom",
+            0x8B09_0051_4BB8_3C30,
+            [1502.8693, 11.1, 1688.8135],
+            0xAE66_0050_4969_0910,
+        ),
+        (
+            "Edvin Oss",
+            0x8B09_0051_4BB8_3B70,
+            [1141.7426, 11.7409, 1634.8141],
+            0xAE66_0050_4969_0A40,
+        ),
+        (
+            "Josefin Oss",
+            0x8B09_0051_4BB8_3B50,
+            [1140.3888, 11.7409, 1631.9811],
+            0xAE66_0050_4969_0A40,
+        ),
+        (
+            "Arvid Oss",
+            0x8B09_0051_4BB8_3B90,
+            [1140.3619, 11.7409, 1634.4413],
+            0xAE66_0050_4969_0A40,
+        ),
+        (
+            "Andrea Hallur",
+            0x8B09_0051_4BB8_38F0,
+            [1497.9185, 14.7294, 1627.5472],
+            0xAE66_0050_4969_0C00,
+        ),
+        (
+            "Lara Hallur",
+            0x8B09_0051_4BB8_38D0,
+            [1508.2092, 14.7294, 1628.8525],
+            0xAE66_0050_4969_0C00,
+        ),
+        (
+            "Martina Frimann",
+            0x8B09_0051_4BB8_3AB0,
+            [1437.1858, 11.7, 1576.0542],
+            0xAE66_0050_4969_0640,
+        ),
+    ];
+
+    /// `GoHome` ends with a plan to the home lot as a whole.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn sims_upstairs_on_a_strange_lot_find_a_route_home() -> Result<()> {
+        use crate::saved_native_reader::{create_routes, plan_route_from_point, with_route};
+        let _mount = mount_p01()?;
+        let mut refused = Vec::new();
+        for (name, sim, start, home) in LOCKED_IN {
+            let route = create_routes::create(sim, 0x2110);
+            with_route(route, |route| {
+                route.set_option(0x1000_0008_20A1_4510, true, false);
+                route.set_option(2, true, true);
+            });
+            let shape = oh_formats::save_native::route::DestinationShape::Lot { lot_id: home };
+            assert!(create_routes::add(route, 0, 1.0, Some(None), shape));
+            let answer = plan_route_from_point(route, start);
+            let status = u32::from_le_bytes(answer[..4].try_into()?);
+            println!("HOME {name} status={status}");
+            if status != 1 {
+                refused.push((name, status));
+            }
+        }
+        assert!(refused.is_empty(), "{refused:?}");
+        Ok(())
+    }
+
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
     fn mount_p01() -> Result<(impl Sized, impl Sized)> {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
@@ -3729,10 +3844,11 @@ mod tests {
         const BOTTOM: u32 = 0xc6fb_8b48;
         const TOP: u32 = 0x77c9_99b6;
         const HUMAN_ADULT: u32 = 0x120;
-        for (stair, sim, height) in [
-            (0xAE66_0050_4B91_0890, 0x8B09_0051_4BB8_3AB0, 3.),
-            (0xAE66_0050_4B91_68C0, 0x8B09_0051_4BB8_3C80, 0.75),
-        ] {
+        const FLIGHTS: [(u64, u64); 2] = [
+            (0xAE66_0050_4B91_0890, 0x8B09_0051_4BB8_3AB0),
+            (0xAE66_0050_4B91_68C0, 0x8B09_0051_4BB8_3C80),
+        ];
+        for ((stair, sim), height) in FLIGHTS.into_iter().zip([3., 0.75]) {
             let slots = crate::saved_native_reader::rooms::stair_slots(stair)?;
             assert_eq!(slots.len(), 4);
             let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
@@ -3751,7 +3867,141 @@ mod tests {
                 assert_eq!(answer, 0, "{stair:016X} {name:08X}");
             }
         }
+        // A Sim in view climbs a flight, any other is at once at its end. The
+        // object moves by a whole clip when that clip ends.
+        #[cfg(native_stubs)]
+        for (stair, sim) in FLIGHTS {
+            use crate::saved_native_reader::route_walk::{climb_saved_stair, View};
+            let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
+            let up = [(BOTTOM, place(BOTTOM, 0)), (TOP, place(TOP, 1))];
+            let down = [(TOP, place(TOP, 0)), (BOTTOM, place(BOTTOM, 1))];
+            for (direction, ends) in [(1, up), (0, down)] {
+                for view in [View::Always, View::Every(20), View::Never] {
+                    let climb = climb_saved_stair(stair, sim, direction, ends, view);
+                    eprintln!("CLIMB {stair:016X} {direction} {view:?} {climb:?}");
+                    // Only the view at the start decides how the flight is passed.
+                    let seen = view != View::Never;
+                    assert_eq!(climb.result, if seen { 0 } else { 2 });
+                    assert_eq!(climb.frames > 0, seen);
+                    assert!(climb.from_goal < 0.05 && climb.longest_step < 0.7);
+                }
+            }
+        }
         assert!(staged.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// The scripts of the scout-o session failed to step aside of the door
+    /// that stopped a Sim: they limit the goals to the door's `RoomId`, and
+    /// then try once more without rooms.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_stopped_sim_steps_aside_in_the_room_of_the_door() -> Result<()> {
+        use crate::saved_native_reader::route_goal_replay::{placed, plan, Ask};
+        let _mount = mount_p01()?;
+        for (follower, door) in [
+            (0x8B09_0051_4BB8_3C10, 0x880F_00E0_8440_6780),
+            (0x8B09_0051_4BB8_38D0, 0xAE66_0050_4B90_EF30),
+            (0x8B09_0051_4BB8_38D0, 0xAE66_0050_4B90_F7C0),
+        ] {
+            let (center, (lot, _, room)) = placed(door).context("missing door")?;
+            for (target, radii, rooms) in
+                [(door, [1.0, 3.0], vec![room]), (0, [1.0, -1.0], Vec::new())]
+            {
+                let status = plan(&Ask {
+                    follower,
+                    target,
+                    center,
+                    radii,
+                    lot,
+                    rooms,
+                });
+                assert_eq!(status, 1, "{follower:016X} beside {door:016X}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The Sims of the save walk their routes in the body for a Sim in view.
+    /// It needs a Sim's own model box, not the one of its catalog entry.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
+    fn saved_sims_in_view_walk_their_routes_in_the_animated_body() -> Result<()> {
+        use crate::saved_native_reader::route_walk::{walk_saved_routes, View};
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        // The long frame is one of a session at triple speed.
+        let mut lengths = Vec::new();
+        for (view, frame) in [
+            (View::Never, 1. / 30.),
+            (View::Always, 1. / 30.),
+            (View::Always, 1. / 3.),
+            (View::Every(45), 1. / 30.),
+        ] {
+            let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+            let identity = crate::world_name::for_save(&slot).ok();
+            let _mount = save_resource_scope::mount_saved_world(
+                slot.active_world_package(),
+                identity,
+                None,
+            )?;
+            let staged = stage_native_world(saved, &slot, &graph)?;
+            staged
+                .reader
+                .initialize_grid(slot.active_world(), identity)?;
+            let walks = walk_saved_routes(view, frame, 120.);
+            for walk in &walks {
+                let sim = walk.follower;
+                eprintln!("WALK view={view:?} frame={frame} sim={sim:016X} {walk:?}");
+            }
+            eprintln!("WALK unsupported {:?}", staged.reader.unsupported_calls()?);
+            let expected: &[&str] = match view {
+                View::Never => &["Simple"],
+                View::Always => &["Animated"],
+                View::Every(_) => &["Animated", "Simple"],
+            };
+            assert!(walks.iter().any(|walk| walk.started));
+            for walk in walks.iter().filter(|walk| walk.started) {
+                // The body is noted before the camera turns, so the frame of the
+                // first turn still shows the old one.
+                let short =
+                    matches!(view, View::Every(45)) && walk.bodies.values().sum::<usize>() <= 46;
+                assert!(short || walk.bodies.keys().eq(expected), "{walk:?}");
+            }
+            // A point is never on a slope; the box of a Sim is.
+            assert!(walks.iter().any(|walk| walk.on_hill > 0));
+            assert!(staged.reader.unsupported_calls()?.is_empty());
+            // The first route of a Sim begins at the same place in every pass.
+            let mut met = std::collections::BTreeSet::new();
+            lengths.push(
+                walks
+                    .iter()
+                    .filter(|walk| met.insert(walk.follower) && walk.started)
+                    .map(|walk| (walk.follower, walk.walked, walk.arrived))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // A long frame and a camera that turns away change neither the pace
+        // nor the end of a walk.
+        let [_, short, others @ ..] = lengths.as_slice() else {
+            unreachable!()
+        };
+        for other in others {
+            for (&(sim, walked, end), &(same, again, end_again)) in short.iter().zip(other) {
+                assert_eq!(sim, same);
+                assert!(
+                    (walked - again).abs() < walked * 0.02 + 0.1,
+                    "{sim:X} {walked} {again}"
+                );
+                assert_eq!(end.is_some(), end_again.is_some());
+            }
+        }
         Ok(())
     }
 
@@ -3954,6 +4204,65 @@ mod tests {
             "Bookshelf placements: {}, total static matrices: {}, containment matrices: {containment_matrices}",
             shelf_guids.len(), matrices.len()
         );
+        Ok(())
+    }
+
+    /// `Lot.EnsureLotObjects` creates what a lot of its type lacks and destroys
+    /// what it has too many of. With the lot types of the save it does neither.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_lot_has_the_objects_of_its_type() -> Result<()> {
+        use crate::saved_native_reader::component_queries::{lot_kind, LotKindQuery};
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let classes: Vec<_> = graph.classes().collect();
+        let mut boxes: HashMap<u64, [usize; 3]> =
+            saved.lot_added.iter().map(|&lot| (lot, [0; 3])).collect();
+        for object in &saved.objects {
+            let Some(script) = object.script else {
+                continue;
+            };
+            let (class, _) = graph
+                .typed_record(script.managed_record as usize)
+                .context("missing script record")?;
+            let name = classes[class].plain_name().unwrap_or_default();
+            let kind = match name.rsplit('.').next().unwrap_or_default() {
+                "Mailbox" | "MailboxWall" => 0,
+                "TrashcanOutside" => 1,
+                "PostBoxJobBoard"
+                | "TrashcanIndoorModernHouseboat"
+                | "Helm"
+                | "ResortFrontDesk"
+                | "SeasonalLotMarker" => 2,
+                _ => continue,
+            };
+            boxes
+                .get_mut(&object.group_id)
+                .context("a box outside every lot")?[kind] += 1;
+        }
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        let mut lots = [0; 2];
+        for (lot, found) in boxes {
+            let class = lot_kind(lot, LotKindQuery::Class) as usize;
+            let wanted = [[1, 1, 0], [0; 3]]
+                .get(class)
+                .with_context(|| format!("lot {lot:016X} has type {class}"))?;
+            assert_eq!(&found, wanted, "lot {lot:016X} of type {class}");
+            lots[class] += 1;
+        }
+        assert_eq!(lots, [46, 38]);
+        let unsupported = staged.reader.unsupported_calls()?;
+        assert_eq!(unsupported.get("World_GetLotType"), None);
         Ok(())
     }
 

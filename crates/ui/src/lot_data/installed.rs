@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{character_materials::Recipe, lot, objd, types};
+use oh_formats::{catalog_wall, character_materials::Recipe, lot, objd, types};
 use oh_world::lot::{
     AssetKey, FloorSpec, GridRect, LevelSpec, LotSpec, MaterialSpec, ObjectSpec, TerrainLayer,
     TerrainSpec, WallSpec,
@@ -284,18 +284,19 @@ pub(super) fn read_lot_edit(
         &mut wall_labels,
         &mut wall_heights,
     ) {
-        Ok((skipped, platform)) => {
-            if skipped != 0 {
-                issues.push(format!(
-                    "Skipped {skipped} wall edges with unsupported geometry or attributes"
-                ));
-            }
+        Ok((skipped, platform, notes)) => {
+            issues.extend(notes);
+            issues.extend(
+                skipped
+                    .iter()
+                    .map(|(reason, count)| format!("Skipped {count} wall edges: {reason}")),
+            );
             if platform != 0 {
                 issues.push(format!(
                     "Skipped {platform} platform wall edges outside the floor grid"
                 ));
             }
-            if skipped == 0 && platform == 0 {
+            if skipped.is_empty() && platform == 0 {
                 Status::Complete
             } else {
                 Status::Unknown
@@ -323,7 +324,6 @@ pub(super) fn read_lot_edit(
             }
         };
     ground_floors.elevations.append(&mut other_floor_heights);
-    let upper_ids: Vec<_> = upper_edges.iter().map(|edge| edge.id).collect();
     let mut stairs = stairs::read(
         &package,
         key,
@@ -336,8 +336,7 @@ pub(super) fn read_lot_edit(
         issues.push(format!("World lot modular stairs: {error:#}"));
         stairs::Stairs::default()
     });
-    let finishes = match finishes::inspect(&package, key, &spec, ground_id, &upper_ids, &mut stairs)
-    {
+    let finishes = match finishes::inspect(&package, key, &spec, ground_id, &mut stairs) {
         Ok(bindings) => {
             issues.push(format!(
                 "Lot finish programs identified for {} wall sides and {} floor cells",
@@ -549,6 +548,11 @@ pub(super) fn apply_surface_finishes(
     appearance
 }
 
+/// Height of a wall on a storey without a floor plane above it. The original's
+/// distance models show it: all 62 such walls of a saved lot are 3 m high,
+/// whatever the height of the storeys below.
+const OPEN_STOREY_HEIGHT: f32 = 3.;
+
 fn read_walls(
     package: &Package,
     (key, lowest_level): (Tgi, i32),
@@ -557,7 +561,7 @@ fn read_walls(
     upper_edges: &mut Vec<roofs::UpperEdge>,
     wall_labels: &mut BTreeMap<u32, [u32; 2]>,
     wall_heights: &mut BTreeMap<u32, WallHeights>,
-) -> Result<(usize, usize)> {
+) -> Result<(BTreeMap<&'static str, usize>, usize, Vec<String>)> {
     // The wall renderer reads slots +0x64 and +0x6c of the native lot build data.
     let graph = lot::parse_walls(&resource(
         package,
@@ -589,79 +593,116 @@ fn read_walls(
     } else {
         None
     };
+    let rooms = Tgi {
+        type_id: types::LOT_WALL,
+        group: ROOM_WALL_GROUP,
+        instance: key.instance,
+    };
+    let rooms = resource(package, rooms).and_then(|bytes| Ok(lot::parse_walls(&bytes)?));
+    let mut notes = Vec::new();
+    // Without their rooms walls are still drawn, lit from outside.
+    let side_rooms = match &rooms {
+        Ok(rooms) => wall_side_rooms(rooms, &graph),
+        Err(error) => {
+            notes.push(format!("Rooms beside the lot walls: {error:#}"));
+            BTreeMap::new()
+        }
+    };
+    let mut roomless = 0;
+    let (keys, roofs) = roofs::cutting(package, key);
     let mut base_elevation = None;
+    let mut skipped = BTreeMap::new();
     for edge in &graph.edges {
-        let [from, to] = edge.vertices.map(|id| &graph.vertices[&id]);
-        let Some(level) = from
-            .floor
-            .checked_sub(lowest_level)
-            .and_then(|index| u32::try_from(index).ok())
-        else {
-            continue;
-        };
-        let Some(next) = level.checked_add(1) else {
-            continue;
-        };
-        if to.floor != from.floor || !side_data.contains_key(&edge.id) {
-            continue;
-        }
-        let [Some(a), Some(b)] =
-            [from.position, to.position].map(|coords| grid_point(coords, spec.size))
-        else {
-            continue;
-        };
-        if a == b {
-            continue;
-        }
-        let [Some(bottom_a), Some(bottom_b)] = [a, b].map(|[x, z]| heights.sample(level, x, z))
-        else {
-            continue;
-        };
-        let level_elevation = spec
-            .levels
-            .iter()
-            .find(|item| item.id == level)
-            .map_or(bottom_a, |item| item.elevation);
-        let [Some(top_a), Some(top_b)] = [a, b].map(|[x, z]| heights.sample(next, x, z)) else {
-            if level > 0 && level_elevation == bottom_a && bottom_a == bottom_b {
+        let mut add = || -> std::result::Result<(), &'static str> {
+            let [from, to] = edge.vertices.map(|id| &graph.vertices[&id]);
+            let level = from
+                .floor
+                .checked_sub(lowest_level)
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or("below the lowest level")?;
+            let next = level.checked_add(1).ok_or("above the highest level")?;
+            if to.floor != from.floor {
+                return Err("ends on different levels");
+            }
+            let Some(row) = side_data.get(&edge.id) else {
+                return Err("no side attributes");
+            };
+            let [Some(a), Some(b)] =
+                [from.position, to.position].map(|coords| grid_point(coords, spec.size))
+            else {
+                return Err("ends off the lot grid");
+            };
+            if a == b {
+                return Err("no length");
+            }
+            let [Some(bottom_a), Some(bottom_b)] = [a, b].map(|[x, z]| heights.sample(level, x, z))
+            else {
+                return Err("no floor plane");
+            };
+            let level_elevation = spec
+                .levels
+                .iter()
+                .find(|item| item.id == level)
+                .map_or(bottom_a, |item| item.elevation);
+            let positions = [from.position, to.position];
+            let product = (keys.get(&row.metadata).copied())
+                .filter(|key| key.type_id == catalog_wall::TYPE)
+                .filter(|_| (roofs.iter()).any(|roof| roofs::may_cut(roof, from.floor, positions)));
+            let [top_a, top_b] = [(a, bottom_a), (b, bottom_b)].map(|([x, z], bottom)| {
+                heights
+                    .sample(next, x, z)
+                    .filter(|&top| product.is_none() || top > bottom)
+                    .unwrap_or(bottom + OPEN_STOREY_HEIGHT)
+            });
+            if top_a <= bottom_a || top_b <= bottom_b {
+                return Err("no height");
+            }
+            if spec.levels.iter().all(|item| item.id != level) {
+                spec.levels.push(LevelSpec {
+                    id: level,
+                    elevation: level_elevation,
+                });
+            }
+            if from.floor == 0 {
+                base_elevation.get_or_insert(bottom_a);
+            }
+            let height = (top_a - bottom_a).max(top_b - bottom_b);
+            wall_heights.insert(
+                edge.id,
+                WallHeights {
+                    bottom: [bottom_a, bottom_b],
+                    top: [top_a, top_b],
+                },
+            );
+            spec.walls.push(WallSpec {
+                id: edge.id,
+                level,
+                room: None,
+                from: a,
+                to: b,
+                height,
+                material: 0,
+                openings: Vec::new(),
+            });
+            let labels = side_rooms.get(&edge.id);
+            if labels.is_none() && keys.get(&row.metadata).is_some_and(bounds_rooms) {
+                roomless += 1;
+            }
+            wall_labels.insert(edge.id, labels.copied().unwrap_or_default());
+            if let Some(product) = product {
                 upper_edges.push(roofs::UpperEdge {
                     id: edge.id,
                     level,
                     points: [a, b],
+                    height,
+                    product,
                 });
             }
-            continue;
+            Ok(())
         };
-        if top_a <= bottom_a || top_b <= bottom_b {
-            continue;
+        if let Err(reason) = add() {
+            *skipped.entry(reason).or_insert(0) += 1;
         }
-        if spec.levels.iter().all(|item| item.id != level) {
-            spec.levels.push(LevelSpec {
-                id: level,
-                elevation: level_elevation,
-            });
-        }
-        if from.floor == 0 {
-            base_elevation.get_or_insert(bottom_a);
-        }
-        wall_heights.insert(
-            edge.id,
-            WallHeights {
-                bottom: [bottom_a, bottom_b],
-                top: [top_a, top_b],
-            },
-        );
-        spec.walls.push(WallSpec {
-            id: edge.id,
-            level,
-            room: None,
-            from: a,
-            to: b,
-            height: (top_a - bottom_a).max(top_b - bottom_b),
-            material: 0,
-            openings: Vec::new(),
-        });
-        wall_labels.insert(edge.id, edge.labels);
     }
     if let Some(elevation) = base_elevation {
         if let Some(ground) = spec
@@ -672,11 +713,50 @@ fn read_walls(
             ground.elevation = elevation;
         }
     }
-    let skipped = graph.edges.len() - spec.walls.len() - upper_edges.len();
     let platform_skipped = platform.map_or(0, |platform| {
         add_platform_walls(&platform, lowest_level, heights, spec, wall_heights)
     });
-    Ok((skipped, platform_skipped))
+    if roomless > 0 && rooms.is_ok() {
+        notes.push(format!("{roomless} lot walls are not in the room graph"));
+    }
+    Ok((skipped, platform_skipped, notes))
+}
+
+/// Whether a wall of this product stands in the room graph. Fences and the walls
+/// around platforms and water never do.
+fn bounds_rooms(product: &Tgi) -> bool {
+    use catalog_wall::{DECK, FOUNDATION, FOUNTAIN, POOL};
+    product.type_id == catalog_wall::TYPE
+        && ![DECK, FOUNDATION, FOUNTAIN, POOL].contains(&product.instance)
+}
+
+/// The wall graph that bounds the rooms (`0x512E7B4B` folded). Only its labels name them.
+const ROOM_WALL_GROUP: u32 = 0x002e_7b1a;
+
+/// The rooms at both sides of each drawn edge.
+///
+/// The labels of the drawn graph are all zero, and the edge IDs of the two
+/// graphs are unrelated in most lots, so edges are matched by their ends.
+fn wall_side_rooms(rooms: &lot::Walls, drawn: &lot::Walls) -> BTreeMap<u32, [u32; 2]> {
+    let ends = |graph: &lot::Walls, edge: &lot::WallEdge| {
+        edge.vertices.map(|id| {
+            let vertex = &graph.vertices[&id];
+            (vertex.position.map(f32::to_bits), vertex.floor)
+        })
+    };
+    let labels: BTreeMap<_, _> = rooms
+        .edges
+        .iter()
+        .flat_map(|edge| {
+            let ([a, b], [front, back]) = (ends(rooms, edge), edge.labels);
+            [([a, b], [front, back]), ([b, a], [back, front])]
+        })
+        .collect();
+    drawn
+        .edges
+        .iter()
+        .filter_map(|edge| Some((edge.id, *labels.get(&ends(drawn, edge))?)))
+        .collect()
 }
 
 /// The sixth wall graph of a lot (`0x512E7B50` folded to group `002E7B01`).
@@ -1385,6 +1465,163 @@ mod tests {
     }
 
     #[test]
+    fn drawn_walls_take_their_rooms_from_the_room_graph() {
+        let graph = |points: &[[f32; 3]], edges: &[(u32, [u32; 2], [u32; 2])]| lot::Walls {
+            grid_size: [6, 6],
+            kind: 0,
+            vertices: (0..)
+                .zip(points)
+                .map(|(id, &[x, z, floor])| {
+                    let vertex = lot::WallVertex {
+                        position: [x, z],
+                        floor: floor as i32,
+                    };
+                    (id, vertex)
+                })
+                .collect(),
+            labels: Vec::new(),
+            edges: edges
+                .iter()
+                .map(|&(id, vertices, labels)| lot::WallEdge {
+                    id,
+                    vertices,
+                    labels,
+                })
+                .collect(),
+        };
+        let rooms = graph(
+            &[
+                [1., 1., 0.],
+                [2., 1., 0.],
+                [2., 2., 0.],
+                [1., 1., 1.],
+                [2., 1., 1.],
+            ],
+            &[
+                (7, [0, 1], [0, 3]),
+                (8, [2, 1], [4, 0]),
+                (9, [3, 4], [5, 6]),
+            ],
+        );
+        let drawn = graph(
+            &[[2., 2., 0.], [2., 1., 0.], [1., 1., 0.], [3., 1., 0.]],
+            &[
+                (7, [1, 0], [0; 2]),
+                (20, [2, 1], [0; 2]),
+                (21, [1, 3], [0; 2]),
+            ],
+        );
+        // Edge 7 runs against the room graph's edge 8; no room edge matches edge 21.
+        assert_eq!(
+            wall_side_rooms(&rooms, &drawn),
+            BTreeMap::from([(7, [0, 4]), (20, [0, 3])])
+        );
+    }
+
+    type Labels = BTreeMap<u32, [u32; 2]>;
+
+    /// Reads a lot of two walls on a 5 by 5 grid; `rooms` is its room graph resource.
+    /// Returns the walls' labels and the notes.
+    fn walls_beside(rooms: Option<&[u8]>) -> Result<(Labels, Vec<String>)> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("oh-ui-walls-{}-{next}", std::process::id()));
+        let key = Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: 5,
+        };
+        let wall = |group| Tgi {
+            type_id: types::LOT_WALL,
+            group,
+            instance: 5,
+        };
+        let mut package = oh_dbpf::PackageWriter::new();
+        let drawn = room_graph(&[[1., 1.], [2., 1.], [3., 1.]], &[[0, 1], [2, 1]], [0, 0]);
+        package.add(wall(0x002e_7b1e), &drawn, false)?;
+        if let Some(rooms) = rooms {
+            package.add(wall(ROOM_WALL_GROUP), rooms, false)?;
+        }
+        let mut sides = [4u32, 2].map(u32::to_le_bytes).concat();
+        for edge in [0u32, 1] {
+            sides.extend(edge.to_le_bytes());
+            sides.extend([1u16, 0, 0].map(u16::to_le_bytes).concat());
+        }
+        let sides_key = Tgi {
+            type_id: types::LOT_WALL_ATTRIBUTES,
+            group: 0x002f_dacf,
+            instance: 5,
+        };
+        package.add(sides_key, &sides, false)?;
+        let mut keys = vec![3, 0, 0];
+        keys.extend([1, catalog_wall::TYPE, 0].map(u32::to_le_bytes).concat());
+        keys.extend(9u64.to_le_bytes());
+        keys.extend(1u16.to_le_bytes());
+        package.add(lot::companion_key(key, types::LOT_KEYS), &keys, false)?;
+        std::fs::write(&path, package.finish()?)?;
+
+        let mut heights = [1u32, 6, 6, 2].map(u32::to_le_bytes).concat();
+        for y in [0f32, 3.] {
+            heights.extend([y; 36].map(f32::to_le_bytes).concat());
+        }
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.size = [5, 5];
+        spec.walls.clear();
+        let (mut upper, mut labels) = (Vec::new(), BTreeMap::new());
+        let (skipped, _, notes) = read_walls(
+            &Package::open(&path)?,
+            (key, 0),
+            &lot::parse_height_grid(&heights)?,
+            &mut spec,
+            &mut upper,
+            &mut labels,
+            &mut BTreeMap::new(),
+        )?;
+        std::fs::remove_file(&path)?;
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(spec.walls.len(), 2);
+        Ok((labels, notes))
+    }
+
+    /// A wall graph resource on floor 0 whose edges all carry `labels`.
+    fn room_graph(points: &[[f32; 2]], edges: &[[u32; 2]], labels: [u32; 2]) -> Vec<u8> {
+        let mut words = vec![1, 0, 6, 6, 0, 0, 0, points.len() as u32];
+        for (id, [x, z]) in (0..).zip(points) {
+            words.extend([id, x.to_bits(), z.to_bits(), 0]);
+        }
+        words.extend([2, labels[0], labels[1], edges.len() as u32]);
+        for (id, [from, to]) in (0..).zip(edges) {
+            words.extend([id, *from, labels[0], *to, labels[1]]);
+        }
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn a_read_wall_carries_the_rooms_of_the_room_graph() -> Result<()> {
+        let both = room_graph(&[[1., 1.], [2., 1.], [3., 1.]], &[[0, 1], [1, 2]], [3, 7]);
+        let (labels, notes) = walls_beside(Some(&both))?;
+        assert_eq!(labels, BTreeMap::from([(0, [3, 7]), (1, [7, 3])]));
+        assert!(notes.is_empty(), "{notes:?}");
+
+        let one = room_graph(&[[1., 1.], [2., 1.]], &[[0, 1]], [3, 7]);
+        let (labels, notes) = walls_beside(Some(&one))?;
+        assert_eq!(labels, BTreeMap::from([(0, [3, 7]), (1, [0, 0])]));
+        assert_eq!(notes, ["1 lot walls are not in the room graph"]);
+
+        // The walls stay without a readable room graph.
+        for rooms in [None, Some(&[9; 12][..])] {
+            let (labels, notes) = walls_beside(rooms)?;
+            assert_eq!(labels, BTreeMap::from([(0, [0, 0]), (1, [0, 0])]));
+            assert!(
+                notes[0].starts_with("Rooms beside the lot walls"),
+                "{notes:?}"
+            );
+            assert_eq!(notes.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn platform_walls_rise_a_fixed_height_above_their_floor() -> Result<()> {
         let mut spec = crate::lot_data::demo::courtyard();
         spec.size = [5, 1];
@@ -1522,7 +1759,8 @@ mod tests {
         let (roof_issues, _) = roof.apply(&mut lot.spec, &vfs);
         assert!(roof_issues.is_empty(), "{roof_issues:?}");
         // Without wall finishes the gable ends fall back to the distance model.
-        let gables = roof.gable_walls(&mut lot.spec, &lot.catalog.upper_edges, &BTreeMap::new())?;
+        let (gables, _) =
+            roof.gable_walls(&mut lot.spec, &lot.catalog.upper_edges, &BTreeMap::new())?;
         assert!(!gables.walls.is_empty());
         assert!(gables.atlas.is_some());
         Ok(())
@@ -1640,7 +1878,8 @@ mod tests {
             "walls={} slab_supports={supported} slab_cells={slab}",
             walls.len()
         );
-        assert_eq!((walls.len(), supported, slab), (1393, 452, 603));
+        // 70 of them are platform walls.
+        assert_eq!((walls.len(), supported, slab), (1463, 452, 603));
         assert_eq!(walls.iter().filter(|wall| wall.level == 0).count(), 38);
         assert_eq!(
             lot.catalog

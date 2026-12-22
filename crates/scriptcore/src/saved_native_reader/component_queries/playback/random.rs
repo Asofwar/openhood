@@ -138,6 +138,7 @@ impl Slot {
             mask: self.mask,
             seconds: self.actor.seconds,
             weight,
+            mirror: 0,
         }
     }
 }

@@ -76,7 +76,8 @@ impl<K: Copy + PartialEq, T: Send + 'static> Loader<K, T> {
     }
 
     /// Takes a finished lot and starts the newest wish when no load runs.
-    /// `begin` collects on this thread what the job needs.
+    /// `begin` collects on this thread what the job needs. A panic in it
+    /// fails the wish.
     pub(super) fn advance(
         &mut self,
         begin: impl FnOnce(u64, K) -> Result<Job<T>>,
@@ -84,7 +85,9 @@ impl<K: Copy + PartialEq, T: Send + 'static> Loader<K, T> {
         let opened = self.reap();
         if self.running.is_none() {
             if let Some(&(lot, key)) = self.wishes.last() {
-                match begin(lot, key).and_then(|job| spawn(lot, key, job)) {
+                let begun = catch_unwind(AssertUnwindSafe(|| begin(lot, key)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("reading the lot panicked")));
+                match begun.and_then(|job| spawn(lot, key, job)) {
                     Ok(running) => self.running = Some(running),
                     Err(error) => self.fail(lot, key, error),
                 }
@@ -107,6 +110,7 @@ impl<K: Copy + PartialEq, T: Send + 'static> Loader<K, T> {
         let stopped = running.stop.load(Ordering::Relaxed);
         self.running = None;
         if !self.wishes.contains(&(lot, key)) {
+            discard(result);
             return None;
         }
         match result {
@@ -127,6 +131,14 @@ impl<K: Copy + PartialEq, T: Send + 'static> Loader<K, T> {
         self.wishes.retain(|&(wanted, _)| wanted != lot);
         self.failed.insert(lot, (key, error));
     }
+}
+
+/// Drops a lot away from the frames: joining its decoders and freeing its
+/// models took up to 70 ms. Without a thread the closure drops it here.
+pub(super) fn discard<T: Send + 'static>(lot: T) {
+    let _ = thread::Builder::new()
+        .name("saved-lot-closer".to_owned())
+        .spawn(move || drop(lot));
 }
 
 fn spawn<K, T: Send + 'static>(lot: u64, key: K, job: Job<T>) -> Result<Running<K, T>> {
@@ -334,11 +346,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unwanted_lot_is_freed_away_from_the_frames() {
+        struct Freed(mpsc::Sender<thread::ThreadId>);
+        impl Drop for Freed {
+            fn drop(&mut self) {
+                let _ = self.0.send(thread::current().id());
+            }
+        }
+        let (freed, by) = mpsc::channel();
+        let mut loader = Loader::<u8, Freed>::default();
+        loader.want(5, 1).unwrap();
+        loader.advance(|_, _| Ok(Box::new(move |_: &AtomicBool| Ok(Freed(freed)))));
+        loader.withdraw(5);
+        let begin = Instant::now();
+        while loader.running.is_some() {
+            assert!(loader.advance(|_, _| unreachable!()).is_none());
+            assert!(begin.elapsed() < Duration::from_secs(20), "stuck");
+        }
+        let by = by.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_ne!(by, thread::current().id());
+    }
+
+    #[test]
     fn a_job_that_cannot_begin_fails_its_wish() {
         let mut loader = Loader::<u8, Lot>::default();
         loader.want(5, 1).unwrap();
         assert!(loader.advance(|_, _| anyhow::bail!("no edits")).is_none());
         assert_eq!(loader.want(5, 1).unwrap_err().to_string(), "no edits");
+        loader.want(5, 1).unwrap();
+        assert!(loader.advance(|_, _| panic!("broken edits")).is_none());
+        let error = loader.want(5, 1).unwrap_err();
+        assert_eq!(error.to_string(), "reading the lot panicked");
     }
 
     #[test]

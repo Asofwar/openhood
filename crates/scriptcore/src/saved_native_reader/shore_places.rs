@@ -4,6 +4,7 @@ use crate::{
     road_network::RoadPlace,
     route_plan::Unsupported,
     route_search::{
+        unreadable,
         world::{RouteFilter, SavedSearchWorld},
         SearchWorld,
     },
@@ -15,7 +16,9 @@ fn gather(
     start: [f32; 3],
     count: u32,
     raised: Option<bool>,
+    stage: &mut &'static str,
 ) -> Result<Vec<RoadPlace>, Unsupported> {
+    unreadable::clear();
     let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
     let readers = READERS.lock().map_err(|_| Unsupported)?;
     let Some(reader) = readers.active.as_ref() else {
@@ -40,25 +43,37 @@ fn gather(
         None,
     )
     .ok_or(Unsupported)?;
-    world.world_failure()?;
-    let results = if let Some(raised) = raised {
-        let Some(pose) = reader.world.current_rigid_transform(id) else {
-            return Ok(Vec::new());
+    let find = || {
+        world.world_failure()?;
+        let results = if let Some(raised) = raised {
+            let Some(pose) = reader.world.current_rigid_transform(id) else {
+                return Ok(Vec::new());
+            };
+            world.shore_places(
+                pose.position,
+                start,
+                count,
+                raised,
+                super::steering_flags(id)?,
+            )?
+        } else {
+            world.disembark(start, count, |pose| {
+                placement_pqi::place(reader, package, subject, 0, &[], pose)
+            })?
         };
-        world.shore_places(
-            pose.position,
-            start,
-            count,
-            raised,
-            super::steering_flags(id)?,
-        )?
-    } else {
-        world.disembark(start, count, |pose| {
-            placement_pqi::place(reader, package, subject, 0, &[], pose)
-        })?
+        world.world_failure()?;
+        Ok(results)
     };
-    world.world_failure()?;
-    Ok(results)
+    find().inspect_err(|_| *stage = world.last_stage())
+}
+
+/// `OPENHOOD_ROUTE_TRACE` names the last step of a refused search and the
+/// object whose shape it could not read.
+fn refused_line(entry: &str, id: u64, [x, y, z]: [f32; 3], stage: &str) -> String {
+    format!(
+        "ROUTE_NOTE stage=shore entry={entry} object={id:016X} point={x},{y},{z} refused_at={stage}{}",
+        unreadable::suffix()
+    )
 }
 
 #[allow(unsafe_code)]
@@ -94,13 +109,37 @@ pub(super) unsafe fn emit(
     let Some(start) = (unsafe { placement_pqi::vector::<3>(start) }) else {
         return 0;
     };
-    let places = match gather(id, start, count, raised) {
+    let mut stage = "shore.world";
+    let places = match gather(id, start, count, raised, &mut stage) {
         Ok(p) if p.is_empty() => return 0,
         Ok(p) => p,
         Err(_) => {
+            if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+                eprintln!("{}", refused_line(entry, id, start, stage));
+            }
             record_unimplemented(entry);
             return 0;
         }
     };
     publish(entry, &places)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_search_names_its_step_and_the_unreadable_object() {
+        unreadable::clear();
+        let line = |stage| refused_line("World_FindPlacesOnShoreline", 7, [1.0, 2.5, 3.0], stage);
+        assert_eq!(
+            line("path.portals"),
+            "ROUTE_NOTE stage=shore entry=World_FindPlacesOnShoreline \
+             object=0000000000000007 point=1,2.5,3 refused_at=path.portals"
+        );
+        assert_eq!(unreadable::refuse(17), Unsupported);
+        assert!(line("path.portals")
+            .ends_with(" refused_at=path.portals unreadable_shape=0000000000000011"));
+        unreadable::clear();
+    }
 }

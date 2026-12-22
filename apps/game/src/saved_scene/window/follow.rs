@@ -51,9 +51,11 @@ fn parse(value: &str) -> Option<LiveFollow> {
         let id = u64::from_str_radix(digits, 16).ok()?;
         return (id != 0).then_some(LiveFollow::Id(id));
     }
-    // A shorter or longer number is a mistyped ID, not a name.
-    value
-        .starts_with(char::is_alphabetic)
+    // A shorter or longer number is a mistyped ID, not a name. It can begin
+    // with a letter, while a name such as Abe has no digit.
+    let mistyped = value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && value.bytes().any(|byte| byte.is_ascii_digit());
+    (value.starts_with(char::is_alphabetic) && !mistyped)
         .then(|| LiveFollow::Name(value.to_owned()))
 }
 
@@ -74,6 +76,7 @@ mod tests {
             ("0x880f00e084407590", id),
             ("Кода", LiveFollow::Name("Кода".into())),
             ("Ada Lane", LiveFollow::Name("Ada Lane".into())),
+            ("Abe", LiveFollow::Name("Abe".into())),
         ] {
             assert_eq!(read(value, false).unwrap(), (Some(expected), None));
             let error = read(value, true).unwrap_err().to_string();
@@ -88,6 +91,7 @@ mod tests {
             "2",
             "0x31",
             "880F00E08440759",
+            "AE0F00E08440759",
             "0000000000000000",
             " Ada",
         ] {

@@ -6,6 +6,9 @@ use oh_formats::{morphs::BoneDelta, rig::Rig};
 use serde::{Deserialize, Serialize};
 
 mod menu;
+mod mirror;
+
+use mirror::Mirror;
 
 /// Local translation in metres, XYZW rotation, and positive per-axis scale.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -77,6 +80,8 @@ pub struct Skeleton {
     order: Vec<usize>,
     inverse_bind: Vec<Mat4>,
     shape_corrections: Option<Vec<Mat4>>,
+    mirror: Vec<Mirror>,
+    animal: bool,
 }
 
 impl Skeleton {
@@ -194,6 +199,7 @@ impl Skeleton {
                     })
                     .collect::<Vec<_>>()
             });
+        let mirror = rig.map_or_else(Vec::new, |rig| rig.bones.iter().map(Mirror::from).collect());
         let rest: Vec<_> = joints.iter().map(|joint| joint.rest).collect();
         let rest_world = world_matrices(&rest, &parents, &order, shape_corrections.as_deref())?;
         let inverse_bind = rest_world
@@ -220,6 +226,8 @@ impl Skeleton {
             order,
             inverse_bind,
             shape_corrections,
+            mirror,
+            animal: false,
         })
     }
 

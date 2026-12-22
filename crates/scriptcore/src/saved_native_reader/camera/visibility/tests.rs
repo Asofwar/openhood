@@ -391,4 +391,9 @@ impl Visibility {
     pub(in crate::saved_native_reader) fn test_view(&mut self) {
         self.projection = Some(projection());
     }
+
+    /// The options of a player folder can supply a projection at the mount.
+    pub(in crate::saved_native_reader) fn test_no_view(&mut self) {
+        self.projection = None;
+    }
 }

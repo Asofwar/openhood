@@ -97,7 +97,9 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn an_old_gpu_submission_cannot_repopulate_another_session() {
-        let _serial = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         reset();
         enable(true);
         let epoch = oh_coverage_epoch_v1();
@@ -117,7 +119,9 @@ mod tests {
     #[allow(unsafe_code)]
     fn raw_coverage_returns_an_owned_ui8_array_even_when_empty() {
         use crate::native::safearray;
-        let _serial = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         reset();
         let empty = coverage_array();
         enable(true);

@@ -13,6 +13,8 @@ use oh_world::native_objects::{rotate_vector, NativeTransform};
 type Point = [f32; 3];
 type Rotation = [f32; 4];
 const FORWARD: Point = [0., 0., 1.];
+/// The tick the animation of a visible Sim runs in, however long the frame.
+const TICKS_PER_SECOND: f32 = 30.;
 const KEEP_REAR: u64 = 1 << 45;
 const NO_CORRECTIONS: u64 = 1 << 49;
 const NO_TURN_TEST: u64 = 1 << 54;
@@ -199,7 +201,44 @@ impl Animated {
         Ok((position, self.facing(direction)))
     }
 
+    /// A clip drops what is left of the tick it ends in, so a long frame is
+    /// played in ticks. The rest of a frame whose clip has to wait for an
+    /// answer of the scripts is dropped as well: the next frame asks them.
     pub(super) fn step(
+        &mut self,
+        cursor: &mut Cursor,
+        path: &RoutingPath,
+        seconds: f32,
+        stop: Option<i32>,
+        position: Point,
+        rotation: Rotation,
+    ) -> Result<Progress, Unsupported> {
+        let ticks = (seconds * TICKS_PER_SECOND).round().max(1.);
+        let tick = seconds / ticks;
+        let mut progress = self.tick(cursor, path, tick, stop, position, rotation)?;
+        for _ in 1..ticks as u32 {
+            if progress.finished || progress.stopped || self.timeline.question().is_some() {
+                break;
+            }
+            let before = self.timeline.clone();
+            let next = self.tick(
+                cursor,
+                path,
+                tick,
+                stop,
+                progress.position,
+                progress.rotation,
+            )?;
+            if self.timeline.question().is_some() {
+                self.timeline = before;
+                break;
+            }
+            progress = next;
+        }
+        Ok(progress)
+    }
+
+    fn tick(
         &mut self,
         cursor: &mut Cursor,
         path: &RoutingPath,

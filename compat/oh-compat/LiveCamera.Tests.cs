@@ -28,6 +28,7 @@ public static class LiveCameraTests
         VerifyHourlyLine();
         VerifyPlayedSim();
         VerifyNamedSims();
+        VerifyLeavingSim();
         VerifyFailures();
         Console.WriteLine("Live camera check passed.");
         return 0;
@@ -115,6 +116,38 @@ public static class LiveCameraTests
         Observe(unknown, 2);
         Require(Log.FindAll(line => line.Contains("\"Nobody\" is not in the world")).Count == 1
             && Sims3.SimIFace.Simulator.Tasks.Count == 0, "say once that the Sim is missing");
+    }
+
+    // The game stops the follow of a Sim that leaves; the Sim may come back.
+    private static void VerifyLeavingSim()
+    {
+        object camera = Start();
+        Follow(camera, 0x22, null);
+        Observe(camera, 0);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Observe(camera, 2);
+        Require(Logged("the camera follows Кода Лэйн 0x0000000000000022"), "the follow begins");
+        Log.Clear();
+        var sim = LotManager.Actors[1];
+        LotManager.Actors.RemoveAt(1);
+        Camera.Followed = 0;
+        Observe(camera, 4);
+        Observe(camera, 6);
+        Require(Log.Count == 1 && Logged("0x0000000000000022 is not in the world")
+            && Sims3.SimIFace.Simulator.Tasks.Count == 0, "one line and no call while the Sim is away");
+        LotManager.Actors.Add(sim);
+        Observe(camera, 8);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Observe(camera, 10);
+        Require(Camera.Calls == 2 && Logged("the camera follows Кода Лэйн"), "follow the Sim again");
+
+        // It can also leave between the request and the script task.
+        Camera.Followed = 0;
+        Observe(camera, 12);
+        LotManager.Actors.RemoveAt(1);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Calls == 2, "no call for a Sim that has left");
+        LotManager.Actors.Add(sim);
     }
 
     private static void VerifyFailures()

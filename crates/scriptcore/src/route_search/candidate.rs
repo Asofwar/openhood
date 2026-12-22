@@ -113,15 +113,24 @@ impl LotRestriction {
         world: &W,
         point: &RoutePoint,
     ) -> Result<bool, Unsupported> {
+        Ok(self.refusal(world, point)?.is_none())
+    }
+
+    /// The restriction that turns the point down.
+    pub(crate) fn refusal<W: CandidateWorld + ?Sized>(
+        &self,
+        world: &W,
+        point: &RoutePoint,
+    ) -> Result<Option<Refusal>, Unsupported> {
         if !(-4..=12).contains(&point.level) {
-            return Ok(false);
+            return Ok(Some(Refusal::Level));
         }
         if !self.active {
-            return Ok(true);
+            return Ok(None);
         }
         let here = world.lot_at(point.position[0], point.position[2]);
         if here != self.lot {
-            return Ok(false);
+            return Ok(Some(Refusal::Lot(here)));
         }
         match (self.rooms_active, self.lot) {
             // When rooms are listed for a loaded lot, compare the sign-extended
@@ -129,11 +138,40 @@ impl LotRestriction {
             (true, Some(lot)) => {
                 let room = world.lot_room(lot, point.level, point, self.room_kind)?;
                 let room = i32::from(room as i16);
-                Ok(self.rooms.contains(&room))
+                Ok((!self.rooms.contains(&room)).then_some(Refusal::Room(room)))
             }
-            _ => Ok(true),
+            _ => Ok(None),
         }
     }
+}
+
+/// What turned a goal down, for the route trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The level is outside `-4..=12`.
+    Level,
+    /// The goal list names another lot. This one is under the point.
+    Lot(Option<u64>),
+    /// The goal list names other rooms of the lot. The point is in this one.
+    Room(i32),
+    /// The start has another land code.
+    Land,
+    /// Below the ground without a basement or a pool.
+    Underground,
+    /// In a pool that the options do not let the follower leave.
+    Pool,
+    /// The lot's portals do not connect these graph nodes.
+    Disconnected {
+        lot: u64,
+        from: u16,
+        to: u16,
+        locked: bool,
+    },
+    People,
+    /// Inside a footprint of this object.
+    Footprint(u64),
+    Road,
+    Bridge,
 }
 
 /// What the candidate test knows besides the two points.
@@ -211,6 +249,8 @@ pub(crate) trait CandidateWorld: RadialWorld {
     fn terrain_height(&self, _x: f32, _z: f32, _level: i32) -> Result<f32, Unsupported> {
         Err(Unsupported)
     }
+    /// Diagnostics: the part of the candidate check that was refused.
+    fn refused_in(&self, _part: &'static str) {}
     /// Check for deep water at X/Z on the planner's grid (`+0x14`).
     fn deep_water_at(&self, _x: f32, _z: f32) -> Result<bool, Unsupported> {
         Err(Unsupported)
@@ -539,7 +579,11 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         let masked = self.path_type & 0xCF00;
         let water_path = is_water_path(masked);
         let mut underwater = false;
-        if let Some(rejected) = self.water(masked, water_path, &mut underwater)? {
+        let refused_in = |part| move |_: &Unsupported| world.refused_in(part);
+        if let Some(rejected) = self
+            .water(masked, water_path, &mut underwater)
+            .inspect_err(refused_in("candidate.water"))?
+        {
             return self.result(rejected);
         }
 
@@ -548,12 +592,15 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             if self.secondary(bits::END_AS_BOAT) && !water_path {
                 self.path_type = 0xE00;
             }
-            if let Some(footprints) =
-                world.footprints_near(candidate, OTHER_LEVEL_SCORE, self.path_type)?
+            let refused = refused_in("candidate.footprints_near");
+            if let Some(footprints) = world
+                .footprints_near(candidate, OTHER_LEVEL_SCORE, self.path_type)
+                .inspect_err(refused)?
             {
                 for footprint in footprints {
-                    if let Footprint::Reject =
-                        self.near_footprint(footprint, water_path, underwater)?
+                    if let Footprint::Reject = self
+                        .near_footprint(footprint, water_path, underwater)
+                        .inspect_err(refused)?
                     {
                         return self.result(true);
                     }
@@ -565,10 +612,15 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         if self.primary(bits::DO_LINE_OF_SIGHT_CHECK_USER_OVERRIDE) {
             let mut end = *candidate;
             end.level = reference.level;
-            if let Some(footprints) = world.footprints_between(reference, &end, self.path_type)? {
+            let refused = refused_in("candidate.footprints_between");
+            if let Some(footprints) = world
+                .footprints_between(reference, &end, self.path_type)
+                .inspect_err(refused)?
+            {
                 for footprint in footprints {
-                    if let Footprint::Reject =
-                        self.sight_footprint(footprint, water_path, underwater)?
+                    if let Footprint::Reject = self
+                        .sight_footprint(footprint, water_path, underwater)
+                        .inspect_err(refused)?
                     {
                         return self.result(true);
                     }

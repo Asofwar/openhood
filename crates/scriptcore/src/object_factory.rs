@@ -32,6 +32,7 @@ const TRANSFORM_COMPONENT: u32 = 0x54CB_7EBB;
 const SLOT_COMPONENT: u32 = 0x2EF1_E401;
 const STEERING_COMPONENT: u32 = 0x61BD_317C;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
+const SIM_COMPONENT: u32 = 0x2270_6EFA;
 /// FNV-1 of `lighting`. No other component requires it at creation.
 const LIGHTING_COMPONENT: u32 = 0xDA6C_50FD;
 /// The LITE resource whose reference in the model gives the object Lighting.
@@ -498,7 +499,7 @@ fn create_from_objk(
     }
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
-    let sim = if objd::objk_has_component(object_key, 0x2270_6EFA)
+    let sim = if objd::objk_has_component(object_key, SIM_COMPONENT)
         .map_err(|e| at("components")(e.into()))?
     {
         Some(reader::CreatedSim {
@@ -651,16 +652,19 @@ pub(super) fn catalog_parts(
         || receivers.effect
         || objd::objk_has_component(object_key, SCRIPT_COMPONENT)?
         || objd::objk_has_component(object_key, 0x50B3_D17C)?;
-    // The Model component takes its key from the OBJK `modelKey`.
+    // The Model component takes its key from the OBJK `modelKey`. The one of
+    // a Sim has none. That is known for the Sims the game saved, which all
+    // have a null key, and assumed for a Sim created in play.
+    let sim = objd::objk_has_component(object_key, SIM_COMPONENT)?;
     let appearance = oh_world::native_objects::appearance::Appearance {
-        model_source: visual.filter(|_| has_model),
+        model_source: visual.filter(|_| has_model && !sim),
         ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
     };
     // The Footprint component reads both resources from OBJK properties.
     let footprint = objd::objk_has_component(object_key, 0xC807_312A)?
         .then(|| objd::parse_objk_footprint_keys(object_key))
         .transpose()?;
-    let animation_rig = if animation && !objd::objk_has_component(object_key, 0x2270_6EFA)? {
+    let animation_rig = if animation && !sim {
         // An explicit rig wins. A null key leaves Animation present without
         // a rig. A Sim resolves its rig separately against the active outfit.
         Some(match rig {
@@ -1301,7 +1305,7 @@ pub(crate) mod tests {
                 continue;
             }
             assert_eq!(objd::parse_objk_script_class(&objk)?, None, "{key}");
-            if objd::objk_has_component(&objk, 0x2270_6EFA)? {
+            if objd::objk_has_component(&objk, SIM_COMPONENT)? {
                 // A Sim template names its outfit and takes the rig from it.
                 let named = objd::parse_objk_sim_outfit_key(&objk)?.context("no outfit key")?;
                 // An outfit may be stored under the paired group.

@@ -11,6 +11,9 @@ impl Scene for Stage {
     fn live(&self, _: u64) -> bool {
         true
     }
+    fn has_clip(&self, key: Tgi) -> bool {
+        crate::object_factory::clip_exists(key).unwrap_or(true)
+    }
     fn random(&mut self) -> f64 {
         0.5
     }

@@ -127,13 +127,17 @@ fn mount_proxy(bounds: [f32; 6]) -> Result<SavedWorldMount> {
 }
 
 #[test]
-fn a_sim_with_a_point_proxy_gets_only_the_sim_offset() -> Result<()> {
+fn a_sim_is_not_measured_by_the_model_its_catalog_names() -> Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
     let _resources = mount_proxy([0.; 6])?;
     let mut sim = object(SIM);
     sim.visual = Some(PROXY);
     let reader = mount(vec![sim])?;
-    assert_eq!(query(SIM), (1, [[12., 4., -8.], [12., 5., -8.]]));
+    assert_eq!(query(SIM), (1, [[11.5, 4., -8.5], [12.5, 6., -7.5]]));
+    assert_eq!(measured_box(SIM), Some(sight::INITIAL_MODEL_BOUNDS));
+    let own = [[-1., 0., -0.5], [1., 1.5, 0.5]];
+    restore_sim(0, None, own);
+    assert_eq!(measured_box(SIM), Some(own));
     assert!(can_post_load(reader.handle()));
     Ok(())
 }
@@ -261,7 +265,7 @@ fn scene_queries_measure_the_box_of_the_placement() -> Result<()> {
         drop(readers);
         assert!(can_post_load(world.handle()));
     }
-    // A Sim keeps the bounds of its catalog model.
+    // The same holds for a Sim.
     let mut sim = object(SIM);
     sim.visual = Some(known);
     let _world = mount(vec![sim])?;
@@ -274,7 +278,7 @@ fn scene_queries_measure_the_box_of_the_placement() -> Result<()> {
         .unwrap();
     assert_eq!(
         mounted::model_bounds(reader, sim).ok().flatten(),
-        Some(catalog)
+        Some(initial)
     );
     Ok(())
 }
@@ -379,7 +383,6 @@ fn the_object_box_is_local_and_does_not_require_a_transform() -> Result<()> {
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
-    assert_eq!(object_box(SIM).as_slice(), packed.as_slice());
     assert_eq!(object_box(3).as_slice(), packed.as_slice());
     assert_eq!(object_box(LOT), [0; 24]);
     assert_eq!(object_box(u64::MAX), [0; 24]);
@@ -408,6 +411,7 @@ fn a_saved_proxy_rotates_about_the_model_origin_before_the_sim_offset() -> anyho
         ..PROXY
     });
     let reader = mount(vec![sim, model])?;
+    restore_sim(0, None, [[-1., 0., -2.], [3., 4., 1.]]);
     assert_eq!(query(SIM), (1, [[11., 0., -9.], [15., 5., -6.]]));
     assert_eq!(query(3), (1, [[11., 4., -10.], [15., 8., -7.]]));
     assert!(can_post_load(reader.handle()));
