@@ -134,12 +134,22 @@ pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Resul
     use anyhow::Context;
 
     let bases = super::motion::shape_bases(reader, owner);
+    // The children get no new pose here, so each keeps the Location that it
+    // had with its parent.
+    let mut places: std::collections::HashMap<_, _> = reader
+        .world
+        .children(owner)
+        .filter_map(|child| {
+            let placed = reader.locations.get(&child.guid)?;
+            Some((child.guid, SavedPlacedLocation { ..*placed }))
+        })
+        .collect();
     let children = reader
         .world
         .release_children(owner)
         .context("cannot release the destroyed object's slot links")?;
     for guid in children {
-        after_detach(reader, guid);
+        propagate(reader, guid, places.remove(&guid), false);
     }
     let below = bases.into_iter().filter(|&(id, _)| id != owner).collect();
     super::motion::register_again(reader, below);
@@ -160,10 +170,19 @@ pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
 
 fn after_detach(reader: &mut Reader, guid: u64) {
     #[cfg(native_stubs)]
-    let placed = super::motion::locate_detached(reader, guid);
+    let placed = if reader.routing.is_some() {
+        super::motion::locate_detached(reader, guid).unwrap_or_else(|check| {
+            super::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
+            // It has not moved, so the place it had with its parent is nearest.
+            let held = reader.locations.get(&guid);
+            let held = held.map(|placed| SavedPlacedLocation { ..*placed });
+            held.or_else(|| own_location(reader, guid))
+        })
+    } else {
+        own_location(reader, guid)
+    };
     #[cfg(not(native_stubs))]
-    let placed = None;
-    let placed = placed.or_else(|| own_location(reader, guid));
+    let placed = own_location(reader, guid);
     propagate(reader, guid, placed, false);
 }
 

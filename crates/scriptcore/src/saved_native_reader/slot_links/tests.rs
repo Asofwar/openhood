@@ -567,8 +567,14 @@ fn destroying_a_saved_parent_releases_its_children_without_destroying_them() -> 
         [parent, child, object(3, Some(RIDER)), saved_effect],
         [((1, SEAT), FRAME), ((RIDER, SEAT), FRAME)],
     )?;
-    let mounted =
-        SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    let place = SavedPlacedLocation {
+        lot: 17,
+        level: 2,
+        room: Some(4),
+    };
+    let places = [RIDER, 3].map(|id| (id, SavedPlacedLocation { ..place }));
+    let places = places.into_iter().collect();
+    let mounted = SavedNativeReader::mount(world, [], vec![], 42, vec![], places, None)?;
     let handle = mounted.handle();
     assert!(begin_initialization(handle));
     assert!(begin_pending_adds(handle));
@@ -632,6 +638,10 @@ fn destroying_a_saved_parent_releases_its_children_without_destroying_them() -> 
         let reader = readers.active.as_ref().unwrap();
         assert!(reader.world.handle_for_guid(1).is_none());
         assert!(!reader.unmanaged.contains_key(&1));
+        // No pose is set, so the children keep the place they had.
+        for id in [RIDER, 3] {
+            assert_eq!(reader.locations[&id], place);
+        }
         assert!(reader.world.world_pose(4).is_some());
         assert_eq!(reader.world.slot_occupant(1, SEAT), None);
         assert_eq!(reader.world.slot_occupant(RIDER, SEAT), Some(3));

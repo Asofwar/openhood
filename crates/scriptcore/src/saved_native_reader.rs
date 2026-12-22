@@ -3225,6 +3225,15 @@ fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     }
 }
 
+/// The matrix of the routing data and the lot's own frame round differently,
+/// by under half a millimetre in a saved world. TS3W goes by the frame, so it
+/// decides within this distance of an edge. Farther away both agree and the
+/// lot resource need not be read, as some callers ask every frame.
+#[cfg(native_stubs)]
+const LOT_EDGE: f32 = 0.01;
+
+/// The manager of a world position: the lot there, as [`saved_frame_lot`]
+/// finds it, or the global one.
 #[cfg(native_stubs)]
 fn manager_for_position(
     global: u64,
@@ -3253,11 +3262,17 @@ fn manager_for_position(
         if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
             return None;
         }
-        let [x, _, z] = lot.world_to_local([x, 0.0, z]);
-        if (0.0..=width).contains(&x)
-            && (0.0..=depth).contains(&z)
-            && selected.replace(lot.id()).is_some()
-        {
+        let [local_x, _, local_z] = lot.world_to_local([x, 0.0, z]);
+        let sides = [local_x, width - local_x, local_z, depth - local_z];
+        let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
+        let package = (inside.abs() < LOT_EDGE).then(crate::save_resource_scope::active_package);
+        let holds = match package.transpose().ok()?.flatten() {
+            Some(package) => {
+                crate::save_handles::lot_frame_holds(&package, lot.id(), position).ok()?
+            }
+            None => inside >= 0.,
+        };
+        if holds && selected.replace(lot.id()).is_some() {
             return None;
         }
     }
@@ -3602,26 +3617,6 @@ const OUTSIDE_WORLD_HEIGHT: f32 = -100.;
 
 #[cfg(native_stubs)]
 type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
-
-#[cfg(native_stubs)]
-fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
-    if !position[0].is_finite() || !position[2].is_finite() {
-        return Some(None);
-    }
-    let Some(package) = crate::save_resource_scope::active_package().ok()? else {
-        return Some(None);
-    };
-    let readers = READERS.lock().ok()?;
-    let reader = readers.active.as_ref()?;
-    let lot = manager_for_position(
-        reader.global_object_group,
-        &reader.lot_ids,
-        reader.routing.as_ref(),
-        0,
-        position,
-    )?;
-    Some((lot != reader.global_object_group).then_some((package, lot)))
-}
 
 /// The lot `World_GetLotLocationImpl` reports for a world position, or the
 /// name of the check that could not decide it. `Ok(None)` is a point on no lot.
@@ -6012,13 +6007,22 @@ pub(crate) fn object_height_above_floor(guid: u64) -> f32 {
 /// `OPENHOOD_QUERY_TRACE` it names the object, its position and the check.
 #[cfg(native_stubs)]
 fn refuse_place(entry: &'static str, guid: u64, check: &str) {
+    let mut readers = READERS.lock().ok();
+    if let Some(reader) = readers.as_mut().and_then(|readers| readers.active.as_mut()) {
+        refuse_place_in(reader, entry, guid, check);
+    }
+}
+
+#[cfg(native_stubs)]
+fn refuse_place_in(reader: &mut Reader, entry: &'static str, guid: u64, check: &str) {
     if sacs::query_trace() {
-        let position = queried_pose(guid).ok().flatten().map(|pose| pose.position);
+        let position = queried_pose_in(reader, guid).ok().flatten();
+        let position = position.map(|pose| pose.position);
         eprintln!(
             "PLACE_FAIL entry={entry} object={guid:016X} position={position:?} check={check}"
         );
     }
-    record_unimplemented(entry);
+    record_unimplemented_in(reader, entry);
 }
 
 /// Records a drop shadow request; objects without a Model component ignore it.
