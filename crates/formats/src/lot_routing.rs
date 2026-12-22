@@ -138,17 +138,28 @@ impl LotRouting<'_> {
             .split_at_checked(PORTAL_HEADER_SIZE)
             .ok_or(Error::PortalSection)?;
         let count = word(header, 4).ok_or(Error::PortalSection)?;
-        if word(header, 0) != Some(10) || count > remaining.len() / BOUNDARY_PORTAL_SIZE {
+        // The size of a record, and whether its last word counts variations.
+        let (size, varies) = match word(header, 0) {
+            Some(5) => (90, false),
+            Some(6..=9) => (98, true),
+            Some(10) => (BOUNDARY_PORTAL_SIZE, true),
+            _ => return Err(Error::PortalSection),
+        };
+        if count > remaining.len() / size {
             return Err(Error::PortalSection);
         }
         let mut portals = Vec::with_capacity(count);
         for _ in 0..count {
             let (record, tail) = remaining
-                .split_at_checked(BOUNDARY_PORTAL_SIZE)
+                .split_at_checked(size)
                 .ok_or(Error::PortalSection)?;
-            let variants_size = word(record, 98)
-                .and_then(|count| count.checked_mul(56))
-                .ok_or(Error::PortalSection)?;
+            let variants_size = if varies {
+                word(record, size - 4)
+                    .and_then(|count| count.checked_mul(56))
+                    .ok_or(Error::PortalSection)?
+            } else {
+                0
+            };
             remaining = tail.get(variants_size..).ok_or(Error::PortalSection)?;
             portals.push(PortalCost {
                 owner: u64::from_le_bytes(field(record, 4).ok_or(Error::PortalSection)?),

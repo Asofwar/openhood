@@ -23,8 +23,10 @@ use crate::{
 
 mod eyes;
 mod pelt;
+mod stand_in;
 pub use eyes::{EyePaint, EyeTint, FaceLayer};
 pub use pelt::{AnimalBody, Hair, PetCoat};
+pub use stand_in::replace_missing_parts;
 
 const BODY_MORPHS: [(&str, casp::Role); 4] = [
     ("body_fat", casp::Role::Fat),
@@ -228,11 +230,13 @@ pub fn load(vfs: &Vfs, preset: Tgi) -> Result<GameCharacter> {
 }
 
 /// Resolves an outfit read elsewhere, such as from a saved world, against the installed parts.
+/// Parts that are not installed give way to the defaults of the game.
 pub fn from_outfit(
     vfs: &Vfs,
     outfit_key: Tgi,
-    outfit: sim_presets::Outfit,
+    mut outfit: sim_presets::Outfit,
 ) -> Result<GameCharacter> {
+    replace_missing_parts(vfs, &mut outfit);
     let mut geometry_aliases = BTreeMap::new();
     let mut parts = Vec::new();
     let mut materials: BTreeMap<Tgi, Vec<Complate>> = BTreeMap::new();
@@ -246,7 +250,7 @@ pub fn from_outfit(
             key.type_id == types::CASP,
             "outfit {outfit_key} lists {key} as a CASP"
         );
-        let geometry = resolve_geometry_part(vfs, key, slot.category)?;
+        let geometry = resolve_geometry_part(vfs, key);
         if geometry != key {
             geometry_aliases.insert(key, geometry);
         }
@@ -350,33 +354,18 @@ fn matches_material_inputs(vfs: &Vfs, key: Tgi, input: &Complate) -> bool {
     })
 }
 
-fn resolve_geometry_part(vfs: &Vfs, key: Tgi, category: Option<u32>) -> Result<Tgi> {
-    const STOCK_CAS_FAMILY: u32 = 0x4800_0000;
-    let Some(category) = category else {
-        return Ok(key);
-    };
-    if key.group & 0xff00_0000 != STOCK_CAS_FAMILY
-        || key.group == STOCK_CAS_FAMILY
-        || vfs.find(&key).is_some()
-    {
-        return Ok(key);
-    }
+/// The installed resource of a part. The game's catalog compares only the top
+/// byte of the group, so another low part names the same CASP.
+fn resolve_geometry_part(vfs: &Vfs, key: Tgi) -> Tgi {
     let base = Tgi {
-        group: STOCK_CAS_FAMILY,
+        group: key.group & 0xff00_0000,
         ..key
     };
-    let Some(resource) = vfs.find(&base) else {
-        return Ok(key);
-    };
-    let data = vfs
-        .read(&resource)
-        .with_context(|| format!("read CASP {base} for {key}"))?;
-    let part = casp::parse(&data).with_context(|| format!("read CASP {base} for {key}"))?;
-    Ok(if part.category.0 == category {
+    if vfs.find(&key).is_none() && vfs.find(&base).is_some() {
         base
     } else {
         key
-    })
+    }
 }
 
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {

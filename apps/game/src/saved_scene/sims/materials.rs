@@ -106,6 +106,16 @@ impl Appearance {
         paint.pet_surface(game, material.part, material.category, coat)
     }
 
+    /// The mesh parts that the hair program of the original draws.
+    pub fn hair_parts(&self) -> Vec<usize> {
+        let hair = |material: &Material| self.character.is_human_hair(material.part);
+        let parts = self.materials.iter().enumerate();
+        parts
+            .filter(|(_, m)| hair(m))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     pub fn upload(
         &self,
         vfs: &Vfs,

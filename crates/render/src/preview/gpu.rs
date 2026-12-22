@@ -107,18 +107,23 @@ pub const SOLID: f32 = 0.999;
 /// A model at or below this opacity casts no shadow.
 pub const SHADOWLESS: f32 = 0.01;
 
-/// The opacity and the lot position of a half-transparent character.
-#[derive(Clone, Copy)]
-struct Fade {
-    opacity: f32,
-    position: Vec3,
+/// The parts of a Sim by the way they are drawn.
+struct SimParts {
+    body: Vec<usize>,
+    /// Hair has soft edges.
+    hair: Vec<usize>,
+    /// These show their back faces too.
+    two_sided: Vec<usize>,
 }
 
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
-    /// Present while the whole character is half transparent.
-    fade: Option<Fade>,
+    /// The opacity while the whole character is half transparent.
+    fade: Option<f32>,
+    /// The lot position, which orders characters by distance.
+    place: Vec3,
+    sim: Option<SimParts>,
     portrait: Vec<Option<BindGroup>>,
     /// Lighting and waterline for a character already skinned into lot space.
     room_instance: Option<(InstanceTransform, Buffer)>,
@@ -326,9 +331,20 @@ impl GpuMesh {
     /// Mixes a character at `position` with the scene behind it. A solid one
     /// stays in the ordinary pass.
     pub fn set_opacity(&mut self, opacity: f32, position: [f32; 3]) {
-        self.fade = (opacity < SOLID).then_some(Fade {
-            opacity,
-            position: position.into(),
+        self.fade = (opacity < SOLID).then_some(opacity);
+        self.place = position.into();
+    }
+
+    /// Draws the mesh the way the original draws Sims: without back faces, except
+    /// on the `two_sided` parts, and with soft edges on the `hair` parts. Shadow
+    /// maps keep both sides.
+    pub fn set_sim(&mut self, hair: &[usize], two_sided: &[usize]) {
+        let (hair, rest): (_, Vec<_>) = (0..self.draws.len()).partition(|part| hair.contains(part));
+        let (two_sided, body) = rest.into_iter().partition(|part| two_sided.contains(part));
+        self.sim = Some(SimParts {
+            body,
+            hair,
+            two_sided,
         });
     }
 
@@ -375,7 +391,7 @@ impl GpuMesh {
     fn casts_terrain_shadows(&self) -> bool {
         !self.is_baked_lot
             && self.sea_surface.is_none()
-            && self.fade.is_none_or(|fade| fade.opacity > SHADOWLESS)
+            && self.fade.is_none_or(|opacity| opacity > SHADOWLESS)
     }
 
     /// Shares the source ground's world textures and chunk LOD state without its local paint.
@@ -1668,6 +1684,8 @@ impl PreviewRenderer {
         Ok(GpuMesh {
             vertex,
             fade: None,
+            place: Vec3::ZERO,
+            sim: None,
             room_instance: None,
             portrait: Vec::new(),
             vertex_count: mesh.vertices.len(),

@@ -35,6 +35,9 @@ pub(super) mod tcc;
 mod installed;
 
 #[cfg(test)]
+mod parts_test;
+
+#[cfg(test)]
 mod photo_test;
 
 #[cfg(test)]
@@ -358,7 +361,7 @@ impl Pipelines {
             None => model.appearance.upload(vfs, gpu, preview, &self.colors),
         }
         .with_context(|| format!("materials of Sim {guid:016X}"))?;
-        let (mesh, skin) = self.skinning.upload(
+        let (mut mesh, skin) = self.skinning.upload(
             gpu.0,
             preview,
             &model.mesh,
@@ -366,6 +369,7 @@ impl Pipelines {
             &model.influences,
             model.rig.skeleton.joints().len() + 1,
         )?;
+        mesh.set_sim(&model.appearance.hair_parts(), &model.two_sided_parts());
         let actor = Actor {
             guid,
             coverage: mosaic::Coverage::new(&model.mesh.vertices, &model.influences),
