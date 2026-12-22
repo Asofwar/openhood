@@ -3520,6 +3520,46 @@ mod tests {
         Ok(())
     }
 
+    /// Post-load asks every script object where it stands. `OPENHOOD_BOOT_SAVE`
+    /// may also name a slot that OpenHood wrote.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_saved_script_object_answers_its_location() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let objects: Vec<_> = saved
+            .objects
+            .iter()
+            .filter(|object| object.script.is_some())
+            .filter_map(|object| Some((object.guid, object.spatial.sim, object.location?)))
+            .collect();
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let _staged = stage_native_world(saved, &slot, &graph)?;
+        let mut flags = std::collections::BTreeMap::<_, u32>::new();
+        let mut unresolved = Vec::new();
+        for &(guid, sim, location) in &objects {
+            *flags.entry((sim, location.flags)).or_default() += 1;
+            if crate::saved_native_reader::object_location(guid).is_none() {
+                unresolved.push((guid, sim, location));
+            }
+        }
+        eprintln!("{} script objects, (sim, flags): {flags:x?}", objects.len());
+        for (guid, sim, location) in &unresolved {
+            eprintln!("unresolved {guid:016X} sim {sim} {location:?}");
+        }
+        assert!(unresolved.is_empty(), "{} unresolved", unresolved.len());
+        Ok(())
+    }
+
     /// Plans every saved route from its follower and from the other
     /// followers' positions, timing each plan. With `OPENHOOD_ROUTE_GOLDEN`
     /// set, the exact results are written to that file when it is absent
