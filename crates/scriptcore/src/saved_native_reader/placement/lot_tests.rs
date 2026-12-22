@@ -17,6 +17,8 @@ use std::sync::Arc;
 mod basement;
 #[path = "option_tests.rs"]
 mod options;
+#[path = "special_lot_tests.rs"]
+mod special_lot;
 
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {
