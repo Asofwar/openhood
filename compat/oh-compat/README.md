@@ -41,7 +41,7 @@ $sources = @(
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs', 'UiEventBridge.cs',
     'CameraFollowBridge.cs', 'PhotoBridge.cs', 'SacsEventBridge.cs', 'AnimationPlaybackBridge.cs', 'CasModelBridge.cs',
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'TaskControlBridge.cs', 'OriginalScriptImports.cs', 'TaskFrameCapture.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
-    'SavedProfileFrameDriver.cs', 'LiveWeather.cs', 'LiveDeath.cs',
+    'SavedProfileFrameDriver.cs', 'LiveWeather.cs', 'LiveDeath.cs', 'LiveSims.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'LiveState.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',

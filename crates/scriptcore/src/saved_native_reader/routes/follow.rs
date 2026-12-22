@@ -15,6 +15,9 @@ const EPSILON: f32 = 1.0 / 65536.0;
 
 mod advance;
 mod companions;
+// One export for the managed bridge.
+#[allow(unsafe_code)]
+mod hourly;
 pub(crate) mod lists;
 mod motion;
 pub(crate) use motion::obstacles::{find_route_obstacles, native_route_obstacles};
@@ -23,6 +26,8 @@ pub(in crate::saved_native_reader) mod stairs;
 
 pub(in crate::saved_native_reader) use advance::TravelClock;
 pub(crate) use advance::{advance_routes, routing_motion, set_travel_interval};
+#[cfg(all(test, native_stubs))]
+pub(in crate::saved_native_reader) use hourly::oh_sim_hour_v1;
 
 #[cfg(test)]
 pub(super) mod tests;

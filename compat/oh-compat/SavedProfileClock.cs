@@ -79,6 +79,12 @@ namespace OpenHood.Compat
             this.describe = describe;
         }
 
+        // The game's own clock at the last observation.
+        internal long CurrentTicks
+        {
+            get { return last; }
+        }
+
         // The last observed value, for a session whose game has left the scene.
         internal long LastElapsedTicks
         {
@@ -145,6 +151,7 @@ namespace OpenHood.Compat
         private SavedProfileFrameDriver frameDriver;
         private LiveWeather weather;
         private LiveDeath death;
+        private LiveSims sims;
         private long nextProgress;
         private LiveState state;
         private bool ended;
@@ -222,6 +229,7 @@ namespace OpenHood.Compat
                 workload.state == null ? (Func<string>)null : workload.DescribeState);
             workload.startSpeed();
             workload.window = window;
+            workload.sims = LiveSims.Create(workload.gameplay, Math.Max(1, window.TargetTicks / 50), BootTrace.Stage);
             if (workload.state != null)
                 workload.state.Observe(0);
             return window.TargetTicks;
@@ -331,6 +339,8 @@ namespace OpenHood.Compat
                 workload.weather.Observe(elapsed);
             if (workload.death != null)
                 workload.death.Observe(elapsed);
+            if (workload.sims != null)
+                workload.sims.Observe(elapsed, workload.window.CurrentTicks);
             var driver = workload.frameDriver;
             if (driver != null && elapsed >= workload.nextProgress)
             {
