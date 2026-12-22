@@ -1,9 +1,10 @@
 //! Metaparticle contacts. Building surfaces bind to one storey. Placed
-//! planes instead live in the effect coordinate system, even off a lot.
+//! planes instead live in the effect coordinate system, even off a lot. The
+//! snow surface only sets the height at which a particle is born.
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use oh_formats::{swarm::Surface, types};
 use oh_world::particles::{ParticlePose, ParticleRandom};
 
@@ -23,7 +24,53 @@ pub(super) const PLANE_SURFACE: u64 = 0x8e88_fab0;
 pub(super) const WALL_SURFACE: u64 = 0x058b_6f45;
 pub(super) const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 
+/// The ground with the snow on it. It neither stops nor kills particles.
+pub(super) const SNOW_SURFACE: u64 = 0xd567_204e;
+
 pub(super) const SURFACE_COLLIDES: u32 = 1;
+/// Any of these places a particle on the surface at its birth.
+const SURFACE_PLACES: u32 = 0x0e;
+
+pub(super) fn supported_snow(surface: &Surface) -> bool {
+    surface.id == SNOW_SURFACE
+        && surface.points.len() <= 1
+        && surface.flags & !(SURFACE_COLLIDES | SURFACE_PLACES) == 0
+}
+
+/// Says once per reason that particles are not born for want of a ground.
+pub(super) fn report_groundless(error: &anyhow::Error) {
+    static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let reason = format!("{error:#}");
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !reported.contains(&reason) {
+        eprintln!("SWARM_GROUND particles left out: {reason}");
+        reported.push(reason);
+    }
+}
+
+/// Puts a newborn particle on the ground below it. Particles live in world
+/// coordinates here; a moving frame has no known ground.
+pub(super) fn place_on_ground(
+    surfaces: &[Surface],
+    frame: &Frame,
+    position: &mut [f32; 3],
+    host: &dyn Host,
+) -> Result<()> {
+    for surface in surfaces {
+        if surface.id == SNOW_SURFACE && surface.flags & SURFACE_PLACES != 0 {
+            ensure!(
+                frame.pose == super::graph::IDENTITY,
+                "unsupported snow surface in a moving frame"
+            );
+            let [x, y, z] = *position;
+            let lift = surface.points.first().map_or(0., |point| point[0]);
+            position[2] = host.snow_ground([-x, z, y])? + lift;
+        }
+    }
+    Ok(())
+}
 
 /// A storey binding can be present with its collision response disabled.
 pub(super) fn supported_storey(surface: &Surface) -> bool {
@@ -182,7 +229,10 @@ impl Surfaces {
             frame.pose[2][3] + y,
         ];
         let mut building = None;
-        if surfaces.iter().any(|s| s.id != PLANE_SURFACE) {
+        if surfaces
+            .iter()
+            .any(|s| !matches!(s.id, PLANE_SURFACE | SNOW_SURFACE))
+        {
             let lot = host.lot_at(origin)?;
             if lot != 0 {
                 building = host.building(lot)?;
@@ -228,7 +278,7 @@ impl Surfaces {
         rng: &mut ParticleRandom,
     ) -> Result<Option<usize>> {
         for (index, surface) in surfaces.iter().enumerate() {
-            if surface.flags & SURFACE_COLLIDES == 0 {
+            if surface.flags & SURFACE_COLLIDES == 0 || surface.id == SNOW_SURFACE {
                 continue;
             }
             let normal = if let Some(Some(plane)) = self.planes.get(index) {

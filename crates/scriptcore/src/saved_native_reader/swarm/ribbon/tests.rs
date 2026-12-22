@@ -131,6 +131,47 @@ fn the_owner_moves_the_whole_trail_and_adjacent_segments_share_an_edge() -> Resu
 }
 
 #[test]
+fn a_trail_stays_where_its_owner_went() -> Result<()> {
+    use super::super::graph::{tests::TestHost, Graph};
+    let mut effect = effect_with(vec![], vec![]);
+    effect.ribbons.push(row());
+    effect.commands.push(oh_formats::swarm::VisualCommand {
+        placement: oh_formats::swarm::ComponentPlacement {
+            lod: [1, 2],
+            options: [1, 3],
+            ..placement()
+        },
+        target: oh_formats::swarm::CommandTarget::Ribbon(0),
+    });
+    let mut host = TestHost::default();
+    let mut graph = Graph::new(
+        Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        }),
+        &mut host,
+    )?;
+    let (mut rng, mut mixer) = (ParticleRandom::new(1), oh_audio::ObjectSounds::default());
+    let view = View {
+        eye: [0.; 3],
+        forward: [0., 0., -1.],
+    };
+    graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+    for x in [0., 1., 2.] {
+        let mut pose = IDENTITY;
+        pose[0][3] = x;
+        graph.advance(0.1, pose, view, &mut rng, &mut mixer, &mut host)?;
+    }
+    let mut ends = Vec::new();
+    graph.visit([1.; 4], &mut |_, d| {
+        ends.extend(d.ribbon.unwrap().corners.map(|c| c[0]));
+    });
+    let reach = |pick: fn(f32, f32) -> f32| ends.iter().copied().reduce(pick);
+    assert_eq!([reach(f32::min), reach(f32::max)], [Some(0.), Some(2.)]);
+    Ok(())
+}
+
+#[test]
 fn unknown_strip_controls_fail_before_drawing() {
     let mut row = row();
     row.flags |= 1 << 6;

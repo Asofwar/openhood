@@ -3564,7 +3564,7 @@ mod tests {
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn saved_objects_are_measured_by_the_box_of_their_placement() -> Result<()> {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         crate::resources::oh_xml_enable(Some(no_xml));
@@ -3606,7 +3606,7 @@ mod tests {
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn every_saved_script_object_answers_its_location() -> Result<()> {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         crate::resources::oh_xml_enable(Some(no_xml));
@@ -3645,7 +3645,7 @@ mod tests {
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn the_stop_of_a_sim_costs_the_next_search_little() -> Result<()> {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
@@ -3679,7 +3679,7 @@ mod tests {
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn saved_route_plans_match_the_golden_record() -> Result<()> {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
@@ -4139,7 +4139,7 @@ mod tests {
 
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
     fn mount_p01() -> Result<(StagedNativeWorld, impl Sized)> {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
@@ -4208,7 +4208,7 @@ mod tests {
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
     fn the_lanes_of_a_saved_stair_are_named_placed_and_free() -> Result<()> {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
@@ -4430,7 +4430,7 @@ mod tests {
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
     fn saved_sims_in_view_walk_their_routes_in_the_animated_body() -> Result<()> {
         use crate::saved_native_reader::route_walk::{walk_saved_routes, View};
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         crate::resources::oh_xml_enable(Some(no_xml));
@@ -4565,7 +4565,7 @@ mod tests {
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
     fn a_wall_beside_a_window_hides_the_sim_behind_it() -> Result<()> {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
@@ -4783,7 +4783,7 @@ mod tests {
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn every_lot_has_the_objects_of_its_type() -> Result<()> {
         use crate::saved_native_reader::component_queries::{lot_kind, LotKindQuery};
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         crate::resources::oh_xml_enable(Some(no_xml));

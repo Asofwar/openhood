@@ -236,6 +236,9 @@ pub(crate) struct Reader {
     look_at: look_at::Queue,
     #[cfg(native_stubs)]
     sounds: oh_audio::ObjectSounds,
+    /// Stands in for `sounds` while the particle scene uses them.
+    #[cfg(native_stubs)]
+    idle_sounds: Option<oh_audio::ObjectSounds>,
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
     /// Samples already refused because the mixer could not decode them.
@@ -853,6 +856,8 @@ impl SavedNativeReader {
                 sounds.set_output_muted(crate::commands::cheats::output_muted());
                 sounds
             },
+            #[cfg(native_stubs)]
+            idle_sounds: None,
             #[cfg(native_stubs)]
             sound_sources: Default::default(),
             #[cfg(native_stubs)]
@@ -4201,9 +4206,17 @@ pub(crate) fn process_sound_completions() {
                 game: crate::game_time::take_particle_seconds().unwrap_or(seconds),
                 real: seconds,
             };
-            reader
-                .particle_scene
-                .advance(clocks, &reader.world, &mut reader.sounds, &lot_at);
+            // The ground query reads the whole reader, so the scene and the
+            // mixer step out of it. A new mixer is costly, so its stand-in stays.
+            let mut scene = std::mem::take(&mut reader.particle_scene);
+            let mut sounds = reader.idle_sounds.take().unwrap_or_default();
+            std::mem::swap(&mut reader.sounds, &mut sounds);
+            let shared: &Reader = reader;
+            let ground = |position| swarm::snow_ground(shared, position);
+            scene.advance_over(clocks, &shared.world, &mut sounds, &lot_at, &ground);
+            std::mem::swap(&mut reader.sounds, &mut sounds);
+            reader.idle_sounds = Some(sounds);
+            reader.particle_scene = scene;
             finished_effects = reader.particle_scene.take_finished();
             swarm::refuse_stalled(reader);
             ambience::update(reader, seconds);
@@ -5730,6 +5743,7 @@ pub(crate) use sacs::release::stop_all_animation;
 pub(crate) const RUNNING_LOCATION: u32 = 0x419;
 
 /// What a Location keeps when it leaves its lot for the world outside.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn clear_lot_place(location: &mut NativeLocation) {
     location.flags &= !0x3080;
     location.x = 0.;
