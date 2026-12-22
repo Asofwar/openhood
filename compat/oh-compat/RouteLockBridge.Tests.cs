@@ -170,6 +170,33 @@ public static class RouteLockBridgeTests
         Check(values(actor, open) == " type=RouteLockBridgeTests+Door lock=Anybody lockowner=none oneway=4"
             + " simgender=Female sim=00000000000000CD", "absent values are left out: " + values(actor, open));
         Check(values(null, null) == " type=none sim=none", "unknown objects");
+        CheckLockLines();
+    }
+
+    private sealed class BrokenWriter : System.IO.StringWriter
+    {
+        public override void WriteLine(string value) { throw new System.IO.IOException("closed"); }
+    }
+
+    private static void CheckLockLines()
+    {
+        var write = (Action<string>)Delegate.CreateDelegate(typeof(Action<string>), typeof(RouteLockBridge).GetMethod(
+            "WriteLock", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static));
+        var error = Console.Error;
+        var lines = new System.IO.StringWriter { NewLine = "|" };
+        try
+        {
+            Console.SetError(lines);
+            foreach (string line in new[] { "door privacy", "door privacy", "door owner", "door privacy" })
+                write(line);
+            Console.SetError(new BrokenWriter());
+            write("door closed");
+        }
+        finally
+        {
+            Console.SetError(error);
+        }
+        Check(lines.ToString() == "door privacy|door owner|", "one line for each cause: " + lines);
     }
 
     private static void CheckRouteEvents(Action<WorldEvent, Delegate> register)

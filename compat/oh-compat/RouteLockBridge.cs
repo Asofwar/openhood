@@ -119,15 +119,13 @@ namespace OpenHood.Compat
         private static readonly System.Collections.Generic.HashSet<string> tracedLocks =
             new System.Collections.Generic.HashSet<string>();
 
-        // The script answers only "locked". The values its door rules compare
-        // tell a lock of the game from a wrong room or object of the engine.
+        // The script answers only "locked". These are the values its common
+        // door rules compare; privacy, animals, owner lists, resort rooms and
+        // the rules of other portals are not among them.
         private static void TraceLock(ulong lot, ulong router, ulong owner, short from, short to, bool initial)
         {
             string pass = " router=" + router.ToString("X16") + " owner=" + owner.ToString("X16")
                 + " from=" + from + " to=" + to;
-            lock (tracedLocks)
-                if (!tracedLocks.Add(pass))
-                    return;
             string values;
             try
             {
@@ -137,8 +135,24 @@ namespace OpenHood.Compat
             {
                 values = " unread=" + error.GetBaseException().GetType().Name;
             }
-            Console.Error.WriteLine("ROUTE_LOCK lot=" + lot.ToString("X16") + pass
+            WriteLock("ROUTE_LOCK lot=" + lot.ToString("X16") + pass
                 + " initial=" + (initial ? 1 : 0) + values);
+        }
+
+        // Once for each cause: a door may be locked again for another one. A
+        // trace that cannot be written must not become an answer to the plan.
+        internal static void WriteLock(string line)
+        {
+            lock (tracedLocks)
+                if (!tracedLocks.Add(line))
+                    return;
+            try
+            {
+                Console.Error.WriteLine(line);
+            }
+            catch (System.IO.IOException)
+            {
+            }
         }
 
         // The lookup the script's own handler has just made for both objects.
