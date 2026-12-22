@@ -330,6 +330,27 @@ pub(crate) unsafe fn save_world(callback: *mut c_void) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_save_that_differs_or_does_not_open_is_not_read_back() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let slot = tmp.path().join("Live.sims3");
+        std::fs::create_dir(&slot)?;
+        let mut world = PackageWriter::new();
+        world.add(WORLD_FILE_KEY, b"header", false)?;
+        let world = world.finish()?;
+        let file = "World_0x00000001.nhd";
+        assert!(read_back(&slot, file, &world).is_err(), "no world");
+        std::fs::write(slot.join(file), &world)?;
+        read_back(&slot, file, &world)?;
+        assert!(read_back(&slot, file, &world[1..]).is_err());
+        std::fs::write(slot.join("TravelDB.package"), b"half")?;
+        assert!(
+            read_back(&slot, file, &world).is_err(),
+            "a broken companion"
+        );
+        Ok(())
+    }
+
     /// Prints what the stages cost that need no scripts. Writes to a
     /// temporary directory only. The machine decides the numbers.
     #[test]

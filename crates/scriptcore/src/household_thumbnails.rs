@@ -73,6 +73,8 @@ pub(crate) struct Index {
     edited_lots: BTreeMap<u64, u64>,
     /// Pictures of edited lots drawn since the last edit.
     redrawn: HashSet<Tgi>,
+    /// Lots whose picture could not be drawn since the last edit.
+    undrawable: BTreeSet<u64>,
 }
 
 impl Index {
@@ -146,6 +148,19 @@ impl Index {
         let edits = self.edited_lots.entry(lot).or_default();
         *edits = edits.wrapping_add(1);
         self.redrawn.retain(|key| key.instance != lot);
+        self.undrawable.remove(&lot);
+    }
+
+    /// A picture was not drawn. An edit since `revision` may have helped.
+    pub(crate) fn failed(&mut self, key: Tgi, revision: u64) {
+        if (key.type_id, key.group) == (LARGE_LOT_IMAGE, 0) && self.revision(key) == revision {
+            self.undrawable.insert(key.instance);
+        }
+    }
+
+    /// Lots that are not tried again before they are edited.
+    pub(crate) fn undrawable(&self) -> &BTreeSet<u64> {
+        &self.undrawable
     }
 
     /// Whether a picture is older than the last edit of its lot. Such a
@@ -210,6 +225,27 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lot_that_was_not_drawn_waits_for_its_next_edit() {
+        let mut index = Index::default();
+        let key = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: 9,
+        };
+        index.mark_lot(9);
+        let revision = index.revision(key(LARGE_LOT_IMAGE));
+        index.failed(key(LARGE_LOT_IMAGE - 1), revision);
+        assert!(index.undrawable().is_empty());
+        index.failed(key(LARGE_LOT_IMAGE), revision);
+        assert_eq!(index.undrawable(), &BTreeSet::from([9]));
+        assert!(index.is_stale(&key(LARGE_LOT_IMAGE)), "still not written");
+        index.mark_lot(9);
+        assert!(index.undrawable().is_empty());
+        index.failed(key(LARGE_LOT_IMAGE), revision);
+        assert!(index.undrawable().is_empty(), "edited while it was drawn");
+    }
 
     #[test]
     fn explicit_cache_id_and_only_the_four_size_bits_select_images() {

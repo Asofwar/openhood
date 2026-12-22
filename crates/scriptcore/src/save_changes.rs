@@ -7,9 +7,10 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
-    os::windows::fs::MetadataExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -95,6 +96,10 @@ struct Written {
     place: String,
     created: u64,
     files: Listing,
+    /// Still being written. `created` is then that of the directory above,
+    /// and `files` lists the save that is copied.
+    #[serde(default)]
+    unfinished: bool,
 }
 
 impl Written {
@@ -110,7 +115,24 @@ impl Written {
             place,
             created,
             files,
+            unfinished: false,
         })
+    }
+
+    /// Whether what is left of the save has only files of the record.
+    fn covers(&self, save: &Path) -> Result<bool> {
+        let now = Self::of(save, String::new())?;
+        if self.unfinished {
+            let dir = save.parent().context("save without a directory")?;
+            let created = fs::symlink_metadata(dir)?.creation_time();
+            return Ok(created == self.created
+                && now.files.keys().all(|name| self.files.contains_key(name)));
+        }
+        Ok(now.created == self.created
+            && now
+                .files
+                .iter()
+                .all(|(name, file)| self.files.get(name) == Some(file)))
     }
 
     fn read(save: &Path) -> Result<Option<Self>> {
@@ -128,6 +150,71 @@ fn remove(dir: &Path) {
     }
 }
 
+/// The programs that use a store share one file in it for as long as they
+/// run. The system closes it when a program ends in any way.
+mod usage {
+    use super::*;
+
+    const FILE: &str = "in-use.lock";
+    const SHARING_VIOLATION: i32 = 32;
+    /// A deletion of another program takes less.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    fn open(root: &Path, share: u32) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(share)
+            .open(root.join(FILE))
+    }
+
+    /// Joins the users of the store, after a deletion that is under way.
+    pub(super) fn join(root: &Path) -> io::Result<fs::File> {
+        const READ_WRITE_AND_DELETE: u32 = 7;
+        let start = Instant::now();
+        loop {
+            match open(root, READ_WRITE_AND_DELETE) {
+                Err(error)
+                    if error.raw_os_error() == Some(SHARING_VIOLATION)
+                        && start.elapsed() < PATIENCE =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Runs `delete` unless another program uses the store, and keeps
+    /// others out meanwhile.
+    pub(super) fn alone(
+        root: &Path,
+        held: &mut Option<fs::File>,
+        delete: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        *held = None;
+        let result = match open(root, 0) {
+            Ok(lock) => {
+                let result = delete();
+                drop(lock);
+                result
+            }
+            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
+                eprintln!("Old saves stay, another program uses {}", root.display());
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        };
+        *held = Some(join(root)?);
+        result
+    }
+}
+
+/// The store of this process, once it has been asked for.
+static USED: Mutex<Option<(PathBuf, fs::File)>> = Mutex::new(None);
+
 impl Slots {
     fn load() -> Result<Self> {
         let dir = |key| {
@@ -136,10 +223,15 @@ impl Slots {
                 .map(PathBuf::from)
         };
         let scratch = dir("OPENHOOD_BOOT_SCRATCH").context("missing scratch for save changes")?;
-        Self::open(
-            dir("OPENHOOD_USER_DIR").map(|d| d.join("Saves")),
-            scratch.join("saved-slots"),
-        )
+        let root = scratch.join("saved-slots");
+        let mut used = USED.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(&*used, Some((joined, _)) if *joined == root) {
+            fs::create_dir_all(&root)?;
+            let file = usage::join(&root).context("join the users of the saves")?;
+            *used = Some((root.clone(), file));
+        }
+        drop(used);
+        Self::open(dir("OPENHOOD_USER_DIR").map(|d| d.join("Saves")), root)
     }
 
     fn open(installed: Option<PathBuf>, root: PathBuf) -> Result<Self> {
@@ -248,7 +340,8 @@ impl Slots {
                 return Ok(false);
             };
             let now = Written::of(save, self.place(save)?)?;
-            Ok(now.place == written.place
+            Ok(!written.unfinished
+                && now.place == written.place
                 && now.created == written.created
                 && now.files == written.files)
         })()
@@ -266,6 +359,19 @@ impl Slots {
         Ok(())
     }
 
+    /// Whether a killed process left this copy, which nobody added to.
+    fn is_unfinished(&self, save: &Path) -> bool {
+        (|| -> Result<bool> {
+            Ok(match Written::read(save)? {
+                Some(written) if written.unfinished => {
+                    written.place == self.place(save)? && written.covers(save)?
+                }
+                _ => false,
+            })
+        })()
+        .unwrap_or(false)
+    }
+
     /// Whether a revision directory holds our own saves and nothing else.
     fn is_own_revision(&self, dir: &Path) -> bool {
         let saves = ["data.sims3", PREVIOUS].map(|name| dir.join(name));
@@ -279,7 +385,9 @@ impl Slots {
             && fs::read_dir(dir).is_ok_and(|mut entries| {
                 entries.all(|entry| entry.is_ok_and(|entry| known(entry.path())))
             })
-            && present.iter().all(|save| self.is_own(save))
+            && (present.iter().all(|save| self.is_own(save))
+                // Beside a replaced working directory it is not reclaimed.
+                || matches!(present[..], [save] if self.is_unfinished(save)))
     }
 
     /// Whether a directory is what an interrupted `discard` left.
@@ -305,13 +413,7 @@ impl Slots {
                 let Some(at) = left.iter().position(|save| Written::path(save) == record) else {
                     continue;
                 };
-                let now = Written::of(&left.swap_remove(at), String::new())?;
-                if now.created != written.created
-                    || !now
-                        .files
-                        .iter()
-                        .all(|(name, file)| written.files.get(name) == Some(file))
-                {
+                if !written.covers(&left.swap_remove(at))? {
                     return Ok(false);
                 }
             }
@@ -354,6 +456,10 @@ impl Slots {
             Ok(kept.iter().any(|path| path.starts_with(&save)))
         };
         for dir in unused.into_values() {
+            // Only an empty one goes. The process ended before the copy.
+            if fs::remove_dir(&dir).is_ok() {
+                continue;
+            }
             if self.is_own_revision(&dir) && !is_kept(&dir)? {
                 self.discard(&dir, None);
             }
@@ -432,6 +538,17 @@ impl Slots {
         Ok(revision)
     }
 
+    /// Records a copy before it is made, so that a later process can tell
+    /// what this one left.
+    fn begin(&self, source: &Path, save: &Path) -> Result<()> {
+        let mut written = Written::of(source, self.place(save)?)?;
+        let dir = save.parent().context("save without a directory")?;
+        written.created = fs::symlink_metadata(dir)?.creation_time();
+        written.unfinished = true;
+        fs::write(Written::path(save), serde_json::to_vec(&written)?)?;
+        Ok(())
+    }
+
     /// A copy that the caller still changes.
     fn stage(&self, source: &Path) -> Result<u64> {
         fs::create_dir_all(&self.root)?;
@@ -456,7 +573,10 @@ impl Slots {
                 result => result?,
             }
             let data = dir.join("data.sims3");
-            if let Err(e) = duplicate(source, &data, 0) {
+            let copied = self
+                .begin(source, &data)
+                .and_then(|()| duplicate(source, &data, 0));
+            if let Err(e) = copied {
                 let _ = fs::remove_dir_all(dir);
                 return Err(e);
             }
@@ -493,6 +613,7 @@ impl Slots {
                     return Err(error.into());
                 }
                 self.claim(&current);
+                let _ = fs::remove_file(Written::path(&staged));
                 // It is empty unless it keeps the replaced directory.
                 let _ = fs::remove_dir(&dir);
                 return Ok(current);
@@ -793,10 +914,11 @@ pub(crate) fn slot_name(name: &OsStr) -> Option<std::borrow::Cow<'_, str>> {
 pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
     find(name, |slots| {
         let path = slots.root.join(CURRENT);
-        if kind(&path)?.is_some() {
-            return slots.current();
+        if kind(&path)? == Some(true) {
+            return Ok(Some(path));
         }
-        // A save of this process may be replacing it right now.
+        // A save of this process may be replacing it right now, and
+        // `current` would undo the first half of that.
         let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         slots.current()
     })
@@ -862,7 +984,14 @@ pub(crate) fn discard_old_versions(source: &Path) {
     let mut in_use: Vec<_> = opened.iter().map(PathBuf::as_path).collect();
     in_use.push(source);
     in_use.extend(configured.as_deref().filter(|p| !p.as_os_str().is_empty()));
-    if let Err(error) = Slots::load().and_then(|slots| slots.discard_unused(&in_use)) {
+    let deleted = Slots::load().and_then(|slots| {
+        let mut used = USED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = used.take().map(|(_, file)| file);
+        let result = usage::alone(&slots.root, &mut held, || slots.discard_unused(&in_use));
+        *used = held.map(|file| (slots.root.clone(), file));
+        result
+    });
+    if let Err(error) = deleted {
         eprintln!("Cannot delete old saves: {error:#}");
     }
 }
@@ -1207,6 +1336,7 @@ mod tests {
             match step {
                 0 => fs::create_dir(slots.root.join("version-90"))?,
                 1..=3 => {
+                    let left = slots.versions()?.len();
                     let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         slots.publish_slot(&latest, "Live.sims3", true, |dir| {
                             let world = dir.join("world.nhd");
@@ -1219,6 +1349,7 @@ mod tests {
                         })
                     }));
                     assert!(killed.is_err());
+                    assert_eq!(slots.versions()?.len(), left + 1);
                 }
                 // The new version is whole, and then the next index too.
                 _ => {
@@ -1232,6 +1363,7 @@ mod tests {
             let mut slots = Slots::open(None, slots.root.clone())?;
             slots.discard_unused(&[])?;
             assert_slots_whole(&slots).with_context(|| format!("step {step}"))?;
+            assert_eq!(slots.versions()?.len(), 3, "step {step} leaves nothing");
             slots.publish_slot(&latest, "Live.sims3", true, |dir| {
                 Ok(fs::write(dir.join("world.nhd"), b"next")?)
             })?;
@@ -1240,6 +1372,52 @@ mod tests {
             assert_eq!(world_of(&slots, "Live.sims3.backup")?, b"latest");
         }
         Ok(())
+    }
+
+    #[test]
+    fn an_unfinished_version_stays_when_it_has_a_file_of_another_origin() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, _) = store_with_an_old_version(tmp.path())?;
+        let latest = slots.lookup("Live.sims3")?.context("a save")?;
+        let revision = slots.stage(&latest)?;
+        let dir = slots.root.join(format!("version-{revision}"));
+        let mine = dir.join("data.sims3/mine.txt");
+        fs::write(&mine, b"mine")?;
+        slots.discard_unused(&[])?;
+        assert!(mine.exists());
+        fs::remove_file(&mine)?;
+        // It may be the only copy of the trip.
+        fs::create_dir(dir.join(PREVIOUS))?;
+        fs::create_dir(slots.root.join(CURRENT))?;
+        slots.discard_unused(&[])?;
+        assert!(dir.join(PREVIOUS).exists());
+        fs::remove_dir(dir.join(PREVIOUS))?;
+        slots.discard_unused(&[])?;
+        assert!(!dir.exists());
+        assert_slots_whole(&slots)
+    }
+
+    #[test]
+    fn nothing_is_deleted_while_another_program_uses_the_store() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, old) = store_with_an_old_version(tmp.path())?;
+        let root = &slots.root;
+        let mut held = Some(usage::join(root)?);
+        let other = usage::join(root)?;
+        usage::alone(root, &mut held, || slots.discard_unused(&[]))?;
+        assert!(old.exists() && held.is_some());
+        drop(other);
+        usage::alone(root, &mut held, || {
+            slots.discard_unused(&[])?;
+            // A program that starts now waits for the end of the deletion.
+            let root = root.clone();
+            let starting = std::thread::spawn(move || usage::join(&root).map(drop));
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(!starting.is_finished());
+            Ok(())
+        })?;
+        assert!(!old.exists() && held.is_some());
+        assert_slots_whole(&slots)
     }
 
     #[test]
