@@ -95,7 +95,17 @@ fn settled(object: u64) -> Option<Settled> {
 }
 
 /// Whether routing shapes leave a small square on this floor free.
-fn free_on(package: &Package, floor: i32, [x, _, z]: [f32; 3]) -> Result<bool, Unsupported> {
+fn free_on(package: &Package, floor: i32, at: [f32; 3]) -> Result<bool, Unsupported> {
+    free_at(package, LOT, floor, at)
+}
+
+/// The same on any lot, in its own coordinates.
+fn free_at(
+    package: &Package,
+    lot: u64,
+    floor: i32,
+    [x, _, z]: [f32; 3],
+) -> Result<bool, Unsupported> {
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
     let cache = &reader.routes.cache;
@@ -111,7 +121,7 @@ fn free_on(package: &Package, floor: i32, [x, _, z]: [f32; 3]) -> Result<bool, U
     .ok_or(Unsupported)?;
     let square = [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]];
     let square = square.map(|[u, v]| [x + u, z + v]);
-    world.unshaped(LOT, floor, &square)
+    world.unshaped(lot, floor, &square)
 }
 
 /// Whether routing shapes leave a small square around the point free.
@@ -503,6 +513,68 @@ fn a_deleted_lot_takes_shapes_and_refusals_along() {
             assert!(!hidden);
         });
     }
+}
+
+/// During a dive the board opens the area where the diver lands. The routes
+/// of others under and beside it stay known, on every floor of the board.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_dive_leaves_the_pool_around_the_board_known() {
+    const HOME: u64 = 0xAE66_0050_4969_0AF0;
+    const BOARD: u64 = 0x880F_00E0_8BE1_EA90;
+    const LADDER: u64 = 0x880F_00E0_8BE1_DB00;
+    const LANDING: u32 = 0x8445_448E;
+    // Where a route into the pool was refused, one floor down.
+    const POOL_EXIT: [f32; 3] = [32.5, 0., 57.444];
+    options::with_p01(|package| {
+        let at_exit = || free_at(package, HOME, -1, POOL_EXIT);
+        let usable = |owner: u64| {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            !routing.stale_shapes().contains(&owner)
+        };
+        let before = at_exit();
+        assert!(before.is_ok());
+        footprints::enable(BOARD, LANDING, true);
+        assert!(at_exit().is_ok());
+        assert!(usable(BOARD));
+        footprints::enable(BOARD, LANDING, false);
+        assert_eq!(at_exit(), before);
+        assert_eq!(settled(BOARD), None);
+
+        // Every area of the board and of the ladder may be switched, that of
+        // the slot in use together with the landing area.
+        for owner in [BOARD, LADDER] {
+            footprints::is_enabled(owner, 0);
+            let areas = {
+                let readers = READERS.lock().unwrap();
+                match readers.active.as_ref().unwrap().footprints.get(&owner) {
+                    Some(ObjectFootprint::Loaded(state)) => state.named_flags(),
+                    _ => panic!("{owner:016X} has no footprint"),
+                }
+            };
+            eprintln!("{owner:016X} {areas:08X?}");
+            let names = || areas.iter().flatten().map(|&(name, _)| name);
+            let was = names().map(|name| footprints::is_enabled(owner, name) != 0);
+            let was = was.collect::<Vec<_>>();
+            for name in names() {
+                footprints::enable(owner, name, true);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+            }
+            for (name, was) in names().zip(was) {
+                footprints::enable(owner, name, was);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+            }
+            assert_eq!(settled(owner), None);
+            for name in names() {
+                let was = footprints::is_enabled(owner, name) != 0;
+                footprints::enable(owner, name, !was);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+                footprints::enable(owner, name, was);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+            }
+        }
+    });
 }
 
 /// Builds the shape of every saved object the way a created one gets its own

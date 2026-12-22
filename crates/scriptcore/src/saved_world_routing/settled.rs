@@ -194,6 +194,8 @@ impl SavedWorldRouting {
 
     /// Registers the shapes of a created object where the object stands. Such
     /// an owner has no saved shape, so every change builds its shapes anew.
+    /// A saved object gets its shapes the same way while its flags ask for
+    /// others than the saved ones.
     ///
     /// After an error the caller suspends the shape.
     #[track_caller]
@@ -238,16 +240,20 @@ impl SavedWorldRouting {
         }
         self.mark_shapes_stale(owner);
         self.settled.insert(owner, settled);
-        // The world reads the kind of the owner here and the shape above.
-        self.world_shapes.insert(
-            owner,
-            OwnerShapes {
-                lot,
-                owner_kind: ShapeOwner::Object,
-                indices: Vec::new(),
-                level,
-            },
-        );
+        // The world reads the kind of the owner here and the shapes above.
+        // The saved shapes of a saved object may come back.
+        let saved = self.world_shapes.get(&owner);
+        if saved.map_or(true, |saved| saved.indices.is_empty()) {
+            self.world_shapes.insert(
+                owner,
+                OwnerShapes {
+                    lot,
+                    owner_kind: ShapeOwner::Object,
+                    indices: Vec::new(),
+                    level,
+                },
+            );
+        }
         if !self.refresh_world_owner(owner) {
             return Err("refresh");
         }
@@ -270,14 +276,25 @@ impl SavedWorldRouting {
         self.blockers.withdraw(owner);
     }
 
+    /// The owner has portals or a stair, and this is not where they are.
+    #[cfg(native_stubs)]
+    pub(crate) fn leaves_transition(&self, owner: u64, lot: u64, level: i32) -> bool {
+        self.has_transition(owner) && !self.saved_at(owner, lot, level)
+    }
+
+    #[cfg(native_stubs)]
+    fn saved_at(&self, owner: u64, lot: u64, level: i32) -> bool {
+        self.shape_spaces.get(&lot).is_some_and(|spaces| {
+            !spaces.owned(owner).is_empty() && !spaces.contradicts_placement_level(owner, level)
+        })
+    }
+
     /// The registered shape of the owner is on this level of the lot.
     #[cfg(native_stubs)]
     pub(crate) fn registered_at(&self, owner: u64, lot: u64, level: i32) -> bool {
         match self.settled.get(&owner) {
             Some(settled) => (settled.lot, settled.level) == (lot, level),
-            None => self.shape_spaces.get(&lot).is_some_and(|spaces| {
-                !spaces.owned(owner).is_empty() && !spaces.contradicts_placement_level(owner, level)
-            }),
+            None => self.saved_at(owner, lot, level),
         }
     }
 }

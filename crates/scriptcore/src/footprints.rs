@@ -333,6 +333,15 @@ impl FootprintState {
         Some(names)
     }
 
+    /// The names and the flags of the placement areas and of the slot areas.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn named_flags(&self) -> [Vec<(u32, u32)>; 2] {
+        [0, 1].map(|list| {
+            let AreaList { names, states, .. } = &self.lists[list];
+            names.iter().copied().zip(states.iter().copied()).collect()
+        })
+    }
+
     /// Named queries combine both lists in order, even when the
     /// corresponding flags are clear. An empty named polygon still counts.
     #[cfg(native_stubs)]

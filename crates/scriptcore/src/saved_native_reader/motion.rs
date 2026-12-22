@@ -278,6 +278,18 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         && matches!((lot, level), (Some(lot), Some(level))
             if lot != 0 && !routing.registered_at(guid, lot, level));
     let was_stale = routing.stale_shapes().contains(&guid);
+    let anew = exterior.is_none()
+        && footprint.is_some_and(|state| {
+            super::footprints::needs_new_shapes(state, &routing.shape_levels(guid))
+        });
+    if anew {
+        let poses = reader.shape_poses.get(&guid);
+        let moved = poses.is_some_and(|poses| after != Some(poses.registered));
+        if was_stale || changed_space || moved {
+            build_anew(reader, guid, lot, level);
+        }
+        return;
+    }
     let Some(poses) = reader.shape_poses.get_mut(&guid) else {
         if was_stale {
             let reach =
@@ -349,6 +361,53 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
             routing.suspend_shapes(guid, lot, reach);
         }
     }
+}
+
+/// Builds the shapes of a saved object from its footprint, as the original
+/// does after every change of it, where its saved shapes do not tell them.
+#[cfg(native_stubs)]
+fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i32>) {
+    let after = reader.world.world_pose(guid);
+    let built = match (after, lot, level) {
+        (None, ..) => Err("no_pose"),
+        (_, None | Some(0), _) => Err("no_lot"),
+        (_, _, None) => Err("no_level"),
+        (Some(pose), Some(lot), Some(level)) => {
+            super::footprints::first_shapes(reader, guid, pose, lot, level)
+                .map(|shapes| ((lot, level), shapes))
+        }
+    };
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    let registered = built.and_then(|((lot, level), shapes)| {
+        // Its portals would stay behind.
+        if routing.leaves_transition(guid, lot, level) {
+            return Err("transition");
+        }
+        routing.register_created(guid, (lot, level), shapes)
+    });
+    let poses = reader.shape_poses.get_mut(&guid);
+    let Err(cause) = registered else {
+        if let (Some(poses), Some(after)) = (poses, after) {
+            poses.registered = after;
+        }
+        reader.footprint_lag.remove(&guid);
+        return;
+    };
+    let before = poses.map(|poses| poses.registered);
+    trace_carry_refused(guid, cause, before, after, lot, level);
+    let footprint = match reader.footprints.get(&guid) {
+        Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
+        _ => None,
+    };
+    let copies = reader
+        .components
+        .get(&guid)
+        .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+        .unwrap_or_default();
+    let reach = after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
+    routing.suspend_shapes(guid, lot, reach);
 }
 
 /// The lot and the level that the footprint of the object belongs to.

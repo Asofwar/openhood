@@ -653,6 +653,19 @@ pub(super) struct ShapeContext<'a> {
     pub(super) copies: &'a [PlantFrame],
 }
 
+/// The changed flags ask for more than new first groups of the saved shapes
+/// for the floors `levels`: other areas of the second group or of slots, or a
+/// shape for a floor that has none. The game sets such flags while a Sim uses
+/// a lane or dives from a board, so that others keep clear.
+pub(super) fn needs_new_shapes(state: &FootprintState, levels: &[i8]) -> bool {
+    let others = |saved, level| {
+        let [_, second, slots] = state.shape_outlines(saved, level);
+        [second, slots]
+    };
+    let changed = |&level: &i8| others(false, level) != others(true, level);
+    state.opens_floor_beyond(levels) || levels.iter().any(changed)
+}
+
 /// Rebuilds the owner's saved routing outline after a footprint change.
 ///
 /// Areas are object-local XZ polygons; an upright pose maps them to world XZ.
@@ -681,7 +694,8 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         return;
     }
     // The outline is rebuilt on its saved lot and level, and carried from there.
-    let uncarried = routing.is_uncarried(guid) || routing.settled().contains_key(&guid);
+    let settled = context.shape_pose.is_some() && routing.settled().contains_key(&guid);
+    let uncarried = routing.is_uncarried(guid) || settled;
     let upright = super::motion::upright;
     let levels = routing.shape_levels(guid);
     let world = |pose: &NativeWorldPose, outlines: Vec<&[[f32; 2]]>| -> Vec<Vec<[f32; 2]>> {
@@ -712,13 +726,8 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    // Only the first group of a saved shape can be rebuilt.
-    let second = |saved, level| state.shape_outlines(saved, level)[1..].to_vec();
-    if state.opens_floor_beyond(&levels)
-        || levels
-            .iter()
-            .any(|&level| second(false, level) != second(true, level))
-    {
+    if needs_new_shapes(state, &levels) {
+        // The next carry builds them.
         routing.mark_shapes_stale(guid);
         return;
     }
