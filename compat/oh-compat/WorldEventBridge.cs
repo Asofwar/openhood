@@ -172,7 +172,7 @@ namespace OpenHood.Compat
                 {
                     case 18: case 19:
                         args = new object[] { target, argument }; break;
-                    case 21: case 22: case 71:
+                    case 21: case 22: case 49: case 51: case 71:
                         args = new object[0]; break;
                     case 23:
                         var pattern = method.GetParameters();
@@ -203,6 +203,17 @@ namespace OpenHood.Compat
                         break;
                     case 35: case 41: case 42:
                         args = new object[] { target, (uint)argument }; break;
+                    case 50:
+                        args = new object[] { unchecked((int)argument) }; break;
+                    case 63:
+                        if (keys == IntPtr.Zero) return 0;
+                        var place = new float[3];
+                        Marshal.Copy(keys, place, 0, 3);
+                        const uint singleBalloon = 1, localizedError = 0;
+                        args = new object[] { (uint)argument, singleBalloon, localizedError,
+                            Marshal.PtrToStringUni(IntPtr.Add(keys, 16), Marshal.ReadInt32(keys, 12)),
+                            place[0], place[1], place[2], target };
+                        break;
                     case 66:
                         args = new object[] { (uint)target, (uint)argument }; break;
                     case 67:
@@ -215,7 +226,8 @@ namespace OpenHood.Compat
                 object result = handler == null ? method.Invoke(null, args) : handler.DynamicInvoke(args);
                 // HandToolAllowPlacement signals refusal by returning an error string.
                 if (id == 26) return result == null ? 1 : 0;
-                if (id == 25 || id == 28 || id == 43 || id == 53)
+                if (id == 49) return result is int ? (int)result : 0;
+                if (id == 50 || id == 51 || id == 25 || id == 28 || id == 43 || id == 53)
                     return result is bool && (bool)result ? 1 : 0;
                 return 1;
             }

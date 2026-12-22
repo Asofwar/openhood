@@ -289,7 +289,7 @@ fn without_variants(tables: &mut [(u64, LotPortals)]) {
 #[test]
 #[ignore = "requires the installed game and the Aurora Skies P01 saved world"]
 fn the_fill_reproduces_stored_passages_and_completes_the_installed_worlds() {
-    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
     crate::resources::oh_xml_enable(Some(no_xml));

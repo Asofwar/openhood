@@ -104,6 +104,16 @@ pub(super) struct Beam {
     controls: Controls,
 }
 
+/// How long the row lasts at its own rate, or `None` if only a stop ends it.
+pub(super) fn lifespan(row: &oh_formats::swarm::Sprite) -> Option<f32> {
+    let fade = if row.scalars[3] > 0. {
+        row.scalars[3].recip()
+    } else {
+        0.
+    };
+    (row.short != 0 && row.flags & 1 == 0).then(|| f32::from(row.short) * row.value + fade)
+}
+
 impl Beam {
     pub(super) fn new(
         effect: Arc<ParticleEffect>,

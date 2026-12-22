@@ -5,7 +5,9 @@
 mod read;
 
 use self::read::{Plan, Style};
-use super::{blueprint_candidates, history, is_blueprint, structure::Workspace, READERS};
+use super::{
+    blueprint_candidates, events, funds, history, is_blueprint, structure::Workspace, READERS,
+};
 use crate::{catalog_products::lists, design, object_factory, saved_native_reader};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -355,6 +357,14 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
     if room.sources.is_empty() {
         return Ok(false);
     }
+    let Some(paid) = funds::room(room.items.iter().map(|item| item.key)) else {
+        let point = READERS.lock().ok().and_then(|readers| {
+            let pose = readers.active.as_ref()?.world.world_pose(room.sources[0])?;
+            Some(pose.position)
+        });
+        events::cannot_afford(point.unwrap_or_default());
+        return Ok(false);
+    };
     let mut structure = work.finish()?;
     if let Some(edit) = &structure {
         edit.publish(true)?;
@@ -384,7 +394,14 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
         ensure!(
             super::lot() == Some(lot)
                 && super::user_tools::running()
-                && history::realized(lot, &room.sources, &created, &mut structure, &mut materials),
+                && history::realized(
+                    lot,
+                    &room.sources,
+                    &created,
+                    &mut structure,
+                    &mut materials,
+                    paid
+                ),
             "blueprint lot changed during construction"
         );
         Ok(())
@@ -424,6 +441,41 @@ mod tests {
         assert_eq!(flags, 0x8045);
         assert_eq!(diagonal_flags(flags, plan.objects[0].shifted), flags);
         assert_eq!(diagonal_flags(flags, plan.objects[1].shifted), 0x8041);
+        Ok(())
+    }
+
+    /// A room must cost what its furniture can bring.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with the installed object catalog"]
+    fn every_object_of_an_installed_room_plan_has_a_price() -> Result<()> {
+        use crate::{catalog_products, resources};
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        // Another test in this process may have mounted the packages.
+        resources::oh_xml_enable(Some(no_xml));
+        let index = resources::catalog_index().context("installed packages")?;
+        let mut plans = 0;
+        for product in index.iter_type(oh_formats::types::OBJD).map(|r| r.tgi()) {
+            let Some(key) = lists::blueprint_key(product) else {
+                continue;
+            };
+            let plan = Plan::parse(&resources::read_installed_resource(key)?)?;
+            let mut sum = 0.;
+            for object in &plan.objects {
+                let price = catalog_products::object_price(object.style.product)
+                    .with_context(|| format!("no price for {}", object.style.product))?;
+                ensure!(price.is_finite() && price >= 0., "price {price}");
+                sum += price;
+            }
+            let shown = catalog_products::object_price(product);
+            eprintln!(
+                "{product} asks {shown:?}, {} objects cost {sum}",
+                plan.objects.len()
+            );
+            plans += 1;
+        }
+        ensure!(plans > 0, "no installed room plan");
         Ok(())
     }
 

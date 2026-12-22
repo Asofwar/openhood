@@ -4,16 +4,31 @@
 use super::{apply_pose, events, manager_of_object, user_tools, NativeTransform, Reader, READERS};
 use crate::design::swap::FinishChange;
 use crate::saved_native_reader::lot_terrain::tools::{Stroke, TerrainChange};
-use crate::saved_native_reader::{footprints, lot_state, resume_object_sounds, slot_links};
+use crate::saved_native_reader::{
+    footprints, lot_state, resume_object_sounds, rooms, slot_links, wall_placement,
+};
+use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeParent;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const CAPACITY: usize = 512;
+
+/// Edit types of World event 35. Object scripts ignore `UNDONE` and `REDONE`.
+const PLACED: u64 = 0;
+const DELETED: u64 = 2;
+const UNDONE: u64 = 3;
+const REDONE: u64 = 4;
+const HIDDEN: u64 = 5;
+const UNDO_PLACED: u64 = 7;
+/// World event 42: 0 on a wall, 1 on the ground.
+const MODE: u32 = 42;
 
 #[derive(Default)]
 pub(in crate::saved_native_reader) struct History {
     undo: VecDeque<Command>,
     redo: Vec<Command>,
+    /// Paid by the commands, but not yet a whole unit of money.
+    change: f64,
     // The source lot still holds the original positions. These sets describe
     // the live scene and deliberately survive flushing either command queue.
     pub(in crate::saved_native_reader) relocated: BTreeSet<u64>,
@@ -26,12 +41,21 @@ enum Command {
         objects: Vec<Member>,
         creation: bool,
         blueprint: bool,
+        /// Placed or sold with the hand tool, which tells the scripts.
+        hand: bool,
+        /// Charged by the command and its redo, returned by an undo. It is
+        /// zero when the family could not be charged at that time.
+        paid: f32,
+        /// The deleted objects are in the family inventory, which owns them.
+        stowed: bool,
     },
     Move {
         lot: u64,
         id: u64,
         from: NativeTransform,
         to: NativeTransform,
+        /// The placement mode before and after, for a product that has one.
+        modes: Option<[u32; 2]>,
     },
     Finish(Box<FinishChange>),
     Terrain(Box<TerrainChange>),
@@ -41,6 +65,8 @@ enum Command {
 
 pub(in crate::saved_native_reader) struct Member {
     id: u64,
+    /// The product stands on the ground or hangs on a wall.
+    has_mode: bool,
     suspended: Option<Suspended>,
 }
 
@@ -60,6 +86,17 @@ pub(in crate::saved_native_reader) fn restore_suspended(mut member: Member) {
     member.enter(readers.active.as_mut().unwrap(), &mut Effects::default());
 }
 
+/// Records a room without walls, floors and materials.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn record_realized(
+    lot: u64,
+    sources: &[u64],
+    created: &[u64],
+    paid: f32,
+) -> bool {
+    realized(lot, sources, created, &mut None, &mut None, paid)
+}
+
 struct Suspended {
     attachment: Option<NativeTransform>,
     position_in_index: Option<usize>,
@@ -73,17 +110,27 @@ impl Member {
     fn new(id: u64) -> Self {
         Self {
             id,
+            has_mode: false,
             suspended: None,
         }
     }
 
     fn leave(&mut self, reader: &mut Reader, effects: &mut Effects) {
         let id = self.id;
-        let attachment = super::edit_pose(reader, id)
-            .filter(|pose| pose.parent.is_some() && slot_links::detach(reader, id) == Some(true));
-        if let Some(parent) = attachment.and_then(|pose| pose.parent) {
-            effects.slots.push((id, parent, false));
-        }
+        rooms::changes::close(reader, id);
+        let attachment = if let Some(pose) = effects.lifted.remove(&id) {
+            // The scripts know that it left its slot. A handler can have put
+            // it into another one since.
+            slot_links::detach(reader, id);
+            pose
+        } else {
+            let pose =
+                attached_pose(reader, id).filter(|_| slot_links::detach(reader, id) == Some(true));
+            if let Some(parent) = pose.and_then(|pose| pose.parent) {
+                effects.steps.push(Step::Slot(id, parent, None));
+            }
+            pose
+        };
         let position_in_index = reader.spatial_guids.iter().position(|&guid| guid == id);
         if let Some(index) = position_in_index {
             reader.spatial_guids.remove(index);
@@ -132,9 +179,10 @@ impl Member {
         };
         reader.unmanaged.remove(&id);
         reader.locations.moved(id);
+        rooms::changes::follow(reader, id);
         reader.tool_history.removed.remove(&id);
-        if let Some(parent) = state.attachment.and_then(|pose| pose.parent) {
-            effects.slots.push((id, parent, true));
+        if let Some(pose) = state.attachment {
+            effects.steps.push(Step::Return(id, pose));
         }
         if let Some(index) = state.position_in_index {
             if !reader.spatial_guids.contains(&id) {
@@ -215,6 +263,7 @@ impl Command {
 
     fn discard(self, effects: &mut Effects) {
         match self {
+            Self::Objects { stowed: true, .. } => {}
             Self::Objects { objects, .. } => {
                 effects.retire.extend(
                     objects
@@ -233,14 +282,17 @@ impl Command {
     }
 
     fn apply(&mut self, reader: &mut Reader, redo: bool, effects: &mut Effects) -> bool {
-        let edit = if redo { 4 } else { 3 };
+        let edit = if redo { REDONE } else { UNDONE };
         match self {
             Self::Objects {
                 lot,
                 objects,
                 creation,
+                hand,
+                paid,
                 ..
             } => {
+                let hand = *hand && *lot != reader.global_object_group;
                 let restore = redo == *creation;
                 // Validate the complete group before moving the first member.
                 if (reader.global_object_group != *lot && !reader.lot_ids.contains(lot))
@@ -275,36 +327,72 @@ impl Command {
                     // Removal shifts following indices down. Reverse insertion
                     // recovers their exact order even for adjacent members.
                     for item in objects.iter_mut().rev() {
+                        if hand {
+                            let link = item.suspended.as_ref().and_then(|s| s.attachment?.parent);
+                            let key = product(reader, item.id);
+                            effects.steps.push(Step::Created(item.id, key));
+                            let mode = wall_placement::stored(reader, item.id);
+                            if item.has_mode {
+                                effects.event(MODE, item.id, mode.into());
+                            }
+                            effects.hover(item.id, link);
+                            if item.has_mode && mode != 0 {
+                                effects.event(MODE, item.id, mode.into());
+                            }
+                        }
                         item.enter(reader, effects);
                         if *lot != reader.global_object_group {
-                            effects.events.push((18, item.id, *lot));
-                            effects.events.push((35, item.id, edit));
+                            effects.event(18, item.id, *lot);
+                            if hand {
+                                effects.event(35, item.id, PLACED);
+                            }
+                            effects.event(35, item.id, edit);
                         }
                     }
                 } else {
                     for item in objects {
                         item.leave(reader, effects);
+                        if hand {
+                            effects.event(35, item.id, HIDDEN);
+                        }
                         if *lot != reader.global_object_group {
-                            effects.events.push((35, item.id, edit));
+                            effects.event(35, item.id, edit);
                         }
                     }
                 }
                 if *lot != reader.global_object_group {
                     effects.dirty.push(*lot);
                 }
+                effects.pay(if redo { *paid } else { -*paid });
                 true
             }
-            Self::Move { lot, id, from, to } => {
-                if manager_of_object(reader, *id) != Some(*lot)
-                    || apply_pose(reader, *id, if redo { *to } else { *from }).is_none()
-                {
+            Self::Move {
+                lot,
+                id,
+                from,
+                to,
+                modes,
+            } => {
+                if manager_of_object(reader, *id) != Some(*lot) {
                     return false;
                 }
-                if *lot != reader.global_object_group {
+                let local = *lot != reader.global_object_group;
+                if apply_pose(reader, *id, if redo { *to } else { *from }).is_none() {
+                    // `put_back` tells the scripts that it stays in place.
+                    return false;
+                }
+                effects.lifted.remove(id);
+                let modes = modes.map(|[a, b]| if redo { [a, b] } else { [b, a] });
+                if let Some([_, mode]) = modes {
+                    wall_placement::store(reader, *id, mode);
+                }
+                rooms::changes::follow(reader, *id);
+                if local {
                     let (previous, next) = if redo { (*from, *to) } else { (*to, *from) };
-                    effects.transition(*id, previous, next);
+                    effects.transition(*id, previous, next, true, modes);
                     effects.dirty.push(*lot);
-                    effects.events.push((35, *id, edit));
+                    effects.event(35, *id, UNDO_PLACED);
+                    effects.event(35, *id, edit);
                 }
                 true
             }
@@ -331,11 +419,11 @@ impl Command {
                     }
                 }
                 effects.sounds.extend(pending.sounds);
-                effects.events.extend(pending.events);
-                effects.slots.extend(pending.slots);
+                effects.steps.extend(pending.steps);
                 effects.dirty.extend(pending.dirty);
                 effects.rebuild.extend(pending.rebuild);
                 effects.retire.extend(pending.retire);
+                effects.paid += pending.paid;
                 true
             }
             Self::Terrain(change) => {
@@ -369,6 +457,11 @@ impl History {
         )
     }
 
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn test_counts(&self) -> (u64, u64) {
+        self.counts()
+    }
+
     fn counts(&self) -> (u64, u64) {
         (self.undo.len() as u64, self.redo.len() as u64)
     }
@@ -395,14 +488,30 @@ impl History {
     }
 }
 
+/// What the scripts are told, in the order of the original.
+#[derive(Debug, PartialEq)]
+enum Step {
+    World(u32, u64, u64),
+    /// `None` leaves the slot, `Some(false)` hovers over it, `Some(true)` is placed.
+    Slot(u64, NativeParent, Option<bool>),
+    /// Stands in its slot again. The pickup handler of a broom lets go of the
+    /// stand even when the pickup only announces the returning object.
+    Return(u64, NativeTransform),
+    Created(u64, Tgi),
+}
+
 #[derive(Default)]
 struct Effects {
-    slots: Vec<(u64, NativeParent, bool)>,
+    steps: Vec<Step>,
+    /// Objects that the hand took before the command, with their slot pose.
+    lifted: Lifted,
     rebuild: std::collections::BTreeSet<u64>,
     sounds: Vec<(u64, Vec<(u32, String)>)>,
     retire: Vec<u64>,
-    events: Vec<(u32, u64, u64)>,
     dirty: Vec<u64>,
+    paid: f64,
+    /// Whole units for the scripts, negative when the family pays.
+    funds: i32,
 }
 
 fn active_world(handle: u32) -> bool {
@@ -411,16 +520,90 @@ fn active_world(handle: u32) -> bool {
         .is_ok_and(|r| r.active.as_ref().is_some_and(|a| a.handle == handle))
 }
 
+type Lifted = BTreeMap<u64, Option<NativeTransform>>;
+
+fn attached_pose(reader: &Reader, id: u64) -> Option<NativeTransform> {
+    super::edit_pose(reader, id).filter(|pose| pose.parent.is_some())
+}
+
+/// Puts an object back into the slot of `pose`, unless it is still there.
+fn attach_again(reader: &mut Reader, id: u64, pose: NativeTransform) -> bool {
+    attached_pose(reader, id).is_some_and(|now| now.parent == pose.parent)
+        || slot_links::restore_attachment(reader, id, pose).is_ok_and(|code| code == 0)
+}
+
 impl Effects {
-    fn transition(&mut self, id: u64, from: NativeTransform, to: NativeTransform) {
-        if from.parent == to.parent {
-            return;
+    fn pay(&mut self, amount: f32) {
+        self.paid += f64::from(amount);
+    }
+
+    /// Fractions add up over all commands. The money and the part that stays
+    /// aside together return to what they were, though a step can round by one.
+    fn settle(&mut self, history: &mut History) {
+        history.change += std::mem::take(&mut self.paid);
+        let whole = history.change.round_ties_even();
+        history.change -= whole;
+        self.funds = -(whole as i32);
+    }
+
+    fn event(&mut self, event: u32, id: u64, value: u64) {
+        self.steps.push(Step::World(event, id, value));
+    }
+
+    /// Tells the scripts that what the hand took stays, as no command used it.
+    fn put_back(&mut self, reader: &mut Reader) {
+        for (id, pose) in std::mem::take(&mut self.lifted) {
+            let lot = manager_of_object(reader, id);
+            if !lot.is_some_and(|lot| reader.lot_ids.contains(&lot)) {
+                continue;
+            }
+            if let Some(pose) = pose {
+                let attached = attach_again(reader, id, pose);
+                if let Some(parent) = pose.parent.filter(|_| attached) {
+                    self.steps.push(Step::Slot(id, parent, Some(true)));
+                }
+            }
+            let mode = wall_placement::stored(reader, id);
+            if mode != 0 {
+                self.event(MODE, id, mode.into());
+            }
+            self.event(35, id, UNDO_PLACED);
         }
-        if let Some(link) = from.parent {
-            self.slots.push((id, link, false));
+    }
+
+    /// The hand holds a returning object over its place before it lets go.
+    fn hover(&mut self, id: u64, link: Option<NativeParent>) {
+        if let Some(link) = link {
+            self.steps.push(Step::Slot(id, link, Some(false)));
+        } else {
+            self.event(39, id, 0);
+            self.event(37, id, 0);
         }
-        if let Some(link) = to.parent {
-            self.slots.push((id, link, true));
+    }
+
+    fn transition(
+        &mut self,
+        id: u64,
+        from: NativeTransform,
+        to: NativeTransform,
+        hover: bool,
+        modes: Option<[u32; 2]>,
+    ) {
+        let changed = from.parent != to.parent;
+        if let Some(link) = from.parent.filter(|_| changed) {
+            self.steps.push(Step::Slot(id, link, None));
+        }
+        if hover {
+            if let Some([_, mode]) = modes {
+                self.event(MODE, id, mode.into());
+            }
+            self.hover(id, to.parent);
+            if let Some([_, mode]) = modes.filter(|[before, after]| before != after) {
+                self.event(MODE, id, mode.into());
+            }
+        }
+        if let Some(link) = to.parent.filter(|_| changed) {
+            self.steps.push(Step::Slot(id, link, Some(true)));
         }
     }
 
@@ -429,13 +612,13 @@ impl Effects {
         self.dirty.push(change.lot);
         self.rebuild.insert(change.lot);
         if change.touches(types::LOT_WALL) {
-            self.events.push((47, change.lot, 0));
+            self.event(47, change.lot, 0);
         }
         if change.touches(types::LOT_ROOF) {
-            self.events.push((71, 0, 0));
+            self.event(71, 0, 0);
         }
         if change.touches(types::LDES) || change.touches(types::LOT_ROOF) {
-            self.events.push((68, change.lot, 0));
+            self.event(68, change.lot, 0);
         }
     }
 
@@ -458,17 +641,32 @@ impl Effects {
         for (id, sounds) in self.sounds {
             resume_object_sounds(world, id, sounds);
         }
-        for (id, link, placed) in self.slots {
+        for step in self.steps {
             if !active_world(world) {
                 return;
             }
-            events::slot(id, link, placed.then_some(true));
+            match step {
+                Step::World(event, id, value) => {
+                    events::world(event, id, value);
+                }
+                Step::Slot(id, link, placed) => events::slot(id, link, placed),
+                Step::Return(id, pose) => {
+                    let attached = READERS.lock().is_ok_and(|mut readers| {
+                        let reader = readers.active.as_mut();
+                        reader.is_some_and(|reader| attach_again(reader, id, pose))
+                    });
+                    if let Some(link) = pose.parent.filter(|_| attached) {
+                        events::slot(id, link, Some(true));
+                    }
+                }
+                Step::Created(id, key) => events::pickup(id, events::Pickup::Created, key),
+            }
         }
-        for (event, id, value) in self.events {
+        if self.funds != 0 {
             if !active_world(world) {
                 return;
             }
-            events::world(event, id, value);
+            user_tools::funds::make_change(self.funds);
         }
         for id in self.retire {
             let pending = READERS.lock().is_ok_and(|r| {
@@ -494,7 +692,9 @@ fn update(f: impl FnOnce(&mut Reader, &mut Effects) -> bool) -> bool {
             return false;
         };
         let before = reader.tool_history.visible_counts(reader.play_mode, busy);
-        (reader.handle, before, f(reader, &mut effects))
+        let result = f(reader, &mut effects);
+        effects.settle(&mut reader.tool_history);
+        (reader.handle, before, result)
     };
     effects.publish(world);
     if active_world(world) {
@@ -610,7 +810,7 @@ pub(super) fn flight(
             member.leave(reader, effects);
         }
         if created {
-            effects.events.push((18, owner, lot));
+            effects.event(18, owner, lot);
         }
         let mut commands = vec![Command::Structure(Box::new(change))];
         if let Some(change) = finish.take() {
@@ -621,6 +821,9 @@ pub(super) fn flight(
             objects: vec![member],
             creation: created,
             blueprint: false,
+            hand: false,
+            paid: 0.,
+            stowed: false,
         });
         reader.tool_history.push(Command::Batch(commands), effects);
         true
@@ -646,12 +849,16 @@ pub(super) fn surfaces(
 
 /// Construction resources and material overrides have already been
 /// published. The caller keeps them for rollback until all managers agree.
+///
+/// `paid` is the price of all created objects. Their command keeps it, so an
+/// undo returns exactly that.
 pub(super) fn realized(
     lot: u64,
     sources: &[u64],
     created: &[u64],
     geometry: &mut Option<super::structure::Change>,
     materials: &mut Option<FinishChange>,
+    paid: f32,
 ) -> bool {
     update(|reader, effects| {
         if sources.is_empty()
@@ -673,6 +880,9 @@ pub(super) fn realized(
             objects: originals,
             creation: false,
             blueprint: false,
+            hand: false,
+            paid: 0.,
+            stowed: false,
         }];
         if let Some(change) = geometry.take() {
             effects.structure(&change);
@@ -688,9 +898,14 @@ pub(super) fn realized(
                 objects,
                 creation: true,
                 blueprint: false,
+                hand: false,
+                paid,
+                stowed: false,
             });
+            effects.pay(paid);
             for &id in created {
-                effects.events.push((18, id, lot));
+                rooms::changes::follow(reader, id);
+                effects.event(18, id, lot);
             }
         }
         effects.dirty.push(lot);
@@ -699,8 +914,31 @@ pub(super) fn realized(
     })
 }
 
-pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> bool {
+/// `stowed` tells a move into the family inventory from a sale. `paid` is
+/// asked once the scripts know that the hand took the objects.
+pub(in crate::saved_native_reader) fn delete(
+    lot: u64,
+    ids: Vec<u64>,
+    blueprint: bool,
+    record: bool,
+    paid: impl FnOnce() -> f32,
+    stowed: bool,
+) -> bool {
+    // The original grabs an object even when a click sells it. A return after
+    // that is not a new purchase for the scripts.
+    let sold = !blueprint
+        && READERS.lock().is_ok_and(|readers| {
+            let reader = readers.active.as_ref();
+            reader.is_some_and(|reader| lot != reader.global_object_group)
+        });
+    let lifted = if sold {
+        lift(lot, &ids, events::Pickup::Grabbed, false)
+    } else {
+        Lifted::new()
+    };
+    let paid = paid();
     update(|reader, effects| {
+        effects.lifted = lifted;
         let mut objects = ids
             .into_iter()
             .filter(|&id| manager_of_object(reader, id) == Some(lot))
@@ -710,13 +948,14 @@ pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> 
             return false;
         }
         for object in &mut objects {
+            object.has_mode = sold && wall_placement::has_mode_in(reader, object.id);
             object.leave(reader, effects);
             if lot == reader.global_object_group {
                 continue;
             }
             if !blueprint {
-                effects.events.push((35, object.id, 2));
-                effects.events.push((40, object.id, 0));
+                effects.event(35, object.id, DELETED);
+                effects.event(40, object.id, 0);
             }
         }
         if lot != reader.global_object_group {
@@ -727,7 +966,11 @@ pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> 
             objects,
             creation: false,
             blueprint,
+            hand: !blueprint,
+            paid,
+            stowed,
         };
+        effects.pay(paid);
         if record {
             reader.tool_history.push(command, effects);
         } else {
@@ -737,20 +980,40 @@ pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> 
     })
 }
 
-pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransform, created: bool) {
+pub(in crate::saved_native_reader) fn placed(
+    lot: u64,
+    id: u64,
+    from: NativeTransform,
+    to: NativeTransform,
+    created: bool,
+    mode: Option<u32>,
+    paid: f32,
+) {
     update(|reader, effects| {
         if manager_of_object(reader, id) != Some(lot) {
             return false;
         }
-        if created || from != to {
-            effects.transition(id, from, to);
+        let modes = mode.map(|mode| [wall_placement::stored(reader, id), mode]);
+        if let Some(mode) = mode {
+            wall_placement::store(reader, id, mode);
+        }
+        if created || from != to || modes.is_some_and(|[before, after]| before != after) {
+            rooms::changes::follow(reader, id);
+            effects.pay(paid);
+            effects.transition(id, from, to, false, None);
             let command = if created {
                 Command::Objects {
                     lot,
-                    objects: vec![Member::new(id)],
+                    objects: vec![Member {
+                        has_mode: mode.is_some(),
+                        ..Member::new(id)
+                    }],
                     creation: true,
                     blueprint: lot != reader.global_object_group
                         && reader.play_mode == user_tools::PlayMode::Blueprint,
+                    hand: true,
+                    paid,
+                    stowed: false,
                 }
             } else {
                 let mut stack = vec![id];
@@ -763,7 +1026,13 @@ pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransfo
                         stack.extend(reader.world.children(owner).map(|c| c.guid));
                     }
                 }
-                Command::Move { lot, id, from, to }
+                Command::Move {
+                    lot,
+                    id,
+                    from,
+                    to,
+                    modes,
+                }
             };
             reader.tool_history.push(command, effects);
             if lot != reader.global_object_group {
@@ -771,16 +1040,141 @@ pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransfo
             }
         }
         if lot != reader.global_object_group {
-            effects.events.push((18, id, lot));
-            effects.events.push((35, id, 0));
+            effects.event(18, id, lot);
+            effects.event(35, id, PLACED);
         }
         true
     });
 }
 
+fn product(reader: &Reader, id: u64) -> Tgi {
+    let object = reader.world.handle_for_guid(id);
+    object
+        .and_then(|handle| reader.world.get(handle)?.catalog)
+        .unwrap_or(user_tools::input::EMPTY)
+}
+
+/// Tells the scripts that the hand takes these objects of a lot, while they
+/// are still there, and takes them out of their slots. The slot pose is read
+/// first, because the handler of a broom lets go of its stand.
+fn lift(lot: u64, ids: &[u64], kind: events::Pickup, on_ground: bool) -> Lifted {
+    let objects: Vec<_> = {
+        let Ok(readers) = READERS.lock() else {
+            return Lifted::new();
+        };
+        let Some(reader) = readers.active.as_ref() else {
+            return Lifted::new();
+        };
+        ids.iter()
+            .filter(|&&id| manager_of_object(reader, id) == Some(lot))
+            .map(|&id| (id, product(reader, id), attached_pose(reader, id)))
+            .collect()
+    };
+    let mut lifted = Lifted::new();
+    for (id, key, pose) in objects {
+        events::pickup(id, kind, key);
+        if on_ground {
+            events::world(MODE, id, 0);
+        }
+        if let Some(parent) = pose.and_then(|pose| pose.parent) {
+            if let Ok(mut readers) = READERS.lock() {
+                if let Some(reader) = readers.active.as_mut() {
+                    slot_links::detach(reader, id);
+                }
+            }
+            events::slot(id, parent, None);
+        }
+        lifted.insert(id, pose);
+    }
+    lifted
+}
+
+/// What the next undo or redo takes from its place by hand: the objects that
+/// go away with their placement mode, and the ones that only move.
+#[derive(Default)]
+struct Grabbed {
+    leaving: Vec<(u64, u64, bool)>,
+    moving: Vec<(u64, Tgi, Option<NativeTransform>)>,
+}
+
+fn grabbed(reader: &Reader, redo: bool) -> Grabbed {
+    let history = &reader.tool_history;
+    if redo && !history.can_redo(reader.play_mode) {
+        return Grabbed::default();
+    }
+    let commands: Vec<&Command> = if redo {
+        history.redo.iter().rev().collect()
+    } else {
+        history.undo.iter().rev().collect()
+    };
+    let grouped = reader.play_mode != user_tools::PlayMode::Blueprint
+        && commands.first().is_some_and(|command| command.blueprint());
+    let count = if grouped {
+        commands.iter().take_while(|c| c.blueprint()).count()
+    } else {
+        1
+    };
+    let mut found = Grabbed::default();
+    let here =
+        |lot, id| lot != reader.global_object_group && manager_of_object(reader, id) == Some(lot);
+    for command in commands.into_iter().take(count) {
+        match command {
+            Command::Objects {
+                lot,
+                objects,
+                creation,
+                hand: true,
+                ..
+            } if redo != *creation => {
+                found
+                    .leaving
+                    .extend(
+                        objects
+                            .iter()
+                            .filter(|item| here(*lot, item.id))
+                            .map(|item| {
+                                let on_ground =
+                                    item.has_mode && wall_placement::stored(reader, item.id) != 0;
+                                (*lot, item.id, on_ground)
+                            }),
+                    )
+            }
+            Command::Move { lot, id, .. } if here(*lot, *id) => {
+                let slot = attached_pose(reader, *id);
+                found.moving.push((*id, product(reader, *id), slot));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 pub(crate) fn change_history(redo: bool) {
+    // The scripts take the portals and room marks of an object away when the
+    // hand picks it up. They must hear it while the object is on its lot.
+    let grabbed = READERS
+        .lock()
+        .ok()
+        .and_then(|readers| Some(grabbed(readers.active.as_ref()?, redo)))
+        .unwrap_or_default();
+    let mut lifted = Lifted::new();
+    for (id, key, slot) in grabbed.moving {
+        events::pickup(id, events::Pickup::UndoGrab, key);
+        lifted.insert(id, slot);
+    }
+    for (lot, id, on_ground) in grabbed.leaving {
+        let one = lift(lot, &[id], events::Pickup::UndoGrab, on_ground);
+        if one.is_empty() {
+            continue;
+        }
+        lifted.extend(one);
+        // The handler of a door looks for its room on the lot of the door.
+        events::world(35, id, DELETED);
+    }
     update(|reader, effects| {
+        effects.lifted = lifted;
         if redo && !reader.tool_history.can_redo(reader.play_mode) {
+            effects.put_back(reader);
             return false;
         }
         let mut moved = false;
@@ -823,6 +1217,7 @@ pub(crate) fn change_history(redo: bool) {
                 break;
             }
         }
+        effects.put_back(reader);
         moved
     });
 }
@@ -842,9 +1237,16 @@ mod tests {
         });
         Command::Objects {
             lot: 1,
-            objects: vec![Member { id, suspended }],
+            objects: vec![Member {
+                has_mode: false,
+                id,
+                suspended,
+            }],
             creation: false,
             blueprint: false,
+            hand: false,
+            paid: 0.,
+            stowed: false,
         }
     }
 
@@ -867,6 +1269,7 @@ mod tests {
                 parent: None,
                 ..pose
             },
+            modes: None,
         };
         command.replace_object(4, 77);
         let Command::Move { id, from, to, .. } = command else {
@@ -877,10 +1280,16 @@ mod tests {
         assert_eq!(from, pose);
         assert_eq!(to.parent, None);
         let mut effects = Effects::default();
-        effects.transition(id, from, to);
-        effects.transition(id, to, from);
+        effects.transition(id, from, to, false, None);
+        effects.transition(id, to, from, false, None);
         let parent = pose.parent.unwrap();
-        assert_eq!(effects.slots, vec![(id, parent, false), (id, parent, true)]);
+        assert_eq!(
+            effects.steps,
+            [
+                Step::Slot(id, parent, None),
+                Step::Slot(id, parent, Some(true))
+            ]
+        );
     }
 
     #[test]

@@ -236,6 +236,9 @@ pub(crate) struct Reader {
     look_at: look_at::Queue,
     #[cfg(native_stubs)]
     sounds: oh_audio::ObjectSounds,
+    /// Stands in for `sounds` while the particle scene uses them.
+    #[cfg(native_stubs)]
+    idle_sounds: Option<oh_audio::ObjectSounds>,
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
     /// Samples already refused because the mixer could not decode them.
@@ -853,6 +856,8 @@ impl SavedNativeReader {
                 sounds.set_output_muted(crate::commands::cheats::output_muted());
                 sounds
             },
+            #[cfg(native_stubs)]
+            idle_sounds: None,
             #[cfg(native_stubs)]
             sound_sources: Default::default(),
             #[cfg(native_stubs)]
@@ -4201,9 +4206,17 @@ pub(crate) fn process_sound_completions() {
                 game: crate::game_time::take_particle_seconds().unwrap_or(seconds),
                 real: seconds,
             };
-            reader
-                .particle_scene
-                .advance(clocks, &reader.world, &mut reader.sounds, &lot_at);
+            // The ground query reads the whole reader, so the scene and the
+            // mixer step out of it. A new mixer is costly, so its stand-in stays.
+            let mut scene = std::mem::take(&mut reader.particle_scene);
+            let mut sounds = reader.idle_sounds.take().unwrap_or_default();
+            std::mem::swap(&mut reader.sounds, &mut sounds);
+            let shared: &Reader = reader;
+            let ground = |position| swarm::snow_ground(shared, position);
+            scene.advance_over(clocks, &shared.world, &mut sounds, &lot_at, &ground);
+            std::mem::swap(&mut reader.sounds, &mut sounds);
+            reader.idle_sounds = Some(sounds);
+            reader.particle_scene = scene;
             finished_effects = reader.particle_scene.take_finished();
             swarm::refuse_stalled(reader);
             ambience::update(reader, seconds);
@@ -5729,10 +5742,19 @@ pub(crate) use sacs::release::stop_all_animation;
 /// for a new angle. A record leaves them out, and a loader ignores them.
 pub(crate) const RUNNING_LOCATION: u32 = 0x419;
 
+/// What a Location keeps when it leaves its lot for the world outside.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn clear_lot_place(location: &mut NativeLocation) {
+    location.flags &= !0x3080;
+    location.x = 0.;
+    location.z = 0.;
+    location.level = i32::MAX;
+}
+
 fn unplaced_location(location: NativeLocation) -> bool {
     // The loader may set bit 1. Setting a direction adds bit 4 without
-    // assigning a lot, floor or room.
-    matches!(location.flags & !RUNNING_LOCATION, 0 | 2)
+    // assigning a lot, floor or room. Bit 2 says nothing about the place.
+    matches!(location.flags & !RUNNING_LOCATION, 0 | 2 | 4 | 6)
         && location.x == 0.0
         && location.z == 0.0
         && location.level == i32::MAX
@@ -7887,6 +7909,24 @@ mod light_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_empty_place_does_not_depend_on_flags_that_say_nothing_about_it() {
+        let empty = |flags| {
+            super::unplaced_location(super::NativeLocation {
+                flags,
+                x: 0.0,
+                z: 0.0,
+                level: i32::MAX,
+            })
+        };
+        for flags in [0, 2, 4, 6, 9, 0x10, 0x400, 0x41f] {
+            assert!(empty(flags), "{flags:#x}");
+        }
+        for flags in [0x20, 0x80, 0x1000] {
+            assert!(!empty(flags), "{flags:#x}");
+        }
+    }
+
     #[test]
     fn only_an_object_definition_answers_the_catalog_snow_reason() {
         use super::catalog_snow_block;
