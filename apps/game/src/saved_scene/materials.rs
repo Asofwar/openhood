@@ -135,11 +135,7 @@ impl Source {
         Ok(result)
     }
 
-    pub(super) fn snapshot(
-        &self,
-        saved: &[u64],
-        created: &[CreatedModel],
-    ) -> Result<(Vec<ObjectMaterial>, Vec<ObjectOverlay>, Vec<(u64, f32)>)> {
+    pub(super) fn snapshot(&self, saved: &[u64], created: &[CreatedModel]) -> Result<Snapshot> {
         let mut all;
         let owners = if created.is_empty() {
             saved
@@ -157,6 +153,9 @@ impl Source {
         ))
     }
 }
+
+/// The materials, the overlays and the opacity of half-transparent models.
+type Snapshot = (Vec<ObjectMaterial>, Vec<ObjectOverlay>, Vec<(u64, f32)>);
 
 fn read(visit: VisitObjectMaterialsV1, owners: &[u64]) -> Result<Vec<ObjectMaterial>> {
     let mut rows = Vec::new();
