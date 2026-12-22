@@ -2975,6 +2975,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
+    reader.shape_poses.remove(&guid);
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);

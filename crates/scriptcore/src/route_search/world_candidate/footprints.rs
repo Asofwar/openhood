@@ -136,7 +136,8 @@ impl SavedSearchWorld<'_> {
                 .all(|(_, id)| ignore.contains(id)));
         };
         let point = RoutePoint::at(at, view.point_level(at)?);
-        for id in self.lot_footprints_at(view.id, &point, radius, true, &query_cache(0x100, 0))? {
+        let cache = query_cache(0x100, 0).excepting(ignore);
+        for id in self.lot_footprints_at(view.id, &point, radius, true, &cache)? {
             let hit = self.footprint(id)?;
             match hit.kind()? {
                 1 if !ignore.contains(&hit.owner()?) => return Ok(false),
@@ -301,7 +302,7 @@ impl SavedSearchWorld<'_> {
             level,
             Probe::Convex(polygon),
             false,
-            &PortalCheckCache::default(),
+            &PortalCheckCache::default().excepting([&object]),
         )?;
         for id in ids {
             let hit = self.footprint(key | u64::from(id))?;
@@ -455,7 +456,8 @@ impl SavedSearchWorld<'_> {
         let Some(lot) = self.lot_containing(x, z)? else {
             return Ok(None);
         };
-        self.lot_footprints_at(lot.id, point, radius, filtered, &query_cache(path_type, 0))
+        let cache = query_cache(path_type, 0).excepting([&self.filter.follower]);
+        self.lot_footprints_at(lot.id, point, radius, filtered, &cache)
             .map(Some)
     }
 

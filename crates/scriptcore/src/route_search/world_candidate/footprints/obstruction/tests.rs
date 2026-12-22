@@ -133,6 +133,43 @@ fn a_destination_checks_the_point_and_all_its_exclusions_in_register_order() {
     });
 }
 
+/// A visitor whose own shape could not be registered arrives at her goal, and
+/// another one stands beside it.
+#[test]
+fn a_destination_does_not_ask_where_an_excluded_owner_stands() {
+    let mut lot = Fixture::on_floor(0);
+    let table = lot.outlined_shape(9, &SQUARE);
+    lot.leaf(0, &[(table, u64::MAX)]);
+    check(lot, |world| {
+        let clean = world.portals.clone();
+        let stand = |world: &mut SavedSearchWorld<'_>, owners: &[u64]| {
+            let mut tables = clean.clone();
+            let lot = &mut std::sync::Arc::make_mut(&mut tables)[0].1;
+            let unknown: Vec<_> = owners
+                .iter()
+                .map(|&id| (id, Some(([0.5, 0.5], 0.3))))
+                .collect();
+            lot.geometry.as_mut().unwrap().mark_unknown(&unknown);
+            world.portals = tables;
+        };
+        // Off the corner of a cell, where a bare point touches no cell.
+        let inside = [0.51, 5., 0.52];
+        stand(world, &[900]);
+        assert_eq!(world.destination_object(inside, &[900], 0x100), Ok(101));
+        assert_eq!(world.sim_obstruction(HERE, 900, 0x100), Ok(0));
+        assert_eq!(world.lot_obstruction(HERE, 900, 0x100), Ok(Some(0)));
+        assert!(world.destination_object(inside, &[7], 0x100).is_err());
+        assert!(world.destination_object(HERE, &[7], 0x100).is_err());
+        // A bystander at the goal stays a refusal, and one farther off does not.
+        stand(world, &[900, 901]);
+        assert!(world.destination_object(HERE, &[900], 0x100).is_err());
+        assert_eq!(
+            world.destination_object([1.5, 5., 1.5], &[900], 0x100),
+            Ok(0)
+        );
+    });
+}
+
 #[cfg(native_stubs)]
 #[test]
 fn idle_agents_use_reverse_registration_order_and_only_the_main_ignore_list() {

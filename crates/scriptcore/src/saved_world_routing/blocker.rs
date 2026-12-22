@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use oh_formats::lot_routing::{LotPlacement, ObjectShape};
 
 use super::SavedWorldRouting;
+use crate::route_search::planner::world_blockers::within;
 
 impl SavedWorldRouting {
     // The saved geometry can rule out an obstruction. Proving a hit also
@@ -16,7 +17,14 @@ impl SavedWorldRouting {
         if !segment.iter().flatten().all(|value| value.is_finite()) {
             return false;
         }
-        let [start, _] = segment;
+        let [start, end] = segment;
+        // An owner that left its saved place may stand here on any floor.
+        if self.misplaced().any(|(owner, reach)| {
+            !ignored.contains(&owner)
+                && reach.map_or(true, |reach| within(reach.center, start, end, reach.lot))
+        }) {
+            return false;
+        }
         let mut lots = self
             .lots
             .iter()
@@ -42,10 +50,36 @@ impl SavedWorldRouting {
             .copied()
             .filter(|&index| {
                 !spaces.geometry.owner(index).is_some_and(|owner| {
-                    owner != 0 && (ignored.contains(&owner) || self.owner_removed(owner))
+                    owner != 0
+                        && (ignored.contains(&owner)
+                            || self.owner_removed(owner)
+                            || self.misplaced.contains_key(&owner)
+                            || self.settled.contains_key(&owner))
                 })
             })
             .collect();
+        // The saved tree does not name a shape that has moved into the lot.
+        for &(_, index) in self.outlines.keys().filter(|&&(id, _)| id == lot.id()) {
+            let owner = spaces.geometry.owner(index).unwrap_or_default();
+            if !ignored.contains(&owner)
+                && !self.owner_removed(owner)
+                && level.entries.iter().any(|entry| entry.geometry_id == index)
+            {
+                candidates.insert(index);
+            }
+        }
+        for (owner, settled) in self.settled.iter() {
+            if settled.lot == lot.id()
+                && settled.on_floor(floor)
+                && !ignored.contains(owner)
+                && !self.owner_removed(*owner)
+                && !settled
+                    .shape()
+                    .is_some_and(|s| misses_cached_shape(segment, s))
+            {
+                return false;
+            }
+        }
         // A changed footprint invalidates the saved contours of its owner.
         if candidates.iter().any(|&index| {
             spaces

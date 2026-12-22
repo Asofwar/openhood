@@ -30,7 +30,7 @@ use oh_formats::lot_routing::{
 
 pub(crate) use shape::ShapeInfo;
 #[cfg(native_stubs)]
-pub(crate) use updates::apply_updates;
+pub(crate) use updates::{apply_unknown, apply_updates};
 
 #[derive(Clone, Debug)]
 pub(crate) struct LotGeometry {

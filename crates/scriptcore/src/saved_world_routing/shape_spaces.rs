@@ -17,6 +17,8 @@ pub(super) struct LotShapeSpaces {
     pub(super) levels: Vec<ShapeSpace>,
     // A conflicting floor across the owner's registered shapes has no usable answer.
     placement_levels: HashMap<u64, Option<i32>>,
+    /// Register IDs of each owner's object shapes.
+    owned: HashMap<u64, Vec<u32>>,
     // Each registered shape refers to the live lock on its owning ECS entity.
     pub(super) locks: HashMap<u32, u64>,
 }
@@ -56,7 +58,12 @@ impl LotShapeSpaces {
             .map(|shape| (shape.index, (shape.owner, shape.level_offset)))
             .collect();
         let placement_levels = registered_placement_levels(&levels, &shapes);
+        let mut owned = HashMap::<_, Vec<_>>::new();
+        for shape in geometry.object_shapes() {
+            owned.entry(shape.owner).or_default().push(shape.index);
+        }
         Ok(Self {
+            owned,
             placement_levels,
             geometry,
             levels,
@@ -64,10 +71,20 @@ impl LotShapeSpaces {
         })
     }
 
+    /// Register IDs of the owner's object shapes.
+    pub(super) fn owned(&self, owner: u64) -> &[u32] {
+        self.owned.get(&owner).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn contradicts_placement_level(&self, owner: u64, level: i32) -> bool {
         self.placement_levels
             .get(&owner)
             .is_some_and(|&registered| registered != Some(level))
+    }
+
+    /// The level the owner's saved shapes were registered on.
+    pub(super) fn saved_level(&self, owner: u64) -> Option<i32> {
+        self.placement_levels.get(&owner).copied().flatten()
     }
 
     fn first_owner_shape(&self, owner: u64) -> Option<u32> {
@@ -124,7 +141,10 @@ impl SavedWorldRouting {
         floor: i32,
         words: &[u32],
     ) -> Option<Vec<&[[f32; 2]]>> {
-        if self.stale_shapes.contains(&owner) || self.owner_removed(owner) {
+        if self.stale_shapes.contains(&owner)
+            || self.owner_removed(owner)
+            || self.settled.contains_key(&owner)
+        {
             return None;
         }
         let spaces = self.shape_spaces.get(&lot)?;

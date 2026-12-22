@@ -71,7 +71,8 @@ impl SearchCache {
 
     /// The lot tables with the routing's shape edits applied. The edits
     /// only change with [`SavedWorldRouting::shape_revisions`], so searches
-    /// share one copy until a revision or this cache changes.
+    /// share one copy until a revision or this cache changes. Where an owner
+    /// without a registered shape may be is laid over that copy.
     pub(crate) fn edited_portals(
         &self,
         routing: &crate::saved_world_routing::SavedWorldRouting,
@@ -82,17 +83,30 @@ impl SearchCache {
             .edited
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(edited) = edited.as_ref().filter(|e| e.revisions == revisions) {
-            crate::native_profile::tally("cache.edited.hit");
-            return Some(Arc::clone(&edited.portals));
+        let current = match edited.take().filter(|e| e.revisions == revisions) {
+            Some(current) => {
+                crate::native_profile::tally("cache.edited.hit");
+                current
+            }
+            None => {
+                crate::native_profile::tally("cache.edited.miss");
+                let mut portals = Arc::clone(&data.portals);
+                super::geometry::apply_updates(&mut portals, routing);
+                EditedPortals {
+                    revisions,
+                    portals,
+                    overlaid: None,
+                }
+            }
+        };
+        let current = edited.insert(current);
+        let reach = routing.reach_revision();
+        if let Some((_, portals)) = current.overlaid.as_ref().filter(|(at, _)| *at == reach) {
+            return Some(Arc::clone(portals));
         }
-        crate::native_profile::tally("cache.edited.miss");
-        let mut portals = Arc::clone(&data.portals);
-        super::geometry::apply_updates(&mut portals, routing);
-        *edited = Some(EditedPortals {
-            revisions,
-            portals: Arc::clone(&portals),
-        });
+        let mut portals = Arc::clone(&current.portals);
+        super::geometry::apply_unknown(&mut portals, routing);
+        current.overlaid = Some((reach, Arc::clone(&portals)));
         Some(portals)
     }
 
@@ -223,17 +237,21 @@ impl std::fmt::Display for LocationFailure {
 struct SavedLots {
     lots: Arc<[LotView]>,
     cells: Arc<OnceLock<super::height::LotCells>>,
-    portals: Arc<[(u64, LotPortals)]>,
+    portals: PortalTables,
     grids: Arc<[LotGrids]>,
     /// `portals` with the routing's shape edits, for those revisions.
     #[cfg(native_stubs)]
     edited: std::sync::Mutex<Option<EditedPortals>>,
 }
 
+type PortalTables = Arc<[(u64, LotPortals)]>;
+
 #[cfg(native_stubs)]
 struct EditedPortals {
-    revisions: [u64; 3],
-    portals: Arc<[(u64, LotPortals)]>,
+    revisions: [u64; 4],
+    portals: PortalTables,
+    /// `portals` with the places of misplaced owners, at that revision.
+    overlaid: Option<(u64, PortalTables)>,
 }
 
 /// The routing job's private, sorted copy of the route's lists.
@@ -915,6 +933,63 @@ pub(super) mod tests {
             &edited,
             &cache.edited_portals(&routing).unwrap()
         ));
+    }
+
+    /// A visitor without a registered shape walks across a lot.
+    #[cfg(native_stubs)]
+    #[test]
+    fn the_place_of_an_unregistered_visitor_follows_it_through_the_lot_tables() {
+        use crate::route_search::{
+            geometry::tests::{at, changes::object_lot, Fixture},
+            planner::{portal_state::PortalCheckCache, quadtree::CellWorld},
+        };
+        use crate::saved_world_routing::Reach;
+        let mut lot = Fixture::default().lot();
+        lot.geometry = Some(object_lot());
+        let cache = SearchCache(OnceLock::from(Some(SavedLots {
+            portals: vec![(0x77, lot)].into(),
+            ..SavedLots::empty()
+        })));
+        let mut routing =
+            crate::saved_world_routing::SavedWorldRouting::shoreline_fixture().unwrap();
+        let mut step = |x: f32| {
+            let tables = cache.edited_portals(&routing).unwrap();
+            let placement = tables[0].1.geometry.as_ref().unwrap().placement;
+            let [x, _, z] = placement.local_to_world([x, 0., 3.25]);
+            let reach = Reach {
+                center: [x, z],
+                lot: 0.4,
+                world: 0.4,
+            };
+            routing.suspend_shapes(17, Some(reach));
+            let base = cache.0.get().unwrap().as_ref().unwrap();
+            let kept = base
+                .edited
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|e| Arc::clone(&e.portals));
+            let tables = cache.edited_portals(&routing).unwrap();
+            let again = cache.edited_portals(&routing).unwrap();
+            assert!(Arc::ptr_eq(&tables, &again));
+            let now = base
+                .edited
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|e| Arc::clone(&e.portals));
+            let same = Arc::ptr_eq(&kept.unwrap(), &now.unwrap());
+            let geometry = tables[0].1.geometry.as_ref().unwrap();
+            let known = [0.5, 3.25].map(|x| {
+                let point = at(x, 3.25);
+                geometry.cell(point, &PortalCheckCache::default()).is_ok()
+            });
+            (known, same)
+        };
+        assert_eq!(step(0.5).0, [false, true], "at the entrance");
+        // The edited tables below it are not built again.
+        assert_eq!(step(3.25), ([true, false], true));
+        assert_eq!(step(0.5), ([false, true], true));
     }
 
     #[cfg(native_stubs)]

@@ -152,6 +152,7 @@ fn slot_checks_see_the_rebuilt_contour_through_both_the_shape_and_its_proxy() {
     changed.update(
         &Default::default(),
         &Default::default(),
+        &Default::default(),
         &[(2, vec![square.clone()])].into(),
     );
     lot.geometry = Some(changed);
@@ -170,7 +171,12 @@ fn slot_checks_see_the_rebuilt_contour_through_both_the_shape_and_its_proxy() {
     );
 
     let mut stale = object_lot();
-    stale.update(&Default::default(), &[102].into(), &Default::default());
+    stale.update(
+        &Default::default(),
+        &[102].into(),
+        &Default::default(),
+        &Default::default(),
+    );
     let mut lot = Fixture::default().lot();
     lot.geometry = Some(stale);
     world.portals = vec![(0x77, lot)].into();
@@ -185,7 +191,12 @@ fn removing_an_owner_also_removes_proxies_without_changing_the_saved_tree() {
     let lot = object_lot();
     let mut changed = lot.clone();
     let cache = PortalCheckCache::default();
-    changed.update(&[102].into(), &Default::default(), &Default::default());
+    changed.update(
+        &[102].into(),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+    );
     let point = at(0.04, 0.04);
     assert_eq!(lot.cell(point, &cache).unwrap().unwrap().class, 8);
     assert_eq!(changed.cell(point, &cache).unwrap().unwrap().class, 0);
@@ -203,6 +214,7 @@ fn replaced_groups_rebuild_proxy_masks_and_keep_cloned_lots_independent() {
     assert_eq!(lot.cell(point, &cache).unwrap().unwrap().class, 8);
     let polygon = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
     updated.update(
+        &Default::default(),
         &Default::default(),
         &Default::default(),
         &[(2, vec![polygon.clone()])].into(),
@@ -228,7 +240,12 @@ fn replaced_groups_rebuild_proxy_masks_and_keep_cloned_lots_independent() {
 fn unavailable_outline_and_empty_outline_have_different_meanings() {
     let lot = object_lot();
     let mut stale = lot.clone();
-    stale.update(&Default::default(), &[102].into(), &Default::default());
+    stale.update(
+        &Default::default(),
+        &[102].into(),
+        &Default::default(),
+        &Default::default(),
+    );
     assert_eq!(
         stale.cell(at(1.0, 1.0), &PortalCheckCache::default()),
         Err(Unsupported)
@@ -236,6 +253,7 @@ fn unavailable_outline_and_empty_outline_have_different_meanings() {
     assert_eq!(stale.footprint(102, -1), Err(Unsupported));
     let mut empty = lot.clone();
     empty.update(
+        &Default::default(),
         &Default::default(),
         &Default::default(),
         &[(2, vec![])].into(),
@@ -259,6 +277,7 @@ fn an_unbuildable_outline_only_invalidates_its_own_owner() {
     updated.update(
         &Default::default(),
         &Default::default(),
+        &Default::default(),
         &[(1, vec![polygon.clone()]), (2, vec![polygon.clone()])].into(),
     );
     assert_eq!(
@@ -266,4 +285,118 @@ fn an_unbuildable_outline_only_invalidates_its_own_owner() {
         [polygon]
     );
     assert_eq!(updated.footprint(101, -1), Err(Unsupported));
+}
+
+/// An object that stands on the lot without a readable outline.
+#[test]
+fn an_unknown_owner_refuses_the_cells_it_may_touch() {
+    let base = object_lot();
+    let mut cache = PortalCheckCache::new(Some(PlanParams::default()));
+    let far = at(0.75, 0.75);
+    let near = at(3.0, 3.0);
+    let known = base.cell(far, &cache).unwrap();
+    let mut lot = base.clone();
+    lot.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)))]);
+    assert_eq!(lot.cell(near, &cache), Err(Unsupported));
+    #[cfg(native_stubs)]
+    {
+        assert_eq!(lot.unreadable_owner(near, &cache), Some(900));
+        assert_eq!(lot.unreadable_owner(far, &cache), None);
+    }
+    assert_eq!(
+        lot.cell(far, &cache).unwrap().map(|c| (c.class, c.cost)),
+        known.map(|c| (c.class, c.cost))
+    );
+    // A query that ignores the object, or is made by it, still answers.
+    cache.ignored.push(900);
+    assert!(lot.cell(near, &cache).is_ok());
+    let own = PortalCheckCache::new(Some(PlanParams {
+        router: 900,
+        ..PlanParams::default()
+    }));
+    let cell = lot.cell(near, &own).unwrap().unwrap();
+    // The pass that lists the obstacles starts inside the circle as well.
+    let listed = base.obstacles(base.cell(near, &own).unwrap().unwrap(), &own);
+    assert!(listed.is_ok());
+    assert_eq!(lot.obstacles(cell, &own), listed);
+    assert_eq!(lot.obstacles(cell, &cache), listed);
+    // Off the lot nothing changes; without a reach the whole lot is unknown.
+    let mut outside = base.clone();
+    outside.mark_unknown(&[(900, Some(([90.0, 90.0], 1.0)))]);
+    assert_eq!(outside, base);
+    cache.ignored.clear();
+    let mut anywhere = base;
+    anywhere.mark_unknown(&[(900, None)]);
+    assert_eq!(anywhere.cell(far, &cache), Err(Unsupported));
+    assert_eq!(anywhere.cell(near, &cache), Err(Unsupported));
+}
+
+/// It left the cells of its shape, but the shape itself is still unknown.
+#[test]
+fn an_unplaced_owner_only_refuses_where_it_may_be_now() {
+    let mut lot = object_lot();
+    lot.update(
+        &Default::default(),
+        &[102].into(),
+        &[102].into(),
+        &Default::default(),
+    );
+    lot.mark_unknown(&[(102, Some(([3.25, 3.25], 0.5)))]);
+    let cache = PortalCheckCache::default();
+    assert_eq!(lot.cell(at(0.04, 0.04), &cache).unwrap().unwrap().class, 0);
+    assert_eq!(lot.cell(at(3.0, 3.0), &cache), Err(Unsupported));
+    assert_eq!(lot.footprint(102, -1), Err(Unsupported));
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn an_owner_on_another_level_leaves_its_old_floor() {
+    let mut lot = object_lot();
+    let mut upper = crate::route_search::geometry::Level::clone(&lot.levels[0]);
+    upper.floor = 0;
+    upper.entries.clear();
+    upper.nodes.clear();
+    upper.masks.clear();
+    lot.levels.push(std::sync::Arc::new(upper));
+    let polygon = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
+    lot.update(
+        &[102].into(),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+    );
+    let (mut geometry, _) = lot.register.extract(2).unwrap();
+    geometry.shapes_mut()[0].groups[0] =
+        oh_formats::lot_routing::ShapeGroup::new(vec![polygon.clone()]);
+    let entry = |geometry_id| {
+        (
+            0,
+            oh_formats::lot_routing::LevelGeometryRef {
+                geometry_id,
+                metadata: 0,
+            },
+        )
+    };
+    let settled = crate::saved_world_routing::Settled {
+        lot: 0x77,
+        level: 0,
+        geometry,
+        entries: vec![entry(1)],
+    };
+    lot.settle([&settled].into_iter());
+    let cache = PortalCheckCache::default();
+    let on = |level| super::NodePoint {
+        x: 1.02,
+        z: 1.02,
+        level,
+    };
+    assert_eq!(lot.cell(on(-1), &cache).unwrap().unwrap().class, 0);
+    assert!(lot.footprint(102, -1).unwrap().is_none());
+    let above = lot.cell(on(0), &cache).unwrap().unwrap();
+    assert_eq!(above.class, 8);
+    assert_eq!(lot.obstacles(above, &cache).unwrap(), [(1, 102, 73)]);
+    assert_eq!(
+        lot.footprint(102, 0).unwrap().unwrap().groups[0].contours,
+        [polygon]
+    );
 }

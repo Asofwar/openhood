@@ -27,18 +27,7 @@ fn homogeneous(mask: u64) -> u32 {
 }
 
 pub(super) fn group(contours: Vec<Vec<[f32; 2]>>) -> ShapeGroup {
-    let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    for &[x, z] in contours.iter().flatten() {
-        bounds[0] = bounds[0].min(x);
-        bounds[1] = bounds[1].min(z);
-        bounds[2] = bounds[2].max(x);
-        bounds[3] = bounds[3].max(z);
-    }
-    ShapeGroup {
-        contours,
-        bounds,
-        cached: true,
-    }
+    ShapeGroup::new(contours)
 }
 
 struct Insert<'a> {

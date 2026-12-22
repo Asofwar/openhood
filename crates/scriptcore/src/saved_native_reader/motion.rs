@@ -106,6 +106,7 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>)
             if let Some(routing) = reader.routing.as_mut() {
                 routing.mark_shapes_stale(guid);
             }
+            carry_shapes(reader, guid);
         }
     }
 }
@@ -132,52 +133,172 @@ impl ShapePose {
     }
 }
 
+/// World poses of the object and everything attached to it whose footprint
+/// takes part in routing, for [`register_again`].
+#[cfg(native_stubs)]
+pub(super) fn shape_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPose)> {
+    let Some(routing) = reader.routing.as_ref() else {
+        return Vec::new();
+    };
+    subtree_insertions(reader, guid)
+        .into_iter()
+        .filter(|&(id, _)| routing.has_owner(id) || routing.owner_removed(id))
+        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?)))
+        .collect()
+}
+
+/// Remembers where the shapes of the object and of everything attached to it
+/// were built, before a move that leaves them there. A later carry projects
+/// them from that pose.
+#[cfg(native_stubs)]
+pub(super) fn remember_shape_poses(reader: &mut Reader, guid: u64) {
+    let Some(routing) = reader.routing.as_ref() else {
+        return;
+    };
+    for (id, _) in subtree_insertions(reader, guid) {
+        if !reader.shape_poses.contains_key(&id)
+            && (routing.has_lot_shape(id) || routing.blockers.exterior_info(id).is_some())
+        {
+            if let Some(pose) = reader.world.world_pose(id) {
+                reader.shape_poses.insert(id, ShapePose::at(pose));
+            }
+        }
+    }
+}
+
+/// A new or lost parent makes the original register the footprint of the
+/// object and of everything attached to it again.
+#[cfg(native_stubs)]
+pub(super) fn register_again(reader: &mut Reader, bases: Vec<(u64, NativeWorldPose)>) {
+    for (id, before) in bases {
+        reader
+            .shape_poses
+            .entry(id)
+            .or_insert(ShapePose::at(before));
+        carry_shapes(reader, id);
+    }
+}
+
 /// Moves the owner's registered shapes to its current pose. A hidden
 /// footprint keeps its registered pose; showing it again projects its base
 /// outline once to where the object stands.
 #[cfg(native_stubs)]
 pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
-    let Some(routing) = reader.routing.as_mut().filter(|r| !r.owner_removed(guid)) else {
-        return;
-    };
-    let Some(poses) = reader.shape_poses.get_mut(&guid) else {
+    place_shapes(reader, guid, false);
+}
+
+/// Registers the shapes of a shown footprint at the object's current pose.
+/// On a Sim or a vehicle the original registers none, and outside every lot
+/// only when asked for a world footprint (`anywhere`).
+#[cfg(native_stubs)]
+pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
+    let on_carrier = super::footprints::on_carrier(reader, guid);
+    let Some(routing) = reader
+        .routing
+        .as_mut()
+        .filter(|r| !r.owner_removed(guid) || r.waits_for_place(guid))
+    else {
         return;
     };
     let after = reader.world.world_pose(guid);
-    if after == Some(poses.registered) {
-        return;
-    }
-    let before = poses.registered;
-    let level = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle)?.location)
-        .map(|location| location.level);
-    // The footprint is registered where the object stands. Without a cached
+    // The footprint is registered where the object stands. A cached placement
+    // names both lot and level. For an attached object it is the one of its
+    // topmost parent, while the object's own Location may still have no level
+    // from the time it spent outside every lot. Without a cached
     // placement (as after detaching an object the global manager holds) the
     // lot under its position decides, by the rule route placement uses; lot 0
     // is outside every lot.
-    let lot = reader
-        .locations
+    let global = reader.global_object_group;
+    let (lot, level) = match reader.locations.get(&guid) {
+        Some(placed) => (Some(placed.lot), Some(placed.level)),
+        None => {
+            let position = after.map(|pose| pose.position);
+            let group = position.and_then(|position| {
+                manager_for_position(global, &reader.lot_ids, Some(&*routing), 0, position)
+            });
+            let own = reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|handle| reader.world.get(handle)?.location);
+            let level = match (own, group, position) {
+                (Some(own), Some(lot), Some(position))
+                    if own.level == i32::MAX && lot != global =>
+                {
+                    location_at(own, lot, global, position, false).map(|(found, _)| found.level)
+                }
+                _ => own.map(|own| own.level),
+            };
+            (group.map(|id| if id == global { 0 } else { id }), level)
+        }
+    };
+    let exterior = routing.blockers.exterior_info(guid);
+    if on_carrier || (lot == Some(0) && !anywhere && exterior.is_none()) {
+        routing.wait_for_place(guid);
+        return;
+    }
+    let waited = routing.waits_for_place(guid);
+    if waited {
+        routing.set_footprint_registration(guid, true);
+    }
+    let footprint = match reader.footprints.get(&guid) {
+        Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
+        _ => None,
+    };
+    if exterior.is_none() && !routing.has_lot_shape(guid) {
+        if waited {
+            routing.forget_shapeless(guid);
+            // Building a lot shape for it is not supported, so the object
+            // is no obstacle there. A world footprint ended on the carrier.
+            if footprint.is_some_and(|state| state.routing_areas(false).next().is_some()) {
+                let before = reader.shape_poses.get(&guid).map(|p| p.registered);
+                trace_carry_refused(guid, "no_shape", before, after, lot, level);
+            }
+        }
+        return;
+    }
+    let copies = reader
+        .components
         .get(&guid)
-        .map(|placed| placed.lot)
-        .or_else(|| {
-            let global = reader.global_object_group;
-            let group =
-                manager_for_position(global, &reader.lot_ids, Some(&*routing), 0, after?.position)?;
-            Some(if group == global { 0 } else { group })
-        });
-    let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
-        let state = match reader.footprints.get(&guid) {
-            Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
-            _ => None,
-        };
-        let copies = reader
+        .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+        .unwrap_or_default();
+    // The original registers a footprint without a level on level 0.
+    let level = level.map(|level| if level == i32::MAX { 0 } else { level });
+    let changed_space = exterior.is_none()
+        && matches!((lot, level), (Some(lot), Some(level))
+            if lot != 0 && !routing.registered_at(guid, lot, level));
+    let was_stale = routing.stale_shapes().contains(&guid);
+    let Some(poses) = reader.shape_poses.get_mut(&guid) else {
+        if was_stale {
+            let reach =
+                after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
+            routing.suspend_shapes(guid, reach);
+        }
+        return;
+    };
+    if was_stale && !routing.is_uncarried(guid) {
+        // Changed flags could not be read at an earlier pose; try them here.
+        // A plant's outline also depends on its group, which they do not name.
+        let plant = reader
             .components
             .get(&guid)
-            .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
-            .unwrap_or_default();
-        match (state, after) {
+            .is_some_and(|c| c.tree.is_some());
+        if let (Some(state), false, None) = (footprint, plant, exterior) {
+            let context = super::footprints::ShapeContext {
+                routing: Some(&mut *routing),
+                pose: after,
+                shape_pose: Some(&mut *poses),
+                created: reader.dynamic.contains_key(&guid),
+                exterior: None,
+                copies: &[],
+            };
+            super::footprints::mark_shapes(guid, state, context);
+        }
+    } else if after == Some(poses.registered) && !routing.is_uncarried(guid) && !changed_space {
+        return;
+    }
+    let before = poses.registered;
+    let carried = if let Some(exterior) = exterior {
+        match (footprint, after) {
             (Some(state), Some(pose)) => super::footprints::register_moved_exterior(
                 routing, guid, exterior, state, pose, copies,
             )
@@ -205,11 +326,96 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
             reader.footprint_lag.remove(&guid);
         }
         (_, carried) => {
-            if let Err(cause) = carried {
-                trace_carry_refused(guid, cause, before, after, lot, level);
+            // Later moves only take the refusal along.
+            if let (Err(cause), false) = (carried, was_stale) {
+                trace_carry_refused(guid, cause, Some(before), after, lot, level);
             }
-            routing.mark_shapes_stale(guid);
+            let base = (exterior.is_none() && (!was_stale || routing.is_uncarried(guid)))
+                .then_some(poses.base);
+            let reach =
+                after.and_then(|after| shape_reach(routing, guid, base, footprint, copies, after));
+            routing.suspend_shapes(guid, reach);
         }
+    }
+}
+
+/// Circles around the object at `after` that hold its footprint, however it
+/// is turned or tilted: from the outline built at `base`, or from all areas
+/// of its footprint, whichever of them are enabled.
+#[cfg(native_stubs)]
+fn shape_reach(
+    routing: &crate::saved_world_routing::SavedWorldRouting,
+    guid: u64,
+    base: Option<NativeWorldPose>,
+    footprint: Option<&crate::footprints::FootprintState>,
+    copies: &[super::footprints::PlantFrame],
+    after: NativeWorldPose,
+) -> Option<crate::saved_world_routing::Reach> {
+    let farthest = |most: f32, [u, v]: [f32; 2]| most.max(u.hypot(v));
+    let based = base.and_then(|base| {
+        let local = footprint_point(base)?;
+        let points = routing.base_points(guid)?;
+        Some(points.into_iter().map(local).fold(0.0, farthest))
+    });
+    let radius = match (based, footprint) {
+        (Some(radius), _) => radius,
+        (None, Some(state)) => state
+            .area_points()
+            .flat_map(|points| super::footprints::with_frames(copies, points))
+            .flat_map(std::borrow::Cow::into_owned)
+            .fold(0.0, farthest),
+        (None, None) => return None,
+    };
+    let padding = routing.largest_padding(guid)?;
+    let [x, _, z] = after.position;
+    // A lot widens a shape by whole squares, so by a diagonal at most.
+    let lot = radius + padding * std::f32::consts::SQRT_2;
+    let world = radius + crate::route_search::planner::world_blockers::widest_contour(padding);
+    (x.is_finite() && z.is_finite() && world.is_finite()).then_some(
+        crate::saved_world_routing::Reach {
+            center: [x, z],
+            lot,
+            world,
+        },
+    )
+}
+
+/// Tries again to register an owner whose last carry was refused.
+#[cfg(native_stubs)]
+pub(super) fn recarry(guid: u64) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_mut() {
+        carry_stale(reader, [guid]);
+    }
+}
+
+/// Moves that leave registered shapes behind still have to move the refusal
+/// of an owner whose shapes are not registered.
+#[cfg(native_stubs)]
+pub(super) fn carry_stale(reader: &mut Reader, owners: impl IntoIterator<Item = u64>) {
+    for id in owners {
+        if reader
+            .routing
+            .as_ref()
+            .is_some_and(|r| r.stale_shapes().contains(&id))
+        {
+            carry_shapes(reader, id);
+        }
+    }
+}
+
+/// [`carry_stale`] for the object and everything attached to it.
+#[cfg(native_stubs)]
+pub(super) fn carry_stale_subtree(reader: &mut Reader, guid: u64) {
+    if reader
+        .routing
+        .as_ref()
+        .is_some_and(|r| !r.stale_shapes().is_empty())
+    {
+        let owners = subtree_insertions(reader, guid);
+        carry_stale(reader, owners.into_iter().map(|(id, _)| id));
     }
 }
 
@@ -218,7 +424,7 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
 fn trace_carry_refused(
     guid: u64,
     cause: &str,
-    before: NativeWorldPose,
+    before: Option<NativeWorldPose>,
     after: Option<NativeWorldPose>,
     lot: Option<u64>,
     level: Option<i32>,
@@ -235,7 +441,7 @@ fn trace_carry_refused(
 pub(super) fn carry_refused_line(
     guid: u64,
     cause: &str,
-    before: NativeWorldPose,
+    before: Option<NativeWorldPose>,
     after: Option<NativeWorldPose>,
     lot: Option<u64>,
     level: Option<i32>,
@@ -249,7 +455,7 @@ pub(super) fn carry_refused_line(
     };
     format!(
         "ROUTE_NOTE stage=carry carry_refused={guid:016X} cause={cause} before={} after={} lot={} level={}",
-        pose(Some(before)),
+        pose(before),
         pose(after),
         lot.map_or("none".to_owned(), |lot| format!("{lot:016X}")),
         level.map_or("none".to_owned(), |level| level.to_string()),
@@ -359,6 +565,18 @@ fn rigid_step(
     before: NativeWorldPose,
     after: NativeWorldPose,
 ) -> Option<impl Fn([f32; 2]) -> [f32; 2]> {
+    let local = footprint_point(before)?;
+    Some(move |point: [f32; 2]| {
+        let [u, v] = local(point);
+        let [x, _, z] = after.transform_point([u, 0., v]);
+        [x, z]
+    })
+}
+
+/// Maps a world XZ point of a footprint at `before` back to the point
+/// (x, 0, z) of the object it was projected from.
+#[cfg(native_stubs)]
+fn footprint_point(before: NativeWorldPose) -> Option<impl Fn([f32; 2]) -> [f32; 2]> {
     let [a, _, b] = before.x_axis();
     let [c, _, d] = before.z_axis();
     let determinant = a * d - b * c;
@@ -376,8 +594,7 @@ fn rigid_step(
         // Solve dx = a*u + c*v, dz = b*u + d*v for the local (u, v).
         let u = (d * dx - c * dz) / determinant;
         let v = (a * dz - b * dx) / determinant;
-        let [x, _, z] = after.transform_point([u, 0., v]);
-        [x, z]
+        [u, v]
     })
 }
 

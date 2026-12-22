@@ -285,7 +285,7 @@ fn selects_mask_bits_in_x_fastest_order_in_both_halves() {
     }
 }
 
-fn at(x: f32, z: f32) -> NodePoint {
+pub(crate) fn at(x: f32, z: f32) -> NodePoint {
     NodePoint { x, z, level: -1 }
 }
 

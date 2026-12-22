@@ -352,7 +352,7 @@ pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::saved_native_reader::{NativeObjects, SavedNativeReader, READERS, TEST_WORLD};
     use oh_dbpf::{Package, PackageWriter, Tgi};
@@ -394,7 +394,7 @@ mod tests {
         table_with_flags(0x0080_0000)
     }
 
-    fn table_with_flags(flags: u32) -> Vec<u8> {
+    pub(in crate::saved_native_reader) fn table_with_flags(flags: u32) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
         chunk.extend(
             [4u32, 1, 1, 0, 1, 0, 9, 2]

@@ -12,6 +12,32 @@ fn expand_bounds([x, z, right, bottom]: Bounds, by: f32) -> Bounds {
     [x - by, z - by, right + by, bottom + by]
 }
 
+/// How far a contour registered with `padding` may lie outside the shape's
+/// own outline: with both margins, times the longest corner offset of
+/// [`contour::expand`].
+#[cfg(native_stubs)]
+pub(crate) fn widest_contour(padding: f32) -> f32 {
+    const CORNER: f32 = 6.4;
+    (padding + LOT_MARGIN + BOAT_MARGIN) * CORNER
+}
+
+/// The largest padding of the shape and its references.
+#[cfg(native_stubs)]
+pub(crate) fn largest_padding(geometry: &Geometry, index: u32) -> Option<f32> {
+    let shape = geometry.shape(index)?;
+    let mut padding = shape.clearance.abs();
+    for &id in geometry.proxies(index)? {
+        if id == 0 {
+            continue;
+        }
+        let GeometryData::Proxy { padding: by, .. } = geometry.record(id)?.data else {
+            return None;
+        };
+        padding = padding.max(by.abs());
+    }
+    padding.is_finite().then_some(padding)
+}
+
 fn protrudes(bounds: Bounds, dimensions: [u32; 2]) -> bool {
     let [x, z, right, bottom] = bounds;
     x != right

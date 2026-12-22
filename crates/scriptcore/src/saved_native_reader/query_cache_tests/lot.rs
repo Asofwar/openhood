@@ -150,6 +150,118 @@ fn destroying_an_owner_with_footprint_shapes_removes_them() -> anyhow::Result<()
 /// (30, 0, 40.5) on lot 5. The saved shape covers lot X/Z 0.2..1.2 and
 /// 0.3..1.3; the lot origin is at world (30, 40) without rotation.
 fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
+    mount_shape_owner_with(0, None)
+}
+
+/// The owner's shape and placement are on `level`; `others` stand beside it
+/// on the same level.
+/// Loads a footprint for the owner whose areas have these flags and floor
+/// offsets. Area `n` is named `n + 1`; the first one makes the saved shape.
+fn load_areas(areas: &[(u32, i8)]) -> anyhow::Result<()> {
+    use crate::footprints::{FootprintState, SavedFootprint};
+    use oh_formats::footprint::{Area, Footprint};
+
+    let resource = Footprint {
+        version: 6,
+        areas: (0_u8..)
+            .zip(areas)
+            .map(|(n, &(flags, level_offset))| {
+                let [x, far] = [0.2, 1.2].map(|x| x + f32::from(n) * 1.5);
+                Area {
+                    name: u32::from(n) + 1,
+                    priority: 0,
+                    flags,
+                    points: vec![[x, -0.2], [far, -0.2], [far, 0.8], [x, 0.8]],
+                    intersection: 0,
+                    surface_type: 0,
+                    extra_mask: None,
+                    surface_attributes: 0,
+                    level_offset,
+                    height: None,
+                    bounds: [x, -0.2, far, 0.8],
+                }
+            })
+            .collect(),
+        slots: Vec::new(),
+    };
+    let saved = SavedFootprint {
+        registered: true,
+        angle: None,
+        resources: [None; 2],
+        states: [areas.iter().map(|area| area.0).collect(), Vec::new()],
+    };
+    let state = FootprintState::new(saved, [Some(&resource), None]).context("footprint state")?;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader
+        .footprints
+        .insert(17, footprints::ObjectFootprint::Loaded(state));
+    Ok(())
+}
+
+/// The saved flags of a chair at a table enable an area that its saved shape
+/// lacks. The shape it does have still tells where the areas are.
+#[test]
+fn a_saved_shape_without_one_of_the_enabled_areas_can_be_rebuilt() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    load_areas(&[(0x7, 0), (0x7, 0), (0x2, 0)])?;
+    footprints::enable(17, 2, false);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    footprints::enable(17, 1, false);
+    assert!(shape_outline().is_empty());
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    // A shape that none of the areas makes says nothing about them.
+    footprints::enable(17, 2, true);
+    load_areas(&[(0x2, 1), (0x6, 0)])?;
+    footprints::enable(17, 2, false);
+    assert!(is_stale());
+    Ok(())
+}
+
+/// A shape is for one floor and has no areas for the others.
+#[test]
+fn an_area_of_another_floor_does_not_belong_to_the_shape() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    load_areas(&[(0x6, 0), (0x6, 1)])?;
+    footprints::enable(17, 2, false);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    footprints::enable(17, 1, false);
+    assert!(shape_outline().is_empty());
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &SAVED_SHAPE);
+    Ok(())
+}
+
+/// Areas with this flag make the second group of the shape. OpenHood does
+/// not rebuild that group, so a change of it refuses.
+#[test]
+fn an_area_of_the_second_group_stays_out_of_the_first() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    load_areas(&[(0x6, 0), (0xe, 0), (0x2, 0)])?;
+    footprints::enable(17, 3, true);
+    assert_eq!(shape_outline().len(), 2);
+    footprints::enable(17, 2, false);
+    assert!(is_stale());
+    footprints::enable(17, 2, true);
+    assert_eq!(shape_outline().len(), 2);
+    Ok(())
+}
+
+fn mount_shape_owner_with(
+    level: i32,
+    others: impl IntoIterator<Item = NativeObjectState>,
+) -> anyhow::Result<SavedNativeReader> {
+    let others = Vec::from_iter(others);
     use crate::footprints::{FootprintState, SavedFootprint};
     use oh_formats::footprint::{Area, Footprint};
 
@@ -158,8 +270,16 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
         ..Default::default()
     };
     let owner = placed(17, [30., 0., 40.5], spatial, None);
-    let world = NativeObjects::from_saved([owner])?;
     let lot = 5;
+    let locations = [17]
+        .into_iter()
+        .chain(others.iter().map(|object| object.guid))
+        .map(|guid| {
+            let room = Some(0);
+            (guid, SavedPlacedLocation { lot, level, room })
+        })
+        .collect();
+    let world = NativeObjects::from_saved([owner].into_iter().chain(others))?;
     let mounted = SavedNativeReader::mount(
         world,
         [],
@@ -170,10 +290,11 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
             editable: 1,
             reserved: 0,
         }],
-        HashMap::from([(17, SavedPlacedLocation { lot, ..at(Some(0)) })]),
+        locations,
         None,
     )?;
-    let mut routing = crate::saved_world_routing::SavedWorldRouting::shoreline_fixture()?;
+    let mut routing =
+        crate::saved_world_routing::SavedWorldRouting::shoreline_fixture_on(level.try_into()?)?;
     routing.restore_saved_shapes(17);
     // One enabled routing area that reproduces the saved shape at the saved pose.
     let area = Area {
@@ -220,7 +341,10 @@ fn shape_outline() -> Vec<Vec<[f32; 2]>> {
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         (
             routing.stale_shapes().contains(&17),
-            routing.outlines().get(&(5, 1)).cloned(),
+            match routing.settled().get(&17) {
+                Some(settled) => settled.shape().map(|s| s.groups[0].contours.clone()),
+                None => routing.outlines().get(&(5, 1)).cloned(),
+            },
         )
     };
     assert!(!stale);
@@ -244,11 +368,15 @@ fn shifted(dx: f32) -> [[f32; 2]; 4] {
 
 /// Objects_SetTransform to an unrotated pose at world X `x`.
 fn move_to(x: f32) {
+    move_to_height(x, 0.);
+}
+
+fn move_to_height(x: f32, y: f32) {
     let rows: [[f32; 4]; 4] = [
         [1., 0., 0., 0.],
         [0., 1., 0., 0.],
         [0., 0., 1., 0.],
-        [x, 0., 40.5, 1.],
+        [x, y, 40.5, 1.],
     ];
     let mut bytes = [0; 64];
     for (at, value) in rows.into_iter().flatten().enumerate() {
@@ -317,13 +445,13 @@ fn an_owner_leaving_every_lot_takes_its_shape_into_the_world() -> anyhow::Result
     // shape is a world blocker on its lot.
     move_to(31.5);
     assert_eq!(owners_at([32.2, 40.8]), Ok(vec![17]), "protruding pose");
-    // Outside every lot the Location reports lot 0; at X 40 the whole
-    // outline lies off the lot.
+    // Outside every lot the Location reports lot 0, and the original
+    // registers no ordinary footprint there.
     set_location_lot(0);
     move_to(40.);
-    assert_outline(&shape_outline(), &shifted(10.));
-    assert_eq!(owners_at([40.7, 40.8]), Ok(vec![17]), "new pose");
+    assert_eq!(owners_at([40.7, 40.8]), Ok(vec![]), "new pose");
     assert_eq!(owners_at([32.2, 40.8]), Ok(vec![]), "old pose");
+    assert_unregistered();
     // Another lot's navigation space cannot take the shape yet.
     set_location_lot(99);
     move_to(36.);
@@ -411,7 +539,7 @@ fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
         .world_pose(17)
         .context("pose")?;
     assert_eq!(
-        motion::carry_refused_line(17, "other_lot", pose, None, Some(99), Some(0)),
+        motion::carry_refused_line(17, "other_lot", Some(pose), None, Some(99), Some(0)),
         "ROUTE_NOTE stage=carry carry_refused=0000000000000011 cause=other_lot \
          before=30,0,40.5/up:0,1,0 after=none lot=0000000000000063 level=0"
     );
@@ -462,10 +590,12 @@ fn an_owner_without_a_cached_placement_carries_by_its_position() -> anyhow::Resu
     forget_location();
     move_to(31.);
     assert_outline(&shape_outline(), &shifted(1.));
-    // Off every lot the shape goes into the world.
+    // Off every lot it is registered nowhere until it returns.
     forget_location();
     move_to(40.);
-    assert_outline(&shape_outline(), &shifted(10.));
+    assert_unregistered();
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -482,6 +612,675 @@ fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Res
     set_location_lot(5);
     move_to(31.);
     set_hidden(false);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Whether a short walk near world X/Z has an answer.
+fn walk_known(x: f32, z: f32) -> bool {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let params = Default::default();
+    routing
+        .blockers
+        .segment_blocked([x, z], [x + 0.5, z], &params, false, &[], |_| Ok(true))
+        .is_ok()
+}
+
+fn is_stale() -> bool {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.stale_shapes().contains(&17)
+}
+
+#[test]
+fn an_owner_that_cannot_be_carried_refuses_only_around_itself() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_location_lot(99);
+    move_to(36.);
+    assert!(is_stale());
+    assert!(!walk_known(36., 40.5));
+    assert!(walk_known(60., 5.), "far away");
+    let clear = |x: f32| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.blocker_clear([[x, 40.2], [x, 41.8]], 0, [0; 2])
+    };
+    assert!(clear(30.8), "the place it left");
+    set_location_lot(99);
+    move_to(31.);
+    assert!(!clear(31.8), "it may stand there on any floor");
+    // The refusal follows the object.
+    move_to(60.);
+    assert!(!walk_known(60., 40.5));
+    assert!(walk_known(30., 5.));
+    // Back on its lot, even at the pose it was last registered at.
+    set_location_lot(5);
+    move_to(30.);
+    assert!(!is_stale());
+    assert_outline(&shape_outline(), &shifted(0.));
+    assert!(walk_known(60., 40.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn hiding_or_destroying_an_uncarried_owner_lifts_its_refusal() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_location_lot(99);
+    move_to(36.);
+    set_hidden(true);
+    assert!(walk_known(36., 40.5));
+    // Shown on the other lot it refuses again, and is readable back home.
+    set_hidden(false);
+    assert!(!walk_known(36., 40.5));
+    set_hidden(true);
+    set_location_lot(5);
+    move_to(31.);
+    set_hidden(false);
+    assert_outline(&shape_outline(), &shifted(1.));
+    set_location_lot(99);
+    move_to(36.);
+    assert!(begin_initialization(mounted.handle()));
+    assert!(begin_pending_adds(mounted.handle()));
+    assert!(set_publication_order(mounted.handle(), &[17]));
+    assert_eq!(destroy_saved(17)?, Some(true));
+    assert!(walk_known(36., 40.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn flags_changed_away_from_the_lot_do_not_make_the_shape_usable_there() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_location_lot(99);
+    move_to(36.);
+    footprints::enable(17, 1, false);
+    assert!(is_stale());
+    // Back on the lot the shape shows the new flags, then the old ones.
+    set_location_lot(5);
+    move_to(31.);
+    assert!(shape_outline().iter().all(Vec::is_empty));
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn flags_changed_on_a_tilted_owner_are_read_once_it_stands_upright() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    tilt_to(30.5, 0.5, 0.);
+    footprints::enable(17, 1, false);
+    assert!(is_stale());
+    move_to(31.);
+    assert!(shape_outline().iter().all(Vec::is_empty));
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The only one of the lot's two floors where the owner stands in the way of
+/// a line at world X `x`.
+fn blocked_floor(x: f32) -> Option<i32> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let blocked = |floor: &i32| !routing.blocker_clear([[x, 40.2], [x, 41.8]], *floor, [0; 2]);
+    let floors: Vec<_> = [0, 1].into_iter().filter(blocked).collect();
+    <[i32; 1]>::try_from(floors).ok().map(|[floor]| floor)
+}
+
+/// Climbing stairs changes the level of a Sim within her lot. Her footprint
+/// is registered on the new level, and nothing refuses.
+#[test]
+fn a_change_of_level_takes_the_shape_to_the_new_level() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    let set_level = |level| {
+        let mut readers = READERS.lock().unwrap();
+        let locations = &mut readers.active.as_mut().unwrap().locations;
+        locations.get_mut(&17).unwrap().level = level;
+    };
+    let protrudes = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let shapes = routing.blockers.outlines_for(Some(17));
+        shapes.count() > 0
+    };
+    move_to(31.);
+    assert_eq!(blocked_floor(31.8), Some(0));
+    // Only the ground level reaches into the world around the lot.
+    assert!(protrudes());
+    set_level(1);
+    move_to_height(30.5, 3.);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert_eq!(blocked_floor(31.3), Some(1));
+    move_to_height(31., 3.);
+    assert_eq!(blocked_floor(31.8), Some(1));
+    assert!(!protrudes());
+    assert!(walk_known(31., 40.5));
+    // Hidden and shown again she is still upstairs.
+    set_hidden(true);
+    set_hidden(false);
+    assert_eq!(blocked_floor(31.8), Some(1));
+    set_level(0);
+    move_to(31.);
+    assert_eq!(blocked_floor(31.8), Some(0));
+    assert!(protrudes());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A car from one lot parks on another one 370 m away, and drives home later.
+#[test]
+fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    let set_place = |lot, level| {
+        let mut readers = READERS.lock().unwrap();
+        let locations = &mut readers.active.as_mut().unwrap().locations;
+        let room = Some(0);
+        locations.insert(17, SavedPlacedLocation { lot, level, room });
+    };
+    // The owners in the way of a line at world X `x` on each floor, and
+    // whether the world sees the owner beside its lot.
+    let clear = |x: f32| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let line = [[x, 40.2], [x, 41.8]];
+        [0, 1].map(|floor| routing.blocker_clear(line, floor, [0; 2]))
+    };
+    let world_owners = |x: f32| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let hits = routing
+            .blockers
+            .point_overlaps([x, 40.6], 0.1, true, 0, 0, |_| Ok(true));
+        hits.map(|hits| hits.into_iter().map(|(_, owner)| owner).collect::<Vec<_>>())
+    };
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.locations.get_mut(&STAGE).unwrap().lot = 99;
+        let place = [396., 0., 39.5];
+        reader.world.set_saved_position(STAGE, place).unwrap();
+        let routing = reader.routing.as_mut().unwrap();
+        routing.blockers =
+            crate::route_search::planner::world_blockers::WorldBlockers::new([0., 0., 512., 512.])
+                .unwrap();
+        routing.add_fixture_lot((99, 18), [399.5, 40.])?;
+        routing.set_footprint_registration(18, false);
+        routing.restore_saved_shapes(17);
+    }
+    assert_eq!(clear(400.), [true; 2]);
+    attach_to(STAGE);
+    // It is registered as at home: turned by the slot, on the ground floor.
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert_eq!(clear(400.), [false, true]);
+    assert_eq!(
+        world_owners(399.4),
+        Ok(vec![17]),
+        "its reference sticks out"
+    );
+    assert_eq!(clear(30.7), [true; 2], "the place it left");
+    assert_eq!(world_owners(29.9), Ok(vec![]), "the place it left");
+    assert!(walk_known(400., 40.5) && walk_known(30.5, 40.5) && walk_known(200., 40.5));
+    // Hidden and shown again it is still there.
+    set_hidden(true);
+    assert_eq!(clear(400.), [true; 2]);
+    set_hidden(false);
+    assert_eq!(clear(400.), [false, true]);
+    // Changed flags are read there as well.
+    footprints::enable(17, 1, false);
+    assert_eq!(clear(400.), [true; 2]);
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert_eq!(clear(400.), [false, true]);
+    detach_from_parent(17);
+    // Upstairs on the other lot.
+    set_place(99, 1);
+    move_to_height(400., 3.);
+    assert_eq!(clear(400.7), [true, false]);
+    assert_eq!(world_owners(399.4), Ok(vec![]));
+    set_place(5, 0);
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert_eq!(clear(400.7), [true; 2]);
+    assert_eq!(clear(31.3), [false, true]);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The other lot's routing data is not known, so nothing can be registered.
+#[test]
+fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.locations.get_mut(&STAGE).unwrap().lot = 99;
+        let place = [396., 0., 39.5];
+        reader.world.set_saved_position(STAGE, place).unwrap();
+        let routing = reader.routing.as_mut().unwrap();
+        routing.blockers =
+            crate::route_search::planner::world_blockers::WorldBlockers::new([0., 0., 512., 512.])
+                .unwrap();
+        routing.restore_saved_shapes(17);
+    }
+    attach_to(STAGE);
+    assert!(is_stale());
+    // The lot has no shape for it, so its new place refuses instead.
+    assert!(!walk_known(400., 40.5));
+    assert!(walk_known(200., 40.5), "far from both places");
+    assert!(walk_known(30.5, 40.5), "the place it left");
+    assert_eq!(blocked_floor(30.7), None);
+    let clear_floors = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let line = [[30.7, 40.2], [30.7, 41.8]];
+        [0, 1].map(|floor| routing.blocker_clear(line, floor, [0; 2]))
+    };
+    assert_eq!(clear_floors, [true; 2]);
+    detach_from_parent(17);
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert!(walk_known(400., 40.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// An object without a saved shape that a carrier lets go of has nothing to
+/// register, and is not left behind as out of date.
+#[test]
+fn a_released_object_without_a_shape_is_not_stale() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    let (removed, stale) = {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.routing.as_mut().unwrap().wait_for_place(STAGE);
+        motion::carry_shapes(reader, STAGE);
+        let routing = reader.routing.as_ref().unwrap();
+        (
+            routing.owner_removed(STAGE),
+            routing.stale_shapes().contains(&STAGE),
+        )
+    };
+    assert!(!removed && !stale);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Clears the level of the owner's own Location, as leaving every lot does.
+fn clear_own_level() {
+    let mut readers = READERS.lock().unwrap();
+    let world = &mut readers.active.as_mut().unwrap().world;
+    let (group, location) = {
+        let object = world.get(world.handle_for_guid(17).unwrap()).unwrap();
+        (object.group, object.location.unwrap())
+    };
+    let level = i32::MAX;
+    world
+        .set_placement(17, group, NativeLocation { level, ..location })
+        .unwrap();
+}
+
+const STAGE: u64 = 20;
+const STAGE_SLOT: u32 = 10;
+
+/// An object whose slot [`STAGE_SLOT`] is a quarter turned at (30.5, 40.5).
+fn stage(spatial: NativeSpatialComponents) -> NativeObjectState {
+    let mut stage = placed(STAGE, [26.5, 0., 39.5], spatial, None);
+    stage.slot_resource = Some(STAGE_SLOTS);
+    stage
+}
+
+const STAGE_SLOTS: oh_dbpf::Tgi = oh_dbpf::Tgi {
+    type_id: oh_formats::lot::RSLT_TYPE,
+    group: 0,
+    instance: 7,
+};
+
+fn mount_stage_slots() -> anyhow::Result<crate::save_resource_scope::SavedWorldMount> {
+    let mut package = oh_dbpf::PackageWriter::new();
+    let table = look_target::tests::table_with_flags(0);
+    package.add(STAGE_SLOTS, &table, false)?;
+    let package = oh_dbpf::Package::from_bytes(package.finish()?)?;
+    crate::save_resource_scope::mount_saved_world(package.into(), None, None)
+}
+
+/// Hides the owner, takes it out of the world and hangs it into the slot, as
+/// a venue does with the tables of its show floor.
+fn hang_hidden_owner_on_the_stage() {
+    set_hidden(true);
+    clear_own_level();
+    move_to(-20000.);
+    assert_eq!(crate::slots::attach_to_slot(17, STAGE, STAGE_SLOT, 1, 0), 0);
+}
+
+/// The slot turns the shape a quarter about the owner's new position.
+fn outline_on_the_stage() -> [[f32; 2]; 4] {
+    SAVED_SHAPE.map(|[x, z]| [0.5 - (z - 0.5), 0.5 + x])
+}
+
+/// The slot gives a table the lot and level of its parent, while its own
+/// Location still names no level.
+#[test]
+fn an_owner_hung_back_into_a_slot_registers_on_the_level_of_its_parent() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    for level in [0, 1] {
+        let mounted = mount_shape_owner_with(level, Some(stage(Default::default())))?;
+        hang_hidden_owner_on_the_stage();
+        set_hidden(false);
+        assert_outline(&shape_outline(), &outline_on_the_stage());
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_owner_hung_onto_another_level_registers_there_if_the_lot_has_it() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    for (level, usable) in [(1, true), (2, false)] {
+        let mounted = mount_shape_owner_with(0, Some(stage(Default::default())))?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let locations = &mut readers.active.as_mut().unwrap().locations;
+            locations.get_mut(&STAGE).unwrap().level = level;
+        }
+        hang_hidden_owner_on_the_stage();
+        set_hidden(false);
+        assert_eq!(!is_stale(), usable, "{level}");
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+/// Without a placement or a level of its own, the owner takes the level of
+/// the floor beneath it.
+#[test]
+fn an_owner_without_a_placement_or_level_registers_on_the_floor_beneath() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let package = crate::route_search::world_lot::tests::lot_package_at(
+        5,
+        [30., 0., 40.],
+        0.,
+        [0; 2],
+        &[0, 1, 2],
+    );
+    let _resources = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+    for (height, level) in [(3.1, 1), (0.1, 0)] {
+        let mounted = mount_shape_owner_with(1, None)?;
+        forget_location();
+        clear_own_level();
+        move_to_height(30.25, height);
+        assert_outline(&shape_outline(), &shifted(0.25));
+        assert_eq!(blocked_floor(30.95), Some(level), "{height}");
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+/// The original registers no footprint below an object with Steering, and
+/// registers it again once the object is taken off.
+#[test]
+fn an_owner_on_a_vehicle_has_no_shape_until_it_is_taken_off() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let steering = NativeSpatialComponents {
+        steering: true,
+        ..Default::default()
+    };
+    let mounted = mount_shape_owner_with(0, Some(stage(steering)))?;
+    set_hidden(true);
+    assert_eq!(crate::slots::attach_to_slot(17, STAGE, STAGE_SLOT, 1, 0), 0);
+    set_hidden(false);
+    let removed = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.owner_removed(17)
+    };
+    assert!(removed());
+    // Hiding it on the vehicle and showing it there changes nothing.
+    set_hidden(true);
+    assert!(removed());
+    set_hidden(false);
+    assert!(removed());
+    detach_from_parent(17);
+    assert!(!removed());
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+const SIM: u64 = 21;
+
+/// Mounts the owner beside the stage and a Sim whose slot holds it at (30, 40).
+fn mount_owner_stage_and_sim(
+    stage_spatial: NativeSpatialComponents,
+) -> anyhow::Result<SavedNativeReader> {
+    let mut sim = stage(NativeSpatialComponents {
+        sim: true,
+        steering: true,
+        ..Default::default()
+    });
+    sim.guid = SIM;
+    sim.managed_record = Some(SIM as u32);
+    if let Some(transform) = &mut sim.transform {
+        transform.position = [26., 0., 39.];
+    }
+    mount_shape_owner_with(0, [stage(stage_spatial), sim])
+}
+
+fn attach_to(parent: u64) {
+    assert_eq!(
+        crate::slots::attach_to_slot(17, parent, STAGE_SLOT, 1, 0),
+        0
+    );
+}
+
+/// The owner's shape is registered nowhere, and no query is refused.
+fn assert_unregistered() {
+    let (removed, known) = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let params = Default::default();
+        let known =
+            routing
+                .blockers
+                .segment_blocked([1., 1.], [60., 60.], &params, false, &[], |_| Ok(true));
+        (routing.owner_removed(17), known)
+    };
+    assert!(removed);
+    assert_eq!(known, Ok(false));
+}
+
+#[test]
+fn a_shown_owner_takes_its_shape_along_into_a_slot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    attach_to(STAGE);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A Sim lets go of a book and puts it onto a surface, or takes it again.
+#[test]
+fn every_attachment_registers_the_shape_again() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    attach_to(SIM);
+    assert_unregistered();
+    detach_from_parent(17);
+    // The Sim's slot stands half a metre less in X and Z than the stage's.
+    let in_hand = outline_on_the_stage().map(|[x, z]| [x - 0.5, z - 0.5]);
+    assert_outline(&shape_outline(), &in_hand);
+    attach_to(SIM);
+    assert_unregistered();
+    detach_from_parent(17);
+    attach_to(STAGE);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    // From one slot straight into the other.
+    attach_to(SIM);
+    assert_unregistered();
+    attach_to(STAGE);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_rig_change_leaves_a_carried_owner_without_a_shape() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .components
+        .insert(
+            SIM,
+            component_queries::SavedComponents::created_object(true),
+        );
+    attach_to(SIM);
+    let rig = oh_dbpf::Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    assert_eq!(slot_links::set_rig(SIM, rig), 0);
+    assert_unregistered();
+    detach_from_parent(17);
+    assert_outline(
+        &shape_outline(),
+        &outline_on_the_stage().map(|[x, z]| [x - 0.5, z - 0.5]),
+    );
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Something hanging on the attached object goes along with it.
+#[test]
+fn a_shape_below_the_attached_object_is_registered_again_too() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    // Both slots together put the owner at (30.5, 40.5), half a turn round.
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .world
+        .set_saved_position(SIM, [27.5, 0., 35.5])
+        .context("Sim position")?;
+    attach_to(STAGE);
+    assert_eq!(
+        crate::slots::attach_to_slot(STAGE, SIM, STAGE_SLOT, 1, 0),
+        0
+    );
+    assert_unregistered();
+    detach_from_parent(STAGE);
+    let turned = SAVED_SHAPE.map(|[x, z]| [0.5 - x, 1. - z]);
+    assert_outline(&shape_outline(), &turned);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A road or any other place outside the lots takes no ordinary footprint.
+#[test]
+fn an_owner_let_go_outside_every_lot_has_no_shape_there() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.locations.get_mut(&SIM).unwrap().lot = 0;
+        let far = [46., 0., 39.];
+        reader.world.set_saved_position(SIM, far).unwrap();
+    }
+    attach_to(SIM);
+    detach_from_parent(17);
+    assert_unregistered();
+    // Moved back onto its lot it is registered there.
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The original registers a footprint without a level on level 0.
+#[test]
+fn a_placement_without_a_level_registers_on_level_zero() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .locations
+        .get_mut(&17)
+        .unwrap()
+        .level = i32::MAX;
+    clear_own_level();
+    move_to(31.);
     assert_outline(&shape_outline(), &shifted(1.));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())

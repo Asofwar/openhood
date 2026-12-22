@@ -156,6 +156,7 @@ fn update(reader: &mut Reader, owner: &Owner) {
     if let Some(routing) = &mut reader.routing {
         routing.mark_shapes_stale(guid)
     }
+    crate::saved_native_reader::motion::carry_shapes(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 

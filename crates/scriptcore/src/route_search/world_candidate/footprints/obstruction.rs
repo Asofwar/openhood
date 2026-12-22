@@ -22,7 +22,10 @@ impl SavedSearchWorld<'_> {
             return Ok(0);
         };
         let point = RoutePoint::at(position, lot.point_level(position)?);
-        let cache = query_cache(path_type, 0);
+        let cache = query_cache(path_type, 0)
+            .excepting(excluded)
+            .excepting(&self.filter.ignored)
+            .excepting(&self.filter.end_turn_ignored);
         let candidates = self.lot_footprints_at(lot.id, &point, 0., true, &cache)?;
         let (_, tables) = self.lot_register(lot.id)?;
         let [x, z] = local_xz(tables, &point);
@@ -83,7 +86,9 @@ impl SavedSearchWorld<'_> {
         {
             initial.push(self.footprint_owner_id(handle)?);
         }
-        let cache = query_cache(profile, 0);
+        let cache = query_cache(profile, 0)
+            .excepting(excluded)
+            .excepting(&self.filter.ignored);
         let mut result = Vec::new();
         for &sample in samples {
             self.crossed_owners(sample, sample, &cache, &mut result, |id| {
@@ -172,7 +177,9 @@ impl SavedSearchWorld<'_> {
             &point,
             SIM_RADIUS,
             false,
-            &query_cache(path_type, 0),
+            &query_cache(path_type, 0)
+                .excepting([&follower])
+                .excepting(&self.filter.ignored),
         )?;
         for handle in handles {
             if !matches!(self.footprint_kind(handle)?, 1 | 20) {
@@ -198,7 +205,9 @@ impl SavedSearchWorld<'_> {
         };
         let level = lot.floor_level_checked(lot.local(position), true)?;
         let point = RoutePoint::at(position, level);
-        let cache = query_cache(path_type, 0);
+        let cache = query_cache(path_type, 0)
+            .excepting([&follower])
+            .excepting(&self.filter.ignored);
         let candidates = self.lot_footprints_at(lot.id, &point, SIM_RADIUS, false, &cache)?;
         let (_, tables) = self.lot_register(lot.id)?;
         let [x, z] = local_xz(tables, &point);

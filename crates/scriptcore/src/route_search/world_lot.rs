@@ -785,12 +785,23 @@ pub(crate) mod tests {
     /// A 2×2 lot `0x77` at the origin with levels 0..1: level 0 at height
     /// `floor` (vertex 4 only), level 1 at 3.
     pub(crate) fn lot_package(floor: f32, rooms: [i16; 2]) -> Package {
-        let lot_id = 0x77;
+        lot_package_at(0x77, [0.0, 5.0, 0.0], floor, rooms, &[0])
+    }
+
+    /// A 2 by 2 lot at a world origin, whose tile (0, 0) has a floor 3 m up on
+    /// level 1. The room grid is stored under each of `definitions`.
+    pub(crate) fn lot_package_at(
+        lot_id: u64,
+        [x, y, z]: [f32; 3],
+        floor: f32,
+        rooms: [i16; 2],
+        definitions: &[i32],
+    ) -> Package {
         let mut ldes = 69_u16.to_le_bytes().to_vec();
         ldes.extend([0; 24]);
         ldes.extend(0_u32.to_le_bytes());
         ldes.extend([0; 8]);
-        for value in [0.0_f32, 5.0, 0.0, 0.0] {
+        for value in [x, y, z, 0.0] {
             ldes.extend(value.to_le_bytes());
         }
         for value in [2_u32, 2, 0, 1] {
@@ -845,13 +856,15 @@ pub(crate) mod tests {
                 false,
             )
             .unwrap();
-        writer
-            .add(
-                lot::rooms::resource_key(lot_id),
-                &grid(&[1, 2, 2, 2], room_values),
-                false,
-            )
-            .unwrap();
+        for &definition in definitions {
+            writer
+                .add(
+                    lot::rooms::definition_key(lot_id, definition),
+                    &grid(&[1, 2, 2, 2], room_values.clone()),
+                    false,
+                )
+                .unwrap();
+        }
         writer
             .add(lot::floors::floor_mask_key(lot_id), &mask, false)
             .unwrap();

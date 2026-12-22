@@ -181,8 +181,22 @@ fn world_rectangle_is_half_open_and_registration_repeats_at_bucket_edges() {
 /// A two-metre lot translated by [30, 40]. The only object's footprint
 /// starts 20 cm inside the lot. Its proxy can reach past the left edge.
 pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
+    placement_data_on(mask, 0)
+}
+
+pub(crate) fn placement_data_on(mask: u64, floor: u32) -> Vec<u8> {
+    placement_data_at(mask, floor, (5, 17), [30., 40.])
+}
+
+/// The same lot under another ID, for another owner, with its corner at `origin`.
+pub(crate) fn placement_data_at(
+    mask: u64,
+    floor: u32,
+    (lot, owner): (u32, u32),
+    origin: [f32; 2],
+) -> Vec<u8> {
     let mut data = vec![0; 16 + 223];
-    for (at, word) in [(0, 5_u32), (4, 2), (12, 223), (20, 5)] {
+    for (at, word) in [(0, 5_u32), (4, 2), (12, 223), (20, lot)] {
         data[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
     for (matrix, sign) in [(16 + 43, -1.), (16 + 107, 1.)] {
@@ -190,22 +204,27 @@ pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
             (0, 1_f32),
             (5, 1.),
             (10, 1.),
-            (12, sign * 30.),
-            (14, sign * 40.),
+            (12, sign * origin[0]),
+            (14, sign * origin[1]),
             (15, 1.),
         ] {
             let at = matrix + index * 4;
             data[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
+    // The padded bounds of a 2 by 2 lot.
+    for (index, value) in [-0.5_f32, -0.5, 2.5, 2.5].into_iter().enumerate() {
+        let at = 223 + index * 4;
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
     let words = [
         11_u32,
         2,
         1,
         4,
-        5,
+        lot,
         0,
-        17,
+        owner,
         0,
         1_f32.to_bits(),
         1,
@@ -234,7 +253,8 @@ pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
     );
     geometry.extend(mask.to_le_bytes());
     geometry.push(0);
-    let level = [1_u32, 0, 1, 0, 0, 1, 1, 0, 0];
+    // The floor of the shape, and next to it one without any shapes.
+    let level = [2_u32, floor, 1, 0, 0, 1, 1, 0, 0, floor ^ 1, 1, 0, 0, 0, 0];
     data.extend((4 + 4 * level.len() as u32).to_le_bytes());
     data.extend((geometry.len() as u32).to_le_bytes());
     data.extend(level.into_iter().flat_map(u32::to_le_bytes));
@@ -415,6 +435,54 @@ fn changing_an_owner_retires_its_proxies_and_keeps_other_bucket_indices_valid() 
         world.point_blocked([256., 22.], &[23], 7, 0, unknown),
         Ok(false)
     );
+}
+
+#[test]
+fn an_unknown_owner_with_a_known_reach_refuses_only_what_it_may_touch() {
+    let mut world = registry(example());
+    world.invalidate(23, |_, _, _| {});
+    world.limit(23, [400., 100.], 5.);
+    let params = PlanParams {
+        follower: 7,
+        ..PlanParams::default()
+    };
+    let segment = |world: &WorldBlockers, from: Point, to: Point| {
+        world.segment_blocked(from, to, &params, false, &[], unknown)
+    };
+    // Beside the reach, although the bounding boxes meet.
+    assert_eq!(segment(&world, [380., 100.], [400., 80.]), Ok(false));
+    assert_eq!(
+        segment(&world, [390., 104.], [410., 104.]),
+        Err(Unsupported)
+    );
+    let point = |world: &WorldBlockers, x: f32, radius: f32| {
+        world.point_overlaps([x, 100.], radius, true, 7, 0, unknown)
+    };
+    assert_eq!(point(&world, 413., 1.), Ok(Vec::new()));
+    assert_eq!(point(&world, 413., 2.5), Err(Unsupported));
+    // A known shape still answers, and the cause names an owner in reach only.
+    assert_eq!(segment(&world, [256., 0.], [256., 60.]), Ok(true));
+    let cause = |world: &WorldBlockers, from: Point| {
+        world.segment_refusal(from, [400., 100.], &params, &[], None)
+    };
+    assert!(matches!(
+        cause(&world, [390., 100.]),
+        SegmentRefusal::UnknownOwner { owner: 23, .. }
+    ));
+    let far = world.segment_refusal([1., 1.], [2., 2.], &params, &[], None);
+    assert_eq!(far, SegmentRefusal::Other);
+    // Invalidating again without a reach refuses everywhere.
+    world.invalidate(23, |_, _, _| {});
+    assert_eq!(segment(&world, [1., 1.], [2., 2.]), Err(Unsupported));
+    world.resolved(23);
+    assert_eq!(segment(&world, [390., 100.], [410., 100.]), Ok(false));
+    // An owner that had no shape in the world may bring one along.
+    world.limit(23, [400., 100.], 5.);
+    assert_eq!(
+        segment(&world, [390., 100.], [410., 100.]),
+        Err(Unsupported)
+    );
+    assert_eq!(segment(&world, [1., 1.], [2., 2.]), Ok(false));
 }
 
 #[test]

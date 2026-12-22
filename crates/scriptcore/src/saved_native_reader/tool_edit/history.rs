@@ -95,7 +95,7 @@ impl Member {
         let in_routing = reader
             .routing
             .as_ref()
-            .is_some_and(|r| r.has_owner(id) && !r.owner_removed(id));
+            .is_some_and(|r| (r.has_owner(id) && !r.owner_removed(id)) || r.waits_for_place(id));
         if registered {
             footprints::set_registered(reader, id, false);
         } else if let Some(routing) = reader.routing.as_mut().filter(|_| in_routing) {
