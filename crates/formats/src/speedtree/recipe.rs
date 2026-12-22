@@ -1,0 +1,742 @@
+//! Procedural plant definition of the legacy SPT.
+//!
+//! The resource is a flat stream of `u32` tags. Every tag has one fixed kind of
+//! payload, so the whole stream is checked before any value is used.
+
+use std::collections::BTreeMap;
+
+use crate::rcol::{reader::Reader, Error};
+
+const HEADER: &[u8] = b"\xe8\x03\x00\x00\x0c\x00\x00\x00__IdvSpt_02_";
+/// First section of a newer writer. The original stops reading here.
+const NEWER_SECTIONS: u32 = 75_000;
+const ROOTS: u32 = 40_000;
+const ROOTS_END: u32 = 40_001;
+
+/// Values that shape one plant. Lengths are in feet, angles in degrees.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recipe {
+    /// Start of the random sequence for everything except flares.
+    pub seed: u32,
+    /// Start of the separate random sequence for flares.
+    pub flare_seed: u32,
+    /// Mean size of the plant and the largest deviation from it.
+    pub size: [f32; 2],
+    /// Bark texture path as written by the authoring tool.
+    pub bark: String,
+    /// Branch levels from the trunk outwards.
+    pub levels: Vec<Level>,
+    /// Roots, which use their own level description.
+    pub roots: Roots,
+    /// Leaf kinds.
+    pub leaves: Vec<Leaf>,
+    /// Frond kinds.
+    pub fronds: Vec<Frond>,
+}
+
+/// One branch level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Level {
+    /// Random bend along the branch.
+    pub disturbance: Curve,
+    /// Pull towards or away from the ground.
+    pub gravity: Curve,
+    /// Bend in the wind over the parent position.
+    pub flexibility: Curve,
+    /// Bend in the wind along the branch.
+    pub flexibility_profile: Curve,
+    /// Length as a share of the plant size over the parent position.
+    pub length: Curve,
+    /// Radius as a share of the plant size over the parent position.
+    pub radius: Curve,
+    /// Radius along the branch.
+    pub radius_profile: Curve,
+    /// Angle to the parent over the parent position.
+    pub start_angle: Curve,
+    /// Gravity along the branch.
+    pub gravity_profile: Curve,
+    /// Sides of a cross section.
+    pub sides: u32,
+    /// Segments along the branch.
+    pub segments: u32,
+    /// Part of this branch that carries children, from 0 at its base to 1.
+    pub children: [f32; 2],
+    /// Number of children on a branch as long as the plant size.
+    pub frequency: f32,
+    /// Turn around the branch axis and its course along the branch.
+    pub twist: (f32, Curve),
+    /// Whether all branches turn the same way.
+    pub same_twist: bool,
+    /// Share of segments and of sides that the smallest branch keeps.
+    pub least_detail: [f32; 2],
+    /// Flares at the base of the branch.
+    pub flares: Flares,
+}
+
+/// Bulges around the base of a branch. Pairs hold a mean and its deviation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flares {
+    /// Number of flares.
+    pub count: u32,
+    /// Spacing around the branch: 1 is even, 0 is random.
+    pub balance: f32,
+    /// Exponent that moves segments towards the base.
+    pub segment_exponent: f32,
+    /// Angle that one flare covers.
+    pub angle: [f32; 2],
+    /// Falloff around the branch.
+    pub angle_exponent: f32,
+    /// Outward distance.
+    pub distance: [f32; 2],
+    /// Share of the branch length.
+    pub length: [f32; 2],
+    /// Falloff along the branch.
+    pub length_exponent: f32,
+}
+
+/// Roots grow from one branch level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Roots {
+    /// Level whose branches carry roots.
+    pub parent_level: u32,
+    /// Part of the parent that carries roots.
+    pub range: [f32; 2],
+    /// Number of roots on a branch as long as the plant size.
+    pub frequency: f32,
+    /// Shape of the roots.
+    pub level: Level,
+}
+
+/// One leaf kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leaf {
+    /// Texture path as written by the authoring tool.
+    pub texture: String,
+    /// Attachment point on the leaf card.
+    pub origin: [f32; 3],
+    /// Width and height as a share of the plant size.
+    pub size: [f32; 3],
+    /// Color multiplier.
+    pub color: [f32; 3],
+}
+
+/// One frond kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frond {
+    /// Texture path as written by the authoring tool.
+    pub texture: String,
+}
+
+/// Bezier spline with an output range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Curve {
+    /// Values at spline heights 0 and 1.
+    pub range: [f32; 2],
+    /// Largest random deviation.
+    pub variance: f32,
+    /// Control points from left to right.
+    pub points: Vec<ControlPoint>,
+}
+
+/// Control point of a [`Curve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ControlPoint {
+    /// Position.
+    pub at: [f32; 2],
+    /// Direction of the tangent.
+    pub tangent: [f32; 2],
+    /// Length of the tangent.
+    pub reach: f32,
+}
+
+/// Reads the procedural definition of a plant.
+///
+/// # Errors
+///
+/// Returns an error for another header, an unknown tag, a payload of the wrong
+/// size and a missing or non-finite value.
+pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
+    let (plant, roots) = read_values(spt)?;
+    let levels = plant.count(1014)?;
+    if levels == 0 {
+        return Err(Error::Invalid("SPT branch level count"));
+    }
+    let leaves = plant.count(1006)?;
+    Ok(Recipe {
+        seed: plant.word(2005, 0)?,
+        flare_seed: plant.word(16_013, 0)?,
+        size: [plant.number(2006, 0)?, plant.number(2007, 0)?],
+        bark: plant.text(2000, 0)?.to_owned(),
+        levels: (0..levels)
+            .map(|index| read_level(&plant, index))
+            .collect::<Result<_, _>>()?,
+        roots: Roots {
+            parent_level: roots.word(40_002, 0)?,
+            range: [roots.number(40_003, 0)?, roots.number(40_004, 0)?],
+            frequency: roots.number(40_005, 0)?,
+            level: read_level(&roots, 0)?,
+        },
+        leaves: (0..leaves)
+            .map(|index| {
+                Ok(Leaf {
+                    texture: plant.text(4003, index)?.to_owned(),
+                    origin: plant.vector(4004, index)?,
+                    size: plant.vector(4005, index)?,
+                    color: plant.vector(4001, index)?,
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+        fronds: (0..plant.len(14_002))
+            .map(|index| {
+                Ok(Frond {
+                    texture: plant.text(14_002, index)?.to_owned(),
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+    })
+}
+
+fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
+    let curve = |tag| Curve::parse(values.text(tag, index)?);
+    let number = |tag| values.number(tag, index);
+    let word = |tag| values.word(tag, index);
+    Ok(Level {
+        disturbance: curve(6000)?,
+        gravity: curve(6001)?,
+        flexibility: curve(6002)?,
+        flexibility_profile: curve(6003)?,
+        length: curve(6004)?,
+        radius: curve(6005)?,
+        radius_profile: curve(6006)?,
+        start_angle: curve(6007)?,
+        gravity_profile: curve(6017)?,
+        sides: word(6008)?,
+        segments: word(6009)?,
+        children: [number(6010)?, number(6011)?],
+        frequency: number(6012)?,
+        twist: (number(26_021)?, curve(26_022)?),
+        same_twist: values.flag(26_023, index)?,
+        least_detail: [number(26_005)?, number(26_006)?],
+        flares: Flares {
+            count: word(16_003)?,
+            balance: number(16_004)?,
+            segment_exponent: number(16_002)?,
+            angle: [number(16_005)?, number(16_006)?],
+            angle_exponent: number(16_007)?,
+            distance: [number(16_008)?, number(16_009)?],
+            length: [number(16_010)?, number(16_011)?],
+            length_exponent: number(16_012)?,
+        },
+    })
+}
+
+impl Curve {
+    /// Reads `BezierSpline min max variance { count (x y tx ty reach)* }`.
+    fn parse(text: &str) -> Result<Self, Error> {
+        let mut words = text.split_ascii_whitespace();
+        let mut literal = |expected| {
+            (words.next() == Some(expected))
+                .then_some(())
+                .ok_or(Error::Invalid("SPT curve"))
+        };
+        literal("BezierSpline")?;
+        let mut numbers = [0.; 3];
+        for number in &mut numbers {
+            *number = curve_number(words.next())?;
+        }
+        let [from, to, variance] = numbers;
+        if words.next() != Some("{") {
+            return Err(Error::Invalid("SPT curve"));
+        }
+        let count: usize = words
+            .next()
+            .and_then(|word| word.parse().ok())
+            .filter(|count| *count > 0)
+            .ok_or(Error::Invalid("SPT curve point count"))?;
+        let mut points = Vec::new();
+        for _ in 0..count {
+            let mut point = [0.; 5];
+            for number in &mut point {
+                *number = curve_number(words.next())?;
+            }
+            let [x, y, tangent_x, tangent_y, reach] = point;
+            points.push(ControlPoint {
+                at: [x, y],
+                tangent: [tangent_x, tangent_y],
+                reach,
+            });
+        }
+        if words.next() != Some("}") || words.next().is_some() {
+            return Err(Error::Invalid("SPT curve end"));
+        }
+        Ok(Self {
+            range: [from, to],
+            variance,
+            points,
+        })
+    }
+}
+
+fn curve_number(word: Option<&str>) -> Result<f32, Error> {
+    word.and_then(|word| word.parse::<f32>().ok())
+        .filter(|number| number.is_finite())
+        .ok_or(Error::Invalid("SPT curve number"))
+}
+
+/// Payloads by tag, in stored order. A tag that belongs to a branch level or a
+/// leaf kind occurs once for each of them.
+#[derive(Default)]
+struct Values<'a>(BTreeMap<u32, Vec<&'a [u8]>>);
+
+impl<'a> Values<'a> {
+    fn len(&self, tag: u32) -> usize {
+        self.0.get(&tag).map_or(0, Vec::len)
+    }
+
+    fn bytes(&self, tag: u32, index: usize) -> Result<&'a [u8], Error> {
+        self.0
+            .get(&tag)
+            .and_then(|values| values.get(index))
+            .copied()
+            .ok_or(Error::Reference("SPT value"))
+    }
+
+    fn array<const N: usize>(&self, tag: u32, index: usize) -> Result<[u8; N], Error> {
+        self.bytes(tag, index)?
+            .try_into()
+            .map_err(|_| Error::Invalid("SPT value size"))
+    }
+
+    fn word(&self, tag: u32, index: usize) -> Result<u32, Error> {
+        self.array(tag, index).map(u32::from_le_bytes)
+    }
+
+    fn count(&self, tag: u32) -> Result<usize, Error> {
+        self.word(tag, 0).map(|count| count as usize)
+    }
+
+    fn flag(&self, tag: u32, index: usize) -> Result<bool, Error> {
+        self.array(tag, index).map(|[byte]| byte != 0)
+    }
+
+    fn number(&self, tag: u32, index: usize) -> Result<f32, Error> {
+        let number = f32::from_le_bytes(self.array(tag, index)?);
+        number
+            .is_finite()
+            .then_some(number)
+            .ok_or(Error::Invalid("SPT number"))
+    }
+
+    fn vector(&self, tag: u32, index: usize) -> Result<[f32; 3], Error> {
+        let mut reader = Reader::new(self.bytes(tag, index)?, "SPT vector");
+        let mut vector = [0.; 3];
+        for number in &mut vector {
+            *number = f32::from_bits(reader.word()?);
+        }
+        vector
+            .iter()
+            .all(|number| number.is_finite())
+            .then_some(vector)
+            .ok_or(Error::Invalid("SPT vector"))
+    }
+
+    fn text(&self, tag: u32, index: usize) -> Result<&'a str, Error> {
+        std::str::from_utf8(self.bytes(tag, index)?).map_err(|_| Error::Invalid("SPT text"))
+    }
+}
+
+/// Splits the stream into the values of the plant and those of its roots.
+fn read_values(spt: &[u8]) -> Result<(Values<'_>, Values<'_>), Error> {
+    let data = spt
+        .strip_prefix(HEADER)
+        .ok_or(Error::Invalid("SPT header version"))?;
+    let mut reader = Reader::new(data, "SPT values");
+    let mut plant = Values::default();
+    let mut roots = Values::default();
+    let mut in_roots = false;
+    while !reader.remaining().is_empty() {
+        let tag = reader.word()?;
+        match tag {
+            NEWER_SECTIONS => break,
+            ROOTS => in_roots = true,
+            ROOTS_END => in_roots = false,
+            _ => {}
+        }
+        let size = match payload(tag).ok_or(Error::Invalid("SPT tag"))? {
+            Payload::Bytes(size) => size,
+            Payload::Text => reader.count()?,
+            Payload::Rectangles => reader
+                .count()?
+                .checked_mul(32)
+                .ok_or(Error::Invalid("SPT rectangle count"))?,
+        };
+        let value = reader.take(size)?;
+        let values = if in_roots { &mut roots } else { &mut plant };
+        values.0.entry(tag).or_default().push(value);
+    }
+    if in_roots {
+        return Err(Error::Truncated("SPT roots"));
+    }
+    Ok((plant, roots))
+}
+
+/// What follows a tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Payload {
+    /// A fixed number of bytes, 0 for section marks.
+    Bytes(usize),
+    /// A length and that many bytes.
+    Text,
+    /// A count and that many groups of 8 floats.
+    Rectangles,
+}
+
+fn payload(tag: u32) -> Option<Payload> {
+    use Payload::{Bytes, Rectangles, Text};
+    Some(match tag {
+        // Section marks.
+        1001..=1005
+        | 1007..=1012
+        | 1015..=1017
+        | 7000
+        | 7001
+        | 8000
+        | 8001
+        | 9000
+        | 9001
+        | 9005
+        | 9006
+        | 10_000
+        | 10_001
+        | 11_000
+        | 11_001
+        | 12_000
+        | 12_001
+        | 13_000
+        | 13_001
+        | 14_000
+        | 14_001
+        | 15_000
+        | 15_001
+        | 16_000
+        | 16_001
+        | 18_000
+        | 18_001
+        | 19_000
+        | 19_001
+        | 20_000
+        | 20_001
+        | 23_000
+        | 23_001
+        | 25_000
+        | 25_001
+        | 26_000..=26_003
+        | 27_000
+        | 27_001
+        | 28_000
+        | 28_001
+        | 29_000
+        | 29_001
+        | 30_000
+        | 30_001
+        | 40_000
+        | 40_001
+        | 40_006..=40_008
+        | 50_000..=50_003
+        | 60_000..=60_005
+        | 60_009
+        | 70_000
+        | 70_001
+        | 71_000
+        | 71_002
+        | 71_005
+        | 71_011
+        | 71_014
+        | 71_015
+        | 72_000
+        | 72_004
+        | 73_000..=73_003
+        | 74_000
+        | 74_001 => Bytes(0),
+        // Flags.
+        2002 | 3003 | 3006 | 3009 | 4000 | 5006 | 6015 | 6016 | 10_006 | 10_007 | 13_007
+        | 15_002 | 20_003 | 20_004 | 22_000 | 25_007 | 26_009 | 26_023 | 27_002 | 28_002
+        | 50_006 | 50_007 | 50_009 | 50_011 | 50_012 | 50_018 | 72_001 => Bytes(1),
+        // Vectors and records of floats.
+        4001 | 4004..=4006 | 5000..=5004 | 18_002..=18_004 | 71_006..=71_009 => Bytes(12),
+        71_010 => Bytes(8),
+        12_002 => Bytes(16),
+        12_003 => Bytes(20),
+        12_004 => Bytes(24),
+        20_005 => Bytes(32),
+        8003 | 8005 | 8009 => Bytes(52),
+        // Text, including curves.
+        2000
+        | 4003
+        | 6000..=6007
+        | 6017
+        | 10_005
+        | 13_005
+        | 14_002
+        | 18_005
+        | 19_002
+        | 20_002
+        | 26_013
+        | 26_014
+        | 26_018..=26_020
+        | 26_022
+        | 60_006
+        | 70_002..=70_008
+        | 71_003 => Text,
+        10_002..=10_004 => Rectangles,
+        // Numbers.
+        1006
+        | 1014
+        | 2001
+        | 2003..=2007
+        | 3000..=3002
+        | 3004
+        | 3005
+        | 3007
+        | 3008
+        | 3010
+        | 4002
+        | 4007
+        | 5005
+        | 6008..=6014
+        | 8002
+        | 8004
+        | 8006..=8008
+        | 9002..=9004
+        | 9007..=9014
+        | 11_002
+        | 13_002..=13_004
+        | 13_006
+        | 13_008..=13_013
+        | 14_003..=14_008
+        | 15_003
+        | 16_002..=16_014
+        | 21_000
+        | 21_001
+        | 23_002
+        | 23_003
+        | 25_002..=25_006
+        | 26_004..=26_008
+        | 26_010..=26_012
+        | 26_015..=26_017
+        | 26_021
+        | 27_003..=27_006
+        | 28_003
+        | 28_004
+        | 29_002
+        | 30_002..=30_009
+        | 40_002..=40_005
+        | 50_004
+        | 50_005
+        | 50_008
+        | 50_010
+        | 50_013..=50_017
+        | 60_007
+        | 60_008
+        | 71_001
+        | 71_004
+        | 71_012
+        | 71_013
+        | 72_002
+        | 72_003
+        | 72_005
+        | 72_006
+        | 73_004..=73_006
+        | 74_002 => Bytes(4),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const CURVE: &str =
+        "BezierSpline 0.2 0.8 0.05\n{\n\t2\n\t0 1 0.6 -0.8 0.1\n\t1 0 0.6 0.8 0.3\n\n}\n";
+
+    fn mark(data: &mut Vec<u8>, tag: u32) {
+        data.extend(tag.to_le_bytes());
+    }
+
+    fn word(data: &mut Vec<u8>, tag: u32, value: u32) {
+        mark(data, tag);
+        data.extend(value.to_le_bytes());
+    }
+
+    fn number(data: &mut Vec<u8>, tag: u32, value: f32) {
+        word(data, tag, value.to_bits());
+    }
+
+    fn text(data: &mut Vec<u8>, tag: u32, value: &str) {
+        word(data, tag, value.len() as u32);
+        data.extend(value.as_bytes());
+    }
+
+    fn vector(data: &mut Vec<u8>, tag: u32, value: [f32; 3]) {
+        mark(data, tag);
+        for number in value {
+            data.extend(number.to_le_bytes());
+        }
+    }
+
+    /// Values of one level. `sides` tells the levels of a sample apart.
+    fn level(data: &mut Vec<u8>, sides: u32) {
+        mark(data, 1016);
+        for tag in (6000..=6007).chain([6017]) {
+            text(data, tag, CURVE);
+        }
+        word(data, 6008, sides);
+        word(data, 6009, 5);
+        for (tag, value) in [(6010, 0.25), (6011, 0.75), (6012, 40.)] {
+            number(data, tag, value);
+        }
+        mark(data, 1017);
+    }
+
+    /// Later sections of one level.
+    fn details(data: &mut Vec<u8>, flares: u32) {
+        word(data, 16_003, flares);
+        for tag in [16_002].into_iter().chain(16_004..=16_012) {
+            number(data, tag, tag as f32 - 16_000.);
+        }
+        number(data, 26_005, 0.8);
+        number(data, 26_006, 0.7);
+        number(data, 26_021, 45.);
+        text(data, 26_022, CURVE);
+        data.extend(26_023u32.to_le_bytes());
+        data.push(1);
+    }
+
+    fn sample() -> Vec<u8> {
+        let mut data = HEADER.to_vec();
+        text(&mut data, 2000, "C:\\art\\bark.tga");
+        word(&mut data, 2005, 189_553);
+        number(&mut data, 2006, 60.);
+        number(&mut data, 2007, 10.);
+        word(&mut data, 1014, 2);
+        level(&mut data, 8);
+        level(&mut data, 6);
+        mark(&mut data, 1015);
+        word(&mut data, 1006, 1);
+        vector(&mut data, 4001, [1., 0.5, 1.]);
+        text(&mut data, 4003, "leaf.tga");
+        vector(&mut data, 4004, [0.5, 0.25, 0.]);
+        vector(&mut data, 4005, [0.12, 0.1, 0.]);
+        text(&mut data, 14_002, "frond.tga");
+        details(&mut data, 3);
+        details(&mut data, 0);
+        word(&mut data, 16_013, 77);
+        mark(&mut data, ROOTS);
+        word(&mut data, 40_002, 1);
+        for (tag, value) in [(40_003, 0.02), (40_004, 0.05), (40_005, 2.)] {
+            number(&mut data, tag, value);
+        }
+        level(&mut data, 4);
+        details(&mut data, 1);
+        mark(&mut data, ROOTS_END);
+        data
+    }
+
+    #[test]
+    fn keeps_the_values_of_each_level_apart_from_the_roots() {
+        let recipe = recipe(&sample()).unwrap();
+        let values = |level: &Level| (level.sides, level.flares.count);
+        assert_eq!(
+            recipe.levels.iter().map(values).collect::<Vec<_>>(),
+            [(8, 3), (6, 0)]
+        );
+        assert_eq!(values(&recipe.roots.level), (4, 1));
+        assert_eq!(recipe.roots.parent_level, 1);
+        assert_eq!(recipe.roots.range, [0.02, 0.05]);
+        assert_eq!(recipe.roots.frequency, 2.);
+        assert_eq!((recipe.seed, recipe.flare_seed), (189_553, 77));
+        assert_eq!(recipe.size, [60., 10.]);
+        assert_eq!(recipe.bark, "C:\\art\\bark.tga");
+        assert_eq!(recipe.leaves[0].size, [0.12, 0.1, 0.]);
+        assert_eq!(recipe.fronds[0].texture, "frond.tga");
+        let trunk = &recipe.levels[0];
+        assert_eq!((trunk.children, trunk.frequency), ([0.25, 0.75], 40.));
+        assert_eq!((trunk.twist.0, trunk.same_twist), (45., true));
+        assert_eq!(trunk.flares.length, [10., 11.]);
+    }
+
+    #[test]
+    fn reads_the_range_variance_and_points_of_a_curve() {
+        assert_eq!(
+            Curve::parse(CURVE).unwrap(),
+            Curve {
+                range: [0.2, 0.8],
+                variance: 0.05,
+                points: vec![
+                    ControlPoint {
+                        at: [0., 1.],
+                        tangent: [0.6, -0.8],
+                        reach: 0.1
+                    },
+                    ControlPoint {
+                        at: [1., 0.],
+                        tangent: [0.6, 0.8],
+                        reach: 0.3
+                    },
+                ],
+            }
+        );
+        for broken in [
+            CURVE.replace("Bezier", "Linear"),
+            CURVE.replace("\t2\n", "\t3\n"),
+            CURVE.replace("\t2\n", "\t1\n"),
+            CURVE.replace("\t2\n", "\t0\n"),
+            CURVE.replace("0.05", "NaN"),
+            CURVE.replace('}', ""),
+        ] {
+            assert!(Curve::parse(&broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn stops_at_the_sections_of_a_newer_writer() {
+        let expected = recipe(&sample()).unwrap();
+        let mut newer = sample();
+        mark(&mut newer, NEWER_SECTIONS);
+        newer.extend([0xff; 7]);
+        assert_eq!(recipe(&newer).unwrap(), expected);
+        let mut unknown = sample();
+        mark(&mut unknown, 75_001);
+        assert!(recipe(&unknown).is_err());
+    }
+
+    #[test]
+    fn rejects_a_truncated_or_incomplete_definition() {
+        let data = sample();
+        for end in 0..data.len() {
+            assert!(recipe(&data[..end]).is_err(), "{end}");
+        }
+        let mut infinite = HEADER.to_vec();
+        number(&mut infinite, 2006, f32::INFINITY);
+        let (values, _) = read_values(&infinite).unwrap();
+        assert!(values.number(2006, 0).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn handles_untrusted_inputs(
+            bytes in prop::collection::vec(any::<u8>(), 0..512),
+            at in any::<prop::sample::Index>(),
+            curve in "BezierSpline [0-9. {}\n-]{0,64}",
+        ) {
+            let _ = recipe(&bytes);
+            let mut data = sample();
+            let at = at.index(data.len());
+            let end = (at + bytes.len()).min(data.len());
+            data[at..end].copy_from_slice(&bytes[..end - at]);
+            let _ = recipe(&data);
+            let _ = Curve::parse(&curve);
+        }
+    }
+}

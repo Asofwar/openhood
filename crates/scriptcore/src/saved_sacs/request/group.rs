@@ -197,8 +197,9 @@ impl SavedDriver {
                 .is_some_and(|p| p.control == CONTROL_GROUP)
     }
 
-    /// The role that takes a request. The leader takes one for a shared
-    /// state, unless the way of the role itself is shared from end to end.
+    /// The role that takes a request. A role that is led takes no steps, so
+    /// the leader takes one for a shared state. Only where a path would end
+    /// the group on its way the role needs the target for itself.
     pub(super) fn recipient(&self, actor: u32, state: u32) -> u32 {
         let Some(leader) = self.leader().filter(|&leader| leader != actor) else {
             return actor;
@@ -206,18 +207,68 @@ impl SavedDriver {
         if !self.is_shared(state) || !self.stands(actor) {
             return actor;
         }
-        let mut at = match self.actors.get(&actor) {
+        let current = match self.actors.get(&actor) {
             Some(p) => p.current,
             None => self.playback(actor).current,
         };
-        // The path visits a state at most once.
-        for _ in 0..=self.graph.transitions.len() {
-            match next_edge(&self.graph, at, state, Way::ToTarget) {
-                Some(next) if next == state => return actor,
-                Some(next) if next != at && self.is_shared(next) => at = next,
-                _ => break,
+        if leaves_shared_states(&self.graph, state, &mut vec![current]) {
+            actor
+        } else {
+            leader
+        }
+    }
+}
+
+/// Whether some way to `target` that continues `path` crosses a state that is
+/// not shared. Every way counts here, not only the shortest one. None visits
+/// a state twice or crosses a public state that only an explicit request
+/// enters.
+fn leaves_shared_states(graph: &GraphDefinitions, target: u32, path: &mut Vec<u32>) -> bool {
+    for (next, shared) in crossings(graph, target, path) {
+        path.push(next);
+        let leaves = if shared {
+            leaves_shared_states(graph, target, path)
+        } else {
+            leads_to(graph, target, path)
+        };
+        path.pop();
+        if leaves {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path` can be continued to `target`.
+fn leads_to(graph: &GraphDefinitions, target: u32, path: &[u32]) -> bool {
+    let mut seen = path.to_vec();
+    let mut at = seen.len() - 1;
+    while let Some(state) = seen.get(at) {
+        let successors = graph.transitions.get(state).map(|state| &state.successors);
+        if successors.is_some_and(|next| next.contains(&target)) {
+            return true;
+        }
+        let next = crossings(graph, target, &seen[..=at]);
+        for (next, _) in next {
+            if !seen.contains(&next) {
+                seen.push(next);
             }
         }
-        leader
+        at += 1;
     }
+    false
+}
+
+/// The states a way to `target` can cross after the last one of `path`, and
+/// whether they are shared.
+fn crossings(graph: &GraphDefinitions, target: u32, path: &[u32]) -> Vec<(u32, bool)> {
+    const CLOSED: u32 = PUBLIC | EXPLICIT;
+    let last = path.last().and_then(|at| graph.transitions.get(at));
+    let successors = last.into_iter().flat_map(|state| &state.successors);
+    successors
+        .filter(|&next| *next != target && !path.contains(next))
+        .filter_map(|&next| Some((next, graph.transitions.get(&next)?.flags)))
+        .filter(|&(_, flags)| flags & CLOSED != CLOSED)
+        .map(|(next, flags)| (next, flags & SYNC != 0))
+        .collect()
 }

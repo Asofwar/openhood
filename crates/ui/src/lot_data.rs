@@ -166,7 +166,7 @@ fn prepare_lot_textures(
             let Some(&key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 break;
             };
-            let texture = prepare(key);
+            let texture = oh_assets::background::share(|| prepare(key));
             done.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(key, texture);

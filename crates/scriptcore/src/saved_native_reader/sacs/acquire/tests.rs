@@ -6,6 +6,8 @@ use oh_world::native_objects::{NativeObjectState, NativeObjects};
 const HOST: u64 = 0xfedc_ba98_7654_3210;
 
 #[cfg(native_stubs)]
+mod carried;
+#[cfg(native_stubs)]
 mod clip_carry;
 #[cfg(native_stubs)]
 mod clip_events;

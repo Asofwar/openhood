@@ -70,21 +70,26 @@ fn normalize_categories(object: &mut objd::Object) {
         }
     }
     if object.build_categories == EMPTY {
-        for (source, target) in [
-            (3, 1),
-            (4, 2),
-            (5, 3),
-            (7, 5),
-            (11, 6),
-            (12, 7),
-            (13, 9),
-            (14, 4),
-        ] {
-            if object.object_flags & (1 << source) != 0 {
-                object.build_categories |= 1 << target;
-            }
-        }
+        object.build_categories |= build_categories(object.object_flags);
     }
+}
+
+/// The build categories TS3W derives from the object flags of a record
+/// without any.
+pub(crate) fn build_categories(object_flags: u32) -> u32 {
+    [
+        (3, 1),
+        (4, 2),
+        (5, 3),
+        (7, 5),
+        (11, 6),
+        (12, 7),
+        (13, 9),
+        (14, 4),
+    ]
+    .into_iter()
+    .filter(|&(source, _)| object_flags & (1 << source) != 0)
+    .fold(0, |categories, (_, target)| categories | 1 << target)
 }
 
 impl Product {

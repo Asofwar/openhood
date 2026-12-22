@@ -9,7 +9,7 @@ use oh_world::native_objects::{
     attachment::resting_bone_frame, rotate_vector, slot_rotation, NativeWorldPose,
 };
 
-use super::{queried_pose_in, swarm::attachment::Binding, Reader};
+use super::{display_pose, queried_pose_in, swarm::attachment::Binding, Reader};
 use crate::{
     estimates::{inverse_sqrt, reciprocal},
     sim_frame::{pose::sample_pose, SimSampleV1},
@@ -145,14 +145,17 @@ fn pose(reader: &Reader, guid: u64) -> Result<Option<NativeWorldPose>> {
     queried_pose_in(reader, guid).map_err(|()| anyhow!("unresolved LookAt pose for {guid:016X}"))
 }
 
-/// The queue uses the RSLT matrix. Joint tracking belongs to the animator.
+/// The queue uses the static pose of the target and the RSLT matrix. Joint
+/// tracking belongs to the animator.
 pub(super) fn resolve(
     reader: &Reader,
     target: u64,
     slot: u32,
     offset: [f32; 3],
 ) -> Result<[f32; 3]> {
-    let Some(owner) = pose(reader, target)? else {
+    let owner = display_pose(reader, target)
+        .map_err(|()| anyhow!("unresolved LookAt pose for {target:016X}"))?;
+    let Some(owner) = owner else {
         return Ok(offset);
     };
     let Some(row) = named_slot(reader, target, slot)? else {
@@ -468,6 +471,8 @@ pub(super) mod tests {
         };
         use crate::sim_frame::{pose::tests::linear_clip, SimSampleV1};
         use oh_formats::types;
+        /// The owner's pose, the static frame of row 10 and two metres up.
+        const ROW: [f32; 3] = [6., 8., 29.];
         let _serial = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -524,23 +529,37 @@ pub(super) mod tests {
         };
         assert_eq!(bind(999, 0., 0), 8);
         assert_eq!(bind(3, 0., 1), 5);
+        let shown = || {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            world.world_pose(12).unwrap().position
+        };
+        // Scripts read the static pose, which animation never moves.
+        let point = || {
+            let point = crate::saved_native_reader::object_position(12);
+            assert_eq!(
+                crate::saved_native_reader::object_display_position(12),
+                point
+            );
+            point
+        };
+        // No slot follows bone 2 except a routing row, which a bone lookup
+        // skips: the child stands on the bone's rest pose.
+        assert_eq!(bind(2, 2., 0), 0);
+        assert_eq!((shown(), point()), ([10., 7., 30.], [10., 7., 30.]));
+        // The containment row 10 follows bone 3 and lends its own frame.
         assert_eq!(bind(3, 2., 0), 0);
-        assert_eq!(
-            crate::saved_native_reader::object_display_position(12),
-            [9., 7.5, 30.]
-        );
+        assert_eq!((shown(), point()), ([9., 7.5, 30.], ROW));
         assert_eq!(bind(3, 0.5, 0), 1);
-        assert_eq!(
-            crate::saved_native_reader::object_display_position(12),
-            [9., 6., 30.]
-        );
+        assert_eq!(shown(), [9., 6., 30.]);
+        assert_eq!(point(), [ROW[0], ROW[1] - 1.5, ROW[2]]);
         let link = crate::saved_native_reader::parent_attachment(12)
             .flatten()
             .unwrap();
         assert_eq!((link.guid, link.slot_hash, link.flags), (11, 3, [0, 1]));
         assert_eq!(crate::slots::attach_to_slot(12, 11, 10, 1, 0), 0);
-        let point = || crate::saved_native_reader::object_display_position(12);
-        assert_eq!(point(), [9., 5.5, 30.]);
+        assert_eq!(shown(), [9., 5.5, 30.]);
+        assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
         for (seconds, y) in [(0.25, 6.), (0.75, 8.)] {
             let sample = SimSampleV1 {
                 clip_instance: clip_key.instance,
@@ -562,12 +581,147 @@ pub(super) mod tests {
                 .unwrap()
                 .route_samples(1, &[sample]);
             assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
-            assert_eq!(point(), [10., y, 30.]);
+            assert_eq!(shown(), [10., y, 30.]);
+            assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
+            // The look-at queue measures its angles between static poses.
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let target = resolve(reader, 12, 0, [0.; 3])?;
+            assert_eq!(target, [ROW[0], ROW[1] - 2., ROW[2]]);
         }
         assert_eq!(crate::saved_native_reader::detach_from_parent(12), 1);
         crate::saved_native_reader::component_queries::stop_all_animation(11);
         assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
-        assert_eq!(point(), [10., 8., 30.]);
+        // The original writes back the static pose it read before the detach.
+        assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
+        assert_eq!(shown(), point());
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// A saved link to a bone follows the bone on the screen, like a link of a
+    /// script or a clip. Scripts still read the static pose. Without the bone
+    /// the object keeps its saved frame, and that refuses nothing.
+    #[test]
+    fn a_saved_object_on_a_bone_follows_the_animation() -> Result<()> {
+        use crate::saved_native_reader::component_queries::{
+            playback::{self, ROUTE_PRIORITY},
+            SavedComponents,
+        };
+        use crate::sim_frame::{pose::tests::linear_clip, SimSampleV1};
+        use oh_formats::types;
+        use oh_world::native_objects::NativeParent;
+        const FRAME: [[f32; 4]; 3] = [[1., 0., 0., 0.], [0., 1., 0., 9.], [0., 0., 1., 0.]];
+        const STATIC: [f32; 3] = [10., 13., 30.];
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rig_key = Tgi {
+            type_id: types::RIG,
+            ..SLOTS
+        };
+        let clip_key = Tgi {
+            type_id: types::CLIP,
+            ..SLOTS
+        };
+        let mut package = PackageWriter::new();
+        package.add(SLOTS, &table_with_flags(0), false)?;
+        package.add(rig_key, &rig(), false)?;
+        package.add(clip_key, &linear_clip()?.1, false)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(
+            Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let on_bone = |guid, bone| NativeObjectState {
+            guid,
+            transform: Some(NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: Some(NativeParent {
+                    guid: 11,
+                    slot_hash: bone,
+                    flags: [0, 1],
+                }),
+            }),
+            ..owner()
+        };
+        let world = NativeObjects::from_saved_with_links(
+            [owner(), on_bone(12, 3), on_bone(13, 999)],
+            [((11, 3, true), FRAME), ((11, 999, true), FRAME)],
+        )?;
+        let mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        mounted.set_visual_bindings(Default::default(), [(11, (rig_key, false))].into())?;
+        let places = |guid| {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            [world.world_pose(guid), world.transform_pose(guid)].map(|pose| pose.unwrap().position)
+        };
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .components
+            .insert(11, SavedComponents::created_object(true));
+        assert!(playback::advance(0.1, 0.1));
+        assert_eq!(places(12), [[9., 5.5, 30.], STATIC]);
+        for (seconds, y) in [(0.25, 6.), (0.75, 8.)] {
+            let sample = SimSampleV1 {
+                clip_instance: clip_key.instance,
+                seconds,
+                weight: 1.,
+                priority: ROUTE_PRIORITY,
+                ..Default::default()
+            };
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .components
+                .get_mut(&11)
+                .unwrap()
+                .animation_mut()
+                .unwrap()
+                .route_samples(1, &[sample]);
+            assert!(playback::advance(0.1, 0.1));
+            assert_eq!(places(12), [[10., y, 30.], STATIC]);
+        }
+        assert_eq!(places(13), [STATIC; 2]);
+        assert!(mounted.unsupported_calls()?.is_empty());
+
+        // A bone that cannot be read later refuses nothing either: no script
+        // attached the object. It keeps its last frame and follows again as
+        // soon as the bone is back.
+        let use_rig = |key| {
+            let mut readers = READERS.lock().unwrap();
+            let rigs = &mut readers.active.as_mut().unwrap().animation_rigs;
+            rigs.insert(11, (key, false));
+        };
+        let missing = Tgi {
+            instance: 77,
+            ..rig_key
+        };
+        let last = places(12);
+        use_rig(missing);
+        for _ in 0..3 {
+            assert!(playback::advance(0.1, 0.1));
+            assert_eq!(places(12), last);
+        }
+        assert!(mounted.unsupported_calls()?.is_empty());
+        use_rig(rig_key);
+        assert!(playback::advance(0.1, 0.1));
+        assert_eq!(places(12), last);
+
+        // A script that sets the rig attaches the object anew, but the link
+        // is still the saved one.
+        assert_eq!(super::super::slot_links::set_rig(11, rig_key), 0);
+        use_rig(missing);
+        assert!(playback::advance(0.1, 0.1));
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }

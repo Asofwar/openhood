@@ -1,13 +1,17 @@
 //! Rain puddle natives over the mounted save.
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+};
 
 use anyhow::Context;
 use oh_dbpf::{Package, Tgi};
 
-use super::READERS;
+use super::{snow, READERS};
 use crate::{
-    rain_puddles::{self, Noise, Part, PuddleLot as _},
+    rain_puddles::{self, Drained, Noise, Part, PuddleLot as _},
     route_plan::Unsupported,
     route_search::world_lot::LotView,
 };
@@ -46,21 +50,25 @@ fn wetness() -> f32 {
 /// Only the rain feature has a world-position implementation. Its quarter
 /// comes from the position, independently of the supplied coverage mask.
 pub(crate) fn world_feature(position: [f32; 3], flags: i32, _mask: u16) -> i8 {
-    if flags != 4 || crate::resources::installed_product_flags() & 0x8000 == 0 {
+    if flags != 4 {
         return 0;
+    }
+    lies_at(position).map(i8::from).unwrap_or_else(|_| {
+        super::record_unimplemented("World_HasFloorFeaturesWorldPosImpl");
+        0
+    })
+}
+
+/// Whether rain has left a puddle at a world point, on a lot or not.
+pub(super) fn lies_at(position: [f32; 3]) -> Result<bool, Unsupported> {
+    if crate::resources::installed_product_flags() & 0x8000 == 0 {
+        return Ok(false);
     }
     let wet = wetness();
     if !reaches_threshold(255., wet) {
-        return 0;
+        return Ok(false);
     }
-    noise()
-        .ok_or(Unsupported)
-        .and_then(|noise| rain_at(position, noise, wet))
-        .map(i8::from)
-        .unwrap_or_else(|_| {
-            super::record_unimplemented("World_HasFloorFeaturesWorldPosImpl");
-            0
-        })
+    rain_at(position, noise().ok_or(Unsupported)?, wet)
 }
 
 pub(super) fn rain_at(position: [f32; 3], noise: &Noise, wet: f32) -> Result<bool, Unsupported> {
@@ -84,9 +92,10 @@ pub(super) fn rain_at(position: [f32; 3], noise: &Noise, wet: f32) -> Result<boo
         if !lot.contains(local) || lot.special || (lot.submerged && below_sea) {
             return Ok(false);
         }
-        let rain = crate::save_handles::puddle_lot(package.clone(), lot.id, routing.sea_level)
+        let mut rain = crate::save_handles::puddle_lot(package.clone(), lot.id, routing.sea_level)
             .map_err(|_| Unsupported)?
             .ok_or(Unsupported)?;
+        rain.set_greenhouse(snow::greenhouse_center(reader, lot.id));
         let part = Part::at([local.x, local.z], lot.floor_level_checked(local, true)?);
         if rain.room(part) != Some(0) {
             return Ok(false);
@@ -95,8 +104,32 @@ pub(super) fn rain_at(position: [f32; 3], noise: &Noise, wet: f32) -> Result<boo
             level: lot.floor_level(local)?,
             ..part
         };
-        Ok(rain_puddles::admits(&rain, noise, actual))
+        let drained = drained(&package, lot.id, &rain, noise);
+        Ok(rain_puddles::admits(&rain, noise, &drained, actual))
     })
+}
+
+/// The dried puddles of a lot, kept while the save package is the same:
+/// every edit of a lot installs a new one.
+fn drained(
+    package: &Arc<Package>,
+    id: u64,
+    lot: &crate::save_handles::PuddleLot,
+    noise: &Noise,
+) -> Arc<Drained> {
+    type Lots = HashMap<u64, Arc<Drained>>;
+    static KEPT: Mutex<Option<(Weak<Package>, Lots)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if !kept
+        .as_ref()
+        .is_some_and(|(of, _)| of.as_ptr() == Arc::as_ptr(package))
+    {
+        *kept = None;
+    }
+    let (_, lots) = kept.get_or_insert_with(|| (Arc::downgrade(package), Lots::new()));
+    lots.entry(id)
+        .or_insert_with(|| Arc::new(Drained::new(lot, noise)))
+        .clone()
 }
 
 fn wet_at(noise: &Noise, [x, _, z]: [f32; 3], wet: f32) -> bool {
@@ -114,6 +147,7 @@ pub(super) struct TileRain<'a> {
     lot: LotView,
     rain: crate::save_handles::PuddleLot,
     noise: &'a Noise,
+    drained: Arc<Drained>,
     wet: f32,
 }
 
@@ -122,6 +156,7 @@ impl TileRain<'static> {
         package: &std::sync::Arc<Package>,
         id: u64,
         sea: Option<f32>,
+        greenhouse: Option<[f32; 3]>,
     ) -> anyhow::Result<Option<Self>> {
         let wet = wetness();
         if crate::resources::installed_product_flags() & 0x8000 == 0
@@ -129,13 +164,16 @@ impl TileRain<'static> {
         {
             return Ok(None);
         }
-        let Some(rain) = crate::save_handles::puddle_lot(package.clone(), id, sea)? else {
+        let Some(mut rain) = crate::save_handles::puddle_lot(package.clone(), id, sea)? else {
             return Ok(None);
         };
+        rain.set_greenhouse(greenhouse);
+        let noise = noise().context("missing rain noise")?;
         Ok(Some(Self {
             lot: LotView::read(package, id).context("missing rain lot")?,
+            drained: drained(package, id, &rain, noise),
             rain,
-            noise: noise().context("missing rain noise")?,
+            noise,
             wet,
         }))
     }
@@ -160,26 +198,32 @@ impl TileRain<'_> {
             .ok()
             .context("missing rain floor")?;
         let part = Part::at([local.x, local.z], level);
-        Ok(rain_puddles::admits(&self.rain, self.noise, part))
+        Ok(rain_puddles::admits(
+            &self.rain,
+            self.noise,
+            &self.drained,
+            part,
+        ))
     }
 }
 
-fn lot(lot_id: u64) -> Option<crate::save_handles::PuddleLot> {
-    let sea_level = {
+fn lot(lot_id: u64) -> Option<(Arc<Package>, crate::save_handles::PuddleLot)> {
+    let (sea_level, greenhouse) = {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
         if !reader.lot_ids.contains(&lot_id) {
             return None;
         }
-        reader
-            .routing
-            .as_ref()
-            .and_then(|routing| routing.sea_level)
+        let routing = reader.routing.as_ref();
+        (
+            routing.and_then(|routing| routing.sea_level),
+            snow::greenhouse_center(reader, lot_id),
+        )
     };
     let package = crate::save_resource_scope::active_package().ok()??;
-    crate::save_handles::puddle_lot(package, lot_id, sea_level)
-        .ok()
-        .flatten()
+    let mut lot = crate::save_handles::puddle_lot(package.clone(), lot_id, sea_level).ok()??;
+    lot.set_greenhouse(greenhouse);
+    Some((package, lot))
 }
 
 /// `World_HasAnyValidRainPuddlesOnLotImpl`: the weather is wet enough and
@@ -194,9 +238,10 @@ fn positions(lot_id: u64) -> Option<Vec<[f32; 3]>> {
     if wet < rain_puddles::THRESHOLD {
         return None;
     }
-    let lot = lot(lot_id)?;
+    let (package, lot) = lot(lot_id)?;
     let noise = noise()?;
-    let parts = rain_puddles::admissible_parts(&lot, noise);
+    let drained = drained(&package, lot_id, &lot, noise);
+    let parts = rain_puddles::admissible_parts(&lot, noise, &drained);
     let positions = rain_puddles::puddles(&lot, noise, &parts, wet);
     (!positions.is_empty()).then_some(positions)
 }
@@ -245,6 +290,7 @@ mod tests {
             lot: LotView::read(&package, id).unwrap(),
             rain: crate::save_handles::puddle_lot(package, id, Some(2.))?.unwrap(),
             noise: &noise,
+            drained: Default::default(),
             wet: 1.,
         };
         assert!(tiles.at_corner([1, 1])?);

@@ -7,7 +7,7 @@ mod color;
 mod jet_rate;
 mod scratch;
 mod visibility;
-pub use color::{ColorMessage, ColorMessage as OpacityMessage, ModelColor};
+pub use color::{ColorMessage, ColorMessage as OpacityMessage, ModelColor, TRANSPARENT};
 pub use jet_rate::JetRate;
 pub use scratch::SCRATCH_FIXUP;
 
@@ -316,7 +316,7 @@ pub struct Changes {
 impl NativeObjects {
     /// Native snow notifications skip owners with the Sim or Effect component.
     pub fn exclude_snow_scene(&mut self, guid: u64) {
-        self.bump_revision();
+        self.touch(guid);
         if let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|h| self.entity_for_handle(h))
@@ -346,7 +346,7 @@ impl NativeObjects {
             return Some(false);
         }
         visual.light_rig = id;
-        self.bump_revision();
+        self.touch(owner);
         Some(true)
     }
 
@@ -359,7 +359,7 @@ impl NativeObjects {
         ghost_type: u32,
         age_gender_species: u32,
     ) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -378,7 +378,7 @@ impl NativeObjects {
 
     /// The version-eight loader clears the propagate-fade bit before PostLoad.
     pub fn propagate_fade(&mut self, owner: u64, enabled: bool) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         self.set_fade_flag(owner, enabled, FadeFlag::Propagate)
     }
 
@@ -396,7 +396,7 @@ impl NativeObjects {
             entity,
             action: SceneAction::SuppressModel(suppressed),
         });
-        self.bump_revision();
+        self.touch(owner);
         Some(true)
     }
 
@@ -404,7 +404,7 @@ impl NativeObjects {
     /// state to the scene. Returns `None` without a VisualState, otherwise
     /// whether the bit changed.
     pub fn set_on_active_lot(&mut self, owner: u64, on: bool) -> Option<bool> {
-        self.bump_revision();
+        self.touch(owner);
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         let mut appearance = self.world.get_mut::<Appearance>(entity)?;
         let visual = appearance.visual.as_mut()?;
@@ -438,12 +438,12 @@ impl NativeObjects {
     /// `World_ObjectSetNeverFade` toggles VisualState bit `0x200`, which the
     /// loader also clears. The scene stores it as model flag `0x20`.
     pub fn set_never_fade(&mut self, owner: u64, enabled: bool) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         self.set_fade_flag(owner, enabled, FadeFlag::Never)
     }
 
     fn set_fade_flag(&mut self, owner: u64, enabled: bool, flag: FadeFlag) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -486,7 +486,7 @@ impl NativeObjects {
         values: Vec<f32>,
         female: bool,
     ) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -518,7 +518,7 @@ impl NativeObjects {
     }
 
     fn update_visual_overrides(&mut self, owner: u64, remove: Option<u16>) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -570,7 +570,7 @@ impl NativeObjects {
         catalog: Option<bool>,
         parent: bool,
     ) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -595,7 +595,7 @@ impl NativeObjects {
     /// A changed aggregate also reaches the children of an owner without the
     /// Sim or Effect component: their parent reason takes the new aggregate.
     pub fn set_leaf_snow(&mut self, owner: u64, enabled: bool, seasons: bool) -> Option<bool> {
-        self.bump_revision();
+        self.touch(owner);
         self.change_snow(owner, seasons, |blockers| {
             if enabled {
                 blockers & !(1 << 19)
@@ -615,7 +615,7 @@ impl NativeObjects {
         parent_blocked: bool,
         seasons: bool,
     ) -> Option<bool> {
-        self.bump_revision();
+        self.touch(owner);
         self.change_snow(owner, seasons, |blockers| {
             let blockers = match catalog {
                 Some(catalog) => (blockers & !(1 << 20)) | u32::from(catalog) << 20,
@@ -638,7 +638,7 @@ impl NativeObjects {
         seasons: bool,
         change: impl FnOnce(u32) -> u32,
     ) -> Option<bool> {
-        self.bump_revision();
+        self.touch(owner);
         let entity = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))?;
@@ -691,7 +691,7 @@ impl NativeObjects {
     }
 
     pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
-        self.bump_revision();
+        self.touch(owner);
         let Some(handle) = self.handle_for_guid(owner) else {
             return;
         };
@@ -720,7 +720,7 @@ impl NativeObjects {
     }
 
     pub fn update_appearance(&mut self, owner: u64, command: Command) -> Changes {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -776,7 +776,7 @@ impl NativeObjects {
     }
 
     pub fn bind_catalog_materials(&mut self, owner: u64, bindings: CatalogMaterials) {
-        self.bump_revision();
+        self.touch(owner);
         if let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -824,7 +824,7 @@ impl NativeObjects {
         key: oh_dbpf::Tgi,
         bounds: Option<oh_dbpf::Tgi>,
     ) -> Option<bool> {
-        self.bump_revision();
+        self.touch(owner);
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         let mut appearance = self.world.get_mut::<Appearance>(entity)?;
         appearance.material?;
@@ -908,7 +908,7 @@ impl NativeObjects {
 
     /// Deliver FIFO scene messages before advancing the current frame's weights.
     pub fn advance_material_blends(&mut self, seconds: f32) {
-        self.bump_revision();
+        self.touch_none();
         while let Some(message) = self.material_messages.pop_front() {
             let SceneAction::Blend {
                 target,
@@ -1012,6 +1012,7 @@ impl NativeObjects {
             }
         }
         self.advance_colors(seconds);
+        self.follow_parent_fades();
         let mut completed = Vec::new();
         for (entity, mut blend, mut draw) in self
             .world

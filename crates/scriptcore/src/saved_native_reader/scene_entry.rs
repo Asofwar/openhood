@@ -2,8 +2,10 @@
 
 use anyhow::{anyhow, ensure, Context, Result};
 
+use oh_world::native_objects::appearance::TRANSPARENT;
+
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
-use crate::model_frame::{CreatedModelV1, CreatedModelV2, SlotModelV1};
+use crate::model_frame::{CreatedModelV1, CreatedModelV3, SlotModelV1};
 
 pub(crate) struct Receivers {
     pub(crate) realtime: bool,
@@ -164,6 +166,20 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
 }
 
 pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
+    model_present(reader, guid) && opacity(reader, guid) >= TRANSPARENT
+}
+
+/// The opacity a view of the lot gives the model. The creation room shows its
+/// models at full strength.
+pub(super) fn opacity(reader: &Reader, guid: u64) -> f32 {
+    if reader.cas_scene.camera() {
+        return 1.;
+    }
+    reader.world.model_opacity(guid).unwrap_or(1.)
+}
+
+/// Whether a view of the lot has the model, even if it is transparent.
+pub(super) fn model_present(reader: &Reader, guid: u64) -> bool {
     if !reader.cas_scene.world(guid) {
         return false;
     }
@@ -208,6 +224,7 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
                         .world
                         .model_draw_state(guid)
                         .is_some_and(|m| m.do_not_draw)
+                    || reader.world.is_transparent(guid)
             })
             .collect(),
     )
@@ -272,7 +289,7 @@ pub(crate) fn object_overlays(
     })
 }
 
-pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
+pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV3>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
     let preview = crate::user_tools::input::preview_target().filter(|(owner, ..)| *owner == lot);
@@ -367,10 +384,13 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
                 meteor[..7].copy_from_slice(fields);
                 meteor[7] = now;
             }
-            Some(CreatedModelV2 {
+            Some(CreatedModelV3 {
                 model,
                 has_meteor: u32::from(shadow.is_some()),
                 meteor,
+                catalog_type: object.catalog.map_or(0, |key| key.type_id),
+                catalog_group: object.catalog.map_or(0, |key| key.group),
+                catalog_instance: object.catalog.map_or(0, |key| key.instance),
             })
         })
         .collect::<Vec<_>>();
@@ -540,6 +560,15 @@ mod tests {
         assert_eq!((nodes[0].model.level, nodes[0].model.room), (0, 7));
         assert_eq!(nodes[0].model.world[3], position);
         assert_eq!(nodes[0].has_meteor, 0);
+        // The viewer finds the walls behind the object by its catalog product.
+        assert_eq!(
+            (
+                nodes[0].catalog_type,
+                nodes[0].catalog_group,
+                nodes[0].catalog_instance
+            ),
+            (types::OBJD, 3, 5)
+        );
         assert_eq!(
             reader::set_visual_override(object.guid, 1, Some(Some(vec![1.; 6]))),
             1

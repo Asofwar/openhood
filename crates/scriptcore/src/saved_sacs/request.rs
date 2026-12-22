@@ -43,6 +43,10 @@ const SYNC: u32 = 64;
 const JOIN: u32 = 0x80;
 const EXPLICIT: u32 = 0x100;
 const CONTROL_ACTIVE_ACTORS: u32 = 1;
+/// A graph with this flag holds the last pose of its clips.
+const HOLD_POSES: u32 = 8;
+/// A clip of this priority holds its pose on an object that has SACS.
+const HELD_PRIORITY: u32 = 10_000;
 
 /// `Play` and `Stop` nodes: which clip of an entry leads it. Both bits
 /// together leave the choice to the other nodes.
@@ -133,6 +137,17 @@ pub(crate) enum ClipAction {
     },
 }
 
+/// Where an effect that a clip starts is kept.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EffectPlace {
+    /// A role of the driver, which has the effect like a prop.
+    Role(u32),
+    /// A name only this clip knows. The effect ends when nothing holds the
+    /// token any more: neither the clip nor an event still to be carried out.
+    Clip { name: u32, clip: Arc<()> },
+}
+
 /// An event that names roles by their hashes.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
@@ -158,15 +173,15 @@ pub(crate) enum RoleAction {
         name: Arc<str>,
         clip: oh_dbpf::Tgi,
     },
-    /// Starts a visual effect that the driver keeps under the name `start`.
     Effect {
-        start: u32,
-        target: u32,
+        start: EffectPlace,
+        /// `None` for the object that plays the clip.
+        target: Option<u32>,
         link: BoneLink,
         name: Arc<str>,
     },
     StopEffect {
-        start: u32,
+        start: EffectPlace,
     },
 }
 
@@ -1781,6 +1796,8 @@ impl SavedDriver {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
                                 names,
+                                holds_pose: self.graph.flags & HOLD_POSES != 0
+                                    || priority == HELD_PRIORITY && props.has_sacs(object),
                                 ..ActiveClip::default()
                             }),
                         }

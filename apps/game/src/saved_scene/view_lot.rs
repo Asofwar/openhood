@@ -19,8 +19,8 @@ use oh_scriptcore::{
 use oh_world::lot_lighting_job::FRAME_BUDGET;
 
 use super::{
-    photo_queue, window, LiveSceneSources, LotDetails, SavedSceneRenderer, Status,
-    OTHER_LOT_LIGHTING,
+    device::DeviceLoss, photo_queue, window, LiveSceneSources, LotDetails, SavedSceneRenderer,
+    Status, OTHER_LOT_LIGHTING,
 };
 
 /// Distance from the camera's target within which a lot without a priority is
@@ -129,12 +129,19 @@ fn looked_at(
     }
 }
 
+/// The next lot of the window since it is open.
+struct Settling {
+    lot: u64,
+    since: Instant,
+    /// The device that it is open on. After a loss it loads anew.
+    device: DeviceLoss,
+}
+
 /// What the render worker remembers about the camera between live frames.
 pub(super) struct View {
     lots: ViewLot,
     last_frame: Instant,
-    /// The next lot of the window since it is open.
-    settling: Option<(u64, Instant)>,
+    settling: Option<Settling>,
 }
 
 impl View {
@@ -169,7 +176,22 @@ impl View {
     /// Whether each live frame draws the lot: the window shows it or is about
     /// to. Any other draw would lack the live state and hide its Sims.
     pub(super) fn draws(&self, lot: u64, shown: u64) -> bool {
-        lot == shown || self.settling.is_some_and(|(settling, _)| settling == lot)
+        lot == shown || self.settling.as_ref().is_some_and(|next| next.lot == lot)
+    }
+
+    /// Since when `lot`, the next one of the window, is open on `device`.
+    fn settle(&mut self, lot: u64, device: &DeviceLoss) -> Instant {
+        let settling = self
+            .settling
+            .take()
+            .filter(|next| next.lot == lot && next.device.same_device(device));
+        self.settling
+            .insert(settling.unwrap_or_else(|| Settling {
+                lot,
+                since: Instant::now(),
+                device: device.clone(),
+            }))
+            .since
     }
 
     /// What the camera of the window or of the scripts looks at. Nothing while
@@ -183,9 +205,7 @@ impl View {
         let seconds = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
         let window = renderer.window.as_ref().map(window::Surface::lock);
-        let own = window
-            .transpose()?
-            .and_then(|window| Some((window.own_pose()?, window.on_sim())));
+        let own = window.and_then(|window| Some((window.own_pose()?, window.on_sim())));
         let camera = sources.applied_camera()?;
         if camera.is_some_and(|camera| camera.cas != 0) || (sources.lots_frozen)() != 0 {
             return Ok(None);
@@ -267,10 +287,7 @@ impl View {
             let Some(frame) = frame else {
                 return Ok(false);
             };
-            let settling = self.settling.filter(|&(lot, _)| lot == wanted);
-            let (_, since) = *self
-                .settling
-                .insert(settling.unwrap_or((wanted, Instant::now())));
+            let since = self.settle(wanted, &renderer.loss);
             let ready = frame.status.pending_resources == 0
                 && frame.pending_nodes == 0
                 && frame.room_lighting != Status::Pending;
@@ -311,7 +328,7 @@ fn show(renderer: &mut SavedSceneRenderer, old: u64, new: u64) -> Result<()> {
     if let Some(window) = &mut renderer.window {
         let (from, to) = (renderer.lots.get(&old), renderer.lots.get(&new));
         let (_, to, _) = to.context("the next lot of the window is not open")?;
-        window.lock()?.change_lot(from.map(|(_, lot, _)| lot), to)?;
+        window.lock().change_lot(from.map(|(_, lot, _)| lot), to)?;
         window.lot = new;
     }
     for (lot, budget) in [(old, OTHER_LOT_LIGHTING), (new, FRAME_BUDGET)] {
@@ -532,8 +549,13 @@ mod tests {
             settling: None,
         };
         assert!(view.draws(HOME, HOME) && !view.draws(NEXT, HOME));
-        view.settling = Some((NEXT, Instant::now()));
+        let device = DeviceLoss::default();
+        let since = view.settle(NEXT, &device);
         assert!(view.draws(NEXT, HOME) && !view.draws(FAR, HOME));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(view.settle(NEXT, &device), since);
+        // It loads anew on the device after a loss, with the whole limit.
+        assert!(view.settle(NEXT, &DeviceLoss::default()) > since);
 
         // A request for such a lot leaves it pending for the next live frame.
         let details = Mutex::new(LotDetails::new([HOME, NEXT, FAR], HOME));
@@ -669,7 +691,7 @@ mod tests {
         gpu.open_now(game, &start, None)?;
         while gpu.draw(game, &start, None)?.status.pending_resources != 0 {}
         let surface = window::Surface::new(home, display);
-        surface.lock()?.image = Some((
+        surface.lock().image = Some((
             RenderTarget::new(&gpu.device, SIZE),
             eframe::egui::TextureId::default(),
         ));
@@ -750,7 +772,7 @@ mod tests {
                 let mut camera = lot.start;
                 camera.aim_at(local(eye)?, local(target)?);
                 {
-                    let mut viewport = surface.lock()?;
+                    let mut viewport = surface.lock();
                     if was != shown {
                         let carried = viewport.camera.context("the camera was lost")?;
                         ensure!(
@@ -780,7 +802,7 @@ mod tests {
                 };
                 frames[phase].push(begin.elapsed());
                 let picture = |gpu: &SavedSceneRenderer| -> Result<Vec<u8>> {
-                    let viewport = surface.lock()?;
+                    let viewport = surface.lock();
                     let (target, _) = viewport.image.as_ref().context("no window image")?;
                     readback((&gpu.device, &gpu.queue), target)
                 };
@@ -842,10 +864,10 @@ mod tests {
         // The followed Sim is on another lot: the window's camera goes there.
         let other = *selections.keys().find(|&&lot| lot != home).unwrap();
         let place = center(&view, other);
-        surface.lock()?.follow_away(1, place);
+        surface.lock().follow_away(1, place);
         for _ in 0..2 {
             ensure!(gpu.redraw()?, "the window was not drawn");
-            let viewport = surface.lock()?;
+            let viewport = surface.lock();
             ensure!(viewport.on_sim() == Some(place));
             let (_, lot, _) = &gpu.lots[&shown];
             let camera = viewport.camera.context("the camera was lost")?;
@@ -870,7 +892,7 @@ mod tests {
                 [x0 + cos * x + sin * z, y0, z0 - sin * x + cos * z]
             }
         };
-        surface.lock()?.follow_away(1, edge(0.02));
+        surface.lock().follow_away(1, edge(0.02));
         let mut model = None;
         let mut stays = 0;
         let begin = Instant::now();
@@ -890,7 +912,7 @@ mod tests {
             });
             ensure!(gpu.redraw()?, "the window was not drawn");
             let (pose, sim) = {
-                let viewport = surface.lock()?;
+                let viewport = surface.lock();
                 let (_, lot, _) = &gpu.lots[&shown];
                 let camera = viewport.camera.context("the camera was lost")?;
                 let (eye, target) = lot
@@ -932,16 +954,16 @@ mod tests {
         // On its way again and then gone: the view of the game comes back,
         // although the game's own camera has not moved.
         for (place, follows) in [(Some(edge(0.02)), true), (None, false), (None, false)] {
-            surface.lock()?.sim_place = place;
+            surface.lock().sim_place = place;
             if let Some(last) = &mut gpu.last_view {
                 (last.lot, last.focus) = (shown, None);
             }
             ensure!(gpu.redraw()?, "the window was not drawn");
-            let viewport = surface.lock()?;
+            let viewport = surface.lock();
             ensure!((viewport.free_camera, viewport.on_sim()) == (follows, place));
         }
         let (_, lot, _) = &gpu.lots[&shown];
-        let camera = surface.lock()?.camera.context("the camera was lost")?;
+        let camera = surface.lock().camera.context("the camera was lost")?;
         ensure!(camera.eye == lot.start.eye, "the window kept its own view");
         Ok(())
     }

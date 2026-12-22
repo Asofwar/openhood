@@ -59,6 +59,9 @@ struct SavedProfileWindow {
     photos_without_picture: u64,
     /// Memories without a picture because OpenHood had no model of a subject.
     photos_missed: u64,
+    /// Live frames without a picture, because the GPU device was lost and no
+    /// other could be built yet.
+    frames_undrawn: u64,
     /// Why the measurement does not count. The file is written all the same.
     invalid: Option<String>,
     before_workload: Option<ProcessMemory>,
@@ -299,6 +302,7 @@ fn run_saved_session(
         dialogs_off: dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()).0,
         photos_without_picture,
         photos_missed,
+        frames_undrawn: crate::saved_scene::undrawn_frames(),
         invalid: None,
         before_workload,
         after_workload: after_workload?,
@@ -363,6 +367,12 @@ impl SavedProfileWindow {
         if self.dialogs_off {
             line += ", dialogs were off and declined";
         }
+        if self.frames_undrawn > 0 {
+            line += &format!(
+                ", {} live frames without a picture after a lost GPU device",
+                self.frames_undrawn
+            );
+        }
         if self.photos_without_picture > 0 {
             line += &format!(
                 ", {} memories without a picture of hidden or departed Sims",
@@ -411,6 +421,11 @@ impl SavedProfileWindow {
                 self.photos_missed == 0,
                 "{} memories refused for a missing model",
                 self.photos_missed
+            );
+            ensure!(
+                self.frames_undrawn == 0,
+                "{} live frames without a picture after a lost GPU device",
+                self.frames_undrawn
             );
         }
         Ok(())
@@ -521,6 +536,7 @@ mod tests {
             dialogs_off: false,
             photos_without_picture: 0,
             photos_missed: 0,
+            frames_undrawn: 0,
             invalid: None,
             before_workload: None,
             after_workload: None,
@@ -534,6 +550,11 @@ mod tests {
             "the game ended the session at tick 40 after 9 live frames and 5 task dispatches"
         );
         assert!(run.validate(false).is_ok(), "an early end is no failure");
+        run.frames_undrawn = 3;
+        assert!(run
+            .summary(false)
+            .ends_with(", 3 live frames without a picture after a lost GPU device"));
+        run.frames_undrawn = 0;
         run.dialogs_off = true;
         for ended in [false, true] {
             let line = run.summary(ended);
@@ -571,6 +592,7 @@ mod tests {
             dialogs_off: false,
             photos_without_picture: 0,
             photos_missed: 0,
+            frames_undrawn: 0,
             invalid: None,
             before_workload: None,
             after_workload: None,
@@ -626,6 +648,7 @@ mod tests {
             dialogs_off: false,
             photos_without_picture: 0,
             photos_missed: 0,
+            frames_undrawn: 0,
             invalid: None,
             before_workload: None,
             after_workload: None,
@@ -634,6 +657,13 @@ mod tests {
         assert!(run.validate(true).is_err());
         run.elapsed_ticks += 1;
         assert!(run.validate(true).is_ok());
+        run.frames_undrawn = 3;
+        assert!(run.validate(false).is_ok(), "play goes on");
+        assert_eq!(
+            run.validate(true).unwrap_err().to_string(),
+            "3 live frames without a picture after a lost GPU device"
+        );
+        run.frames_undrawn = 0;
         run.task_dispatches = 0;
         assert!(run.validate(true).is_err());
         run.frames = 0;

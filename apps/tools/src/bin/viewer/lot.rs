@@ -351,6 +351,7 @@ impl LotApp {
                 .selected_text(match self.options.view {
                     BuildingView::SavedExterior => "Saved exterior".into(),
                     BuildingView::Exterior => "Exterior".into(),
+                    BuildingView::WallsUp(id) => format!("Level {id}, walls up"),
                     BuildingView::Cutaway(id) => format!("Level {id}"),
                     BuildingView::WallsDown(id) => format!("Level {id}, walls down"),
                 })
@@ -368,6 +369,11 @@ impl LotApp {
                             &mut self.options.view,
                             BuildingView::Cutaway(level.id),
                             format!("Level {}", level.id),
+                        );
+                        ui.selectable_value(
+                            &mut self.options.view,
+                            BuildingView::WallsUp(level.id),
+                            format!("Level {}, walls up", level.id),
                         );
                         ui.selectable_value(
                             &mut self.options.view,

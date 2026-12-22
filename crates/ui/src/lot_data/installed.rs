@@ -29,6 +29,7 @@ mod roof_grid;
 pub(super) mod roofs;
 pub(super) mod room_lights;
 pub use room_lights::{custom_head_lights, pie_menu_lights, portrait_lights};
+pub(super) use wall_lighting::classes as wall_classes;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
@@ -116,6 +117,8 @@ pub(super) struct CatalogParts {
     pub roof: Option<roofs::RoofResources>,
     pub attachments: attachments::Resources,
     pub upper_edges: Vec<roofs::UpperEdge>,
+    /// Catalog product of each edge of the main wall graph.
+    pub wall_products: BTreeMap<u32, Tgi>,
     pub wall_heights: BTreeMap<u32, WallHeights>,
     pub wall_geometry: Status,
     pub world_ground: Option<world_ground::WorldGround>,
@@ -275,6 +278,7 @@ pub(super) fn read_lot_edit(
     };
     let mut upper_edges = Vec::new();
     let mut wall_labels = BTreeMap::new();
+    let mut wall_products = BTreeMap::new();
     let mut wall_heights = BTreeMap::new();
     let wall_geometry = match read_walls(
         &package,
@@ -282,7 +286,7 @@ pub(super) fn read_lot_edit(
         &heights,
         &mut spec,
         &mut upper_edges,
-        &mut wall_labels,
+        (&mut wall_labels, &mut wall_products),
         &mut wall_heights,
     ) {
         Ok((skipped, platform, notes)) => {
@@ -432,6 +436,7 @@ pub(super) fn read_lot_edit(
             roof,
             attachments,
             upper_edges,
+            wall_products,
             wall_heights,
             wall_geometry,
             world_ground,
@@ -560,7 +565,7 @@ fn read_walls(
     heights: &lot::HeightGrid<'_>,
     spec: &mut LotSpec,
     upper_edges: &mut Vec<roofs::UpperEdge>,
-    wall_labels: &mut BTreeMap<u32, [u32; 2]>,
+    (wall_labels, wall_products): (&mut BTreeMap<u32, [u32; 2]>, &mut BTreeMap<u32, Tgi>),
     wall_heights: &mut BTreeMap<u32, WallHeights>,
 ) -> Result<(BTreeMap<&'static str, usize>, usize, Vec<String>)> {
     // The wall renderer reads slots +0x64 and +0x6c of the native lot build data.
@@ -691,6 +696,9 @@ fn read_walls(
                 material: 0,
                 openings: Vec::new(),
             });
+            if let Some(&key) = keys.get(&row.metadata) {
+                wall_products.insert(edge.id, key);
+            }
             let labels = side_rooms.get(&edge.id);
             if labels.is_none() && keys.get(&row.metadata).is_some_and(bounds_rooms) {
                 roomless += 1;
@@ -1602,7 +1610,7 @@ mod tests {
             &lot::parse_height_grid(&heights)?,
             &mut spec,
             &mut upper,
-            &mut labels,
+            (&mut labels, &mut BTreeMap::new()),
             &mut wall_heights,
         )?;
         std::fs::remove_file(&path)?;

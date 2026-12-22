@@ -53,6 +53,7 @@ impl DeferredScriptChanges {
     /// Script creations that the world has to wait for. The original puts a
     /// new script of the catalog class in place of the saved one; here the
     /// saved class stays, so there is none.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
     pub(crate) fn outstanding(&self) -> i32 {
         0
     }

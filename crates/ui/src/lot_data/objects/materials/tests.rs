@@ -79,7 +79,7 @@ impl Pair {
             } else {
                 demo::texture(key).context("unexpected texture key")?
             };
-            Ok(LoadedAsset::new(ObjectImage::Static(image), 4))
+            Ok(LoadedAsset::new(ObjectImage::still(image), 4))
         })?;
         let view = |z| CameraView::look_at([5., 1.2, z], [5., 0.5, 5.], 1., [0.1, 50.]);
         Ok(Self {

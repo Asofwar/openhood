@@ -149,6 +149,9 @@ pub(crate) struct SavedWorldRouting {
     base_outlines: HashMap<(u64, u32), Outline>,
     /// Lot footprints that reach into the world.
     pub(crate) blockers: WorldBlockers,
+    /// Passages saved without variants, completed at the end of the load.
+    #[cfg(native_stubs)]
+    pub(crate) portal_fills: crate::saved_native_reader::PortalFills,
     world_shapes: HashMap<u64, world_blockers::OwnerShapes>,
 }
 
@@ -376,7 +379,16 @@ impl SavedWorldRouting {
         let was_misplaced = self.misplaced.contains_key(&owner);
         self.withdraw_shapes(owner);
         if let Some(reach) = reach {
-            self.blockers.limit(owner, reach.center, reach.world);
+            // Only the shape on the base level of a lot is in the world too.
+            let base = lot.and_then(|lot| self.footings.get(&lot)).map(|f| f.base);
+            if base
+                .zip(reach.floors)
+                .is_some_and(|(base, [low, high])| !(low..=high).contains(&base))
+            {
+                self.blockers.resolved(owner);
+            } else {
+                self.blockers.limit(owner, reach.center, reach.world);
+            }
         }
         let misplaced = (known || reach.is_some()) && shaped;
         if misplaced {
@@ -428,6 +440,12 @@ impl SavedWorldRouting {
             || self.owned_shapes(owner).next().is_some()
     }
 
+    /// The save holds a shape of the owner on some lot.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_saved_shape(&self, owner: u64) -> bool {
+        self.owned_shapes(owner).next().is_some()
+    }
+
     /// The owner's saved object shapes with their lots.
     fn owned_shapes(
         &self,
@@ -437,6 +455,19 @@ impl SavedWorldRouting {
             let owned = spaces.owned(owner).iter();
             owned.filter_map(move |&index| Some((lot, spaces.geometry.shape(index)?)))
         })
+    }
+
+    /// The saved shapes hold more than one first group, which is all that a
+    /// carry takes along.
+    #[cfg(native_stubs)]
+    pub(crate) fn outgrows_carry(&self, owner: u64) -> bool {
+        let mut shapes = self.owned_shapes(owner).map(|(_, shape)| shape);
+        let first = shapes.next();
+        let others = first.is_some_and(|shape| {
+            let mut others = shape.groups.iter().skip(1);
+            others.any(|group| !group.contours.is_empty())
+        });
+        others || shapes.next().is_some()
     }
 
     fn only_shape(&self, owner: u64) -> Result<(u64, &lot_routing::ObjectShape), &'static str> {
@@ -609,9 +640,11 @@ impl SavedWorldRouting {
         if lot == home && !spaces.contradicts_placement_level(owner, level) {
             return Ok(Registration::Saved(key, outline));
         }
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
         spaces
-            .settle(shape.index, (lot, level), target, outline)
+            .settle(shape.index, (lot, level), outline)
             .map(Registration::Settled)
     }
 
@@ -1049,6 +1082,11 @@ impl SavedWorldRouting {
             base_outlines: HashMap::new(),
             blockers,
             world_shapes,
+            #[cfg(native_stubs)]
+            portal_fills: crate::saved_native_reader::PortalFills::new(
+                objects,
+                crate::resources::installed_product_flags() & 0x200 != 0,
+            ),
         })
     }
 }

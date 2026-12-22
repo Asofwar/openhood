@@ -5,16 +5,18 @@
 //! segment model on it and builds a wall there only for the half-wall fences,
 //! whose preset names a low wall. Posts are saved apart from the edges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use glam::Vec2;
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
+    catalog_foundation,
     character_materials::Recipe,
     lot::{
         self,
         fence_posts::{self, Post},
+        floors::{deck_foundation_key, DeckFoundationLayer},
     },
     objd::build::{self, FenceModels},
     types,
@@ -31,6 +33,13 @@ use super::{
 /// How far above the floor the models stand that belong on top of a low wall.
 const ON_WALL: f32 = 1.;
 
+/// How far fences beside a low platform stand above the ground, on its top.
+const PLATFORM_TOP: f32 = 0.1875;
+
+/// Foundation products of the tiles that have any, by display level and tile.
+/// The four entries are the quarters towards -z, +x, +z and -x.
+type Foundations = BTreeMap<(u32, [u32; 2]), [i32; 4]>;
+
 /// A post on its display level with its elevation, preset and diffuse program.
 struct PlacedPost {
     level: u32,
@@ -45,6 +54,7 @@ pub(in crate::lot_data) struct Set {
     /// Diffuse programs of the segments by edge.
     segments: BTreeMap<u32, Tgi>,
     posts: Vec<PlacedPost>,
+    foundations: Foundations,
     /// Posts off the lot or without a preset.
     skipped: usize,
     recipes: BTreeMap<Tgi, Recipe>,
@@ -70,11 +80,74 @@ pub(super) fn read(
             .then(|| Ok(resource(package, key)?.into_owned()))
             .transpose()
     };
+    let layer = stored(deck_foundation_key(owner.instance));
+    match layer.and_then(|data| Ok(data.as_deref().map(foundations).transpose()?)) {
+        Ok(found) => set.foundations = found.unwrap_or_default(),
+        Err(error) => set.issues.push(format!("Fences at platforms: {error:#}")),
+    }
     // A lot with damaged posts keeps its segments and the finishes of its walls.
     if let Err(error) = set.read_posts(stored, (owner, ground_level), keys, program) {
         set.issues.push(format!("Fence posts: {error:#}"));
     }
     set
+}
+
+/// The layers start at the lowest level, as the display levels do.
+fn foundations(data: &[u8]) -> Result<Foundations, lot::Error> {
+    let layer = DeckFoundationLayer::parse(data)?;
+    let [width, depth, levels] = layer.dimensions();
+    let tiles = (0..levels)
+        .flat_map(|level| (0..width).flat_map(move |x| (0..depth).map(move |z| (level, [x, z]))));
+    Ok(tiles
+        .filter_map(|(level, tile)| {
+            let products = layer.products(tile.map(|at| at as i32), level)?;
+            (products != [-1; 4]).then_some(((level, tile), products))
+        })
+        .collect())
+}
+
+/// Quarters of tiles on both sides of an edge of the grid. A diagonal divides its
+/// tile between them.
+fn beside_edge([from, to]: [[u32; 2]; 2]) -> Vec<([u32; 2], usize)> {
+    let [x, z] = [0, 1].map(|axis| from[axis].min(to[axis]));
+    let near = if from[1] == to[1] {
+        [(Some(x), Some(z), 0), (Some(x), z.checked_sub(1), 2)]
+    } else if from[0] == to[0] {
+        [(Some(x), Some(z), 3), (x.checked_sub(1), Some(z), 1)]
+    } else {
+        return (0..4).map(|quarter| ([x, z], quarter)).collect();
+    };
+    let near = near.into_iter();
+    near.filter_map(|(x, z, quarter)| Some(([x?, z?], quarter)))
+        .collect()
+}
+
+/// Quarters of tiles that meet at a point of the grid.
+fn around_point([x, z]: [u32; 2]) -> Vec<([u32; 2], usize)> {
+    let [left, above] = [x, z].map(|at| at.checked_sub(1));
+    let tiles = [
+        (Some(x), Some(z), [0, 3]),
+        (left, Some(z), [0, 1]),
+        (Some(x), above, [2, 3]),
+        (left, above, [1, 2]),
+    ];
+    let tiles = tiles.into_iter();
+    tiles
+        .filter_map(|(x, z, quarters)| Some(([x?, z?], quarters)))
+        .flat_map(|(tile, quarters)| quarters.map(|quarter| (tile, quarter)))
+        .collect()
+}
+
+/// Foundation products are saved as the low half of a catalog instance. Kind 5 is
+/// the stock product `Platform`, although the constant calls it a fountain.
+fn platform_products(vfs: &Vfs) -> BTreeSet<i32> {
+    let keys = vfs.iter_type(catalog_foundation::TYPE);
+    keys.filter(|entry| {
+        let data = vfs.read(entry);
+        data.is_ok_and(|data| catalog_foundation::kind(&data) == Ok(catalog_foundation::FOUNTAIN))
+    })
+    .map(|entry| entry.tgi().instance as u32 as i32)
+    .collect()
 }
 
 fn place(
@@ -204,7 +277,14 @@ impl Set {
         vfs: &Vfs,
         appearance: &mut ObjectAppearance,
     ) -> (Fences, Vec<String>) {
-        self.build(spec, heights, appearance, |key| installed_preset(vfs, key))
+        let platforms = if self.foundations.is_empty() {
+            BTreeSet::new()
+        } else {
+            platform_products(vfs)
+        };
+        self.build(spec, heights, appearance, &platforms, |key| {
+            installed_preset(vfs, key)
+        })
     }
 
     fn build(
@@ -212,6 +292,7 @@ impl Set {
         spec: &mut LotSpec,
         heights: &mut BTreeMap<u32, WallHeights>,
         appearance: &mut ObjectAppearance,
+        platforms: &BTreeSet<i32>,
         mut read: impl FnMut(Tgi) -> Result<Preset>,
     ) -> (Fences, Vec<String>) {
         let mut issues = std::mem::take(&mut self.issues);
@@ -229,6 +310,17 @@ impl Set {
                 preset
             });
             preset.clone()
+        };
+        let lift = |level: u32, near: Vec<([u32; 2], usize)>| {
+            let raised = near.into_iter().any(|(tile, quarter)| {
+                (self.foundations.get(&(level, tile)))
+                    .is_some_and(|products| platforms.contains(&products[quarter]))
+            });
+            if raised {
+                PLATFORM_TOP
+            } else {
+                0.
+            }
         };
         let mut fences = Fences::default();
         // Place, model, position with its elevation, yaw and diffuse program.
@@ -253,8 +345,10 @@ impl Set {
                 let diffuse = self.segments.get(&wall.id).copied();
                 // The models run along +X from the edge's first vertex and stay level.
                 let yaw = (-along.y).atan2(along.x);
-                let elevation = height.bottom[0] + preset.lift;
-                let place = Place::Edge([wall.from, wall.to], preset.half_wall);
+                let ends = [wall.from, wall.to];
+                let lift = lift(wall.level, beside_edge(ends));
+                let elevation = height.bottom[0] + preset.lift + lift;
+                let place = Place::Edge(ends, preset.half_wall);
                 parts.push((place, model, wall.level, from, elevation, yaw, diffuse));
             }
             if preset.half_wall {
@@ -268,7 +362,8 @@ impl Set {
             let preset = find(post.preset);
             if let Some(model) = preset.post {
                 let point = post.point * spec.cell_size;
-                let elevation = post.elevation + preset.lift;
+                let at = post.point.to_array().map(|value| value.round() as u32);
+                let elevation = post.elevation + preset.lift + lift(post.level, around_point(at));
                 let place = Place::Post(post.point, preset.half_wall);
                 parts.push((place, model, post.level, point, elevation, 0., post.diffuse));
             }
@@ -383,6 +478,69 @@ mod tests {
     }
 
     #[test]
+    fn fences_beside_a_platform_stand_on_its_top() {
+        let mut spec = crate::lot_data::demo::courtyard();
+        spec.objects.clear();
+        let level = spec.levels[0].id;
+        let floor = spec.levels[0].elevation;
+        let plain = spec.walls[0].clone();
+        spec.walls.clear();
+        let mut heights = BTreeMap::new();
+        // A platform in tile (2, 2), a deck in (4, 2), and half a platform in (6, 2).
+        for (id, from, to) in [
+            (1, [2, 2], [3, 2]),
+            (2, [2, 3], [2, 2]),
+            (3, [3, 3], [2, 3]),
+            (4, [2, 2], [3, 3]),
+            (5, [1, 2], [2, 2]),
+            (6, [4, 2], [5, 2]),
+            (7, [6, 2], [7, 2]),
+            (8, [6, 3], [7, 3]),
+        ] {
+            spec.walls.push(oh_world::lot::WallSpec {
+                id,
+                level,
+                from,
+                to,
+                ..plain.clone()
+            });
+            let height = WallHeights {
+                bottom: [floor; 2],
+                top: [floor + 3.; 2],
+                half_wall: Some(key(build::FENCE, 1)),
+            };
+            heights.insert(id, height);
+        }
+        let post = |x: f32, z: f32| PlacedPost {
+            level,
+            point: Vec2::new(x, z),
+            elevation: floor,
+            preset: key(build::FENCE, 1),
+            diffuse: None,
+        };
+        let set = Set {
+            posts: vec![post(3., 3.), post(4., 4.), post(6., 2.), post(6., 3.)],
+            foundations: BTreeMap::from([
+                ((level, [2, 2]), [5; 4]),
+                ((level, [4, 2]), [9; 4]),
+                ((level, [6, 2]), [5, 5, -1, -1]),
+                ((level + 1, [1, 2]), [5; 4]),
+            ]),
+            ..Default::default()
+        };
+        let mut appearance = ObjectAppearance::default();
+        let platforms = BTreeSet::from([5]);
+        let (_, issues) = set.build(&mut spec, &mut heights, &mut appearance, &platforms, preset);
+        assert!(issues.is_empty(), "{issues:?}");
+        let raised: Vec<_> = (spec.objects.iter())
+            .map(|object| object.position[1] == PLATFORM_TOP)
+            .collect();
+        let sections = [true, true, true, true, false, false, true, false];
+        assert_eq!(raised[..8], sections);
+        assert_eq!(raised[8..], [true, false, true, false]);
+    }
+
+    #[test]
     fn a_fence_stands_on_its_edges_and_only_a_half_wall_stays_a_wall() {
         let mut spec = crate::lot_data::demo::courtyard();
         spec.objects.clear();
@@ -426,7 +584,13 @@ mod tests {
             ..Default::default()
         };
         let mut appearance = ObjectAppearance::default();
-        let (fences, issues) = set.build(&mut spec, &mut heights, &mut appearance, preset);
+        let (fences, issues) = set.build(
+            &mut spec,
+            &mut heights,
+            &mut appearance,
+            &BTreeSet::new(),
+            preset,
+        );
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].contains("0000000000000003"), "{issues:?}");
         let walls: Vec<_> = spec.walls.iter().map(|wall| wall.id).collect();

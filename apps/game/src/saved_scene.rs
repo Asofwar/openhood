@@ -1,15 +1,15 @@
 use std::{
-    collections::{btree_map::Entry, BTreeMap},
+    collections::{btree_map::Entry, BTreeMap, VecDeque},
     io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
-        atomic::AtomicBool,
-        mpsc::{self, Sender},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+        Arc, Mutex, OnceLock,
     },
-    thread::{self, JoinHandle},
-    time::Duration,
+    thread::{self, JoinHandle, ThreadId},
+    time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -59,6 +59,7 @@ const OTHER_LOT_LIGHTING: Duration = Duration::from_millis(8);
 mod clocks;
 mod created_models;
 mod debug_lines;
+mod device;
 mod export_portrait;
 mod floor_marks;
 mod hud;
@@ -79,6 +80,8 @@ pub(super) mod startup_thumbnails;
 mod view_lot;
 mod weather;
 mod window;
+
+use device::{Next, Patient, Rebuild, Retry};
 
 pub(super) use window::{
     interventions, requested_death, requested_follow, requested_speed, requested_weather,
@@ -132,7 +135,7 @@ struct LiveSceneSources {
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
-    created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
+    created_models: oh_scriptcore::model_frame::VisitModelFrameV3,
     tool_model: extern "system" fn() -> u64,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
@@ -414,6 +417,17 @@ type SetSceneMonitor = extern "system" fn(Option<SceneMonitor>) -> i32;
 type LotSpatialReadiness = extern "system" fn(u64) -> i32;
 
 static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
+/// The thread that runs the simulation steps, known from its first frame.
+static STEP_THREAD: OnceLock<ThreadId> = OnceLock::new();
+/// Steps answered without a picture because there was no GPU device.
+static UNDRAWN_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// How often waiting work asks for a new device when nothing else does.
+const DEVICE_POLL: Duration = Duration::from_millis(250);
+
+/// The live frames that a lost GPU device left without a picture.
+pub(super) fn undrawn_frames() -> u64 {
+    UNDRAWN_FRAMES.load(Ordering::Relaxed)
+}
 
 /// Keeps the producer registered on the same native library that Mono imports.
 pub(super) struct SavedSceneBinding {
@@ -598,18 +612,19 @@ impl SavedSceneBinding {
 impl Drop for SavedSceneBinding {
     fn drop(&mut self) {
         // Unregister waits until any native frame callback has returned.
-        (self.set_group_portrait)(None);
-        (self.set_portrait)(None);
-        (self.set_tcc)(None);
-        // A photo waiting for a model holds the producer registration that
-        // the next call waits for, and no frame will release it now.
+        // A photo waiting for a model, or a thumbnail waiting for a device,
+        // holds a producer registration that the calls below wait for, and
+        // no frame will release it now.
         if let Some(requests) = REQUESTS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
         {
-            let _ = requests.sender.send(SceneRequest::AbandonPhotos);
+            let _ = requests.sender.send(SceneRequest::AbandonWaits);
         }
+        (self.set_group_portrait)(None);
+        (self.set_portrait)(None);
+        (self.set_tcc)(None);
         (self.set_photo)(None);
         (self.setter)(None);
         (self.set_display)(0, 0, 0, 0);
@@ -623,6 +638,7 @@ impl Drop for SavedSceneBinding {
 }
 
 extern "system" fn produce_frame(lot_id: u64, world_seconds: f32) -> u64 {
+    STEP_THREAD.get_or_init(|| thread::current().id());
     catch_unwind(AssertUnwindSafe(|| {
         let result = REQUESTS
             .lock()
@@ -735,14 +751,32 @@ enum SceneRequest {
         SetDisplayModeV1,
         Sender<Result<LiveWindow>>,
     ),
+    /// The GPU of a window that reopens after a device loss.
+    /// Answers `None` while no device can be built yet.
+    Gpu(Sender<Result<Option<window::Gpu>>>),
     Detail(DetailRequest),
     Nodes(DetailRequest),
     Evict(u64),
     /// Redraw the live window's last scene for a new camera, between steps
     /// or while one runs. Reads no native state.
     Redraw,
-    /// The scene is being detached: answer every waiting photo and park no more.
-    AbandonPhotos,
+    /// The scene is being detached: answer everything that waits for a model
+    /// or a device, and let nothing wait any more.
+    AbandonWaits,
+    /// A picture that may wait until a lost GPU device is replaced.
+    Patient(Box<SceneRequest>),
+}
+
+impl SceneRequest {
+    /// A thumbnail is asked for once, so its script worker waits for a device.
+    /// The thread that runs the steps must not wait: the game would stand.
+    fn patient(self) -> Self {
+        if STEP_THREAD.get() == Some(&thread::current().id()) {
+            self
+        } else {
+            Self::Patient(Box::new(self))
+        }
+    }
 }
 
 /// The HUD runs after the scene update and never holds a surface or script
@@ -825,7 +859,7 @@ impl SavedSceneWorker {
         let worker = thread::Builder::new()
             .name("saved-lot-renderer".to_owned())
             .spawn(move || {
-                let mut renderer = None;
+                let mut renderer: Option<std::result::Result<SavedSceneRenderer, String>> = None;
                 let mut thumbnail = lot_thumbnail::Snapshot::default();
                 let mut portrait_filters=export_portrait::Filters::default();
                 let mut gallery = startup_thumbnails::Assets::default();
@@ -836,8 +870,50 @@ impl SavedSceneWorker {
                 // all session long and gets those of the lot the camera looks at.
                 let mut shown = home;
                 let mut view = None;
-                for message in incoming {
+                let mut devices = 0;
+                let mut patient = Patient::default();
+                let mut ready = VecDeque::new();
+                loop {
+                    let message = if let Some(message) = ready.pop_front() {
+                        Some(message)
+                    } else if patient.is_empty() {
+                        let Ok(message) = incoming.recv() else { break };
+                        Some(message)
+                    } else {
+                        match incoming.recv_timeout(DEVICE_POLL) {
+                            Ok(message) => Some(message),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    };
+                    let mut device = Next::Now;
+                    if let Some(Ok(renderer)) = &mut renderer {
+                        device = renderer.restore();
+                        if std::mem::replace(&mut devices, renderer.devices) != renderer.devices {
+                            thumbnail = Default::default();
+                            gallery = Default::default();
+                        }
+                    }
+                    ready.extend(patient.release(device));
+                    let message = match message {
+                        Some(SceneRequest::Patient(work)) => patient.offer(*work, device),
+                        message => message,
+                    };
+                    let Some(message) = message else { continue };
                     match message {
+                        SceneRequest::Patient(work) => ready.push_back(*work),
+                        SceneRequest::Gpu(reply) => {
+                            let gpu = saved_renderer(&mut renderer).and_then(|renderer| {
+                                match renderer.restore() {
+                                    Next::Now => Ok(Some(window::Gpu::of(renderer))),
+                                    Next::Later => Ok(None),
+                                    Next::Never => Err(anyhow::anyhow!(
+                                        "the GPU device was lost too often in a short time"
+                                    )),
+                                }
+                            });
+                            let _ = reply.send(gpu);
+                        }
                         SceneRequest::Window(source, camera, set_display, reply) => {
                             let result = saved_renderer(&mut renderer).and_then(|renderer| {
                                 ensure!(renderer.window.is_none(), "live window already attached");
@@ -871,7 +947,8 @@ impl SavedSceneWorker {
                             // lot is drawn for its photo with the next frame.
                             let ready = live.is_none()
                                 || photo_queue::cannot_wait(&request)
-                                || (request.lot == shown
+                                || (device == Next::Now
+                                    && request.lot == shown
                                     && has_photo_subject(&renderer, request.lot, &request.subjects));
                             let (lot, subjects) = (request.lot, request.subjects.clone());
                             if let Some((request, reply)) = waiting_photos.offer(request, reply, ready) {
@@ -880,7 +957,9 @@ impl SavedSceneWorker {
                                 let _ = writeln!(io::stderr().lock(), "Photo capture on lot {lot:016X} waits for a model of subjects {subjects:X?}");
                             }
                         }
-                        SceneRequest::AbandonPhotos => {
+                        SceneRequest::AbandonWaits => {
+                            patient.close();
+                            ready.extend(patient.release(device));
                             end_photo_waits(&renderer, waiting_photos.close(), photo_queue::WaitEnded::Aborted);
                         }
                         SceneRequest::GroupPortrait(request, reply) => {
@@ -981,12 +1060,8 @@ impl SavedSceneWorker {
                                     selection,
                                     live,
                                     live.map(|sources| (sources, request.world_seconds)),
+                                    window_frame,
                                 )?;
-                                if let (Some(sources), Some(Ok(renderer))) =
-                                    (live.filter(|_| window_frame), renderer.as_mut())
-                                {
-                                    renderer.publish_portraits(sources, shown)?;
-                                }
                                 worker_details.lock().map_err(|_| {
                                     anyhow::anyhow!("saved lot detail lock poisoned")
                                 })?.publish_nodes(
@@ -1005,7 +1080,15 @@ impl SavedSceneWorker {
                             }
                             let drawn = result.is_ok();
                             let _ = request.reply.send(result);
-                            if !drawn {
+                            let device = match &mut renderer {
+                                Some(Ok(renderer)) => renderer.restore(),
+                                _ => Next::Now,
+                            };
+                            if drawn && device == Next::Later {
+                                // The frame has no picture, so no photo was tried in it.
+                                continue;
+                            }
+                            if !drawn || device == Next::Never {
                                 // No later frame is promised, and a waiting photo blocks detach.
                                 end_photo_waits(&renderer, waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
                             } else if live.is_some() && window_frame {
@@ -1028,7 +1111,7 @@ impl SavedSceneWorker {
                             } else if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
                                 let result = if request.lot == shown {
-                                    draw_lot(&mut renderer, &game, selection, live, None).map(Some)
+                                    draw_lot(&mut renderer, &game, selection, live, None, false).map(Some)
                                 } else {
                                     saved_renderer(&mut renderer).and_then(|renderer| {
                                         renderer.advance_loading(&game, &selections, live);
@@ -1069,7 +1152,7 @@ impl SavedSceneWorker {
                             let selection = &selections[&request.lot];
                             let scan = live.map(|sources| (sources, None));
                             let result = if request.lot == shown {
-                                draw_lot(&mut renderer, &game, selection, live, scan).map(Some)
+                                draw_lot(&mut renderer, &game, selection, live, scan, false).map(Some)
                             } else {
                                 saved_renderer(&mut renderer).and_then(|renderer| {
                                     renderer.advance_loading(&game, &selections, live);
@@ -1226,19 +1309,31 @@ fn draw_lot(
     selection: &SavedLotSelection,
     sources: Option<LiveSceneSources>,
     live: Option<(LiveSceneSources, Option<f32>)>,
+    // Whether the HUD gets its portrait models with this frame.
+    portraits: bool,
 ) -> Result<CompletedSavedFrame> {
+    // The step that asked for this frame must not notice a device loss.
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let renderer = saved_renderer(renderer)?;
-        renderer.open_now(game, selection, sources)?;
-        renderer.draw(game, selection, live)
+        device::draw_past_losses(
+            saved_renderer(renderer)?,
+            |renderer| {
+                renderer.open_now(game, selection, sources)?;
+                let frame = renderer.draw(game, selection, live)?;
+                if let Some(sources) = sources.filter(|_| portraits) {
+                    renderer.publish_portraits(sources, selection.key.instance)?;
+                }
+                Ok(frame)
+            },
+            |renderer| {
+                let seconds = live.and_then(|(_, seconds)| seconds);
+                Ok(renderer.undrawn_frame(selection.key.instance, seconds))
+            },
+        )
     }));
-    match result {
-        Ok(result) => result,
-        Err(_) => {
-            *renderer = Some(Err("saved scene renderer panicked".into()));
-            Err(anyhow::anyhow!("saved scene renderer panicked"))
-        }
-    }
+    result.unwrap_or_else(|_| {
+        *renderer = Some(Err("saved scene renderer panicked".into()));
+        Err(anyhow::anyhow!("saved scene renderer panicked"))
+    })
 }
 
 /// The class of each lot asked for, which the saved world does not change.
@@ -1457,6 +1552,10 @@ struct SavedSceneRenderer {
     window: Option<window::Surface>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    loss: device::DeviceLoss,
+    retry: Retry,
+    /// Devices built after a loss. Caches outside this struct follow it.
+    devices: u32,
     preview: Arc<PreviewRenderer>,
     renderer: SceneRenderer,
     screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
@@ -1469,6 +1568,8 @@ struct SavedSceneRenderer {
     particles: particles::SceneParticles,
     portraits: sims::portrait::elsewhere::Elsewhere,
     frames: u64,
+    /// The pending nodes, walls and lighting of the last drawn active lot.
+    last_answer: Option<(u64, u32, Status, Status)>,
     /// What the last live window frame drew, for camera-only redraws.
     last_view: Option<LastView>,
     /// A redraw failure was reported; cleared by the next live frame.
@@ -1487,10 +1588,49 @@ struct LastView {
     settings: oh_scriptcore::ui_frame::SceneSettingsV1,
 }
 
+impl Rebuild for SavedSceneRenderer {
+    fn loss(&self) -> &device::DeviceLoss {
+        &self.loss
+    }
+
+    fn retry(&mut self) -> &mut Retry {
+        &mut self.retry
+    }
+
+    /// The next frame that needs a lot uploads it anew.
+    fn reopen(&mut self) -> Result<()> {
+        // Closing a lot waits for its decoders, and a step may wait for us.
+        for lot in self.lots.keys().copied().collect::<Vec<_>>() {
+            self.close_lot(lot);
+        }
+        let started = Instant::now();
+        let driver = device::driver_state(&self.device);
+        let new = Self::open().with_context(|| format!("driver={driver}"))?;
+        let old = std::mem::replace(self, new);
+        self.window = old.window;
+        self.retry = old.retry;
+        self.last_answer = old.last_answer;
+        self.devices = old.devices + 1;
+        self.live_shadows = old.live_shadows;
+        self.active_lot_high_lod = old.active_lot_high_lod;
+        self.frames = old.frames;
+        self.last_view = old.last_view;
+        sims::tcc::forget();
+        recording::forget();
+        eprintln!(
+            "LIVE_WINDOW_DEVICE_RESTORED devices={} driver={driver} elapsed_ms={}",
+            self.devices,
+            started.elapsed().as_millis()
+        );
+        Ok(())
+    }
+}
+
 impl SavedSceneRenderer {
     fn open() -> Result<Self> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::PRIMARY;
+        // `WGPU_BACKEND=dx12` tries another driver path without a new build.
+        descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
         let instance = wgpu::Instance::new(descriptor);
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .context("find an offscreen wgpu adapter")?;
@@ -1499,6 +1639,7 @@ impl SavedSceneRenderer {
             ..Default::default()
         }))
         .context("open the renderer's GPU device")?;
+        let loss = device::DeviceLoss::watch(&device, &adapter.get_info());
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let preview = Arc::new(PreviewRenderer::new(&device, &queue));
         let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
@@ -1511,6 +1652,10 @@ impl SavedSceneRenderer {
             window: None,
             device,
             queue,
+            loss,
+            retry: Default::default(),
+            last_answer: None,
+            devices: 0,
             preview,
             renderer,
             screen_effect: None,
@@ -1525,6 +1670,31 @@ impl SavedSceneRenderer {
             last_view: None,
             redraw_failed: false,
         })
+    }
+
+    /// Answers a step while there is no device to draw with: the simulation
+    /// goes on, and the scripts see the lot as the last drawn frame left it.
+    fn undrawn_frame(&mut self, lot: u64, seconds: Option<f32>) -> CompletedSavedFrame {
+        let (_, pending_nodes, wall_geometry, room_lighting) = self
+            .last_answer
+            .filter(|(drawn, ..)| *drawn == lot)
+            .unwrap_or((lot, SIM | OBJECT, Status::Pending, Status::Pending));
+        self.frames += 1;
+        if seconds.is_some() {
+            UNDRAWN_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+        let frame = CompletedSavedFrame {
+            number: self.frames,
+            lot_id: lot,
+            status: LotFrameStatus::default(),
+            pending_nodes,
+            wall_geometry,
+            room_lighting,
+        };
+        if let Some(window) = self.window.as_ref().filter(|window| window.lot == lot) {
+            window.lock().completed_seconds = seconds;
+        }
+        frame
     }
 
     /// The work that opens a lot on any thread, from the edits made so far.
@@ -1618,19 +1788,27 @@ impl SavedSceneRenderer {
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<Option<CompletedSavedFrame>> {
         let lot_id = selection.key.instance;
-        draw_or_forget(
+        let frame = draw_or_forget(
             self,
             |renderer| {
                 let state = LotState::read(sources, lot_id)?;
                 let open = renderer.lots.get(&lot_id);
                 if !open.is_some_and(|(opened, ..)| *opened == state) {
-                    renderer.loader.want(lot_id, state)?;
+                    // A load that failed with its device starts again on the next one.
+                    if !renderer.loss.is_lost() {
+                        renderer.loader.want(lot_id, state)?;
+                    }
                     return Ok(None);
                 }
                 renderer.draw(game, selection, live).map(Some)
             },
             |renderer| renderer.close_lot(lot_id),
-        )
+        );
+        // The next request opens the lot on a new device.
+        if self.loss.is_lost() {
+            return Ok(None);
+        }
+        frame
     }
 
     /// Tells the HUD which models it can take portraits of and loads those that
@@ -1639,7 +1817,7 @@ impl SavedSceneRenderer {
         let Some(window) = &self.window else {
             return Ok(());
         };
-        let mut viewport = window.lock()?;
+        let mut viewport = window.lock();
         let window::Viewport {
             portrait_subjects: subjects,
             portrait_models: models,
@@ -1771,8 +1949,10 @@ impl SavedSceneRenderer {
             .window
             .as_ref()
             .filter(|window| window.lot == lot_id && matches!(live, Some((_, Some(_)))))
-            .map(window::Surface::lock)
-            .transpose()?;
+            .map(window::Surface::lock);
+        if let Some(viewport) = &mut viewport {
+            viewport.move_to(&self.device, &self.loss);
+        }
         let pick = match live {
             Some((sources, _))
                 if scene_visible
@@ -2029,6 +2209,12 @@ impl SavedSceneRenderer {
         if let Some(viewport) = &mut viewport {
             viewport.scene_hidden = !scene_visible;
             viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
+            self.last_answer = Some((
+                lot_id,
+                frame.pending_nodes,
+                frame.wall_geometry,
+                frame.room_lighting,
+            ));
         }
         Ok(frame)
     }
@@ -2045,7 +2231,8 @@ impl SavedSceneRenderer {
             return Ok(false);
         };
         window.take_redraw();
-        let mut viewport = window.lock()?;
+        let mut viewport = window.lock();
+        viewport.move_to(&self.device, &self.loss);
         let Some(last) = self.last_view.filter(|last| last.lot == window.lot) else {
             viewport.drawn_revision = viewport.view_revision();
             return Ok(false);
@@ -2148,6 +2335,56 @@ mod tests {
             draw_or_forget(&mut lots, |_| -> Result<()> { anyhow::bail!("x") }, forget).is_err()
         );
         assert_eq!(lots.len(), 2, "an ordinary error is the caller's to handle");
+    }
+
+    #[test]
+    fn a_frame_that_panics_with_the_window_locked_does_not_end_the_session() {
+        struct Scene {
+            window: window::Surface,
+            loss: device::DeviceLoss,
+            retry: Retry,
+        }
+        impl Rebuild for Scene {
+            fn loss(&self) -> &device::DeviceLoss {
+                &self.loss
+            }
+            fn retry(&mut self) -> &mut Retry {
+                &mut self.retry
+            }
+            fn reopen(&mut self) -> Result<()> {
+                self.loss = Default::default();
+                Ok(())
+            }
+        }
+        extern "system" fn display(_: u32, _: u32, _: u32, _: u8) {}
+        let mut scene = Scene {
+            window: window::Surface::new(7, display),
+            loss: Default::default(),
+            retry: Default::default(),
+        };
+        // The second loss has no device yet, so its step gets no picture.
+        for (loss, expected) in [(1., 101.), (2., 200.)] {
+            let mut lose = true;
+            let seconds = device::draw_past_losses(
+                &mut scene,
+                |scene| {
+                    let mut viewport = scene.window.lock();
+                    if std::mem::take(&mut lose) {
+                        scene.loss.lose();
+                        panic!("wgpu on a lost device");
+                    }
+                    viewport.completed_seconds = Some(100. + loss);
+                    Ok(100. + loss)
+                },
+                |scene| {
+                    scene.window.lock().completed_seconds = Some(100. * loss);
+                    Ok(100. * loss)
+                },
+            );
+            assert_eq!(seconds.unwrap(), expected);
+            // The window and the step thread read what the frame left.
+            assert_eq!(scene.window.lock().completed_seconds, Some(expected));
+        }
     }
 
     #[test]
@@ -2549,6 +2786,74 @@ mod tests {
             }
         }
         assert_eq!(produce(lot_id), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed game resources and the P01 save"]
+    fn a_saved_lot_is_drawn_again_after_a_device_loss() -> Result<()> {
+        let _test = INSTALLED_SCENE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let lot = SavedLotSelection::open(Path::new(&save))?.key.instance;
+        let worker =
+            SavedSceneWorker::start(Path::new(&game), Path::new(&save), None, spatial_ready)?;
+        let requests = worker.requests.as_ref().unwrap();
+        let mut frames = 0;
+        let mut frame = || -> Result<LotFrameStatus> {
+            // A lost device costs no frame, whenever it goes.
+            let frame = request_frame(requests, lot, None)?;
+            frames += 1;
+            Ok(frame.status)
+        };
+        // Some resources of a save stay pending, so wait until the count of
+        // drawn models stands still, or until it reaches `expected`.
+        let mut drawn = |expected: Option<usize>| -> Result<usize> {
+            let started = Instant::now();
+            let (mut last, mut changed) = (0, Instant::now());
+            loop {
+                let status = frame()?;
+                if last != status.drawn {
+                    eprintln!(
+                        "{:?}: {} drawn, {} loading, {} pending",
+                        started.elapsed(),
+                        status.drawn,
+                        status.loading,
+                        status.pending_resources
+                    );
+                    (last, changed) = (status.drawn, Instant::now());
+                }
+                let still = last > 0 && changed.elapsed() > Duration::from_secs(20);
+                if expected.map_or(still, |expected| last >= expected) {
+                    return Ok(last);
+                }
+                ensure!(
+                    started.elapsed() < Duration::from_secs(1200),
+                    "{last} drawn"
+                );
+            }
+        };
+        let before = drawn(None)?;
+        window::tests::lose_device(&requests.sender)?;
+        drawn(Some(before)).context("after a loss between frames")?;
+        let gpu = window::tests::worker_gpu(&requests.sender)?;
+        thread::scope(|scope| -> Result<()> {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                let started = Instant::now();
+                gpu.destroy();
+                eprintln!("destroyed in {:?}", started.elapsed());
+            });
+            // Frames without a device draw nothing for a second.
+            while !gpu.is_lost() {
+                request_frame(requests, lot, None)?;
+            }
+            drawn(Some(before)).context("after a loss during a frame")?;
+            Ok(())
+        })?;
+        eprintln!("{before} models in {frames} frames");
         Ok(())
     }
 }

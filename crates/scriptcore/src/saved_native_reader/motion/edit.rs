@@ -97,7 +97,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         }
         Edit::Position(position) => {
             // The detached setter has a separate manager and room update.
-            let current = world.world_pose(guid)?.position;
+            let current = world.transform_pose(guid)?.position;
             local.position = relative(NativeTransform {
                 position,
                 rotation: [0., 0., 0., 1.],
@@ -125,7 +125,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     let before = subtree_insertions(reader, guid);
     let bases = super::child_bases(reader, guid);
     let world = &mut reader.world;
-    let pose = world.world_pose(guid);
+    let pose = world.transform_pose(guid);
     if changed {
         world.write_edit_pose(guid, local)?
     }

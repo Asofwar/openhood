@@ -208,7 +208,7 @@ namespace OpenHood.Compat
                 .Append(" home=").Append(Home(about, lot))
                 .Append(" active=").Append(lot != null && ReferenceEquals(lot, active) ? 1 : 0);
 
-            var values = new float[5];
+            var values = new float[9];
             ulong carrier = 0;
             int follows = id == 0 ? -1 : progress(id, values, out carrier);
             line.Append(" pos=").Append(follows < 0 || float.IsNaN(values[0]) ? "none"
@@ -251,7 +251,17 @@ namespace OpenHood.Compat
                 line.Append(" walked=").Append(Short(values[3]));
             AppendMotives(line, sim, clock);
             AppendReasons(line, id, sim, about, lot, clock);
+            line.Append(" opacity=").Append(Known(follows, values[5]))
+                .Append(" shown=").Append(Known(follows, values[6]))
+                .Append(" room=").Append(Known(follows, values[7]))
+                .Append(" outside=").Append(Known(follows, values[8]));
             return line.ToString();
+        }
+
+        private static string Known(int follows, float value)
+        {
+            // One step of opacity is 0.004.
+            return follows < 0 || float.IsNaN(value) ? "none" : value.ToString("0.###", CultureInfo.InvariantCulture);
         }
 
         private void AppendMotives(StringBuilder line, object sim, long clock)
@@ -498,8 +508,8 @@ namespace OpenHood.Compat
             return ReadNative(guid, values, out carrier);
         }
 
-        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sim_hour_v1", ExactSpelling = true)]
-        private static extern int ReadNative(ulong guid, [Out, MarshalAs(UnmanagedType.LPArray, SizeConst = 5)] float[] values,
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sim_hour_v2", ExactSpelling = true)]
+        private static extern int ReadNative(ulong guid, [Out, MarshalAs(UnmanagedType.LPArray, SizeConst = 9)] float[] values,
             out ulong carrier);
     }
 }
