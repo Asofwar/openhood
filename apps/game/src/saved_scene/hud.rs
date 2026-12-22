@@ -39,6 +39,7 @@ use geometry::{tint, Plane};
 pub(super) struct Source {
     resize: ResizeUiV1,
     control: Option<oh_scriptcore::ui_frame::TakeUiControlV1>,
+    quits: Option<oh_scriptcore::ui_frame::UiQuitRequestedV1>,
     windows: VisitUiFrameV1,
     font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
@@ -65,6 +66,13 @@ impl Source {
                             oh_scriptcore::ui_frame::TAKE_UI_CONTROL_SYMBOL_V1,
                         )
                         .context("find the live UI display request reader")?,
+                ),
+                quits: Some(
+                    *library
+                        .get::<oh_scriptcore::ui_frame::UiQuitRequestedV1>(
+                            oh_scriptcore::ui_frame::UI_QUIT_REQUESTED_SYMBOL_V1,
+                        )
+                        .context("find the live UI quit request reader")?,
                 ),
                 windows: *library
                     .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
@@ -194,6 +202,7 @@ impl Source {
         Self {
             resize,
             control: None,
+            quits: None,
             windows,
             font: None,
             pointer: None,
@@ -210,10 +219,12 @@ impl Source {
     #[cfg(test)]
     pub(super) fn request_fixture(
         control: oh_scriptcore::ui_frame::TakeUiControlV1,
+        quits: oh_scriptcore::ui_frame::UiQuitRequestedV1,
         cursor: TakeCursorPositionV1,
     ) -> Self {
         Self {
             control: Some(control),
+            quits: Some(quits),
             take_cursor: Some(cursor),
             ..Self::empty_fixture()
         }
@@ -250,8 +261,6 @@ struct Counts {
 
 pub(super) struct Layer {
     source: Source,
-    /// The mode the game asked for while nobody saw the window.
-    held_mode: Option<oh_scriptcore::ui_frame::UiControlV1>,
     fullscreen_extent: Option<[u32; 2]>,
     portraits: portraits::Cache,
     heads: heads::Textures,
@@ -272,17 +281,11 @@ pub(super) struct Layer {
 }
 
 impl Layer {
-    /// Takes the game's request while nobody sees the window and returns
-    /// whether the game quits. The window changes its mode only when it is seen.
-    pub(super) fn quits_unseen(&mut self) -> bool {
-        let Some(take) = self.source.control else {
-            return false;
-        };
-        let control = take();
-        if control.width != 0 {
-            self.held_mode = Some(control);
-        }
-        control.quit != 0
+    /// Whether the game quits, asked while nobody sees the window. A new mode
+    /// stays with the scripts until a frame takes it: they count the frames
+    /// until the window has answered it.
+    pub(super) fn quits_unseen(&self) -> bool {
+        self.source.quits.is_some_and(|quits| quits() != 0)
     }
 
     /// Drops a script's cursor move from the time nobody saw the window.
@@ -299,12 +302,9 @@ impl Layer {
         let Some(take) = self.source.control else {
             return false;
         };
-        let mut control = take();
+        let control = take();
         if control.quit != 0 {
             return true;
-        }
-        if let Some(held) = self.held_mode.take().filter(|_| control.width == 0) {
-            control = held;
         }
         let limit = ui.input(|input| input.max_texture_side);
         if [control.width, control.height]
@@ -360,7 +360,6 @@ impl Layer {
     pub(super) fn new(source: Source) -> Self {
         Self {
             source,
-            held_mode: None,
             fullscreen_extent: None,
             portraits: Default::default(),
             heads: Default::default(),
