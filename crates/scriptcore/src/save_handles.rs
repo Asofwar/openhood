@@ -3689,10 +3689,11 @@ mod tests {
         const BOTTOM: u32 = 0xc6fb_8b48;
         const TOP: u32 = 0x77c9_99b6;
         const HUMAN_ADULT: u32 = 0x120;
-        for (stair, sim, height) in [
-            (0xAE66_0050_4B91_0890, 0x8B09_0051_4BB8_3AB0, 3.),
-            (0xAE66_0050_4B91_68C0, 0x8B09_0051_4BB8_3C80, 0.75),
-        ] {
+        const FLIGHTS: [(u64, u64); 2] = [
+            (0xAE66_0050_4B91_0890, 0x8B09_0051_4BB8_3AB0),
+            (0xAE66_0050_4B91_68C0, 0x8B09_0051_4BB8_3C80),
+        ];
+        for ((stair, sim), height) in FLIGHTS.into_iter().zip([3., 0.75]) {
             let slots = crate::saved_native_reader::rooms::stair_slots(stair)?;
             assert_eq!(slots.len(), 4);
             let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
@@ -3709,6 +3710,24 @@ mod tests {
                     exit,
                 );
                 assert_eq!(answer, 0, "{stair:016X} {name:08X}");
+            }
+        }
+        // A Sim in view climbs a flight, any other is at once at its end. The
+        // object moves by a whole clip when that clip ends.
+        #[cfg(native_stubs)]
+        for (stair, sim) in FLIGHTS {
+            use crate::saved_native_reader::route_walk::climb_saved_stair;
+            let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
+            let up = [(BOTTOM, place(BOTTOM, 0)), (TOP, place(TOP, 1))];
+            let down = [(TOP, place(TOP, 0)), (BOTTOM, place(BOTTOM, 1))];
+            for (direction, ends) in [(1, up), (0, down)] {
+                for in_view in [true, false] {
+                    let climb = climb_saved_stair(stair, sim, direction, ends, in_view);
+                    eprintln!("CLIMB {stair:016X} {direction} in_view={in_view} {climb:?}");
+                    assert_eq!(climb.result, if in_view { 0 } else { 2 });
+                    assert_eq!(climb.frames > 0, in_view);
+                    assert!(climb.from_goal < 0.05 && climb.longest_step < 0.7);
+                }
             }
         }
         assert!(staged.reader.unsupported_calls()?.is_empty());
@@ -3742,6 +3761,50 @@ mod tests {
                 });
                 assert_eq!(status, 1, "{follower:016X} beside {door:016X}");
             }
+        }
+        Ok(())
+    }
+
+    /// The Sims of the save walk their routes in the body for a Sim in view.
+    /// It needs a Sim's own model box, not the one of its catalog entry.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
+    fn saved_sims_in_view_walk_their_routes_in_the_animated_body() -> Result<()> {
+        use crate::saved_native_reader::route_walk::walk_saved_routes;
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        // The second length is a frame of a session at triple speed.
+        for (in_view, frame) in [(false, 1. / 30.), (true, 1. / 30.), (true, 1. / 3.)] {
+            let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+            let identity = crate::world_name::for_save(&slot).ok();
+            let _mount = save_resource_scope::mount_saved_world(
+                slot.active_world_package(),
+                identity,
+                None,
+            )?;
+            let staged = stage_native_world(saved, &slot, &graph)?;
+            staged
+                .reader
+                .initialize_grid(slot.active_world(), identity)?;
+            let walks = walk_saved_routes(in_view, frame, 120.);
+            for walk in &walks {
+                let sim = walk.follower;
+                eprintln!("WALK in_view={in_view} frame={frame} sim={sim:016X} {walk:?}");
+            }
+            eprintln!("WALK unsupported {:?}", staged.reader.unsupported_calls()?);
+            let expected = if in_view { "Animated" } else { "Simple" };
+            assert!(walks.iter().any(|walk| walk.started));
+            for walk in walks.iter().filter(|walk| walk.started) {
+                assert!(walk.bodies.keys().eq([expected]), "{walk:?}");
+            }
+            // A point is never on a slope; the box of a Sim is.
+            assert!(walks.iter().any(|walk| walk.on_hill > 0));
         }
         Ok(())
     }

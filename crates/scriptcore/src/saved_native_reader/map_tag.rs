@@ -213,7 +213,11 @@ pub(super) fn local_bounds(
                 )
             },
         )?,
-        None => model_bounds(reader.world.model_bounds_source(guid).or(object.visual))?,
+        None => {
+            // A Sim's component never takes the model its catalog names.
+            let catalog = object.visual.filter(|_| !object.spatial.sim);
+            model_bounds(reader.world.model_bounds_source(guid).or(catalog))?
+        }
     };
     ensure!(
         model.iter().flatten().all(|value| value.is_finite()),

@@ -23,6 +23,8 @@ mod motion;
 pub(crate) use motion::obstacles::{find_route_obstacles, native_route_obstacles};
 mod placement;
 pub(in crate::saved_native_reader) mod stairs;
+#[cfg(all(test, native_stubs))]
+pub(crate) mod walk;
 
 pub(in crate::saved_native_reader) use advance::TravelClock;
 pub(crate) use advance::{advance_routes, routing_motion, set_travel_interval};
