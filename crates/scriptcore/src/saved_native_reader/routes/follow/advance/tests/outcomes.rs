@@ -30,8 +30,20 @@ fn scene(length: f32, x: f32) -> Scene {
 
 /// A walk whose destination cannot be tested: without a package the
 /// obstruction check of the last metres cannot give an answer.
-fn undecidable() -> Scene {
+fn untested_destination() -> Scene {
     scene_of(4., 1000., 1)
+}
+
+/// A walk under way whose next step cannot be played: the Sim has lost its
+/// animation tracks.
+fn undecidable() -> Scene {
+    let scene = scene(4., 1000.);
+    for frame in 1..=12 {
+        assert!(advance_with(frame, STEP, &mut |_| Ok(())));
+    }
+    let mut readers = READERS.lock().unwrap();
+    readers.active.as_mut().unwrap().components.remove(&SIM);
+    scene
 }
 
 fn scene_of(length: f32, x: f32, steering_kind: u32) -> Scene {
@@ -414,11 +426,22 @@ fn refusals() -> usize {
         .unwrap_or(0)
 }
 
+/// Whoever stands there may leave in the next frame, and the check only
+/// tells the scripts about them.
+#[test]
+fn a_destination_that_cannot_be_tested_does_not_end_the_walk() {
+    let _scene = untested_destination();
+    let (seen, passed) = dispatch(200, |_| ());
+    assert_eq!(seen, [(15, u32::MAX), (15, 0), (3, 3), (5, 0)]);
+    assert!(passed);
+    assert_eq!(refusals(), 1);
+}
+
 #[test]
 fn a_step_that_cannot_be_decided_fails_the_route_where_the_sim_stands() {
     let _scene = undecidable();
     let (seen, passed) = dispatch(200, |_| ());
-    assert_eq!(seen, [(15, u32::MAX), (15, 0), (3, 1), (5, 0)]);
+    assert_eq!(seen, [(3, 1), (5, 0)]);
     assert!(passed);
     assert!(runs().unwrap().is_empty());
     assert_eq!(refusals(), 1);
@@ -459,7 +482,7 @@ fn a_route_begun_by_the_failure_handler_keeps_its_own_run() {
             break;
         }
     }
-    assert_eq!(events, [(15, u32::MAX), (15, 0), (3, 1)]);
+    assert_eq!(events, [(3, 1)]);
     assert_eq!(runs().unwrap()[0].id, 2);
 }
 

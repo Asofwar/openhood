@@ -801,14 +801,14 @@ fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Res
     };
     // A lost event is a transport failure and still stops the pass.
     assert!(!advance_with(1, 0.125, &mut |_| Err(Unsupported)));
-    assert_eq!(refusals(), 2);
+    assert_eq!(refusals(), 3);
     assert_eq!(position(), start);
     assert!(advance_with(2, 0.125, &mut |_| Ok(())));
     let first = position();
     assert!(advance_with(3, 0.125, &mut |_| Ok(())));
     assert!(first[2] > start[2] && position()[2] > first[2]);
-    // The refused follower stays queued and its stage is refused once per run.
-    assert_eq!(refusals(), 2);
+    // The refused follower stays queued and each of its two stages is refused once per run.
+    assert_eq!(refusals(), 3);
     let broken_run = || {
         runs()
             .unwrap()
@@ -816,13 +816,9 @@ fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Res
             .find(|run| run.guid == broken)
             .unwrap()
     };
-    crate::saved_native_reader::mark_unsized_agent(0x6720);
     assert_eq!(
         broken_run().play(4, 0.125, &mut |_| Ok(())),
-        Err(Failure {
-            stage: "blocked",
-            agent: Some(0x6720),
-        })
+        Err(Failure::at("event"))
     );
     READERS
         .lock()
@@ -836,7 +832,7 @@ fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Res
         .unwrap()
         .run = 2;
     assert!(advance_with(5, 0.125, &mut |_| Ok(())));
-    assert_eq!(refusals(), 3);
+    assert_eq!(refusals(), 5);
     // The step itself tells the scripts that the follower left its lot.
     {
         let mut readers = READERS.lock().unwrap();

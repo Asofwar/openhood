@@ -117,8 +117,6 @@ pub(in crate::saved_native_reader) fn fail_traced(reader: &Reader) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Failure {
     stage: &'static str,
-    /// An idle agent without a known body that the obstruction check met.
-    agent: Option<u64>,
 }
 
 /// Delivery of an event already taken from the follower; it cannot be retried.
@@ -130,7 +128,7 @@ const AFTER_SEND: [&str; 3] = [DELIVER, "segment", "arrival"];
 
 impl Failure {
     fn at(stage: &'static str) -> Self {
-        Self { stage, agent: None }
+        Self { stage }
     }
 }
 
@@ -579,6 +577,26 @@ impl Run {
         Ok(())
     }
 
+    /// Count a refusal once for each stage of a run, and name the stage. A
+    /// stage that follows a sent event is counted every time.
+    fn refuse(&self, reader: &mut Reader, stage: &'static str, agent: Option<u64>, time: u64) {
+        let first = reader.routes.refused.insert((self.guid, self.id, stage));
+        if !first && !AFTER_SEND.contains(&stage) {
+            return;
+        }
+        if fail_traced(reader) {
+            let agent = agent
+                .map(|guid| format!(" agent={guid:016X}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                std::io::stderr(),
+                "ROUTE_FAIL follower={:016X} stage={stage} time={time}{agent}",
+                self.guid
+            );
+        }
+        record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
+    }
+
     /// The effects of a step stay when a later stage of it fails.
     fn play(
         &self,
@@ -586,14 +604,19 @@ impl Run {
         seconds: f32,
         send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
     ) -> Result<(), Failure> {
-        if self.with(|r| {
+        // Whoever stands at the destination is only news for the scripts, and
+        // may be gone in the next frame. An answer that cannot be given is
+        // counted and the walk goes on, as it does past a free destination.
+        let obstructed = self.with(|r| {
             at("visibility", refresh_visibility(r, self.guid))?;
-            blocked(r, self.guid).map_err(|_| Failure {
-                stage: "blocked",
-                agent: crate::saved_native_reader::take_unsized_agent(),
-            })
-        })? == Some(true)
-        {
+            let _ = crate::saved_native_reader::take_unsized_agent();
+            Ok::<_, Failure>(blocked(r, self.guid).unwrap_or_else(|Unsupported| {
+                let agent = crate::saved_native_reader::take_unsized_agent();
+                self.refuse(r, "blocked", agent, time);
+                false
+            }))
+        })?;
+        if obstructed == Some(true) {
             self.report(Notice::Obstructed, send)?;
         }
         let Some(changes) = self.with(|r| at("changes", changes(r, self.guid, seconds)))? else {
@@ -777,18 +800,14 @@ fn advance_with(
         return false;
     };
     for run in runs {
-        let _ = crate::saved_native_reader::take_unsized_agent();
         let mut sent = false;
         let played = run.play(time, seconds, &mut |event| {
             sent = true;
             send(event)
         });
-        let Err(Failure { stage, agent }) = played else {
+        let Err(Failure { stage }) = played else {
             continue;
         };
-        let agent = agent
-            .map(|guid| format!(" agent={guid:016X}"))
-            .unwrap_or_default();
         // A failed delivery loses the script's view, so it stops the pass. Any
         // other failure is refused once for each stage of a run and ends the
         // route; the others go on.
@@ -803,16 +822,7 @@ fn advance_with(
             }
             continue;
         };
-        if reader.routes.refused.insert((run.guid, run.id, stage)) || fatal {
-            if fail_traced(reader) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "ROUTE_FAIL follower={:016X} stage={stage} time={time}{agent}",
-                    run.guid
-                );
-            }
-            record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
-        }
+        run.refuse(reader, stage, None, time);
         if fatal {
             return false;
         }
@@ -823,7 +833,7 @@ fn advance_with(
         });
         // Without a route no event can be built: the follower stays queued,
         // unless a retry would repeat what was already sent.
-        if let Err(Failure { stage, .. }) = given_up {
+        if let Err(Failure { stage }) = given_up {
             if sent || stage == DELIVER {
                 return false;
             }
