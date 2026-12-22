@@ -177,9 +177,10 @@
 (`FloatArrayMarshaler`, для результата — cookie `result`). Рендер погоды
 пока не подключён; облачность считается в `crates/scriptcore/src/clouds.rs`
 на каждом кадре, но её ещё некому показать. Лужи реализованы
-в `crates/scriptcore/src/rain_puddles.rs`. Если крыши участка не
-прочитались, он считается открытым, а в журнал один раз уходит строка
-`LOT_FAIL check=weather_roofs`. `World_HasAnySnowAtPoint` реализован
+в `crates/scriptcore/src/rain_puddles.rs`. Крыша, изделие которой не
+нашлось, пропускается, остальные крыши участка действуют. В журнал
+один раз за запуск на участок уходит строка `LOT_FAIL check=weather_roofs`
+с первой причиной. `World_HasAnySnowAtPoint` реализован
 в `crates/scriptcore/src/saved_native_reader/snow.rs` (см. ниже).
 
 ## Снег в точке

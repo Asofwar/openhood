@@ -9,7 +9,7 @@ const ID: u64 = 0x77;
 const SIDE: u32 = 12;
 const LEVELS: u32 = 4;
 
-/// Catalog kind, start, end and level of one roof.
+/// Catalog kind, start, end and level of one roof. Kind 0 has no product.
 type Piece = (u32, [f32; 2], [f32; 2], i32);
 
 fn words(values: &[u32]) -> Vec<u8> {
@@ -34,7 +34,8 @@ fn lot(pieces: &[Piece], floors: &[u32]) -> PuddleLot {
     roof.extend(words(&[pieces.len() as u32]));
     for (index, &(kind, start, end, level)) in pieces.iter().enumerate() {
         let ordinal = index as u16 + 1;
-        keys.extend(words(&[types::ROOF_STYLE, 0, u32::from(ordinal), 0]));
+        let style_type = if kind == 0 { 0 } else { types::ROOF_STYLE };
+        keys.extend(words(&[style_type, 0, u32::from(ordinal), 0]));
         keys.extend(ordinal.to_le_bytes());
         let style = words(&[2, 24, 0, kind, 0, 0, 0.5_f32.to_bits(), 0]);
         writer
@@ -97,6 +98,26 @@ fn a_roof_of_every_kind_keeps_snow_puddles_and_leaves_off_a_floor() {
         assert!(open(&lot, part([0, 0], 1, 0)), "kind {kind}");
         assert!(lot.uncovered_for_leaves(part([0, 0], 1, 0)), "kind {kind}");
     }
+}
+
+#[test]
+fn a_roof_without_a_product_leaves_the_others_standing() {
+    let lot = lot(
+        &[(0, [0., 0.], [4., 4.], 1), (5, [6., 6.], [10., 10.], 1)],
+        &[0],
+    );
+    assert!(open(&lot, part([1, 1], 1, 0)));
+    let under = part([7, 7], 1, 0);
+    assert!(!open(&lot, under));
+    assert!(!lot.uncovered_for_leaves(under));
+}
+
+#[test]
+fn a_lot_with_bad_roofs_is_named_once() {
+    let id = 0x5EED_0000_0000_0123;
+    assert!(super::super::first_roof_failure(id));
+    assert!(!super::super::first_roof_failure(id));
+    assert!(super::super::first_roof_failure(id + 1));
 }
 
 #[test]
