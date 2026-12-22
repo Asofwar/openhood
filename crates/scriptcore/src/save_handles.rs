@@ -3734,6 +3734,34 @@ mod tests {
         Ok(())
     }
 
+    /// The build tool's edits on every tenth modular flight of the save.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_rebuilt_modular_flight_is_the_saved_one_to_the_planner() -> Result<()> {
+        use crate::saved_native_reader::route_replay::rebuild_flight;
+        use oh_formats::lot::{parse_modular_stairs, MODULAR_STAIRS_TYPE};
+        let _mount = mount_p01()?;
+        let package = save_resource_scope::active_package()?.context("mounted package")?;
+        let mut flights = Vec::new();
+        for entry in package.entries() {
+            if entry.tgi.type_id == MODULAR_STAIRS_TYPE {
+                let stairs = parse_modular_stairs(&package.read(entry)?)?;
+                flights.extend(stairs.into_iter().map(|stair| (entry.tgi.instance, stair)));
+            }
+        }
+        assert_eq!(flights.len(), 188);
+        let mut climbed = [0; 2];
+        for (lot, stair) in flights.into_iter().step_by(10) {
+            let [before, after] = rebuild_flight(lot, stair);
+            climbed[0] += usize::from(before);
+            climbed[1] += usize::from(after);
+        }
+        println!("plans over the flight before and after: {climbed:?}");
+        assert!(climbed[0] > 0);
+        assert_eq!(climbed[0], climbed[1]);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]

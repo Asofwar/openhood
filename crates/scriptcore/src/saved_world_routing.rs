@@ -814,22 +814,18 @@ impl SavedWorldRouting {
                 .is_some_and(|lot| self.modular_stair(lot, owner).is_some())
     }
 
+    /// Write or remove the record of a modular flight. Its passages follow
+    /// separately.
     pub(crate) fn edit_stair(
         &mut self,
         lot: u64,
         stair: oh_formats::lot::ModularStairPlacement,
-        portals: &[lot_routing::PortalCost],
-        active: bool,
+        present: bool,
     ) {
-        let owner = stair.owner;
-        self.remove_portals(lot, owner);
-        if active {
-            self.stairs.insert((lot, owner), stair);
-            for &portal in portals {
-                self.add_portal(lot, portal);
-            }
+        if present {
+            self.stairs.insert((lot, stair.owner), stair);
         } else {
-            self.stairs.remove(&(lot, owner));
+            self.stairs.remove(&(lot, stair.owner));
         }
     }
 

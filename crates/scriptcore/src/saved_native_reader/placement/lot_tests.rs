@@ -3063,7 +3063,7 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
                 },
                 state: None,
             };
-            routing.edit_stair(LOT, flight, &[], true);
+            routing.edit_stair(LOT, flight, true);
             reader.lot_ids.insert(LOT);
             let placed = SavedPlacedLocation {
                 lot: LOT,

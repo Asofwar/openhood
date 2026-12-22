@@ -103,7 +103,7 @@ pub(super) mod tests {
             },
             state: None,
         };
-        routing.edit_stair(0x77, stair, &[], true);
+        routing.edit_stair(0x77, stair, true);
         let mut world =
             SavedSearchWorld::new(&objects, &package, [0x77], Some(3.), &|_, _| None).unwrap();
         assert_eq!(world.routing_slot(24, 0xc6fb_8b48), Ok(None));
