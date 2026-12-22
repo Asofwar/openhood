@@ -614,6 +614,7 @@ fn destroying_a_saved_parent_releases_its_children_without_destroying_them() -> 
             offset,
             NativeSlotFrame {
                 matrix: FRAME,
+                record: FRAME,
                 bone_hash: 8,
                 resting_bone_frame: Some(FRAME),
             }

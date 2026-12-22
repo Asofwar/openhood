@@ -163,7 +163,7 @@ impl Pair<'_> {
         let (Ok(first), Ok(second), Some(pose)) = (
             map_tag::local_bounds(self.r, self.a),
             map_tag::local_bounds(self.r, self.b),
-            self.r.world.world_pose(self.b.guid),
+            self.r.world.transform_pose(self.b.guid),
         ) else {
             return true;
         };

@@ -189,7 +189,7 @@ pub(crate) fn estimated_travel_time(handle: u32, index: u32, owner: u64, spec: [
         {
             return 0.;
         }
-        let Some(pose) = reader.world.world_pose(owner) else {
+        let Some(pose) = reader.world.transform_pose(owner) else {
             return 0.;
         };
         (

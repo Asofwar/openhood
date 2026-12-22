@@ -935,6 +935,11 @@ fn a_joint_slot_child_in_its_holders_group_is_cast_at_the_static_frame() {
 /// groups. The joint shows the plate one metre up; the slot's static frame
 /// is two metres up and three forward. The food's slot is half a metre up.
 fn food_on_a_held_plate() -> SavedNativeReader {
+    held_plate(0)
+}
+
+/// The same with the instance of the model that the plate and the food name.
+fn held_plate(model_instance: u64) -> SavedNativeReader {
     use oh_world::native_objects::{appearance::Appearance, NativeParent, SlotAttachment};
 
     let model = NativeSpatialComponents {
@@ -956,7 +961,7 @@ fn food_on_a_held_plate() -> SavedNativeReader {
         object.visual = Some(Tgi {
             type_id: oh_formats::types::VPXY,
             group: 0,
-            instance: 0,
+            instance: model_instance,
         });
         object
     };
@@ -1053,6 +1058,98 @@ fn a_joint_sample_leaves_the_bodies_above_it_and_a_holder_setter_moves_them() {
     set_object_position(0x80, [850., 0., 840.]);
     assert_eq!(confirmed_near([850., 3., 843.]), Some(vec![0x82]));
     assert_eq!(confirmed_near([840., 3., 843.]), Some(vec![]));
+}
+
+/// Moves the joint that shows the plate of [`held_plate`].
+fn sample_the_joint(reader: &mut Reader, side: f32) {
+    let parent = oh_world::native_objects::NativeParent {
+        guid: 0x80,
+        slot_hash: 1,
+        flags: [0, 0],
+    };
+    let frame = [[1., 0., 0., side], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+    slot_links::show_frame(reader, 0x81, parent, frame).unwrap();
+}
+
+#[test]
+fn a_joint_sample_keeps_what_the_queries_remember() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    assert_eq!(confirmed_near([840., 3., 843.]), Some(vec![0x82]));
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let key = |reader: &Reader| (reader.world.revision(), reader.query_revision);
+        let before = key(reader);
+        for side in [1., 2.] {
+            sample_the_joint(reader, side);
+            let shown = reader.world.world_pose(0x82).unwrap().position;
+            assert_eq!(shown, [840. + side, 1.5, 840.]);
+            assert_eq!(key(reader), before);
+        }
+    }
+    // A later change of another object leaves no stale record behind.
+    set_object_position(0x80, [850., 0., 840.]);
+    assert_eq!(confirmed_near([850., 3., 843.]), Some(vec![0x82]));
+}
+
+#[test]
+fn routes_groups_placement_and_sight_read_the_static_pose_below_a_joint() {
+    const PLATE: [f32; 3] = [840., 2., 843.];
+    const FOOD: [f32; 3] = [840., 2.5, 843.];
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // No proxy has this model, so sight cannot shape the two bodies.
+    let _reader = held_plate(0x39_7a11);
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    sample_the_joint(reader, 1.);
+    assert_ne!(reader.world.world_pose(0x81).unwrap().position, PLATE);
+
+    let follower = follower_pose(&reader.world, &reader.dynamic, 0x81);
+    assert_eq!(follower.unwrap().unwrap().position, PLATE);
+    let members = footprints::group::gather(reader, &[0x81, 0x82]);
+    let places: Vec<_> = members.iter().map(|member| member.position).collect();
+    assert_eq!(places, [PLATE, FOOD]);
+    let scene = reader.route_scene();
+    assert_eq!(scene.unknown_at(0x81), Some(PLATE));
+    assert_eq!(scene.unknown_at(0x82), Some(FOOD));
+}
+
+#[test]
+fn the_unplaced_trace_names_the_link_and_the_static_place() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    assert_eq!(
+        slot_links::unplaced_line(reader, 0x81, "clip").unwrap(),
+        "SLOTS_UNPLACED via=clip object=0000000000000081 parent=0000000000000080 \
+         slot=00000001 local=[0.0, 0.0, 0.0] static=Some([840.0, 2.0, 843.0])"
+    );
+    assert_eq!(slot_links::unplaced_line(reader, 0x80, "clip"), None);
+}
+
+#[test]
+fn a_vertical_placement_test_takes_the_static_box_below_a_joint() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let food = reader.world.handle_for_guid(0x82).unwrap();
+    let food = reader.world.get(food).unwrap();
+    // The initial model box is one metre wide and stands on its object.
+    assert_eq!(
+        placement::areas::placed_box(reader, food),
+        Some([[839.5, 2.5, 842.5], [840.5, 3.5, 843.5]])
+    );
 }
 
 #[test]

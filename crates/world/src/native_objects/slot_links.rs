@@ -299,13 +299,17 @@ impl NativeObjects {
         if children[index].1 == frame {
             return Some(false);
         }
-        let record = self.record_frames.get(&child).unwrap_or(&children[index].1);
-        let record = *record;
+        let known = self.record_frames.get(&child).copied();
+        let record = known.unwrap_or(children[index].1);
         let pose = self
             .pose_for_handle(owner)?
             .recorded_child(&frame, Some(&record), local);
         self.record_frames.insert(child, record);
-        self.replace_subtree(child, local, pose)?;
+        self.show_subtree(child, local, pose)?;
+        if known.is_none() {
+            // The first sample also gives a saved link its record.
+            self.touch_handle(child);
+        }
         self.saved_children
             .get_mut(&owner)
             .expect("validated attachment")[index]

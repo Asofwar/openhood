@@ -159,7 +159,7 @@ pub(super) mod bridge {
     const ENTRY: &str = "World_CanSeeObjectImpl";
 
     fn state(reader: &Reader, guid: u64) -> Option<BodyState> {
-        let pose = reader.world.world_pose(guid)?;
+        let pose = reader.world.transform_pose(guid)?;
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         Some(BodyState {
             position: pose.position,

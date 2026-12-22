@@ -15,9 +15,9 @@ const LIMIT: usize = 8;
 const DEGREE: f32 = PI / 180.;
 
 #[derive(Clone, Copy)]
-struct Member {
+pub(in crate::saved_native_reader) struct Member {
     id: u64,
-    position: Point,
+    pub(in crate::saved_native_reader) position: Point,
 }
 
 fn distance(a: Point, b: Point) -> f32 {
@@ -269,10 +269,10 @@ impl Circle {
     }
 }
 
-fn gather(r: &Reader, ids: &[u64]) -> Vec<Member> {
+pub(in crate::saved_native_reader) fn gather(r: &Reader, ids: &[u64]) -> Vec<Member> {
     ids.iter()
         .filter_map(|&id| {
-            let position = r.world.world_pose(id)?.position;
+            let position = r.world.transform_pose(id)?.position;
             position
                 .iter()
                 .all(|x| x.is_finite())

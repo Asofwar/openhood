@@ -1,10 +1,7 @@
 //! Sibling clearance first compares world boxes, then tests placement
 //! outlines in the stationary sibling's own horizontal coordinates.
 
-use super::{
-    super::{footprints::ObjectFootprint, map_tag, placement_pqi, Reader},
-    attach::joint_or_record,
-};
+use super::super::{footprints::ObjectFootprint, map_tag, placement_pqi, Reader};
 use crate::{
     footprints::{self, FootprintState},
     route_search::planner::world_grid::{bounds, overlap},
@@ -32,21 +29,14 @@ impl Candidate {
     ) -> Result<Self> {
         let owner = reader
             .world
-            .world_pose(link.guid)
+            .transform_pose(link.guid)
             .context("missing slot owner frame")?;
         let row = table
             .attachment_slot(link.slot_hash)?
             .context("missing slot frame")?;
-        // The same rule as the attachment: a rig gives the joint, no rig
-        // leaves the row's static record frame.
-        let frame = match (row.bone_hash != 0)
-            .then(|| joint_or_record(reader, link, row.bone_hash))
-            .flatten()
-        {
-            Some(joint) => joint.frame(reader)?,
-            None => row.matrix,
-        };
-        let matrix = owner.transform_affine(frame);
+        // The original tests the static frames; an animated joint moves only
+        // what the scene shows.
+        let matrix = owner.transform_affine(row.matrix);
         ensure!(
             matrix.iter().flatten().all(|x| x.is_finite()),
             "invalid world slot frame"
@@ -72,8 +62,8 @@ impl Candidate {
     }
 }
 
-/// Sort free containment slots by the distance of their live anchor to
-/// the hit. A skinned owner can move its slot relative to the model root.
+/// Sort free containment slots by the distance of their static anchor to
+/// the hit.
 pub(in crate::saved_native_reader) fn tool_slots(
     reader: &Reader,
     owner: u64,
@@ -126,7 +116,7 @@ pub(in crate::saved_native_reader) fn tool_slots(
     Some(slots.into_iter().map(|(_, pose)| pose).collect())
 }
 
-// A sibling may itself be in an animated/scaled hierarchy.
+// A sibling may itself be in a scaled hierarchy.
 fn relative(pose: NativeWorldPose, world: Point) -> Result<[f32; 2]> {
     let cross = |[x, y, z]: Point, [a, b, c]: Point| [y * c - z * b, z * a - x * c, x * b - y * a];
     let dot = |[x, y, z]: Point, [a, b, c]: Point| x * a + y * b + z * c;
@@ -224,7 +214,7 @@ pub(super) fn intersects(
         if other.transform.is_none() {
             continue;
         }
-        let pose = world.world_pose(id).context("missing sibling pose")?;
+        let pose = world.transform_pose(id).context("missing sibling pose")?;
         if (pose.position[1] - height).abs() >= 0.05 {
             continue;
         }
@@ -385,6 +375,20 @@ mod tests {
         };
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().context("missing reader")?;
+        let frame = Candidate::new(reader, link, None, &table)?;
+        assert_eq!(frame.point([0.; 3]), [4., 8.5, 2.]);
+        drop(readers);
+
+        // The slot stands at its record frame with a rig too: an animated
+        // joint moves only what the scene shows, so its rig is not even read.
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().context("missing reader")?;
+        let rig = oh_dbpf::Tgi {
+            type_id: oh_formats::types::RIG,
+            group: 0,
+            instance: 0x8081,
+        };
+        reader.animation_rigs.insert(owner, (rig, false));
         let frame = Candidate::new(reader, link, None, &table)?;
         assert_eq!(frame.point([0.; 3]), [4., 8.5, 2.]);
         Ok(())

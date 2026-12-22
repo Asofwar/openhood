@@ -135,7 +135,7 @@ impl SavedSearchWorld<'_> {
             return Ok(Vec::new());
         };
         let view = self.lot(lot).ok_or(Unsupported)?;
-        let pose = self.objects.world_pose(object).ok_or(Unsupported)?;
+        let pose = self.objects.transform_pose(object).ok_or(Unsupported)?;
         let mut slots = Vec::new();
         for (lane, portal) in portals.enumerate() {
             slots.push((pair, pair.slots(view, &pose, lane, portal)?));

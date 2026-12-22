@@ -262,3 +262,62 @@ fn mounted_task_releases_the_reader_before_delivering_an_event() -> anyhow::Resu
     assert_eq!(flush(OWNER, -1), 0);
     Ok(())
 }
+
+#[test]
+fn an_owner_below_a_joint_looks_from_its_static_pose() -> anyhow::Result<()> {
+    use super::super::{NativeObjects, SavedNativeReader, TEST_WORLD};
+    use oh_world::native_objects::{
+        NativeObjectState, NativeParent, NativeTransform, SlotAttachment,
+    };
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let object = |guid| NativeObjectState {
+        guid,
+        group: 1,
+        group_origin: [0.; 3],
+        group_heading: 0.,
+        destination_frame: None,
+        spatial: Default::default(),
+        lighting_dimmer: None,
+        sacs: false,
+        audio: false,
+        catalog: None,
+        preset: None,
+        visual: None,
+        slot_resource: None,
+        managed_record: None,
+        location: None,
+        transform: Some(NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        }),
+    };
+    let mut holder = object(1);
+    holder.spatial.slots = true;
+    let mut world = NativeObjects::from_saved([holder, object(2)])?;
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: 1,
+            slot_hash: 7,
+            flags: [0, 0],
+        }),
+    };
+    // The animation turns the joint away from the point ahead.
+    let shown = [[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., -1., 0.]];
+    let record = [[1., 0., 0., 3.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+    assert_eq!(
+        world.attach_with_record(2, local, shown, record, false, false),
+        Some(SlotAttachment::Attached)
+    );
+    let _mount = SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+    let mut task = Task::new(2, 1, 7, task(1, 7).rates);
+    task.target.offset = [3., 0., 9.];
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    assert_eq!(angle(reader, &task)?, Some(0.));
+    Ok(())
+}

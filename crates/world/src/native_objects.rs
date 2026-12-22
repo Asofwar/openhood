@@ -1193,7 +1193,7 @@ impl NativeObjects {
         let Some(entity) = self.dynamic_footprint_owner(owner, kind) else {
             return false;
         };
-        let Some(pose) = self.world_pose(owner) else {
+        let Some(pose) = self.transform_pose(owner) else {
             return false;
         };
         let points = vertices
@@ -1501,7 +1501,13 @@ impl NativeObjects {
     /// static slot frames. It differs from [`Self::world_pose`], the shown
     /// one, only below an animated joint.
     pub fn transform_pose(&self, guid: u64) -> Option<NativeWorldPose> {
-        match self.pose_for_handle(self.handle_for_guid(guid)?) {
+        let handle = self.handle_for_guid(guid)?;
+        if let Some(object) = self.dynamic.get(&handle) {
+            if let Some(slot) = self.world.get::<attachment::NativeSlotFrame>(object.entity) {
+                return self.attached_effect_transform(self.get(handle)?.transform?, slot);
+            }
+        }
+        match self.pose_for_handle(handle) {
             Some(pose) if pose.body != pose.transform => {
                 Some(NativeWorldPose::from_affine(affine(pose.body)))
             }
@@ -2935,6 +2941,7 @@ mod tests {
         };
         let frame = NativeSlotFrame {
             matrix: [[1., 0., 0., 2.], [0., 1., 0., 3.], [0., 0., 1., 4.]],
+            record: [[1., 0., 0., 2.], [0., 1., 0., 3.], [0., 0., 1., 4.]],
             bone_hash: 0,
             resting_bone_frame: None,
         };
@@ -2974,13 +2981,12 @@ mod tests {
             assert_eq!((parent, hash, *frame), (1, 8, None));
             *frame = Some(bone);
         });
-        let sampled = world.revision();
-        assert_ne!(sampled, before);
-        world.update_effect_bone(2, |_, _, frame| *frame = Some(bone));
-        assert_eq!(world.revision(), sampled);
         assert_eq!(world.world_pose(2).unwrap().position, [7., 1., 6.]);
         world.update_effect_bone(2, |_, _, frame| *frame = Some([[f32::NAN; 4]; 3]));
         assert!(world.world_pose(2).is_none());
+        // The Transform keeps the frame of the row, so no query needs to know.
+        assert_eq!(world.transform_pose(2).unwrap().position, [3., 5., 7.]);
+        assert_eq!(world.revision(), before);
         assert!(world.remove_dynamic(effect));
         assert!(world.handle_for_guid(2).is_none());
         Ok(())

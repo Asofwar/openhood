@@ -207,6 +207,18 @@ impl NativeObjects {
         &mut self,
         handle: u32,
         local: NativeTransform,
+        pose: SavedPose,
+    ) -> Option<()> {
+        self.show_subtree(handle, local, pose)?;
+        self.touch_handle(handle);
+        Some(())
+    }
+
+    /// The same without a revision, for a change of the shown poses alone.
+    pub(super) fn show_subtree(
+        &mut self,
+        handle: u32,
+        local: NativeTransform,
         mut pose: SavedPose,
     ) -> Option<()> {
         if !pose.valid() {
@@ -242,7 +254,6 @@ impl NativeObjects {
         for (handle, _, pose) in changes {
             self.store_pose(handle, pose);
         }
-        self.touch_handle(handle);
         Some(())
     }
 

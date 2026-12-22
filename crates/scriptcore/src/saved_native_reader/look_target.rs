@@ -646,9 +646,17 @@ pub(super) mod tests {
             }),
             ..owner()
         };
+        // Slot 10 is a table row that names bone 3.
+        let mut in_slot = on_bone(14, 10);
+        let link = in_slot.transform.as_mut().unwrap().parent.as_mut().unwrap();
+        link.flags = [1, 0];
         let world = NativeObjects::from_saved_with_links(
-            [owner(), on_bone(12, 3), on_bone(13, 999)],
-            [((11, 3, true), FRAME), ((11, 999, true), FRAME)],
+            [owner(), on_bone(12, 3), on_bone(13, 999), in_slot],
+            [
+                ((11, 3, true), FRAME),
+                ((11, 999, true), FRAME),
+                ((11, 10, false), FRAME),
+            ],
         )?;
         let mounted =
             SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
@@ -668,6 +676,7 @@ pub(super) mod tests {
             .insert(11, SavedComponents::created_object(true));
         assert!(playback::advance(0.1, 0.1));
         assert_eq!(places(12), [[9., 5.5, 30.], STATIC]);
+        assert_eq!(places(14), [[9., 5.5, 30.], STATIC]);
         for (seconds, y) in [(0.25, 6.), (0.75, 8.)] {
             let sample = SimSampleV1 {
                 clip_instance: clip_key.instance,
@@ -690,6 +699,7 @@ pub(super) mod tests {
                 .route_samples(1, &[sample]);
             assert!(playback::advance(0.1, 0.1));
             assert_eq!(places(12), [[10., y, 30.], STATIC]);
+            assert_eq!(places(14), [[10., y, 30.], STATIC]);
         }
         assert_eq!(places(13), [STATIC; 2]);
         assert!(mounted.unsupported_calls()?.is_empty());

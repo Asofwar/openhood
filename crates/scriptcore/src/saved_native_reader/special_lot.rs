@@ -113,7 +113,7 @@ fn run(
     let midpoints = lot.size.midpoints();
     let world_midpoints = midpoints.map(|[x, z]| to_world(&lot, [x, 0., z]));
     let near_edge = (near != 0)
-        .then(|| reader.world.world_pose(near))
+        .then(|| reader.world.transform_pose(near))
         .flatten()
         .map(|pose| {
             let mut best = (0, f32::MAX);

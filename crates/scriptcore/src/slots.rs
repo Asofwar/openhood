@@ -390,6 +390,7 @@ fn attachment_frame(bytes: &[u8], name: u32) -> Result<Option<NativeSlotFrame>> 
     };
     Ok(Some(NativeSlotFrame {
         matrix,
+        record: slot.matrix,
         bone_hash,
         resting_bone_frame: None,
     }))

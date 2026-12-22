@@ -54,7 +54,7 @@ fn splice(
     };
     let guid = route.follower();
     let previous = Arc::clone(&route.plan_state().subpaths);
-    let position = reader.world.world_pose(guid).map(|p| p.position);
+    let position = reader.world.transform_pose(guid).map(|p| p.position);
     let route = at(reader, slot).ok_or(Unsupported)?;
     route.insert_paths(index, source, position)?;
     let paths = Arc::clone(&route.plan_state().subpaths);
@@ -142,7 +142,7 @@ pub(crate) fn append(handle: u32, other: u32, preserve: bool) -> bool {
     let Some(source) = super::update_path(reader, other, |r| r.continuation(join)).flatten() else {
         return false;
     };
-    let position = reader.world.world_pose(guid).map(|p| p.position);
+    let position = reader.world.transform_pose(guid).map(|p| p.position);
     super::update_path(reader, handle, |r| {
         r.append_path(&source, preserve, position)
     })
@@ -382,7 +382,7 @@ fn reassign(reader: &mut Reader, slot: usize, guid: u64) -> Result<bool, Unsuppo
     if reader.world.vehicle_route_settings(guid).is_none() {
         return Ok(false);
     }
-    let Some(position) = reader.world.world_pose(guid).map(|p| p.position) else {
+    let Some(position) = reader.world.transform_pose(guid).map(|p| p.position) else {
         return Ok(false);
     };
     let route = at(reader, slot).ok_or(Unsupported)?;

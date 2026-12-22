@@ -341,6 +341,7 @@ fn an_effect_is_hidden_while_its_parent_is_faded_out() -> Result<()> {
     };
     let frame = NativeSlotFrame {
         matrix: SLOT,
+        record: SLOT,
         bone_hash: 0,
         resting_bone_frame: None,
     };
@@ -403,6 +404,7 @@ fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> R
     };
     let frame = NativeSlotFrame {
         matrix: SLOT,
+        record: SLOT,
         bone_hash: 0,
         resting_bone_frame: None,
     };
@@ -578,7 +580,11 @@ fn a_joint_frame_of_a_saved_link_moves_only_the_shown_pose() -> Result<()> {
     let link = child(2, 1, SEAT, [0, 1]).transform.unwrap().parent.unwrap();
     let body = world.transform_pose(2).unwrap().position;
     for height in [6., 7.] {
+        let before = world.revision();
         assert_eq!(world.update_slot_frame(2, link, slot(height)), Some(true));
+        // Only the first sample, which also records the saved frame, tells
+        // the readers of the Transform.
+        assert_eq!(world.revision() != before, height == 6.);
         let shown = world.world_pose(2).unwrap().position;
         assert_eq!(shown, [body[0], body[1] + height - 5., body[2]]);
         assert_eq!(world.transform_pose(2).unwrap().position, body);
@@ -596,6 +602,12 @@ fn transform_edits_read_and_write_the_static_pose() -> Result<()> {
     );
     assert_eq!(world.transform_pose(3).unwrap().position, [20., 10.5, 26.]);
     assert_eq!(world.world_pose(2).unwrap().position, [20., 1., 30.]);
+    // A contour drawn around the static pose is stored around the origin.
+    let private = crate::native_objects::DynamicFootprintKind::Private;
+    let contour = [[20., 0., 27.], [21., 0., 27.], [20., 0., 28.]];
+    assert!(world.add_dynamic_footprint(2, private, &contour, None));
+    let stored = &world.dynamic_footprint(2, true).unwrap().points;
+    assert!(stored[0].iter().all(|x| x.abs() < 1e-5), "{stored:?}");
     let (mut local, frame) = world.edit_frame(2).unwrap();
     assert_eq!(frame.unwrap().position, [20., 10., 27.]);
     local.position = [1., 0., 0.];

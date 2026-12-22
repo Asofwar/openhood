@@ -1880,7 +1880,7 @@ fn follower_pose(
         return Ok(None);
     }
     let pose = world
-        .world_pose(guid)
+        .transform_pose(guid)
         .ok_or(crate::route_plan::Unsupported)?;
     Ok(Some(crate::route_plan::FollowerPose {
         position: pose.position,
@@ -5302,7 +5302,7 @@ pub(crate) fn is_stair_object(guid: u64) -> bool {
         .contains(&object.group)
         .then_some(object.group);
     routing.is_stair(guid, group, || {
-        let position = reader.world.world_pose(guid)?.position;
+        let position = reader.world.transform_pose(guid)?.position;
         manager_for_position(
             reader.global_object_group,
             &reader.lot_ids,
@@ -6887,7 +6887,10 @@ fn lot_exclusion(reader: &Reader, object: &NativeObjectState) -> LotExclusion {
         root.spatial.sim,
         root.location,
         attached,
-        reader.world.world_pose(root.guid).map(|pose| pose.position),
+        reader
+            .world
+            .transform_pose(root.guid)
+            .map(|pose| pose.position),
         |position| {
             routing
                 .lots

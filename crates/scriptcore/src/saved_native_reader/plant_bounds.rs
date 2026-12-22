@@ -270,7 +270,7 @@ pub(crate) fn trees_in_radius(owner: u64, point: [f32; 3], radius: f32) -> u32 {
         .tree_bounds
         .get(&owner)
         .and_then(|group| group.cluster.as_ref());
-    let (Some(cluster), Some(pose)) = (cluster, world.world_pose(owner)) else {
+    let (Some(cluster), Some(pose)) = (cluster, world.transform_pose(owner)) else {
         super::record_unimplemented_in(reader, "World_TreesWithinRadialRangeImpl");
         return 0;
     };

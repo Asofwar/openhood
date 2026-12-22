@@ -150,7 +150,7 @@ impl Sweep<'_> {
             {
                 continue;
             }
-            let at = reader.world.world_pose(id).ok_or(Unsupported)?.position;
+            let at = reader.world.transform_pose(id).ok_or(Unsupported)?.position;
             if (at[1] - self.origin[1]).abs() > 1.5 {
                 continue;
             }
@@ -258,7 +258,11 @@ fn query(reader: &Reader, actor: u64, handle: u32) -> Result<Vec<u64>, Unsupport
     } else {
         Vec::new()
     };
-    let origin = reader.world.world_pose(actor).ok_or(Unsupported)?.position;
+    let origin = reader
+        .world
+        .transform_pose(actor)
+        .ok_or(Unsupported)?
+        .position;
     let options = actor_settings.steering_options;
     let next = plan
         .subpaths

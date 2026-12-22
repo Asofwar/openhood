@@ -551,7 +551,7 @@ impl Run {
         let slot = reader.routes.followers[&self.guid].slot;
         let pos = reader
             .world
-            .world_pose(self.guid)
+            .transform_pose(self.guid)
             .ok_or(Unsupported)?
             .position;
         let Some(SavedPayload::Route(route)) =
