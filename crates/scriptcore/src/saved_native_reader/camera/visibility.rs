@@ -324,7 +324,9 @@ pub(super) fn on_screen(reader: &Reader, guid: u64) -> Result<bool, Unsupported>
     sphere_on_screen(reader, sphere.center, sphere.radius)
 }
 
-/// World-space candidates without a Transform use the same screen planes as objects.
+/// World-space candidates without a Transform use the same screen planes as
+/// objects. An infinite radius, from the body of a model without geometry,
+/// passes every plane.
 pub(in crate::saved_native_reader) fn sphere_on_screen(
     reader: &Reader,
     center: [f32; 3],
@@ -339,7 +341,7 @@ pub(in crate::saved_native_reader) fn sphere_on_screen(
         (None, Some(camera)) => visibility.script_view(camera, reader)?,
         (None, None) => return Ok(false),
     };
-    if !center.into_iter().all(f32::is_finite) || !radius.is_finite() || radius < 0. {
+    if !center.into_iter().all(f32::is_finite) || radius.is_nan() || radius < 0. {
         return Err(Unsupported);
     }
     Ok(Sphere { center, radius }.intersects(view))

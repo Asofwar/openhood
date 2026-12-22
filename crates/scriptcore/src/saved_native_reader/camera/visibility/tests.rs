@@ -106,6 +106,9 @@ fn bounds_use_the_midpoint_and_only_nonnegative_half_extents() {
     let sphere = Sphere::from_bounds([10., 20., 30.], [[-2., 5., 2.], [4., -1., 10.]]);
     assert_eq!(sphere.center, [11., 22., 36.]);
     assert_eq!(sphere.radius, 5.);
+    // The box of a model without geometry leaves the object's own point.
+    let empty = Sphere::from_bounds([10., 20., 30.], [[f32::MAX; 3], [f32::MIN; 3]]);
+    assert_eq!((empty.center, empty.radius), ([10., 20., 30.], 0.));
     let mut unit = Sphere {
         center: [1., 0., 0.],
         radius: 0.01,
@@ -174,6 +177,10 @@ fn world_points_use_the_screen_frustum_without_the_steering_cutoff() -> anyhow::
     assert_eq!(query([0., 0., -400.], 1.), Ok(true));
     assert_eq!(query([0., 0., -501.], 1.), Ok(true));
     assert_eq!(query([0., 0., -501.], 0.), Ok(false));
+    // The body of a model without geometry reaches infinitely far: every
+    // place is on screen, even one behind the camera.
+    assert_eq!(query([0., 0., 900.], f32::INFINITY), Ok(true));
+    assert_eq!(query([0., 0., -501.], f32::NAN), Err(Unsupported));
     assert_eq!(query([0., 0., -501.], -1.), Err(Unsupported));
     assert_eq!(query([0., f32::NAN, -400.], 1.), Err(Unsupported));
     Ok(())

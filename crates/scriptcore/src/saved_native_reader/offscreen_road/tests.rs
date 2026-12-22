@@ -172,6 +172,14 @@ fn vehicle_footprint() -> crate::saved_native_reader::footprints::ObjectFootprin
     ObjectFootprint::Loaded(FootprintState::created([None; 2], [Some(&surface), None]).unwrap())
 }
 
+/// The proxy of a model without geometry, the visual of object 21.
+#[cfg(native_stubs)]
+const EMPTY_MODEL: oh_dbpf::Tgi = oh_dbpf::Tgi {
+    type_id: oh_formats::types::VPXY,
+    group: 1,
+    instance: 0x55_0001,
+};
+
 #[cfg(native_stubs)]
 fn placed_objects(origin: [f32; 3]) -> oh_world::native_objects::NativeObjects {
     use oh_world::native_objects::{
@@ -215,7 +223,10 @@ fn placed_objects(origin: [f32; 3]) -> oh_world::native_objects::NativeObjects {
         group: 0,
         instance: 0,
     });
-    NativeObjects::from_saved([actor, car]).unwrap()
+    let mut jig = car.clone();
+    jig.guid = 21;
+    jig.visual = Some(EMPTY_MODEL);
+    NativeObjects::from_saved([actor, car, jig]).unwrap()
 }
 
 #[cfg(native_stubs)]
@@ -259,6 +270,7 @@ fn the_mounted_search_uses_the_actor_body_and_samples_the_selected_street() {
     let reader = readers.active.as_mut().unwrap();
     reader.spatial_shapes.insert(17, SavedSpatialShape::Human);
     reader.footprints.insert(19, vehicle_footprint());
+    reader.footprints.insert(21, vehicle_footprint());
     let world = crate::route_search::world::SavedSearchWorld::new(
         &reader.world,
         &package,
@@ -279,6 +291,19 @@ fn the_mounted_search_uses_the_actor_body_and_samples_the_selected_street() {
             assert_eq!(place.position, [32., 1., z]);
         }
     }
+    // A model without geometry has an infinite body, so with a camera every
+    // place counts as visible and the visible places are tried in order.
+    super::super::sight::bridge::remember_bounds(EMPTY_MODEL, [[f32::MAX; 3], [f32::MIN; 3]]);
+    reader.camera_visibility.test_view();
+    reader.applied_camera = Some(crate::saved_camera::SavedCameraView {
+        eye: [32., 50., 20.],
+        target: [32., 0., 21.],
+    });
+    let jig = actors::Actor::read(reader, &world, 21).unwrap().unwrap();
+    assert_eq!(jig.radius, f32::INFINITY);
+    let place = mounted(reader, Some(&package), 21, origin, 4, 30.).map(|p| p.unwrap().position);
+    assert_eq!(place, Ok([32., 1., 55.5]));
+    reader.applied_camera = None;
 
     // The driving-lane variant must also plan a return route.
     let routing = reader.routing.as_mut().unwrap();

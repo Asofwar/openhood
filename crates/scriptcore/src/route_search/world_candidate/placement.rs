@@ -749,6 +749,14 @@ mod tests {
         };
         assert_eq!(pivot(catalog, 0, 0, 0.), [0., 0.5]);
         assert_eq!(pivot(catalog, 0, 4, 0.), [0.20710678, 0.5]);
+        // Only a model two tiles wide shifts along the wall. An empty
+        // model box has a width of negative infinity.
+        let wide = oh_formats::objd::Routing {
+            wall_placement: 0x1_0001,
+            ..catalog
+        };
+        assert_eq!(pivot(wide, 0, 0, 2.), [0.20710678, 0.5]);
+        assert_eq!(pivot(wide, 0, 0, f32::NEG_INFINITY), [0., 0.5]);
         let opposite = oh_formats::objd::Routing {
             build_categories: 0x10000,
             ..catalog

@@ -47,6 +47,11 @@ impl PlacementBodies {
         let offset = rotate_vector(rotation, [0, 1, 2].map(|i| (high[i] + low[i]) * 0.5));
         let center = [0, 1, 2].map(|i| point[i] + offset[i]);
         let radius = half[0].max(half[2]) * 2.;
+        // The box of a model without geometry. The original turns a negative
+        // radius away before it looks at any body.
+        if radius < 0. {
+            return Ok(false);
+        }
         let hit = |i: usize| {
             let body = &self.scene.records[i].item;
             body.touches_range(true, point, radius) == Some(true)
@@ -66,5 +71,28 @@ impl PlacementBodies {
             return Err(Unsupported);
         }
         Ok(blocked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved_native_reader::{sight::bridge_tests, READERS};
+
+    #[test]
+    fn an_empty_model_box_meets_nothing_however_near_an_unknown_body_is() {
+        bridge_tests::mounted(vec![], &[], |_| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let mut bodies = PlacementBodies::new(reader, 0, &[]);
+            let at = [35., 2., 30.];
+            bodies.scene.unknown.push((77, 0, 0, at, 1.));
+            let upright = [0., 0., 0., 1.];
+            let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+            assert_eq!(bodies.occupied(at, empty, upright), Ok(false));
+            // A flat model still asks for the body.
+            let flat = [[0.; 3]; 2];
+            assert_eq!(bodies.occupied(at, flat, upright), Err(Unsupported));
+        });
     }
 }

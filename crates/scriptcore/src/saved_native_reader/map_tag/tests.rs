@@ -342,3 +342,18 @@ fn transforming_opposite_corners_alone_would_clip_a_turned_box() {
         assert!((a - e).abs() < 1e-5, "{a}, {e}");
     }
 }
+
+#[test]
+fn an_empty_model_box_covers_the_whole_space_in_any_facing() {
+    let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    for step in 0..16 {
+        let (s, c) = (step as f32 * std::f32::consts::FRAC_PI_8).sin_cos();
+        let [low, high] = transformed(empty, |[x, y, z]| {
+            [5. + c * x + s * z, 4. + y, 2. + c * z - s * x]
+        });
+        // A turn can carry a corner to infinity, never to NaN.
+        for (low, high) in low.into_iter().zip(high) {
+            assert!(low < -1e38 && high > 1e38, "{step}: {low}..{high}");
+        }
+    }
+}
