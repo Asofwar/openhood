@@ -18,6 +18,8 @@ use oh_formats::{
 const AREA: u32 = 0xB2;
 /// The saved object of the scene that has no saved shape.
 const SAVED: u64 = 11;
+/// The same with a model that cannot be read, so its shapes are refused.
+const SAVED_UNREADABLE: u64 = 12;
 /// A tile without anything on it, and its neighbour.
 const HERE: [f32; 3] = [0.5, 5., 2.5];
 const THERE: [f32; 3] = [4.5, 5., 0.5];
@@ -543,7 +545,6 @@ fn an_object_in_a_slot_on_the_lot_closes_the_cells_around_its_holder() {
     });
 }
 
-/// What survives the lot stands nowhere until it is put down again.
 /// An area that a script enables on an object saved without one makes the
 /// object an obstacle, as in the original, which builds the shape anew at
 /// every registration.
@@ -576,8 +577,7 @@ fn a_saved_object_without_a_saved_shape_gets_one_with_its_first_area() {
 #[test]
 fn a_saved_object_without_a_saved_shape_is_refused_only_with_its_areas() {
     with_floor(|package| {
-        refuse_floor_one();
-        let object = with_areas(SAVED, vec![area(2, 0), area(2, 1)]);
+        let object = with_areas(SAVED_UNREADABLE, vec![area(2, 0)]);
         set_object_position(object, HERE);
         assert_eq!(free(package, HERE), Ok(true));
         assert_eq!(footprints::enable(object, AREA, true), 2);
@@ -632,6 +632,53 @@ fn a_lock_on_a_saved_object_without_a_saved_shape_is_kept() {
     });
 }
 
+/// A ladder or a door that leaves the world takes its portals along, and only
+/// its own.
+#[test]
+fn an_object_that_leaves_its_manager_takes_its_portals_along() {
+    use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+    for saved in [false, true] {
+        with_floor(|package| {
+            let areas = vec![area(6, 0)];
+            let object = if saved {
+                with_areas(SAVED, areas)
+            } else {
+                created(areas)
+            };
+            set_object_position(object, HERE);
+            assert_eq!(free(package, HERE), Ok(false));
+            let end = |x| PortalEndpoint {
+                x,
+                z: 0.5,
+                level: 0,
+            };
+            let other = 7;
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            for (owner, to) in [(object, 1.5), (other, 1.5), (object, 2.5)] {
+                let portal = PortalCost {
+                    owner,
+                    start: end(0.5),
+                    end: end(to),
+                    cost: 1.,
+                };
+                assert!(routing.add_portal(LOT, portal));
+            }
+            drop(readers);
+            remove_object_from_manager(object);
+            assert_eq!(free(package, HERE), Ok(true));
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let refused = reader.unimplemented.keys().collect::<Vec<_>>();
+            assert!(refused.is_empty(), "saved: {saved}, {refused:?}");
+            let routing = reader.routing.as_ref().unwrap();
+            assert!(!routing.has_transition(object), "saved: {saved}");
+            assert!(routing.has_transition(other));
+        });
+    }
+}
+
+/// What survives the lot stands nowhere until it is put down again.
 #[test]
 fn a_deleted_lot_takes_shapes_and_refusals_along() {
     use crate::saved_native_reader::lot_state::lifecycle::retire;

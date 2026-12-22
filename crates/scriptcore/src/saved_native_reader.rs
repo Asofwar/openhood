@@ -4236,15 +4236,22 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     // Both global and lot managers send the footprint exit (0x0A) before
     // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
+    let sends_exit = manager.is_some_and(|id| {
+        id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
+    });
     let created = motion::builds_shape(reader, guid);
-    if let Some(routing) = reader
-        .routing
-        .as_mut()
-        .filter(|routing| routing.has_transition(guid) || !created && routing.has_owner(guid))
-    {
-        let sends_exit = manager.is_some_and(|id| {
-            id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
-        });
+    let dynamic = reader.dynamic.contains_key(&guid);
+    if sends_exit && (created || dynamic) {
+        // The lot that the object leaves takes its portals out.
+        drop_portals(reader, guid);
+    }
+    if let Some(routing) = reader.routing.as_mut().filter(|routing| {
+        if created {
+            !dynamic && routing.has_transition(guid)
+        } else {
+            routing.has_owner(guid)
+        }
+    }) {
         if !sends_exit || !routing.remove_owner_shapes(guid) {
             let count = reader
                 .unimplemented
@@ -5474,29 +5481,36 @@ pub(crate) fn remove_portals(guid: u64) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let Some(object) = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-    else {
+    if reader.world.handle_for_guid(guid).is_none() {
         return 0;
+    }
+    if reader.routing.is_none() {
+        *reader
+            .unimplemented
+            .entry("RouteManager_RemovePortals")
+            .or_default() += 1;
+        return 0;
+    }
+    i8::from(drop_portals(reader, guid))
+}
+
+/// Takes all portals of the object out of the lot where it stands.
+#[cfg(native_stubs)]
+fn drop_portals(reader: &mut Reader, guid: u64) -> bool {
+    let object = reader.world.handle_for_guid(guid);
+    let Some(object) = object.and_then(|handle| reader.world.get(handle)) else {
+        return false;
     };
     let lot = reader
         .locations
         .get(&guid)
         .map_or(object.group, |location| location.lot);
-    if let Some(routing) = reader.routing.as_mut() {
-        let removed = routing.remove_portals(lot, guid);
-        if removed {
-            reader.portal_edits.remove(lot, guid);
-        }
-        return i8::from(removed);
+    let routing = reader.routing.as_mut();
+    let removed = routing.is_some_and(|routing| routing.remove_portals(lot, guid));
+    if removed {
+        reader.portal_edits.remove(lot, guid);
     }
-    *reader
-        .unimplemented
-        .entry("RouteManager_RemovePortals")
-        .or_default() += 1;
-    0
+    removed
 }
 
 /// `RouteManager_SetOceanPortalOwner` stores the GUID in the world route
