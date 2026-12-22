@@ -171,7 +171,7 @@ pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
 fn after_detach(reader: &mut Reader, guid: u64) {
     #[cfg(native_stubs)]
     let placed = if reader.routing.is_some() {
-        super::motion::locate_detached(reader, guid).unwrap_or_else(|check| {
+        super::motion::relocate(reader, guid).unwrap_or_else(|check| {
             super::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
             // It has not moved, so the place it had with its parent is nearest.
             let held = reader.locations.get(&guid);

@@ -973,31 +973,18 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     // Whether its saved place is free, and who sticks out of the other lot.
     let seen = || {
         let readers = READERS.lock().unwrap();
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         let blockers = &routing.blockers;
-        let hits = blockers.point_overlaps([399.4, 40.6], 0.1, true, 0, 0, |_| Ok(true));
+        let hits = blockers.point_overlaps([401.9, 40.6], 0.1, true, 0, 0, |_| Ok(true));
         let owners = hits.unwrap().into_iter().map(|(_, owner)| owner);
         let home = [[30.7, 40.2], [30.7, 41.8]];
         let free = routing.blocker_clear(home, 0, [0; 2]);
         (free, owners.collect::<Vec<_>>())
-    };
-    let set_lot = |lot| {
-        let mut readers = READERS.lock().unwrap();
-        let locations = &mut readers.active.as_mut().unwrap().locations;
-        let room = Some(0);
-        locations.insert(
-            17,
-            SavedPlacedLocation {
-                lot,
-                level: 0,
-                room,
-            },
-        );
     };
     {
         let mut readers = READERS.lock().unwrap();
@@ -1009,8 +996,7 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
         routing.set_footprint_registration(18, false);
         routing.restore_saved_shapes(17);
     }
-    set_lot(99);
-    move_to(399.);
+    move_to(401.2);
     assert_eq!(seen(), (true, vec![17]));
     lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
     assert!(!is_stale());
@@ -1025,16 +1011,56 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
         [reader.locations[&17].level, own]
     };
     assert_eq!(levels(), [i32::MAX; 2]);
-    set_position_of(17, [399., 3., 40.5]);
+    set_position_of(17, [401.2, 3., 40.5]);
     assert_eq!(levels(), [i32::MAX; 2]);
     // Turning on the spot finds no lot either, so nothing is refused.
     motion::set_object_rotation(17, 1.);
     assert!(!is_stale());
     assert_eq!(seen(), (true, vec![]));
-    set_lot(5);
     move_to(30.5);
     assert_outline(&shape_outline(), &shifted(0.5));
     assert!(!seen().0);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Every new point gives the Location its lot, floor and room, and the scripts
+/// hear of a change once. The manager stays, and a turn on the spot finds
+/// nothing new.
+#[test]
+fn a_transform_takes_the_location_along_and_keeps_the_manager() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_shape_owner_with(0, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+        location_events::start(reader);
+    }
+    let place = |x, y| {
+        move_to_height(x, y);
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let told = std::iter::from_fn(|| location_events::next(reader));
+        let told: Vec<_> = told.map(|update| (update.lot, update.level)).collect();
+        let placed = &reader.locations[&17];
+        let manager = crate::saved_native_reader::manager_of_object(reader, 17);
+        (placed.lot, placed.level, manager, told)
+    };
+    let home = place(30.5, 0.).2;
+    assert_eq!(place(30.25, 0.), (5, 0, home, vec![]));
+    assert_eq!(place(30.25, 3.1), (5, 1, home, vec![(5, 1)]));
+    let street = (0, i32::MAX);
+    assert_eq!(place(50., 0.), (0, i32::MAX, home, vec![street]));
+    assert_eq!(place(51., 0.), (0, i32::MAX, home, vec![]));
+    assert_eq!(place(60.25, 0.), (99, 0, home, vec![(99, 0)]));
+    motion::set_object_rotation(17, 1.);
+    assert_eq!(place(60.25, 0.), (99, 0, home, vec![]));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -1110,9 +1136,8 @@ fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Res
     };
     assert_eq!(clear_floors, [true; 2]);
     detach_from_parent(17);
-    set_position_of(17, [30.5, 0., 40.5]);
-    // It keeps the quarter turn of the slot.
-    assert_outline(&shape_outline(), &outline_on_the_stage());
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
     assert!(walk_known(400., 40.5));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
@@ -1498,9 +1523,8 @@ fn an_owner_let_go_outside_every_lot_has_no_shape_there() -> anyhow::Result<()> 
     detach_from_parent(17);
     assert_unregistered();
     // Moved back onto its lot it is registered there.
-    set_position_of(17, [30.5, 0., 40.5]);
-    // It keeps the quarter turn of the slot.
-    assert_outline(&shape_outline(), &outline_on_the_stage());
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
