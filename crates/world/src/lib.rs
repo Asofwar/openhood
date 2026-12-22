@@ -4,6 +4,7 @@
 
 /// Data shared by the simulation and authored action scripts.
 pub mod action;
+pub mod change_log;
 /// Authored lot documents and transactional ECS scene loading.
 pub mod lot;
 /// Lot-local geometry changes shared between the simulation and viewer.

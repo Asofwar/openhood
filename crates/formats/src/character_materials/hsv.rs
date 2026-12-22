@@ -22,7 +22,7 @@ impl HsvVolume {
     pub fn sample(&self, rgb: [f32; 3]) -> [f32; 3] {
         let [(r0, r1, u), (g0, g1, v), (b0, b1, w)] = rgb.map(|channel| {
             let index = (channel * SIZE as f32 - 0.5).clamp(0., (SIZE - 1) as f32);
-            let first = index.floor() as usize;
+            let first = index as usize;
             (first, (first + 1).min(SIZE - 1), index - first as f32)
         });
         let texel = |r, g, b| self.0[(b * SIZE + g) * SIZE + r];

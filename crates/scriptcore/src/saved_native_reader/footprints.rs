@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Context, Result};
 use oh_world::native_objects::NativeWorldPose;
 
-use super::{SavedNativeReader, READERS};
+use super::{ChangeLog, SavedNativeReader, READERS};
 use crate::{
     footprints::{self, FootprintState, SavedFootprint},
     record_native_call,
@@ -158,7 +158,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
         Some(ObjectFootprint::Created(_, active)) => *active = enabled,
         _ => return,
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     if reader.unmanaged.contains_key(&guid) {
         return;
     }
@@ -190,7 +190,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             return;
         };
         if r.world.set_object_visible(guid, flags & 5 == 0) {
-            r.query_revision = r.query_revision.wrapping_add(1);
+            r.touch(guid);
         }
         let enabled = flags & 2 == 0;
         if registered(r, guid, ENTRY) != Some(!enabled) {
@@ -512,6 +512,7 @@ fn with_loaded<R>(
             shape_pose: reader.shape_poses.get_mut(&guid),
             created,
             revision: &mut reader.query_revision,
+            changes: &mut reader.query_changes,
         },
     )
 }
@@ -686,6 +687,7 @@ pub(super) struct ShapeContext<'a> {
     pub(super) created: bool,
     /// Changed flags invalidate answers that read them.
     pub(super) revision: &'a mut u64,
+    pub(super) changes: &'a mut ChangeLog,
     pub(super) exterior: Option<(bool, i8)>,
     pub(super) copies: &'a [PlantFrame],
 }
@@ -711,6 +713,7 @@ pub(super) fn needs_new_shapes(state: &FootprintState, levels: &[i8]) -> bool {
 /// stays unusable until [`super::motion::recarry`] finds a place for it.
 pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
     *context.revision = context.revision.wrapping_add(1);
+    context.changes.note(*context.revision, Some(guid));
     let Some(routing) = context.routing else {
         return;
     };
@@ -817,7 +820,7 @@ pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
                 });
                 let changed = changed.map_err(|refused| cause = refused).ok()?;
                 if changed {
-                    reader.query_revision = reader.query_revision.wrapping_add(1);
+                    reader.touch(guid);
                 }
                 return Some((changed, true));
             }
@@ -890,7 +893,7 @@ pub(crate) fn reset(guid: u64) -> i8 {
                     Ok(lanes.is_some_and(FootprintState::reset))
                 });
                 if changed.ok()? {
-                    reader.query_revision = reader.query_revision.wrapping_add(1);
+                    reader.touch(guid);
                 }
                 return Some(false);
             }

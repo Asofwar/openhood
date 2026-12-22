@@ -114,7 +114,7 @@ impl Member {
         }
         reader.unmanaged.insert(id, true);
         reader.locations.moved(id);
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(id);
         self.suspended = Some(Suspended {
             attachment,
             position_in_index,
@@ -163,7 +163,7 @@ impl Member {
                 .collect();
             effects.sounds.push((id, pending));
         }
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(id);
     }
 }
 
