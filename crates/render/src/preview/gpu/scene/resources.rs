@@ -103,9 +103,9 @@ impl From<BlendState> for Mixing {
     }
 }
 
-/// Lets the draws of a character colour a pixel only once. The two sides of
+/// Lets the draws of a model colour a pixel only once. The two sides of
 /// some hair lie exactly on each other, so an equal depth does not tell them
-/// apart. Every character needs a stencil reference of its own.
+/// apart. Every model needs a stencil reference of its own.
 fn once_per_pixel() -> StencilState {
     let face = StencilFaceState {
         compare: CompareFunction::NotEqual,
@@ -121,10 +121,10 @@ fn once_per_pixel() -> StencilState {
     }
 }
 
-/// The draws of a fading character. The first leaves only its nearest surface
+/// The draws of a fading model. The first leaves only its nearest surface
 /// for the others, so its body does not show through its clothes. Of two sides
 /// in one place the front gives the colour.
-pub(super) struct FadedCharacter {
+pub(super) struct FadedModel {
     pub depth: RenderPipeline,
     pub front: RenderPipeline,
     pub back: RenderPipeline,
@@ -155,7 +155,7 @@ pub(super) struct Resources {
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
     pub faded_billboards: RenderPipeline,
-    pub faded_character: FadedCharacter,
+    pub faded_model: FadedModel,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -312,7 +312,7 @@ impl Resources {
             Some(FADED.into()),
         );
         // One program in both draws keeps the depths and the alpha test equal.
-        let faded_character = |mixing| {
+        let faded_model = |mixing| {
             scene_pipeline(
                 device,
                 &color_layout,
@@ -324,14 +324,14 @@ impl Resources {
             )
         };
         let faded_side = |hidden| {
-            faded_character(Mixing {
+            faded_model(Mixing {
                 blend: FADED,
                 stencil: once_per_pixel(),
                 cull: Some(hidden),
             })
         };
-        let faded_character = FadedCharacter {
-            depth: faded_character(DEPTH_ONLY.into()),
+        let faded_model = FadedModel {
+            depth: faded_model(DEPTH_ONLY.into()),
             front: faded_side(Face::Back),
             back: faded_side(Face::Front),
         };
@@ -424,7 +424,7 @@ impl Resources {
             fullbright,
             interior,
             faded_billboards,
-            faded_character,
+            faded_model,
             terrain_bloom,
             probe_color,
             depth,

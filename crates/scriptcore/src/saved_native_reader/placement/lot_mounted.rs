@@ -16,7 +16,7 @@ use crate::{
     route_search::{
         height::foundation::sector_mask,
         world::{RouteFilter, SavedSearchWorld},
-        world_candidate::{OtherAreas, WorldSources},
+        world_candidate::{Learned, OtherAreas, WorldSources},
         world_lot::{LotPoint, LotView},
         SearchWorld,
     },
@@ -95,6 +95,9 @@ pub(super) struct Placement {
     screens: OnceCell<Result<Vec<Line>, Unsupported>>,
     /// A candidate to test again once managed code has answered its questions.
     replay: Option<Replay>,
+    /// What one search reads of the lot and its objects.
+    learned: Learned,
+    roofs: Option<Roofs>,
     /// Tiles taken from the search so far, for the trace.
     tried: u32,
     rejected: Rejected,
@@ -257,6 +260,8 @@ impl Placement {
             eye: [start.x, start.z],
             screens: OnceCell::new(),
             replay: None,
+            learned: Learned::default(),
+            roofs: None,
             tried: 0,
             rejected: Rejected::default(),
         }))
@@ -311,8 +316,8 @@ impl Placement {
             else {
                 return Ok(None);
             };
-            // The script may move or remove objects. The next batch reads a
-            // fresh placement cache and the new routing state after a refusal.
+            // The script may move or remove objects. The next batch reads the
+            // new routing state, and the placements again if they changed.
             let about = || format!("{} candidates={}", self.about(request), self.tried);
             if !Step::LotMaterial.named(
                 material(handle, package, request.flags, position, true),
@@ -373,7 +378,9 @@ impl Placement {
             None,
         )
         .ok_or(Unsupported);
-        let world = Step::LotMap.named(world, about)?;
+        let mut world = Step::LotMap.named(world, about)?;
+        world.share(&mut self.learned);
+        let world = world;
         Step::LotFailure.named(world.world_failure(), about)?;
         let lot = Step::LotMissing.named(world.lot(self.lot).ok_or(Unsupported), about)?;
         let routable = request.flags & ROUTABLE != 0;
@@ -384,7 +391,6 @@ impl Placement {
             OtherAreas::Placement
         };
         let [width, depth] = lot.dimensions().map(|side| side as u32);
-        let mut roofs = None;
         while let Some((tile, resume)) = match self.replay.take() {
             Some(replay) => Some((replay.tile, Some((replay.start, replay.index)))),
             None => self.tiles.next().map(|tile| {
@@ -462,7 +468,7 @@ impl Placement {
             // Below ground there are none.
             if level >= 0 && request.flags & IN_ROOFS == 0 {
                 let read = || Roofs::read(package, self.lot, [width, depth]);
-                let covered = match &mut roofs {
+                let covered = match &mut self.roofs {
                     Some(roofs) => Ok(roofs),
                     none => read().map(|roofs| none.insert(roofs)),
                 }

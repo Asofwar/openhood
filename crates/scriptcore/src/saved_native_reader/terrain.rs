@@ -47,7 +47,7 @@ pub(super) fn prepare_lot(
     geometry_changed: bool,
 ) -> Result<LotConnectivity, Unsupported> {
     let view = world.lot_portals(id, None).ok_or(Unsupported)?;
-    let mut lot = view.lot.connectivity.clone();
+    let mut lot = LotConnectivity::clone(&view.lot.connectivity);
     if geometry_changed {
         lot.tunnels_built = false;
         for area in &mut lot.areas {

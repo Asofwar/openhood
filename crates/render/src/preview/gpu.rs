@@ -42,7 +42,7 @@ pub use world_terrain::{
 };
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
-/// The stencil lets a fading character colour each pixel once.
+/// The stencil lets a fading model colour each pixel once.
 const DEPTH: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
@@ -103,11 +103,11 @@ impl OrbitCamera {
     }
 }
 
-/// A character at or above this opacity is drawn like any solid model.
-const SOLID: f32 = 0.999;
+/// A model at or above this opacity is drawn solid.
+pub const SOLID: f32 = 0.999;
 
-/// A character at or below this opacity casts no shadow.
-const SHADOWLESS: f32 = 0.01;
+/// A model at or below this opacity casts no shadow.
+pub const SHADOWLESS: f32 = 0.01;
 
 /// The opacity and the lot position of a half-transparent character.
 #[derive(Clone, Copy)]
@@ -667,8 +667,8 @@ fn write_instance_stream<T: bytemuck::Pod>(
 pub struct InstanceBatch<'a> {
     pub mesh: &'a GpuMesh,
     pub instances: std::ops::Range<u32>,
-    /// One for a solid batch. The scene pass blends a billboard batch below one
-    /// over the solid geometry. At zero it only casts a shadow.
+    /// One for a solid batch. The scene pass blends a batch below one over the
+    /// solid geometry. At zero it only casts a shadow.
     pub opacity: f32,
 }
 

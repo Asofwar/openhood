@@ -14,7 +14,7 @@ use oh_assets::{
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
 use oh_render::preview::{
-    CameraView, Instance, MipLevels, PrecipitationDraw, PreparedTexture, ViewFrustum,
+    CameraView, Instance, MipLevels, PrecipitationDraw, PreparedTexture, ViewFrustum, SHADOWLESS,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
@@ -299,7 +299,8 @@ pub struct ObjectInstance {
     pub model: Tgi,
     pub transform: Instance,
     placement_index: usize,
-    /// Below one for a tree that fades near the camera; zero leaves only its shadow.
+    /// Below one for a tree that fades near the camera and a model the world
+    /// fades. Zero leaves only the shadow of a tree.
     opacity: f32,
     /// A tree that is about to disappear lets clicks through.
     clickable: bool,
@@ -1250,6 +1251,7 @@ impl LotObjects {
             if node.blocks_lot() {
                 frame.pending_levels.insert(placement.level);
             }
+            let faded = self.materials.opacity(placement.native_id);
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
                 || behind_walls.contains(&placement.id)
                 || self.gates.contains(&placement.id)
@@ -1257,6 +1259,8 @@ impl LotObjects {
                 || (!self.focus_visible && placement.allow_hiding)
                 || !self.lot_visible[usize::from(!placement.in_room)]
                 || self.materials.suppressed(placement.native_id)
+                // The one per cent of its colour that is left cannot be seen.
+                || faded <= SHADOWLESS
             {
                 ObjectStatus::Hidden
             } else if let Some(model) = model {
@@ -1350,7 +1354,7 @@ impl LotObjects {
                             model: placement.key,
                             transform,
                             placement_index,
-                            opacity,
+                            opacity: opacity * faded,
                             clickable,
                             distance,
                         },
@@ -1379,7 +1383,7 @@ impl LotObjects {
                             model: placement.key,
                             transform: placement.transform,
                             placement_index,
-                            opacity: 1.,
+                            opacity: faded,
                             clickable: true,
                             distance: eye.distance(placement.position),
                         },
