@@ -115,19 +115,17 @@ pub(super) fn surface_passes(
 ) -> Option<bool> {
     let pool = matches!(sector.kind, Some(3 | 6));
     let floor = sector.finish != 0 && !pool && !sector.pool_below;
+    let terrain = level == 0
+        && sector.finish == 0
+        && !sector.pond
+        && !sector.sea
+        && !sector.pool_below
+        && !sector.outside_ring;
     match mask {
         // Sea water on a special lot is also read one level up.
         _ if special && (0..=1).contains(&level) => None,
-        GROUND => {
-            let terrain = level == 0
-                && sector.finish == 0
-                && !sector.pond
-                && !sector.sea
-                && !sector.pool_below
-                && !sector.outside_ring;
-            Some(terrain || floor)
-        }
-        AIR if level >= 1 => Some(!floor && !sector.pool_here),
+        GROUND => Some(terrain || floor),
+        AIR => Some(sector.sea || !(terrain || floor || sector.pool_here || sector.pond)),
         _ => None,
     }
 }
@@ -932,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn air_areas_need_open_space_on_an_upper_storey() {
+    fn air_areas_need_open_space_on_every_storey() {
         let open = sector();
         assert_eq!(surface_passes(AIR, 1, false, &open), Some(true));
         let floor = AreaSector { finish: 1, ..open };
@@ -943,7 +941,20 @@ mod tests {
             ..open
         };
         assert_eq!(surface_passes(AIR, 1, false, &pool), Some(false));
-        assert_eq!(surface_passes(AIR, 0, false, &open), None);
+        // Bare terrain or water takes the air of the ground floor. Below it
+        // earth carries neither floor nor terrain. The sea always passes.
+        assert_eq!(surface_passes(AIR, 0, false, &open), Some(false));
+        let over_pool = AreaSector {
+            pool_below: true,
+            ..open
+        };
+        assert_eq!(surface_passes(AIR, 0, false, &over_pool), Some(true));
+        let pond = AreaSector { pond: true, ..open };
+        assert_eq!(surface_passes(AIR, 0, false, &pond), Some(false));
+        let sea = AreaSector { sea: true, ..pond };
+        assert_eq!(surface_passes(AIR, 0, false, &sea), Some(true));
+        assert_eq!(surface_passes(AIR, -1, false, &open), Some(true));
+        assert_eq!(surface_passes(AIR, -1, false, &floor), Some(false));
         assert_eq!(surface_passes(AIR, 1, true, &open), None);
         assert_eq!(surface_passes(0x8, 1, false, &open), None);
     }

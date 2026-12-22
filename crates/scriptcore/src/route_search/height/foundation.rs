@@ -105,6 +105,12 @@ fn align(
     Ok(Cow::Owned(data))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Product kinds for tests whose lots are read without a catalog.
+    pub(crate) static TEST_KINDS: std::cell::RefCell<HashMap<i32, u32>> = Default::default();
+}
+
 /// The lot's optional grid and its resolved catalog products. Absent and
 /// unreadable resources have different semantics.
 pub(crate) struct Deck {
@@ -156,6 +162,10 @@ impl Deck {
     }
 
     fn kind(&self, product: i32) -> Result<Option<u32>> {
+        #[cfg(test)]
+        if let Some(kind) = TEST_KINDS.with(|kinds| kinds.borrow().get(&product).copied()) {
+            return Ok(Some(kind));
+        }
         if let Some(&kind) = self
             .products
             .lock()

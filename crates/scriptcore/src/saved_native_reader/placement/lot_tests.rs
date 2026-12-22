@@ -13,6 +13,9 @@ use oh_world::native_objects::{
 };
 use std::sync::Arc;
 
+#[path = "basement_tests.rs"]
+mod basement;
+
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {
     type_id: types::OBJD,
@@ -233,7 +236,7 @@ fn package(
     writer
         .add(key(types::LOT_WALL, 0x002e_7b1e), &wall, false)
         .unwrap();
-    let mut geometry = Fixture::on_floor(0);
+    let mut geometry = Fixture::on_floor(-i32::from(scene.basement));
     let obstacle = geometry.shape(3, 6, 8, 1., 0);
     let traversable = geometry.shape(3, 9, 1, 1., 0);
     let mut shapes = vec![(obstacle, 1 << 18), (traversable, 1 << 29)];
@@ -318,6 +321,9 @@ fn package(
         writer.add(key, &definition, false).unwrap();
     }
     let mut package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    if scene.basement {
+        package = basement::dig(package);
+    }
     if let Some(missing) = scene.missing {
         assert!(package.entries().iter().any(|entry| entry.tgi == missing));
         let mut writer = PackageWriter::new();
@@ -373,6 +379,10 @@ struct Scene<'a> {
     /// The furniture has a saved routing shape on floor 0: an area on tile
     /// (1, 0) and the step of a stair on tile (0, 0).
     generated: bool,
+    /// Level -1 with a basement and a pool, and the routing shapes on it.
+    basement: bool,
+    /// Level of the furniture (GUID 8).
+    furniture_level: i32,
 }
 
 impl Default for Scene<'_> {
@@ -384,6 +394,8 @@ impl Default for Scene<'_> {
             conditional: false,
             physics: false,
             generated: false,
+            basement: false,
+            furniture_level: 0,
         }
     }
 }
@@ -458,7 +470,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
             flags: 0,
             x: 1.,
             z: 0.,
-            level: 0,
+            level: scene.furniture_level,
         }),
         transform: Some(NativeTransform {
             position: [1., 0., 0.],
@@ -937,19 +949,18 @@ fn catalog_rules_without_a_footprint_hold_on_upper_storeys() {
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
         let accepts = |id, level| super::PlacementSubject::new(reader, id, level).is_ok();
-        for level in [0, 1, 2] {
+        for level in [-2, -1, 0, 1, 2] {
             assert!(accepts(model, level), "{level}");
             assert!(accepts(plain, level), "{level}");
             assert!(accepts(scrap, level), "{level}");
             assert!(!accepts(wall, level), "{level}");
         }
-        assert!(!accepts(model, -1));
         // The storey below is checked above the ground floor.
-        assert!(accepts(storey, 0));
+        assert!(accepts(storey, 0) && accepts(storey, -1));
         assert!(!accepts(storey, 1));
         assert!(!accepts(storey, 2));
         // The extra key matters on level 1 only.
-        assert!(accepts(keyed, 0));
+        assert!(accepts(keyed, 0) && accepts(keyed, -1));
         assert!(!accepts(keyed, 1));
         assert!(accepts(keyed, 2));
     });
