@@ -140,7 +140,11 @@ pub(super) fn room_passes(attributes: u32, room: i16) -> bool {
 }
 
 /// Tile triangles of the lot that the outline touches, within the lot.
-fn sectors(lot: &LotView, level: i32, shape: &[[f32; 2]]) -> Option<Vec<([i32; 2], usize)>> {
+pub(super) fn sectors(
+    lot: &LotView,
+    level: i32,
+    shape: &[[f32; 2]],
+) -> Option<Vec<([i32; 2], usize)>> {
     let limits = bounds(shape)?;
     let [left, top, right, bottom] = limits;
     let [w, d] = lot.dimensions().map(|v| v as i32);

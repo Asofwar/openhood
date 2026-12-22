@@ -326,14 +326,26 @@ fn package(
     }
     if let Some(missing) = scene.missing {
         assert!(package.entries().iter().any(|entry| entry.tgi == missing));
-        let mut writer = PackageWriter::new();
-        for entry in package.entries().iter().filter(|e| e.tgi != missing) {
-            let bytes = package.read(entry).unwrap();
-            writer.add(entry.tgi, &bytes, false).unwrap();
-        }
-        package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    }
+    if scene.missing.is_some() || !scene.replaced.is_empty() {
+        package = replace(package, scene.missing, scene.replaced.clone());
     }
     (Arc::new(package), placement)
+}
+
+/// The package without `missing` and with `resources` in place of its own.
+fn replace(base: Package, missing: Option<Tgi>, resources: Vec<(Tgi, Vec<u8>)>) -> Package {
+    let mut writer = PackageWriter::new();
+    for entry in base.entries() {
+        if missing != Some(entry.tgi) && resources.iter().all(|(key, _)| *key != entry.tgi) {
+            let bytes = base.read(entry).unwrap();
+            writer.add(entry.tgi, &bytes, false).unwrap();
+        }
+    }
+    for (key, bytes) in resources {
+        writer.add(key, &bytes, false).unwrap();
+    }
+    Package::from_bytes(writer.finish().unwrap()).unwrap()
 }
 
 fn request() -> mounted::Request {
@@ -374,6 +386,8 @@ struct Scene<'a> {
     missing: Option<Tgi>,
     /// The whole lot lies under a routing shape of selector 18.
     conditional: bool,
+    /// Resources the save package has instead of the standard ones.
+    replaced: Vec<(Tgi, Vec<u8>)>,
     /// The Sims have a Physics component.
     physics: bool,
     /// The furniture has a saved routing shape on floor 0: an area on tile
@@ -392,6 +406,7 @@ impl Default for Scene<'_> {
             stairs: None,
             missing: None,
             conditional: false,
+            replaced: Vec::new(),
             physics: false,
             generated: false,
             basement: false,
@@ -2293,15 +2308,24 @@ fn a_placement_area_exempts_its_object_from_the_temporary_whole_tile_test() {
 }
 
 /// The Routable PQI answer at `point` and the stage of its refusal.
-#[allow(unsafe_code)]
 fn routable_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
+    pose_answer(object, 0x10, point)
+}
+
+/// The same without any option.
+fn plain_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
+    pose_answer(object, 0, point)
+}
+
+#[allow(unsafe_code)]
+fn pose_answer(object: u64, options: u32, point: [f32; 3]) -> (i8, Option<String>) {
     use crate::saved_native_reader::{placement::REFUSED, placement_pqi};
     REFUSED.with(|refused| refused.borrow_mut().take());
     let rotation = [0_f32, 0., 0., 1.];
     let answer = unsafe {
         placement_pqi::test(
             object,
-            0x10,
+            options,
             std::ptr::null(),
             point.as_ptr().cast(),
             rotation.as_ptr().cast(),

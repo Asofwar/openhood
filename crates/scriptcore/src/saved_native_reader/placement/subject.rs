@@ -2,7 +2,7 @@
 
 use super::{
     answered,
-    areas::{OwnArea, OwnAreas},
+    areas::{sectors, OwnArea, OwnAreas},
     refuse, Unsupported,
 };
 use crate::{
@@ -222,12 +222,19 @@ impl PlacementSubject {
         if let Some(reason) = answered("subject_floor", support, about)? {
             return Ok(Some(reason));
         }
-        // Water one level down is neither a floor nor terrain. On any level
-        // but the ground the bottom of a pool is not a floor either.
+        // No touched sector may hold a pool: water one level down, or a
+        // pool bottom on this level. Only on the ground floor does a bottom
+        // without a floor pattern count, as terrain.
         let pool = || {
-            let tile = [x.floor() as i32, z.floor() as i32];
-            Ok(lot.in_pool(point, level - 1)?
-                || (level != 0 && matches!(lot.foundation_kind(tile, level)?, Some(3 | 6))))
+            for (tile, side) in sectors(lot, level, &shape).ok_or(Unsupported)? {
+                let water = |at| Ok(matches!(lot.foundation_kind(tile, at)?, Some(3 | 6)));
+                if water(level - 1)? && lot.pool_shape_at(tile, level - 1, 1 << side)?
+                    || water(level)? && (level != 0 || lot.floor_finish(tile, level, side)? != 0)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
         if answered("subject_pool", pool(), about)? {
             return Ok(Some(Refusal::MissingFloor(self.owner)));

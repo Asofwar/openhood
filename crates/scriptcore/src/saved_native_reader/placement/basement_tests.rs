@@ -73,18 +73,7 @@ pub(super) fn dig(base: Package) -> Package {
     // The lowest level follows the frame and the dimensions.
     description[62..66].copy_from_slice(&(-1_i32).to_le_bytes());
     resources.push((ldes, description));
-    let mut writer = PackageWriter::new();
-    for entry in base.entries() {
-        if resources.iter().all(|(key, _)| *key != entry.tgi) {
-            writer
-                .add(entry.tgi, &base.read(entry).unwrap(), false)
-                .unwrap();
-        }
-    }
-    for (key, bytes) in resources {
-        writer.add(key, &bytes, false).unwrap();
-    }
-    Package::from_bytes(writer.finish().unwrap()).unwrap()
+    replace(base, None, resources)
 }
 
 /// Every tile the search offers with the height of its answer.
@@ -285,4 +274,64 @@ fn a_roof_of_the_same_level_covers_its_tiles_and_eaves() {
         // The storey under the roof keeps its tiles.
         assert_eq!(search(0, below), Ok(expected(|_| Some(2.))));
     });
+}
+
+/// The standard fixture with a foundation of `kind` on the pool tiles of the
+/// ground floor, under a floor pattern when `finish` is not zero.
+fn raised_pool(kind: u32, finish: u16) -> Scene<'static> {
+    const RAISED: i32 = 43;
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(RAISED, kind));
+    let mut patterns = words(&[1, 7, 5, 1]);
+    for tile in (0..7).flat_map(|x| (0..5).map(move |z| [x, z])) {
+        let finish = if pool(tile) { finish } else { 0 };
+        patterns.extend(finish.to_le_bytes().repeat(4));
+    }
+    let mut deck = words(&[1, 6, 4, 1]);
+    for tile in (0..6).flat_map(|x| (0..4).map(move |z| [x, z])) {
+        deck.extend(words(
+            &[if pool(tile) { RAISED as u32 } else { u32::MAX }; 4],
+        ));
+    }
+    Scene {
+        replaced: vec![
+            (floors::floor_pattern_key(LOT), patterns),
+            (floors::deck_foundation_key(LOT), deck),
+        ],
+        ..Scene::default()
+    }
+}
+
+#[test]
+fn a_pool_bottom_on_the_ground_floor_is_no_floor_for_a_sim() {
+    for kind in [3, 6] {
+        let scene = raised_pool(kind, 3);
+        with_lot_scene([0., 5., 0., 0.], false, &scene, |package| {
+            human_sims();
+            assert_eq!(plain_answer(7, [4.5, 5., 1.5]), (0, None), "kind {kind}");
+            assert_eq!(
+                offered(package, 7, [0.5, 5., 2.5], 0)
+                    .map(|tiles| tiles.into_iter().filter(|&(tile, _)| pool(tile)).count()),
+                Ok(0),
+                "kind {kind}"
+            );
+        });
+        // Without a pattern the sectors are terrain.
+        with_lot_scene([0., 5., 0., 0.], false, &raised_pool(kind, 0), |_| {
+            human_sims();
+            assert_eq!(plain_answer(7, [4.5, 5., 1.5]), (1, None), "kind {kind}");
+        });
+    }
+}
+
+#[test]
+fn a_sim_outline_must_not_reach_over_a_pool_edge() {
+    // A pool on the ground floor, then one whose water lies a storey down.
+    for scene in [raised_pool(3, 3), scene()] {
+        with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+            human_sims();
+            // The octagon reaches 0.25 m from its centre on tile (3, 1).
+            assert_eq!(plain_answer(7, [3.7, 5., 1.5]), (1, None));
+            assert_eq!(plain_answer(7, [3.9, 5., 1.5]), (0, None));
+        });
+    }
 }
