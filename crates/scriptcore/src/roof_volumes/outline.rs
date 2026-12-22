@@ -2,6 +2,8 @@
 
 use crate::roof_surface::RoofShape;
 pub(crate) use oh_world::lot_roof::contains;
+#[cfg(native_stubs)]
+use oh_world::lot_roof::{constructed_kind, shelters};
 
 #[cfg(native_stubs)]
 use {
@@ -46,6 +48,28 @@ impl Roofs {
         })
     }
 
+    /// Every piece with its product resolved.
+    pub(crate) fn plan(mut self, package: &Package) -> Result<RoofPlan> {
+        let mut pieces = Vec::new();
+        if let Some(roof) = &self.roof {
+            for piece in &roof.pieces {
+                let kind = match self.styles.get(&piece.shape_ref) {
+                    Some(kind) => *kind,
+                    None => {
+                        let kind = style_kind(package, self.id, &mut self.keys, piece.shape_ref)?;
+                        self.styles.insert(piece.shape_ref, kind);
+                        kind
+                    }
+                };
+                pieces.push((piece.floors[0], shape(roof, piece, kind)));
+            }
+        }
+        Ok(RoofPlan {
+            lot: self.lot,
+            pieces,
+        })
+    }
+
     /// `package` is the one these roofs were read from.
     pub(crate) fn covers(
         &mut self,
@@ -65,18 +89,52 @@ impl Roofs {
                     *slot.insert(kind)
                 }
             };
-            let shape = RoofShape {
-                kind,
-                start: piece.start,
-                end: piece.end,
-                square_ridge_x: roof.square_ridge_x,
-                rise: piece.height,
-            };
-            if contains(shape, self.lot, point, eaves) {
+            if contains(shape(roof, piece, kind), self.lot, point, eaves) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+}
+
+/// The roofs of one lot as the weather meets them.
+#[cfg(native_stubs)]
+pub(crate) struct RoofPlan {
+    lot: Point,
+    /// Level and shape.
+    pieces: Vec<(i32, RoofShape)>,
+}
+
+#[cfg(native_stubs)]
+impl RoofPlan {
+    /// Whether a roof keeps snow and puddles off a floor of `level`. Half
+    /// gables, half hips and mansards shelter their own level and those
+    /// below. All other kinds shelter their whole column, floors above the
+    /// roof included.
+    pub(crate) fn keeps_dry(&self, point: Point, level: i32) -> bool {
+        self.pieces.iter().any(|&(own, shape)| {
+            let partial = matches!(constructed_kind(shape), 3 | 4 | 6 | 12 | 14 | 17 | 27..=30);
+            own >= if partial { level } else { 0 } && shelters(shape, self.lot, point)
+        })
+    }
+
+    /// Whether a roof stops leaves that fall to `level`. Eaves count on the
+    /// levels above it only.
+    pub(crate) fn stops_leaves(&self, point: Point, level: i32) -> bool {
+        self.pieces.iter().any(|&(own, shape)| {
+            own >= level.max(0) && contains(shape, self.lot, point, own > level)
+        })
+    }
+}
+
+#[cfg(native_stubs)]
+fn shape(roof: &lot::Roof, piece: &lot::RoofPiece, kind: u32) -> RoofShape {
+    RoofShape {
+        kind,
+        start: piece.start,
+        end: piece.end,
+        square_ridge_x: roof.square_ridge_x,
+        rise: piece.height,
     }
 }
 
