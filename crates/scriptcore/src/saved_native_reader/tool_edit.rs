@@ -349,7 +349,8 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
     if let Some(sounds) = sounds {
         super::resume_object_sounds(handle, id, sounds);
     }
-    history::placed(lot, id, from, to, created);
+    let mode = super::wall_placement::has_mode(id).then_some(1);
+    history::placed(lot, id, from, to, created, mode);
     true
 }
 
@@ -388,7 +389,15 @@ pub(crate) fn can_place(id: u64, target: [f32; 3], created: bool, turn: i32, wor
     super::footprints::pair::clear_at(lot, id, pose)
 }
 
-pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: bool) -> bool {
+/// `wall` is whether the pointer is on a wall.
+pub(crate) fn place(
+    id: u64,
+    target: [f32; 3],
+    created: bool,
+    turn: i32,
+    world: bool,
+    wall: bool,
+) -> bool {
     let Some(lot) = (if world { world_target(target) } else { lot() }) else {
         return false;
     };
@@ -426,7 +435,8 @@ pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: 
     }) else {
         return false;
     };
-    history::placed(lot, id, from, to, created);
+    let mode = super::wall_placement::has_mode(id).then_some(u32::from(!wall));
+    history::placed(lot, id, from, to, created, mode);
     true
 }
 

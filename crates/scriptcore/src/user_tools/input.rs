@@ -15,7 +15,7 @@ use std::{
 
 pub(crate) use pointer::{mouse, preview_target};
 
-const EMPTY: Tgi = Tgi {
+pub(crate) const EMPTY: Tgi = Tgi {
     type_id: 0,
     instance: 0,
     group: 0,
@@ -369,7 +369,7 @@ fn create(choice: &Arc<Choice>, key: Tgi) -> bool {
         if choice.flags & 2 != 0 {
             hand::show(false);
         }
-        events::pickup(id, true, key);
+        events::pickup(id, events::Pickup::Created, key);
     }
     true
 }

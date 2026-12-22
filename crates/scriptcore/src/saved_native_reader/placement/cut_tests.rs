@@ -91,13 +91,13 @@ fn put(at: [f32; 2]) -> u64 {
         add_object_to_managers(door, LOT, place.position, [0., 0., 1.]),
         1
     );
-    tool_edit::record_placed(LOT, door, place, place, true);
+    tool_edit::record_placed(LOT, door, place, place, true, None);
     door
 }
 
 fn carry(door: u64, from: [f32; 2], to: [f32; 2]) {
     crate::saved_native_reader::set_object_position(door, pose(to).position);
-    tool_edit::record_placed(LOT, door, pose(from), pose(to), false);
+    tool_edit::record_placed(LOT, door, pose(from), pose(to), false, None);
 }
 
 /// Whether a save of this moment says that the cut is open, read back as
