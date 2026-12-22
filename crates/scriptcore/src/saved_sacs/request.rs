@@ -6,6 +6,7 @@ use oh_formats::save_native::sacs::ClipSource;
 use oh_formats::save_native::sacs::{Action, State};
 use oh_world::native_objects::NativeTransform;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub(super) mod closing;
 mod group;
@@ -85,7 +86,7 @@ pub(crate) enum Listener {
 }
 
 /// An event of a clip whose time has come.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClipEvent {
     /// The object that plays the clip.
     pub object: u64,
@@ -94,7 +95,7 @@ pub(crate) struct ClipEvent {
 
 // Only the mounted world plays clips; plain tests have no player.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ClipAction {
     Script {
         listener: Listener,
@@ -119,11 +120,17 @@ pub(crate) enum ClipAction {
     Destroy {
         object: u64,
     },
+    Sound {
+        /// `None` for the object that plays the clip.
+        owner: Option<u64>,
+        surface: Option<u64>,
+        name: Arc<str>,
+    },
 }
 
 /// An event that names roles by their hashes.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RoleAction {
     Attach {
         child: u32,
@@ -134,6 +141,8 @@ pub(crate) enum RoleAction {
     Detach { role: u32, restore: bool },
     /// Only a prop of the driver itself.
     Destroy { role: u32 },
+    /// The roles named `object` and `surface` say what sounds and on what.
+    Sound(Arc<str>),
 }
 
 /// How a clip attaches an object to a bone.

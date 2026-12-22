@@ -171,7 +171,7 @@ fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
 #[derive(Clone, Debug, PartialEq)]
 struct PendingEvents(VecDeque<PendingEvent>);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PendingEvent {
     time: f32,
     /// A clip that stops early sends this event at once.
@@ -246,6 +246,20 @@ impl PendingEvents {
                             action: role_action(event, mirrored)?,
                         }
                     }
+                    EventKind::Sound => {
+                        let name = std::str::from_utf8(event.sound()?).ok()?.into();
+                        match driver {
+                            Some((listener, _)) => ClipAction::Role {
+                                listener,
+                                action: RoleAction::Sound(name),
+                            },
+                            None => ClipAction::Sound {
+                                owner: None,
+                                surface: None,
+                                name,
+                            },
+                        }
+                    }
                     _ => return None,
                 };
                 Some(PendingEvent {
@@ -260,10 +274,8 @@ impl PendingEvents {
 
     /// Everything up to and including `time`, however long the frame was.
     fn reach(&mut self, time: f32, fired: &mut Vec<ClipAction>) {
-        while let Some(event) = self.0.front().filter(|event| event.time <= time) {
-            fired.push(event.action);
-            self.0.pop_front();
-        }
+        let due = self.0.partition_point(|event| event.time <= time);
+        fired.extend(self.0.drain(..due).map(|event| event.action));
     }
 }
 

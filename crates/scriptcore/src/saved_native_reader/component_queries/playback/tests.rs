@@ -171,7 +171,7 @@ fn scripted(speed: f32) -> Actor {
 
 fn fired(t: &mut AnimationTracks) -> Vec<u32> {
     t.take_clip_events(9)
-        .iter()
+        .into_iter()
         .map(|event| match event.action {
             ClipAction::Script { listener, id } => {
                 assert_eq!((event.object, listener), (9, Listener::Live(7)));

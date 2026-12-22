@@ -1,4 +1,5 @@
-//! Clips attach the objects of a driver's roles to bones and destroy its props.
+//! Clips attach the objects of a driver's roles to bones and destroy its props, and objects
+//! sound at the events of clips.
 
 use super::release::*;
 use super::*;
@@ -19,6 +20,7 @@ const BARE_AT: [f32; 3] = [0., 1., 0.];
 
 const PARENT: u32 = 1;
 const UNPARENT: u32 = 2;
+const SOUND: u32 = 3;
 const DESTROY: u32 = 9;
 const DISABLED: u32 = 0x1000;
 const RESTORE: u32 = 0x2000;
@@ -85,6 +87,7 @@ fn place(handle: u32) -> Result<()> {
             object.guid = guid;
             object.spatial.slots = guid != ITEM;
             object.slot_resource = (guid != ITEM).then(slots);
+            object.audio = true;
             object.destination_frame = Some(Default::default());
             object.transform = Some(NativeTransform {
                 position,
@@ -313,5 +316,133 @@ fn a_destroyed_prop_leaves_its_role_empty() -> Result<()> {
     sacs::update_sacs();
     assert!(!driver_lives(handle));
     assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// The data of a sound event: a name with zero bytes up to its fixed length.
+fn sound(name: &str) -> [u32; 32] {
+    let mut bytes = [0; 128];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    std::array::from_fn(|word| u32::from_le_bytes(std::array::from_fn(|i| bytes[word * 4 + i])))
+}
+
+/// Lets every object be heard. The sound itself ends at once.
+fn listen() {
+    active(|reader| {
+        let source = crate::object_audio::Source::Deleted;
+        reader.sound_sources.insert("shot".into(), source);
+        reader.applied_camera = Some(crate::saved_camera::SavedCameraView {
+            eye: [0., 2., 5.],
+            target: [0.; 3],
+        });
+    });
+}
+
+/// The owners of the sounds that ended since the last call.
+fn heard() -> Vec<Option<u64>> {
+    active(|reader| {
+        reader.sounds.process_completions();
+        let finished = reader.sounds.take_finished();
+        finished.into_iter().map(|(_, owner)| owner).collect()
+    })
+}
+
+#[test]
+fn the_object_that_plays_a_clip_sounds_at_its_event() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0.25, &sound("shot"))]);
+    listen();
+    enter(handle);
+    play(0.125);
+    assert_eq!(heard(), []);
+    play(0.125);
+    assert_eq!(heard(), [Some(HOST)]);
+    play(60.);
+    assert_eq!(heard(), []);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_role_named_object_sounds_instead() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0., &sound("shot"))]);
+    listen();
+    with_driver(handle, |driver| {
+        // The hash of `object`.
+        driver.bind_role(0xb61d_e6b4, ITEM);
+    });
+    enter(handle);
+    assert_eq!(heard(), [Some(ITEM)]);
+    Ok(())
+}
+
+#[test]
+fn a_clip_without_a_state_machine_sounds_too() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0.125, &sound("shot"))]);
+    listen();
+    let key = component_queries::key_bytes(Some(clip(2)));
+    component_queries::playback::play_animation(HOST, 5, key, 1., false);
+    play(0.125);
+    assert_eq!(heard(), [Some(HOST)]);
+    close(handle);
+    Ok(())
+}
+
+#[test]
+fn a_sound_that_cannot_be_built_does_not_stop_the_session() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0., &sound("shot"))]);
+    listen();
+    let world = active(|reader| {
+        let source = crate::object_audio::Source::Unsupported("fixture");
+        reader.sound_sources.insert("shot".into(), source);
+        reader.handle
+    });
+    // Refusals only count in a world that is about to run.
+    assert!(reader::begin_initialization(world));
+    enter(handle);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Prints how the installed game's clips name their sounds: counters only.
+#[test]
+#[ignore = "uses the installed game through the player mount"]
+fn installed_clip_sounds_are_resolved() -> Result<()> {
+    use std::collections::BTreeMap;
+    let vfs = crate::resources::player_vfs()?;
+    let mut names = BTreeMap::<String, usize>::new();
+    for entry in vfs.iter_type(types::CLIP) {
+        let Ok(bytes) = vfs.read(&entry) else {
+            continue;
+        };
+        let Ok(table) = oh_formats::clip::parse_events(&bytes) else {
+            continue;
+        };
+        for name in table.events.iter().filter_map(|event| event.sound()) {
+            *names
+                .entry(String::from_utf8_lossy(name).into_owned())
+                .or_default() += 1;
+        }
+    }
+    let mut found = BTreeMap::<String, [usize; 2]>::new();
+    for (name, events) in &names {
+        use crate::object_audio::Source;
+        let kind = match crate::object_audio::resolve(vfs, name, Some(3)) {
+            Ok(Source::Deleted) => "deleted".into(),
+            Ok(Source::QualityRejected) => "quality".into(),
+            Ok(Source::Unplayable) => "unplayable".into(),
+            Ok(Source::Resident(_)) => "resident".into(),
+            Ok(Source::Unsupported(check)) => format!("unsupported {check}"),
+            Err(error) => format!("error {error:#}"),
+        };
+        // A voice gets its full name from the Sim that speaks.
+        let voice = if name.starts_with("vo_") {
+            "voice "
+        } else {
+            ""
+        };
+        let count = found.entry(format!("{voice}{kind}")).or_default();
+        *count = [count[0] + 1, count[1] + events];
+    }
+    eprintln!("R75 clip sounds names={} {found:#?}", names.len());
     Ok(())
 }

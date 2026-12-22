@@ -140,6 +140,15 @@ impl Event<'_> {
             .flatten()
     }
 
+    /// The name in a sound event, without its zero byte. `None` for the other
+    /// types.
+    pub fn sound(&self) -> Option<&[u8]> {
+        if self.kind != EventKind::Sound {
+            return None;
+        }
+        self.payload.split(|&byte| byte == 0).next()
+    }
+
     /// Whether a visibility event shows its object or hides it. The stored
     /// opacity only says that much. `None` for the other types.
     pub fn shows(&self) -> Option<bool> {

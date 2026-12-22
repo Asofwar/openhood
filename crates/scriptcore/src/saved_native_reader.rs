@@ -4342,6 +4342,11 @@ struct SoundRequest<'a> {
     flags: u32,
 }
 
+/// The entry of a sound that an event of a clip starts. No script knows of it
+/// or waits for it, so one that cannot play only leaves a line.
+#[cfg(native_stubs)]
+const CLIP_SOUND: &str = "clip_event";
+
 #[cfg(native_stubs)]
 impl SoundRequest<'_> {
     /// Count the refused request and, under `OPENHOOD_QUERY_TRACE`, name
@@ -4350,10 +4355,13 @@ impl SoundRequest<'_> {
         if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
             return;
         }
-        if sacs::query_trace() {
+        let of_clip = self.entry == CLIP_SOUND;
+        if of_clip || sacs::query_trace() {
             eprintln!("{}", self.refusal_line(check, &detail()));
         }
-        record_unimplemented_in(reader, self.entry);
+        if !of_clip {
+            record_unimplemented_in(reader, self.entry);
+        }
     }
 
     fn refusal_line(&self, check: &str, detail: &str) -> String {

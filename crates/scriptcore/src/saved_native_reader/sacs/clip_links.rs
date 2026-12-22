@@ -1,11 +1,17 @@
-//! Clips attach the objects of a driver's roles to bones, release them and
-//! destroy the driver's own props.
+//! Clips attach the objects of a driver's roles to bones, release them,
+//! destroy the driver's own props and let objects sound.
 
-use super::super::{motion, record_unimplemented_in, slot_links, Reader};
+use super::super::{
+    motion, record_unimplemented_in, slot_links, start_target_sound, Reader, CLIP_SOUND,
+};
 use super::{listening_driver, props, query_trace, Origin};
 use crate::saved_sacs::{BoneLink, ClipAction, Listener, PreviousLink, RoleAction};
 use anyhow::{Context, Result};
 use oh_world::native_objects::NativeTransform;
+
+/// Name hashes of the roles a sound event looks for: `object` and `surface`.
+const OBJECT_ROLE: u32 = 0xb61d_e6b4;
+const SURFACE_ROLE: u32 = 0x6d56_a3be;
 
 /// Replaces the roles of an event by the objects that hold them now.
 pub(super) fn resolve(
@@ -51,6 +57,17 @@ pub(super) fn resolve(
             let object = driver.take_prop(role)?;
             Some(ClipAction::Destroy { object })
         }
+        RoleAction::Sound(name) => {
+            let mut held = |role| {
+                let object = listening_driver(reader, listener)?.role_object(role)?;
+                reader.world.handle_for_guid(object).map(|_| object)
+            };
+            Some(ClipAction::Sound {
+                owner: held(OBJECT_ROLE),
+                surface: held(SURFACE_ROLE),
+                name,
+            })
+        }
     }
 }
 
@@ -68,12 +85,12 @@ fn current_link(reader: &Reader, object: u64) -> Option<PreviousLink> {
     Some(PreviousLink(local))
 }
 
-pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) {
+/// Gives back a sound, which only [`play`] can start.
+pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipAction> {
     match action {
         ClipAction::Role { listener, action } => {
-            if let Some(action) = resolve(reader, listener, action) {
-                carry_out(reader, action);
-            }
+            let action = resolve(reader, listener, action)?;
+            return carry_out(reader, action);
         }
         ClipAction::Attach {
             child,
@@ -88,16 +105,34 @@ pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) {
             report(reader, object, "detach", result);
         }
         ClipAction::Destroy { object } => {
-            if reader.world.handle_for_guid(object).is_none() {
-                return;
-            }
+            reader.world.handle_for_guid(object)?;
             if query_trace() {
                 eprintln!("CLIP_EVENT_DESTROY object={object:016X}");
             }
             let origin = Origin::detached("clip_event", 0, None);
             props::retire(reader, [object], &origin);
         }
+        ClipAction::Sound { .. } => return Some(action),
         ClipAction::Script { .. } | ClipAction::Show(_) => {}
+    }
+    None
+}
+
+/// Starts the sound of an event of the clip that `object` plays. Name
+/// modifiers are managed code, so the reader must not be locked.
+pub(super) fn play(object: u64, action: &ClipAction) {
+    let ClipAction::Sound {
+        owner,
+        surface,
+        name,
+    } = action
+    else {
+        return;
+    };
+    let owner = owner.unwrap_or(object);
+    let handle = start_target_sound(owner, *surface, name, 0, CLIP_SOUND);
+    if query_trace() {
+        eprintln!("CLIP_EVENT_SOUND object={owner:016X} name={name:?} handle={handle}");
     }
 }
 

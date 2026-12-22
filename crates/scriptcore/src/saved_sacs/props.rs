@@ -64,6 +64,12 @@ impl SavedDriver {
         self.owned_props.insert(role);
     }
 
+    /// Binds a role the graph of a test does not declare.
+    #[cfg(test)]
+    pub(crate) fn bind_role(&mut self, role: u32, object: u64) {
+        self.bindings.insert(role, object);
+    }
+
     /// Only the last replaced link of a role is known.
     pub(crate) fn keep_link(&mut self, role: u32, link: PreviousLink) {
         self.previous_links.insert(role, link);

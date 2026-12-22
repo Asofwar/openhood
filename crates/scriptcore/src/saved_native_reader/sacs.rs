@@ -424,6 +424,8 @@ fn settle_clip_events(
 /// now, because the handler of an earlier event can change them, the driver
 /// or the world.
 pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
+    #[cfg(native_stubs)]
+    let mut sound = None;
     let event = {
         let Ok(mut readers) = READERS.lock() else {
             return;
@@ -440,7 +442,7 @@ pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
             }
             #[cfg(native_stubs)]
             action => {
-                clip_links::carry_out(reader, action);
+                sound = clip_links::carry_out(reader, action);
                 None
             }
             // Only a mounted world plays clips.
@@ -448,6 +450,10 @@ pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
             _ => None,
         }
     };
+    #[cfg(native_stubs)]
+    if let Some(sound) = sound {
+        clip_links::play(clip_event.object, &sound);
+    }
     if event.is_some_and(|event| !event.dispatch()) {
         record_unimplemented("EventQueue_OnNativeEvent");
     }

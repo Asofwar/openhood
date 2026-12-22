@@ -348,7 +348,7 @@ impl SavedComponents {
 }
 
 /// Native layout of a resource key: type, group, then instance.
-fn key_bytes(key: Option<Tgi>) -> [u8; 16] {
+pub(in crate::saved_native_reader) fn key_bytes(key: Option<Tgi>) -> [u8; 16] {
     let mut bytes = [0; 16];
     if let Some(key) = key {
         bytes[..4].copy_from_slice(&key.type_id.to_le_bytes());
