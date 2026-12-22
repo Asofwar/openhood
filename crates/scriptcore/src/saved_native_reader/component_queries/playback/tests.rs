@@ -320,6 +320,39 @@ fn uses_the_clip_type_and_preserves_the_group_and_the_full_instance() {
 }
 
 #[test]
+fn a_restored_track_keeps_its_pose_and_owes_its_end_once() {
+    let sample = SimSampleV1 {
+        priority: 10_000,
+        clip_instance: 5,
+        seconds: 1.5,
+        weight: 1.,
+        ..Default::default()
+    };
+    let restored = || AnimationTracks::restored([10_000].into(), [sample].into());
+
+    let mut waiting = restored();
+    // A paused world wakes nobody.
+    assert!(!waiting.advance_frame(0., 0.1));
+    assert!(waiting.advance_frame(0.1, 0.1));
+    assert_eq!(waiting.take_finished(), 1);
+    assert!(waiting.advance_frame(5., 5.));
+    assert_eq!(waiting.take_finished(), 0);
+    assert!(waiting.has(10_000));
+    assert_eq!(*waiting.samples, [sample]);
+
+    // A clip that starts first must not take the old notice for its own end.
+    let mut replaced = restored();
+    replaced.play(10_000, actor(7, 1., true));
+    assert_eq!(replaced.take_finished(), 1);
+    replaced.advance(0.125);
+    assert_eq!(replaced.take_finished(), 0);
+
+    let mut empty = AnimationTracks::restored(BTreeSet::new(), Arc::default());
+    empty.advance(0.1);
+    assert_eq!(empty.take_finished(), 0);
+}
+
+#[test]
 fn realtime_and_ordinary_tracks_choose_different_clocks_on_pause_and_fast_forward() {
     for realtime in [false, true] {
         for poses in [false, true] {

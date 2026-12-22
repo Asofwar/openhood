@@ -861,6 +861,94 @@ mod tests {
         Ok(())
     }
 
+    /// Saving carries a component over, whatever its controllers are. Only the
+    /// key of the rig follows the table of the lot.
+    #[test]
+    fn a_saved_animation_is_written_back_as_it_was() -> anyhow::Result<()> {
+        use oh_formats::lot::{self, animation::AnimationState};
+        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeSpatialComponents};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let object = NativeObjectState {
+            guid: 1,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: NativeSpatialComponents::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        let rig = oh_dbpf::Tgi {
+            type_id: oh_formats::types::RIG,
+            group: 0,
+            instance: 5,
+        };
+        // One track: a pet in mid-jump around turning wheels. The first word
+        // of the wheels is one the game never writes.
+        let mut saved = vec![3, 0, 1];
+        for word in [1, 1, 10_000, 1, 0x0ba1_85df, 1, 0] {
+            saved.extend(u32::to_le_bytes(word));
+        }
+        saved.push(0);
+        for word in [1, 1, 0x060c_aeef, 1, 0] {
+            saved.extend(u32::to_le_bytes(word));
+        }
+        saved.push(0);
+        for word in [9, 1, 7, 8, 9] {
+            saved.extend(u32::to_le_bytes(word));
+        }
+        AnimationState::parse(&saved)?;
+        for moved in [false, true] {
+            let ordinals: super::Ordinals = [(3, rig)].into();
+            let table = |keys| lot::KeyTable { keys, tail: &[] };
+            let mut keys = super::Keys::new(&[], table(ordinals.clone()));
+            let mut source = keys.input.clone();
+            if moved {
+                keys = super::Keys::new(&[], table(Default::default()));
+                source = std::sync::Arc::new(ordinals);
+            }
+            let parts = super::encode(
+                reader,
+                &mut super::Writer::default(),
+                &object,
+                Some(super::SourceRow {
+                    keys: source,
+                    parts: vec![(super::ANIMATION, saved.clone())],
+                    script: None,
+                    sequence: 0,
+                }),
+                &mut keys,
+                &[(super::ANIMATION, 7)].into(),
+            )?;
+            let mut expected = saved.clone();
+            expected[..2].copy_from_slice(&keys.index(Some(rig))?.to_le_bytes());
+            assert_eq!(expected == saved, !moved);
+            assert_eq!(parts, [(super::ANIMATION, expected)]);
+        }
+        Ok(())
+    }
+
     /// Four bits describe the running world and are not part of the record.
     #[test]
     fn a_written_location_leaves_out_the_running_state() -> anyhow::Result<()> {

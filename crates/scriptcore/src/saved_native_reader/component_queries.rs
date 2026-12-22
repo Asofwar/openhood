@@ -187,15 +187,12 @@ impl SavedComponents {
             || object.animation_has_controllers
             || !object.animation_tracks.is_empty();
         Self {
-            animation: animation_component.then(|| AnimationTracks {
-                occupied: object.animation_tracks.iter().copied().collect(),
-                samples: object
-                    .animation_samples
-                    .iter()
-                    .copied()
-                    .map(Into::into)
-                    .collect(),
-                ..Default::default()
+            animation: animation_component.then(|| {
+                let samples = object.animation_samples.iter().copied();
+                AnimationTracks::restored(
+                    object.animation_tracks.iter().copied().collect(),
+                    samples.map(Into::into).collect(),
+                )
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,

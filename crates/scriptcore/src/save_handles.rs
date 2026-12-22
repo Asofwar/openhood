@@ -2920,7 +2920,7 @@ pub(crate) fn stage_native_world(
     };
     let payloads = native_payloads
         .as_deref()
-        .map(|bytes| saved_native_payloads::stage(bytes, &world))
+        .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))
         .transpose()?
         .unwrap_or_default();
     let handles = SavedNativeReader::mount(

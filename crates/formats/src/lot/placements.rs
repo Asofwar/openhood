@@ -9,9 +9,13 @@ use crate::{
     speedtree, types,
 };
 
-mod animation;
+/// Saved state of the Animation component.
+pub mod animation;
 pub use animation::AnimationSample;
+use animation::AnimationState;
 
+/// Component tag of the saved [`AnimationState`].
+pub const ANIMATION_COMPONENT: u32 = 0xee17_c6ad;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
 const FOOTPRINT_COMPONENT: u32 = 0xc807_312a;
@@ -205,6 +209,8 @@ pub struct Placement<'a> {
     pub animation_tracks: Vec<u32>,
     /// Active clips in track and transition order, excluding the pending queue.
     pub animation_samples: Vec<AnimationSample>,
+    /// Names of the saved controllers that were moving the object.
+    pub animation_moving: Vec<&'static str>,
     /// NOBJ indices of the drivers listed by the SACS component.
     pub sacs_drivers: Vec<i32>,
     /// Key ordinals of the current and delayed outfits in the Sim component.
@@ -448,6 +454,7 @@ impl<'a> Placements<'a> {
             let mut animation_controller_count = 0;
             let mut animation_tracks = Vec::new();
             let mut animation_samples = Vec::new();
+            let mut animation_moving = Vec::new();
             let mut sacs_drivers = Vec::new();
             let mut sim_outfit_refs = None;
             let mut visual_state = None;
@@ -494,14 +501,15 @@ impl<'a> Placements<'a> {
                             ));
                         })
                         .map_err(Error::from),
-                    (0xee17_c6ad, 7) => animation::read_component(&mut reader).map(|component| {
-                        animation_ref = Some(component.rig);
-                        animation_controller_count = component.tracks.len();
-                        animation_samples = component.samples;
-                        animation_tracks = component
-                            .tracks
-                            .into_iter()
-                            .filter_map(|(priority, present)| present.then_some(priority))
+                    (ANIMATION_COMPONENT, 7) => AnimationState::read(&mut reader).map(|state| {
+                        animation_ref = Some(state.rig);
+                        animation_samples = state.samples();
+                        animation_moving = state.moving();
+                        let tracks = state.tracks.unwrap_or_default();
+                        animation_controller_count = tracks.len();
+                        animation_tracks = tracks
+                            .iter()
+                            .filter_map(|track| track.root.as_ref().map(|_| track.priority))
                             .collect();
                     }),
                     (SIM_COMPONENT, _) => reader
@@ -568,6 +576,8 @@ impl<'a> Placements<'a> {
                 };
                 decoded.map_err(|source| Error::Component {
                     record,
+                    object: prefix.id,
+                    offset: self.records.len() - reader.remaining().len(),
                     hash: *hash,
                     version,
                     source: Box::new(source),
@@ -601,6 +611,7 @@ impl<'a> Placements<'a> {
                     animation_controller_count,
                     animation_tracks,
                     animation_samples,
+                    animation_moving,
                     sacs_drivers,
                     sim_outfit_refs,
                     visual_state,
@@ -1272,10 +1283,18 @@ mod tests {
             keys: BTreeMap::new(),
             tail: &[],
         };
-        assert!(matches!(
-            parsed.read_records(&keys, |_| panic!("visited an unsupported record")),
-            Err(Error::Component { record: 0, hash, version: 7, .. }) if hash == animator
-        ));
+        let error = parsed
+            .read_records(&keys, |_| panic!("visited an unsupported record"))
+            .unwrap_err();
+        // The object, the type and the place are what a report needs.
+        let stop = record(42, &[animator]).len() + 3 + 5 * 4;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "lot object #0 000000000000002A, component EE17C6AD v7, \
+                 byte {stop} of the records: unknown animation controller 1234ABCD"
+            )
+        );
     }
 
     #[test]
@@ -1479,6 +1498,7 @@ mod tests {
             animation_controller_count: 0,
             animation_tracks: Vec::new(),
             animation_samples: Vec::new(),
+            animation_moving: Vec::new(),
             sacs_drivers: Vec::new(),
             sim_outfit_refs: None,
             visual_state: None,

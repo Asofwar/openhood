@@ -26,9 +26,9 @@ pub mod world_ground;
 pub mod world_mesh;
 pub mod world_roads;
 pub use placements::{
-    parse_placement_prefix, parse_placements, AnimationSample, ModelBounds, ParentSlot, Placement,
-    PlacementFootprint, PlacementLocation, PlacementPrefix, PlacementScript, PlacementTransform,
-    Placements, PlantGroup, PlantInstance, SACS_COMPONENT,
+    animation, parse_placement_prefix, parse_placements, AnimationSample, ModelBounds, ParentSlot,
+    Placement, PlacementFootprint, PlacementLocation, PlacementPrefix, PlacementScript,
+    PlacementTransform, Placements, PlantGroup, PlantInstance, ANIMATION_COMPONENT, SACS_COMPONENT,
 };
 pub use stairs::{
     parse_modular_stair_groups, parse_modular_stairs, ModularRailing, ModularStairGroup,
@@ -49,9 +49,15 @@ pub enum Error {
     Invalid(&'static str),
     #[error("truncated {0}")]
     Truncated(&'static str),
-    #[error("lot object #{record}, component {hash:08X} v{version}: {source}")]
+    /// The record has no length, so the reader cannot step over it.
+    #[error("unknown animation controller {0:08X}")]
+    UnknownController(u32),
+    /// `offset` is the byte of the record table where reading stopped.
+    #[error("lot object #{record} {object:016X}, component {hash:08X} v{version}, byte {offset} of the records: {source}")]
     Component {
         record: u32,
+        object: u64,
+        offset: usize,
         hash: u32,
         version: u16,
         source: Box<Error>,
