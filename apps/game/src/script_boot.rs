@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 use crate::saved_scene::{
-    requested_death, requested_follow, requested_speed, requested_weather, LiveDeath, LiveFollow,
-    LiveWeather, SavedSceneBinding, WindowDriver,
+    requested_death, requested_follow, requested_save, requested_speed, requested_weather,
+    LiveDeath, LiveFollow, LiveWeather, SavedSceneBinding, WindowDriver,
 };
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
@@ -68,7 +68,25 @@ struct SavedProfileWindow {
     after_workload: Option<ProcessMemory>,
 }
 
+/// Plays a session to its end and returns the elapsed game ticks.
+type Play = fn(&mut ScriptHost, &Path) -> Result<i64>;
+
+/// What advances the frames of a saved session.
+enum Player {
+    /// The 50-hour measurement on the managed side.
+    Measurement,
+    /// The live window, which may keep a requested speed.
+    Window(Option<i32>),
+    /// A test without a window.
+    Script(Play),
+}
+
 pub(crate) fn run() -> Result<()> {
+    run_driven(None)
+}
+
+/// Boots the configured session. `headless` takes the place of its window.
+fn run_driven(headless: Option<Play>) -> Result<()> {
     if let (_, Some(line)) = dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()) {
         stage(&line)?;
     }
@@ -151,9 +169,17 @@ pub(crate) fn run() -> Result<()> {
         let requested = std::env::var_os("OPENHOOD_LIVE_FOLLOW");
         let (follow, follow_warning) =
             requested_follow(requested.as_deref(), saved_profile.is_some())?;
-        for warning in [warning, death_warning, weather_warning, follow_warning]
-            .into_iter()
-            .flatten()
+        let requested = std::env::var_os("OPENHOOD_LIVE_SAVE");
+        let (save, save_warning) = requested_save(requested.as_deref(), saved_profile.is_some())?;
+        for warning in [
+            warning,
+            death_warning,
+            weather_warning,
+            follow_warning,
+            save_warning,
+        ]
+        .into_iter()
+        .flatten()
         {
             stage(&warning)?;
         }
@@ -162,8 +188,12 @@ pub(crate) fn run() -> Result<()> {
             &mut host,
             &library,
             scene,
-            live.then_some(keep_speed),
-            (weather, death, follow),
+            match headless {
+                Some(play) => Player::Script(play),
+                None if live => Player::Window(keep_speed),
+                None => Player::Measurement,
+            },
+            (weather, death, follow, save),
             saved_profile.as_deref(),
             profile_path.as_deref(),
         )?;
@@ -211,9 +241,13 @@ fn run_saved_session(
     host: &mut ScriptHost,
     library: &Path,
     scene: &SavedSceneBinding,
-    // `None` runs without a window; the window may keep a requested speed.
-    live: Option<Option<i32>>,
-    (weather, death, follow): (Option<LiveWeather>, Option<LiveDeath>, Option<LiveFollow>),
+    player: Player,
+    (weather, death, follow, save): (
+        Option<LiveWeather>,
+        Option<LiveDeath>,
+        Option<LiveFollow>,
+        Option<i32>,
+    ),
     output: Option<&Path>,
     mono: Option<&Path>,
 ) -> Result<()> {
@@ -257,14 +291,17 @@ fn run_saved_session(
         )
         .context("request a Sim for the script camera to follow")?;
     }
-    let window = live
-        .map(|keep_speed| {
-            scene.live_window().map(|mut window| {
-                window.keep_speed = keep_speed;
-                window
-            })
-        })
-        .transpose()?;
+    if let Some(minutes) = save {
+        host.invoke_static(BOOT_TRACE, "RequestLiveSave", &[ManagedValue::I32(minutes)])
+            .context("request a save in the live session")?;
+    }
+    let window = if let Player::Window(keep_speed) = player {
+        let mut window = scene.live_window()?;
+        window.keep_speed = keep_speed;
+        Some(window)
+    } else {
+        None
+    };
     if mono.is_some() && std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1")
     {
         host.attach_managed_profile_bridge(library)?;
@@ -280,7 +317,9 @@ fn run_saved_session(
     }
     host.invoke_static(BOOT_TRACE, "BeginSavedFrames", &[])?;
     let started = Instant::now();
-    let workload = if let Some(window) = window {
+    let workload = if let Player::Script(play) = player {
+        play(host, library)
+    } else if let Some(window) = window {
         window.run(output.map(|_| target_ticks), host)
     } else {
         driver_count(host, "RunSavedProfile", &[])
@@ -464,6 +503,9 @@ fn configured_path(name: &str) -> Result<PathBuf> {
         .map(PathBuf::from)
         .with_context(|| format!("set {name}"))
 }
+
+#[cfg(test)]
+mod live_save;
 
 #[cfg(test)]
 mod tests {

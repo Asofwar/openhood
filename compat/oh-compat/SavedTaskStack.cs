@@ -348,7 +348,9 @@ namespace OpenHood.Compat
                     if (dispatched == null || next.Method == null
                         || !dispatched.MethodHandle.Equals(next.Method.MethodHandle)
                         || dispatched.DeclaringType != next.Method.DeclaringType)
-                        throw Reject(index, method, "the pending call does not reach the next frame");
+                        throw Reject(index, method, "the pending call does not reach the next frame: "
+                            + Name(dispatched ?? target) + (receiver == null ? ", no object" : ", object " + receiver.FullName)
+                            + ", next " + Name(next.Method));
                 }
                 return plan;
             }
@@ -376,6 +378,11 @@ namespace OpenHood.Compat
                     || handler.Method.DeclaringType != next.Method.DeclaringType
                     || !ReferenceEquals(handler.Target, next.This))
                     throw Reject(Index, Method, "the delegate does not call the next frame");
+            }
+
+            private static string Name(MethodBase method)
+            {
+                return method == null ? "no method" : method.DeclaringType + "." + method.Name;
             }
 
             private static bool IsSleep(MethodBase method)
