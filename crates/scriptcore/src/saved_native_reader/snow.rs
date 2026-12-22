@@ -100,8 +100,19 @@ fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
 /// shelter decide; off lots roads always hold snow, then ground within a
 /// metre of the sea and world ponds (bridges left out) hold none.
 pub(crate) fn has_any_snow(position: [f32; 3]) -> i8 {
+    match lies_at(position) {
+        Some(snow) => i8::from(snow),
+        None => {
+            record_unimplemented("World_HasAnySnowAtPoint");
+            0
+        }
+    }
+}
+
+/// `None` when the place cannot be judged.
+pub(super) fn lies_at(position: [f32; 3]) -> Option<bool> {
     if !snowy() {
-        return 0;
+        return Some(false);
     }
     let classify = || -> Option<bool> {
         let package = crate::save_resource_scope::active_package().ok()?;
@@ -148,11 +159,5 @@ pub(crate) fn has_any_snow(position: [f32; 3]) -> i8 {
         };
         Some(crate::pond_water::pond_at(&water, point, true).is_none())
     };
-    match classify() {
-        Some(snow) => i8::from(snow),
-        None => {
-            record_unimplemented("World_HasAnySnowAtPoint");
-            0
-        }
-    }
+    classify()
 }

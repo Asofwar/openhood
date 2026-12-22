@@ -123,6 +123,12 @@ fn package(location: &[u8], water: f32) -> Result<Package> {
     }
     names.push_str("</Table>");
     writer.add(terrain_types_key(), names.as_bytes(), false)?;
+    let pattern = Tgi {
+        type_id: types::XML,
+        group: 0,
+        instance: 0x99,
+    };
+    writer.add(pattern, br#"<complate surfaceMaterial="Lino"/>"#, false)?;
     Ok(Package::from_bytes(writer.finish()?)?)
 }
 
@@ -145,6 +151,18 @@ fn read(id: u64, point: [f32; 3]) -> Option<String> {
         CoTaskMemFree(block);
     }
     Some(String::from_utf16(&units).unwrap())
+}
+
+/// The word of a step at a point.
+pub(in crate::saved_native_reader::rooms) fn step(point: [f32; 3]) -> String {
+    let package = crate::save_resource_scope::active_package()
+        .unwrap()
+        .unwrap();
+    let mut readers = crate::saved_native_reader::READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let ground = crate::saved_native_reader::footsteps::under(reader, &package, point).unwrap();
+    assert_eq!(ground.rugs, [0; 0]);
+    ground.bare.unwrap()
 }
 
 #[test]
@@ -195,6 +213,39 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
             terrain_surface::index(0.5, 0.1, 0),
             if wet == 0. { 1 } else { 37 }
         );
+        assert_eq!(step([0.5, 8., 0.1]), "材質Т");
+        // A floor laid in this session: its pattern, else its product.
+        let product = Tgi {
+            type_id: catalog_wall::FINISH_TYPE,
+            group: 0,
+            instance: 1,
+        };
+        let lay = |floor| crate::design::swap::lay_floor(ID, 1, [0, 0], 0, floor);
+        let design = |pattern: &str| {
+            let xml = format!(
+                r#"<preset><complate name="floor" reskey="key:0333406C:00000000:0000000000000001">{pattern}</complate></preset>"#
+            );
+            Some((product, Some(xml)))
+        };
+        lay(design(
+            r#"<pattern name="weave" reskey="key:0333406C:00000000:0000000000000099" variable="Pattern A"/>"#,
+        ));
+        assert_eq!(step([0.5, 8., 0.1]), "lino");
+        lay(design(""));
+        assert_eq!(step([0.5, 8., 0.1]), "材質Т");
+        lay(Some((product, None)));
+        assert_eq!(step([0.5, 8., 0.1]), "材質Т");
+        lay(None);
+        // A product without a material, a product nobody knows, an empty key.
+        assert_eq!(step([0.9, 8., 0.5]), "cpet");
+        assert_eq!(step([0.5, 8., 0.5]), "cpet");
+        assert_eq!(step([0.1, 8., 0.5]), "generic");
+        // The material map of the world has concrete here, but a step on a
+        // lot does not ask it.
+        assert_eq!(
+            step([0.5, 5., 0.1]),
+            if wet == 0. { "generic" } else { "puddle" }
+        );
         assert_eq!(read(ID, [0.9, 8., 0.5]).as_deref(), Some(""));
         assert_eq!(read(ID, [0.5, 8., 0.5]), None);
         assert_eq!(read(ID, [0.1, 8., 0.5]).as_deref(), Some("kind0"));
@@ -205,6 +256,7 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
         let sample = || read(ID, [0.5, 5., 0.1]);
         assert_eq!(sample().as_deref(), Some(ground));
         features::set(ID, [0; 12], 1, true, 0x8000);
+        assert_eq!(step([0.5, 5., 0.1]), "puddle");
         assert_eq!(
             terrain_surface::index(0.5, 0.1, 0),
             if wet == 0. { 38 } else { 37 }
