@@ -75,6 +75,29 @@ pub(crate) fn world(id: u32, target: u64, value: u64) -> bool {
         .is_some_and(|(_, _, callback)| callback(id, target, value, std::ptr::null()) == 1)
 }
 
+/// A question of the tools about the family funds. No handler answers zero.
+pub(super) fn ask(id: u32) -> i32 {
+    crate::saved_native_reader::location_events::flush();
+    SINKS
+        .get()
+        .map_or(0, |(_, _, callback)| callback(id, 0, 0, std::ptr::null()))
+}
+
+/// The balloon of a purchase that the family cannot pay, over its place.
+pub(crate) fn cannot_afford([x, y, z]: [f32; 3]) {
+    const CODE: u64 = 24;
+    if let Some((_, _, callback)) = SINKS.get() {
+        let mut data = Vec::with_capacity(36);
+        for coordinate in [x, y, z] {
+            data.extend(coordinate.to_le_bytes());
+        }
+        let text = "CantAfford";
+        data.extend((text.len() as i32).to_le_bytes());
+        data.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        callback(63, 0, CODE, data.as_ptr());
+    }
+}
+
 /// Pickup types of World event 32.
 #[derive(Clone, Copy)]
 pub(crate) enum Pickup {
