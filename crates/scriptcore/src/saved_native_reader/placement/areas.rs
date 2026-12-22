@@ -50,10 +50,6 @@ const AIR: u32 = 0x40;
 /// or floor over it, and no door, gate or the like on its tile.
 const OPEN_SKY: u32 = 0x1000;
 const CLEAR_TILE: u32 = 0x2000;
-/// Catalog flags of what a clear tile lacks: a door and a gate, and the
-/// secondary flag of objects that Sims enter.
-const DOORS: u32 = 0x8 | 0x20;
-const ENTERED: u32 = 0x1000;
 /// Catalog flag of an object that cuts a rectangle out of a floor.
 pub(super) const FLOOR_CUT: u32 = 0x200_0000;
 /// Area surface attributes: inside a room, outside rooms.
@@ -245,8 +241,8 @@ pub(super) fn known_surface(mask: u32) -> bool {
         )
 }
 
-/// Whether a shown door, gate or entered object other than `owner` has a
-/// placement area on the tile.
+/// Whether a shown door, gate or entered object other than `owner` has an
+/// enabled area on the tile.
 fn doors_on(
     reader: &Reader,
     world: &SavedSearchWorld<'_>,
@@ -257,18 +253,13 @@ fn doors_on(
 ) -> Result<bool, Unsupported> {
     let [x, z] = tile.map(|v| v as f32);
     let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
-    for other in world.lot_placement_ids(lot, &square, level)? {
+    for other in world.doors(lot, &square, level)? {
         let handle = reader.world.handle_for_guid(other);
         let shown = handle
             .and_then(|handle| reader.world.get(handle))
             .is_some_and(|object| object.spatial.query_visible)
             && reader.world.has_visual_state(other);
-        if other == owner || !shown {
-            continue;
-        }
-        if world.catalog(other)?.is_some_and(|catalog| {
-            catalog.object_flags & DOORS != 0 || catalog.secondary_flags & ENTERED != 0
-        }) {
+        if other != owner && shown {
             return Ok(true);
         }
     }

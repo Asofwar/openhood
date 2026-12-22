@@ -79,7 +79,14 @@ pub(crate) enum OtherAreas {
     /// TemporaryPlacement in an area test: routing areas, except placement
     /// areas for catalogs with the counter rule.
     Temporary,
+    /// Every enabled area (`0x4`), of doors, gates and entered objects only.
+    Doors,
 }
+
+/// Catalog flags of a door and a gate, and the secondary flag of an object
+/// that Sims enter.
+const DOORS: u32 = 0x8 | 0x20;
+const ENTERED: u32 = 0x1000;
 
 /// Placement options that leave other objects or areas out of a test.
 #[derive(Clone, Copy, Debug, Default)]
@@ -894,8 +901,16 @@ impl SavedSearchWorld<'_> {
             } else {
                 0
             };
+            if other == OtherAreas::Doors
+                && !self.catalog(state.guid)?.is_some_and(|c| {
+                    c.object_flags & DOORS != 0 || c.secondary_flags & ENTERED != 0
+                })
+            {
+                continue;
+            }
             let mask = match other {
                 OtherAreas::Placement => 5,
+                OtherAreas::Doors => 4,
                 OtherAreas::Routing => 6,
                 OtherAreas::Temporary => {
                     let catalog = self.catalog(state.guid)?;
@@ -950,6 +965,19 @@ impl SavedSearchWorld<'_> {
         level: i32,
     ) -> Result<Vec<u64>, Unsupported> {
         self.intersections(lot, polygon, level, false, OtherAreas::Placement, |p, _| {
+            Ok(Some(p.owner))
+        })
+    }
+
+    /// The doors, gates and entered objects with any enabled area there.
+    #[cfg(native_stubs)]
+    pub(crate) fn doors(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+    ) -> Result<Vec<u64>, Unsupported> {
+        self.intersections(lot, polygon, level, false, OtherAreas::Doors, |p, _| {
             Ok(Some(p.owner))
         })
     }

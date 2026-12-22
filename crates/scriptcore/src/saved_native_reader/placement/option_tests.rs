@@ -509,18 +509,75 @@ fn a_contour_from_a_script_does_not_widen_the_free_sides() {
     }
 }
 
-/// The error list tells a wall from a fence and a fence of the second kind.
+/// A fence product of version 8 without models. Its key 0 is a wall, which a
+/// fence with a half wall names.
+fn fence_product(half_wall: bool) -> Vec<u8> {
+    let mut body = words(&[0, 15]);
+    body.extend([0; 16 + 2 + 12 + 1 + 29]);
+    body.extend(words(&[u32::MAX, u32::MAX, u32::MAX, 1]));
+    body.extend([0, 0]);
+    body.extend(words(&[if half_wall { 0 } else { u32::MAX }]));
+    let mut data = words(&[8, 4 + body.len() as u32, 20]);
+    data.extend(body);
+    data.extend(words(&[1, WALL.type_id, WALL.group, 1, 0]));
+    data
+}
+
+/// The error list tells a wall, a fence and a fence with a half wall apart.
 #[test]
 fn a_wall_under_the_area_has_the_code_of_its_kind() {
     const ON_WALL: [f32; 3] = [2.5, 5., 1.5];
-    for (key, kind, code) in [(WALL, 0, 0x46), (WALL, 1, 0x47), (FENCE, 0, 0x47)] {
+    for (key, kind, code) in [
+        (WALL, 0, 0x46),
+        (WALL, 1, 0x47),
+        (FENCE, 0, 0x47),
+        (FENCE, 1, 0x48),
+    ] {
         let mut scene = walled(key);
-        if key == WALL {
-            scene.replaced.push((key, wall_product(kind)));
-        }
+        let product = if key == WALL {
+            wall_product(kind)
+        } else {
+            fence_product(kind == 1)
+        };
+        scene.replaced.push((key, product));
         with_lot_scene(FRAME, false, &scene, |_| {
             let answer = coded_answer(jig(FREE_MODEL), ON_WALL, 0.);
             assert_eq!(answer, (0, Some(vec![code])), "{key:?} {kind}");
+        });
+    }
+}
+
+/// Two segments that cross at (2.5, 1.5): the one of [`walled`] and one of
+/// this product. The original names the kind it meets first, and its order is
+/// not known.
+#[test]
+fn walls_of_two_kinds_under_the_area_leave_its_code_open() {
+    const ON_WALL: [f32; 3] = [2.5, 5., 1.5];
+    for (second, code) in [(FENCE, Some(vec![0x47])), (WALL, None)] {
+        let mut scene = walled(FENCE);
+        let mut attributes = words(&[4, 2, 1]);
+        attributes.extend([5, 0, 0, 0, 0, 0, 2, 0, 0, 0, 6, 0, 0, 0, 0, 0]);
+        scene.replaced[0].1 = attributes;
+        let keys = &mut scene.replaced[1].1;
+        keys[3..7].copy_from_slice(&2_u32.to_le_bytes());
+        keys.extend(words(&[second.type_id, second.group]));
+        keys.extend(second.instance.to_le_bytes());
+        keys.extend(6_u16.to_le_bytes());
+        scene.replaced.push((WALL, wall_product(0)));
+        let query = Tgi {
+            type_id: types::LOT_WALL,
+            group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
+            instance: LOT,
+        };
+        let [one, two, three] = [1_f32, 2., 3.].map(f32::to_bits);
+        let mut graph = words(&[1, 0, 7, 5, 0, 0, 0, 4]);
+        graph.extend(words(&[1, two, one, 0, 2, three, two, 0]));
+        graph.extend(words(&[3, two, two, 0, 4, three, one, 0]));
+        graph.extend(words(&[1, 0, 2, 1, 1, 0, 2, 0, 2, 3, 0, 4, 0]));
+        scene.replaced.push((query, graph));
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let answer = coded_answer(jig(FREE_MODEL), ON_WALL, 0.);
+            assert_eq!(answer, (0, code), "{second:?}");
         });
     }
 }
@@ -701,16 +758,30 @@ fn a_child_makes_no_snow_angel_on_the_tile_of_a_door() {
             ..Scene::default()
         };
         with_lot_scene(FRAME, false, &scene, |_| {
-            neighbour(JIG_MODEL, 1);
+            // An area for routes alone counts as well.
+            let other = neighbour(JIG_MODEL, 2);
             let angel = on_ground(0x3003, 0.05);
             let taken = if door { NO } else { YES };
-            assert_eq!(
-                pose_answer(angel, 0, AT_DOOR),
-                taken,
-                "{flags:#x} {secondary:#x}"
-            );
+            let at_door = || pose_answer(angel, 0, AT_DOOR);
+            assert_eq!(at_door(), taken, "{flags:#x} {secondary:#x}");
+            placed_areas(other, vec![area(5, 0.3, 1)]);
+            assert_eq!(at_door(), taken, "{flags:#x} {secondary:#x}");
             assert_eq!(pose_answer(angel, 0, BESIDE), YES);
             assert_eq!(pose_answer(on_ground(0x1003, 0.05), 0, AT_DOOR), YES);
+            let show = |shown| {
+                let mut readers = READERS.lock().unwrap();
+                let world = &mut readers.active.as_mut().unwrap().world;
+                assert!(world.set_object_visible(other, shown));
+            };
+            show(false);
+            assert_eq!(at_door(), YES, "{flags:#x} {secondary:#x}");
+            show(true);
+            assert_eq!(at_door(), taken, "{flags:#x} {secondary:#x}");
+            // No object stands in its own way.
+            if flags == 0 {
+                placed_areas(other, vec![area(5, 0.05, 0x3003)]);
+                assert_eq!(pose_answer(other, 0, AT_DOOR), YES, "{secondary:#x}");
+            }
         });
     }
 }
