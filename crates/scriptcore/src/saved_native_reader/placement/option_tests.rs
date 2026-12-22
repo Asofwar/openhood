@@ -737,6 +737,8 @@ fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
             [1484.0243, 11.73172, 1420.4744],
             [1457.5121, 10.9832, 1418.7137],
             [1219.8784, 11.77063, 1458.9647],
+            [1022.7499, 11.736145, 1638.4001],
+            [1535.0645, 11.713806, 1504.1477],
         ] {
             for flags in [0x14, 0] {
                 for accept in [true, false] {
@@ -757,42 +759,112 @@ fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
     });
 }
 
-/// A Sim on a slot whose frame is not known exactly stands somewhere near the
-/// holder, so only an area it could reach waits for its body.
+/// Gives a created object the body of a shown Sim.
+fn as_sim(object: u64, shape: crate::saved_native_reader::SavedSpatialShape) -> u64 {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let handle = reader.world.handle_for_guid(object).unwrap();
+    let body = oh_world::native_objects::NativeSpatialComponents {
+        sim: true,
+        query_visible: true,
+        ..Default::default()
+    };
+    assert!(reader.world.configure_dynamic_sim(handle, body, false));
+    reader.spatial_shapes.insert(object, shape);
+    object
+}
+
+/// A created Sim with the body of a small dog.
+fn small_dog() -> u64 {
+    let dog = oh_formats::species_definitions::SpeciesBox {
+        centre: [0., 0.15, 0.],
+        half: [0.1, 0.15, 0.2],
+    };
+    let shape = crate::saved_native_reader::SavedSpatialShape::Species(dog);
+    as_sim(model_request(MOVABLE_MODEL).object, shape)
+}
+
+/// A slot frame without a turn.
+fn moved([x, y, z]: [f32; 3]) -> [[f32; 4]; 3] {
+    [[1., 0., 0., x], [0., 1., 0., y], [0., 0., 1., z]]
+}
+
+/// Puts `child` into a slot, or onto a bone, of `holder`: shown at `frame`,
+/// with the body at `record`.
+fn hold(child: u64, holder: u64, bone: bool, frame: [f32; 3], record: Option<[f32; 3]>) {
+    use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: holder,
+            slot_hash: 45,
+            flags: [0, u8::from(bone)],
+        }),
+    };
+    let mut readers = READERS.lock().unwrap();
+    let world = &mut readers.active.as_mut().unwrap().world;
+    let status = match record {
+        Some(record) => {
+            world.attach_with_record(child, local, moved(frame), moved(record), !bone, false)
+        }
+        None => world.attach_with_offset(child, local, moved(frame), !bone),
+    };
+    assert_eq!(status, Some(SlotAttachment::Attached));
+}
+
+/// The answer for the free spot; `None` when the call stays unsupported.
+/// Without a script the question about a body found there answers no.
+fn beside_sims(jig: u64) -> Option<bool> {
+    let before = unsupported_pqi();
+    let (code, _) = pose_answer(jig, 0, FREE_SPOT);
+    (unsupported_pqi() == before).then_some(code == 1)
+}
+
+/// The original asks about a held Sim with the Sim's own body. The slot's
+/// static frame poses it, not the animated hand it is shown in.
 #[test]
-fn a_sim_in_a_slot_far_from_the_area_leaves_it_free() {
-    use crate::saved_native_reader::{sight, slot_links, SavedSpatialShape};
+fn a_held_sim_counts_with_its_own_body_at_the_static_slot_frame() {
+    const HAND: [f32; 3] = [0., 0.4, 0.];
+    const AWAY: [f32; 3] = [20., 0.4, 0.];
+    // The carry slot is above the sphere of the original's Sim query.
+    const CARRIED: [f32; 3] = [0., 1.2912, 0.];
+    for (frame, record, answer) in [
+        (HAND, None, Some(false)),
+        (AWAY, None, Some(true)),
+        (AWAY, Some(HAND), Some(false)),
+        (HAND, Some(AWAY), Some(true)),
+        (HAND, Some(CARRIED), Some(true)),
+    ] {
+        with_lot_scene(FRAME, false, &Scene::default(), |_| {
+            let jig = jig(FREE_MODEL);
+            let holder = slot_holder(None);
+            stand(holder, FREE_SPOT);
+            hold(small_dog(), holder, false, frame, record);
+            let found = beside_sims(jig);
+            assert_eq!(found, answer, "{frame:?} {record:?}");
+        });
+    }
+}
+
+/// A holder that moves takes the body along, and a hidden body is not in the
+/// index the original asks.
+#[test]
+fn a_held_sim_follows_its_holder_and_counts_only_while_shown() {
     with_lot_scene(FRAME, false, &Scene::default(), |_| {
         let jig = jig(FREE_MODEL);
-        human_sims();
         let holder = slot_holder(None);
-        let sim = model_request(MOVABLE_MODEL).object;
+        let dog = small_dog();
+        hold(dog, holder, false, [20., 0., 0.], Some([0., 0.4, 0.]));
+        assert_eq!(beside_sims(jig), Some(true));
+        stand(holder, FREE_SPOT);
+        assert_eq!(beside_sims(jig), Some(false));
         {
             let mut readers = READERS.lock().unwrap();
-            let reader = readers.active.as_mut().unwrap();
-            let handle = reader.world.handle_for_guid(sim).unwrap();
-            let body = oh_world::native_objects::NativeSpatialComponents {
-                sim: true,
-                query_visible: true,
-                ..Default::default()
-            };
-            assert!(reader.world.configure_dynamic_sim(handle, body, false));
-            reader.spatial_shapes.insert(sim, SavedSpatialShape::Human);
+            let world = &mut readers.active.as_mut().unwrap().world;
+            assert!(world.set_object_visible(dog, false));
         }
-        assert_eq!(slot_links::attach_to_slot(sim, holder, 45, 0, 0), 0);
-        let exact = |guid| {
-            let readers = READERS.lock().unwrap();
-            let reader = readers.active.as_ref().unwrap();
-            sight::sim_record(reader, guid, SavedSpatialShape::Human).map(|(_, exact)| exact)
-        };
-        assert_eq!(exact(sim), Some(false));
-        assert_eq!(pose_answer(jig, 0, FREE_SPOT), YES);
-        stand(holder, FREE_SPOT);
-        assert_eq!(exact(sim), Some(false));
-        assert_eq!(
-            pose_answer(jig, 0, FREE_SPOT),
-            (0, Some("area_sim".to_owned()))
-        );
+        assert_eq!(beside_sims(jig), Some(true));
     });
 }
 
@@ -883,6 +955,47 @@ fn a_stereo_with_an_effect_finds_the_place_it_finds_without() {
     });
 }
 
+/// A Sim carries a puppy and looks for a place to put it down where both
+/// stand, with the jig, the lot and the pose of a live run.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_carried_puppy_lets_the_saved_lot_answer_where_to_put_it_down() {
+    use crate::saved_native_reader::{shape_for_flags, SavedSpatialShape};
+    // The OBJD of `SocialJigTwoPersonPuppyKitten`.
+    const JIG: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0x4800_0000,
+        instance: 0x98_A935,
+    };
+    const PLACE: [f32; 3] = [1536.8223, 10.963_806, 1499.5385];
+    with_p01(|package| {
+        let jig = installed(JIG);
+        let sim = as_sim(slot_holder(None), SavedSpatialShape::Human);
+        // The age and species flags of the outfit of a puppy.
+        let shape = shape_for_flags(Some(0x404)).unwrap();
+        assert!(matches!(shape, SavedSpatialShape::Species(_)));
+        let puppy = as_sim(model_request(MOVABLE_MODEL).object, shape);
+        stand(sim, PLACE);
+        // The hand it is shown in and the static frame of the carry slot.
+        let (hand, slot) = ([0.1, 1.2, 0.2], [0., 1.2912, 0.]);
+        hold(puppy, sim, false, hand, Some(slot));
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        for allowed in [0, 1] {
+            *OVERLAP_ANSWER.lock().unwrap() = (allowed, Vec::new());
+            for accept in [true, false] {
+                let mut query = request();
+                (query.object, query.start, query.flags) = (jig, PLACE, 0x10);
+                (query.lot.facings, query.radius) = (0xff, 1e7);
+                let found = mounted::find(query, Some(package), |_, _| Ok(accept));
+                let found = found.map(|hit| hit.is_some());
+                assert_eq!(found, Ok(accept), "{allowed}");
+            }
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            assert!(asked.iter().any(|pair| pair.1 == sim));
+        }
+    });
+}
+
 /// Creates an installed scripted object with the model, slots and areas of
 /// its catalog entry.
 fn installed(catalog: Tgi) -> u64 {
@@ -935,4 +1048,48 @@ fn with_p01(run: impl FnOnce(&Arc<Package>)) {
         .initialize_grid(slot.active_world(), identity)
         .unwrap();
     run(&package);
+}
+
+/// The frame of a bone is not known, so a Sim on one stands anywhere within
+/// the bone's reach of its holder, wherever it is shown. A bone without a
+/// known reach leaves every area open.
+#[test]
+fn a_sim_on_a_bone_waits_wherever_the_bone_reaches() {
+    use crate::saved_native_reader::sight;
+    const RIG: Tgi = Tgi {
+        type_id: types::RIG,
+        group: 0,
+        instance: 0x109,
+    };
+    // The reach of the bone, the shift of a root and the lag of a link.
+    let far = |x| [FREE_SPOT[0] + x, FREE_SPOT[1], FREE_SPOT[2]];
+    for (frame, place, reach, answer) in [
+        ([20., 0., 0.], FREE_SPOT, Some(1.), None),
+        ([0., 0., 0.], far(30.), Some(1.), Some(true)),
+        ([0., 0., 0.], far(30.), Some(40.), None),
+        ([0., 0., 0.], far(30.), None, None),
+    ] {
+        with_lot_scene(FRAME, false, &Scene::default(), |_| {
+            let jig = jig(FREE_MODEL);
+            let holder = slot_holder(None);
+            stand(holder, place);
+            let dog = small_dog();
+            hold(dog, holder, true, frame, None);
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                let group = |id| {
+                    let handle = reader.world.handle_for_guid(id).unwrap();
+                    reader.world.get(handle).unwrap().group
+                };
+                assert_eq!(group(dog), group(holder));
+                if let Some(reach) = reach {
+                    reader.animation_rigs.insert(holder, (RIG, false));
+                    sight::seed_bone_reach(RIG, 45, reach);
+                }
+            }
+            let found = beside_sims(jig);
+            assert_eq!(found, answer, "{frame:?} {place:?} {reach:?}");
+        });
+    }
 }
