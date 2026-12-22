@@ -23,6 +23,41 @@ fn hosted(reader: &Reader, handle: u32) -> bool {
     reader.runtime_driver_hosts.contains_key(&handle)
 }
 
+/// The handle to update a saved driver by: one a script holds, else one it
+/// has closed. A driver that only its host still lists gets a closed handle
+/// of its own and is dropped when it is idle. None when nobody holds it.
+#[cfg(native_stubs)]
+pub(super) fn saved_driver_handle(
+    reader: &mut Reader,
+    last_object_slot: &mut u32,
+    ordinal: usize,
+) -> Option<u32> {
+    let named = reader
+        .object_handles
+        .iter()
+        .filter_map(|(&handle, &slot)| (slot == ordinal).then_some(handle))
+        .min_by_key(|handle| (reader.closed_drivers.contains(handle), *handle));
+    if named.is_some() {
+        return named;
+    }
+    let listed = i32::try_from(ordinal).ok()?;
+    if !reader
+        .sacs_drivers
+        .values()
+        .any(|list| list.contains(&listed))
+    {
+        return None;
+    }
+    let slot = last_object_slot
+        .checked_add(1)
+        .filter(|slot| *slot <= super::super::READER_SLOT_MASK)?;
+    *last_object_slot = slot;
+    let handle = (u32::from(super::super::DRIVER_TAG) << 24) | slot;
+    reader.object_handles.insert(handle, ordinal);
+    reader.closed_drivers.insert(handle);
+    Some(handle)
+}
+
 pub(in crate::saved_native_reader) fn close(reader: &mut Reader, handle: u32) {
     if reader.closed_drivers.contains(&handle) || driver(reader, handle).is_none() {
         return;

@@ -566,7 +566,7 @@ fn installed_graphs_list_the_requests_that_cross_a_public_state() -> Result<()> 
 ///
 /// Rows: `R58T` a loop, the state the actor starts in and the targets with
 /// a path that no run reached, `R58U` those that only some runs reached,
-/// `R58V` the totals.
+/// `R58V` the totals. Starts with no way back into the loop are only counted.
 #[test]
 #[ignore = "reads every installed JAZZ graph through the player mount"]
 fn installed_loops_let_go_of_an_actor_with_a_target_elsewhere() -> Result<()> {
@@ -622,6 +622,15 @@ fn installed_loops_let_go_of_an_actor_with_a_target_elsewhere() -> Result<()> {
                         continue;
                     }
                     if start != home && next_edge(&graph, start, home, Way::ToLoop).is_none() {
+                        // Without a way out either the original drops the
+                        // target, and so does OpenHood.
+                        let out = next_edge(&graph, start, target, Way::OutOf(home));
+                        *counts
+                            .entry(match out {
+                                Some(_) => "no_way_back",
+                                None => "no_way_back_or_out",
+                            })
+                            .or_default() += 1;
                         continue;
                     }
                     *counts.entry(place).or_default() += 1;
@@ -662,6 +671,50 @@ fn installed_loops_let_go_of_an_actor_with_a_target_elsewhere() -> Result<()> {
         !counts.contains_key("home_never") && !counts.contains_key("inside_never"),
         "a loop keeps an actor for ever"
     );
+    Ok(())
+}
+
+/// The states in which roles gather, and how a graph gets into and out of
+/// them. A group that steps from a shared state straight into another join
+/// state would wait for itself.
+#[test]
+#[ignore = "reads every installed JAZZ graph through the player mount"]
+fn installed_join_states_are_not_entered_by_a_group() -> Result<()> {
+    let vfs = crate::resources::player_vfs()?;
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
+        let Ok(graph) = sacs::parse_graph_definitions(&vfs.read(&entry)?) else {
+            continue;
+        };
+        let flags = |state: &u32| graph.transitions.get(state).map_or(0, |s| s.flags);
+        for (&at, state) in &graph.transitions {
+            let mut count = |what, amount| *counts.entry(what).or_default() += amount;
+            if state.flags & JOIN != 0 {
+                count("join", 1);
+                count("join_with_nodes", usize::from(!state.nodes.is_empty()));
+                count(
+                    "join_with_other_flags",
+                    usize::from(state.flags & 0x7f != 0),
+                );
+                let shared = |next: &&u32| flags(next) & SYNC != 0;
+                count(
+                    "join_to_shared",
+                    state.successors.iter().filter(shared).count(),
+                );
+            }
+            for next in state
+                .successors
+                .iter()
+                .filter(|next| flags(next) & JOIN != 0)
+            {
+                if state.flags & (SYNC | JOIN) != 0 {
+                    count("group_to_join", 1);
+                    println!("R58J\t{:016X}\t{at:08X}\t{next:08X}", entry.tgi().instance);
+                }
+            }
+        }
+    }
+    println!("R58K\t{counts:?}");
     Ok(())
 }
 

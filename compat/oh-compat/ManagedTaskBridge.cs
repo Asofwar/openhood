@@ -1118,6 +1118,14 @@ namespace OpenHood.Compat
                 }
             }
 
+            // A removed object gets one call without a permit and no new start.
+            internal void RunRemoved(Action call)
+            {
+                current = this;
+                try { Call(call); }
+                finally { current = null; }
+            }
+
             private string Call(Action call)
             {
                 delivered = null;
@@ -1437,7 +1445,14 @@ namespace OpenHood.Compat
                 if (status == 0)
                 {
                     if (CurrentRemoval() != null)
-                        SavedTaskResume.InterruptBeforeEntry(id, false);
+                    {
+                        Action interrupt = () => SavedTaskResume.InterruptBeforeEntry(id, false);
+                        var script = saved ?? action.Target as Script;
+                        if (script == null)
+                            interrupt();
+                        else
+                            script.RunRemoved(interrupt);
+                    }
                     else if (saved != null && saved.InterruptedBeforeEntry)
                     {
                         entered = true;

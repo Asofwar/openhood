@@ -613,6 +613,61 @@ pub(super) fn ensure_animation(reader: &mut Reader, handle: u32) -> Frame {
     frame
 }
 
+/// Puts every driver of the save in the first live update, as the original
+/// does while it loads them. Scripts have attached their queues and filters
+/// again by then. The diagnostic that resumes single saved stacks before
+/// the clock starts does not call this.
+#[cfg(native_stubs)]
+pub(crate) fn resume_saved_sacs() {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let super::Readers {
+        active,
+        last_object_slot,
+        ..
+    } = &mut *readers;
+    let Some(reader) = active.as_mut() else {
+        return;
+    };
+    if std::mem::replace(&mut reader.saved_sacs_resumed, true) {
+        return;
+    }
+    // Saved drivers were in the list before any call of a script.
+    let queued = std::mem::take(&mut reader.pending_sacs_entries);
+    let mut resumed = std::collections::BTreeSet::new();
+    for ordinal in 0..reader.saved_payload_count {
+        let Some(Some(super::SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal)
+        else {
+            continue;
+        };
+        driver.resume_restored();
+        let moves = driver.needs_update();
+        // One that only waits needs a handle too, or it would miss the answer.
+        if !moves && driver.is_idle() {
+            continue;
+        }
+        let graph = driver.graph_key();
+        if let Some(handle) = release::saved_driver_handle(reader, last_object_slot, ordinal) {
+            if moves {
+                resumed.insert(ordinal);
+                schedule(reader, handle);
+            }
+        } else if query_trace() {
+            eprintln!(
+                "SACS_UNHELD_DRIVER graph={:08X}:{:08X}:{:016X} ordinal={ordinal}",
+                graph.type_id, graph.group, graph.instance
+            );
+        }
+    }
+    for handle in queued {
+        let ordinal = reader.object_handles.get(&handle);
+        if !ordinal.is_some_and(|ordinal| resumed.contains(ordinal)) {
+            schedule(reader, handle);
+        }
+    }
+}
+
 pub(crate) fn update_sacs() -> usize {
     let mut frame = Frame::default();
     let mut applied = 0;

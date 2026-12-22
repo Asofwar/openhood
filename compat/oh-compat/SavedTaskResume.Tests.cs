@@ -187,6 +187,7 @@ public static class SavedTaskResumeTests
         VerifyResets();
         VerifyFailingResetHandlers();
         VerifyResetInsideCallback();
+        VerifyFailingRemovalHandlers();
         VerifyLostPermit();
         VerifyResetFailure();
     }
@@ -755,6 +756,39 @@ public static class SavedTaskResumeTests
         typeof(ManagedTaskBridge).GetField("firstFailure", Statics).SetValue(null, null);
         remove.Invoke(null, new object[] { 101UL });
         ManagedTaskBridge.AdvanceTo(++tick);
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
+    }
+
+    // An object of a save can be removed before its stack runs for the first
+    // time. An error of its handler is no more fatal than after the first run.
+    private static void VerifyFailingRemovalHandlers()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        var keepPlaying = typeof(ManagedTaskBridge).GetMethod("KeepPlaying", Statics);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = SleepAdapter();
+        current.SetValue(null, scope);
+        keepPlaying.Invoke(null, new object[] { true });
+        var waiting = Restore(105, 50, false, "RestoreObjectStack", 3);
+        waiting.OnReset = () => Sims3.SimIFace.Simulator.Sleep(1);
+        var failing = Restore(106, 50, false, "RestoreObjectStack", 3);
+        failing.OnReset = () => { throw new ArgumentException("removal"); };
+        int entered = Continued();
+        foreach (ulong id in new ulong[] { 105, 106 })
+            Require((int)remove.Invoke(null, new object[] { id }) == 1, "removed before its first run");
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(++tick);
+        foreach (var proxy in new[] { waiting, failing })
+            Require(proxy.Resets == 1 && proxy.ResetTask == 0 && proxy.Resumes == 0 && proxy.Entries == 0
+                && proxy.LeavesAtDispose == 1 && proxy.Disposals == 1, "one reset, then the disposal");
+        Require(Continued() == entered, "a removed stack is retired before entry");
+        Require(Failures("TakeResetYields").StartsWith("SCRIPT_RESET_YIELD total 1; ScriptCore.ScriptProxy in "),
+            "the refused wait has its own line");
+        Require(Failures("TakeSummary") == "SCRIPT_TASK_FAILED total 1; ScriptCore.ScriptProxy System.ArgumentException 1",
+            "the other error is counted once");
+        keepPlaying.Invoke(null, new object[] { false });
         current.SetValue(null, null);
         Sims3.SimIFace.Simulator.Wait = null;
     }

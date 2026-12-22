@@ -119,9 +119,12 @@ pub(crate) fn fps() -> f32 {
 
 #[cfg(native_stubs)]
 pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
-    use crate::saved_native_reader::{advance_routes, component_queries::playback, update_sacs};
+    use crate::saved_native_reader::{
+        advance_routes, component_queries::playback, resume_saved_sacs, update_sacs,
+    };
     let advanced = dispatch_interval(&GAME_TIME, runtime, |end, seconds, unscaled| {
         if seconds > 0. {
+            resume_saved_sacs();
             update_sacs();
             crate::saved_native_reader::long_sacs_waits(end);
             if !advance_routes(end, seconds) {
