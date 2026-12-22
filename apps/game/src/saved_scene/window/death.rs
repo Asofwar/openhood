@@ -44,12 +44,13 @@ pub(crate) fn requested(
     Ok((Some(death), None))
 }
 
-/// The valid requests that change the household or its world, as
+/// The valid requests that change the household, its world or its camera, as
 /// `variable=value`. The records of such a session name them, so nobody takes
 /// it for an undisturbed one.
 pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<String> {
     let value = |name| variable(name).unwrap_or_default();
     let (death, weather) = (value(VARIABLE), value(super::weather::VARIABLE));
+    let follow = value(super::follow::VARIABLE);
     let mut found = Vec::new();
     if let Ok((Some(_), _)) = requested(Some(&death), false) {
         found.push(format!("{VARIABLE}={}", death.to_string_lossy()));
@@ -57,6 +58,10 @@ pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<
     if let Ok((Some(_), _)) = super::weather::requested(Some(&weather), false) {
         let name = super::weather::VARIABLE;
         found.push(format!("{name}={}", weather.to_string_lossy()));
+    }
+    if let Ok((Some(_), _)) = super::follow::requested(Some(&follow), false) {
+        let name = super::follow::VARIABLE;
+        found.push(format!("{name}={}", follow.to_string_lossy()));
     }
     found
 }
@@ -123,19 +128,24 @@ mod tests {
 
     #[test]
     fn the_records_name_only_requests_that_take_effect() {
-        let named = |death: &str, weather: &str| {
+        let named = |death: &str, weather: &str, follow: &str| {
             interventions(|name| {
                 Some(match name {
                     VARIABLE => death.into(),
-                    _ => weather.into(),
+                    super::super::weather::VARIABLE => weather.into(),
+                    _ => follow.into(),
                 })
             })
         };
         assert_eq!(
-            named("kill:5", "storm"),
-            ["OPENHOOD_LIVE_METEOR=kill:5", "OPENHOOD_LIVE_WEATHER=storm"]
+            named("kill:5", "storm", "1"),
+            [
+                "OPENHOOD_LIVE_METEOR=kill:5",
+                "OPENHOOD_LIVE_WEATHER=storm",
+                "OPENHOOD_LIVE_FOLLOW=1"
+            ]
         );
-        assert_eq!(named("0", "rain"), [""; 0]);
+        assert_eq!(named("0", "rain", "0"), [""; 0]);
         assert_eq!(interventions(|_| None), [""; 0]);
     }
 }

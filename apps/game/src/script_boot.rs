@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 use crate::saved_scene::{
-    requested_death, requested_speed, requested_weather, LiveDeath, LiveWeather, SavedSceneBinding,
-    WindowDriver,
+    requested_death, requested_follow, requested_speed, requested_weather, LiveDeath, LiveFollow,
+    LiveWeather, SavedSceneBinding, WindowDriver,
 };
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
@@ -145,7 +145,10 @@ pub(crate) fn run() -> Result<()> {
         let requested = std::env::var_os("OPENHOOD_LIVE_WEATHER");
         let (weather, weather_warning) =
             requested_weather(requested.as_deref(), saved_profile.is_some())?;
-        for warning in [warning, death_warning, weather_warning]
+        let requested = std::env::var_os("OPENHOOD_LIVE_FOLLOW");
+        let (follow, follow_warning) =
+            requested_follow(requested.as_deref(), saved_profile.is_some())?;
+        for warning in [warning, death_warning, weather_warning, follow_warning]
             .into_iter()
             .flatten()
         {
@@ -157,7 +160,7 @@ pub(crate) fn run() -> Result<()> {
             &library,
             scene,
             live.then_some(keep_speed),
-            (weather, death),
+            (weather, death, follow),
             saved_profile.as_deref(),
             profile_path.as_deref(),
         )?;
@@ -207,7 +210,7 @@ fn run_saved_session(
     scene: &SavedSceneBinding,
     // `None` runs without a window; the window may keep a requested speed.
     live: Option<Option<i32>>,
-    (weather, death): (Option<LiveWeather>, Option<LiveDeath>),
+    (weather, death, follow): (Option<LiveWeather>, Option<LiveDeath>, Option<LiveFollow>),
     output: Option<&Path>,
     mono: Option<&Path>,
 ) -> Result<()> {
@@ -237,6 +240,19 @@ fn run_saved_session(
             &[ManagedValue::I32(minutes), ManagedValue::Bool(direct)],
         )
         .context("request a death in the live session")?;
+    }
+    if let Some(follow) = follow {
+        let (id, name) = match follow {
+            LiveFollow::Played => (0, Vec::new()),
+            LiveFollow::Id(id) => (id, Vec::new()),
+            LiveFollow::Name(name) => (0, name.into_bytes()),
+        };
+        host.invoke_static(
+            BOOT_TRACE,
+            "RequestLiveFollow",
+            &[ManagedValue::I64(id as i64), ManagedValue::Bytes(name)],
+        )
+        .context("request a Sim for the script camera to follow")?;
     }
     let window = live
         .map(|keep_speed| {
