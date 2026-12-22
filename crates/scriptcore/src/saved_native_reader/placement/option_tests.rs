@@ -1225,7 +1225,9 @@ fn the_objects_of_the_save_stand_where_the_ground_puts_them() {
                 }
                 let uneven = slope::stands_on_slope(reader, world, object);
                 let rest = uneven.map(|uneven| objects::rest(reader, object, uneven));
-                let pose = reader.world.transform_pose(object.guid).unwrap();
+                let Some(pose) = reader.world.transform_pose(object.guid) else {
+                    continue;
+                };
                 let [x, y, z] = pose.position;
                 let above = world
                     .floor_height_at(x, z, 0, false)

@@ -38,6 +38,9 @@ pub(in crate::saved_native_reader) enum Rest {
     Ground,
     /// It keeps the depth at which it was planted.
     Planted,
+    /// It floats on the water over the ground, or lies on the ground without
+    /// any.
+    Afloat,
     /// It moves, but the height over the ground is not established. The word
     /// names what decides it.
     Unknown(&'static str),
@@ -55,12 +58,22 @@ struct Standing {
 }
 
 /// What stands on the ground level of a lot near the edited vertices.
-pub(super) struct Objects(Vec<Standing>);
+pub(super) struct Objects {
+    lot: u64,
+    near: Vec<Standing>,
+}
 
-/// An object that follows the ground, with its height over it.
+/// An object that follows the ground.
 pub(super) struct Follower {
     guid: u64,
-    offset: f32,
+    lift: Lift,
+}
+
+/// Its height over the ground.
+enum Lift {
+    Over(f32),
+    /// That of the lot's water, which changes with the ground.
+    Water(u64),
 }
 
 /// The tiles that share any of the vertices from `low` to `high`.
@@ -108,14 +121,14 @@ impl Objects {
         found
             .ok()
             .context("unreadable objects on the lot")
-            .map(Self)
+            .map(|near| Self { lot: id, near })
     }
 
     /// Whether an object refuses an edit of the four tiles around the vertex.
     /// One that cannot be read refuses it too.
     pub(super) fn refuse(&self, vertex: [u32; 2]) -> bool {
         let area = tiles(vertex, vertex);
-        let mut near = self.0.iter().filter(|object| object.reaches(area));
+        let mut near = self.near.iter().filter(|object| object.reaches(area));
         near.any(|object| {
             object.blocks.unwrap_or_else(|| {
                 note(object.guid, "unread");
@@ -125,29 +138,31 @@ impl Objects {
     }
 
     /// Those that follow the ground at the vertices, which still has its old
-    /// height.
+    /// height. A vertex tells whether that changes, or only the water.
     pub(super) fn followers(
         &self,
         reader: &mut Reader,
         package: &Package,
-        vertices: impl Iterator<Item = [u32; 2]> + Clone,
+        vertices: impl Iterator<Item = ([u32; 2], bool)> + Clone,
     ) -> Vec<Follower> {
         let mut followers = Vec::new();
-        for object in &self.0 {
-            if object.rest == Rest::Stays || !vertices.clone().any(|v| object.reaches(tiles(v, v)))
-            {
+        for object in &self.near {
+            let afloat = object.rest == Rest::Afloat;
+            let mut vertices = vertices.clone().filter(|&(_, raised)| raised || afloat);
+            if object.rest == Rest::Stays || !vertices.any(|(v, _)| object.reaches(tiles(v, v))) {
                 continue;
             }
             let guid = object.guid;
-            let offset = match object.rest {
+            let lift = match object.rest {
                 Rest::Unknown(reason) => Err(reason),
                 Rest::Planted => ground(reader, package, object.position)
-                    .map(|ground| object.position[1] - ground)
+                    .map(|ground| Lift::Over(object.position[1] - ground))
                     .ok_or("ground"),
-                Rest::Ground | Rest::Stays => Ok(0.),
+                Rest::Afloat => Ok(Lift::Water(self.lot)),
+                Rest::Ground | Rest::Stays => Ok(Lift::Over(0.)),
             };
-            match offset {
-                Ok(offset) => followers.push(Follower { guid, offset }),
+            match lift {
+                Ok(lift) => followers.push(Follower { guid, lift }),
                 Err(reason) => note(guid, reason),
             }
         }
@@ -173,14 +188,18 @@ pub(super) fn settle(reader: &mut Reader, followers: &[Follower]) -> Result<()> 
 fn place(
     reader: &mut Reader,
     package: &Package,
-    &Follower { guid, offset }: &Follower,
+    &Follower { guid, ref lift }: &Follower,
 ) -> Result<(), &'static str> {
     let (pose, holder) = reader.world.edit_frame(guid).ok_or("pose")?;
     if holder.is_some() {
         return Err("held");
     }
     let [x, _, z] = pose.position;
-    let y = ground(reader, package, pose.position).ok_or("ground")? + offset;
+    let lift = match *lift {
+        Lift::Over(height) => height,
+        Lift::Water(lot) => water_lift(reader, package, lot, pose.position).ok_or("water")?,
+    };
+    let y = ground(reader, package, pose.position).ok_or("ground")? + lift;
     let pose = NativeTransform {
         position: [x, y, z],
         ..pose
@@ -201,6 +220,35 @@ fn note(guid: u64, reason: &'static str) {
 fn ground(reader: &Reader, package: &Package, [x, _, z]: [f32; 3]) -> Option<f32> {
     with_world(reader, Some(package), |world| {
         world.floor_height_at(x, z, 0, false)
+    })
+    .ok()
+}
+
+/// How far the water of the lot stands over its ground level at the point: in
+/// a pool, a built fountain, a pond of the lot or the sea.
+fn water_lift(reader: &Reader, package: &Package, lot: u64, at: [f32; 3]) -> Option<f32> {
+    const POOL: u32 = 3;
+    const POOL_DEPTH: f32 = 2.75;
+    const FOUNTAIN_DEPTH: f32 = 0.75;
+    let sea = reader
+        .routing
+        .as_ref()
+        .and_then(|routing| routing.sea_level);
+    with_world(reader, Some(package), |world| {
+        let lot = world.lot(lot).ok_or(Unsupported)?;
+        let point = lot.local(at);
+        let tile = [point.x.floor() as i32, point.z.floor() as i32];
+        if lot.in_pool(point, 0)? && lot.foundation_kind(tile, 0)? == Some(POOL) {
+            return Ok(POOL_DEPTH);
+        }
+        if lot.raised_water(point, 0)? {
+            return Ok(FOUNTAIN_DEPTH);
+        }
+        let ground = lot.floor(point, 0)?;
+        let sea = sea.map(|level| f64::from(level - lot.origin[1]));
+        let mut levels = lot.water_at(point)?.into_iter().chain(sea);
+        let over = levels.find(|level| *level > ground);
+        Ok(over.map_or(0., |level| (level - ground) as f32))
     })
     .ok()
 }
@@ -288,6 +336,7 @@ pub(in crate::saved_native_reader) fn rest(
     /// Some products of this category stay. Which ones is not established.
     const POSTS: u32 = 0x80;
     const ON_WATER: u32 = 0x8_0000;
+    const WITH_WATER: u32 = 0x1_0000;
     const UNDER_CEILING: u32 = 0x800_0400;
     const AT_WALL: u32 = 0x403F;
     const ON_FENCE: u32 = 0x10;
@@ -322,6 +371,11 @@ pub(in crate::saved_native_reader) fn rest(
         ..Default::default()
     }
     .categories();
+    // The water of a pond goes down with every edited vertex, and these are put
+    // on it whatever else holds for them.
+    if product.object_flags & ON_WATER != 0 || product.secondary_flags & WITH_WATER != 0 {
+        return Rest::Afloat;
+    }
     let on_wall = wall_placement::hangs(&product, object.location);
     let by_catalog = product.first_subcategories & GROUND_SUBCATEGORY != 0
         || categories & GROUND_CATEGORIES != 0;
@@ -334,12 +388,10 @@ pub(in crate::saved_native_reader) fn rest(
         Rest::Unknown("wall_cutout")
     } else if product.wall_placement & AT_WALL != 0 {
         Rest::Unknown("wall")
-    } else if product.object_flags & ON_WATER != 0 {
-        Rest::Unknown("water")
-    } else if product.object_flags & UNDER_CEILING != 0 {
-        Rest::Unknown("ceiling")
     } else if areas.any_placement_surface(ON_FENCE) {
         Rest::Unknown("fence")
+    } else if product.object_flags & UNDER_CEILING != 0 {
+        Rest::Unknown("ceiling")
     } else {
         Rest::Ground
     }

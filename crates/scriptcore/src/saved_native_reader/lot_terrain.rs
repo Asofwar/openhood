@@ -175,8 +175,7 @@ fn edit(
     let initial = (!reader.terrain_edits.contains_key(&id))
         .then(|| Surface::read(&grid, layer, desc.dimensions))
         .transpose()?;
-    let raised = std::iter::once(point).filter(|_| old != target);
-    let followers = objects.followers(reader, package, raised);
+    let followers = objects.followers(reader, package, std::iter::once((point, old != target)));
     let offset = 16 + 4 * (layer as usize * nx as usize * nz as usize + row);
     ground[offset..offset + 4].copy_from_slice(&target.to_le_bytes());
     let edits = std::iter::once((ground_key, ground.clone()))

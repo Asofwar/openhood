@@ -19,6 +19,10 @@ const ID: u64 = 0x77;
 const SIZE: [u32; 2] = [6, 5];
 
 fn package(covered: bool) -> Result<Package> {
+    package_with(covered, -1., vec![])
+}
+
+fn package_with(covered: bool, pond: f32, more: Vec<(Tgi, Vec<u8>)>) -> Result<Package> {
     let base = lot_package(0., [0; 2]);
     let key = Tgi {
         type_id: types::LDES,
@@ -33,6 +37,9 @@ fn package(covered: bool) -> Result<Package> {
     };
     desc[54..70].copy_from_slice(&words(&[6, 5, u32::MAX, 1]));
     let mut writer = PackageWriter::new();
+    for (key, data) in more {
+        writer.add(key, &data, false)?;
+    }
     writer.add(key, &desc, false)?;
     let mut grid = words(&[1, 7, 6, 3]);
     for height in [-3_f32, 0., 3.] {
@@ -40,7 +47,7 @@ fn package(covered: bool) -> Result<Package> {
     }
     writer.add(floors::height_grid_key(ID), &grid, true)?;
     let mut water = words(&[1, 7, 6]);
-    water.extend((-1_f32).to_le_bytes().repeat(42));
+    water.extend(pond.to_le_bytes().repeat(42));
     writer.add(floors::terrain_grid_key(ID), &water, true)?;
     let mut patterns = words(&[1, 7, 6, 3]);
     for level in -1..=1 {
@@ -398,6 +405,49 @@ fn objects_follow_a_levelled_lot_and_its_undo_and_redo() -> Result<()> {
     assert_eq!((heights(), marked()), ([5., 4.75, 8.], true));
     tool_edit::change_history(true);
     assert_eq!((heights(), marked()), ([7., 6.75, 8.], true));
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A product with these placement words of OBJD 0x1a.
+fn product(words: [u32; 6]) -> (Tgi, Vec<u8>) {
+    use crate::saved_native_reader::placement::lot_mounted::tests::catalog_definition;
+    let key = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0x152,
+    };
+    (key, catalog_definition(0x1a, &words))
+}
+
+/// What floats lies on the pond, on the ground beside it and on the sea.
+#[test]
+fn a_floating_object_keeps_to_the_water_when_the_ground_changes() -> Result<()> {
+    const LILY: u64 = 40;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let product = product([0x8_0000, 0, 0, 0, 0, 0]);
+    let mut lily = object(LILY, [2.25, 2.5], 0.5, 0);
+    lily.catalog = Some(product.0);
+    let base = package_with(false, 0.5, vec![product])?;
+    let _resources = mount_saved_world(Arc::new(base), None, None)?;
+    let reader = mount_with(vec![lily])?;
+    give_area(LILY, true);
+    let near = |expected: f32| (height(LILY) - expected).abs() < 0.001;
+    // The edited vertex loses its water, the pond gets lower beside it.
+    set_height(ID, 2., 3., 4.8);
+    assert!(level_height(2.25, 2.5, 0) < 5. && near(5.075));
+    set_height(ID, 2., 2., 4.);
+    let ground = level_height(2.25, 2.5, 0);
+    assert!(ground < 4.5 && near(ground));
+    {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut();
+        routing.unwrap().sea_level = Some(5.2);
+    }
+    set_height(ID, 3., 3., 4.9);
+    assert!(near(5.2));
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }

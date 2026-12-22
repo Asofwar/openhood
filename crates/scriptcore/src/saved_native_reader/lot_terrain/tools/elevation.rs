@@ -209,12 +209,11 @@ impl Change {
         let initial = (!reader.terrain_edits.contains_key(&id))
             .then(|| Surface::read(&grids.ground, self.layer, self.size))
             .transpose()?;
-        let raised = self.vertices.iter();
-        let raised = raised.filter(|edit| edit.before.height != edit.after.height);
-        let raised = raised.map(|edit| edit.at);
-        let followers = match range(raised.clone()) {
+        let edited = self.vertices.iter();
+        let edited = edited.map(|edit| (edit.at, edit.before.height != edit.after.height));
+        let followers = match range(edited.clone().map(|(at, _)| at)) {
             Some(range) => {
-                Objects::read(reader, package, id, range)?.followers(reader, package, raised)
+                Objects::read(reader, package, id, range)?.followers(reader, package, edited)
             }
             None => Vec::new(),
         };
