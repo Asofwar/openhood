@@ -2,7 +2,7 @@
 //! user's design record. A preset id is not its current list index.
 use super::{objd, record_unimplemented, resolve, Tgi};
 use crate::resources::user_presets::{self, Preset};
-use std::{ffi::c_void, ptr, sync::Arc};
+use std::{borrow::Cow, ffi::c_void, ptr, sync::Arc};
 
 const USER_ID: u32 = 0x0080_0000;
 
@@ -163,13 +163,19 @@ fn match_xml(product: &super::Product, input: &[u16], nearest: bool) -> anyhow::
     let embedded = if list.embedded.is_empty() {
         Vec::new()
     } else {
-        let data = crate::resources::read_installed_resource(product.key)?;
+        let stored = crate::resources::read_installed_resource(product.key);
         if product.object.finish.is_some() {
-            objd::finish_presets_xml(&data)?
+            objd::finish_presets_xml(&stored?)?
         } else if product.object.build.is_some() {
-            objd::build::presets_xml(product.key.type_id, &data)?
+            objd::build::presets_xml(product.key.type_id, &stored?)?
         } else {
-            objd::object_presets_xml(&data)?
+            // The package of a live product may be out of reach by now.
+            stored
+                .and_then(|data| Ok(objd::object_presets_xml(&data)?))
+                .unwrap_or_else(|error| {
+                    log_design(product.key, &error);
+                    Vec::new()
+                })
         }
     };
     let installed = embedded
@@ -219,8 +225,29 @@ fn xml(type_id: u32, instance: u64, packed: u32) -> anyhow::Result<Option<Vec<u1
     if let Some(i) = index.checked_sub(list.embedded.len()) {
         return Ok(list.user.get(i).map(|p| p.xml.clone()));
     }
-    let bytes = crate::resources::read_installed_resource(product.key)?;
-    Ok(objd::object_preset_xml(&bytes, index)?)
+    let stored = crate::resources::read_installed_resource(product.key);
+    Ok(embedded_xml(product.key, stored, index))
+}
+
+/// A record that is whole may hold a damaged design, and the package of a
+/// record may be out of reach by now: the design is then empty.
+pub(super) fn embedded_xml(
+    key: Tgi,
+    stored: anyhow::Result<Cow<'_, [u8]>>,
+    index: usize,
+) -> Option<Vec<u16>> {
+    stored
+        .and_then(|bytes| Ok(objd::object_preset_xml(&bytes, index)?))
+        .unwrap_or_else(|error| {
+            log_design(key, &error);
+            None
+        })
+}
+
+fn log_design(key: Tgi, error: &anyhow::Error) {
+    oh_vfs::log_once(format!(
+        "CATALOG_DESIGN_UNREADABLE key={key} error={error:#}"
+    ));
 }
 
 pub(crate) fn get_string(type_id: u32, instance: u64, packed: u32) -> *mut c_void {

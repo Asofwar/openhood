@@ -249,25 +249,19 @@ pub(crate) fn surface_presets_to(kind: u32, mask: u32, output: Output) -> *mut c
     )
 }
 
-fn objects() -> Option<&'static [Product]> {
+pub(super) fn objects() -> Option<&'static [Product]> {
     static INDEX: OnceLock<Vec<Product>> = OnceLock::new();
-    let vfs = resources::catalog_index()?;
-    Some(INDEX.get_or_init(|| object_products(vfs)))
+    let game = resources::catalog_index()?;
+    let player = resources::player_vfs().ok()?;
+    Some(INDEX.get_or_init(|| object_products(game, player)))
 }
 
-pub(super) fn object_products(vfs: &oh_vfs::Vfs) -> Vec<Product> {
-    let mut rows: Vec<_> = vfs
+/// The objects of the game, each with the record that a lookup of its key
+/// finds: a mod changes the price in the list and at the till alike.
+pub(super) fn object_products(game: &oh_vfs::Vfs, player: &oh_vfs::Vfs) -> Vec<Product> {
+    let mut rows: Vec<_> = game
         .iter_type(types::OBJD)
-        .filter_map(|resource| {
-            let key = resource.tgi();
-            let object = objd::catalog_entry(&vfs.read(&resource).ok()?).ok()?;
-            if key.group & 0x0100_0000 != 0
-                && !object.model_link.is_some_and(|k| vfs.get(&k).is_some())
-            {
-                return None;
-            }
-            Some(Product::new(key, object))
-        })
+        .filter_map(|resource| super::installed_product(player, resource.tgi()))
         .collect();
     rows.sort_by_key(|row| key_order(row.key));
     rows

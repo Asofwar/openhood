@@ -127,7 +127,7 @@ fn the_catalog_with_the_content_of_the_player() -> Result<()> {
         }
     }
 
-    let [before, after] = [&installed, &player].map(lists::object_products);
+    let [before, after] = [&installed, &player].map(|vfs| lists::object_products(vfs, vfs));
     println!("LIST objects: {} -> {}", before.len(), after.len());
     let all = lists::Filters {
         buy: u32::MAX,
@@ -283,6 +283,22 @@ fn an_object_of_the_store_in_the_world_has_its_product() -> Result<()> {
         "PRODUCTS added {added}, replaced {replaced}, removed {removed}, no model {without_model}"
     );
     anyhow::ensure!(added > 0, "the profile has no store and no mods");
+
+    let (mut listed, mut changed, mut other_price) = (0, 0, 0);
+    for row in lists::objects().context("no list")? {
+        let found = resolve(row.key)?.with_context(|| format!("{} of the list", row.key))?;
+        let difference = differences(Some(row), Some(&found));
+        anyhow::ensure!(difference.is_empty(), "{}: {difference:?}", row.key);
+        let before = product(game, row.key).ok().flatten();
+        let difference = differences(before.as_ref(), Some(row));
+        listed += 1;
+        changed += usize::from(!difference.is_empty());
+        if difference.contains(&"price") {
+            other_price += 1;
+            println!("PRICE {} differs from the game", row.key);
+        }
+    }
+    println!("LISTED {listed}, changed by mods {changed}, with another price {other_price}");
 
     let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("OPENHOOD_BOOT_SAVE")?;
     let slot = crate::save_slot::IndexedSaveSlot::open(&PathBuf::from(save))?;
