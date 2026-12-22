@@ -72,7 +72,16 @@ impl PreparedObjectDraw<'_> {
 #[derive(Default)]
 struct DrawPlan {
     batches: BTreeMap<BatchKey, Range<u32>>,
+    /// Each fading tree has a batch of its own.
+    fading: Vec<FadingTree>,
     stats: ObjectDrawStats,
+}
+
+struct FadingTree {
+    key: BatchKey,
+    instance: u32,
+    opacity: f32,
+    distance: f32,
 }
 
 struct CachePlan<'a> {
@@ -157,21 +166,26 @@ impl<'a> CachePlan<'a> {
                     .or_insert_with(|| frame.planned_image(image));
             }
             let start = transforms.len() as u32;
-            if let Some(indices) = placements.as_deref_mut() {
-                indices.extend(
-                    group.instances[..count]
-                        .iter()
-                        .map(|instance| instance.placement_index),
-                );
+            let (opaque, fading): (Vec<_>, Vec<_>) = group.instances[..count]
+                .iter()
+                .partition(|instance| instance.opacity >= 1.);
+            for instance in opaque.iter().chain(&fading) {
+                if let Some(indices) = placements.as_deref_mut() {
+                    indices.push(instance.placement_index);
+                }
+                transforms.push(instance.transform);
             }
-            transforms.extend(
-                group
-                    .instances
-                    .iter()
-                    .take(count)
-                    .map(|instance| instance.transform),
-            );
-            plan.batches.insert(key, start..transforms.len() as u32);
+            let end = start + opaque.len() as u32;
+            plan.fading
+                .extend((end..).zip(&fading).map(|(instance, tree)| FadingTree {
+                    key: key.clone(),
+                    instance,
+                    opacity: tree.opacity,
+                    distance: tree.distance,
+                }));
+            if !opaque.is_empty() {
+                plan.batches.insert(key, start..end);
+            }
             plan.stats.omitted_by_budget += group.instances.len() - count;
         }
         plan
@@ -543,12 +557,24 @@ impl LotObjectGpu {
         plan: DrawPlan,
         transforms: &'a [Instance],
     ) -> PreparedObjectDraw<'a> {
-        let DrawPlan { batches, mut stats } = plan;
+        let DrawPlan {
+            batches,
+            mut fading,
+            mut stats,
+        } = plan;
+        // Blended trees go from far to near.
+        fading.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+        let fading = fading
+            .into_iter()
+            .map(|tree| (tree.key, tree.instance..tree.instance + 1, tree.opacity));
         let batches: Vec<_> = batches
             .into_iter()
-            .map(|(key, instances)| InstanceBatch {
+            .map(|(key, instances)| (key, instances, 1.))
+            .chain(fading)
+            .map(|(key, instances, opacity)| InstanceBatch {
                 mesh: &self.meshes[&key].0,
                 instances,
+                opacity,
             })
             .collect();
         stats.instances = transforms.len();

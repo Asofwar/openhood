@@ -159,6 +159,7 @@ impl ScenePicking {
                             draws.push(InstanceBatch {
                                 mesh: batch.mesh,
                                 instances: start..index,
+                                opacity: batch.opacity,
                             });
                         }
                         start = index + 1;
@@ -168,6 +169,7 @@ impl ScenePicking {
                     draws.push(InstanceBatch {
                         mesh: batch.mesh,
                         instances: start..batch.instances.end,
+                        opacity: batch.opacity,
                     });
                 }
             }

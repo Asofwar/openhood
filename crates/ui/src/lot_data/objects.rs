@@ -33,10 +33,12 @@ use created::Pose;
 mod gpu;
 mod materials;
 mod media;
+mod tree_fade;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 pub use materials::{ObjectMaterial, ObjectOverlay};
 pub use media::{LiveMedia, MediaCommand};
+pub(super) use tree_fade::TreeFading;
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -258,6 +260,9 @@ pub struct ObjectInstance {
     pub model: Tgi,
     pub transform: Instance,
     placement_index: usize,
+    /// Below one for a tree that fades near the camera; zero leaves only its shadow.
+    opacity: f32,
+    distance: f32,
 }
 
 /// Objects with identical geometry detail and material bindings.
@@ -353,6 +358,8 @@ impl ObjectGroup {
 pub struct ObjectFrame {
     /// Rendered levels containing a pending model or an unfinished LOD switch.
     pub(super) pending_levels: BTreeSet<u32>,
+    /// A tree is changing its opacity, so the next frame differs without input.
+    trees_fading: bool,
     pub groups: Vec<ObjectGroup>,
     pub objects: BTreeMap<u32, ObjectStatus>,
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
@@ -404,6 +411,7 @@ impl ObjectFrame {
         self.images
             .values()
             .filter_map(|image| image.next_frame)
+            .chain(self.trees_fading.then_some(Duration::from_millis(16)))
             .min()
     }
 }
@@ -437,6 +445,11 @@ pub struct LotObjects {
     exterior_lod: bool,
     /// Every placement uses its most detailed LOD.
     force_high_lod: bool,
+    tree_fading: TreeFading,
+    /// Opacity of the trees that are not opaque, by placement ID.
+    tree_opacity: BTreeMap<u32, f32>,
+    /// Time of the last main frame.
+    trees_faded_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -444,6 +457,8 @@ struct FrameAssets<'a> {
     server: &'a AssetServer,
     gpu: Option<&'a LotObjectGpu>,
     now: Instant,
+    /// Time since the last main frame. Shadow and probe frames keep every tree.
+    fade: Option<Duration>,
 }
 
 impl LotObjects {
@@ -475,6 +490,9 @@ impl LotObjects {
             lot_visible: [true; 2],
             exterior_lod: false,
             force_high_lod: false,
+            tree_fading: TreeFading::default(),
+            tree_opacity: BTreeMap::new(),
+            trees_faded_at: None,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -761,6 +779,35 @@ impl LotObjects {
         }
     }
 
+    pub(super) fn set_tree_fading(&mut self, fading: TreeFading) {
+        self.tree_fading = fading;
+    }
+
+    /// ID, category, position and box width along X of every loaded tree.
+    #[cfg(test)]
+    pub(super) fn trees(&self) -> Vec<(u32, oh_formats::speedtree::PlantType, Vec3, f32)> {
+        let tree = |placement: &Placement| {
+            let AssetState::Ready(model) = self.models.get(&placement.key)?.state() else {
+                return None;
+            };
+            let atlas = model.lods[0].vertical_billboard.as_ref()?;
+            let [min, max] =
+                atlas.culling_bounds(placement.position, placement.yaw, placement.scale);
+            Some((
+                placement.id,
+                atlas.plant_type,
+                placement.position,
+                max[0] - min[0],
+            ))
+        };
+        self.placements.iter().filter_map(tree).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tree_opacity(&self, id: u32) -> f32 {
+        self.tree_opacity.get(&id).copied().unwrap_or(1.)
+    }
+
     pub(super) fn set_world_heading(&mut self, heading: f32) {
         self.world_heading = heading;
     }
@@ -778,6 +825,7 @@ impl LotObjects {
         self.created_count = 0;
         self.authored_indices.clear();
         self.authored_poses.clear();
+        self.tree_opacity.clear();
         let mut ids = 1..;
         for (lot, origin) in lots {
             self.extend_lot(lot, origin, |_| ids.next().unwrap());
@@ -863,12 +911,22 @@ impl LotObjects {
         let eye = Vec3::from_array(view.eye());
         let direction =
             Quat::from_rotation_y(self.world_heading) * Vec3::from_array(view.direction());
-        let assets = FrameAssets { server, gpu, now };
+        let assets = FrameAssets {
+            server,
+            gpu,
+            now,
+            fade: None,
+        };
         let shadow = frustum.map(|frustum| {
             self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
                 volume.visible_in(frustum)
             })
         });
+        let faded_at = self.trees_faded_at.replace(now).unwrap_or(now);
+        let assets = FrameAssets {
+            fade: Some(now.saturating_duration_since(faded_at)),
+            ..assets
+        };
         let (frame, main_images) =
             self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
                 volume.visible(view)
@@ -894,6 +952,7 @@ impl LotObjects {
                 server,
                 gpu: Some(gpu),
                 now: Instant::now(),
+                fade: None,
             },
             Vec3::from_array(views[0].eye()),
             None,
@@ -951,6 +1010,7 @@ impl LotObjects {
             }
         }
         let mut grouped = BTreeMap::new();
+        let mut tree_opacity = std::mem::take(&mut self.tree_opacity);
         for (placement_index, placement) in self.placements.iter().enumerate() {
             let model = frame.models.get(&placement.key);
             let primary = if model.is_some() {
@@ -985,12 +1045,32 @@ impl LotObjects {
                     [lod] => lod.vertical_billboard.as_ref(),
                     _ => None,
                 };
+                let mut opacity = 1.;
                 let volume = match atlas {
-                    Some(atlas) => CullVolume::Bounds(atlas.culling_bounds(
-                        placement.position,
-                        placement.yaw,
-                        placement.scale,
-                    )),
+                    Some(atlas) => {
+                        let bounds = atlas.culling_bounds(
+                            placement.position,
+                            placement.yaw,
+                            placement.scale,
+                        );
+                        // Trees out of view fade too, so none appears half-faded.
+                        let by_distance = self.tree_fading.by_distance(
+                            atlas.plant_type,
+                            eye,
+                            placement.position,
+                            bounds,
+                        );
+                        if let Some((elapsed, by_distance)) = assets.fade.zip(by_distance) {
+                            let current = tree_opacity.remove(&placement.id).unwrap_or(1.);
+                            let step = self.tree_fading.step(current, by_distance, elapsed);
+                            opacity = step.opacity;
+                            frame.trees_fading |= step.moving;
+                            if opacity < 1. {
+                                tree_opacity.insert(placement.id, opacity);
+                            }
+                        }
+                        CullVolume::Bounds(bounds)
+                    }
                     None => CullVolume::Sphere(
                         placement.position.to_array(),
                         model.radius * placement.scale,
@@ -1060,6 +1140,8 @@ impl LotObjects {
                             model: placement.key,
                             transform,
                             placement_index,
+                            opacity,
+                            distance,
                         },
                     );
                     ObjectStatus::Loading
@@ -1086,12 +1168,15 @@ impl LotObjects {
                             model: placement.key,
                             transform: placement.transform,
                             placement_index,
+                            opacity: 1.,
+                            distance: eye.distance(placement.position),
                         },
                     );
                 }
             }
             frame.objects.insert(placement.id, status);
         }
+        self.tree_opacity = tree_opacity;
         self.switching_lods.clear();
         let mut active_images = BTreeSet::new();
         let mut groups: Vec<_> = grouped.into_values().collect();
@@ -1651,6 +1736,7 @@ mod tests {
                     server: &server,
                     gpu: None,
                     now: Instant::now(),
+                    fade: None,
                 },
                 Vec3::ZERO,
                 None,
@@ -1705,6 +1791,7 @@ mod tests {
                         server: &server,
                         gpu: None,
                         now: Instant::now(),
+                        fade: None,
                     },
                     Vec3::ZERO,
                     None,

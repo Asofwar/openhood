@@ -94,6 +94,7 @@ fn atlas_modulates_the_visible_surface_without_writing_depth() -> Result<()> {
                 batches: &[InstanceBatch {
                     mesh,
                     instances: 0..depths.len() as u32,
+                    opacity: 1.,
                 }],
                 individual_draws: true,
             }),

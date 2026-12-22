@@ -1,0 +1,203 @@
+//! Hides trees that stand close to the camera, as the original does.
+
+use std::{io::ErrorKind, path::Path, time::Duration};
+
+use anyhow::{Context, Result};
+use glam::Vec3;
+use oh_formats::speedtree::PlantType;
+
+/// Opacity below this counts as hidden.
+const HIDDEN: f32 = 0.005;
+/// Opacity from here on counts as full.
+const OPAQUE: f32 = 0.999;
+
+/// The `[TreeFading]` settings of `CameraFade.ini`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::lot_data) struct TreeFading {
+    /// Cushion in tree widths and opacity per metre beyond it.
+    large: [f32; 2],
+    small: [f32; 2],
+    /// A tree below this opacity goes on to disappear.
+    threshold: f32,
+    /// Seconds between opaque and transparent.
+    time: f32,
+}
+
+impl Default for TreeFading {
+    /// The values the original uses without the file.
+    fn default() -> Self {
+        Self {
+            large: [0.35, 0.1],
+            small: [0.35, 0.1],
+            threshold: 0.8,
+            time: 0.75,
+        }
+    }
+}
+
+/// How opaque a tree is now and whether the next frame changes that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Step {
+    pub opacity: f32,
+    pub moving: bool,
+}
+
+impl TreeFading {
+    pub(in crate::lot_data) fn read(root: &Path) -> Result<Self> {
+        let path = root.join("GameData/Shared/NonPackaged/Ini/CameraFade.ini");
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Self::parse(&String::from_utf8_lossy(&bytes))),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// A missing or unreadable setting keeps its default.
+    fn parse(source: &str) -> Self {
+        let mut result = Self::default();
+        let mut in_section = false;
+        for line in source.trim_start_matches('\u{feff}').lines() {
+            let line = line.split_once(';').map_or(line, |(value, _)| value).trim();
+            if let Some(section) = line.strip_prefix('[') {
+                in_section = section
+                    .trim_end_matches(']')
+                    .trim()
+                    .eq_ignore_ascii_case("TreeFading");
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=').filter(|_| in_section) else {
+                continue;
+            };
+            let Some(value) = value.trim().parse().ok().filter(|v: &f32| v.is_finite()) else {
+                continue;
+            };
+            let positive = value > 0.;
+            match key.trim().to_ascii_lowercase().as_str() {
+                "largetreefadedistance" => result.large[0] = value,
+                "largetreefaderate" => result.large[1] = value,
+                "smalltreefadedistance" => result.small[0] = value,
+                "smalltreefaderate" => result.small[1] = value,
+                "treefadeoutthreshold" if positive => result.threshold = value.max(0.001),
+                "treefadeouttime" if positive => result.time = value.max(0.001),
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// Opacity by position alone. Height does not count, and shrubs and ground
+    /// cover never fade.
+    pub(super) fn by_distance(
+        &self,
+        plant: PlantType,
+        eye: Vec3,
+        position: Vec3,
+        [min, max]: [[f32; 3]; 2],
+    ) -> Option<f32> {
+        let [cushion, rate] = match plant {
+            PlantType::Large => self.large,
+            PlantType::Small => self.small,
+            PlantType::Shrub | PlantType::Cover => return None,
+        };
+        let distance = eye.with_y(0.).distance(position.with_y(0.));
+        Some(((distance - (max[0] - min[0]) * cushion) * rate).clamp(0., 1.))
+    }
+
+    /// Moves the drawn opacity towards the one for the current distance.
+    pub(super) fn step(&self, opacity: f32, by_distance: f32, elapsed: Duration) -> Step {
+        let rest = |opacity| Step {
+            opacity,
+            moving: false,
+        };
+        if by_distance < HIDDEN {
+            return rest(0.);
+        }
+        let target = if by_distance >= OPAQUE {
+            1.
+        } else if by_distance < self.threshold {
+            0.
+        } else {
+            by_distance
+        };
+        let opacity = opacity.min(by_distance);
+        let change = elapsed.as_secs_f32() / self.time;
+        if (target - opacity).abs() <= change.max(1. - OPAQUE) {
+            return rest(target);
+        }
+        Step {
+            opacity: opacity + change.copysign(target - opacity),
+            moving: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INSTALLED: TreeFading = TreeFading {
+        large: [0.6, 0.1],
+        small: [0.5, 0.1],
+        threshold: 0.8,
+        time: 0.5,
+    };
+    const BOX: [[f32; 3]; 2] = [[-5., 0., -1.], [5., 12., 1.]];
+
+    #[test]
+    fn reads_only_the_tree_section_and_ignores_comments() {
+        let source = "[ObjectFading]\nLargeTreeFadeRate=9\n[TreeFading]\n; SmallTreeFadeRate=8\n\
+            LargeTreeFadeDistance = .6 ; note\r\nsmalltreefadedistance=0.5\n\
+            TreeFadeOutTime=0.5\nTreeFadeOutThreshold=-1\nLargeTreeFadeRate=x\n\
+            [SimFading]\nTreeFadeOutTime=7\n";
+        assert_eq!(TreeFading::parse(source), INSTALLED);
+        assert_eq!(TreeFading::parse(""), TreeFading::default());
+    }
+
+    #[test]
+    fn distance_is_horizontal_and_uses_the_box_width() {
+        let at = |plant, eye| INSTALLED.by_distance(plant, eye, Vec3::ZERO, BOX);
+        // The large cushion is 6 m and the small one 5 m.
+        assert_eq!(at(PlantType::Large, Vec3::new(0., 90., 6.)), Some(0.));
+        assert_eq!(at(PlantType::Large, Vec3::new(11., 0., 0.)), Some(0.5));
+        assert_eq!(at(PlantType::Small, Vec3::new(10., 0., 0.)), Some(0.5));
+        assert_eq!(at(PlantType::Large, Vec3::new(0., 0., 16.)), Some(1.));
+        assert_eq!(at(PlantType::Shrub, Vec3::ZERO), None);
+        assert_eq!(at(PlantType::Cover, Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn a_tree_below_the_threshold_disappears_over_time() {
+        let tick = Duration::from_millis(100);
+        let first = INSTALLED.step(1., 0.7, tick);
+        assert!((first.opacity - 0.5).abs() < 1e-6 && first.moving);
+        let last = INSTALLED.step(0.15, 0.7, tick);
+        assert_eq!((last.opacity, last.moving), (0., false));
+    }
+
+    #[test]
+    fn a_tree_above_the_threshold_keeps_the_opacity_of_its_distance() {
+        let step = INSTALLED.step(1., 0.9, Duration::ZERO);
+        assert_eq!((step.opacity, step.moving), (0.9, false));
+    }
+
+    #[test]
+    fn a_tree_inside_the_cushion_is_hidden_at_once() {
+        assert_eq!(INSTALLED.step(1., 0., Duration::ZERO).opacity, 0.);
+    }
+
+    #[test]
+    fn a_hidden_tree_returns_over_time_when_the_camera_leaves() {
+        let back = INSTALLED.step(0., 1., Duration::from_millis(100));
+        assert!((back.opacity - 0.2).abs() < 1e-6 && back.moving);
+        let done = INSTALLED.step(0.9, 1., Duration::from_millis(100));
+        assert_eq!((done.opacity, done.moving), (1., false));
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]
+    fn installed_settings_differ_from_the_defaults() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        assert_eq!(TreeFading::read(Path::new(&root))?, INSTALLED);
+        Ok(())
+    }
+}
