@@ -1,4 +1,4 @@
-//! Original diffuse billboard data from the SpeedTree resources of the base game.
+//! Original SpeedTree resources of the base game: billboards, bounds and the plant recipe.
 
 use oh_dbpf::Tgi;
 
@@ -6,6 +6,10 @@ use crate::{
     rcol::{self, reader::Reader, Error},
     types,
 };
+
+mod recipe;
+
+pub use recipe::{recipe, ControlPoint, Curve, Flares, Frond, Leaf, Level, Recipe, Roots};
 
 /// Resource holding the legacy SpeedTree procedural definition and image atlas metadata.
 pub const SPT: u32 = 0x00b5_52ea;
