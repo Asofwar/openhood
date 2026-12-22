@@ -82,6 +82,9 @@ pub(super) struct OwnAreas {
     /// Sides of the subject where the catalog takes no wall, as bits of
     /// [`FREE_SIDES`].
     pub(super) free_sides: u32,
+    /// The box of [`side_box`] around the areas of the footprint alone. An
+    /// outline that a script set does not widen it.
+    pub(super) side_box: Option<[[f32; 2]; 4]>,
     /// The subject's Script component allows a managed overlap exception.
     pub(super) scripted: bool,
     /// The editor build restriction is active in an editor mode.
@@ -172,7 +175,7 @@ pub(super) const FREE_SIDES: u32 = 0x3c0;
 /// Corners of the box around the areas on the subject's own level: left
 /// front, right front, right back and left back. A box is at least half a
 /// tile wide and deep.
-fn side_box(areas: &[OwnArea]) -> Option<[[f32; 2]; 4]> {
+pub(super) fn side_box(areas: &[OwnArea]) -> Option<[[f32; 2]; 4]> {
     let boxes = areas.iter().filter(|area| area.offset == 0);
     let boxes = boxes.filter_map(|area| bounds(&area.points));
     let [mut low_x, mut low_z, mut high_x, mut high_z] = boxes
@@ -277,8 +280,9 @@ fn side_edges(from: [f32; 2], to: [f32; 2]) -> Vec<[[i32; 2]; 2]> {
             (at, end) = (to, true);
         }
         next = corner(false, at);
-        let [x, z] = [next[0] as f32 - at[0], next[1] as f32 - at[1]];
-        if x * x + z * z > 2.25 {
+        // The slack can carry the corner over a whole edge.
+        let [x, z] = [next[0] - last[0], next[1] - last[1]];
+        if x * x + z * z > 2 {
             next = corner(true, at);
         }
     }
@@ -427,7 +431,7 @@ impl OwnAreas {
         if self.free_sides == 0 {
             return Ok(());
         }
-        let Some(corners) = side_box(&self.areas) else {
+        let Some(corners) = self.side_box else {
             return Ok(());
         };
         let angle = (test.angle / EIGHTH).round_ties_even().rem_euclid(8.) * EIGHTH;
@@ -452,8 +456,9 @@ impl OwnAreas {
             for edge in side_edges(corners[from], corners[to]) {
                 match world.edge_wall(test.lot, edge, level) {
                     Ok(Crossing::Clear) => {}
-                    Ok(Crossing::Blocked(id)) => {
-                        verdict.fail(None, "whole_wall", || about(&format!("segment={id}")));
+                    Ok(Crossing::Blocked(id, code)) => {
+                        let code = code.map(|code| (code, 0));
+                        verdict.fail(code, "whole_wall", || about(&format!("segment={id}")));
                         return Ok(());
                     }
                     Ok(Crossing::Unread(id)) => {
@@ -587,8 +592,9 @@ impl OwnAreas {
         let hit = area.intersection;
         match world.area_wall(test.lot, shape, at) {
             Ok(Crossing::Clear) => {}
-            Ok(Crossing::Blocked(edge)) => {
-                verdict.fail(None, "area_wall", || detail(&format!("segment={edge}")))
+            Ok(Crossing::Blocked(edge, code)) => {
+                let code = code.map(|code| (code, 0));
+                verdict.fail(code, "area_wall", || detail(&format!("segment={edge}")))
             }
             Ok(Crossing::Unread(edge)) => {
                 verdict.unknown("area_wall", || detail(&format!("segment={edge} unread")))
@@ -1576,6 +1582,24 @@ mod tests {
         );
         assert_eq!(side_edges([0.3, 0.7], [0.7, 0.3]), [[[1, 0], [0, 1]]]);
         assert!(side_edges([0.5, 0.5], [0.505, 0.5]).is_empty());
+    }
+
+    /// Rounding can carry a corner over an edge, as at 3.0500002 of a side
+    /// from 1.05. No edge may be left out then.
+    #[test]
+    fn no_edge_of_a_long_side_is_left_out() {
+        for tenth in 0..400 {
+            for (low, length) in [(tenth as f32 * 0.1 + 0.05, 3.9), (tenth as f32 * 0.1, 4.7)] {
+                for ends in [[low, low + length], [low + length, low]] {
+                    let [from, to] = ends.map(|x| [x, 7.]);
+                    let edges = side_edges(from, to);
+                    for (n, [[a, _], [b, _]]) in edges.iter().enumerate() {
+                        assert_eq!((a - b).abs(), 1, "{from:?} {to:?} {edges:?}");
+                        assert!(n == 0 || edges[n - 1][0][0] == *b, "{edges:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -340,69 +340,90 @@ fn a_known_wall_or_fence_under_the_area_is_an_established_failure() {
     });
 }
 
-/// The front of a cookie maker takes no wall or fence along its tile.
-#[test]
-fn a_side_that_must_stay_free_takes_no_wall() {
-    const FRONT: u32 = 0x200;
-    // One segment along the front of tile (1, 1), from (1, 2) to (2, 2).
-    let graph = words(&[
-        1,
-        0,
-        7,
-        5,
-        0,
-        0,
-        0,
-        2,
-        1,
-        1_f32.to_bits(),
-        2_f32.to_bits(),
-        0,
-        2,
-        2_f32.to_bits(),
-        2_f32.to_bits(),
-        0,
-        1,
-        0,
-        1,
-        1,
-        1,
-        0,
-        2,
-        0,
-    ]);
-    let wall = Tgi {
-        type_id: oh_formats::catalog_wall::TYPE,
-        ..FENCE
+/// A wall product key.
+const WALL: Tgi = Tgi {
+    type_id: oh_formats::catalog_wall::TYPE,
+    ..FENCE
+};
+
+/// The lot with this product, of a wall with the flags, on its one segment
+/// and a jig that keeps the `sides` free. The segment runs from (2, 1) to
+/// (3, 2), or along the front of tile (1, 1), from (1, 2) to (2, 2).
+fn free_side_scene(product: Option<(Tgi, u32)>, sides: u32, straight: bool) -> Scene<'static> {
+    let mut scene = match product {
+        Some((key, _)) => walled(key),
+        None => Scene::default(),
     };
-    let unread = (0, Some("whole_wall".to_owned()));
-    let scene = |product: Option<(Tgi, u32)>, sides: u32| {
-        let mut scene = match product {
-            Some((key, _)) => walled(key),
-            None => Scene::default(),
-        };
-        if let Some((key, flags)) = product.filter(|(key, _)| *key == wall) {
-            let mut data = wall_product(1);
-            let at = data.len() - 24;
-            data[at..at + 4].copy_from_slice(&flags.to_le_bytes());
-            scene.replaced.push((key, data));
-        }
+    if let Some((WALL, flags)) = product {
+        let mut data = wall_product(1);
+        let at = data.len() - 24;
+        data[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+        scene.replaced.push((WALL, data));
+    }
+    if straight {
         let query = Tgi {
             type_id: types::LOT_WALL,
             group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
             instance: LOT,
         };
-        let catalog = catalog_definition(0x1a, &[0, 0, sides, 0x1c, 0, 0]);
-        scene
-            .replaced
-            .extend([(query, graph.clone()), (JIG_MODEL, catalog)]);
-        scene
-    };
-    let answers = |product, sides, spot: [f32; 3], half: f32| {
+        let [one, two] = [1_f32, 2.].map(f32::to_bits);
+        let graph = words(&[
+            1, 0, 7, 5, 0, 0, 0, 2, 1, one, two, 0, 2, two, two, 0, 1, 0, 1, 1, 1, 0, 2, 0,
+        ]);
+        scene.replaced.push((query, graph));
+    }
+    let catalog = catalog_definition(0x1a, &[0, 0, sides, 0x1c, 0, 0]);
+    scene.replaced.push((JIG_MODEL, catalog));
+    scene
+}
+
+/// The answer and the code of the error list for the object at this pose.
+#[allow(unsafe_code)]
+fn coded_answer(object: u64, point: [f32; 3], angle: f32) -> (i8, Option<Vec<u64>>) {
+    use crate::{native::safearray, saved_native_reader::placement_pqi};
+    use std::ptr::{addr_of_mut, null_mut};
+    let (sin, cos) = (angle * 0.5).sin_cos();
+    let rotation = [0., sin, 0., cos];
+    let (mut count, mut kinds) = (0_u32, null_mut::<std::ffi::c_void>());
+    let mut owners = null_mut::<std::ffi::c_void>();
+    // SAFETY: the arguments and the three outputs live through the call.
+    unsafe {
+        let outputs = placement_pqi::errors::Outputs::new(
+            1,
+            addr_of_mut!(count).cast(),
+            addr_of_mut!(kinds).cast(),
+            addr_of_mut!(owners).cast(),
+            false,
+        );
+        let answer = placement_pqi::diagnose_automation(
+            "World_TestObjectPlacementPQEI",
+            object,
+            0,
+            null_mut(),
+            point.as_ptr().cast(),
+            rotation.as_ptr().cast(),
+            outputs,
+        );
+        let codes = safearray::read::<u64>(kinds).flatten();
+        for descriptor in [kinds, owners] {
+            if !descriptor.is_null() {
+                safearray::destroy(descriptor);
+            }
+        }
+        (answer, codes)
+    }
+}
+
+/// The front of a cookie maker takes no wall or fence along its tile.
+#[test]
+fn a_side_that_must_stay_free_takes_no_wall() {
+    const FRONT: u32 = 0x200;
+    let unread = (0, Some("whole_wall".to_owned()));
+    let answers = |product, sides, spot: [f32; 3]| {
         let mut answer = None;
-        with_lot_scene(FRAME, false, &scene(product, sides), |_| {
+        with_lot_scene(FRAME, false, &free_side_scene(product, sides, true), |_| {
             let jig = jig(JIG_MODEL);
-            with_areas(jig, vec![area(7, half, 3)]);
+            with_areas(jig, vec![area(7, 0.4, 3)]);
             answer = Some(pose_answer(jig, 0, spot));
         });
         answer.unwrap()
@@ -411,21 +432,92 @@ fn a_side_that_must_stay_free_takes_no_wall() {
     // The rim of a platform has a product without the flag.
     for (product, with_front) in [
         (Some((FENCE, 0)), NO),
-        (Some((wall, 0x100)), NO),
-        (Some((wall, 0)), YES),
+        (Some((WALL, 0x100)), NO),
+        (Some((WALL, 0)), YES),
         (None, unread),
     ] {
-        assert_eq!(
-            answers(product, FRONT, behind, 0.4),
-            with_front,
-            "{product:?}"
-        );
-        assert_eq!(answers(product, 0, behind, 0.4), YES, "{product:?}");
+        assert_eq!(answers(product, FRONT, behind), with_front, "{product:?}");
+        assert_eq!(answers(product, 0, behind), YES, "{product:?}");
         // The other sides of that tile, and the wall at the back.
-        assert_eq!(answers(product, 0x1c0, behind, 0.4), YES, "{product:?}");
-        assert_eq!(answers(product, FRONT, before, 0.4), YES, "{product:?}");
+        assert_eq!(answers(product, 0x1c0, behind), YES, "{product:?}");
+        assert_eq!(answers(product, FRONT, before), YES, "{product:?}");
     }
-    assert_eq!(answers(Some((FENCE, 0)), 0x80, before, 0.4), NO);
+    assert_eq!(answers(Some((FENCE, 0)), 0x80, before), NO);
+}
+
+/// Each side turns with the object, in steps of an eighth, and the error
+/// list names the wall.
+#[test]
+fn the_free_sides_turn_with_the_object() {
+    use std::f32::consts::FRAC_PI_4;
+    const SIDES: [u32; 4] = [0x200, 0x40, 0x80, 0x100];
+    // The side of this tile at the larger Z, then the two sides that the
+    // turned box has along the diagonal of the default wall.
+    let quarters = (0..4).map(|n| (true, [1.5, 5., 1.5], 2 * n, SIDES[n]));
+    let eighths = (0..4).flat_map(|n| {
+        let next = SIDES[(n + 1) % 4];
+        [
+            (false, [2.677, 5., 1.323], 2 * n + 1, next),
+            (false, [2.323, 5., 1.677], 2 * n + 1, SIDES[(n + 3) % 4]),
+        ]
+    });
+    for (straight, spot, eighth, blocked) in quarters.chain(eighths) {
+        for side in SIDES {
+            let scene = free_side_scene(Some((FENCE, 0)), side, straight);
+            with_lot_scene(FRAME, false, &scene, |_| {
+                let jig = jig(JIG_MODEL);
+                with_areas(jig, vec![area(7, 0.2, 3)]);
+                // The angle of the box is the nearest eighth.
+                for lean in [-0.1, 0., 0.1] {
+                    let answer = coded_answer(jig, spot, eighth as f32 * FRAC_PI_4 + lean);
+                    let expected = if side == blocked {
+                        (0, Some(vec![0x46]))
+                    } else {
+                        (1, None)
+                    };
+                    assert_eq!(answer, expected, "{side:#x} {eighth} {lean} {spot:?}");
+                }
+            });
+        }
+    }
+}
+
+/// An outline that a script set is an area of its own, but it does not move
+/// the sides of the object.
+#[test]
+fn a_contour_from_a_script_does_not_widen_the_free_sides() {
+    let spot = [1.5, 5., 1.2];
+    let mut scene = free_side_scene(Some((FENCE, 0)), 0x200, true);
+    // Moving an object reads one more room grid.
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 4 * 2]);
+    let key = oh_formats::lot::rooms::definition_key(LOT, 1);
+    scene.replaced.push((key, rooms));
+    for (half, answer) in [(0.2, YES), (0.5, NO)] {
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(JIG_MODEL);
+            with_areas(jig, vec![area(7, half, 3)]);
+            crate::saved_native_reader::set_object_position(jig, spot);
+            assert!(script_contour(jig, spot, 0.5, true));
+            assert_eq!(pose_answer(jig, 0, spot), answer, "{half}");
+        });
+    }
+}
+
+/// The error list tells a wall from a fence and a fence of the second kind.
+#[test]
+fn a_wall_under_the_area_has_the_code_of_its_kind() {
+    const ON_WALL: [f32; 3] = [2.5, 5., 1.5];
+    for (key, kind, code) in [(WALL, 0, 0x46), (WALL, 1, 0x47), (FENCE, 0, 0x47)] {
+        let mut scene = walled(key);
+        if key == WALL {
+            scene.replaced.push((key, wall_product(kind)));
+        }
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let answer = coded_answer(jig(FREE_MODEL), ON_WALL, 0.);
+            assert_eq!(answer, (0, Some(vec![code])), "{key:?} {kind}");
+        });
+    }
 }
 
 #[test]

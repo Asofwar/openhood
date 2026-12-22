@@ -2,7 +2,9 @@
 
 use super::{
     answered,
-    areas::{idle_in_slot, sectors, surface_passes, OwnArea, OwnAreas, FREE_SIDES, GROUND},
+    areas::{
+        idle_in_slot, sectors, side_box, surface_passes, OwnArea, OwnAreas, FREE_SIDES, GROUND,
+    },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
 };
@@ -156,6 +158,7 @@ impl PlacementSubject {
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
         let mut areas = placement_areas(reader, subject)?;
+        let side_box = side_box(&areas);
         areas.extend(contour_area(reader, owner)?);
         if areas.is_empty() {
             ordinary_subject(subject, level)?;
@@ -189,6 +192,7 @@ impl PlacementSubject {
                 on_roof: on_roof(subject.location),
                 off_platforms,
                 free_sides: catalog.wall_placement & FREE_SIDES,
+                side_box,
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
                 roofs: Default::default(),
