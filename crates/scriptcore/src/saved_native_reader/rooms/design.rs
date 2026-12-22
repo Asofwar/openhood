@@ -138,7 +138,12 @@ pub(crate) fn locate(kind: u32, position: [f32; 3], flood: bool, paint: bool) ->
     }
     let xz = [point.x, point.z];
     let lot = Lot::read(&package, id).ok()?;
-    let level = view.nearest_level(point, false).ok()?;
+    // Flights and railings belong to the storey under the point.
+    let level = match kind {
+        STAIRS | RAILING => view.floor_level(point),
+        _ => view.nearest_level(point, false),
+    }
+    .ok()?;
     let part = Part::at(xz, level);
     let layer = view.layer(level)?;
     match kind {

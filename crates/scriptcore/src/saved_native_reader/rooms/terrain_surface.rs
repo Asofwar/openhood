@@ -10,7 +10,7 @@ use super::{features, finishes::Palette, surface, Lot, Reader, READERS};
 use crate::{
     rain_puddles::Part,
     route_search::{height::terrain::surface::brush_surface, radial::RadialWorld},
-    saved_native_reader::{lot_queries::with_world, record_unimplemented},
+    saved_native_reader::{lot_queries::with_world, record_unimplemented, sound_objects},
 };
 
 mod paint;
@@ -80,7 +80,7 @@ impl Filter {
                     return Ok(None);
                 };
                 let p = lot.local(position);
-                let level = lot.nearest_level(p, false)?;
+                let level = lot.floor_level(p)?;
                 if !carpet && lot.wet_floor(p, level)? {
                     return Ok(Some(Hit::Material(37)));
                 }
@@ -209,6 +209,68 @@ pub(super) fn resolve(
     Ok(index)
 }
 
+/// The material index off lots, or on one at the ground level.
+pub(in crate::saved_native_reader) fn ground(
+    reader: &mut Reader,
+    package: &Package,
+    point: [f32; 2],
+) -> Result<u32> {
+    resolve(reader, package, point, 0, Layers::Ground)
+}
+
+/// The material index of a part of a lot under finish and paint. Unlike
+/// [`ground`], it does not go on to the material map of the world.
+pub(in crate::saved_native_reader) fn lot_ground(
+    reader: &mut Reader,
+    package: &Package,
+    id: u64,
+    part: Part,
+) -> Result<u32> {
+    lot_surface(reader, package, id, part, Layers::Ground)
+}
+
+/// The material name of a sector with this finish, empty if its product has
+/// none or is unknown. `None` for a sector without a product.
+pub(in crate::saved_native_reader) fn finish_name(
+    reader: &mut Reader,
+    package: &Package,
+    id: u64,
+    part: Part,
+    layer: Option<u32>,
+    finish: u16,
+) -> Result<Option<String>> {
+    let sector = part.sector.trailing_zeros() as usize;
+    let swapped =
+        layer.and_then(|layer| crate::design::swap::floor_finish(id, layer, part.tile, sector));
+    if let Some((product, pattern)) = swapped {
+        if product.type_id == 0 {
+            return Ok(None);
+        }
+        if let Some(name) = pattern.and_then(sound_objects::pattern) {
+            return Ok(Some(name));
+        }
+        let entry = super::finishes::catalog(&Lot::read(package, id)?, product)?;
+        return Ok(Some(entry.map(|p| p.material).unwrap_or_default()));
+    }
+    if finish == 0 {
+        return Ok(None);
+    }
+    let palettes = &mut reader.terrain_surfaces.palettes;
+    let palette = palettes.entry(id).or_default();
+    palette.step_material(package, id, finish)
+}
+
+/// A puddle somebody has left on the tile.
+pub(in crate::saved_native_reader) fn has_puddle(
+    reader: &mut Reader,
+    package: &Package,
+    id: u64,
+    part: Part,
+) -> Result<bool> {
+    let [x, z] = part.tile;
+    Ok(features::mounted(reader, package, id)?.has([x, z, part.level], 1, u16::MAX))
+}
+
 fn lot_surface(
     reader: &mut Reader,
     package: &Package,
@@ -216,10 +278,7 @@ fn lot_surface(
     part: Part,
     layers: Layers,
 ) -> Result<u32> {
-    let [x, z] = part.tile;
-    if layers != Layers::Finish
-        && features::mounted(reader, package, id)?.has([x, z, part.level], 1, u16::MAX)
-    {
+    if layers != Layers::Finish && has_puddle(reader, package, id, part)? {
         return Ok(PUDDLE);
     }
     if matches!(layers, Layers::Finish | Layers::All) {

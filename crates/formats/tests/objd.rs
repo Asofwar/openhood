@@ -936,6 +936,23 @@ fn sound_fields_follow_the_mask_and_stay_out_of_the_key_table() {
 }
 
 #[test]
+fn a_build_category_or_a_secondary_flag_marks_a_rug() {
+    for (build_categories, secondary_flags, expected) in [
+        (0, 0, false),
+        (1 << 12, 0, true),
+        (0, 1 << 6, true),
+        (!(1 << 12), !(1 << 6), false),
+    ] {
+        let routing = objd::Routing {
+            build_categories,
+            secondary_flags,
+            ..objd::Routing::default()
+        };
+        assert_eq!(routing.covers_floor(), expected, "{routing:?}");
+    }
+}
+
+#[test]
 fn effect_id_terminates_the_query_but_not_the_counted_record() {
     let mut body = 0u32.to_le_bytes().to_vec();
     placed_catalog_fields(&mut body, 0x21, 0, 1);

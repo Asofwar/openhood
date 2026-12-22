@@ -160,4 +160,4 @@ fn terrain_name(bytes: &[u8], index: u32) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
