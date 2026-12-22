@@ -128,14 +128,14 @@ fn a_lot_turned_residential_gets_a_mailbox_and_a_trash_can() -> Result<()> {
         }
     }
     println!("{answers:?}");
-    // A Sim beside the place and a low upper floor over it are not decided
-    // yet: the search names them and does not guess.
+    // A Sim beside the place is not decided yet: the search names it and
+    // does not guess. A low upper floor over the place has an answer.
     let total = |end: &str| -> usize {
         let of = |(name, count): (&String, &usize)| name.ends_with(end).then_some(*count);
         answers.iter().filter_map(of).sum()
     };
     let counts = ["placed", "area_sim", "area_clearance"].map(total);
-    assert_eq!(counts, [163, 4, 1]);
+    assert_eq!(counts, [164, 4, 0]);
     assert_eq!(lots.len(), 84);
     Ok(())
 }

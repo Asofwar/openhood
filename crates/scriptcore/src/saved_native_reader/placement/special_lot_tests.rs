@@ -2,7 +2,10 @@
 //! its own placement areas.
 
 use super::*;
-use crate::saved_native_reader::{placement::REFUSED, special_lot::find_location};
+use crate::{
+    route_search::height::foundation::TEST_KINDS,
+    saved_native_reader::{placement::REFUSED, special_lot::find_location},
+};
 
 const ENTRY: &str = "World_FindGoodLocationForSpecialLotObject";
 
@@ -22,6 +25,8 @@ fn search(object: u64) -> (Option<[f32; 3]>, Option<String>, usize) {
 
 /// A box of 0.8 m created out of the world, on a lot without stairs.
 fn created_box() -> u64 {
+    // The lot's one foundation needs a kind when no game is installed.
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
     let object = jig_request();
     flat_jig(object);
     human_sims();
