@@ -486,7 +486,7 @@ fn show_object(reader: &mut Reader, object: u64, shown: bool) {
     }
     let is_sim = components.is_some_and(SavedComponents::is_sim);
     if reader.world.set_object_visible(object, shown) {
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(object);
     }
     if is_sim && !shown {
         super::scene_media::detach_in(reader, object, false);

@@ -89,7 +89,7 @@ pub(super) fn reindex_moved(
 /// where it is, unless the vehicle has `joined` another manager.
 #[cfg(native_stubs)]
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     let left = !joined && is_loose_vehicle(reader, guid);
     if builds_shape(reader, guid) {
         if !left {
@@ -324,6 +324,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 shape_pose: Some(&mut *poses),
                 created: reader.dynamic.contains_key(&guid),
                 revision: &mut reader.query_revision,
+                changes: &mut reader.query_changes,
                 exterior: None,
                 copies: &[],
             };
