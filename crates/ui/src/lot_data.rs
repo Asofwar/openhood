@@ -1,4 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Mutex, PoisonError,
+};
 
 use anyhow::Result;
 use oh_dbpf::Tgi;
@@ -140,6 +144,43 @@ pub fn prepare_terrain_with_holes<'a>(
 
 type TextureErrors = BTreeMap<u32, String>;
 
+/// Prepares each used material's texture once on `threads` scoped threads,
+/// for [`load_lot_images`] to take. Empty after `stop`.
+fn prepare_lot_textures(
+    materials: &[MaterialSpec],
+    used: &BTreeSet<u32>,
+    threads: usize,
+    stop: &AtomicBool,
+    prepare: impl Fn(Tgi) -> Result<PreparedTexture> + Sync,
+) -> BTreeMap<Tgi, Result<PreparedTexture>> {
+    let keys: BTreeSet<_> = materials
+        .iter()
+        .filter(|material| used.contains(&material.id))
+        .filter_map(|material| Some(material.texture?.0))
+        .collect();
+    let keys: Vec<_> = keys.into_iter().collect();
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(BTreeMap::new());
+    let work = || {
+        while !stop.load(Ordering::Relaxed) {
+            let Some(&key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            let texture = prepare(key);
+            done.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, texture);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(keys.len()) {
+            scope.spawn(work);
+        }
+        work();
+    });
+    done.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn load_lot_images(
     materials: &[MaterialSpec],
     used: &BTreeSet<u32>,
@@ -169,4 +210,69 @@ fn load_lot_images(
         );
     }
     (images, texture_errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_world::lot::AssetKey;
+
+    fn material(id: u32, texture: Option<u64>) -> MaterialSpec {
+        MaterialSpec {
+            id,
+            color: [1, 2, 3, 4],
+            texture: texture.map(|instance| AssetKey(key(instance))),
+        }
+    }
+
+    fn key(instance: u64) -> Tgi {
+        Tgi {
+            type_id: 1,
+            group: 0,
+            instance,
+        }
+    }
+
+    #[test]
+    fn each_used_texture_is_prepared_once_whatever_the_threads() {
+        let mut materials: Vec<_> = (0..40).map(|id| material(id, Some(id.into()))).collect();
+        materials.push(material(40, Some(7)));
+        materials.push(material(41, None));
+        let used = (3..42).collect();
+        for threads in [0, 1, 4, 64] {
+            let calls = AtomicUsize::new(0);
+            let stop = AtomicBool::new(false);
+            let textures = prepare_lot_textures(&materials, &used, threads, &stop, |key| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                anyhow::ensure!(key.instance != 5, "broken texture");
+                Ok(PreparedTexture {
+                    size: [1, 1],
+                    row_pitch: 4,
+                    layout: PixelLayout::Rgba8,
+                    data: vec![key.instance as u8; 4],
+                })
+            });
+            assert_eq!(calls.into_inner(), 37, "{threads} threads");
+            assert!(textures.keys().copied().eq((3..40).map(key)));
+            for (key, texture) in textures {
+                match texture {
+                    Ok(texture) => assert_eq!(texture.data, [key.instance as u8; 4]),
+                    Err(error) => {
+                        assert_eq!((key.instance, &*error.to_string()), (5, "broken texture"))
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lot_no_longer_wanted_prepares_no_further_textures() {
+        let materials: Vec<_> = (0..40).map(|id| material(id, Some(id.into()))).collect();
+        let stop = AtomicBool::new(false);
+        let textures = prepare_lot_textures(&materials, &(0..40).collect(), 1, &stop, |key| {
+            stop.store(key.instance == 2, Ordering::Relaxed);
+            anyhow::bail!("unused")
+        });
+        assert_eq!(textures.len(), 3);
+    }
 }
