@@ -123,7 +123,10 @@ fn a_lot_that_cannot_be_built_does_not_stop_the_others() {
             .unwrap()
             .unwrap();
         let rooms = lot::rooms::definition_key(broken.0, 2);
-        crate::save_resource_scope::replace_grids(&package, [(rooms, vec![0; 4])]).unwrap();
+        let mut entries = package.entries().iter();
+        let entry = entries.find(|entry| entry.tgi == rooms).unwrap();
+        let blank = vec![0; package.read(entry).unwrap().len()];
+        crate::save_resource_scope::replace_grids(&package, [(rooms, blank)]).unwrap();
 
         let edited = rebuild_after(&[broken.1]);
         assert_eq!(edited.refused, [broken.0]);

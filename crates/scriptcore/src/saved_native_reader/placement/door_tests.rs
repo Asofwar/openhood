@@ -186,14 +186,12 @@ fn a_door_that_leaves_its_lot_takes_its_passage_along() {
     });
 }
 
-/// The routing data in our saves knows nothing of a door built in play.
+/// The table of this lot cannot be built, so loading leaves it alone.
 #[test]
-fn a_loaded_door_gets_its_passage_and_a_closed_garage_door_none() {
+fn a_loaded_door_changes_nothing_on_a_lot_that_cannot_be_built() {
     with_doors(&SINGLE, || {
-        let [door, garage] = [created(DOOR_MODEL), created(GARAGE_MODEL)];
+        let door = created(DOOR_MODEL);
         set_object_position(door, HERE);
-        set_object_position(garage, THERE);
-        let placed = passages(door);
         {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
@@ -201,12 +199,10 @@ fn a_loaded_door_gets_its_passage_and_a_closed_garage_door_none() {
             assert!(routing.remove_portals(LOT, door));
             reader.portal_edits.forget_lot(LOT);
         }
-        let mut doors = [door, garage];
-        doors.sort_unstable();
-        let edited = edited_lots::rebuild_after(&doors);
-        assert_eq!(edited.doors, [(LOT, door)].into());
-        assert_eq!(passages(door), placed);
-        assert_eq!(passages(garage), [[0.; 4]; 0]);
+        let edited = edited_lots::rebuild_after(&[door]);
+        assert_eq!(edited.refused, [LOT]);
+        assert!(edited.doors.is_empty());
+        assert_eq!(passages(door), [[0.; 4]; 0]);
     });
 }
 

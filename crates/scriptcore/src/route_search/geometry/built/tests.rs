@@ -108,8 +108,9 @@ fn floors_and_walls_made_anew_close_the_same_cells() {
         "ANEW closed_open_dear={cells:?} copies={copies} wrong={wrong} worst={worst:X?} {other:?}"
     );
     assert!(copies > 0);
-    // Posts where three walls meet, which the original has here and there.
-    assert!(wrong < cells[2] / 100, "{wrong} of {cells:?}");
+    // Posts where three walls meet, which the original has here and there. The
+    // lot with the most of them has some hundred thousand cells.
+    assert!(worst.0 <= 500, "{worst:X?}");
 }
 
 /// The entries of a level that have cells.
