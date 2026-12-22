@@ -141,43 +141,6 @@ pub(super) fn resolve_bounds<E: Copy, K: PartialEq, R: AsRef<[u8]>, X>(
     oh_formats::objd::parse_vpxy_bounds(bytes.as_ref()).map_err(|_| BoundsFailure::Parse)
 }
 
-/// How far a child's record may lag its composed pose per link: a body moves
-/// only past the reinsert tolerance of 0.01 on some axis.
-pub(super) const LINK_LAG: f32 = 0.02;
-/// How far an animation may shift a rig's root from its rest place, as when
-/// a Sim sits or lies down. Added to a bone's reach in case the bone slot's
-/// matrix comes from the current frame rather than the rest pose.
-pub(super) const ROOT_SHIFT: f32 = 2.0;
-
-/// Upper bound of how far the bone with `hash` stands from its rig's root:
-/// the lengths of the rest translations along its chain, each scaled by the
-/// largest stretch of the bones above it. Rotations keep lengths, so any
-/// pose that only turns the chain's bones stays within it. `None` for a
-/// missing bone, a broken chain or a non-finite value.
-pub(super) fn chain_reach(bones: &[oh_formats::rig::Bone<'_>], hash: u32) -> Option<f32> {
-    let stretch = |bone: &oh_formats::rig::Bone<'_>| {
-        let diagonal = bone.scale.iter().fold(1f32, |most, v| most.max(v.abs()));
-        let shear = bone.scale_shear.map_or(0., |rows| {
-            rows.iter().flatten().map(|v| v * v).sum::<f32>().sqrt()
-        });
-        diagonal.max(shear)
-    };
-    let mut index = bones.iter().position(|bone| bone.hash == hash)?;
-    let mut reach = 0f32;
-    for _ in 0..bones.len() {
-        let bone = &bones[index];
-        let length = bone.translation.iter().map(|v| v * v).sum::<f32>().sqrt();
-        // The translation moves in the frame of the bones above it.
-        reach += length;
-        let Some(parent) = bone.parent else {
-            return reach.is_finite().then_some(reach);
-        };
-        index = parent;
-        reach *= stretch(bones.get(index)?);
-    }
-    None
-}
-
 #[cfg(native_stubs)]
 pub(super) mod bridge {
     use super::super::line_of_sight::IndexItem;
@@ -189,7 +152,7 @@ pub(super) mod bridge {
     use super::*;
     use crate::route_plan::Unsupported;
     use oh_dbpf::Tgi;
-    use oh_world::native_objects::{NativeObjectState, NativeParent};
+    use oh_world::native_objects::NativeObjectState;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
@@ -206,16 +169,12 @@ pub(super) mod bridge {
         })
     }
 
-    /// Static slot chains compose the parent, slot and child as rigid
-    /// transforms. The fallback basis lacks the original rounding.
+    /// The body composes the static frame of every link up to the root, so
+    /// an animated joint never moves it. The fallback basis lacks the
+    /// original rounding.
     fn query_state(reader: &Reader, guid: u64) -> Option<(BodyState, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        let attached_body = || {
-            follows_static_frames(reader, guid)
-                .then(|| reader.world.body_insertion(guid))
-                .flatten()
-        };
-        if let Some(transform) = reader.world.spatial_transform(guid).or_else(attached_body) {
+        if let Some(transform) = reader.world.body_insertion(guid) {
             let state = BodyState {
                 position: transform.position,
                 rotation: transform.rotation,
@@ -225,33 +184,6 @@ pub(super) mod bridge {
             return Some((state, true));
         }
         state(reader, guid).map(|state| (state, false))
-    }
-
-    /// Whether every link from the object to its root has a known static
-    /// frame. A bone's frame is not established, nor is that of an animated
-    /// slot attached without its static frame.
-    fn follows_static_frames(reader: &Reader, guid: u64) -> bool {
-        let world = &reader.world;
-        let mut child = guid;
-        for _ in 0..world.len() {
-            let Some(object) = world.handle_for_guid(child).and_then(|h| world.get(h)) else {
-                return false;
-            };
-            let Some(parent) = object.transform.and_then(|t| t.parent) else {
-                return true;
-            };
-            if !static_link(reader, child, parent) {
-                return false;
-            }
-            child = parent.guid;
-        }
-        false
-    }
-
-    /// Whether the body of `child` composes a known static frame of `parent`.
-    fn static_link(reader: &Reader, child: u64, parent: NativeParent) -> bool {
-        parent.flags[1] == 0
-            && (reader.world.has_record_frame(child) || !reader.slot_joints.contains_key(&child))
     }
 
     /// The index record of a Sim's body and whether its centre is exact.
@@ -271,9 +203,8 @@ pub(super) mod bridge {
         Near(IndexItem, [f32; 3], f32),
     }
 
-    /// The body a held Sim keeps in the index: its own, posed by the static
-    /// frame of its slot over the holder's Transform. Below an animated link
-    /// only the reach of that link is known.
+    /// The body a held Sim keeps in the index: its own, at the pose of its
+    /// Transform.
     pub(crate) fn sim_stand(
         reader: &Reader,
         guid: u64,
@@ -281,63 +212,14 @@ pub(super) mod bridge {
     ) -> Option<SimStand> {
         let world = &reader.world;
         let (item, exact) = sim_record(reader, guid, shape)?;
-        let animated = animated_chain(reader, guid)?;
-        if !animated && exact {
-            let shown = || {
-                let object = world.get(world.handle_for_guid(guid)?)?;
-                world
-                    .saved_world_transform(guid)
-                    .or_else(|| object.world_transform())
-            };
-            let own = world.has_record_frame(guid);
-            let pose = (!own).then(shown).flatten();
-            let pose = pose.or_else(|| world.body_insertion(guid))?;
+        if exact {
+            let pose = world.current_rigid_transform(guid)?;
             return Some(SimStand::At(item, pose.position));
         }
-        if !animated && loaded_chain(reader, guid) == Ok(LoadedChain::Linked) {
-            // A slot without a joint shows the child at its static frame.
-            if let Some(pose) = world.body_insertion(guid) {
-                let object = world.get(world.handle_for_guid(guid)?)?;
-                let state = BodyState {
-                    position: pose.position,
-                    rotation: pose.rotation,
-                    shown: object.spatial.query_visible,
-                    visible_for_los: world.visible_for_los(guid),
-                };
-                let item = body(sim_source(shape), state)?;
-                return Some(SimStand::At(item, pose.position));
-            }
-        }
-        let reach = if animated {
-            joint_reach(reader, guid, item.center, 0.)?
-        } else {
-            unshaped_reach(reader, guid)
-        };
-        match reach {
+        match unshaped_reach(reader, guid) {
             UnshapedReach::Point(point, extra) => Some(SimStand::Near(item, point, extra)),
             _ => None,
         }
-    }
-
-    /// Whether the pose OpenHood keeps for an object can differ from its
-    /// record because of an animated link: its own link to a bone, or a link
-    /// to a bone or a joint above it. `None` for a broken chain.
-    fn animated_chain(reader: &Reader, guid: u64) -> Option<bool> {
-        let world = &reader.world;
-        let mut current = guid;
-        for depth in 0..world.len() {
-            let object = world.get(world.handle_for_guid(current)?)?;
-            let Some(parent) = object.transform.and_then(|t| t.parent) else {
-                return Some(false);
-            };
-            let joint =
-                || world.has_record_frame(current) || reader.slot_joints.contains_key(&current);
-            if parent.flags[1] != 0 || (depth > 0 && joint()) {
-                return Some(true);
-            }
-            current = parent.guid;
-        }
-        None
     }
 
     fn sim_source(shape: SavedSpatialShape) -> BodySource {
@@ -491,24 +373,6 @@ pub(super) mod bridge {
         let Some(state) = state else {
             return UnshapedReach::Unknown;
         };
-        let reach = visible_reach(reader, guid, object, state);
-        match (chain, reach) {
-            (Err(ChainGap::Joint { .. }), UnshapedReach::Point(centre, extra)) => {
-                joint_reach(reader, guid, centre, extra).unwrap_or(UnshapedReach::Unknown)
-            }
-            _ => reach,
-        }
-    }
-
-    /// The reach of an object's body at the pose `state`.
-    fn visible_reach(
-        reader: &Reader,
-        guid: u64,
-        object: &NativeObjectState,
-        state: BodyState,
-    ) -> UnshapedReach {
-        let sim = object.spatial.sim || reader.spatial_shapes.contains_key(&guid);
-        let spatial = &object.spatial;
         if sim {
             let shape = super::super::sim_shape(reader, guid);
             if let Some(item) = shape.and_then(|shape| body(sim_source(shape), state)) {
@@ -530,105 +394,6 @@ pub(super) mod bridge {
         match body(source, state) {
             Some(item) => UnshapedReach::Point(item.center, 0.0),
             None => UnshapedReach::Absent,
-        }
-    }
-
-    /// Widens the reach of a body whose chain crosses a joint link OpenHood
-    /// cannot place. Above each such link the chain is walked to the first
-    /// object whose record is known. Every link adds how far a child's
-    /// record can stand from its parent's: a static frame keeps the shown
-    /// distance, a slot's own static frame and a bone add the frame's reach
-    /// and the local offset. `centre` and `extra` are measured at the shown
-    /// pose; the box centre keeps its offset from the object's origin.
-    fn joint_reach(
-        reader: &Reader,
-        guid: u64,
-        centre: [f32; 3],
-        extra: f32,
-    ) -> Option<UnshapedReach> {
-        let world = &reader.world;
-        let mut reach = extra + distance(centre, state(reader, guid)?.position);
-        let mut current = guid;
-        for _ in 0..world.len() {
-            match loaded_chain(reader, current) {
-                Ok(LoadedChain::Linked) if animated_chain(reader, current)? => {}
-                Ok(LoadedChain::Linked) => {
-                    let (anchor, _) = query_state(reader, current)?;
-                    return Some(UnshapedReach::Point(anchor.position, reach));
-                }
-                Ok(LoadedChain::Unlinked) => {
-                    let object = world.get(world.handle_for_guid(current)?)?;
-                    let anchor = unlinked_state(reader, object)?;
-                    return Some(UnshapedReach::Point(anchor.position, reach));
-                }
-                Err(ChainGap::Joint { .. }) => {}
-                _ => return None,
-            }
-            let (parent, hop) = link_reach(reader, current)?;
-            reach += hop;
-            current = parent;
-        }
-        None
-    }
-
-    /// The parent of `guid` and how far `guid`'s record can stand from the
-    /// parent's record.
-    fn link_reach(reader: &Reader, guid: u64) -> Option<(u64, f32)> {
-        let world = &reader.world;
-        let local = world.get(world.handle_for_guid(guid)?)?.transform?;
-        let parent = local.parent?;
-        let offset = length(local.position);
-        let frame = if let Some(record) = world.record_frame(guid) {
-            length([record[0][3], record[1][3], record[2][3]])
-        } else if reader.slot_joints.contains_key(&guid) && parent.flags[1] == 0 {
-            // An animated slot without a static frame of its own.
-            return None;
-        } else if parent.flags[1] != 0 {
-            // The bone's frame comes from the parent's rig once; see Queries.md.
-            let &(rig, _) = reader.animation_rigs.get(&parent.guid)?;
-            bone_reach(rig, parent.slot_hash)? + ROOT_SHIFT
-        } else {
-            let shown = distance(
-                state(reader, guid)?.position,
-                state(reader, parent.guid)?.position,
-            );
-            return Some((parent.guid, shown + LINK_LAG));
-        };
-        Some((parent.guid, frame + offset + LINK_LAG))
-    }
-
-    fn length(v: [f32; 3]) -> f32 {
-        v.iter().map(|x| x * x).sum::<f32>().sqrt()
-    }
-
-    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-        length(std::array::from_fn(|axis| a[axis] - b[axis]))
-    }
-
-    type BoneReaches = Mutex<HashMap<(Tgi, u32), Option<f32>>>;
-
-    fn bone_reaches() -> &'static BoneReaches {
-        static CACHE: OnceLock<BoneReaches> = OnceLock::new();
-        CACHE.get_or_init(Default::default)
-    }
-
-    /// [`chain_reach`] of a bone in the rig `rig`. A failed read is not
-    /// cached, so a later query tries again.
-    fn bone_reach(rig: Tgi, bone: u32) -> Option<f32> {
-        if let Some(found) = bone_reaches().lock().ok()?.get(&(rig, bone)) {
-            return *found;
-        }
-        let data = crate::object_factory::saved_or_catalog(rig).ok()?;
-        let reach =
-            data.and_then(|data| chain_reach(&oh_formats::rig::parse(&data).ok()?.bones, bone));
-        bone_reaches().lock().ok()?.insert((rig, bone), reach);
-        reach
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed_bone_reach(rig: Tgi, bone: u32, reach: f32) {
-        if let Ok(mut cache) = bone_reaches().lock() {
-            cache.insert((rig, bone), Some(reach));
         }
     }
 
@@ -687,18 +452,14 @@ pub(super) mod bridge {
     /// A link the object no longer holds as saved was made by a slot
     /// attachment after the load. The attachment re-inserts the child's
     /// record at its composed pose, and later Transform updates of the parent
-    /// move it along, whatever the groups of the two objects. Two cases stay
-    /// unknown. A saved link the load skipped leaves the child a root in the
-    /// original; when its pose changes while OpenHood still keeps that
-    /// parent, OpenHood cannot tell a setter from a new attachment. A slot
-    /// that follows an animated joint is attached through the slot's static
-    /// frame: the body stands at the parent's Transform times that frame
-    /// times the local pose, and animation alone never moves it. The parent's
-    /// Transform is composed the same way, so the rule holds at any depth. A
-    /// link made directly to a bone stays unknown across groups, also above
-    /// the object; [`unshaped_reach`] bounds it. The original
-    /// skips the attachment's Transform event in an internal Transform state
-    /// that is not analysed; OpenHood assumes it is not set.
+    /// move it along, whatever the groups of the two objects. A slot that
+    /// follows an animated joint, or a link made directly to a bone, holds
+    /// the body at a static frame: animation alone never moves it. The
+    /// parent's Transform is composed the same way, so the rule holds at any
+    /// depth. One case stays unknown. A saved link the load skipped leaves
+    /// the child a root in the original; when its pose changes while OpenHood
+    /// still keeps that parent, OpenHood cannot tell a setter from a new
+    /// attachment.
     fn loaded_chain(reader: &Reader, guid: u64) -> Result<LoadedChain, ChainGap> {
         let world = &reader.world;
         let find = |guid| {
@@ -733,15 +494,6 @@ pub(super) mod bridge {
                         parent: parent.guid,
                     });
                 }
-                None if holder.group == child.group => {}
-                None if !static_link(reader, child.guid, parent) => {
-                    return Err(ChainGap::Joint {
-                        child: child.guid,
-                        parent: parent.guid,
-                        group: child.group,
-                        holder_group: holder.group,
-                    });
-                }
                 None => {}
             }
             child = holder;
@@ -770,14 +522,6 @@ pub(super) mod bridge {
         /// A child whose saved link the load skipped changed its pose while
         /// OpenHood keeps the parent.
         Skipped { child: u64, parent: u64 },
-        /// A runtime link across groups to a bone, or to an animated joint
-        /// without its static frame, at the object or above it.
-        Joint {
-            child: u64,
-            parent: u64,
-            group: u64,
-            holder_group: u64,
-        },
     }
 
     impl std::fmt::Display for ChainGap {
@@ -787,15 +531,6 @@ pub(super) mod bridge {
                 Self::Unsaved(guid) => write!(f, "unsaved:{guid:016X}"),
                 Self::Cycle => f.write_str("cycle"),
                 Self::Skipped { child, parent } => write!(f, "skipped:{child:016X}->{parent:016X}"),
-                Self::Joint {
-                    child,
-                    parent,
-                    group,
-                    holder_group,
-                } => write!(
-                    f,
-                    "joint:{child:016X}@{group:016X}->{parent:016X}@{holder_group:016X}"
-                ),
             }
         }
     }
@@ -874,45 +609,17 @@ pub(super) mod bridge {
     }
 }
 
+#[cfg(all(native_stubs, test))]
+pub(crate) use bridge::sight_answer;
 #[cfg(native_stubs)]
 pub(crate) use bridge::{
     can_see_object, chain_gap, model_box_record, sim_record, sim_stand, tree_record,
     unshaped_in_range, unshaped_reach, SimStand,
 };
-#[cfg(all(native_stubs, test))]
-pub(crate) use bridge::{seed_bone_reach, sight_answer};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_bone_reach_sums_its_chain_scaled_by_the_bones_above() {
-        let bone = |parent, hash, translation: [f32; 3], scale| oh_formats::rig::Bone {
-            name: "".into(),
-            parent,
-            opposite: None,
-            flags: 0,
-            hash,
-            translation,
-            rotation: [0., 0., 0., 1.],
-            scale,
-            scale_shear: None,
-            inverse_bind: None,
-        };
-        let bones = [
-            bone(None, 1, [0., 1., 0.], [2., 1., 1.]),
-            bone(Some(0), 2, [0., 0., 2.], [3., 3., 3.]),
-            bone(Some(1), 3, [0., 0., 0.], [1., 1., 1.]),
-        ];
-        assert_eq!(chain_reach(&bones, 1), Some(1.));
-        // The root's stretch of two doubles the child's two metres.
-        assert_eq!(chain_reach(&bones, 2), Some(5.));
-        assert_eq!(chain_reach(&bones, 3), Some(5.));
-        assert_eq!(chain_reach(&bones, 4), None);
-        let looped = [bone(Some(0), 1, [1., 0., 0.], [1., 1., 1.])];
-        assert_eq!(chain_reach(&looped, 1), None);
-    }
 
     /// Entries are (key, payload); reading returns the payload or fails.
     fn resolve(

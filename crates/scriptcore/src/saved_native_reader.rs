@@ -5890,7 +5890,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
             return Some(Some(if dynamic.has_transform {
                 reader
                     .world
-                    .world_pose(guid)
+                    .transform_pose(guid)
                     .map_or(DETACHED_POSITION, |pose| pose.position)
             } else {
                 [0.; 3]
@@ -5901,7 +5901,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
         if object.transform.is_none() {
             return Some(Some([0.0; 3]));
         }
-        Some(world.world_pose(guid).map(|pose| pose.position))
+        Some(world.transform_pose(guid).map(|pose| pose.position))
     })();
     match position {
         None => [0.0; 3],
@@ -5913,7 +5913,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     }
 }
 
-/// World pose of a saved or created object for the transform queries.
+/// Transform pose of a saved or created object for the transform queries.
 ///
 /// `Ok(None)` is an absent object or one without Transform, for which the
 /// original returns its defaults. `Err` is a pose OpenHood cannot resolve.
@@ -5927,13 +5927,24 @@ pub(crate) fn queried_pose(
     let Some(reader) = readers.active.as_ref() else {
         return Ok(None);
     };
-    queried_pose_in(reader, guid)
+    display_pose(reader, guid)
 }
 
+/// The shown pose, which follows animated joints, with the results of
+/// [`queried_pose`].
 #[cfg(native_stubs)]
 fn queried_pose_in(
     reader: &Reader,
     guid: u64,
+) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
+    pose_in(reader, guid, NativeObjects::world_pose)
+}
+
+#[cfg(native_stubs)]
+fn pose_in(
+    reader: &Reader,
+    guid: u64,
+    pose: impl Fn(&NativeObjects, u64) -> Option<oh_world::native_objects::NativeWorldPose>,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
     let world = &reader.world;
     let has_transform = match reader.dynamic.get(&guid) {
@@ -5949,18 +5960,19 @@ fn queried_pose_in(
     if !has_transform {
         return Ok(None);
     }
-    world.world_pose(guid).map(Some).ok_or(())
+    pose(world, guid).map(Some).ok_or(())
 }
 
 /// The mounted world has no live lot-to-houseboat bindings. Only such a
 /// binding can give a flagged Location an extra display frame. Neither the
 /// saved lot type nor the flag alone changes the resolved world pose.
+/// Like the plain query it reads the Transform, not an animated joint.
 #[cfg(native_stubs)]
 pub(crate) fn display_pose(
     reader: &Reader,
     guid: u64,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
-    queried_pose_in(reader, guid)
+    pose_in(reader, guid, NativeObjects::transform_pose)
 }
 
 /// Translation of the display transform, including the object's parent slot.
