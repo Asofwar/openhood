@@ -1265,6 +1265,18 @@ impl Placement {
     }
 }
 
+/// Why a created object has no place on the lot of its manager.
+#[cfg(native_stubs)]
+fn created_place_error(lot: u64, position: [f32; 3], location: NativeLocation) -> String {
+    use anyhow::Context;
+    let placed = crate::save_resource_scope::active_package().and_then(|package| {
+        let package = package.context("no active save")?;
+        crate::save_handles::object_location_on_lot(&package, lot, position, location)
+    });
+    let error = placed.err().map(|error| format!("{error:#}"));
+    format!("created lot={lot:016X} error={error:?}")
+}
+
 /// A manager accepted a created object at `position`: its Location takes the
 /// lot, floor and room there. Without a readable lot it stays unplaced.
 #[cfg(native_stubs)]
@@ -1286,7 +1298,8 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
     let group = object.group;
     let Some((location, Some(placed))) = location_at(location, manager, global, position, false)
     else {
-        super::record_unimplemented_in(reader, "OnObjectLotUpdate");
+        let check = created_place_error(manager, position, location);
+        super::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
         return;
     };
     if reader.world.set_placement(guid, group, location).is_some() {
