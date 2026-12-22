@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace OpenHood.Compat
 {
@@ -270,9 +271,18 @@ namespace OpenHood.Compat
             return copy;
         }
 
+        private static int notKept;
+
+        /// <summary>How many stacks no save of this process could keep.</summary>
+        internal static int NotKept
+        {
+            get { return Volatile.Read(ref notKept); }
+        }
+
         private static bool Refuse(ulong id, Snapshot snapshot, string reason)
         {
             var leaf = snapshot.Frames[snapshot.Frames.Length - 1].Method;
+            Interlocked.Increment(ref notKept);
             Console.Error.WriteLine("SAVED_TASK_NOT_KEPT object " + id.ToString("X16") + ", waits in "
                 + leaf.DeclaringType.FullName + "." + leaf.Name + ": " + reason);
             return false;
