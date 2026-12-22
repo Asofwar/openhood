@@ -39,7 +39,9 @@ fn around([x, z]: [f32; 2], radius: f32) -> ShapeGroup {
     edit::group(vec![contour.collect()])
 }
 
-/// Everything that decides how the tables of one lot are edited.
+/// Everything that decides how the tables of one lot are edited. Whatever
+/// else [`LotGeometry::update`] or [`LotGeometry::settle`] comes to depend on
+/// has to be added here, or the tables go stale without a word.
 #[cfg(native_stubs)]
 #[derive(Default, PartialEq)]
 struct LotEdits {
