@@ -266,10 +266,7 @@ pub(super) fn first_shapes(
     let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
         return Err("no_footprint");
     };
-    let levels = match state.shape_levels() {
-        (levels, false) => levels,
-        (_, true) => return Err("slot_areas"),
-    };
+    let levels = state.shape_levels();
     if levels.is_empty() {
         return Ok(Vec::new());
     }
@@ -716,7 +713,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         return;
     }
     // Only the first group of a saved shape can be rebuilt.
-    let second = |saved, level| state.shape_outlines(saved, level)[1].clone();
+    let second = |saved, level| state.shape_outlines(saved, level)[1..].to_vec();
     if state.opens_floor_beyond(&levels)
         || levels
             .iter()
@@ -730,7 +727,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
             let floors: Vec<_> = levels
                 .into_iter()
                 .map(|level| {
-                    let [first, _] = state.shape_outlines(false, level);
+                    let [first, ..] = state.shape_outlines(false, level);
                     FloorAreas {
                         level,
                         areas: world(&saved, state.floor_outlines(level)),

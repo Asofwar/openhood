@@ -474,9 +474,7 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
         let reach =
             after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
         let floors = level.zip(footprint).and_then(|(level, state)| {
-            let (offsets, false) = state.shape_levels() else {
-                return None;
-            };
+            let offsets = state.shape_levels();
             let on = |offset: &i8| level.checked_add(i32::from(*offset));
             Some([on(offsets.first()?)?, on(offsets.last()?)?])
         });

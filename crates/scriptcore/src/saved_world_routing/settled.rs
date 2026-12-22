@@ -52,8 +52,8 @@ pub(crate) const REFERENCE_PADDING: f32 = 0.123;
 /// code of the game built, have these values and no others.
 pub(crate) struct FirstShape {
     /// World XZ outlines of the enabled routing areas: those without flag
-    /// `0x8`, then those with it.
-    pub(crate) outlines: [Outline; 2],
+    /// `0x8`, those with it, and once more those of slots without it.
+    pub(crate) outlines: [Outline; 3],
     pub(crate) level_offset: i8,
     pub(crate) selector: i8,
     pub(crate) options: u8,
@@ -71,9 +71,7 @@ impl FirstShape {
             &[]
         };
         let padded = !references.is_empty();
-        let [first, second] = self.outlines;
-        // The third group holds the areas of the slots.
-        let groups = [first, second, Vec::new()].map(ShapeGroup::new);
+        let groups = self.outlines.map(ShapeGroup::new);
         let mut entries = Vec::new();
         for (id, kind) in [(1, 0), (2, 0x400)].into_iter().take(1 + references.len()) {
             for (part, group) in (0..).zip(&groups) {

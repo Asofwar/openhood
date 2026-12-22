@@ -69,12 +69,16 @@ fn vehicle(areas: Vec<Area>) -> u64 {
 }
 
 fn with_areas(object: u64, areas: Vec<Area>) -> u64 {
+    with_slot_areas(object, areas, vec![])
+}
+
+fn with_slot_areas(object: u64, areas: Vec<Area>, slots: Vec<Area>) -> u64 {
     let resource = Footprint {
         version: 6,
         areas,
-        slots: vec![],
+        slots,
     };
-    let mut state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
+    let mut state = FootprintState::created([None; 2], [Some(&resource); 2]).unwrap();
     state.registered = true;
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
@@ -292,6 +296,27 @@ fn an_object_over_several_floors_has_a_shape_on_each() {
             .collect::<Vec<_>>();
         entries.dedup();
         assert_eq!(entries, [(0, 1), (0, 2), (1, 3)]);
+    });
+}
+
+/// The original counts an open slot area among the others, and names it in a
+/// group of its own.
+#[test]
+fn an_open_slot_area_belongs_to_the_shape() {
+    with_floor(|_| {
+        let object = footprint_request(MOVABLE_MODEL, Some([None; 2])).object;
+        let slots = vec![area(6, 0), area(0xE, 0), area(3, 0)];
+        with_slot_areas(object, vec![area(6, 0)], slots);
+        set_object_position(object, HERE);
+        let counts = || {
+            let settled = settled(object).unwrap();
+            let groups = settled.shape().unwrap().groups.iter();
+            groups.map(|g| g.contours.len()).collect::<Vec<_>>()
+        };
+        // The slot areas of a new object have no flags before a reset.
+        assert_eq!(counts(), [1, 0, 0]);
+        footprints::reset(object);
+        assert_eq!(counts(), [2, 1, 1]);
     });
 }
 
