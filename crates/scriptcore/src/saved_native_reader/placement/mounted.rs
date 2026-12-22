@@ -93,7 +93,7 @@ fn additional_bodies(reader: &Reader, range: &RangeCache) -> HashMap<u64, RangeR
         }
         let id = object.guid;
         let effect = spatial.effect && !spatial.model && !spatial.sim;
-        if !effect && range.spatial.contains(&id) {
+        if !effect && range.spatial.contains_key(&id) {
             continue;
         }
         let Some(group) = manager_of_object(reader, id) else {

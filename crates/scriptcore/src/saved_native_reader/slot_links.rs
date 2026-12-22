@@ -189,7 +189,7 @@ fn after_detach(reader: &mut Reader, guid: u64) {
 fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>, blocked: bool) {
     // The new root can move the object even when it holds no entry of its own.
     reader.locations.moved(guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     #[cfg(native_stubs)]
     {
         reader.particle_scene.forget_attachment(guid);

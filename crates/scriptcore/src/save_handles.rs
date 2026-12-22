@@ -3889,6 +3889,16 @@ mod tests {
         Ok(())
     }
 
+    /// Times range queries after edits of the saved world. Each answer must
+    /// equal the one that evaluates every record afresh.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_range_queries_answer_as_the_reference_after_every_edit() -> Result<()> {
+        let _mount = mount_p01()?;
+        crate::saved_native_reader::query_speed::time_range_queries();
+        Ok(())
+    }
+
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
     fn mount_p01() -> Result<(StagedNativeWorld, impl Sized)> {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {

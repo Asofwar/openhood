@@ -131,6 +131,7 @@ fn stage_found(
     if let Some(shape) = shape {
         reader.spatial_shapes.insert(guid, shape);
     }
+    reader.touch(guid);
     Ok(())
 }
 

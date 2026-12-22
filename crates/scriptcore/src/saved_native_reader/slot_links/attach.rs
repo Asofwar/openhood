@@ -137,7 +137,7 @@ impl Joint {
             .update_slot_frame(child, self.parent, frame)
             .context("invalid animated slot frame")?
         {
-            reader.query_revision = reader.query_revision.wrapping_add(1);
+            reader.touch(child);
         }
         self.samples.clear();
         self.samples.extend_from_slice(samples);
@@ -303,7 +303,7 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
     }
     reader.look_bindings.get_mut().remove(&owner);
     reader.world.invalidate_resting_attachment_bones(owner);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(owner);
     for (child, local) in records {
         let result = if local.parent.is_some_and(|p| p.flags[1] != 0) {
             attach_bone_in(reader, child, local, false)
@@ -461,7 +461,7 @@ fn attach_joint(
     if status == SlotAttachment::Attached {
         attached(reader, child, link.guid, joint);
     } else if status == SlotAttachment::Unchanged {
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(child);
     }
     super::super::motion::register_again(reader, bases);
     Ok(status_code(status))
