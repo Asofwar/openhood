@@ -915,7 +915,11 @@ fn prepare_open_lot(
         );
         // The caps of low walls go with their walls, which only walls down lowers.
         for &id in &fences.low_parts {
-            hanging.insert_saved(id, Vec::new());
+            let part = objects::Behind {
+                low_wall: true,
+                ..Default::default()
+            };
+            hanging.insert_saved(id, part);
         }
         saved_openings = saved.with_fences(fences);
         geometry = saved_openings.apply(
@@ -1454,6 +1458,7 @@ fn prepare_open_lot(
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     objects.scale_stilts(&object_appearance.stilt_scale);
     objects.set_wall_objects(on_wall);
+    objects.set_saved_parents(object_appearance.parents.clone());
     objects.set_gates(geometry.gates.clone());
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
