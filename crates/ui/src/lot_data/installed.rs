@@ -589,6 +589,16 @@ fn read_walls(
     } else {
         None
     };
+    let rooms = Tgi {
+        type_id: types::LOT_WALL,
+        group: ROOM_WALL_GROUP,
+        instance: key.instance,
+    };
+    let side_rooms = if package.entries().iter().any(|entry| entry.tgi == rooms) {
+        wall_side_rooms(&lot::parse_walls(&resource(package, rooms)?)?, &graph)
+    } else {
+        BTreeMap::new()
+    };
     let mut base_elevation = None;
     for edge in &graph.edges {
         let [from, to] = edge.vertices.map(|id| &graph.vertices[&id]);
@@ -661,7 +671,10 @@ fn read_walls(
             material: 0,
             openings: Vec::new(),
         });
-        wall_labels.insert(edge.id, edge.labels);
+        wall_labels.insert(
+            edge.id,
+            side_rooms.get(&edge.id).copied().unwrap_or_default(),
+        );
     }
     if let Some(elevation) = base_elevation {
         if let Some(ground) = spec
@@ -677,6 +690,35 @@ fn read_walls(
         add_platform_walls(&platform, lowest_level, heights, spec, wall_heights)
     });
     Ok((skipped, platform_skipped))
+}
+
+/// The wall graph that bounds the rooms (`0x512E7B4B` folded). Only its labels name them.
+const ROOM_WALL_GROUP: u32 = 0x002e_7b1a;
+
+/// The rooms at both sides of each drawn edge.
+///
+/// The labels of the drawn graph are all zero, and the edge IDs of the two
+/// graphs are unrelated in most lots, so edges are matched by their ends.
+fn wall_side_rooms(rooms: &lot::Walls, drawn: &lot::Walls) -> BTreeMap<u32, [u32; 2]> {
+    let ends = |graph: &lot::Walls, edge: &lot::WallEdge| {
+        edge.vertices.map(|id| {
+            let vertex = &graph.vertices[&id];
+            (vertex.position.map(f32::to_bits), vertex.floor)
+        })
+    };
+    let labels: BTreeMap<_, _> = rooms
+        .edges
+        .iter()
+        .flat_map(|edge| {
+            let ([a, b], [front, back]) = (ends(rooms, edge), edge.labels);
+            [([a, b], [front, back]), ([b, a], [back, front])]
+        })
+        .collect();
+    drawn
+        .edges
+        .iter()
+        .filter_map(|edge| Some((edge.id, *labels.get(&ends(drawn, edge))?)))
+        .collect()
 }
 
 /// The sixth wall graph of a lot (`0x512E7B50` folded to group `002E7B01`).
@@ -1382,6 +1424,60 @@ mod tests {
         );
         assert_eq!(elevations, BTreeMap::from([(1, [0.75; 4])]));
         Ok(())
+    }
+
+    #[test]
+    fn drawn_walls_take_their_rooms_from_the_room_graph() {
+        let graph = |points: &[[f32; 3]], edges: &[(u32, [u32; 2], [u32; 2])]| lot::Walls {
+            grid_size: [6, 6],
+            kind: 0,
+            vertices: (0..)
+                .zip(points)
+                .map(|(id, &[x, z, floor])| {
+                    let vertex = lot::WallVertex {
+                        position: [x, z],
+                        floor: floor as i32,
+                    };
+                    (id, vertex)
+                })
+                .collect(),
+            labels: Vec::new(),
+            edges: edges
+                .iter()
+                .map(|&(id, vertices, labels)| lot::WallEdge {
+                    id,
+                    vertices,
+                    labels,
+                })
+                .collect(),
+        };
+        let rooms = graph(
+            &[
+                [1., 1., 0.],
+                [2., 1., 0.],
+                [2., 2., 0.],
+                [1., 1., 1.],
+                [2., 1., 1.],
+            ],
+            &[
+                (7, [0, 1], [0, 3]),
+                (8, [2, 1], [4, 0]),
+                (9, [3, 4], [5, 6]),
+            ],
+        );
+        let drawn = graph(
+            &[[2., 2., 0.], [2., 1., 0.], [1., 1., 0.], [3., 1., 0.]],
+            &[
+                (7, [1, 0], [0; 2]),
+                (20, [2, 1], [0; 2]),
+                (21, [1, 3], [0; 2]),
+            ],
+        );
+        // Edge 7 runs against the room graph's edge 8; no room edge matches edge 21.
+        assert_eq!(
+            wall_side_rooms(&rooms, &drawn),
+            BTreeMap::from([(7, [0, 4]), (20, [0, 3])])
+        );
     }
 
     #[test]
