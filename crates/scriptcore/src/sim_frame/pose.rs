@@ -1,7 +1,11 @@
 //! Evaluate one snapshot of a Sim's animation controllers in model space.
 //! The CLIP cursor comes from the controller, including paused and held poses.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    io::{self, Write as _},
+    sync::Once,
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_anim::{Clip, Playback, Pose, Skeleton, Transform};
@@ -56,9 +60,19 @@ pub fn load_skeleton<'a>(
 ) -> Result<Skeleton> {
     ensure!(key.type_id == types::RIG, "invalid Sim rig {key}");
     let mut skeleton = Skeleton::from_rig(&rig::parse(&read(key)?)?)?;
-    // An install without animals has no such resource, only the built-in rows.
-    let species = read(RESOURCE_KEY).ok();
-    let species = DynamicAvoidanceDefinitions::read(species.as_deref())?;
+    let species = read(RESOURCE_KEY)
+        .and_then(|bytes| Ok(DynamicAvoidanceDefinitions::read([bytes.as_ref()])?))
+        .or_else(|error| {
+            // An install without animals has no such resource.
+            static REPORTED: Once = Once::new();
+            REPORTED.call_once(|| {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "No installed species definitions, only built-in rigs mirror as animals: {error:#}"
+                );
+            });
+            DynamicAvoidanceDefinitions::read([])
+        })?;
     skeleton.set_animal(species.is_animal_rig(key));
     Ok(skeleton)
 }
@@ -275,6 +289,38 @@ fn blend(a: Transform, b: Transform, alpha: f32) -> Transform {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// One damaged table must not take every Sim out of the frame.
+    #[test]
+    fn a_skeleton_loads_without_a_usable_species_table() -> Result<()> {
+        // A version four rig with one bone and no chains.
+        let mut rig = Vec::new();
+        for word in [4u32, 2, 1, 0, 0, 0, 0, 0, 0] {
+            rig.extend(word.to_le_bytes());
+        }
+        for value in [1f32; 4] {
+            rig.extend(value.to_le_bytes());
+        }
+        rig.extend(1u32.to_le_bytes());
+        rig.extend(b"a");
+        for word in [u32::MAX, u32::MAX, 1, 0, 0, 0] {
+            rig.extend(word.to_le_bytes());
+        }
+        let dog = Tgi {
+            type_id: types::RIG,
+            group: 0,
+            instance: 0x5238_5bc5_7e4d_b284,
+        };
+        for table in [None, Some(&b"damaged"[..])] {
+            let skeleton = load_skeleton(dog, |key| {
+                let bytes = if key == dog { Some(&rig[..]) } else { table };
+                bytes.map(Cow::Borrowed).context("unreadable")
+            })?;
+            // The built-in rows still know a dog.
+            assert!(skeleton.is_animal());
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_mask_alone_preserves_the_sampled_pose() -> Result<()> {

@@ -32,6 +32,10 @@ impl Skeleton {
         self.animal = animal;
     }
 
+    pub fn is_animal(&self) -> bool {
+        self.animal
+    }
+
     /// Exchange the left and right sides of parent-local transforms. The
     /// second call restores the first pose. A rig without pairs changes nothing.
     pub fn mirror(&self, local: &mut [Transform]) -> Result<()> {

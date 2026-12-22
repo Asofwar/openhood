@@ -205,6 +205,7 @@ fn inactive_components_ignore_nonretained_sounds_without_using_an_id() -> Result
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH for installed audio"]
 fn installed_ghost_locomotion_starts_a_positional_voice_without_retaining_it() -> Result<()> {
+    crate::resources::player_vfs()?;
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let mounted = mount()?;
     let handle = start_object_sound(OWNER, "ghost_locomotion", 0, START);
