@@ -102,6 +102,7 @@ namespace OpenHood.Compat
                 bool reflectionRedirected = RedirectReflection(module);
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
                 bool inheritedLookupRedirected = RedirectInheritedSavedFieldLookup(module);
+                bool fieldListRedirected = RedirectSavedFieldList(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
                 bool objectCreationRepaired = RepairObjectCreation(module);
                 bool objectCreationRedirected = RedirectObjectCreation(module);
@@ -123,7 +124,7 @@ namespace OpenHood.Compat
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
                 bool captureRedirected = TaskFrameCapture.Rewrite(module, image);
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
-                    && !fieldLookupRedirected && !inheritedLookupRedirected
+                    && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
                     && !checksumRedirected && !objectCreationRepaired
                     && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
                     && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
@@ -393,6 +394,44 @@ namespace OpenHood.Compat
                 changed = true;
             }
             return changed;
+        }
+
+        // The game's writer and its search for renamed fields expect GetFields to
+        // return the private fields of the base classes too.
+        private static bool RedirectSavedFieldList(ModuleDefinition module)
+        {
+            bool writer = module.Assembly.Name.Name == "ScriptCore";
+            if (!writer && module.Assembly.Name.Name != "SimIFace")
+                return false;
+            var type = module.GetType(writer ? "ScriptCore.PersistedClass" : "Sims3.SimIFace.RenameAttribute");
+            if (type == null)
+                return false;
+            bool changed = false;
+            foreach (var method in type.Methods.Where(m => m.HasBody
+                && m.Name == (writer ? "InitFieldList" : "FindFieldByOldName")))
+                foreach (var instruction in method.Body.Instructions)
+                {
+                    var target = instruction.Operand as MethodReference;
+                    if (instruction.OpCode != OpCodes.Callvirt || target == null || target.Name != "GetFields"
+                        || target.DeclaringType.FullName != "System.Type" || target.Parameters.Count != 1)
+                        continue;
+                    instruction.OpCode = OpCodes.Call;
+                    instruction.Operand = module.ImportReference(typeof(AssemblyRewriter).GetMethod("ListSavedFields"));
+                    changed = true;
+                }
+            return changed;
+        }
+
+        /// <summary>
+        /// Lists the fields of a type and then those of each base type, private ones
+        /// included. Saves of the original game hold their fields in this order.
+        /// </summary>
+        public static System.Reflection.FieldInfo[] ListSavedFields(Type type, System.Reflection.BindingFlags flags)
+        {
+            var fields = new List<System.Reflection.FieldInfo>();
+            for (; type != null; type = type.BaseType)
+                fields.AddRange(type.GetFields(flags | System.Reflection.BindingFlags.DeclaredOnly));
+            return fields.ToArray();
         }
 
         private static bool RedirectInheritedSavedFieldLookup(ModuleDefinition module)
