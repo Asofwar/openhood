@@ -47,6 +47,35 @@ pub(crate) fn for_save(slot: &crate::save_slot::IndexedSaveSlot) -> Result<SkyTi
     parse(&installed.read(entry)?)
 }
 
+/// The sky of an installed world without a save. Some worlds have no
+/// `SkyCommon.ini` of their own and use the one all worlds share.
+#[cfg(native_stubs)]
+pub(crate) fn for_world(
+    package: &oh_dbpf::Package,
+    shared: impl FnOnce() -> Result<Option<Vec<u8>>>,
+) -> Result<SkyTimes> {
+    let mut entries = package.entries().iter().filter(|entry| entry.tgi == KEY);
+    if let Some(entry) = entries.next() {
+        ensure!(entries.next().is_none(), "duplicate SkyCommon.ini");
+        return parse(&package.read(entry)?);
+    }
+    let bytes = shared()?.context("no SkyCommon.ini in the world or the installation")?;
+    parse(&bytes)
+}
+
+/// `SkyCommon.ini` of the installed packages, then of the loose settings.
+#[cfg(native_stubs)]
+pub(crate) fn shared() -> Result<Option<Vec<u8>>> {
+    Ok(crate::resources::find_installed_resource(KEY)?
+        .map(std::borrow::Cow::into_owned)
+        .or_else(loose))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn loose() -> Option<Vec<u8>> {
+    crate::resources::game_file("GameData/Shared/NonPackaged/Ini/SkyCommon.ini")
+}
+
 fn parse(bytes: &[u8]) -> Result<SkyTimes> {
     let text = std::str::from_utf8(bytes).context("SkyCommon.ini must be UTF-8")?;
     let mut misc_sky = false;

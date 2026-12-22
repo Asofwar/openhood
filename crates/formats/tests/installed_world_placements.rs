@@ -25,11 +25,15 @@ fn worlds(directory: &Path, found: &mut Vec<PathBuf>) {
 /// Only the global layer names a managed group. Other scripts have a class to
 /// create, or neither class nor record, and each SACS driver is in the table of its container.
 #[test]
-#[ignore = "requires OPENHOOD_GAME_DIR and the animation controllers of p01/all-saved-controllers"]
+#[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR for store worlds and the animation controllers of p01/all-saved-controllers"]
 fn installed_worlds_keep_native_tables_and_new_scripts_per_container() {
     let game = std::env::var_os("OPENHOOD_GAME_DIR").expect("set OPENHOOD_GAME_DIR");
     let mut paths = Vec::new();
     worlds(Path::new(&game), &mut paths);
+    // Worlds from the store are installed in the player's folder.
+    if let Some(user) = std::env::var_os("OPENHOOD_USER_DIR") {
+        worlds(&Path::new(&user).join("InstalledWorlds"), &mut paths);
+    }
     paths.sort();
     assert!(!paths.is_empty(), "no installed world");
     for path in paths {

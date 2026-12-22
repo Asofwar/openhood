@@ -31,7 +31,7 @@ fn decode(bytes: &[u8]) -> Result<Arc<[u16]>> {
         .collect())
 }
 
-fn package_name(package: &Package) -> Result<Option<Arc<[u16]>>> {
+pub(crate) fn package_name(package: &Package) -> Result<Option<Arc<[u16]>>> {
     let Some(entry) = package
         .entries()
         .iter()

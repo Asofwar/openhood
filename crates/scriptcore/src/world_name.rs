@@ -89,6 +89,17 @@ pub(crate) fn for_save(slot: &crate::save_slot::IndexedSaveSlot) -> Result<World
     })
 }
 
+/// The identity of an installed world without a save. `stem` is its file name.
+#[cfg(native_stubs)]
+pub(crate) fn for_world(package: &Package, stem: &str) -> Result<WorldIdentity> {
+    let name = package_world_name(package, stem)?;
+    let stored = stored_identity(package)?.unwrap_or(WorldIdentity::UNDEFINED);
+    Ok(WorldIdentity {
+        name,
+        world_type: resolve_world_type(name, stored.world_type),
+    })
+}
+
 /// Uses the stored `WorldName` of a `.world` package unless it is absent
 /// or set to -1. In that case the legacy file name determines the identifier.
 fn package_world_name(package: &Package, stem: &str) -> Result<i32> {
