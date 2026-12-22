@@ -226,6 +226,20 @@ pub(super) fn in_water(view: &LotView, kind: Kind, p: End) -> Result<bool, Unsup
     }
 }
 
+/// The level of a slot is that of the floor below it: those of a ladder lie
+/// nearer to the floor above.
+fn slot_level(
+    view: &LotView,
+    slot: LotPoint,
+    terrain: impl FnOnce() -> Result<f32, Unsupported>,
+) -> Result<i32, Unsupported> {
+    if view.contains(slot) {
+        view.floor_level(slot)
+    } else {
+        view.floor_level_over_terrain(slot, terrain()?)
+    }
+}
+
 fn generate(
     reader: &Reader,
     owner: u64,
@@ -254,8 +268,10 @@ fn generate(
             Ok(End {
                 x: p.x,
                 z: p.z,
-                // A ladder's slots lie nearer to the floor above.
-                level: view.floor_level(p)?,
+                level: slot_level(view, p, || {
+                    let [x, _, z] = position;
+                    world.ground_sample([x, z], 0, false, false, false)
+                })?,
             })
         };
         let mut generated = Vec::new();
@@ -470,6 +486,20 @@ mod tests {
             let made = Generated::new(kind, pair, false, water).unwrap();
             assert_eq!(made.permissions, u64::MAX, "{kind:?}");
             assert!(made.variants.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_slot_beyond_the_lot_takes_its_level_from_the_terrain() {
+        let package = crate::route_search::world_lot::tests::lot_package(0., [0, 0]);
+        let view = LotView::read(&package, 0x77).unwrap();
+        // The lot ends at 2 m and its origin lies at a height of 5 m.
+        let at = |x, y| LotPoint { x, y, z: 0.5 };
+        let inside = slot_level(&view, at(0.5, 2.75), || unreachable!());
+        assert_eq!(inside, Ok(0));
+        for (terrain, y, level) in [(5., 2.75, 0), (5., 3., 1), (4., 2., 1), (6., 3., 0)] {
+            let beyond = slot_level(&view, at(2.5, y), || Ok(terrain));
+            assert_eq!(beyond, Ok(level), "{terrain} {y}");
         }
     }
 

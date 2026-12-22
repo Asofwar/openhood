@@ -3628,11 +3628,12 @@ mod tests {
         Ok(())
     }
 
-    /// The scripts of pools, ladders, platforms and fountains ask for their
-    /// passages again when the save starts.
+    /// Asking for the passages of a saved pool, ladder, platform or fountain
+    /// again, as its script does once a player has placed it by hand, leaves
+    /// them as saved.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
-    fn starting_the_saved_helpers_keeps_their_passages() -> Result<()> {
+    fn asking_again_keeps_the_passages_of_the_saved_helpers() -> Result<()> {
         let _mount = mount_p01()?;
         let ends = crate::saved_native_reader::route_replay::stair_ends();
         let counts = crate::saved_native_reader::route_replay::reconcile_helpers();
@@ -3651,6 +3652,18 @@ mod tests {
         assert!(closed.is_empty(), "{closed:?}");
         let after = crate::saved_native_reader::route_replay::stair_ends();
         assert_eq!(after, ends);
+        Ok(())
+    }
+
+    /// A route that may pass movable obstacles still does not cut across a
+    /// staircase.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_line_past_obstacles_does_not_cross_a_saved_staircase() -> Result<()> {
+        let _mount = mount_p01()?;
+        let [clear, closed] = crate::saved_native_reader::route_replay::lines_over_stairs();
+        println!("lines along stair lanes: {clear} clear, {closed} closed");
+        assert_eq!([clear, closed], [0, 512]);
         Ok(())
     }
 
@@ -3700,6 +3713,14 @@ mod tests {
             if std::env::var_os("OPENHOOD_REPLAY_NODES").is_some() {
                 for node in done.nodes {
                     println!("  NODE {node:X?}");
+                }
+                match done.smoothed {
+                    Ok(paths) => {
+                        for path in paths {
+                            println!("  SMOOTH {:08X} {:?}", path.hash, path.nodes);
+                        }
+                    }
+                    Err(_) => println!("  SMOOTH refused"),
                 }
             }
         });
