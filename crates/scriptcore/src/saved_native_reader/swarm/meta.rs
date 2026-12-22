@@ -14,7 +14,8 @@ use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::graph::{compose, Graph, Host, View};
 use super::surface::{
-    place_on_ground, supported_snow, supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
+    SURFACE_COLLIDES,
 };
 
 /// Integration steps never exceed one fifteenth of a second.
@@ -738,14 +739,14 @@ impl Meta {
         }
     }
 
-    /// Initializes a particle and returns `None` if it cannot live.
+    /// Initializes a particle and returns `None` if it has no ground to lie on.
     fn spawn(
         &mut self,
         frame: &Frame,
         rng: &mut ParticleRandom,
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
-    ) -> Result<Particle> {
+    ) -> Result<Option<Particle>> {
         if let Some(index) = self.states.pop_front() {
             self.select_state(host, index)?;
         }
@@ -807,7 +808,11 @@ impl Meta {
         }
         position = transform_point(&frame.local, position);
         if m.flags & SURFACES != 0 {
-            place_on_ground(&m.environment.surfaces, frame, &mut position, host)?;
+            let surfaces = &m.environment.surfaces;
+            if let Err(error) = place_on_ground(surfaces, frame, &mut position, host) {
+                report_groundless(&error);
+                return Ok(None);
+            }
         }
         velocity = rotate(&rotation, velocity);
         let heading = (m.align_mode == 0)
@@ -836,7 +841,7 @@ impl Meta {
         } else {
             [Walk::default(); 2]
         };
-        Ok(Particle {
+        Ok(Some(Particle {
             born_in: self.index,
             age: 0.,
             lifetime,
@@ -849,7 +854,7 @@ impl Meta {
             walks,
             child,
             killed_by: None,
-        })
+        }))
     }
 
     /// Creates, advances and keeps one particle, or retires it at once.
@@ -861,7 +866,9 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
-        let particle = self.spawn(frame, rng, mixer, host)?;
+        let Some(particle) = self.spawn(frame, rng, mixer, host)? else {
+            return Ok(());
+        };
         self.particles.push(particle);
         let index = self.particles.len() - 1;
         if !self.step(index, age, rng)? {
@@ -1637,7 +1644,9 @@ pub(super) mod tests {
         let mut meta = meta(row(BURST | TRACTOR, "child"), &mut host)?;
         let mut rng = ParticleRandom::new(9);
         let mut mixer = ObjectSounds::default();
-        let mut p = meta.spawn(&FRAME, &mut rng, &mut mixer, &mut host)?;
+        let mut p = meta
+            .spawn(&FRAME, &mut rng, &mut mixer, &mut host)?
+            .unwrap();
         p.age = 0.75;
         p.lifetime = 2.;
         p.velocity = [0., 4., 0.];
@@ -1886,7 +1895,9 @@ pub(super) mod tests {
         let mut meta = meta(m, &mut host)?;
         let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
         meta.start(&mut rng);
-        let particle = meta.spawn(&FRAME, &mut rng, &mut mixer, &mut host)?;
+        let particle = meta
+            .spawn(&FRAME, &mut rng, &mut mixer, &mut host)?
+            .unwrap();
         assert_eq!(particle.position, [0., 3., 0.]);
         assert_eq!(particle.lifetime, 2.);
         meta.particles.push(particle);

@@ -265,7 +265,9 @@ at the first element.
 In TS3W 1.67.2, a kind 1 command runs a particle emitter.
 The owner's pose and the command's placement give the emitter its place in
 the world. A particle takes its start position and velocity from there and
-then lives in the world: it does not follow the owner. Births share out the
+then lives in the world: it does not follow the owner. Only a particle that
+follows a path (physics type 2) is placed anew from the emitter in every
+update, so it goes with the owner. Births share out the
 way that the emitter went since the last update, unless it moved by more
 than one unit, as in a teleport. Wind, gravity and the directional force of
 the row act along the world axes. An attractor goes with the emitter.

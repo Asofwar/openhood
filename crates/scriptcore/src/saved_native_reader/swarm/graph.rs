@@ -23,12 +23,17 @@ pub(super) trait Host {
     fn gaps(&self, name: &str) -> Option<&Gaps>;
     /// Remembers what a named visual lacks and reports it once per name.
     fn note_gaps(&mut self, name: &str, gaps: &Gaps);
+    /// The ends of named visuals that were read before.
+    fn ends(&mut self) -> &mut NamedEnds;
     /// Lot at a world point. Zero denotes open world.
     fn lot_at(&self, position: [f32; 3]) -> Result<u64>;
     fn building(&mut self, lot: u64) -> Result<Option<Arc<super::surface::Building>>>;
     /// Height of the ground, with its snow, on the storey of a world point.
     fn snow_ground(&self, position: [f32; 3]) -> Result<f32>;
 }
+
+/// When named visuals end, by lowercase name and graphics quality.
+pub(super) type NamedEnds = std::collections::HashMap<(String, Option<u8>), Option<f32>>;
 
 /// What a visual lacks because the runtime cannot reproduce some of its parts.
 /// The other parts still play.
@@ -249,8 +254,6 @@ pub(super) struct Graph {
     /// The root ended by its end check, not by a hard stop.
     finished: bool,
     quality: Option<u8>,
-    /// A metaparticle supplies its own local motion separately from the
-    /// transform of the object that carries the whole trail.
     /// Colour and alpha multipliers set by a parent metaparticle (parameters 6 and 5).
     tint: [f32; 4],
     pub(super) gaps: Gaps,
@@ -262,6 +265,8 @@ struct ChainEnd {
     held: Option<usize>,
     /// When it releases the next one, if the data tell.
     release: Option<f32>,
+    /// Whether the data tell that for certain.
+    exact: bool,
 }
 
 /// The alternatives of one state group while its commands are read.
@@ -533,7 +538,7 @@ impl Graph {
                 && placement.flags & emitter::LINK != 0;
             let counts = placement.flags & PLACEMENT_OPTIONAL == 0;
             let quality = self.quality;
-            let own_end = lifespan(effect, command.target, quality);
+            let own_end = placed_lifespan(effect, command, quality);
             let mut leave_out = |counts, (end, exact), error| {
                 left_out.push(LeftOut {
                     scope,
@@ -585,6 +590,7 @@ impl Graph {
                                 ChainEnd {
                                     held: None,
                                     release: None,
+                                    exact: false,
                                 },
                             );
                             state_group = (!last).then_some(StateGroup::LeftOut);
@@ -614,15 +620,15 @@ impl Graph {
                 band: None,
             });
             let frame = compose(parent, local_frame(placement));
-            if let CommandTarget::Visual(index) = command.target {
-                let node = match nested_visual(effect, index, placement) {
+            if let CommandTarget::Visual(visual) = command.target {
+                let node = match nested_visual(effect, visual, placement) {
                     Ok(node) => node,
                     Err(error) => {
                         let end = Ends::new(host, quality).left_out(effect, commands, index, None);
                         leave_out(
                             counts,
                             end,
-                            error.context(format!("nested Swarm visual {index}")),
+                            error.context(format!("nested Swarm visual {visual}")),
                         );
                         continue;
                     }
@@ -655,22 +661,30 @@ impl Graph {
                 continue;
             }
             let release = match command.target {
-                CommandTarget::Particle(index) if linked => {
-                    chain_release(own_end, &effect.emitters[index], chain.as_ref())
-                }
+                CommandTarget::Particle(index) if linked => chain_release(
+                    own_end,
+                    &effect.emitters[index],
+                    placement.time_scale,
+                    chain.as_ref(),
+                ),
                 _ => None,
             };
+            let certain = !state
+                && plain_timing(command)
+                && chain.as_ref().map_or(true, |before| before.exact);
             let passes_on = linked && placement.flags & emitter::LINK_END == 0;
             let child = match build_child(host, effect, command) {
                 Ok(child) => child,
                 Err(error) => {
                     let release_end = linked.then_some(release);
-                    let end =
+                    let (end, exact) =
                         Ends::new(host, quality).left_out(effect, commands, index, release_end);
+                    let end = (end, exact && certain);
                     leave_out(counts, end, error);
                     chain = passes_on.then_some(ChainEnd {
                         held: None,
                         release,
+                        exact: certain,
                     });
                     state_group = (state && !last).then_some(StateGroup::LeftOut);
                     continue;
@@ -682,6 +696,7 @@ impl Graph {
                 Some(ChainEnd {
                     held: None,
                     release,
+                    ..
                 }) => (true, *release),
                 _ => (false, None),
             };
@@ -695,6 +710,7 @@ impl Graph {
             chain = passes_on.then_some(ChainEnd {
                 held: Some(this),
                 release,
+                exact: certain,
             });
             let ends = match &child {
                 Child::Sound { prepared, .. } => prepared.ends(),
@@ -859,7 +875,7 @@ impl Graph {
     /// Whether any occurrence still emits, plays or shows something.
     pub(super) fn is_live(&self) -> bool {
         self.occurrences.iter().any(|o| o.child.is_active())
-            || !self.stopping && self.scopes.iter().any(Scope::waits)
+            || self.started && self.scopes.iter().any(Scope::waits)
     }
 
     /// Live particles of each emitter occurrence, in authored order.
@@ -1009,7 +1025,7 @@ impl Graph {
             let scope = &mut self.scopes[index];
             // After a soft stop the visual ends even if it is persistent.
             let ends = scope.winding || scope.running && (self.stopping || !scope.persistent);
-            busy[index] |= !self.stopping && scope.waits();
+            busy[index] |= self.started && scope.waits();
             let over = scope.cut && scope.left.is_some_and(|left| left <= 0.);
             if ends && (over || !busy[index]) {
                 scope.running = false;
@@ -1192,12 +1208,17 @@ impl<'a> Ends<'a> {
     }
 
     /// When nothing of a component is left at the latest after its start.
-    fn component(&mut self, effect: &ParticleEffect, target: CommandTarget) -> Option<f32> {
+    /// `None` also if its placement can change that in a way that is unknown.
+    fn component(&mut self, effect: &ParticleEffect, command: &VisualCommand) -> Option<f32> {
+        if !plain_timing(command) || command.placement.flags & (STATE | emitter::LINK) != 0 {
+            return None;
+        }
+        let target = command.target;
         if let CommandTarget::Visual(index) = target {
             let node = effect.subvisuals.get(index)?;
             return self.visual(effect, node.flags, &node.commands);
         }
-        let end = lifespan(effect, target, self.quality)?;
+        let end = placed_lifespan(effect, command, self.quality)?;
         Some(end + self.aftermath(effect, target)?)
     }
 
@@ -1233,6 +1254,10 @@ impl<'a> Ends<'a> {
         if self.names.contains(&name) {
             return None;
         }
+        let key = (name.clone(), self.quality);
+        if let Some(end) = self.host.ends().get(&key) {
+            return *end;
+        }
         // A name that the library does not have shows nothing.
         let Some(source) = self.host.effect(&name).ok()? else {
             return Some(0.);
@@ -1241,6 +1266,7 @@ impl<'a> Ends<'a> {
         let effect = &source.effect;
         let end = self.visual(effect, effect.flags, &effect.commands);
         self.names.pop();
+        self.host.ends().insert(key, end);
         end
     }
 
@@ -1260,7 +1286,7 @@ impl<'a> Ends<'a> {
             .collect::<Vec<_>>()
             .into_iter()
             .try_fold(0_f32, |end, command| {
-                Some(end.max(self.component(effect, command.target)?))
+                Some(end.max(self.component(effect, command)?))
             })
     }
 
@@ -1273,12 +1299,12 @@ impl<'a> Ends<'a> {
         index: usize,
         release: Option<Option<f32>>,
     ) -> (Option<f32>, bool) {
-        let target = commands[index].target;
+        let command = &commands[index];
         let own = match release {
             Some(release) => release,
-            None => lifespan(effect, target, self.quality),
+            None => placed_lifespan(effect, command, self.quality),
         };
-        if commands[index].placement.flags & STATE != 0 && release.is_none() {
+        if command.placement.flags & STATE != 0 && release.is_none() {
             // The group shows its first state until a script switches it, so
             // every state has a say, but none is certain.
             let quality = self.quality;
@@ -1286,21 +1312,36 @@ impl<'a> Ends<'a> {
                 .iter()
                 .filter(|state| shown(quality, &state.placement))
                 .try_fold(0_f32, |end, state| {
-                    let own = lifespan(effect, state.target, self.quality)?;
-                    let all = self.component(effect, state.target);
-                    Some(end.max(all.unwrap_or(own)))
+                    let own = placed_lifespan(effect, state, self.quality)?;
+                    let more = self.aftermath(effect, state.target).unwrap_or(0.);
+                    Some(end.max(own + more))
                 });
             return (end, false);
         }
         let all = match release {
             Some(release) => release
-                .zip(self.aftermath(effect, target))
+                .zip(self.aftermath(effect, command.target))
                 .map(|(end, more)| end + more),
-            None => self.component(effect, target),
+            None => self.component(effect, command),
         };
-        let exact = all.is_some() && commands[index].placement.flags & STATE == 0;
-        (all.or(own), exact)
+        (
+            all.or(own),
+            all.is_some() && command.placement.flags & STATE == 0,
+        )
     }
+}
+
+/// Whether the placement lets a component run for the time in its row, or for
+/// that time over a factor. Only a beam is known to take the time scale as one.
+fn plain_timing(command: &VisualCommand) -> bool {
+    const KNOWN: u32 =
+        PLACEMENT_OPTIONAL | emitter::LINK | emitter::LINK_END | STATE | LAST_STATE | (1 << 5);
+    let placement = &command.placement;
+    let scale = placement.time_scale;
+    placement.flags & !KNOWN == 0
+        && placement.app_flags_mask == 0
+        && placement.selection_group == 0
+        && (scale == 1. || scale > 0. && matches!(command.target, CommandTarget::Beam(_)))
 }
 
 /// The commands of the state group around one of its members.
@@ -1316,6 +1357,16 @@ fn state_group(commands: &[VisualCommand], index: usize) -> &[VisualCommand] {
         last += 1;
     }
     &commands[first..=last]
+}
+
+/// The [`lifespan`] of a component at the time scale of its placement.
+fn placed_lifespan(
+    effect: &ParticleEffect,
+    command: &VisualCommand,
+    quality: Option<u8>,
+) -> Option<f32> {
+    let end = lifespan(effect, command.target, quality)? / command.placement.time_scale;
+    (end.is_finite() && end >= 0.).then_some(end)
 }
 
 /// When a component ends at the latest after its start, or `None` if only a
@@ -1342,7 +1393,7 @@ fn lifespan(effect: &ParticleEffect, target: CommandTarget, quality: Option<u8>)
                 if shown(quality, &command.placement)
                     && command.placement.flags & PLACEMENT_OPTIONAL == 0
                 {
-                    end = end.max(lifespan(effect, command.target, quality)?);
+                    end = end.max(placed_lifespan(effect, command, quality)?);
                 }
             }
             end
@@ -1356,10 +1407,11 @@ fn lifespan(effect: &ParticleEffect, target: CommandTarget, quality: Option<u8>)
 fn chain_release(
     own: Option<f32>,
     row: &oh_formats::swarm::ParticleRecord,
+    time_scale: f32,
     before: Option<&ChainEnd>,
 ) -> Option<f32> {
     let Some(before) = before else { return own };
-    let received = before.release? + row.lifetime[1];
+    let received = before.release? + row.lifetime[1] / time_scale;
     let end = own.map_or(received, |own| own.max(received));
     end.is_finite().then_some(end)
 }
@@ -1612,6 +1664,7 @@ pub(super) mod tests {
         pub(in super::super) effects: HashMap<String, Arc<LoadedParticleEffect>>,
         checked: HashSet<String>,
         gaps: HashMap<String, Gaps>,
+        ends: NamedEnds,
         pub(in super::super) lot: Option<Arc<super::super::surface::Building>>,
         /// Ground as a height at the origin and slopes along world X and Z.
         pub(in super::super) ground: Option<[f32; 3]>,
@@ -1646,6 +1699,9 @@ pub(super) mod tests {
         }
         fn note_gaps(&mut self, name: &str, gaps: &Gaps) {
             self.gaps.insert(name.to_owned(), gaps.clone());
+        }
+        fn ends(&mut self) -> &mut NamedEnds {
+            &mut self.ends
         }
         fn lot_at(&self, _: [f32; 3]) -> Result<u64> {
             Ok(u64::from(self.lot.is_some()))
@@ -2547,20 +2603,27 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A burst row. Gravity makes it one that cannot be reproduced.
+    fn timed_row(
+        gravity: f32,
+        period: f32,
+        cycles: u16,
+        lifetime: f32,
+    ) -> oh_formats::swarm::ParticleRecord {
+        let mut row = super::super::emitter::tests::row(1);
+        row.emitter.gravity = gravity;
+        row.emitter.rate = vec![1.];
+        (row.emitter.rate_period, row.emitter.rate_cycles) = (period, cycles);
+        row.emitter.lifetime = [lifetime; 2];
+        row
+    }
+
     /// A burst of half a second, and one of four that cannot be reproduced:
     /// two cycles of three seconds and particles of one.
     pub(in super::super) fn half_known_visual() -> Arc<LoadedParticleEffect> {
-        let row = |gravity, period, cycles, lifetime| {
-            let mut row = super::super::emitter::tests::row(1);
-            row.emitter.gravity = gravity;
-            row.emitter.rate = vec![1.];
-            (row.emitter.rate_period, row.emitter.rate_cycles) = (period, cycles);
-            row.emitter.lifetime = [lifetime; 2];
-            row
-        };
         let mut effect = super::super::meta::tests::effect_with(Vec::new(), Vec::new());
         effect.lod_distances = vec![0., 100., 200.];
-        effect.emitters = vec![row(0., 1., 1, 0.5), row(1., 3., 2, 1.)];
+        effect.emitters = vec![timed_row(0., 1., 1, 0.5), timed_row(1., 3., 2, 1.)];
         effect.commands = Vec::from([0, 1].map(|index| {
             let mut command = burst(0, 3);
             command.target = CommandTarget::Particle(index);
@@ -2598,6 +2661,76 @@ pub(super) mod tests {
         stage.graph.stop(false, &mut stage.mixer);
         assert_eq!(stage.watch(NEAR, 1), [false, false]);
         assert!(stage.graph.take_finished());
+        Ok(())
+    }
+
+    /// A half-second burst and a left-out nested visual with `commands` of the
+    /// emitters 1, of four seconds, and 2, of three.
+    fn nested_end(
+        change: impl FnOnce(&mut VisualCommand),
+        commands: Vec<VisualCommand>,
+    ) -> Result<(Option<f32>, bool)> {
+        let mut effect = super::super::meta::tests::effect_with(Vec::new(), Vec::new());
+        effect.lod_distances = vec![0., 100., 200.];
+        effect.emitters = vec![
+            timed_row(0., 1., 1, 0.5),
+            timed_row(1., 3., 2, 1.),
+            timed_row(1., 3., 1, 3.),
+        ];
+        let mut nested = child_visual(0, 0);
+        change(&mut nested);
+        effect.commands = vec![emit(0, 0), nested];
+        // Its random seed is what costs the visual, not its time.
+        effect.subvisuals = vec![node(0, commands)];
+        effect.subvisuals[0].seed = 1;
+        let source = LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        };
+        let graph = Graph::new(Arc::new(source), &mut TestHost::default())?;
+        Ok((graph.scopes[0].limit, graph.gaps.end.is_none()))
+    }
+
+    fn emit(flags: u32, row: usize) -> VisualCommand {
+        let mut command = burst(flags, 3);
+        command.target = CommandTarget::Particle(row);
+        command
+    }
+
+    /// The end of a left-out part is certain only if its placement and those
+    /// inside it do not change the time in a way that is unknown.
+    #[test]
+    fn a_placement_that_changes_the_time_makes_the_end_uncertain() -> Result<()> {
+        use emitter::{LINK, LINK_END};
+        assert_eq!(nested_end(|_| (), vec![emit(0, 1)])?, (Some(4.), true));
+        let slow = |command: &mut VisualCommand| command.placement.time_scale = 0.5;
+        assert_eq!(nested_end(slow, vec![emit(0, 1)])?, (Some(8.), false));
+        let mut inner = emit(0, 1);
+        slow(&mut inner);
+        assert_eq!(nested_end(|_| (), vec![inner])?, (Some(8.), false));
+        let chosen = |command: &mut VisualCommand| command.placement.selection_group = 1;
+        assert!(!nested_end(chosen, vec![emit(0, 1)])?.1);
+        // The second one also gets the particles of the first.
+        let chain = vec![emit(LINK, 1), emit(LINK | LINK_END, 2)];
+        assert!(!nested_end(|_| (), chain)?.1);
+        let group = vec![emit(STATE, 1), emit(STATE | LAST_STATE, 2)];
+        assert!(!nested_end(|_| (), group)?.1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hard_stop_does_not_wait_for_a_left_out_part() -> Result<()> {
+        let mut host = TestHost::default();
+        let mut stage = Stage {
+            graph: Graph::new(half_known_visual(), &mut host)?,
+            host,
+            mixer: ObjectSounds::default(),
+            random: ParticleRandom::new(1),
+        };
+        stage.restart();
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+        stage.graph.stop(true, &mut stage.mixer);
+        assert!(!stage.graph.is_live());
         Ok(())
     }
 
@@ -2845,6 +2978,9 @@ pub(super) mod tests {
             }
             fn note_gaps(&mut self, name: &str, gaps: &Gaps) {
                 self.inner.note_gaps(&name.to_ascii_lowercase(), gaps);
+            }
+            fn ends(&mut self) -> &mut NamedEnds {
+                self.inner.ends()
             }
             fn lot_at(&self, position: [f32; 3]) -> Result<u64> {
                 self.inner.lot_at(position)

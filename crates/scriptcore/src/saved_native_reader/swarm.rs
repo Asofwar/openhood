@@ -392,6 +392,7 @@ pub(super) struct Scene {
     checked: HashSet<String>,
     /// What the visuals built so far lack, by lowercase name.
     gaps: HashMap<String, graph::Gaps>,
+    ends: graph::NamedEnds,
     /// Effects started with a request to be told of their end that ended
     /// since the last `take_finished`.
     finished: Vec<u64>,
@@ -423,6 +424,7 @@ struct SceneHost<'a> {
     buildings: &'a mut HashMap<u64, Option<Arc<surface::Building>>>,
     checked: &'a mut HashSet<String>,
     gaps: &'a mut HashMap<String, graph::Gaps>,
+    ends: &'a mut graph::NamedEnds,
     lot_at: Option<&'a dyn Fn([f32; 3]) -> Option<u64>>,
     ground: Option<&'a dyn Fn([f32; 3]) -> Result<f32>>,
 }
@@ -470,6 +472,10 @@ impl graph::Host for SceneHost<'_> {
             );
         }
         slot.insert(gaps.clone());
+    }
+
+    fn ends(&mut self) -> &mut graph::NamedEnds {
+        self.ends
     }
 
     fn lot_at(&self, position: [f32; 3]) -> Result<u64> {
@@ -557,6 +563,7 @@ impl Scene {
                     buildings: &mut self.buildings,
                     checked: &mut self.checked,
                     gaps: &mut self.gaps,
+                    ends: &mut self.ends,
                     lot_at: None,
                     ground: None,
                 };
@@ -733,6 +740,7 @@ impl Scene {
             buildings: &mut self.buildings,
             checked: &mut self.checked,
             gaps: &mut self.gaps,
+            ends: &mut self.ends,
             lot_at: Some(lot_at),
             ground: Some(ground),
         };

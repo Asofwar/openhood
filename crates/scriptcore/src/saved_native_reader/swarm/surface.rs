@@ -37,6 +37,19 @@ pub(super) fn supported_snow(surface: &Surface) -> bool {
         && surface.flags & !(SURFACE_COLLIDES | SURFACE_PLACES) == 0
 }
 
+/// Says once per reason that particles are not born for want of a ground.
+pub(super) fn report_groundless(error: &anyhow::Error) {
+    static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let reason = format!("{error:#}");
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !reported.contains(&reason) {
+        eprintln!("SWARM_GROUND particles left out: {reason}");
+        reported.push(reason);
+    }
+}
+
 /// Puts a newborn particle on the ground below it. Particles live in world
 /// coordinates here; a moving frame has no known ground.
 pub(super) fn place_on_ground(

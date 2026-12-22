@@ -26,7 +26,8 @@ use super::meta::{
     transform_point, velocity_frame, Child, Frame, Walk,
 };
 use super::surface::{
-    place_on_ground, supported_snow, supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
+    SURFACE_COLLIDES,
 };
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
@@ -722,7 +723,10 @@ impl Emitter {
         let e = self.desc();
         if e.flags & SURFACES != 0 {
             let surfaces = &e.environment.surfaces;
-            place_on_ground(surfaces, frame, &mut particle.position, host)?;
+            if let Err(error) = place_on_ground(surfaces, frame, &mut particle.position, host) {
+                report_groundless(&error);
+                return Ok(());
+            }
         }
         self.particles.push(particle);
         let index = self.particles.len() - 1;
@@ -2296,7 +2300,8 @@ pub(super) mod tests {
             heights(snow(SURFACE_COLLIDES, Some(5.)), None)?,
             [1.25, 1.5],
         );
-        assert!(heights(snow(2, None), None).is_err());
+        // Without a known ground the particle is not born.
+        assert!(heights(snow(2, None), None)?.is_empty());
         assert!(emitter({
             let mut row = row(SURFACES);
             row.environment.surfaces = vec![snow(16, None)];
