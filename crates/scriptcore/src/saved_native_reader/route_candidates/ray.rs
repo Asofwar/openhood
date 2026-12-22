@@ -202,6 +202,9 @@ pub(crate) struct RouteScene {
     key: (u64, u64),
     /// Bodies whose resources could not be read.
     unsettled: HashSet<u64>,
+    /// Collision volumes of plant models, `None` for an unreadable one. The
+    /// player's packages stay mounted, so a second read finds the same.
+    plants: HashMap<Tgi, Option<speedtree::Collision>>,
     records: Vec<Record>,
     unknown: Vec<(u64, u64, i32, Point, f32)>,
     buildings: RefCell<Buildings>,
@@ -494,9 +497,8 @@ impl Reader {
             trace: std::env::var_os("OPENHOOD_QUERY_TRACE").is_some(),
             ..RouteScene::default()
         };
-        let mut plants = HashMap::new();
         for object in self.world.iter() {
-            scene.add_body(self, object, &mut plants);
+            scene.add_body(self, object);
         }
         scene.records.sort_by(|a, b| a.place.cmp(&b.place));
         scene
@@ -504,14 +506,8 @@ impl Reader {
 }
 
 impl RouteScene {
-    /// Appends what the scene keeps of one object. `plants` holds the
-    /// collision volumes read so far.
-    fn add_body(
-        &mut self,
-        reader: &Reader,
-        object: &NativeObjectState,
-        plants: &mut HashMap<Tgi, Option<speedtree::Collision>>,
-    ) {
+    /// Appends what the scene keeps of one object.
+    fn add_body(&mut self, reader: &Reader, object: &NativeObjectState) {
         let owner = object.guid;
         if !object.spatial.query_visible
             || object.spatial.physics_visible_for_los.is_none()
@@ -532,6 +528,7 @@ impl RouteScene {
         }
         let level = object.location.map_or(i32::MAX, |loc| loc.level);
         let records = &mut self.records;
+        let plants = &mut self.plants;
         let mut add = |item: IndexItem| {
             let reach = item.bound_squared.sqrt();
             // The index refuses a record without a node, and both the rays
@@ -561,12 +558,17 @@ impl RouteScene {
                         .and_then(|c| c.tree.as_deref()),
                     ray_state(reader, owner),
                 ) {
-                    let collision = plants.entry(tree.key).or_insert_with(|| {
-                        let vfs = crate::resources::player_vfs().ok()?;
-                        let bytes = vfs.read(&vfs.find(&tree.key)?).ok()?;
-                        speedtree::collision(&bytes, tree.key).ok()
-                    });
-                    if let Some(shape) = *collision {
+                    let mut collision = plants.get(&tree.key).copied();
+                    if collision.is_none() {
+                        if let Ok(vfs) = crate::resources::player_vfs() {
+                            let bytes = vfs.find(&tree.key).and_then(|at| vfs.read(&at).ok());
+                            let shape =
+                                bytes.and_then(|bytes| speedtree::collision(&bytes, tree.key).ok());
+                            plants.insert(tree.key, shape);
+                            collision = Some(shape);
+                        }
+                    }
+                    if let Some(shape) = collision.flatten() {
                         tree.items(state, shape).into_iter().for_each(add);
                         return;
                     }
@@ -612,16 +614,16 @@ impl RouteScene {
 
         let mut built = Self {
             mask: self.mask,
+            plants: std::mem::take(&mut self.plants),
             ..Self::default()
         };
-        let mut plants = HashMap::new();
         // The world lists its objects by handle, and so do these lists.
         let handle = |guid: u64| reader.world.handle_for_guid(guid);
         for &guid in &changed {
             let Some(object) = handle(guid).and_then(|handle| reader.world.get(handle)) else {
                 continue;
             };
-            built.add_body(reader, object, &mut plants);
+            built.add_body(reader, object);
             if let Some(catalogued) = self.catalogued.get_mut() {
                 if let Some(entry) = catalogued_entry(reader, object) {
                     let at = catalogued.partition_point(|kept| handle(kept.0) < handle(guid));
@@ -647,6 +649,7 @@ impl RouteScene {
             }
         }
         self.unsettled = built.unsettled;
+        self.plants = built.plants;
         self.key = key;
         #[cfg(test)]
         self.assert_rebuilt(reader);

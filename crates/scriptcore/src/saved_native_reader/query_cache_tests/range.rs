@@ -930,6 +930,20 @@ fn a_joint_slot_child_in_its_holders_group_is_cast_at_the_static_frame() {
     assert_eq!(state.position, [790., 2., 793.]);
 }
 
+/// Hangs `child` in a plain slot of `parent`, `up` metres above it.
+pub(super) fn hang(world: &mut NativeObjects, child: u64, parent: u64, up: f32) {
+    use oh_world::native_objects::{NativeParent, SlotAttachment};
+
+    let slot = NativeParent {
+        guid: parent,
+        slot_hash: 1,
+        flags: [0, 0],
+    };
+    let frame = [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., 0.]];
+    let attached = world.attach_to_slot(child, slot, frame, false);
+    assert_eq!(attached, Some(SlotAttachment::Attached));
+}
+
 /// A plate 0x81 in an animated joint slot of the holder 0x80, with a food
 /// prop 0x82 in the plate's own plain slot. The three stand in different
 /// groups. The joint shows the plate one metre up; the slot's static frame
@@ -976,7 +990,7 @@ fn held_plate(model_instance: u64) -> SavedNativeReader {
     // Scripts create the food during play.
     let mut food = modelled(placed(0x82, [831., 0., 830.], model, None), LOTS[1]);
     food.managed_record = None;
-    // The list of windows holds whatever a catalog product can be read for.
+    // A catalog key makes it a candidate of the window search.
     food.catalog = Some(Tgi {
         type_id: oh_formats::types::OBJD,
         group: 0,
@@ -1183,6 +1197,75 @@ fn a_moved_holder_gives_new_sight_bodies_to_every_object_down_the_chain() {
     route_candidates::assert_sight_follows("moved holder", true, &[0x81, 0x82]);
 }
 
+/// Probes of a point or of the sky pass Sims and cast at bodies that sight
+/// between objects ignores.
+#[test]
+fn the_scene_of_point_probes_follows_each_change_too() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    let follows = |what: &str, changed: &[u64]| {
+        route_candidates::assert_scene_follows(true, what, true, changed);
+    };
+    route_candidates::open_scene(true);
+    follows("untouched", &[]);
+    set_object_position(0x80, [850., 0., 840.]);
+    follows("moved holder", &[0x81, 0x82]);
+    visible_for_los(0x82, Some(false));
+    // The body stays here, with another flag. Hiding takes it away.
+    follows("out of sight tests", &[0x82]);
+    set_object_hidden(0x82, 1);
+    follows("hidden", &[0x82]);
+}
+
+/// A few new records are inserted one by one, more are sorted in together.
+#[test]
+fn a_holder_of_many_bodies_takes_them_all_along() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    let bodies: Vec<u64> = (0x100..0x100 + 20).collect();
+    let others = 0x200..0x210;
+    let shaped = |mut object: NativeObjectState| {
+        object.visual = Some(Tgi {
+            type_id: oh_formats::types::VPXY,
+            group: 0,
+            instance: 0,
+        });
+        object
+    };
+    let held = bodies
+        .iter()
+        .map(|&guid| shaped(placed(guid, [830., 0., 830.], model, None)));
+    let apart = others.map(|guid| {
+        let along = 800. + (guid - 0x200) as f32 * 5.;
+        shaped(placed(guid, [along, 0., 840.], model, None))
+    });
+    let slots = NativeSpatialComponents {
+        slots: true,
+        ..Default::default()
+    };
+    let mut holder = placed(0x80, [840., 0., 840.], slots, None);
+    // No lots are mounted that could give it another Location.
+    holder.location = None;
+    let objects = std::iter::once(holder).chain(held).chain(apart);
+    let mut world = NativeObjects::from_saved(objects).unwrap();
+    for (at, &guid) in bodies.iter().enumerate() {
+        hang(&mut world, guid, 0x80, at as f32);
+    }
+    let _reader = mount(world, HashMap::new());
+    route_candidates::open_sight();
+    set_object_position(0x80, [850., 0., 840.]);
+    route_candidates::assert_sight_follows("moved holder", true, &bodies);
+}
+
 /// An animation shows what hangs from its bone elsewhere, and the sight scene
 /// is not told. Whatever it keeps stands on the static frame, until the holder
 /// itself walks or turns.
@@ -1233,6 +1316,7 @@ fn an_advancing_bone_keeps_the_sight_bodies_and_a_walking_holder_moves_them() {
     let places = || route_candidates::kept_places(0x82);
 
     route_candidates::open_sight();
+    // The food two links below the holder is a window candidate.
     advance(4.);
     follows("known shape, bone", true, &[]);
     assert_eq!(places(), [None, Some([840., 2.5, 843.])]);

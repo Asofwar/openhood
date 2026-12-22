@@ -44,13 +44,22 @@ impl QueryCache {
         reader: &Reader,
         point: bool,
     ) -> &mut RouteScene {
+        self.sight_scene_in(reader, point, query_cache_mode())
+    }
+
+    fn sight_scene_in(
+        &mut self,
+        reader: &Reader,
+        point: bool,
+        mode: QueryCacheMode,
+    ) -> &mut RouteScene {
         let index = usize::from(point);
         let mask = if point { POINT } else { SIGHT };
         let kept = match self.sight[index].take() {
             Some(mut scene) => {
                 let current = scene.key == reader.query_key();
-                if scene.refresh(reader) {
-                    if current || query_cache_mode() != QueryCacheMode::Check {
+                if current || (mode != QueryCacheMode::Off && scene.refresh(reader)) {
+                    if current || mode != QueryCacheMode::Check {
                         scene
                     } else {
                         checked(scene, reader)
@@ -210,7 +219,20 @@ pub(in crate::saved_native_reader) fn assert_sight_follows(
     partly: bool,
     changed: &[u64],
 ) {
+    assert_scene_follows(false, what, partly, changed);
+}
+
+/// The same for the scene of sight probes or, with `point`, of point probes.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn assert_scene_follows(
+    point: bool,
+    what: &str,
+    partly: bool,
+    changed: &[u64],
+) {
     use std::collections::{BTreeMap, BTreeSet};
+
+    let index = usize::from(point);
 
     let bodies = |scene: &RouteScene| {
         let mut bodies = BTreeMap::<u64, String>::new();
@@ -227,17 +249,17 @@ pub(in crate::saved_native_reader) fn assert_sight_follows(
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
         with_query_cache(reader, |cache| {
-            let mut scene = cache.sight[0].take().expect("sight scene in use");
+            let mut scene = cache.sight[index].take().expect("sight scene in use");
             let before = bodies(&scene);
             let refreshed = scene.refresh(reader);
             if !refreshed {
-                scene = reader.scene_for(SIGHT);
+                scene = reader.scene_for(scene.mask);
             }
             // The next step then has a list of windows to keep.
             scene.catalogued(reader);
             let after = bodies(&scene);
-            let difference = scene.difference(&reader.scene_for(SIGHT), reader);
-            cache.sight[0] = Some(scene);
+            let difference = scene.difference(&reader.scene_for(scene.mask), reader);
+            cache.sight[index] = Some(scene);
             (refreshed, before, after, difference)
         })
     };
@@ -250,13 +272,29 @@ pub(in crate::saved_native_reader) fn assert_sight_follows(
     assert_eq!(differ.copied().collect::<Vec<_>>(), changed, "{what}");
 }
 
+/// How many plant models of the sight scene have a collision shape, and how
+/// many have none that can be read.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn plant_shapes(reader: &Reader) -> (usize, usize) {
+    with_query_cache(reader, |cache| {
+        let plants = &cache.sight_scene(reader, false).plants;
+        let read = plants.values().flatten().count();
+        (read, plants.len() - read)
+    })
+}
+
 /// Makes the sight scene of the mounted world.
 #[cfg(test)]
 pub(in crate::saved_native_reader) fn open_sight() {
+    open_scene(false);
+}
+
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn open_scene(point: bool) {
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
     with_query_cache(reader, |cache| {
-        cache.sight_scene(reader, false).catalogued(reader);
+        cache.sight_scene(reader, point).catalogued(reader);
     });
 }
 
@@ -315,6 +353,57 @@ mod tests {
         let difference = difference.unwrap();
         assert!(difference.starts_with("first=bodies["), "{difference}");
         assert_eq!(owners, [17, 18]);
+    }
+
+    /// `OPENHOOD_QUERY_CACHE=off` trusts no scene past a change.
+    #[test]
+    fn a_scene_is_built_afresh_after_a_change_when_the_cache_is_off() {
+        let sim = |guid, x| bridge_tests::object(guid, [x, 1., 30.], true);
+        let human = |guid| (guid, crate::saved_native_reader::SavedSpatialShape::Human);
+        let objects = vec![sim(17, 30.), sim(18, 40.)];
+        let (same_revision, next_revision) =
+            bridge_tests::mounted(objects, &[human(17), human(18)], |_| {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                let owners = |reader: &Reader| {
+                    with_query_cache(reader, |cache| {
+                        let scene = cache.sight_scene_in(reader, false, QueryCacheMode::Off);
+                        let mut owners: Vec<_> = scene.records.iter().map(|r| r.owner).collect();
+                        owners.sort_unstable();
+                        // The next look shows whether this scene was kept.
+                        scene.records.retain(|record| record.owner != 17);
+                        owners
+                    })
+                };
+                owners(reader);
+                let same_revision = owners(reader);
+                reader.touch(18);
+                (same_revision, owners(reader))
+            });
+        assert_eq!(same_revision, [18]);
+        assert_eq!(next_revision, [17, 18]);
+    }
+
+    #[test]
+    fn an_unreadable_plant_stays_known_past_a_change() {
+        let sim = bridge_tests::object(17, [30., 1., 30.], true);
+        let shapes = [(17, crate::saved_native_reader::SavedSpatialShape::Human)];
+        let key = oh_dbpf::Tgi {
+            type_id: 0x021D_7E8C,
+            group: 0,
+            instance: 0x7117,
+        };
+        let kept = bridge_tests::mounted(vec![sim], &shapes, |_| {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let mut scene = reader.scene_for(SIGHT);
+            scene.plants.insert(key, None);
+            reader.touch(17);
+            scene
+                .refresh(reader)
+                .then(|| scene.plants.get(&key).copied())
+        });
+        assert_eq!(kept, Some(Some(None)));
     }
 
     #[test]

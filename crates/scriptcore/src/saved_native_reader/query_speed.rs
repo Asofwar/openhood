@@ -428,9 +428,136 @@ pub(crate) fn time_sight_queries() -> String {
         destroyed.set(destroyed.get() + usize::from(gone));
     });
     println!("SIGHT_SPEED destroyed {}", destroyed.get());
+    with_reader(|reader| {
+        let (read, unreadable) = route_candidates::plant_shapes(reader);
+        println!("SIGHT_SPEED plant models with a shape {read}, unreadable {unreadable}");
+    });
     assert!(
         destroyed.get() > sims.len() / 2,
         "too few targets destroyed"
     );
     looks.answers
+}
+
+/// Lot queries after an edit: the lists alone, and with the check of the
+/// simulator tables every query ends with.
+#[derive(Default)]
+struct LotTimes {
+    first: Vec<Duration>,
+    later: Vec<Duration>,
+    whole: Vec<Duration>,
+    matches: usize,
+    answers: String,
+}
+
+impl LotTimes {
+    /// Asks for the objects of `lot`, once after the edit and again by room.
+    fn ask(&mut self, lot: u64) {
+        for (index, room) in [-1, -1, 0, 1, 3].into_iter().enumerate() {
+            with_reader(|reader| {
+                let mut found = QueryCandidates::default();
+                let started = Instant::now();
+                lot_candidates_cached(reader, lot, room, &mut found);
+                let times = if index == 0 {
+                    &mut self.first
+                } else {
+                    &mut self.later
+                };
+                times.push(started.elapsed());
+                let mut expected = QueryCandidates::default();
+                lot_candidates_reference(reader, lot, room, &mut expected);
+                assert_eq!(
+                    (&found.confirmed, &found.uncertain),
+                    (&expected.confirmed, &expected.uncertain),
+                    "{lot:016X} {room}"
+                );
+                self.matches += found.confirmed.len();
+                self.answers += &format!(
+                    "{lot:016X} {room} {:X?} {:X?}\n",
+                    found.confirmed, found.uncertain
+                );
+            });
+            let started = Instant::now();
+            std::hint::black_box(lot_query_candidates(lot, room, QueryKind::Collect));
+            self.whole.push(started.elapsed());
+        }
+    }
+
+    fn print(&mut self, stage: &str) {
+        let line = |times: &mut Vec<Duration>| {
+            times.sort_unstable();
+            let us = |time: Duration| time.as_secs_f64() * 1e6;
+            let mean = us(times.iter().sum()) / times.len() as f64;
+            let at = |part: usize| us(times[(times.len() - 1) * part / 100]);
+            let text = format!("mean {mean:.1} p50 {:.1} p90 {:.1}", at(50), at(90));
+            times.clear();
+            text
+        };
+        println!(
+            "LOT_SPEED {stage}: first {} | repeated {} | with simulator check {} us, {} matches",
+            line(&mut self.first),
+            line(&mut self.later),
+            line(&mut self.whole),
+            std::mem::take(&mut self.matches)
+        );
+    }
+}
+
+/// Times lot queries after edits. Each answer must equal the full walk.
+/// Returns the answers in the order asked.
+pub(crate) fn time_lot_queries() -> String {
+    TIMED.store(true, Ordering::Relaxed);
+    with_reader(|reader| reader.pending_adds_started = true);
+    let sims = placed(|object| object.spatial.sim);
+    let things: Vec<_> = placed(|object| !object.spatial.sim && object.spatial.model)
+        .into_iter()
+        .step_by(97)
+        .collect();
+    let lots = with_reader(|reader| {
+        let mut lots: Vec<_> = reader.lot_ids.iter().copied().collect();
+        lots.sort_unstable();
+        let started = Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(LotCache::new(reader));
+        }
+        println!(
+            "LOT_SPEED lists built afresh {:?}, {} lots, {} objects",
+            started.elapsed() / 20,
+            lots.len(),
+            reader.world.len()
+        );
+        lots
+    });
+    let mut times = LotTimes::default();
+    let stage = |times: &mut LotTimes,
+                 name: &str,
+                 objects: &[(u64, [f32; 3])],
+                 edit: &dyn Fn(u64, [f32; 3])| {
+        for (index, &(guid, at)) in objects.iter().enumerate() {
+            edit(guid, at);
+            // The lot of the changed object, and in turn every other one.
+            let own = with_reader(|reader| manager_of_object(reader, guid));
+            let own = own.filter(|lot| lots.contains(lot));
+            times.ask(own.unwrap_or(lots[index % lots.len()]));
+            times.ask(lots[(index * 7 + 3) % lots.len()]);
+        }
+        times.print(name);
+    };
+    stage(&mut times, "untouched", &sims, &|_, _| ());
+    stage(&mut times, "moved sim", &sims, &|guid, [x, y, z]| {
+        set_object_position(guid, [x + 0.25, y, z]);
+    });
+    stage(&mut times, "moved thing", &things, &|guid, [x, y, z]| {
+        set_object_position(guid, [x + 0.25, y, z]);
+    });
+    stage(&mut times, "thing to another lot", &things, &|guid, _| {
+        move_object_to_manager(guid, lots[guid as usize % lots.len()]);
+    });
+    stage(&mut times, "material blends", &sims, &|_, _| {
+        with_reader(|reader| reader.world.advance_material_blends(0.02));
+    });
+    stage(&mut times, "destroyed thing", &things, &|guid, _| {
+        let _ = destroy_saved(guid);
+    });
+    times.answers
 }
