@@ -1273,8 +1273,18 @@ pub(super) struct PuddleLot {
     exterior: Vec<u8>,
     sea_level: Option<f32>,
     cut_by_sea: bool,
-    /// Read by the first question about weather; `None` when unreadable.
-    roofs: std::sync::OnceLock<Option<RoofPlan>>,
+    /// Read by the first question about weather.
+    roofs: std::sync::OnceLock<RoofPlan>,
+}
+
+/// Point queries load a lot anew each time; its bad roofs are named once.
+fn first_roof_failure(lot_id: u64) -> bool {
+    static NAMED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    NAMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(lot_id)
 }
 
 /// Loads the puddle view of a saved lot. `None` for a diving lot, which
@@ -1373,21 +1383,21 @@ impl PuddleLot {
             .is_some_and(|sectors| sectors & part.sector != 0)
     }
 
-    /// The lot's roofs. A lot whose roofs cannot be read counts as open.
-    fn roofs(&self) -> Option<&RoofPlan> {
-        self.roofs
-            .get_or_init(|| {
-                Roofs::read(&self.package, self.lot_id, self.dimensions)
-                    .and_then(|roofs| roofs.plan(&self.package))
-                    .map_err(|error| {
-                        eprintln!(
-                            "LOT_FAIL check=weather_roofs lot={:016X}: {error:#}",
-                            self.lot_id
-                        );
-                    })
-                    .ok()
-            })
-            .as_ref()
+    /// The lot's roofs without those that cannot be read.
+    fn roofs(&self) -> &RoofPlan {
+        self.roofs.get_or_init(|| {
+            let (plan, failure) = match Roofs::read(&self.package, self.lot_id, self.dimensions) {
+                Ok(roofs) => roofs.plan(&self.package),
+                Err(error) => (RoofPlan::default(), Some(error)),
+            };
+            if let Some(error) = failure.filter(|_| first_roof_failure(self.lot_id)) {
+                eprintln!(
+                    "LOT_FAIL check=weather_roofs lot={:016X}: {error:#}",
+                    self.lot_id
+                );
+            }
+            plan
+        })
     }
 
     /// A floor above the part on any level.
@@ -1425,10 +1435,7 @@ impl PuddleLot {
     /// floor sectors. The sea and the wetness map do not enter this test.
     pub(super) fn uncovered_for_leaves(&self, part: crate::rain_puddles::Part) -> bool {
         let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-        !self.floored(part)
-            && !self
-                .roofs()
-                .is_some_and(|roofs| roofs.stops_leaves(centre, part.level))
+        !self.floored(part) && !self.roofs().stops_leaves(centre, part.level)
     }
 
     /// Snow may lie on the part and rain may gather there: not below
@@ -1465,10 +1472,7 @@ impl PuddleLot {
                 }
             }
         }
-        !self.floored(part)
-            && !self
-                .roofs()
-                .is_some_and(|roofs| roofs.keeps_dry(centre, part.level))
+        !self.floored(part) && !self.roofs().keeps_dry(centre, part.level)
     }
 
     /// Both vertices of the sector's outer edge have lot terrain above the
