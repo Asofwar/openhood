@@ -526,7 +526,7 @@ fn an_object_taken_into_a_slot_frees_its_old_spot() {
 }
 
 /// A created object with the scene's slot table, on the lot or nowhere yet.
-fn slot_holder(lot: Option<u64>) -> u64 {
+pub(super) fn slot_holder(lot: Option<u64>) -> u64 {
     use crate::saved_native_reader::{
         add_object_to_managers, publish_object, stage_object, SavedPlacedLocation,
         DETACHED_POSITION,
@@ -1563,7 +1563,7 @@ fn installed(catalog: Tgi) -> u64 {
 }
 
 /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
-fn with_p01(run: impl FnOnce(&Arc<Package>)) {
+pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
     extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }

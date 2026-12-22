@@ -61,6 +61,7 @@ pub(super) fn configure_in(
 /// Post event 0x0B. The default scene is independent of the object's manager.
 /// The caller submits deferred sounds after releasing the reader lock.
 pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) -> Vec<(u32, String)> {
+    super::motion::place_created(reader, guid);
     let Some(object) = reader
         .world
         .handle_for_guid(guid)

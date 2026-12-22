@@ -27,6 +27,8 @@ mod stairs;
 #[cfg(test)]
 mod walk;
 mod world_blockers;
+#[cfg(native_stubs)]
+pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
@@ -155,6 +157,8 @@ pub(crate) struct SavedWorldRouting {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reach {
     pub(crate) center: [f32; 2],
+    /// The lowest and the highest floor of a lot that they are on, when known.
+    pub(crate) floors: Option<[i32; 2]>,
     /// With the padding used on a lot.
     pub(crate) lot: f32,
     /// With the wider margins of the world's own contours.
@@ -261,6 +265,13 @@ impl SavedWorldRouting {
         self.portals.insert(id, portals);
         self.portal_locks.insert(id, false);
         Ok(())
+    }
+
+    /// The size and ground level that the world blockers need of a lot.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn set_footing(&mut self, lot: u64, dimensions: [u32; 2], base: i32) {
+        self.footings
+            .insert(lot, settled::Footing { dimensions, base });
     }
 
     #[cfg(native_stubs)]
@@ -382,6 +393,21 @@ impl SavedWorldRouting {
         }
     }
 
+    /// [`Self::suspend_shapes`] for a created object, which need not have had
+    /// a shape before.
+    #[track_caller]
+    #[cfg(native_stubs)]
+    pub(crate) fn suspend_created(&mut self, owner: u64, lot: Option<u64>, reach: Option<Reach>) {
+        self.blockers.invalidate(owner, |_, _, _| {});
+        self.suspend_shapes(owner, lot, reach);
+        if !self.owner_removed(owner) {
+            let based = false;
+            self.misplaced
+                .insert(owner, Misplaced { lot, reach, based });
+            self.stale_shapes.touch();
+        }
+    }
+
     /// Stale only because its base outline could not be carried along.
     pub(crate) fn is_uncarried(&self, owner: u64) -> bool {
         self.misplaced.get(&owner).is_some_and(|found| found.based)
@@ -438,7 +464,10 @@ impl SavedWorldRouting {
     #[cfg(native_stubs)]
     pub(crate) fn largest_padding(&self, owner: u64) -> Option<f32> {
         use crate::route_search::planner::world_blockers::largest_padding;
-        let mut shapes = self.owned_shapes(owner);
+        let mut shapes = self.owned_shapes(owner).peekable();
+        if shapes.peek().is_none() {
+            return Some(settled::REFERENCE_PADDING);
+        }
         shapes.try_fold(0.0_f32, |most, (lot, shape)| {
             let geometry = &self.shape_spaces.get(&lot)?.geometry;
             Some(most.max(largest_padding(geometry, shape.index)?))

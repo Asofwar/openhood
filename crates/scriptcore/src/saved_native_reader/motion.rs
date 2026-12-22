@@ -90,6 +90,13 @@ pub(super) fn reindex_moved(
 #[cfg(native_stubs)]
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
+    let left = !joined && is_loose_vehicle(reader, guid);
+    if builds_shape(reader, guid) {
+        if !left {
+            place_created(reader, guid);
+        }
+        return;
+    }
     if !reader
         .routing
         .as_ref()
@@ -103,7 +110,7 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>,
                 .shape_poses
                 .entry(guid)
                 .or_insert(ShapePose::at(before));
-            if joined || !is_loose_vehicle(reader, guid) {
+            if !left {
                 carry_shapes(reader, guid);
             }
         }
@@ -160,7 +167,9 @@ pub(super) fn shape_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPo
     };
     subtree_insertions(reader, guid)
         .into_iter()
-        .filter(|&(id, _)| routing.has_owner(id) || routing.owner_removed(id))
+        .filter(|&(id, _)| {
+            routing.has_owner(id) || routing.owner_removed(id) || builds_shape(reader, id)
+        })
         .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?)))
         .collect()
 }
@@ -219,50 +228,19 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
 /// only when asked for a world footprint (`anywhere`).
 #[cfg(native_stubs)]
 pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
+    if builds_shape(reader, guid) {
+        place_created(reader, guid);
+        return;
+    }
     let on_carrier = super::footprints::on_carrier(reader, guid);
-    // An attached object is on the lot and level of its topmost parent, and
-    // a move of that parent leaves its own cached placement behind.
-    let root = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| super::location_root(reader, reader.world.get(handle)?))
-        .filter(|root| root.location.is_some())
-        .map_or(guid, |root| root.guid);
+    let after = reader.world.world_pose(guid);
+    let (lot, level) = standing_place(reader, guid);
     let Some(routing) = reader
         .routing
         .as_mut()
         .filter(|r| !r.owner_removed(guid) || r.waits_for_place(guid))
     else {
         return;
-    };
-    let after = reader.world.world_pose(guid);
-    // The footprint is registered where the object stands. A cached placement
-    // names both lot and level. Without a cached
-    // placement (as after detaching an object the global manager holds) the
-    // lot under its position decides, by the rule route placement uses; lot 0
-    // is outside every lot.
-    let global = reader.global_object_group;
-    let (lot, level) = match reader.locations.get(&root) {
-        Some(placed) => (Some(placed.lot), Some(placed.level)),
-        None => {
-            let position = reader.world.world_pose(root).map(|pose| pose.position);
-            let group = position.and_then(|position| {
-                manager_for_position(global, &reader.lot_ids, Some(&*routing), 0, position)
-            });
-            let own = reader
-                .world
-                .handle_for_guid(root)
-                .and_then(|handle| reader.world.get(handle)?.location);
-            let level = match (own, group, position) {
-                (Some(own), Some(lot), Some(position))
-                    if own.level == i32::MAX && lot != global =>
-                {
-                    location_at(own, lot, global, position, false).map(|(found, _)| found.level)
-                }
-                _ => own.map(|own| own.level),
-            };
-            (group.map(|id| if id == global { 0 } else { id }), level)
-        }
     };
     let exterior = routing.blockers.exterior_info(guid);
     if on_carrier || (lot == Some(0) && !anywhere && exterior.is_none()) {
@@ -373,6 +351,140 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     }
 }
 
+/// The lot and the level that the footprint of the object belongs to.
+#[cfg(native_stubs)]
+pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option<i32>) {
+    // An attached object is on the lot and level of its topmost parent, and
+    // a move of that parent leaves its own cached placement behind.
+    let root = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| super::location_root(reader, reader.world.get(handle)?))
+        .filter(|root| root.location.is_some())
+        .map_or(guid, |root| root.guid);
+    // The footprint is registered where the object stands. A cached placement
+    // names both lot and level. Without a cached
+    // placement (as after detaching an object the global manager holds) the
+    // lot under its position decides, by the rule route placement uses; lot 0
+    // is outside every lot.
+    let global = reader.global_object_group;
+    match reader.locations.get(&root) {
+        Some(placed) => (Some(placed.lot), Some(placed.level)),
+        None => {
+            let position = reader.world.world_pose(root).map(|pose| pose.position);
+            let group = position.and_then(|position| {
+                manager_for_position(
+                    global,
+                    &reader.lot_ids,
+                    reader.routing.as_ref(),
+                    0,
+                    position,
+                )
+            });
+            let own = reader
+                .world
+                .handle_for_guid(root)
+                .and_then(|handle| reader.world.get(handle)?.location);
+            let level = match (own, group, position) {
+                (Some(own), Some(lot), Some(position))
+                    if own.level == i32::MAX && lot != global =>
+                {
+                    location_at(own, lot, global, position, false).map(|(found, _)| found.level)
+                }
+                _ => own.map(|own| own.level),
+            };
+            (group.map(|id| if id == global { 0 } else { id }), level)
+        }
+    }
+}
+
+/// A created object with a footprint has no saved shape to carry. A Sim's
+/// and a footprint in the world are registered elsewhere.
+#[cfg(native_stubs)]
+pub(super) fn builds_shape(reader: &Reader, guid: u64) -> bool {
+    let world = &reader.world;
+    reader.dynamic.contains_key(&guid)
+        && reader.footprints.contains_key(&guid)
+        && world
+            .handle_for_guid(guid)
+            .and_then(|handle| world.get(handle))
+            .is_some_and(|object| !object.spatial.sim)
+        && reader
+            .routing
+            .as_ref()
+            .is_some_and(|routing| routing.blockers.exterior_info(guid).is_none())
+}
+
+/// Builds the shape of a created object where it stands now, or takes it out
+/// where the original registers none: without a manager, on a Sim or a
+/// vehicle, outside every lot, and without an enabled routing area.
+#[cfg(native_stubs)]
+pub(super) fn place_created(reader: &mut Reader, guid: u64) {
+    use super::footprints::{self, ObjectFootprint};
+    if !builds_shape(reader, guid) {
+        return;
+    }
+    if let Some(routing) = reader.routing.as_mut() {
+        // Its lot was deleted while it stood there.
+        if routing.waits_for_place(guid) {
+            routing.set_footprint_registration(guid, true);
+        }
+        if routing.owner_removed(guid) {
+            return;
+        }
+    }
+    footprints::load_created(reader, guid);
+    let after = reader.world.world_pose(guid);
+    let (lot, level) = standing_place(reader, guid);
+    // The original registers a footprint without a level on level 0.
+    let level = level.map(|level| if level == i32::MAX { 0 } else { level });
+    let held = super::manager_of_object(reader, guid).is_some_and(|manager| manager != 0);
+    let shown = matches!(reader.footprints.get(&guid),
+        Some(ObjectFootprint::Loaded(state)) if state.registered);
+    let absent = !held || !shown || lot == Some(0) || footprints::on_carrier(reader, guid);
+    let first = match (after, lot, level) {
+        _ if absent => Ok(None),
+        (None, ..) => Err("no_pose"),
+        (_, None, _) => Err("no_lot"),
+        (_, _, None) => Err("no_level"),
+        (Some(pose), Some(lot), Some(level)) => {
+            footprints::first_shape(reader, guid, pose, lot, level)
+                .map(|first| first.map(|first| ((lot, level), first)))
+        }
+    };
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    let refused = match first {
+        Ok(None) => return routing.withdraw_created(guid),
+        Ok(Some((place, first))) => routing.register_created(guid, place, first).err(),
+        Err(cause) => Some(cause),
+    };
+    if let Some(cause) = refused {
+        trace_carry_refused(guid, cause, None, after, lot, level);
+        let footprint = match reader.footprints.get(&guid) {
+            Some(ObjectFootprint::Loaded(state)) => Some(state),
+            _ => None,
+        };
+        let copies = reader
+            .components
+            .get(&guid)
+            .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+            .unwrap_or_default();
+        let reach =
+            after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
+        let floors = level.zip(footprint).and_then(|(level, state)| {
+            let (offsets, false) = state.shape_levels() else {
+                return None;
+            };
+            let on = |offset: &i8| level.checked_add(i32::from(*offset));
+            Some([on(offsets.first()?)?, on(offsets.last()?)?])
+        });
+        let reach = reach.map(|reach| crate::saved_world_routing::Reach { floors, ..reach });
+        routing.suspend_created(guid, lot, reach);
+    }
+}
+
 /// Circles around the object at `after` that hold its footprint, however it
 /// is turned or tilted: from the outline built at `base`, or from all areas
 /// of its footprint, whichever of them are enabled.
@@ -408,6 +520,7 @@ fn shape_reach(
     (x.is_finite() && z.is_finite() && world.is_finite()).then_some(
         crate::saved_world_routing::Reach {
             center: [x, z],
+            floors: None,
             lot,
             world,
         },
@@ -421,6 +534,7 @@ pub(super) fn recarry(guid: u64) {
         return;
     };
     if let Some(reader) = readers.active.as_mut() {
+        place_created(reader, guid);
         carry_stale(reader, [guid]);
     }
 }

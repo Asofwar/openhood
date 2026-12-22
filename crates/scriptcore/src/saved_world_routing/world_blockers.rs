@@ -10,11 +10,12 @@ use super::{settled::Footing, LotShapeSpaces, SavedWorldObject, SavedWorldRoutin
 use crate::route_search::planner::world_blockers::ShapeOwner;
 
 pub(super) struct OwnerShapes {
-    lot: u64,
-    owner_kind: ShapeOwner,
-    indices: Vec<u32>,
+    pub(super) lot: u64,
+    pub(super) owner_kind: ShapeOwner,
+    /// Register IDs on the lot. A created object has no saved shapes.
+    pub(super) indices: Vec<u32>,
     /// The level the shapes were saved on.
-    level: i32,
+    pub(super) level: i32,
 }
 
 /// A saved object whose shapes may be on a lot.

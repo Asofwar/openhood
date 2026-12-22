@@ -322,6 +322,21 @@ impl SavedSearchWorld<'_> {
         Ok(true)
     }
 
+    /// Whether no routing shape lies under the outline.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn unshaped(
+        &self,
+        lot: u64,
+        level: i32,
+        polygon: &[[f32; 2]],
+    ) -> Result<bool, Unsupported> {
+        let (_, tables) = self.lot_register(lot)?;
+        let geometry = tables.geometry.as_ref().ok_or(Unsupported)?;
+        let cache = PortalCheckCache::default();
+        let hits = geometry.active_footprints_in(level, Probe::Convex(polygon), false, &cache)?;
+        Ok(hits.is_empty())
+    }
+
     pub(in crate::route_search) fn footprint_blocks(
         &self,
         handle: u64,
