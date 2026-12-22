@@ -575,7 +575,7 @@ pub(crate) mod scene_entry;
 #[cfg(native_stubs)]
 pub(crate) mod scene_media;
 #[cfg(any(native_stubs, test))]
-mod shape_rays;
+pub(crate) mod shape_rays;
 #[cfg(native_stubs)]
 pub(crate) mod shore_places;
 #[cfg(any(native_stubs, test))]

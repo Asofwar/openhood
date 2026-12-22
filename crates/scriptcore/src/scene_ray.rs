@@ -9,6 +9,8 @@
 
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
+use crate::saved_native_reader::shape_rays::cuboid;
+
 pub(crate) mod roofs;
 
 /// Length of the ray from the eye, in metres.
@@ -247,6 +249,19 @@ pub(crate) struct WallBox {
     pub(crate) exact_top: bool,
 }
 
+impl WallBox {
+    /// Half sizes along the wall, up and across; `None` for an empty box.
+    fn half_sizes(&self) -> Option<[f32; 3]> {
+        let run = [self.b[0] - self.a[0], self.b[1] - self.a[1]];
+        let length = (run[0] * run[0] + run[1] * run[1]).sqrt();
+        (length > 0. && self.top > self.bottom).then_some([
+            length / 2.,
+            (self.top - self.bottom) / 2.,
+            WALL_THICKNESS / 2.,
+        ])
+    }
+}
+
 /// The walls of one lot and where the lot lies in the world.
 pub(crate) struct WallLot<'a> {
     pub(crate) frame: ([f32; 3], f32),
@@ -284,74 +299,121 @@ pub(crate) fn wall_hit<'a>(
     nearest
 }
 
-/// TS3W's spatial index found a wall the segment starts in or on, and
-/// OpenHood cannot tell whether it meets that wall at once or not at all.
+/// The segment starts within a wall's plan at a height where OpenHood
+/// cannot tell whether TS3W's spatial index has the wall there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WallDoubt;
 
-/// How far a start may lie from a wall face, or a segment's unit direction
-/// from the slab across the wall's length, before OpenHood's frame and
-/// TS3W's rounding could disagree. World coordinates run to about 2000 m,
-/// where a single-precision step is about 1e-4 m.
-const WALL_START_DOUBT: f32 = 1e-3;
-const WALL_ACROSS_DOUBT: f32 = 1e-5;
-/// The distance at which TS3W's box meets a segment with no run along the
-/// wall: the initial near bound of its slab test.
-const WALL_AT_ONCE: f32 = 1e-10;
+/// How far a start may lie from the bottom or top of a wall before
+/// OpenHood's floor heights and TS3W's could disagree.
+const WALL_HEIGHT_DOUBT: f32 = 1e-3;
 
-/// Where the segment first enters a wall of any lot, as [`wall_hit`]
-/// finds it, but with the walls TS3W's spatial index keeps: a wall box the
-/// segment starts in has its entry behind the start and is not met. A
-/// vertical segment has no run along the wall (walls turn only about the
-/// vertical) and leaves the first slab unset, so the box is met at once.
-/// For any other segment, a run along the wall too small to tell from
-/// TS3W's rotation (zero included), a start near a face, and a start over
-/// the wall's plan whose top is not restored are doubtful.
+/// Where TS3W's spatial index keeps a wall: the centre of its box and its
+/// turn about the vertical as the `y` and `w` of a quaternion. Whether a
+/// line has a run along the wall is decided at `FLT_EPSILON`, so the
+/// rounding of single precision is part of the rule and the steps here
+/// follow the original's: half angles for the lot, a matrix for the wall in
+/// the lot, a quaternion from the product.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WallPose {
+    centre: [f32; 3],
+    turn: [f32; 2],
+}
+
+impl WallPose {
+    fn new((origin, heading): ([f32; 3], f32), wall: &WallBox) -> Self {
+        // The original keeps double-width results of the trigonometry until
+        // it stores them.
+        let sin_cos = |angle: f32| {
+            let (sin, cos) = f64::from(angle).sin_cos();
+            (sin as f32, cos as f32)
+        };
+        let (sin, cos) = sin_cos(heading / 2.);
+        let (y, w) = (
+            std::f32::consts::SQRT_2 * sin,
+            std::f32::consts::SQRT_2 * cos,
+        );
+        let lot = [w * y, 0.5 - y * y + 0.5];
+        let run = [wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]];
+        let yaw = f64::from(-run[1]).atan2(f64::from(run[0])) as f32;
+        let own = sin_cos(yaw);
+        let middle = [
+            (wall.a[0] + wall.b[0]) * 0.5,
+            (wall.bottom + wall.top) * 0.5,
+            (wall.a[1] + wall.b[1]) * 0.5,
+        ];
+        let sin = own.0 * lot[1] + own.1 * lot[0];
+        let cos = own.1 * lot[1] - own.0 * lot[0];
+        // The vertical outweighs the other axes up to 120 degrees.
+        let trace = 1. + cos + cos;
+        let turn = if trace > 0. {
+            let root = (trace + 1.).sqrt();
+            [(sin + sin) * (0.5 / root), root * 0.5]
+        } else {
+            let root = (1. - (cos + cos) + 1.).sqrt();
+            [root * 0.5, (sin + sin) * (0.5 / root)]
+        };
+        Self {
+            centre: [
+                middle[0] * lot[1] + middle[2] * lot[0] + origin[0],
+                middle[1] + origin[1],
+                middle[2] * lot[1] - middle[0] * lot[0] + origin[2],
+            ],
+            turn,
+        }
+    }
+
+    /// A world vector in the axes of the box: along the wall, up, across.
+    fn local(&self, [x, up, z]: [f32; 3]) -> [f32; 3] {
+        let [y, w] = [-self.turn[0], self.turn[1]];
+        let (a, b) = (y * z + w * x, w * z - y * x);
+        [2. * (y * b) + x, up, z - 2. * (y * a)]
+    }
+}
+
+/// Where the segment first enters a wall of any lot, as a fraction of it,
+/// among the walls TS3W's spatial index keeps. Unlike [`wall_hit`], a box
+/// the segment starts in or on has its entry at or behind the start and is
+/// not met. The exception is a segment without a run along the wall
+/// (vertical, or straight across): the slab along the wall then leaves the
+/// near bound at its initial value just ahead of the start, and the box is
+/// met at once. A start in the plan of a wall close to its bottom or top,
+/// or under a top that is not restored, is doubtful.
 pub(crate) fn index_wall_hit<'a>(
     start: [f32; 3],
     end: [f32; 3],
     lots: impl IntoIterator<Item = &'a WallLot<'a>>,
 ) -> Result<Option<f32>, WallDoubt> {
-    // Walls turn only about the vertical, so only a vertical segment has
-    // exactly no run along a wall in TS3W's frame too.
-    let vertical = start[0] == end[0] && start[2] == end[2];
+    let run: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
+    let length = (run[0] * run[0] + run[2] * run[2] + run[1] * run[1]).sqrt();
+    if !(length > 0. && length.is_finite()) {
+        return Ok(None);
+    }
+    let inverse = 1. / length;
+    let direction = run.map(|step| step * inverse);
     let mut nearest: Option<f32> = None;
     for lot in lots {
-        let (origin, heading) = lot.frame;
-        let (sin, cos) = heading.sin_cos();
-        let to_local = |[x, y, z]: [f32; 3]| [cos * x - sin * z, y, sin * x + cos * z];
-        let from = to_local(std::array::from_fn(|i| start[i] - origin[i]));
-        let to = to_local(std::array::from_fn(|i| end[i] - origin[i]));
         for wall in lot.walls {
             if lot.top.is_some_and(|top| wall.level > top) {
                 continue;
             }
-            let Some((origin, direction, half)) = box_frame(from, to, wall) else {
+            let Some(half) = wall.half_sizes() else {
                 continue;
             };
-            let depth = |axes: &[usize]| {
-                axes.iter()
-                    .map(|&axis| half[axis] - origin[axis].abs())
-                    .fold(f32::INFINITY, f32::min)
-            };
-            let plan = depth(&[0, 2]);
-            let start = depth(&[0, 1, 2]);
-            let rough = !wall.exact_top && plan > -WALL_START_DOUBT && origin[1] > -half[1];
-            if start.abs() <= WALL_START_DOUBT || rough {
-                return Err(WallDoubt);
-            }
-            let hit = if start > 0. {
-                let length = direction.iter().map(|d| d * d).sum::<f32>().sqrt();
-                if vertical && length > 0. {
-                    Some(WALL_AT_ONCE / length)
-                } else if length > 0. && direction[0].abs() / length <= WALL_ACROSS_DOUBT {
+            let pose = WallPose::new(lot.frame, wall);
+            let origin = pose.local(std::array::from_fn(|i| start[i] - pose.centre[i]));
+            let inside = |axis: usize| half[axis] - origin[axis].abs();
+            if inside(0) >= 0. && inside(2) >= 0. {
+                let near_end = inside(1).abs() <= WALL_HEIGHT_DOUBT;
+                let rough = !wall.exact_top && origin[1] > -half[1];
+                if near_end || rough {
                     return Err(WallDoubt);
-                } else {
-                    None
                 }
-            } else {
-                box_hit(from, to, wall)
-            };
+            }
+            let hit = cuboid(origin, pose.local(direction), half)
+                .filter(|&distance| distance > 0.)
+                .map(|distance| distance * inverse)
+                .filter(|&t| t < 1.);
             if let Some(t) = hit {
                 if nearest.is_none_or_greater(t) {
                     nearest = Some(t);
@@ -370,11 +432,9 @@ fn box_frame(
     to: [f32; 3],
     wall: &WallBox,
 ) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let half = wall.half_sizes()?;
     let along = [wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]];
     let length = (along[0] * along[0] + along[1] * along[1]).sqrt();
-    if !(length > 0. && wall.top > wall.bottom) {
-        return None;
-    }
     let (u, w) = (
         [along[0] / length, along[1] / length],
         [-along[1] / length, along[0] / length],
@@ -383,11 +443,6 @@ fn box_frame(
         (wall.a[0] + wall.b[0]) / 2.,
         (wall.bottom + wall.top) / 2.,
         (wall.a[1] + wall.b[1]) / 2.,
-    ];
-    let half = [
-        length / 2.,
-        (wall.top - wall.bottom) / 2.,
-        WALL_THICKNESS / 2.,
     ];
     let axes = |p: [f32; 3]| [p[0] * u[0] + p[2] * u[1], p[1], p[0] * w[0] + p[2] * w[1]];
     let origin = axes(std::array::from_fn(|i| from[i] - centre[i]));
@@ -743,13 +798,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(t > 0. && t < 1e-9);
-        // Any other run along the wall too small to tell from TS3W's
-        // rotation, zero here included, is doubtful.
-        for end in [[1., 1., 0.], [1., 1., 1e-6]] {
-            assert_eq!(index_wall_hit([0.01, 1., 0.], end, [&lot]), Err(WallDoubt));
+        // So has one straight across the wall; the least run along it is
+        // enough to miss.
+        let t = index_wall_hit([0.01, 1., 0.], [1., 1., 0.], [&lot])
+            .unwrap()
+            .unwrap();
+        assert!(t > 0. && t < 1e-9);
+        assert_eq!(
+            index_wall_hit([0.01, 1., 0.], [1., 1., 1e-6], [&lot]),
+            Ok(None)
+        );
+        // Just outside a face the wall is met right ahead, just inside it
+        // is not, and past the end of the wall there is nothing to meet.
+        let t = index_wall_hit([-0.0755, 1., 0.], [1., 1., 0.3], [&lot])
+            .unwrap()
+            .unwrap();
+        assert!(t > 0. && t < 1e-3);
+        for start in [[-0.0745, 1., 0.], [0.01, 1., 1.001]] {
+            assert_eq!(index_wall_hit(start, [1., 1., 1.3], [&lot]), Ok(None));
         }
-        // Near a face the entry may round either way.
-        for start in [[-0.075, 1., 0.], [-0.0755, 1., 0.], [0.01, 2.9995, 0.]] {
+        // The height of a wall is not known that closely.
+        for start in [[0.01, 2.9995, 0.], [0.01, 0.0005, 0.]] {
             assert_eq!(index_wall_hit(start, [1., 1., 0.3], [&lot]), Err(WallDoubt));
         }
         // Over the wall's plan, a top that is not restored may hold the
@@ -771,6 +840,78 @@ mod tests {
         assert!(index_wall_hit([-1., 1., 0.], [1., 1., 0.], [&rough])
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn walls_stand_and_meet_lines_where_the_original_code_puts_them() {
+        // The original's wall record builder and leaf test run in an x86
+        // emulator: lot place and heading, wall ends, bottom and top, then
+        // the record's centre and turn.
+        type Wall = ([f32; 3], f32, [[f32; 2]; 2], [f32; 2], [f32; 3], [f32; 2]);
+        type Line = (usize, [f32; 3], [f32; 3], Option<f32>);
+        #[rustfmt::skip]
+        const WALLS: [Wall; 7] = [
+            ([1510.9915, 10.978821, 1595.7487], 5.6897697, [[17., 40.], [18., 40.]], [0.75057983, 3.7405798], [1503.1317, 13.2244005, 1638.696], [-0.29237345, 0.9563042]),
+            ([1222.6901, 11.022949, 1566.082], 5.1312656, [[4., 15.], [4., 16.]], [0.77093506, 3.760935], [1210.157, 13.288884, 1576.0406], [0.9781478, -0.20791055]),
+            ([400., 20., 900.], 0., [[6., 3.], [7., 3.]], [0., 2.99], [406.5, 21.495, 903.], [0., 1.]),
+            ([400., 20., 900.], 1.5707964, [[6., 3.], [6., 4.]], [0., 2.99], [403.5, 21.495, 894.], [-8.146034e-8, 0.99999994]),
+            ([400., 20., 900.], std::f32::consts::PI, [[6., 3.], [5., 3.]], [0., 2.99], [394.5, 21.495, 897.], [3.552714e-15, 0.99999994]),
+            ([1456.2344, 10.988251, 1519.469], 0.2792551, [[18., 3.], [19., 4.]], [0., 2.99], [1474.9824, 12.483251, 1517.7341], [-0.25037885, 0.96814793]),
+            ([712.5, 33.25, 1810.75], 2.4, [[9., 20.], [9., 19.]], [3., 5.99], [719.035, 37.745, 1790.2916], [0.9152767, -0.40282544]),
+        ];
+        // From inside: straight across, across but for a hair, aslant; from
+        // outside; just outside and just inside a face.
+        #[rustfmt::skip]
+        const LINES: [Line; 18] = [
+            (0, [1503.1979, 13.4244, 1638.7769], [1501.5203, 12.824401, 1641.2639], None),
+            (0, [1503.209, 13.4244, 1638.7603], [1503.9958, 12.824401, 1636.8785], None),
+            (0, [1503.0469, 13.4244, 1639.0007], [1504.2482, 12.824401, 1637.3986], Some(0.1125182)),
+            (0, [1503.0897, 13.4244, 1638.7583], [1503.8147, 12.824401, 1638.0411], Some(9.417925e-5)),
+            (0, [1503.0898, 13.4244, 1638.7582], [1503.8148, 12.824401, 1638.0409], None),
+            (1, [1210.0535, 13.488884, 1576.054], [1208.8333, 12.888885, 1573.3132], None),
+            (1, [1210.1265, 13.488884, 1575.972], [1210.3505, 12.888885, 1576.9669], Some(8.5047395e-5)),
+            (1, [1210.1265, 13.488884, 1575.9722], [1210.3506, 12.888885, 1576.9672], None),
+            (2, [406.6, 21.695002, 903.03], [406.6, 21.095001, 906.03], Some(3.2686024e-11)),
+            (2, [406.6, 21.695002, 903.01], [406.2, 21.095001, 901.01], None),
+            (2, [406.5, 21.695002, 903.0751], [406.7, 21.095001, 902.0751], Some(7.323898e-5)),
+            (3, [403.6, 21.695002, 894.03], [403.6, 21.095001, 897.03], None),
+            (3, [403.6, 21.695002, 894.3], [403.7, 21.095001, 892.3], Some(0.11249387)),
+            (4, [394.6, 21.695002, 897.03], [394.6, 21.095001, 900.03], Some(3.2686024e-11)),
+            (5, [1474.946, 12.68325, 1517.7998], [1475.6057, 12.083251, 1517.0221], Some(7.5518765e-5)),
+            (5, [1474.9462, 12.68325, 1517.7997], [1475.6058, 12.083251, 1517.022], None),
+            (6, [718.7462, 37.945, 1790.1627], [720.15344, 37.344997, 1791.5874], Some(0.11249957)),
+            (6, [718.97974, 37.945, 1790.2411], [719.58203, 37.344997, 1791.064], None),
+        ];
+        let lots = WALLS.map(|(place, heading, [a, b], [bottom, top], ..)| {
+            let wall = WallBox {
+                a,
+                b,
+                bottom,
+                top,
+                level: 0,
+                exact_top: true,
+            };
+            ((place, heading), wall)
+        });
+        for ((frame, wall), (.., centre, turn)) in lots.iter().zip(WALLS) {
+            assert_eq!(WallPose::new(*frame, wall), WallPose { centre, turn });
+        }
+        for (index, start, end, expected) in LINES {
+            let (frame, wall) = lots[index];
+            let lot = WallLot {
+                frame,
+                walls: &[wall],
+                top: None,
+            };
+            let hit = index_wall_hit(start, end, [&lot]).unwrap();
+            assert_eq!(hit.is_some(), expected.is_some(), "{index} {start:?}");
+            if let (Some(hit), Some(expected)) = (hit, expected) {
+                assert!(
+                    (hit - expected).abs() <= expected * 1e-6,
+                    "{hit} {expected}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub(super) fn capsule(
 /// Half extents start at `+0x60`. Clip the slabs in X, Y, Z order, with the
 /// X slab setting both bounds. An axis-parallel ray misses when its origin
 /// lies outside that slab.
-pub(super) fn cuboid(origin: [f32; 3], direction: [f32; 3], half: [f32; 3]) -> Option<f32> {
+pub(crate) fn cuboid(origin: [f32; 3], direction: [f32; 3], half: [f32; 3]) -> Option<f32> {
     let (mut near, mut far) = (1e-10_f32, 1e10_f32);
     for axis in 0..3 {
         if direction[axis].abs() <= PARALLEL {
