@@ -2987,6 +2987,11 @@ mod tests {
         // The Transform keeps the frame of the row, so no query needs to know.
         assert_eq!(world.transform_pose(2).unwrap().position, [3., 5., 7.]);
         assert_eq!(world.revision(), before);
+        let frame = world.edit_frame(2).unwrap().1.unwrap();
+        assert_eq!(frame.position, [3., 5., 7.]);
+        // A detached effect stays there, also when its bone cannot be read.
+        assert_eq!(world.detach_from_parent(2), Some(true));
+        assert_eq!(world.world_pose(2).unwrap().position, [3., 5., 7.]);
         assert!(world.remove_dynamic(effect));
         assert!(world.handle_for_guid(2).is_none());
         Ok(())

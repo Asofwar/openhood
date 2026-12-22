@@ -443,10 +443,9 @@ fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> R
         ..frame
     };
     assert!(!world.attach_effect_to_saved_slot(4, offset, missing_bone));
-    assert_eq!(world.detach_from_parent(4), None);
-    assert_eq!(children(&world, 1, 8), [4]);
-    assert!(!world.attach_effect_to_saved_slot(4, offset, frame));
-    let position = world.world_pose(4).unwrap().position;
+    // Nothing shows it without the bone, but its Transform stands on the row.
+    assert!(world.world_pose(4).is_none());
+    let position = world.transform_pose(4).unwrap().position;
     assert_eq!(world.detach_from_parent(4), Some(true));
     world.advance_material_blends(0.);
     assert!(!world.effect(4).unwrap().hidden);

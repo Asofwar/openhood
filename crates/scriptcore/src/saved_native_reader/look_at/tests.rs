@@ -277,7 +277,7 @@ fn an_owner_below_a_joint_looks_from_its_static_pose() -> anyhow::Result<()> {
         group: 1,
         group_origin: [0.; 3],
         group_heading: 0.,
-        destination_frame: None,
+        destination_frame: Some(Default::default()),
         spatial: Default::default(),
         lighting_dimmer: None,
         sacs: false,
