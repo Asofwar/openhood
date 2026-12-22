@@ -126,7 +126,7 @@ fn manager(package: &Package, k: Tgi) -> Result<Option<Vec<u8>>> {
 // Roof materials and other retained settings still refer to the lot key table.
 // Translate the new deck palette instead of replacing those ordinals.
 fn merge_keys(old: &[u8], fresh: &[u8], palette: &mut [u8]) -> Result<Vec<u8>> {
-    let existing = lot::parse_key_table(old)?;
+    let existing = lot::parse_editable_key_table(old)?;
     let deck = lot::parse_key_table(fresh)?;
     lot::parse_floor_finish_palette(palette)?;
     let mut output = old[..old.len() - existing.tail.len()].to_vec();

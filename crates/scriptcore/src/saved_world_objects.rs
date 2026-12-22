@@ -84,7 +84,7 @@ pub(crate) struct SavedWorldObject {
     #[cfg(native_stubs)]
     pub(crate) sim_component: bool,
     /// Age and species flags the saved Steering component stores; `None`
-    /// without the component or in a record older than version 6.
+    /// without the component or in a record older than version 4.
     #[cfg(native_stubs)]
     pub(crate) steering_flags: Option<u32>,
     pub(crate) model_material: Option<u32>,
@@ -147,6 +147,18 @@ impl SavedWorldObjects {
     }
 }
 
+/// Every container of a save shares the native table of its world. One with a
+/// table of its own has local indices, which would name other objects there.
+pub(crate) fn require_world_natives(placements: &lot::Placements<'_>) -> Result<()> {
+    ensure!(
+        placements
+            .native_payloads()?
+            .map_or(true, |natives| natives.is_empty()),
+        "saved placements have their own native objects"
+    );
+    Ok(())
+}
+
 /// Reads all joined groups without guessing where one placement ends.
 pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<SavedWorldObjects> {
     let mut resources = HashMap::new();
@@ -198,6 +210,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         };
         let objn = read_resource(package, &resources, key).context("read saved placements")?;
         let placements = lot::parse_placements(&objn).context("parse saved placement header")?;
+        require_world_natives(&placements)?;
         let signatures = resource_substitutions::GroupSignatures::read(&objn)
             .context("read saved placement dependency signatures")?;
         let keys_key = Tgi {

@@ -142,9 +142,10 @@ fn table(id: u64) -> Tgi {
 impl Group {
     fn read(package: &Package, id: u64, rows: &mut HashMap<u64, SourceRow>) -> Result<Self> {
         let key_bytes = resource(package, table(id))?;
-        let table = lot::parse_key_table(&key_bytes)?;
+        let table = lot::parse_editable_key_table(&key_bytes)?;
         let bytes = resource(package, objn(id))?;
         let parsed = lot::parse_placements(&bytes)?;
+        saved_world_objects::require_world_natives(&parsed)?;
         // 'records' is the validated contiguous region inside this OBJN.
         let start = (parsed.records.as_ptr() as usize)
             .checked_sub(bytes.as_ptr() as usize)

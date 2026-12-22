@@ -164,7 +164,7 @@ struct Keys {
 
 impl Keys {
     fn read(raw: &[u8]) -> Result<Self> {
-        let table = lot::parse_key_table(raw)?;
+        let table = lot::parse_editable_key_table(raw)?;
         let mut local = Vec::new();
         if !table.tail.is_empty() {
             let length = word(table.tail, 0)? as usize;

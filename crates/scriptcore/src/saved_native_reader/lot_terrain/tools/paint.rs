@@ -166,7 +166,7 @@ pub(super) fn prepare(
     let raw_layers = raw(package, layer_key)?.context("missing lot layers")?;
     let raw_keys = raw(package, key_table)?.context("missing lot key table")?;
     let mut layers = lot::parse_terrain_layers(&raw_layers)?.layers;
-    let keys = lot::parse_key_table(&raw_keys)?;
+    let keys = lot::parse_editable_key_table(&raw_keys)?;
     let mut edits = Vec::new();
     let count = layers.len();
     let mut selected = layers

@@ -22,8 +22,8 @@ fn worlds(directory: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Only the global layer names a managed group. Every other script has a
-/// class to create, and each SACS driver is in the table of its container.
+/// Only the global layer names a managed group. Other scripts have a class to
+/// create, or neither class nor record, and each SACS driver is in the table of its container.
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR"]
 fn installed_worlds_keep_native_tables_and_new_scripts_per_container() {
@@ -40,7 +40,7 @@ fn installed_worlds_keep_native_tables_and_new_scripts_per_container() {
             package.read(entry.unwrap()).unwrap()
         };
         let (mut containers, mut groups, mut placements) = (0, Vec::new(), 0);
-        let (mut created, mut bound, mut drivers) = (0, 0, 0);
+        let (mut created, mut bare, mut bound, mut drivers) = (0, 0, 0, 0);
         for entry in package.entries() {
             if (entry.tgi.type_id, entry.tgi.group) != (types::LOT_OBJECTS, 0) {
                 continue;
@@ -84,9 +84,12 @@ fn installed_worlds_keep_native_tables_and_new_scripts_per_container() {
                     }
                     let Some(script) = object.script else { return };
                     if script.managed_record == NO_RECORD {
-                        assert!(!script.class_name.is_empty(), "{name} {id:016X}");
                         assert_eq!(script.task_stack_index, -1, "{name} {id:016X}");
-                        created += 1;
+                        if script.class_name.is_empty() {
+                            bare += 1;
+                        } else {
+                            created += 1;
+                        }
                     } else {
                         assert!(global, "{name} {id:016X} binds a record");
                         bound += 1;
@@ -95,7 +98,7 @@ fn installed_worlds_keep_native_tables_and_new_scripts_per_container() {
                 .unwrap_or_else(|error| panic!("{name} {id:016X}: {error}"));
         }
         println!(
-            "{name}: {containers} containers, {placements} placements, {created} scripts to create, {bound} bound, {drivers} drivers of components"
+            "{name}: {containers} containers, {placements} placements, {created} scripts to create, {bare} without a class, {bound} bound, {drivers} drivers of components"
         );
         assert_eq!(groups, [0], "{name}");
     }

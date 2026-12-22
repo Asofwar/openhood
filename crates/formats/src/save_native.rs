@@ -106,6 +106,15 @@ pub fn parse(bytes: &[u8]) -> Result<NativePayloads<'_>, Error> {
     let groups_len = word(bytes, 4)? as usize;
     let table_start = 8usize.checked_add(groups_len).ok_or(Error::Layout)?;
     let table = bytes.get(table_start..).ok_or(Error::Truncated)?;
+    Ok(NativePayloads {
+        groups: &bytes[8..table_start],
+        ..parse_table(table)?
+    })
+}
+
+/// Parses a slot directory that starts at its own `NOBJ` signature. A placement
+/// container of an installed world ends with one, without envelope and groups.
+pub fn parse_table(table: &[u8]) -> Result<NativePayloads<'_>, Error> {
     if table.get(..4).ok_or(Error::Truncated)? != b"NOBJ" {
         return Err(Error::Magic);
     }
@@ -152,7 +161,7 @@ pub fn parse(bytes: &[u8]) -> Result<NativePayloads<'_>, Error> {
     }
     slots.reverse();
     Ok(NativePayloads {
-        groups: &bytes[8..table_start],
+        groups: &[],
         slots,
         keys,
     })
