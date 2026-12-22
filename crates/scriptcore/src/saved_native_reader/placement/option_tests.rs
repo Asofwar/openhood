@@ -566,6 +566,21 @@ fn a_cake_has_no_place_on_the_ground() {
     });
 }
 
+/// A laptop takes any ground, here water as well.
+#[test]
+fn a_laptop_is_put_down_on_any_ground() {
+    let mut wet = Scene::default();
+    let depths = [1, 7, 5].map(u32::to_le_bytes).concat();
+    let depths = [depths, 0.5_f32.to_le_bytes().repeat(35)].concat();
+    wet.replaced.push((floors::terrain_grid_key(LOT), depths));
+    for (scene, dry) in [(Scene::default(), YES), (wet, NO)] {
+        with_lot_scene(FRAME, false, &scene, |_| {
+            assert_eq!(pose_answer(on_ground(3, 0.4), 0, FREE_SPOT), dry);
+            assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), YES);
+        });
+    }
+}
+
 /// The tile of a door is taken whole, not only the area of the door.
 #[test]
 fn a_child_makes_no_snow_angel_on_the_tile_of_a_door() {

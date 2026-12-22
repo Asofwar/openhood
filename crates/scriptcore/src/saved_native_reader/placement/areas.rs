@@ -42,6 +42,7 @@ use std::cell::RefCell;
 const TERRAIN: u32 = 0x1;
 const FLOOR: u32 = 0x2;
 pub(super) const GROUND: u32 = TERRAIN | FLOOR;
+const ANYWHERE: u32 = 0x20;
 const AIR: u32 = 0x40;
 /// Surface bits of conditions that a sector meets besides its ground: no roof
 /// or floor over it, and no door, gate or the like on its tile.
@@ -160,6 +161,7 @@ pub(super) fn surface_passes(
         && !sector.pool_below
         && !sector.outside_ring;
     match mask {
+        ANYWHERE => Some(true),
         _ if in_sea && sector.sea => Some(true),
         // No ground at all. Only AllowInSea lets such an object stand.
         0 if !(in_sea && special) => Some(false),
@@ -173,7 +175,11 @@ pub(super) fn surface_passes(
 
 /// Whether the ground bits of an area's surface have established rules.
 pub(super) fn known_surface(mask: u32) -> bool {
-    mask == 0 || matches!(mask & !(OPEN_SKY | CLEAR_TILE), TERRAIN..=GROUND | AIR)
+    mask == 0
+        || matches!(
+            mask & !(OPEN_SKY | CLEAR_TILE),
+            TERRAIN..=GROUND | ANYWHERE | AIR
+        )
 }
 
 /// Whether a shown door, gate or entered object other than `owner` has a
@@ -1713,6 +1719,7 @@ mod tests {
             assert_eq!(surface_passes(mask, 0, true, false, &bare), None);
         }
         assert_eq!(surface_passes(4, 0, false, false, &bare), None);
+        assert_eq!(surface_passes(0x20, 1, true, false, &pond), Some(true));
     }
 
     #[test]
