@@ -269,6 +269,79 @@ fn normal_stop_returns_to_the_base_style_before_finishing() {
     assert!(line.frame(input, 0.125).unwrap().is_none());
 }
 
+/// Two styles of which the higher one is entered with a clip and has none to
+/// leave it with, as after a stumble on the ice.
+fn stumbled() -> Timeline {
+    let xml = br#"<LocomotionConfig>
+      <WalkstyleProgressions><Progression>
+        <Style name="low"/><Style name="high"/>
+      </Progression></WalkstyleProgressions>
+      <Style name="low"><Variant start="x_start" cycle="x_cycle" stop="x_stop"/></Style>
+      <Style name="high"><Variant cycle="x_cycle" speedinto="x_fast"/></Style>
+    </LocomotionConfig>"#;
+    let table = Arc::new(Table::read(xml, 1, |_| true).unwrap());
+    let style = super::super::name_hash("high");
+    let body = table
+        .animated([style, 32, 4096, 0x100], 3, 0., None, measure)
+        .unwrap();
+    Timeline::build(table, body, measure, resource).unwrap()
+}
+
+#[test]
+fn a_style_without_a_clip_to_leave_it_sets_out_anew() {
+    // The path ends in the higher style: the rest is a new short walk.
+    let mut line = stumbled();
+    for (remaining, name) in [(4., "x_start"), (3., "x_fast"), (2., "x_cycle")] {
+        let frame = line.frame(request(remaining), 0.5).unwrap().unwrap();
+        expect_clip(frame, name);
+    }
+    let mut stopping = line.clone();
+    let mut lower = line.clone();
+    assert!(line.frame(request(0.5), 0.5).unwrap().is_none());
+    assert!(!line.refused());
+
+    // The scripts ask for the lower style again, as they do after a stumble.
+    let table = Arc::clone(&lower.program.table);
+    let style = super::super::name_hash("low");
+    let old = &lower.program.profile;
+    let body = table
+        .animated([style, 32, 4096, 0x100], 3, 0., Some(old), measure)
+        .unwrap();
+    lower.retarget(Timeline::build(table, body, measure, resource).unwrap());
+    lower.restore();
+    for (remaining, name) in [(3., "x_start"), (2., "x_cycle"), (1., "x_stop")] {
+        let frame = lower.frame(request(remaining), 0.5).unwrap().unwrap();
+        expect_clip(frame, name);
+    }
+    assert!(lower.frame(request(0.), 0.1).unwrap().is_none());
+
+    let stop = Request {
+        stop: Some(2),
+        ..request(2.)
+    };
+    assert!(stopping.frame(stop, 0.5).unwrap().is_none());
+}
+
+#[test]
+fn a_sim_that_cannot_set_out_has_finished_its_route() {
+    let xml = br#"<LocomotionConfig><Defaults><Variant start="x_start" cycle="null" stop="x_stop"/></Defaults></LocomotionConfig>"#;
+    let table = Arc::new(Table::read(xml, 1, |_| true).unwrap());
+    let spec = [0, 32, 4096, 0x100];
+    for (flags, clip) in [(0, None), (3, Some("x_start"))] {
+        let mut body = table.animated(spec, flags, 0., None, measure).unwrap();
+        body.cycle_length = 1.;
+        let mut line = Timeline::build(Arc::clone(&table), body, measure, resource).unwrap();
+        for remaining in [9., 8.] {
+            let frame = line.frame(request(remaining), 0.5).unwrap();
+            assert_eq!(frame.is_some(), clip.is_some());
+            if let Some((frame, name)) = frame.zip(clip) {
+                expect_clip(frame, name);
+            }
+        }
+        assert!(!line.refused());
+    }
+}
+
 #[test]
 fn excess_after_a_stop_starts_another_pass_using_the_base_cycle() {
     let mut line = chain(Some("x_rapid"), true);
