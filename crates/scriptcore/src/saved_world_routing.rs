@@ -18,6 +18,7 @@ use crate::{
     saved_world_objects::SavedWorldObject,
 };
 
+#[cfg(test)]
 mod blocker;
 pub(crate) mod rails;
 mod settled;

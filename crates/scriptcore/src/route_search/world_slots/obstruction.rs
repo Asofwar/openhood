@@ -98,6 +98,8 @@ enum Segment {
     Normal,
     ThroughWall,
     WallsOnly,
+    /// Two points of a script, not a slot and its owner.
+    Points,
 }
 
 impl SavedSearchWorld<'_> {
@@ -126,6 +128,42 @@ impl SavedSearchWorld<'_> {
             options: RouteOptions { primary, secondary },
             blocking: false,
         })?;
+        Ok(i32::from(result.code))
+    }
+
+    /// Whatever crosses the ground segment between two points of one level.
+    /// The lot under the first point owns the query, and without a lot there
+    /// is no answer. People count within 0.15 m of five even samples on the
+    /// segment, at the floor height of its start.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn segment_blocker(
+        &self,
+        [start, end]: [[f32; 2]; 2],
+        level: i32,
+        [first, second]: [u64; 2],
+        path_type: u32,
+    ) -> Result<i32, Unsupported> {
+        let [x, z] = start;
+        let Some(lot) = self.lot_containing(x, z)?.map(|lot| lot.id) else {
+            return Ok(8);
+        };
+        let [primary, secondary] = self.filter.options;
+        let options = RouteOptions { primary, secondary };
+        let y = if options.primary(primary::BLOCKED_BY_PEOPLE) {
+            self.terrain_height(x, z, level)?
+        } else {
+            0.0
+        };
+        let check = SlotGoalCheck {
+            object: if self.object_exists(first) { first } else { 0 },
+            point: RoutePoint::at([x, y, z], level),
+            lot: Some(lot),
+            reference: second,
+            path_type,
+            options,
+            blocking: false,
+        };
+        let result = self.slot_segment(&check, lot, end, Segment::Points)?;
         Ok(i32::from(result.code))
     }
 
@@ -387,7 +425,7 @@ impl SavedSearchWorld<'_> {
                     owner: self.footprint_id(handle)?,
                 },
                 16 | 29 if !options.primary(INCLUDE_LOT_TERRAIN) => continue,
-                19 | 24 => continue,
+                19 | 24 if mode != Segment::Points => continue,
                 _ => Obstruction { code: 7, owner: 0 },
             };
             result.record(record);
@@ -400,7 +438,7 @@ impl SavedSearchWorld<'_> {
     }
 
     fn slot_excludes(&self, check: &SlotGoalCheck, owner: u64) -> bool {
-        if owner == check.object
+        if (check.object != 0 && owner == check.object)
             || (check.reference != 0 && owner == check.reference)
             || self.filter.ignored.contains(&owner)
         {

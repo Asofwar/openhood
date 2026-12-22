@@ -3593,12 +3593,13 @@ mod tests {
         replay(&plans, |index, done| {
             let row = &rows[index];
             println!(
-                "REPLAY {} live={}/{} now={:?} lots={:X?} nodes={} trace={}",
+                "REPLAY {} live={}/{} now={:?} lots={:X?} goal={:X?} nodes={} trace={}",
                 row[0],
                 row[1],
                 row[2],
                 done.status,
                 done.lots,
+                done.goal_cell,
                 done.nodes.len(),
                 done.trace
             );
@@ -3756,6 +3757,19 @@ mod tests {
             }
         }
         assert!(refused.is_empty(), "{refused:?}");
+        Ok(())
+    }
+
+    /// The scripts of a pool edge ask this before a Sim crosses it.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn script_segments_are_answered_on_every_saved_lot() -> Result<()> {
+        let _mount = mount_p01()?;
+        let (codes, stopped) = crate::saved_native_reader::route_replay::blocker_answers();
+        println!("codes {codes:?}, stopped by a Sim {stopped}");
+        assert_eq!(codes[9], 0, "refused");
+        assert!(codes[0] > 0 && codes[3] > 0 && codes[4] > 0, "{codes:?}");
+        assert!(stopped > 0);
         Ok(())
     }
 
