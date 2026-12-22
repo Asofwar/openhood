@@ -145,7 +145,7 @@ fn boundary_checks_observe_replaced_geometry_and_conditional_obstacles() {
         let shape = fixture.shape(3, kind, class, 1.0, 0);
         fixture.leaf(0, &[(shape, u64::MAX)]);
         let mut table = fixture.lot();
-        table.connectivity.lot_id = 0x77;
+        table.connectivity_mut().lot_id = 0x77;
         world.portals = Arc::from([(0x77, table)]);
         let map = world.lot_portals(0x77, None).unwrap();
         let mut cache = PortalCheckCache::default();
