@@ -51,7 +51,10 @@ impl SavedDriver {
                 // the answer moves the actor on.
                 self.trace_wait("SACS_BRIDGE_WAIT", name, &playback);
             } else {
-                playback.dirty |= playback.control != 6;
+                playback.dirty |= playback.control != CONTROL_PAUSE;
+                if playback.control == CONTROL_GROUP {
+                    self.trace_wait("SACS_GROUP_WAIT", name, &playback);
+                }
             }
             self.actors.insert(name, playback);
         }

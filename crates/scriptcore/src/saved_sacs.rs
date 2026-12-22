@@ -276,6 +276,10 @@ impl SavedDriver {
         if self.created_props.contains(&actor) || self.owes_bridges(actor) {
             return None;
         }
+        // Whether a role waits in a join state depends on the others.
+        if self.joins(state) {
+            return None;
+        }
         let (key, first) = match &self.source {
             DriverSource::Runtime {
                 pending: Some(entry),

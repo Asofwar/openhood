@@ -7,6 +7,7 @@ use oh_formats::save_native::sacs::{Action, State};
 use std::collections::{BTreeSet, VecDeque};
 
 pub(super) mod closing;
+mod group;
 #[cfg(native_stubs)]
 mod snapshot;
 #[cfg(native_stubs)]
@@ -25,6 +26,10 @@ const INTERRUPT_LOCAL: u32 = 0x800;
 const RESET: u32 = 0x6629_5bc8;
 /// The control word of an actor that waits for its bridge.
 const CONTROL_BRIDGE: u32 = 5;
+/// The control word of an actor that waits for the others in a join state.
+const CONTROL_GROUP: u32 = 4;
+/// The control word of a paused actor.
+const CONTROL_PAUSE: u32 = 6;
 const GROUP_ACTOR: u32 = 0x4220_7261;
 
 const PUBLIC: u32 = 1;
@@ -32,6 +37,8 @@ const LOOP: u32 = 8;
 const ONE_SHOT: u32 = 16;
 const KEEP_RETURN: u32 = 32;
 const SYNC: u32 = 64;
+/// The roles gather here before any of them goes on.
+const JOIN: u32 = 0x80;
 const EXPLICIT: u32 = 0x100;
 const CONTROL_ACTIVE_ACTORS: u32 = 1;
 
@@ -516,18 +523,21 @@ impl SavedDriver {
     }
 
     pub(crate) fn needs_update(&self) -> bool {
-        self.moves() || self.actors.values().any(|p| p.watches() && p.control != 6)
+        self.moves()
+            || self
+                .actors
+                .values()
+                .any(|p| (p.watches() || p.dirty && p.playing) && p.control != CONTROL_PAUSE)
     }
 
     /// An actor has work besides reporting the end of an old clip.
     fn moves(&self) -> bool {
-        self.actors.values().any(|p| p.dirty && p.control != 6)
+        self.actors.iter().any(|(&name, p)| self.may_step(name, p))
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.actors.values().any(|p| {
-            p.dirty
-                && p.control != 6
+        self.actors.iter().any(|(&name, p)| {
+            self.may_step(name, p)
                 && (!p.playing
                     || p.destination
                         .is_some_and(|r| r.flags & (INTERRUPT | NO_WAIT) != 0))
@@ -551,10 +561,20 @@ impl SavedDriver {
         }
         let scheduled = p.dirty;
         self.actors.insert(actor, p);
-        scheduled
+        // The answer can also let the leader of a group go on.
+        scheduled || self.leader().is_some() && self.moves()
     }
 
-    fn start(&mut self, actor: u32, playback: &mut Playback, request: Request, out: &mut Frame) {
+    fn start(
+        &mut self,
+        actor: u32,
+        playback: &mut Playback,
+        mut request: Request,
+        out: &mut Frame,
+    ) {
+        if playback.control == CONTROL_GROUP {
+            request.flags &= !WAIT_BRIDGE;
+        }
         playback.destination = Some(request);
         playback.dirty = request.flags & WAIT_BRIDGE == 0;
         // The original keeps one word for what an actor waits for: the bridge
@@ -703,6 +723,21 @@ impl SavedDriver {
         if !self.has_actor(actor) {
             return -5;
         }
+        if self.leader().is_some() {
+            let returns = state == 0;
+            let target = if returns {
+                self.actors.get(&actor).map_or(0, |p| p.returning)
+            } else {
+                state
+            };
+            let recipient = self.recipient(actor, target);
+            if recipient != actor {
+                if returns {
+                    self.emit(&mut out.events, 9, target);
+                }
+                return self.request(recipient, target, flags, out);
+            }
+        }
         let mut playback = self.take_playback(actor);
         self.remember_walker(actor);
         let result = self.enqueue(actor, &mut playback, state, flags, out);
@@ -730,7 +765,11 @@ impl SavedDriver {
         if !self.graph.states.contains(&state) {
             return -3;
         }
-        if playback.destination.is_none() && playback.loop_state == state
+        let lead = self.leader().filter(|&leader| leader != actor);
+        let loop_state = lead
+            .and_then(|leader| self.actors.get(&leader))
+            .map_or(playback.loop_state, |leader| leader.loop_state);
+        if playback.destination.is_none() && loop_state == state
             || flags & DUPLICATE == 0 && playback.destination.is_some_and(|r| r.state == state)
         {
             playback.remember_bridge(state, out);
@@ -743,7 +782,9 @@ impl SavedDriver {
                 DriverSource::Runtime { _priority, .. } => *_priority = priority,
             }
         }
-        let (from, direct) = self.start_of_path(playback, flags & CLEAR != 0);
+        let (from, direct) = self.start_of_path(playback, loop_state, flags & CLEAR != 0);
+        // Only the leader of a group chooses a step.
+        let direct = direct && lead.is_none();
         if from == state && flags & REENTER == 0 {
             playback.remember_bridge(state, out);
             Self::notify_bridge(playback, state, false, out);
@@ -789,7 +830,7 @@ impl SavedDriver {
     /// stands there and can take the first step at once. A request behind
     /// others begins where they end. One made inside the round of an
     /// explicit loop begins in the loop state, where the actor returns first.
-    fn start_of_path(&self, p: &Playback, clear: bool) -> (u32, bool) {
+    fn start_of_path(&self, p: &Playback, loop_state: u32, clear: bool) -> (u32, bool) {
         let last = p.queue.back().copied().or(p.destination);
         if let Some(last) = last.filter(|_| !clear) {
             return (last.state, false);
@@ -798,14 +839,14 @@ impl SavedDriver {
             return (p.pending, false);
         }
         let explicit = |state: &State| state.flags & EXPLICIT != 0;
-        if p.loop_state != p.current
+        if loop_state != p.current
             && self
                 .graph
                 .transitions
-                .get(&p.loop_state)
+                .get(&loop_state)
                 .is_some_and(explicit)
         {
-            return (p.loop_state, false);
+            return (loop_state, false);
         }
         (p.current, true)
     }
@@ -1037,22 +1078,32 @@ impl SavedDriver {
         out: &mut Frame,
         scene: &mut dyn props::Scene,
     ) -> Result<(), Vec<Refusal>> {
-        use std::ops::Bound::{Excluded, Unbounded};
         let mut refusals = Vec::new();
+        // The leader of a group goes first, the others in creation order.
+        let mut order = self.roles();
+        if let Some(leader) = self.leader() {
+            order.sort_by_key(|&name| name != leader);
+        }
         // Keep every other actor visible to decisions, even if it runs later.
-        let mut start = Unbounded;
-        while let Some((&actor, _)) = self
-            .actors
-            .range((start, Unbounded))
-            .find(|(_, p)| (p.dirty || p.watches()) && p.control != 6)
-        {
-            start = Excluded(actor);
+        for actor in order {
+            let due = |p: &Playback| (p.dirty || p.watches()) && p.control != CONTROL_PAUSE;
+            if !self.actors.get(&actor).is_some_and(due) {
+                continue;
+            }
             let mut playback = self.take_playback(actor);
             self.watch_clip(actor, &mut playback, out);
-            if !playback.dirty {
+            // In a group only the leader steps, also when the group has
+            // formed during this very update.
+            if !playback.dirty
+                || playback.blocked()
+                || self.leader().is_some_and(|leader| leader != actor)
+            {
+                self.end_clip_in_group(actor, &mut playback, out);
                 self.actors.insert(actor, playback);
                 continue;
             }
+            let led = self.selected_actor == actor;
+            let target = playback.destination.map(|r| r.state);
             let (current, entering) = (playback.current, playback.pending);
             if let Err((node, check)) = self.advance_actor(actor, &mut playback, out, scene) {
                 playback.dirty = false;
@@ -1071,7 +1122,14 @@ impl SavedDriver {
                     check,
                 });
             }
+            let reached = target.filter(|&target| {
+                playback.current == target
+                    && (current != target || playback.destination.map(|r| r.state) != Some(target))
+            });
             self.actors.insert(actor, playback);
+            if led && self.selected_actor == actor {
+                self.follow_leader(actor, reached, out);
+            }
         }
         if refusals.is_empty() {
             Ok(())
@@ -1111,6 +1169,9 @@ impl SavedDriver {
             self.emit(&mut out.events, 4, p.current);
             return Ok(());
         }
+        if self.group_stays(actor, p) {
+            return Ok(());
+        }
         if p.pending == 0 {
             Self::settle_loop(p, &graph);
             p.pending = next_on_the_way(p, &graph).unwrap_or(0);
@@ -1135,7 +1196,11 @@ impl SavedDriver {
             self.emit(&mut out.events, 1, (-7_i32) as u32);
             return Err((None, Check::StateGraph));
         };
-        if state.flags & SYNC == 0 {
+        // A join state plays only for the roles that wait in it. The last one
+        // to arrive goes on at once.
+        let joins = state.flags & JOIN != 0;
+        let gathered = joins && self.completes_gathering(actor, p.pending);
+        if !joins && state.flags & SYNC == 0 {
             self.selected_actor = 0;
         }
         let mut changes = Vec::new();
@@ -1143,11 +1208,19 @@ impl SavedDriver {
             next,
             waits_for_clip,
             held,
-        } = match self.decide_in(actor, state, &mut changes, scene) {
-            Ok(decision) => decision,
-            Err(step) => {
-                self.emit(&mut out.events, 1, (-7_i32) as u32);
-                return Err(step);
+        } = if gathered {
+            Decision {
+                next: None,
+                waits_for_clip: false,
+                held: Vec::new(),
+            }
+        } else {
+            match self.decide_in(actor, state, &mut changes, scene) {
+                Ok(decision) => decision,
+                Err(step) => {
+                    self.emit(&mut out.events, 1, (-7_i32) as u32);
+                    return Err(step);
+                }
             }
         };
         let tracks = &p.tracks;
@@ -1265,10 +1338,20 @@ impl SavedDriver {
             }
         }
         p.pending = next.or_else(|| next_on_the_way(p, &graph)).unwrap_or(0);
+        if gathered {
+            self.gather(actor, p);
+            p.dirty = true;
+            return Ok(());
+        }
+        if joins {
+            p.wait_for_others();
+            self.trace_wait("SACS_GROUP_WAIT", actor, p);
+        }
         if state.flags & 0x3f != 0 {
             self.emit(&mut out.events, 3, p.current);
             if !p.playing {
-                self.done(actor, state, out);
+                let id = if self.selected_actor != 0 { 0 } else { actor };
+                self.done(id, state, out);
             }
         }
         p.dirty = (p.pending != 0 || p.playing) && !p.waits_for_bridge();
@@ -1349,7 +1432,12 @@ impl SavedDriver {
             .get(&state)
             .filter(|state| state.flags & 0x3f != 0)
         {
-            self.done(actor, state, out);
+            let id = if state.flags & SYNC != 0 {
+                GROUP_ACTOR
+            } else {
+                actor
+            };
+            self.done(id, state, out);
         }
     }
 
@@ -1374,6 +1462,7 @@ impl SavedDriver {
         });
         result == 0
             && !bridged
+            && !self.waits_for_others(actor)
             && flags & NO_WAIT == 0
             && self.queue_valid()
             && self.has_one_shot_filter([0, 8, state])
@@ -1400,18 +1489,13 @@ impl SavedDriver {
         let _ = (line, actor, p);
     }
 
-    fn done(&mut self, actor: u32, state: &State, out: &mut Frame) {
+    fn done(&mut self, id: u32, state: &State, out: &mut Frame) {
         let overlay = if state.overlay == 6 {
             self.graph.overlay
         } else {
             state.overlay
         };
         self.emit(&mut out.events, 7, overlay);
-        let id = if self.actor_id(actor) == GROUP_ACTOR {
-            0
-        } else {
-            actor
-        };
         self.emit(&mut out.events, 5, id);
     }
 

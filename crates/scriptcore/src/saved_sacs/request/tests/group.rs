@@ -1,0 +1,221 @@
+//! Roles that gather in a join state and go on as a group.
+
+use super::*;
+
+const LAST: u32 = 5;
+
+/// Roles 22 and 23 stand in state 1. Both ways on lead through the join state
+/// 2 with the nodes `nodes`: to the shared state 3 and from there to 4 and 5.
+fn gathering(nodes: Vec<Action>) -> (SavedDriver, Frame) {
+    let mut graph = fixture().graph;
+    Arc::get_mut(&mut graph).unwrap().transitions = [
+        (1, state(3, &[2], vec![])),
+        (2, state(JOIN, &[3], nodes)),
+        (3, state(3 | SYNC, &[4], vec![])),
+        (4, state(0, &[LAST], vec![])),
+        (LAST, state(3, &[1], vec![])),
+    ]
+    .into();
+    let mut driver = SavedDriver::new_runtime(super::super::super::FACIAL_IDLE, graph, -2);
+    subscribe(&mut driver);
+    driver.set_actor(22, 801);
+    driver.set_actor(23, 802);
+    let mut out = Frame::default();
+    for role in [22, 23] {
+        assert!(driver.enter(role, 1, &mut out).is_ok());
+    }
+    step(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [1, 1]);
+    (driver, out)
+}
+
+fn standing(driver: &SavedDriver) -> [u32; 2] {
+    [22, 23].map(|role| driver.actors[&role].current)
+}
+
+fn ask(driver: &mut SavedDriver, role: u32, target: u32, out: &mut Frame) {
+    assert_eq!(driver.request(role, target, NORMAL, out), 0);
+    out.events.clear();
+}
+
+/// Runs the driver until it rests and returns everything it said.
+fn settle(driver: &mut SavedDriver, out: &mut Frame) -> Vec<(u32, u32)> {
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        if !driver.needs_update() {
+            return seen;
+        }
+        seen.extend(step(driver, out));
+    }
+    panic!("the driver never rests: {:?} {seen:?}", standing(driver));
+}
+
+#[test]
+fn the_first_role_in_a_join_state_waits_and_the_last_one_leads_the_group_out() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, LAST, &mut out);
+    assert_eq!(settle(&mut driver, &mut out), []);
+    assert_eq!(standing(&driver), [2, 1]);
+    assert!(!driver.ready());
+    assert_eq!(driver.selected_actor, 0);
+
+    ask(&mut driver, 23, LAST, &mut out);
+    assert_eq!(step(&mut driver, &mut out), []);
+    assert_eq!(standing(&driver), [2, 2]);
+    assert_eq!(driver.selected_actor, 23);
+    // One role moves the group. The other stands where it stands.
+    assert_eq!(step(&mut driver, &mut out), [(3, 3), (7, 2), (5, 0)]);
+    assert_eq!(standing(&driver), [3, 3]);
+    // The first state that is not shared ends the group.
+    assert_eq!(step(&mut driver, &mut out), []);
+    assert_eq!(standing(&driver), [4, 4]);
+    assert_eq!(driver.selected_actor, 0);
+    let arrival = |role| [(3, LAST), (7, 2), (5, role), (11, role), (11, LAST)];
+    assert_eq!(
+        step(&mut driver, &mut out),
+        [arrival(22), arrival(23)].concat()
+    );
+    assert_eq!(standing(&driver), [LAST, LAST]);
+    assert!(!driver.needs_update());
+}
+
+#[test]
+fn only_a_role_that_waits_plays_the_nodes_of_a_join_state() {
+    let (mut driver, mut out) = gathering(vec![animate(None, 0, 99)]);
+    let plays = |driver: &mut SavedDriver, out: &mut Frame| {
+        step(driver, out);
+        out.changes
+            .iter()
+            .filter(|change| matches!(change, TrackChange::Play { .. }))
+            .count()
+    };
+    ask(&mut driver, 22, LAST, &mut out);
+    assert_eq!(plays(&mut driver, &mut out), 1);
+    ask(&mut driver, 23, LAST, &mut out);
+    assert_eq!(plays(&mut driver, &mut out), 1);
+    // The clip of the waiting role still runs, and holds nobody.
+    step(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [3, 3]);
+}
+
+#[test]
+fn the_end_of_a_clip_does_not_end_the_wait_for_the_others() {
+    let (mut driver, mut out) = gathering(vec![animate(None, 0, 99)]);
+    ask(&mut driver, 22, LAST, &mut out);
+    step(&mut driver, &mut out);
+    finish(&mut out);
+    settle(&mut driver, &mut out);
+    // Neither do the answer to a bridge, a new target or a pause.
+    driver.resume_bridge(22);
+    assert_eq!(
+        driver.request(22, 3, NORMAL | INTERRUPT | CLEAR, &mut out),
+        0
+    );
+    assert!(!driver.set_paused(22, true));
+    assert!(driver.set_paused(22, false));
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [2, 1]);
+}
+
+#[test]
+fn a_role_alone_gathers_with_nobody() {
+    let (mut driver, mut out) = gathering(vec![animate(None, 0, 99)]);
+    driver.set_actor(23, 0);
+    ask(&mut driver, 22, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, LAST);
+    assert!(out.changes.is_empty());
+}
+
+#[test]
+fn the_group_leaves_for_a_state_of_its_own_only_when_every_role_has_a_target() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, 2, &mut out);
+    settle(&mut driver, &mut out);
+    ask(&mut driver, 23, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    // 22 is where it wants to be and has no target yet.
+    assert_eq!(standing(&driver), [2, 2]);
+    assert!(driver.actors[&22].destination.is_none());
+    assert!(!driver.needs_update());
+    assert!(!driver.ready());
+    ask(&mut driver, 22, LAST, &mut out);
+    assert!(driver.needs_update());
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [LAST, LAST]);
+}
+
+#[test]
+fn a_shared_target_is_reached_once_for_the_whole_group() {
+    let (mut driver, mut out) = gathering(vec![]);
+    for role in [22, 23] {
+        out.bridge = Some((100 + role, role));
+        ask(&mut driver, role, 3, &mut out);
+    }
+    out.bridge = None;
+    let seen = settle(&mut driver, &mut out);
+    let arrivals = seen.iter().filter(|&&event| event == (3, 3)).count();
+    assert_eq!(arrivals, 1, "{seen:?}");
+    let group = [(11, GROUP_ACTOR), (11, 3)];
+    assert_eq!(seen[seen.len() - 2..], group);
+    assert_eq!(standing(&driver), [3, 3]);
+    assert!(driver
+        .actors
+        .values()
+        .all(|role| role.destination.is_none()));
+    out.release.sort_by_key(|bridge| format!("{bridge:?}"));
+    assert_eq!(out.release, [Bridge::Live(122, 22), Bridge::Live(123, 23)]);
+}
+
+#[test]
+fn a_request_for_a_shared_state_goes_to_the_role_that_leads() {
+    let (mut driver, mut out) = gathering(vec![]);
+    for role in [22, 23] {
+        ask(&mut driver, role, 2, &mut out);
+        settle(&mut driver, &mut out);
+    }
+    assert_eq!(driver.selected_actor, 23);
+    // The way from the join state is not shared from end to end.
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.transitions.insert(2, state(JOIN, &[4], vec![]));
+    graph.transitions.insert(4, state(0, &[3], vec![]));
+    ask(&mut driver, 22, 3, &mut out);
+    assert!(driver.actors[&22].destination.is_none());
+    assert!(driver.actors[&23].destination.is_some_and(|r| r.state == 3));
+}
+
+#[test]
+fn a_clip_of_a_shared_state_ends_for_the_group() {
+    let (mut driver, mut out) = gathering(vec![]);
+    let clip = vec![animate(None, 0, 99)];
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.transitions.insert(3, state(3 | SYNC, &[4], clip));
+    for role in [22, 23] {
+        ask(&mut driver, role, 3, &mut out);
+    }
+    while standing(&driver) != [3, 3] {
+        assert!(driver.needs_update());
+        step(&mut driver, &mut out);
+    }
+    events(&mut out);
+    finish(&mut out);
+    let ended = step(&mut driver, &mut out);
+    assert_eq!(ended[..2], [(7, 2), (5, GROUP_ACTOR)]);
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn a_save_keeps_the_wait_for_the_others() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    let saved = driver.persisted(|_| None).unwrap();
+    assert_eq!(saved.actors[0].control, CONTROL_GROUP);
+    let mut restored = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
+    restored.resume_restored();
+    settle(&mut restored, &mut out);
+    assert_eq!(standing(&restored), [2, 1]);
+    ask(&mut restored, 23, LAST, &mut out);
+    settle(&mut restored, &mut out);
+    assert_eq!(standing(&restored), [LAST, LAST]);
+}

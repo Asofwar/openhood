@@ -1,6 +1,8 @@
 use super::*;
 use crate::saved_event_queues::{create, release, retain};
 
+mod group;
+
 #[test]
 fn pausing_a_role_only_materializes_it_on_the_mutating_path() {
     let mut d = fixture();
@@ -2024,6 +2026,7 @@ fn leaves_without_the_answer(graph_flags: u32, leader: u32, nodes: Vec<Action>) 
     assert_eq!(entered.contains(&(5, id)), !went_on, "{entered:?}");
     finish(&mut out);
     let ended = step(&mut driver, &mut out);
+    let id = if leader == 0 { 22 } else { GROUP_ACTOR };
     assert_eq!(ended.contains(&(5, id)), went_on, "{ended:?}");
     assert_eq!(
         driver.actors[&22].current,
@@ -2415,6 +2418,37 @@ fn a_request_inside_the_round_leaves_at_once_unless_the_loop_is_explicit() {
             assert_eq!(driver.actors[&22].current, current);
         }
     }
+}
+
+#[test]
+fn a_target_without_a_way_out_of_the_round_gives_way_to_the_next_one() {
+    // 2 is in the round of 4 and leads only through the public state 3.
+    let mut driver = looping(&[2], &[3]);
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph
+        .transitions
+        .insert(3, state(7 | EXPLICIT, &[4, 5], vec![]));
+    let mut out = Frame::default();
+    let mut role = driver.take_playback(22);
+    (role.current, role.pending, role.loop_state) = (2, 0, 4);
+    role.destination = Some(Request {
+        state: 5,
+        flags: NORMAL,
+    });
+    role.queue = [Request {
+        state: 3,
+        flags: NORMAL,
+    }]
+    .into();
+    role.dirty = true;
+    driver.actors.insert(22, role);
+    // No event tells the script that its target is gone.
+    assert_eq!(step(&mut driver, &mut out), []);
+    let role = &driver.actors[&22];
+    assert_eq!(role.destination.map(|r| r.state), Some(3));
+    assert!(driver.needs_update());
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 3);
 }
 
 #[test]

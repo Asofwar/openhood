@@ -68,11 +68,18 @@ impl Player {
     }
 
     fn request(&mut self, role: &str, state: &str) {
+        self.request_all(&[role], state);
+    }
+
+    /// The scripts ask for every role first and wait for the last one only.
+    fn request_all(&mut self, roles: &[&str], state: &str) {
         let mut frame = std::mem::take(&mut self.frame);
-        let code = self
-            .driver
-            .request(name_hash(role), name_hash(state), 0x40, &mut frame);
-        assert_eq!(code, 0, "{role} asks for {state}");
+        for role in roles {
+            let code = self
+                .driver
+                .request(name_hash(role), name_hash(state), 0x40, &mut frame);
+            assert_eq!(code, 0, "{role} asks for {state}");
+        }
         self.settle(frame, state);
     }
 
@@ -131,23 +138,15 @@ fn installed_reaper_sequence_plays_to_every_ending() -> Result<()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let world = mount()?;
-    let endings: [&[(&str, &str)]; 6] = [
-        &[("x", "Accept"), ("y", "Accept")],
-        &[
-            ("x", "Reject"),
-            ("y", "Reject"),
-            ("x", "GhostJumpInGrave"),
-            ("y", "GhostJumpInGrave"),
-        ],
-        &[
-            ("x", "GhostKickedDive"),
-            ("y", "GhostKickedDive"),
-            ("x", "Kicked"),
-            ("y", "Kicked"),
-        ],
-        &[("x", "Unlucky"), ("y", "Unlucky")],
-        &[("x", "DeathFlower"), ("y", "DeathFlower")],
-        &[("x", "ExitNoSocial")],
+    // The Reaper and the ghost go through these states together.
+    let both: &[&str] = &["x", "y"];
+    let endings: [&[(&[&str], &str)]; 6] = [
+        &[(both, "Accept")],
+        &[(both, "Reject"), (both, "GhostJumpInGrave")],
+        &[(both, "GhostKickedDive"), (both, "Kicked")],
+        &[(both, "Unlucky")],
+        &[(both, "DeathFlower")],
+        &[(&["x"], "ExitNoSocial")],
     ];
     for ending in endings {
         let mut player = Player::new("DeathSequence", &["x", "y", "grave"])?;
@@ -162,11 +161,11 @@ fn installed_reaper_sequence_plays_to_every_ending() -> Result<()> {
             player.request("y", state);
             assert!(!player.clips.is_empty(), "{state} plays nothing");
         }
-        for (role, state) in ending {
-            player.request(role, state);
+        for (roles, state) in ending {
+            player.request_all(roles, state);
         }
         // The game leaves this one state machine where it is.
-        if ending != [("x", "ExitNoSocial")] {
+        if ending[0].1 != "ExitNoSocial" {
             player.request("y", "Exit");
             player.request("x", "Exit");
         }
