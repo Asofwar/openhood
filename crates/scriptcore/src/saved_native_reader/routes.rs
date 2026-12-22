@@ -34,6 +34,7 @@ pub(crate) mod display;
 pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;
+pub(crate) mod portal_fill;
 pub(super) mod slot_portals;
 
 /// Tracing must never wait for a reader while recording a native call.

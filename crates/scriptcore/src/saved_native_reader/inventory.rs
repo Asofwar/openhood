@@ -159,7 +159,7 @@ pub(crate) fn install(id: u64, mut saved: State, replaced: bool) -> Option<()> {
     if saved.extra != Extras::default() {
         reader.components.entry(id).or_default().transfer = Some(Box::new(saved.extra));
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(id);
     Some(())
 }
 

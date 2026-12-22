@@ -521,6 +521,7 @@ fn flat_mirror_samples_the_cube_in_world_axes() -> anyhow::Result<()> {
         &[InstanceBatch {
             mesh: &mesh,
             instances: 0..1,
+            opacity: 1.,
         }],
     )?;
     let pixels = support::read_texture(&device, &queue, target.color.texture())?;
@@ -673,6 +674,7 @@ fn lit_lot_casts_shadows_and_keeps_them_stable_through_cutaway_and_cascades() ->
     let objects = [InstanceBatch {
         mesh: &object,
         instances: 0..1,
+        opacity: 1.,
     }];
 
     let draw = |view: &CameraView, selected: &[usize], shadows, timestamps| {

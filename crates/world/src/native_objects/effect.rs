@@ -1,9 +1,18 @@
-use bevy_ecs::component::Component;
+use bevy_ecs::{component::Component, entity::Entity, query::With};
 
-use super::{NativeGroupFrame, NativeObjectState, NativeObjects, SavedPose};
+use super::{
+    appearance::TRANSPARENT, NativeGroupFrame, NativeObjectState, NativeObjects, SavedPose,
+};
 use oh_dbpf::Tgi;
 
 pub const EFFECT_OBJECT: u32 = 0x2da1_8f83;
+
+/// An effect is hidden while the scripts' own opacity of its parent is lower.
+const FADED_PARENT: f32 = 0.2;
+
+/// The scene tells the children of a model about its opacity only when the
+/// opacity passes one of these.
+const OPACITY_STEPS: [f32; 3] = [TRANSPARENT, 0.3, 0.999];
 
 /// A standalone effect owns a native object GUID, independent of the particle definition.
 #[derive(Debug, Component)]
@@ -17,6 +26,10 @@ pub struct Effect {
     /// The scene can suppress rendering while the emitter remains active.
     pub hidden: bool,
     scene_hidden: bool,
+    /// The parent and the step of its opacity at the last look, `None` before
+    /// the next one.
+    parent_step: Option<(Option<u64>, usize)>,
+    parent_faded: bool,
     never_hide: bool,
     /// The last colour scale sent to the effect (Swarm parameter 6).
     pub color_scale: Option<[f32; 3]>,
@@ -39,6 +52,8 @@ impl Effect {
             hide_events: 0,
             hidden: false,
             scene_hidden: false,
+            parent_step: None,
+            parent_faded: false,
             never_hide: false,
             color_scale: None,
             pick_overrider: 0,
@@ -67,7 +82,12 @@ impl Effect {
 
     pub(super) fn set_scene_hidden(&mut self, hidden: bool) {
         self.scene_hidden = hidden;
-        let effective = hidden && !self.never_hide;
+        self.parent_step = None;
+        self.refresh_hidden();
+    }
+
+    fn refresh_hidden(&mut self) {
+        let effective = (self.scene_hidden || self.parent_faded) && !self.never_hide;
         if effective && !self.hidden {
             self.hide_events = self.hide_events.wrapping_add(1);
         }
@@ -89,7 +109,7 @@ struct SavedEffect;
 
 impl NativeObjects {
     pub fn mark_saved_effect(&mut self, guid: u64) {
-        self.bump_revision();
+        self.touch(guid);
         if let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|h| self.entity_for_handle(h))
@@ -111,7 +131,7 @@ impl NativeObjects {
         forward: [f32; 3],
         up: [f32; 3],
     ) -> bool {
-        self.bump_revision();
+        self.touch(guid);
         let Some(handle) = self.handle_for_guid(guid) else {
             return false;
         };
@@ -140,7 +160,7 @@ impl NativeObjects {
         true
     }
     pub fn insert_effect(&mut self, guid: u64, mut effect: Effect) -> bool {
-        self.bump_revision();
+        self.touch(guid);
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|h| self.entity_for_handle(h))
@@ -156,6 +176,38 @@ impl NativeObjects {
         true
     }
 
+    /// Hides the effects of models that faded out and shows them again.
+    pub(super) fn follow_parent_fades(&mut self) {
+        let mut effects = self
+            .world
+            .query_filtered::<(Entity, &NativeObjectState), With<Effect>>();
+        let links: Vec<_> = effects
+            .iter(&self.world)
+            .map(|(entity, state)| {
+                let parent = state.transform.and_then(|transform| transform.parent);
+                (entity, parent.map(|parent| parent.guid))
+            })
+            .collect();
+        for (entity, parent) in links {
+            let opacity = parent.and_then(|guid| self.model_opacity(guid));
+            let passed = OPACITY_STEPS
+                .iter()
+                .filter(|&&step| opacity.unwrap_or(1.) >= step);
+            let step = Some((parent, passed.count()));
+            let faded = parent
+                .and_then(|guid| self.model_draw_state(guid))
+                .is_some_and(|draw| draw.color.rgba()[3] < FADED_PARENT);
+            let Some(mut effect) = self.world.get_mut::<Effect>(entity) else {
+                continue;
+            };
+            if effect.parent_step != step {
+                effect.parent_step = step;
+                effect.parent_faded = faded;
+                effect.refresh_hidden();
+            }
+        }
+    }
+
     pub fn effect(&self, guid: u64) -> Option<&Effect> {
         self.world
             .get(self.entity_for_handle(self.handle_for_guid(guid)?)?)
@@ -169,7 +221,7 @@ impl NativeObjects {
             effect.never_hide = enabled;
             let hidden = effect.scene_hidden;
             effect.set_scene_hidden(hidden);
-            self.bump_revision();
+            self.touch(guid);
         }
         self.world.get(entity)
     }
@@ -177,7 +229,7 @@ impl NativeObjects {
     /// `Swarm_SetEffectColorScale` sends parameter 6 to the effect component.
     /// Returns `None` when the object has no such component.
     pub fn set_effect_color_scale(&mut self, guid: u64, scale: [f32; 3]) -> Option<()> {
-        self.bump_revision();
+        self.touch(guid);
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.color_scale = Some(scale);
         Some(())
@@ -186,7 +238,7 @@ impl NativeObjects {
     pub fn set_effect_pick_overrider(&mut self, guid: u64, target: u64) -> Option<()> {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.pick_overrider = target;
-        self.bump_revision();
+        self.touch(guid);
         Some(())
     }
 
@@ -194,12 +246,12 @@ impl NativeObjects {
     pub fn set_effect_auto_destroy(&mut self, guid: u64, enabled: bool) -> Option<&Effect> {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.auto_destroy = enabled;
-        self.bump_revision();
+        self.touch(guid);
         self.world.get(entity)
     }
 
     pub fn effect_transition(&mut self, guid: u64, command: EffectCommand) -> Option<bool> {
-        self.bump_revision();
+        self.touch(guid);
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         Some(self.world.get_mut::<Effect>(entity)?.transition(command))
     }

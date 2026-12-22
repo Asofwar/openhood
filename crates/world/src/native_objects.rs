@@ -9,6 +9,8 @@ use bevy_ecs::{
 };
 use oh_dbpf::Tgi;
 
+use crate::change_log::ChangeLog;
+
 pub mod appearance;
 pub mod attachment;
 mod edit;
@@ -441,6 +443,7 @@ pub struct NativeObjects {
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
     /// Grows on every mutating call, so callers can cache derived data.
     revision: u64,
+    changes: ChangeLog,
     /// Grows when a present object changes its group.
     regroupings: u64,
 }
@@ -456,7 +459,7 @@ impl NativeObjects {
     pub fn set_design_preset(&mut self, guid: u64, preset: Option<Tgi>) -> Option<()> {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<NativeObjectState>(entity)?.preset = preset;
-        self.bump_revision();
+        self.touch(guid);
         Some(())
     }
 
@@ -507,8 +510,31 @@ impl NativeObjects {
         self.regroupings
     }
 
-    fn bump_revision(&mut self) {
+    /// The objects changed since `revision`. What an object passes on to its
+    /// attached children counts as a change of the object alone.
+    /// `None` when some step since did not name one.
+    pub fn changed_since(&self, revision: u64) -> Option<HashSet<u64>> {
+        self.changes.objects(revision, self.revision)
+    }
+
+    fn step(&mut self, object: Option<u64>) {
         self.revision = self.revision.wrapping_add(1);
+        self.changes.note(self.revision, object);
+    }
+
+    /// Steps the revision for a change of `guid`.
+    fn touch(&mut self, guid: u64) {
+        self.step(Some(guid));
+    }
+
+    fn touch_handle(&mut self, handle: u32) {
+        let guid = self.get(handle).map(|object| object.guid);
+        self.step(guid);
+    }
+
+    /// Steps the revision for a change of drawing or observers only.
+    fn touch_none(&mut self) {
+        self.step(None);
     }
 
     /// Validates a complete set of persisted placements, then materializes their native entities.
@@ -522,6 +548,18 @@ impl NativeObjects {
     pub fn from_saved_with_slots(
         objects: impl IntoIterator<Item = NativeObjectState>,
         slots: impl IntoIterator<Item = ((u64, u32), [[f32; 4]; 3])>,
+    ) -> Result<Self> {
+        let slots = slots
+            .into_iter()
+            .map(|((parent, slot), matrix)| ((parent, slot, false), matrix));
+        Self::from_saved_with_links(objects, slots)
+    }
+
+    /// As [`Self::from_saved_with_slots`], with frames for links to rig bones
+    /// too. The flag in the key tells that the hash names a bone, not a slot.
+    pub fn from_saved_with_links(
+        objects: impl IntoIterator<Item = NativeObjectState>,
+        slots: impl IntoIterator<Item = ((u64, u32, bool), [[f32; 4]; 3])>,
     ) -> Result<Self> {
         let objects: Vec<_> = objects.into_iter().collect();
         let mut parents = HashMap::with_capacity(objects.len());
@@ -578,6 +616,7 @@ impl NativeObjects {
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
             revision: 0,
+            changes: ChangeLog::default(),
             regroupings: 0,
         })
     }
@@ -586,7 +625,7 @@ impl NativeObjects {
     ///
     /// Existing saved placements and their cached world poses remain unchanged.
     pub fn insert_dynamic(&mut self, object: NativeObjectState) -> Result<u32> {
-        self.bump_revision();
+        self.touch(object.guid);
         ensure!(
             object.guid != 0 && !self.by_guid.contains_key(&object.guid),
             "invalid or duplicate dynamic object GUID"
@@ -630,7 +669,7 @@ impl NativeObjects {
         state.spatial.effect = effect;
         state.spatial.tree = tree;
         state.spatial.physics_visible_for_los = physics.then_some(true);
-        self.bump_revision();
+        self.touch_handle(handle);
         true
     }
 
@@ -657,7 +696,7 @@ impl NativeObjects {
             ..spatial
         };
         state.sacs = sacs;
-        self.bump_revision();
+        self.touch_handle(handle);
         true
     }
 
@@ -697,13 +736,13 @@ impl NativeObjects {
         };
         let regrouped = std::mem::replace(&mut state.group, group) != group;
         self.regroupings += u64::from(regrouped);
-        self.bump_revision();
+        self.touch_handle(handle);
         true
     }
 
     /// Removes an object inserted dynamically. Saved and stale handles are rejected.
     pub fn remove_dynamic(&mut self, handle: u32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(object) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -727,7 +766,7 @@ impl NativeObjects {
     ///
     /// A parent with attached children requires the caller's detach path.
     pub fn remove_saved_leaf(&mut self, handle: u32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(index) = handle
             .checked_sub(self.first_handle)
             .map(|index| index as usize)
@@ -934,7 +973,7 @@ impl NativeObjects {
             }
         };
         if created || changed {
-            self.bump_revision();
+            self.touch(guid);
         }
         created || changed
     }
@@ -1002,7 +1041,7 @@ impl NativeObjects {
 
     /// Updates Physics ray visibility. An existing object without Physics is already invisible.
     pub fn set_visible_for_los(&mut self, owner: u64, visible: bool) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -1032,7 +1071,7 @@ impl NativeObjects {
 
     /// Stores the value before delivering the native dimmer notification, even when it is unchanged.
     pub fn set_light_dimmer(&mut self, owner: u64, value: f32) {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -1053,7 +1092,7 @@ impl NativeObjects {
     /// change message is sent. Keep the current colour if the difference
     /// is within 2^-16 per channel.
     pub fn set_light_color(&mut self, owner: u64, color: [f32; 3]) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|h| self.entity_for_handle(h))
@@ -1100,7 +1139,7 @@ impl NativeObjects {
         &mut self,
         mut observer: impl FnMut(u64, f32) + Send + Sync + 'static,
     ) {
-        self.bump_revision();
+        self.touch_none();
         self.world
             .add_observer(move |trigger: Trigger<LightDimmerChanged>| {
                 observer(trigger.event().owner, trigger.event().value);
@@ -1112,7 +1151,7 @@ impl NativeObjects {
     ///
     /// Returns whether the request was accepted.
     pub fn set_drop_shadow(&mut self, guid: u64, enabled: bool) -> bool {
-        self.bump_revision();
+        self.touch(guid);
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -1147,7 +1186,7 @@ impl NativeObjects {
         vertices: &[[f32; 3]],
         level_offset: Option<i8>,
     ) -> bool {
-        self.bump_revision();
+        self.touch(owner);
         if vertices.len() < 3 || vertices.iter().flatten().any(|value| !value.is_finite()) {
             return false;
         }
@@ -1191,7 +1230,7 @@ impl NativeObjects {
         owner: u64,
         kind: DynamicFootprintKind,
     ) -> Option<bool> {
-        self.bump_revision();
+        self.touch(owner);
         let entity = self.dynamic_footprint_owner(owner, kind)?;
         let Some(mut footprints) = self.world.get_mut::<DynamicFootprints>(entity) else {
             return Some(false);
@@ -1301,7 +1340,7 @@ impl NativeObjects {
 
     /// Replaces the diagnostic label of the object's native Steering component.
     pub fn set_steering_debug_identifier(&mut self, guid: u64, identifier: Vec<u8>) {
-        self.bump_revision();
+        self.touch(guid);
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -1329,7 +1368,7 @@ impl NativeObjects {
 
     /// Records the lot-local coordinates and floor computed for a live, detached object.
     pub fn set_dynamic_location(&mut self, handle: u32, local: [f32; 2], level: i32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(dynamic) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -1362,12 +1401,12 @@ impl NativeObjects {
             }
             location.flags ^= DISABLED;
         }
-        self.bump_revision();
+        self.touch_handle(handle);
     }
 
     /// Sets bits in the Location flags of a dynamic object that has a Location.
     pub fn set_dynamic_location_flags(&mut self, handle: u32, bits: u32) -> bool {
-        self.bump_revision();
+        self.touch_handle(handle);
         let Some(dynamic) = self.dynamic.get(&handle) else {
             return false;
         };
@@ -1413,7 +1452,7 @@ impl NativeObjects {
             if let Some(location) = &mut state.location {
                 location.flags &= !0x80;
             }
-            self.bump_revision();
+            self.touch_handle(handle);
         }
         true
     }
@@ -1440,11 +1479,12 @@ impl NativeObjects {
         Some(true)
     }
 
-    /// Current rigid transform, before converting to an affine basis.
+    /// Current rigid Transform pose, before converting to an affine basis.
+    /// It composes the static slot frames, not an animated joint.
     /// Available on saved placements with a fully resolved static slot chain.
     pub fn saved_world_transform(&self, guid: u64) -> Option<NativeTransform> {
         let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
-        self.world_poses.get(index)?.map(|pose| pose.transform)
+        self.world_poses.get(index)?.map(|pose| pose.body)
     }
 
     /// World rotation and translation of both loaded and runtime objects.
@@ -1455,6 +1495,18 @@ impl NativeObjects {
         }
         let (local, parent) = self.edit_frame(guid)?;
         Some(parent.map_or(local, |frame| frame.compose_child(local)))
+    }
+
+    /// The world pose the Transform component reports: composed through the
+    /// static slot frames. It differs from [`Self::world_pose`], the shown
+    /// one, only below an animated joint.
+    pub fn transform_pose(&self, guid: u64) -> Option<NativeWorldPose> {
+        match self.pose_for_handle(self.handle_for_guid(guid)?) {
+            Some(pose) if pose.body != pose.transform => {
+                Some(NativeWorldPose::from_affine(affine(pose.body)))
+            }
+            _ => self.world_pose(guid),
+        }
     }
 
     /// Returns the current world pose, if the placement chain is supported.
@@ -1525,7 +1577,7 @@ fn resolve_world_poses(
     by_guid: &HashMap<u64, u32>,
     first: u32,
     parent_order: Vec<u64>,
-    slots: impl IntoIterator<Item = ((u64, u32), Affine)>,
+    slots: impl IntoIterator<Item = ((u64, u32, bool), Affine)>,
 ) -> (Vec<Option<SavedPose>>, SavedChildren) {
     let mut by_slot = HashMap::new();
     for (key, matrix) in slots {
@@ -1549,10 +1601,10 @@ fn resolve_world_poses(
                 };
                 // The second saved byte asks for a slot on a rig bone; the
                 // first only registers the child as the slot's holder.
-                if parent.flags[1] != 0 {
-                    return None;
-                }
-                let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
+                let bone = parent.flags[1] != 0;
+                let slot = by_slot
+                    .get(&(parent.guid, parent.slot_hash, bone))?
+                    .as_ref()?;
                 // An unresolved ancestor can leave its own slot when its parent
                 // is destroyed. Keep the static edges below it for that update.
                 let pose = poses[index_for(parent.guid)].map(|holder| holder.child(slot, local));
@@ -1899,6 +1951,38 @@ mod tests {
         assert_eq!(world.scene_argb(1), Some(0x80ff_8000));
         assert_eq!(world.model_draw_state(1).unwrap().revision, 1);
         assert_eq!(world.scene_argb(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_transparent_parent_hides_its_children_only_when_it_passes_the_fade_on() -> Result<()> {
+        use appearance::{Appearance, Command};
+        let objects = [object(1, None), object(2, Some(1)), object(3, Some(2))];
+        let mut world = NativeObjects::from_saved(objects)?;
+        for owner in [1, 2, 3] {
+            world.restore_appearance(owner, Appearance::from_catalog(true, true));
+        }
+        let fade = |world: &mut NativeObjects, owner, target| {
+            let duration = 0.;
+            world.update_appearance(owner, Command::Opacity { target, duration });
+            world.advance_material_blends(0.);
+        };
+        let transparent =
+            |world: &NativeObjects| [1, 2, 3].map(|owner| world.is_transparent(owner));
+        fade(&mut world, 1, 0.);
+        assert_eq!(transparent(&world), [true, false, false]);
+        world.propagate_fade(1, true);
+        // The second link does not pass a fade on, so the third model stays.
+        assert_eq!(transparent(&world), [true, true, false]);
+        world.propagate_fade(2, true);
+        assert_eq!(transparent(&world), [true; 3]);
+        // The never-fade flag keeps a model opaque, but not one at zero.
+        world.set_never_fade(1, true);
+        assert_eq!(transparent(&world), [true; 3]);
+        fade(&mut world, 1, 1. / 255.);
+        assert_eq!(transparent(&world), [false; 3]);
+        assert_eq!(world.model_opacity(99), None);
+        assert!(!world.is_transparent(99));
         Ok(())
     }
 

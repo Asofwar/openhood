@@ -56,7 +56,7 @@ pub(super) fn allows(
 }
 
 /// Radius of the snow-free circle around a lot's greenhouse.
-pub(super) const GREENHOUSE_RADIUS: f32 = 23.;
+pub(crate) const GREENHOUSE_RADIUS: f32 = 23.;
 /// Snow amounts at or below this leave the ground bare.
 const SNOW_EPSILON: f32 = 1.2e-7;
 /// Frost above this counts as snow cover.

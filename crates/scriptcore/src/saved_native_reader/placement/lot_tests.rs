@@ -395,6 +395,64 @@ fn request() -> mounted::Request {
     }
 }
 
+/// Only the changed object and what hangs from it get new range records, and
+/// every answer is that of records built afresh.
+#[test]
+fn range_records_follow_each_change_of_an_object() {
+    use crate::saved_native_reader::{
+        destroy_saved, detach_from_parent, motion::set_object_rotation,
+        query_speed::assert_range_follows, range_query_candidates, set_object_hidden,
+        set_object_position, tool_edit, QueryKind, Reader,
+    };
+    with_lot(|_| {
+        let edit = |change: &dyn Fn(&mut Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        edit(&|reader| {
+            reader.pending_adds_started = true;
+            reader.lot_ids.insert(LOT);
+        });
+        assert!(range_query_candidates([0.; 3], 5., QueryKind::Collect).is_some());
+        assert_range_follows("untouched", true);
+        set_object_position(9, [9., 5., 6.]);
+        assert_range_follows("moved", true);
+        set_object_rotation(9, 0.75);
+        assert_range_follows("turned", true);
+        assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
+        assert_range_follows("attached", true);
+        set_object_position(9, [11., 5., 6.]);
+        assert_range_follows("moved with an attached object", true);
+        set_object_hidden(9, u32::MAX);
+        assert_range_follows("hidden with an attached object", true);
+        set_object_hidden(9, 0);
+        assert_range_follows("shown", true);
+        edit(&|reader| reader.world.invalidate_resting_attachment_bones(9));
+        assert_range_follows("another rig", true);
+        assert_eq!(detach_from_parent(8), 1);
+        assert_range_follows("detached", true);
+        edit(&|reader| {
+            let key = Tgi {
+                type_id: types::VPXY,
+                group: 0,
+                instance: 0,
+            };
+            reader.world.set_model_source(8, key, Some(key));
+        });
+        assert_range_follows("another model", true);
+        edit(&|reader| reader.world.advance_material_blends(0.1));
+        assert_range_follows("drawing only", true);
+        let suspended = tool_edit::suspend(8);
+        assert_range_follows("taken out by an edit", true);
+        tool_edit::restore_suspended(suspended);
+        assert_range_follows("undone", true);
+        // A change that names no object, such as an edit of a lot.
+        edit(&|reader| reader.query_revision += 1);
+        assert_range_follows("unnamed", false);
+        assert!(destroy_saved(8).unwrap().is_some());
+        assert_range_follows("destroyed", true);
+    });
+}
+
 fn with_lot(run: impl FnOnce(&Package)) {
     with_lot_frame([0., 5., 0., 0.], run);
 }
@@ -2472,9 +2530,9 @@ fn a_footprint_of_selector_18_blocks_the_outline_and_own_areas() {
 
 #[test]
 fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
-    use crate::saved_native_reader::routes::follow::oh_sim_hour_v1 as read;
+    use crate::saved_native_reader::routes::follow::oh_sim_hour_v2 as read;
     with_lot_scene([0., 5., 0., 0.], false, &Scene::default(), |_| {
-        let mut out = [0.; 5];
+        let mut out = [0.; 9];
         let mut carrier = 9;
         assert_eq!(read(7, None, None), -1);
         assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 0);
@@ -2484,7 +2542,20 @@ fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
         reader.routes.add_test_follower(7);
         drop(lock);
         assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 1);
-        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out[..5].iter().all(|v| v.is_finite()));
+        let mut shows = |target| {
+            use oh_world::native_objects::appearance::{Appearance, Command};
+            let mut lock = READERS.lock().unwrap();
+            let world = &mut lock.active.as_mut().unwrap().world;
+            world.restore_appearance(7, Appearance::from_catalog(true, true));
+            let duration = 0.;
+            world.update_appearance(7, Command::Opacity { target, duration });
+            world.advance_material_blends(0.);
+            drop(lock);
+            assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 1);
+            [out[5], out[6]]
+        };
+        assert_eq!([shows(1.), shows(0.)], [[1., 1.], [0., 0.]]);
         // Only this Sim's own plans without a route count, each of them once.
         for (follower, total) in [(7, 1.), (10, 1.), (7, 2.)] {
             let route = crate::saved_native_reader::create_routes::create(follower, 0x2110);
@@ -2503,7 +2574,7 @@ fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
             .clone();
         // An unknown object has no place, and asking is no unsupported call.
         assert_eq!(read(0xdead, Some(&mut out), Some(&mut carrier)), 0);
-        assert!(out[..4].iter().all(|v| v.is_nan()));
+        assert!(out[..4].iter().chain(&out[5..]).all(|v| v.is_nan()));
         let lock = READERS.lock().unwrap();
         assert_eq!(lock.active.as_ref().unwrap().unimplemented, calls);
         let child = lock.active.as_ref().unwrap().world.handle_for_guid(10);
@@ -2782,10 +2853,22 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
     use crate::saved_native_reader::{
         destroy_saved, detach_from_parent,
         rooms::{portal_slot, slot_speed::refreshed_portal_slot},
-        tool_edit, SavedPlacedLocation,
+        set_object_position, tool_edit, SavedPlacedLocation,
     };
     use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
-    with_lot(|_| {
+    // The move back asks for the room at the new place.
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 8]);
+    let mut water = words(&[1, 7, 5]);
+    water.extend([0; 7 * 5 * 4]);
+    let scene = Scene {
+        replaced: vec![
+            (lot::rooms::upper_scan_key(LOT), rooms),
+            (lot::floors::terrain_grid_key(LOT), water),
+        ],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
         let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
@@ -2818,16 +2901,135 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
         });
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         let suspended = tool_edit::suspend(8);
-        assert_eq!(ask(), refreshed());
+        assert_eq!([ask(), refreshed()], [snapped; 2]);
         tool_edit::restore_suspended(suspended);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
-        // In the slot of an object outside every lot, then back on its own.
+        // In the slot of an object outside every lot it has no portal there.
+        // Let go, it stays where the slot held it until it is moved back.
         assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
-        assert_eq!(ask(), at);
+        assert_eq!([ask(), refreshed()], [at; 2]);
         assert_eq!(detach_from_parent(8), 1);
-        edit(&|reader| reader.locations.get_mut(&8).unwrap().lot = LOT);
+        assert_eq!([ask(), refreshed()], [at; 2]);
+        set_object_position(8, [1.5, 5., 1.5]);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         assert!(destroy_saved(8).unwrap().is_some());
         assert_eq!(ask(), at);
+    });
+}
+
+/// The rebuild of a lot answers for the objects on that lot only.
+#[test]
+fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
+    use crate::{
+        route_search::world::SearchCache,
+        saved_native_reader::{
+            rooms::{built_slots, portal_slot},
+            SavedPlacedLocation,
+        },
+        saved_world_objects::edit_lot_manager,
+    };
+    use oh_formats::lot::{ModularStairPlacement, ModularStairPoint};
+    use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+    const OTHER: u64 = LOT + 1;
+    with_lot(|package| {
+        // A second lot with the resources of the first.
+        let mut writer = PackageWriter::new();
+        for entry in package.entries() {
+            let bytes = package.read(entry).unwrap();
+            writer.add(entry.tgi, &bytes, false).unwrap();
+            if entry.tgi.instance == LOT {
+                let key = Tgi {
+                    instance: OTHER,
+                    ..entry.tgi
+                };
+                let mut bytes = bytes.into_owned();
+                if key.type_id == types::LOT_LOCATION {
+                    bytes[20..28].copy_from_slice(&OTHER.to_le_bytes());
+                }
+                writer.add(key, &bytes, false).unwrap();
+            }
+        }
+        let roots = Tgi {
+            type_id: 0x9062_0000,
+            group: 1,
+            instance: 1,
+        };
+        writer.add(roots, &[2, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
+        let mut both = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        for lot in [LOT, OTHER] {
+            let (key, list) = edit_lot_manager(&both, lot, true).unwrap();
+            both = both.with_overlay(vec![(key, Some(list))]).unwrap();
+        }
+        let end = |x, z| PortalEndpoint { x, z, level: 0 };
+        let nowhere = |owner| PortalCost {
+            owner,
+            cost: 1.,
+            start: end(f32::NAN, 0.),
+            end: end(0.5, 0.5),
+        };
+        let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        edit(&|reader| {
+            reader.routes.cache = SearchCache::of_lots(&both, [LOT, OTHER]);
+            let entries = both.entries().iter();
+            let mut locations = entries.filter(|e| e.tgi.type_id == types::LOT_LOCATION);
+            let other = locations.find(|e| e.tgi.instance == OTHER).unwrap();
+            let routing = reader.routing.as_mut().unwrap();
+            routing.add_lot(&both.read(other).unwrap()).unwrap();
+            // A flight of two lanes, which names its slots without a table.
+            let flight = ModularStairPlacement {
+                id: 1,
+                owner: 8,
+                orientation: 0,
+                from: ModularStairPoint {
+                    x: 0.5,
+                    z: 2.,
+                    level: 0,
+                },
+                to: ModularStairPoint {
+                    x: 1.25,
+                    z: 0.,
+                    level: 0,
+                },
+                state: None,
+            };
+            routing.edit_stair(LOT, flight, &[], true);
+            reader.lot_ids.insert(LOT);
+            let placed = SavedPlacedLocation {
+                lot: LOT,
+                level: 0,
+                room: None,
+            };
+            reader.locations.insert(8, placed);
+            // Its portal leads from the slot to a variant beside it.
+            let portal = PortalCost {
+                owner: 8,
+                start: end(1.5, 1.5),
+                ..nowhere(8)
+            };
+            let handle = reader.portal_edits.add(LOT, portal, 1, 0, 0);
+            let beside = [end(1.25, 1.5), end(0.5, 0.5), end(0.5, 0.5), end(1.5, 1.5)];
+            assert!(reader.portal_edits.add_variant(handle, beside, u64::MAX));
+        });
+        let ask = || {
+            let built = built_slots(8).ok().map(|slots| slots.len());
+            let point = portal_slot(8, [1.5, 5., 1.5, 1.], 0x120, false).ok();
+            (point, built)
+        };
+        let answered = (Some([1.25, 5., 1.5, 1.]), Some(4));
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.portal_edits.add(OTHER, nowhere(9), 1, 0, 0);
+        });
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.routing.as_mut().unwrap().portal_locks.remove(&OTHER);
+        });
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.portal_edits.add(LOT, nowhere(9), 1, 0, 0);
+        });
+        assert_eq!(ask(), (None, None));
     });
 }

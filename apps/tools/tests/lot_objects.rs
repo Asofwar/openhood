@@ -240,6 +240,7 @@ fn gpu_billboard_samples_both_cells_from_one_atlas() -> anyhow::Result<()> {
             &[InstanceBatch {
                 mesh: &mesh,
                 instances: 0..1,
+                opacity: 1.,
             }],
         )?;
         assert_eq!(draws, 1);

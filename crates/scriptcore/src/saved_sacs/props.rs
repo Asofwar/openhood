@@ -30,6 +30,10 @@ pub(crate) trait Scene {
     fn lacks_animation(&self, _guid: u64) -> bool {
         false
     }
+    /// Whether `guid` has a SACS component.
+    fn has_sacs(&self, _guid: u64) -> bool {
+        false
+    }
     /// Whether playback would find the clip. Without a catalog to ask, the graph
     /// still selects its primary key, and playback checks it again.
     fn has_clip(&self, _key: Tgi) -> bool {
@@ -151,6 +155,10 @@ impl<'a> Props<'a> {
 
     pub(super) fn lacks_animation(&self, object: u64) -> bool {
         self.scene.lacks_animation(object)
+    }
+
+    pub(super) fn has_sacs(&self, object: u64) -> bool {
+        self.scene.has_sacs(object)
     }
 
     pub(super) fn has_clip(&self, key: Tgi) -> bool {

@@ -378,7 +378,7 @@ impl PickDraw<'_, '_> {
                     self.pass.set_vertex_buffer(2, atlas.slice(..));
                 }
                 for batch in objects.batches {
-                    if mirrors && batch.mesh.mirrors.is_none() {
+                    if batch.opacity <= 0. || (mirrors && batch.mesh.mirrors.is_none()) {
                         continue;
                     }
                     // Trim both ends without changing absolute instance indices.

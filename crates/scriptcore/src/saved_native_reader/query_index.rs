@@ -8,6 +8,8 @@
 //! order, so the answers do not change.
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 /// Side of a grid cell in metres.
@@ -35,7 +37,6 @@ pub(crate) enum Reach {
 pub(crate) struct SpatialGrid {
     cells: HashMap<(i64, i64), Vec<u32>>,
     always: Vec<u32>,
-    len: usize,
 }
 
 fn cell_span(low: f64, high: f64) -> Option<(i64, i64)> {
@@ -49,43 +50,78 @@ fn cell_span(low: f64, high: f64) -> Option<(i64, i64)> {
     .then_some((first as i64, last as i64))
 }
 
+/// The cells a record is filed under, as inclusive spans.
+enum Cells {
+    Nowhere,
+    /// Evaluated by every query.
+    Everywhere,
+    Square((i64, i64), (i64, i64)),
+}
+
+fn cells(reach: Reach) -> Cells {
+    let (centre, extra) = match reach {
+        Reach::Never => return Cells::Nowhere,
+        Reach::Sphere { centre, extra } if centre[1].is_finite() => (centre, extra),
+        // A NaN height makes the full distance test inconclusive,
+        // even for records far away in the horizontal plane.
+        Reach::Always | Reach::Sphere { .. } => return Cells::Everywhere,
+    };
+    let reach = f64::from(extra) + SLACK;
+    let span = |at: f32| cell_span(f64::from(at) - reach, f64::from(at) + reach);
+    match span(centre[0]).zip(span(centre[2])) {
+        Some((x, z)) if (x.1 - x.0 + 1).saturating_mul(z.1 - z.0 + 1) <= MAX_QUERY_CELLS => {
+            Cells::Square(x, z)
+        }
+        _ => Cells::Everywhere,
+    }
+}
+
 impl SpatialGrid {
     /// Indexes `reaches`; record `i` is reported as index `i`.
     pub(crate) fn new(reaches: impl IntoIterator<Item = Reach>) -> Self {
         let mut grid = Self::default();
         for (index, reach) in reaches.into_iter().enumerate() {
-            grid.len = index + 1;
-            let index = index as u32;
-            let (centre, extra) = match reach {
-                Reach::Never => continue,
-                Reach::Sphere { centre, extra } if centre[1].is_finite() => (centre, extra),
-                // A NaN height makes the full distance test inconclusive,
-                // even for records far away in the horizontal plane.
-                Reach::Always | Reach::Sphere { .. } => {
-                    grid.always.push(index);
-                    continue;
-                }
-            };
-            let reach = f64::from(extra) + SLACK;
-            let spans = cell_span(f64::from(centre[0]) - reach, f64::from(centre[0]) + reach)
-                .zip(cell_span(
-                    f64::from(centre[2]) - reach,
-                    f64::from(centre[2]) + reach,
-                ))
-                .filter(|((x0, x1), (z0, z1))| {
-                    (x1 - x0 + 1).saturating_mul(z1 - z0 + 1) <= MAX_QUERY_CELLS
-                });
-            let Some(((x0, x1), (z0, z1))) = spans else {
-                grid.always.push(index);
-                continue;
-            };
-            for x in x0..=x1 {
-                for z in z0..=z1 {
-                    grid.cells.entry((x, z)).or_default().push(index);
+            grid.insert(index, reach);
+        }
+        grid
+    }
+
+    /// Adds a record under an index not in use.
+    pub(crate) fn insert(&mut self, index: usize, reach: Reach) {
+        let index = index as u32;
+        match cells(reach) {
+            Cells::Nowhere => {}
+            Cells::Everywhere => self.always.push(index),
+            Cells::Square((x0, x1), (z0, z1)) => {
+                for x in x0..=x1 {
+                    for z in z0..=z1 {
+                        self.cells.entry((x, z)).or_default().push(index);
+                    }
                 }
             }
         }
-        grid
+    }
+
+    /// Drops the record that was added under `index` with this `reach`.
+    pub(crate) fn remove(&mut self, index: usize, reach: Reach) {
+        let index = index as u32;
+        match cells(reach) {
+            Cells::Nowhere => {}
+            Cells::Everywhere => self.always.retain(|&kept| kept != index),
+            Cells::Square((x0, x1), (z0, z1)) => {
+                for x in x0..=x1 {
+                    for z in z0..=z1 {
+                        let Some(kept) = self.cells.get_mut(&(x, z)) else {
+                            continue;
+                        };
+                        kept.retain(|&kept| kept != index);
+                        if kept.is_empty() {
+                            self.cells.remove(&(x, z));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Indices of the records a query of `radius` around `centre` must
@@ -122,10 +158,22 @@ impl SpatialGrid {
         Some(found)
     }
 
-    /// Number of records indexed, including those never evaluated.
+    /// The records every query evaluates and those of each cell, by the name
+    /// of their index.
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.len
+    pub(crate) fn filed(
+        &self,
+        name: impl Fn(u32) -> u64,
+    ) -> BTreeMap<Option<(i64, i64)>, Vec<u64>> {
+        let named = |indices: &[u32]| {
+            let mut names: Vec<_> = indices.iter().map(|&index| name(index)).collect();
+            names.sort_unstable();
+            names
+        };
+        let cells = self.cells.iter();
+        let mut filed: BTreeMap<_, _> = cells.map(|(&at, i)| (Some(at), named(i))).collect();
+        filed.insert(None, named(&self.always));
+        filed
     }
 }
 
@@ -191,11 +239,26 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_edited_in_place_equals_one_built_afresh() {
+        let mut rng = Lcg(11);
+        let mut reaches = random_reaches(&mut rng, 300);
+        let mut grid = SpatialGrid::new(reaches.iter().copied());
+        for new in random_reaches(&mut rng, 300) {
+            let index = rng.next() as usize % reaches.len();
+            grid.remove(index, reaches[index]);
+            grid.insert(index, new);
+            reaches[index] = new;
+        }
+        let fresh = SpatialGrid::new(reaches);
+        let filed = |grid: &SpatialGrid| grid.filed(u64::from);
+        assert_eq!(filed(&grid), filed(&fresh));
+    }
+
+    #[test]
     fn grids_keep_every_record_a_query_may_reach_in_order() {
         let mut rng = Lcg(7);
         let reaches = random_reaches(&mut rng, 3000);
         let grid = SpatialGrid::new(reaches.iter().copied());
-        assert_eq!(grid.len(), reaches.len());
         for _ in 0..500 {
             let centre = [
                 rng.float(-200.0, 4300.0),

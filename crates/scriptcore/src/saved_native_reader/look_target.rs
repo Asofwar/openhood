@@ -468,6 +468,8 @@ pub(super) mod tests {
         };
         use crate::sim_frame::{pose::tests::linear_clip, SimSampleV1};
         use oh_formats::types;
+        /// The owner's pose, the static frame of row 10 and two metres up.
+        const ROW: [f32; 3] = [6., 8., 29.];
         let _serial = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -524,23 +526,37 @@ pub(super) mod tests {
         };
         assert_eq!(bind(999, 0., 0), 8);
         assert_eq!(bind(3, 0., 1), 5);
+        let shown = || {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            world.world_pose(12).unwrap().position
+        };
+        // Scripts read the static pose, which animation never moves.
+        let point = || {
+            let point = crate::saved_native_reader::object_position(12);
+            assert_eq!(
+                crate::saved_native_reader::object_display_position(12),
+                point
+            );
+            point
+        };
+        // No slot follows bone 2 except a routing row, which a bone lookup
+        // skips: the child stands on the bone's rest pose.
+        assert_eq!(bind(2, 2., 0), 0);
+        assert_eq!((shown(), point()), ([10., 7., 30.], [10., 7., 30.]));
+        // The containment row 10 follows bone 3 and lends its own frame.
         assert_eq!(bind(3, 2., 0), 0);
-        assert_eq!(
-            crate::saved_native_reader::object_display_position(12),
-            [9., 7.5, 30.]
-        );
+        assert_eq!((shown(), point()), ([9., 7.5, 30.], ROW));
         assert_eq!(bind(3, 0.5, 0), 1);
-        assert_eq!(
-            crate::saved_native_reader::object_display_position(12),
-            [9., 6., 30.]
-        );
+        assert_eq!(shown(), [9., 6., 30.]);
+        assert_eq!(point(), [ROW[0], ROW[1] - 1.5, ROW[2]]);
         let link = crate::saved_native_reader::parent_attachment(12)
             .flatten()
             .unwrap();
         assert_eq!((link.guid, link.slot_hash, link.flags), (11, 3, [0, 1]));
         assert_eq!(crate::slots::attach_to_slot(12, 11, 10, 1, 0), 0);
-        let point = || crate::saved_native_reader::object_display_position(12);
-        assert_eq!(point(), [9., 5.5, 30.]);
+        assert_eq!(shown(), [9., 5.5, 30.]);
+        assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
         for (seconds, y) in [(0.25, 6.), (0.75, 8.)] {
             let sample = SimSampleV1 {
                 clip_instance: clip_key.instance,
@@ -562,12 +578,15 @@ pub(super) mod tests {
                 .unwrap()
                 .route_samples(1, &[sample]);
             assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
-            assert_eq!(point(), [10., y, 30.]);
+            assert_eq!(shown(), [10., y, 30.]);
+            assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
         }
         assert_eq!(crate::saved_native_reader::detach_from_parent(12), 1);
         crate::saved_native_reader::component_queries::stop_all_animation(11);
         assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
-        assert_eq!(point(), [10., 8., 30.]);
+        // The original writes back the static pose it read before the detach.
+        assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
+        assert_eq!(shown(), point());
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }

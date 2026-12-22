@@ -365,6 +365,77 @@ fn a_sim_on_the_area_is_left_to_managed_code() {
     }
 }
 
+/// A Sim on the pavement reaches over the edge of the lot. Its level comes
+/// from the world terrain there.
+#[test]
+fn a_sim_beside_the_lot_counts_where_it_reaches_the_area() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    const EDGE: [f32; 3] = [0.5, 5., 3.5];
+    for (z, touched) in [(3.95, true), (4.1, true), (4.6, false)] {
+        let scene = Scene {
+            sim: [0.5, 5., z],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            assert_eq!(pose_answer(jig, 0, EDGE).0, i8::from(!touched), "{z}");
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            assert_eq!((unsupported_pqi(), !asked.is_empty()), (None, touched));
+        });
+    }
+}
+
+/// The level of a Sim is the highest floor under it. A Sim in the air more
+/// than halfway up to the next floor still counts below.
+#[test]
+fn a_lifted_sim_counts_on_the_floor_under_it() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (y, touched) in [(6.4, true), (6.6, true), (7.93, false)] {
+        let scene = Scene {
+            sim: [3.5, y, 1.5],
+            replaced: upper_storey(),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            pose_answer(jig, 0, [3.5, 5., 1.5]);
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!((unsupported_pqi(), sims), (None, touched), "{y}");
+        });
+    }
+}
+
+/// A Sim in the basement counts there and not on the ground above, also when
+/// it stands a little below the floor.
+#[test]
+fn a_sim_below_the_ground_counts_in_the_basement() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (y, below, touched) in [
+        (2., true, true),
+        (1.95, true, true),
+        (3.6, true, true),
+        (3.6, false, false),
+        (5., true, false),
+    ] {
+        let scene = Scene {
+            sim: [0.5, y, 2.5],
+            basement: true,
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let mut inside = area(7, 0.4, 3);
+            inside.surface_attributes = if below { 1 } else { 3 };
+            with_areas(jig, vec![inside]);
+            pose_answer(jig, 0, [0.5, if below { 2. } else { 5. }, 2.5]);
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!((unsupported_pqi(), sims), (None, touched), "{y} {below}");
+        });
+    }
+}
+
 #[test]
 fn the_lot_search_takes_the_options_it_ignores_and_applies_the_rest() {
     TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
@@ -1854,46 +1925,70 @@ pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
     run(&package);
 }
 
-/// The frame of a bone is not known, so a Sim on one stands anywhere within
-/// the bone's reach of its holder, wherever it is shown. A bone without a
-/// known reach leaves every area open.
+/// A Sim on a bone stands at the static frame of the link, wherever the
+/// animated bone shows it.
 #[test]
-fn a_sim_on_a_bone_waits_wherever_the_bone_reaches() {
-    use crate::saved_native_reader::sight;
-    const RIG: Tgi = Tgi {
-        type_id: types::RIG,
-        group: 0,
-        instance: 0x109,
-    };
-    // The reach of the bone, the shift of a root and the lag of a link.
-    let far = |x| [FREE_SPOT[0] + x, FREE_SPOT[1], FREE_SPOT[2]];
-    for (frame, place, reach, answer) in [
-        ([20., 0., 0.], FREE_SPOT, Some(1.), None),
-        ([0., 0., 0.], far(30.), Some(1.), Some(true)),
-        ([0., 0., 0.], far(30.), Some(40.), None),
-        ([0., 0., 0.], far(30.), None, None),
-    ] {
+fn a_sim_on_a_bone_counts_at_the_static_frame() {
+    const HERE: [f32; 3] = [0., 0.4, 0.];
+    const AWAY: [f32; 3] = [20., 0.4, 0.];
+    for (frame, record, answer) in [(AWAY, HERE, false), (HERE, AWAY, true)] {
         with_lot_scene(FRAME, false, &Scene::default(), |_| {
             let jig = jig(FREE_MODEL);
             let holder = slot_holder(None);
-            stand(holder, place);
-            let dog = small_dog();
-            hold(dog, holder, true, frame, None);
-            {
-                let mut readers = READERS.lock().unwrap();
-                let reader = readers.active.as_mut().unwrap();
-                let group = |id| {
-                    let handle = reader.world.handle_for_guid(id).unwrap();
-                    reader.world.get(handle).unwrap().group
-                };
-                assert_eq!(group(dog), group(holder));
-                if let Some(reach) = reach {
-                    reader.animation_rigs.insert(holder, (RIG, false));
-                    sight::seed_bone_reach(RIG, 45, reach);
-                }
-            }
-            let found = beside_sims(jig);
-            assert_eq!(found, answer, "{frame:?} {place:?} {reach:?}");
+            stand(holder, FREE_SPOT);
+            hold(small_dog(), holder, true, frame, Some(record));
+            assert_eq!(beside_sims(jig), Some(answer), "{frame:?} {record:?}");
         });
     }
+}
+
+/// Two placements of live runs beside a Sim. A horse turned on the lot while
+/// a Sim walked past on the street, and a Sim with a toddler on the arm
+/// looked for a place to put it down.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_passer_by_and_a_carried_toddler_leave_the_places_of_live_runs_answered() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    use crate::saved_native_reader::{detach_from_parent, set_object_position, slot_links};
+    const WALKER: u64 = 0x8B09_0051_4BB8_3920;
+    const TODDLER: u64 = 0x8B09_0051_4BB8_1540;
+    let jig = |group, instance| {
+        installed(Tgi {
+            type_id: types::OBJD,
+            group,
+            instance,
+        })
+    };
+    with_p01(|package| {
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        *OVERLAP_ANSWER.lock().unwrap() = (1, Vec::new());
+        set_object_position(WALKER, [1275.6963, 11.022_955, 1530.053]);
+        let turn = 2. * (-0.623_717_25_f32).atan2(0.781_650_07);
+        let place = [1274.5896, 11.027_879, 1529.0436];
+        turned_answer(jig(0x4800_0000, 0x98_AAB9), 0x5_A240, place, turn);
+        let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+        assert!(asked.iter().any(|pair| pair.1 == WALKER));
+        assert_eq!(unsupported_pqi(), None);
+
+        set_object_position(ACTIVE_SIM, [1446.9912, 11.059_647, 1731.1786]);
+        detach_from_parent(TODDLER);
+        let held = slot_links::attach_to_slot(TODDLER, ACTIVE_SIM, 0x2688_AAC9, 1, 0);
+        assert_eq!(held, 0);
+        let lot = LotView::read(package, 0xAE66_0050_4969_0820).unwrap();
+        let [a, b] = [[0., 0.], [1., 0.]].map(|point| lot.world_xz(point));
+        let heading = (a[1] - b[1]).atan2(b[0] - a[0]);
+        for instance in [0x86A, 0x120F, 0x98_99D5] {
+            let jig = jig(0, instance);
+            for ([x, z], angle) in [
+                ([14.5, 11.5], 0.),
+                ([14.5, 8.5], 4.712_389),
+                ([11.5, 9.5], std::f32::consts::FRAC_PI_2),
+            ] {
+                let y = lot.floor_at(LotPoint { x, y: 0., z }, 1, false).unwrap();
+                let [x, z] = lot.world_xz([x, z]);
+                turned_answer(jig, 0x16, [x, y, z], angle + heading);
+                assert_eq!(unsupported_pqi(), None, "{instance:X} {x} {z}");
+            }
+        }
+    });
 }

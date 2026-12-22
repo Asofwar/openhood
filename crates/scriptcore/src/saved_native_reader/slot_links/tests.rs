@@ -229,6 +229,18 @@ fn saved_actor_slot_models_follow_the_parent_lot_visibility_and_detach() -> anyh
         show(owner, true);
         assert_eq!(frame().len(), 1);
     }
+    // A prop goes with its transparent actor only if the actor passes the fade on.
+    for (passes, shown) in [(false, 1), (true, 0)] {
+        use oh_world::native_objects::appearance::Command;
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        world.propagate_fade(RIDER, passes);
+        let (target, duration) = (0., 0.);
+        world.update_appearance(RIDER, Command::Opacity { target, duration });
+        world.advance_material_blends(0.);
+        drop(readers);
+        assert_eq!(frame().len(), shown);
+    }
     assert_eq!(detach_from_parent(2), 1);
     assert!(frame().is_empty());
     sim_models::clear(mounted.handle());
@@ -319,6 +331,10 @@ fn a_scriptless_prop_in_a_slot_of_an_actor_is_drawn_there() -> anyhow::Result<()
         update_appearance(prop, Some(command), "World_ObjectSetOpacity");
         pump();
         assert_eq!(argb().map(|argb| argb >> 24), Some(alpha));
+        let shown = usize::from(alpha != 0);
+        assert_eq!(scene_entry::frame(23).unwrap().len(), shown);
+        let suppressed = scene_entry::suppressed_models(&[prop, RIDER]).unwrap();
+        assert_eq!(suppressed, vec![prop; 1 - shown]);
     }
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
