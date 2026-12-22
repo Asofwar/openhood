@@ -26,5 +26,8 @@ pub mod preset_audit;
 /// Resolves authored Swarm particle graphs and their textures.
 pub mod swarm;
 
+/// Yields the processor of loading threads to the simulation and the frames.
+#[allow(unsafe_code)]
+pub mod background;
 mod server;
 pub use server::{AssetRef, AssetServer, AssetState, Handle, LoadedAsset, Metrics};

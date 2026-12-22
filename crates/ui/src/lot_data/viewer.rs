@@ -547,12 +547,23 @@ pub fn open_lot_with_edits(
     )
 }
 
-/// Threads that compose the wall and floor textures of one lot, which take
-/// most of the time to open it. Half of a small processor stays free for the
-/// simulation and the frames. The result does not depend on the number.
+/// Threads that compose the textures of one lot, first of its walls and floors
+/// and then of its objects, which is most of the wait for it. All but one yield to
+/// the simulation and the frames. The result does not depend on the number.
 fn texture_threads() -> usize {
-    let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    (processors / 2).clamp(1, 4)
+    threads_on(std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// Half of the processors. Eight threads still show a lot sooner than four, for
+/// some 50 MiB more at the peak; more were not measured.
+fn threads_on(processors: usize) -> usize {
+    (processors / 2).clamp(2, 8)
+}
+
+#[test]
+fn a_lot_loads_on_half_of_the_processors_within_two_and_eight() {
+    let threads = [1, 2, 4, 6, 16, 32].map(threads_on);
+    assert_eq!(threads, [2, 2, 2, 3, 8, 8]);
 }
 
 fn ensure_wanted(stop: &AtomicBool) -> Result<()> {
@@ -907,11 +918,11 @@ fn prepare_open_lot(
         scene.replace(lot.clone())?;
     }
     let assets = if is_demo {
-        demo::open_assets(vfs, 2, budget, locale, textures)?
+        demo::open_assets(vfs, texture_threads(), budget, locale, textures)?
     } else {
         objects::open(
             vfs,
-            2,
+            texture_threads(),
             budget,
             locale,
             textures,
