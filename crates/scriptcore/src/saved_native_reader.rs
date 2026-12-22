@@ -3316,14 +3316,16 @@ pub(crate) fn is_pos_inside_greenhouse(position: [f32; 3]) -> i8 {
 }
 
 #[cfg(native_stubs)]
-pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
-    let classify = || -> Option<bool> {
-        let Some((package, lot)) = saved_point_lot(position)? else {
-            return Some(true);
-        };
-        crate::save_handles::position_is_outside_on_lot(&package, lot, position).ok()
+fn outside(position: [f32; 3]) -> Option<bool> {
+    let Some((package, lot)) = saved_point_lot(position)? else {
+        return Some(true);
     };
-    match classify() {
+    crate::save_handles::position_is_outside_on_lot(&package, lot, position).ok()
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
+    match outside(position) {
         Some(outside) => i8::from(outside),
         None => {
             record_unimplemented("World_IsPositionOutsideImpl");

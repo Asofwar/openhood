@@ -64,29 +64,38 @@ fn inside_circle(point: LotPoint, centre: LotPoint) -> bool {
         < snow::GREENHOUSE_RADIUS * snow::GREENHOUSE_RADIUS
 }
 
-pub(crate) fn at_position(position: [f32; 3]) -> i8 {
-    let query = || {
-        let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
-        let readers = READERS.lock().map_err(|_| Unsupported)?;
-        let Some(reader) = readers.active.as_ref() else {
+fn sheltered(position: [f32; 3]) -> Result<bool, Unsupported> {
+    let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
+    let readers = READERS.lock().map_err(|_| Unsupported)?;
+    let Some(reader) = readers.active.as_ref() else {
+        return Ok(false);
+    };
+    let package = package.as_ref().ok_or(Unsupported)?;
+    lot_queries::with_world(reader, Some(package), |world| {
+        let Some(lot) = world.lot_containing(position[0], position[2])? else {
             return Ok(false);
         };
-        let package = package.as_ref().ok_or(Unsupported)?;
-        lot_queries::with_world(reader, Some(package), |world| {
-            let Some(lot) = world.lot_containing(position[0], position[2])? else {
-                return Ok(false);
-            };
-            let point = lot.local(position);
-            if covered(lot, point, package, &mut reader.shelter.borrow_mut())? {
-                return Ok(true);
-            }
-            // Greenhouses use the actual local position, not the sector centre.
-            Ok(crate::resources::installed_product_flags() & 0x8000 != 0
-                && snow::greenhouse_center(reader, lot.id)
-                    .is_some_and(|centre| inside_circle(point, lot.local(centre))))
-        })
-    };
-    match query() {
+        let point = lot.local(position);
+        if covered(lot, point, package, &mut reader.shelter.borrow_mut())? {
+            return Ok(true);
+        }
+        // Greenhouses use the actual local position, not the sector centre.
+        Ok(crate::resources::installed_product_flags() & 0x8000 != 0
+            && snow::greenhouse_center(reader, lot.id)
+                .is_some_and(|centre| inside_circle(point, lot.local(centre))))
+    })
+}
+
+/// For a developer trace: whether the position is outside, plus four times
+/// whether something is above it. Each is 0 unknown, 1 no, 2 yes. Unlike the
+/// natives of the game it records no refusal, which would end the session.
+pub(crate) fn traced(position: [f32; 3]) -> i32 {
+    let answer = |known: Option<bool>| known.map_or(0, |yes| 1 + i32::from(yes));
+    answer(super::outside(position)) + 4 * answer(sheltered(position).ok())
+}
+
+pub(crate) fn at_position(position: [f32; 3]) -> i8 {
+    match sheltered(position) {
         Ok(value) => i8::from(value),
         Err(_) => {
             record_unimplemented("World_HasAnyRoofOrFloorAbovePosImpl");

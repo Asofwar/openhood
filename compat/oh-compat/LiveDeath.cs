@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
@@ -20,6 +21,14 @@ namespace OpenHood.Compat
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
         private static LiveDeath current;
+
+        // Whether a position is outside, plus four times whether something is
+        // above it: 0 unknown, 1 no, 2 yes. The game's own queries record a
+        // refusal when they have no answer, and a refusal ends the session.
+        internal static Func<float, float, float, int> Shelter = NativeShelter;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_shelter_v1", ExactSpelling = true)]
+        private static extern int NativeShelter(float x, float y, float z);
 
         private readonly Assembly gameplay;
         private readonly Assembly simInterface;
@@ -62,21 +71,21 @@ namespace OpenHood.Compat
         // Called between frames on the driver thread.
         internal void Observe(long elapsed)
         {
-            if (!started && elapsed >= dueTicks)
-            {
-                started = true;
-                StartScriptTask();
-            }
-            if (!started || !watching)
+            if (elapsed < dueTicks || !watching)
                 return;
             try
             {
+                if (!started)
+                {
+                    started = true;
+                    StartScriptTask();
+                }
                 Watch(elapsed);
             }
             catch (Exception error)
             {
                 watching = false;
-                Report("the household is no longer watched: " + Unwrap(error));
+                Report("the trace ends: " + Unwrap(error));
             }
         }
 
@@ -316,28 +325,45 @@ namespace OpenHood.Compat
         }
 
         // The game's inputs for tanning a Sim. The reaction it queues for that
-        // stands between KillSim and the social of the reaper.
+        // stands between KillSim and the social of the reaper. Only reads that
+        // leave the game as it is: SeasonsManager.Enabled creates the manager
+        // and Sim.CurrentOutfitCategory stores the category it returns.
         private void ReportSun(object sim)
         {
             var clock = gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true);
             var seasons = gameplay.GetType("Sims3.Gameplay.Seasons.SeasonsManager", true);
+            int shelter = 0;
+            string position = Read(() =>
+            {
+                object at = Get(sim, "Position");
+                shelter = Shelter((float)Get(at, "x"), (float)Get(at, "y"), (float)Get(at, "z"));
+                return at;
+            });
             Report(Name(sim) + " sun: hour "
                 + Read(() => clock.GetProperty("HoursPassedOfDay", Static).GetValue(null, null))
                 + ", night " + Read(() => clock.GetMethod("IsNightTime", Type.EmptyTypes).Invoke(null, null))
-                + ", at " + Read(() => Get(sim, "Position"))
-                + ", outside " + Read(() => Get(sim, "IsOutside"))
-                + ", under a roof " + Read(() =>
-                {
-                    object position = Get(sim, "Position");
-                    return seasons.GetMethod("IsShelteredFromPrecipitation", new[] { position.GetType() })
-                        .Invoke(null, new[] { position });
-                })
-                + ", wears " + Read(() => Get(sim, "CurrentOutfitCategory"))
+                + ", at " + position
+                + ", outside " + Answer(shelter & 3)
+                + ", under a roof " + Answer(shelter >> 2)
+                + ", wears " + Read(() => Outfit(sim))
                 + ", can tan " + Read(() => Named(sim, "FlagIsSet", "CurrentOutfitCanHaveSuntan"))
                 + ", tanned " + Read(() => Named(Get(sim, "BuffManager"), "HasElement", "Suntanned"))
                 + ", temperature " + Read(() => Named(Get(sim, "Motives"), "GetValue", "Temperature"))
-                + ", air " + Read(() => (bool)seasons.GetProperty("Enabled", Static).GetValue(null, null)
+                + ", air " + Read(() => (bool)seasons.GetProperty("DEBUG_EnabledNoInstantiate", Static).GetValue(null, null)
                     ? seasons.GetProperty("Temperature", Static).GetValue(null, null) : "without seasons"));
+        }
+
+        private static string Answer(int value)
+        {
+            return value == 1 ? "False" : value == 2 ? "True" : "unknown";
+        }
+
+        // The clothes the Sim is about to wear count, unless they still change.
+        private static object Outfit(object sim)
+        {
+            object pending = Get(Get(sim, "mPendingOutfitInfo"), "Category");
+            return pending.ToString() != "None" && Get(sim, "mActiveSwitchOutfitHelper") == null
+                ? pending : Get(Get(sim, "mVisibleOutfitInfo"), "Category");
         }
 
         // One input that cannot be read must not hide the others.
@@ -507,9 +533,19 @@ namespace OpenHood.Compat
 
         private void ScriptError(object proxy, Exception error)
         {
-            object target = proxy == null ? null : Get(proxy, "Target");
-            Report("script error in " + (target == null ? "an unknown script" : target.GetType().FullName)
-                + ": " + error);
+            try
+            {
+                Report("script error in " + Read(() =>
+                {
+                    object target = proxy == null ? null : Get(proxy, "Target");
+                    return target == null ? "an unknown script" : target.GetType().FullName;
+                }) + ": " + error);
+            }
+            catch (Exception)
+            {
+                // The trap is handling the script's error. A line that cannot
+                // be written must not become a second one.
+            }
         }
 
         private static string Name(object sim)

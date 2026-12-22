@@ -72,7 +72,16 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 
 `SavedProfileClock.Tests.cs` с одним аргументом, папкой извлечённых сборок игры
 (`Sims3GameplaySystems.dll` и другие), вместо обычных проверок ищет в них все
-члены, которые трасса смерти читает по имени в строках `scene:` и `sun:`.
+члены, которые трасса смерти находит по имени, и сами вызовы `Sim.Kill` и
+`Meteor.TriggerMeteorEvent`. В той же сессии PowerShell:
+
+```powershell
+$assemblies = 'D:\scripts-extracted'  # ScriptCore, SimIFace, UI, Sims3GameplayObjects, Sims3GameplaySystems
+$testSource = (Resolve-Path -LiteralPath 'compat\oh-compat\SavedProfileClock.Tests.cs').Path
+rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
+rtk proxy $mono $test $assemblies
+if ($LASTEXITCODE -ne 0) { throw 'the death trace does not match the installed assemblies' }
+```
 
 Результаты сборки лежат в `$shimOut`. В репозиторий входят только исходники и синтетические тесты.
 
