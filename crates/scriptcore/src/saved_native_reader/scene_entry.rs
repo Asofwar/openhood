@@ -5,7 +5,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::appearance::TRANSPARENT;
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
-use crate::model_frame::{CreatedModelV1, CreatedModelV2, SlotModelV1};
+use crate::model_frame::{CreatedModelV1, CreatedModelV3, SlotModelV1};
 
 pub(crate) struct Receivers {
     pub(crate) realtime: bool,
@@ -316,7 +316,7 @@ pub(crate) fn object_overlays(
     })
 }
 
-pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
+pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV3>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
     let preview = crate::user_tools::input::preview_target().filter(|(owner, ..)| *owner == lot);
@@ -411,10 +411,13 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
                 meteor[..7].copy_from_slice(fields);
                 meteor[7] = now;
             }
-            Some(CreatedModelV2 {
+            Some(CreatedModelV3 {
                 model,
                 has_meteor: u32::from(shadow.is_some()),
                 meteor,
+                catalog_type: object.catalog.map_or(0, |key| key.type_id),
+                catalog_group: object.catalog.map_or(0, |key| key.group),
+                catalog_instance: object.catalog.map_or(0, |key| key.instance),
             })
         })
         .collect::<Vec<_>>();
@@ -584,6 +587,15 @@ mod tests {
         assert_eq!((nodes[0].model.level, nodes[0].model.room), (0, 7));
         assert_eq!(nodes[0].model.world[3], position);
         assert_eq!(nodes[0].has_meteor, 0);
+        // The viewer finds the walls behind the object by its catalog product.
+        assert_eq!(
+            (
+                nodes[0].catalog_type,
+                nodes[0].catalog_group,
+                nodes[0].catalog_instance
+            ),
+            (types::OBJD, 3, 5)
+        );
         assert_eq!(
             reader::set_visual_override(object.guid, 1, Some(Some(vec![1.; 6]))),
             1

@@ -21,6 +21,9 @@ fn real_buy_catalog_resolves_models_and_diffuse() -> anyhow::Result<()> {
     let mut failures = BTreeMap::new();
     let mut missing = BTreeMap::new();
     for entry in vfs.iter_type(types::OBJD) {
+        if vfs.is_removed(&entry)? {
+            continue;
+        }
         let object = match catalog.resolve(entry.tgi()) {
             Ok(object) => object,
             Err(error) => {

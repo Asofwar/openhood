@@ -233,7 +233,7 @@ mod mounted {
                 .filter(|obj| {
                     obj.spatial.physics_visible_for_los.is_some()
                         && obj.spatial.query_visible
-                        && !range.spatial.contains(&obj.guid)
+                        && !range.spatial.contains_key(&obj.guid)
                         && reader
                             .dynamic
                             .get(&obj.guid)

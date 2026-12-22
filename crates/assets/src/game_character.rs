@@ -66,7 +66,7 @@ pub fn clothing(vfs: &Vfs, material: &Complate) -> Result<Option<Clothing>> {
     if is_hat && !stencils.is_empty() {
         return Ok(None);
     }
-    let image_available = |key: Tgi| key.type_id == types::DDS && vfs.get(&key).is_some();
+    let image_available = |key: Tgi| key.type_id == types::DDS && vfs.find(&key).is_some();
     if ![Some(mask), Some(multiplier), overlay]
         .into_iter()
         .flatten()
@@ -85,7 +85,7 @@ pub fn clothing(vfs: &Vfs, material: &Complate) -> Result<Option<Clothing>> {
         let Some(slot) = slot else {
             continue;
         };
-        let Some(template) = slot.pattern.template.and_then(|key| vfs.get(&key)) else {
+        let Some(template) = slot.pattern.template.and_then(|key| vfs.find(&key)) else {
             return Ok(None);
         };
         let template = vfs.read(&template)?;
@@ -357,7 +357,7 @@ fn resolve_geometry_part(vfs: &Vfs, key: Tgi, category: Option<u32>) -> Result<T
     };
     if key.group & 0xff00_0000 != STOCK_CAS_FAMILY
         || key.group == STOCK_CAS_FAMILY
-        || vfs.get(&key).is_some()
+        || vfs.find(&key).is_some()
     {
         return Ok(key);
     }
@@ -365,7 +365,7 @@ fn resolve_geometry_part(vfs: &Vfs, key: Tgi, category: Option<u32>) -> Result<T
         group: STOCK_CAS_FAMILY,
         ..key
     };
-    let Some(resource) = vfs.get(&base) else {
+    let Some(resource) = vfs.find(&base) else {
         return Ok(key);
     };
     let data = vfs
@@ -380,7 +380,7 @@ fn resolve_geometry_part(vfs: &Vfs, key: Tgi, category: Option<u32>) -> Result<T
 }
 
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
-    let entry = vfs.get(&key).with_context(|| format!("missing {key}"))?;
+    let entry = vfs.find(&key).with_context(|| format!("missing {key}"))?;
     vfs.read(&entry).with_context(|| format!("read {key}"))
 }
 

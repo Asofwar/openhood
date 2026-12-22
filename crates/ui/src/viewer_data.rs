@@ -52,6 +52,10 @@ pub fn catalog_items(vfs: &Vfs, catalog: &Catalog<'_>) -> Result<Vec<CatalogItem
     let mut items = Vec::new();
     for resource in vfs.iter_type(types::OBJD) {
         let key = resource.tgi();
+        // A patch can remove an object, which leaves its key in the index.
+        if vfs.is_removed(&resource)? {
+            continue;
+        }
         let (name, properties) = catalog.describe(key)?;
         if properties.in_buy_catalog() {
             items.push(CatalogItem { key, name });
@@ -552,7 +556,7 @@ pub(crate) fn read_texture(
     options: TextureOptions,
 ) -> Result<PreparedTexture> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing color texture {key}"))?;
     let bytes = vfs.read(&entry)?;
     match key.type_id {
@@ -738,9 +742,6 @@ mod tests {
         let mut unbaked = 0;
         for key in keys.into_iter().filter(|key| key.type_id == types::OBJD) {
             let (_, object) = catalog.describe(key)?;
-            if object.speedtree.is_some() {
-                continue;
-            }
             let models = object
                 .model_link
                 .map_or_else(Vec::new, |link| catalog.model_keys(link));
@@ -786,7 +787,7 @@ mod tests {
                 unbaked += 1;
             }
         }
-        assert_eq!((ready, unbaked), (4, 7));
+        assert_eq!((ready, unbaked), (14, 25));
         Ok(())
     }
 

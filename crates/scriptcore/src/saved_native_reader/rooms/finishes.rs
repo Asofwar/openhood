@@ -10,7 +10,7 @@ use oh_formats::{
 };
 use quick_xml::{events::Event, Reader};
 
-use super::{resource, Lot};
+use super::{super::sound_objects::pattern as pattern_name, resource, Lot};
 
 const EMPTY: Tgi = Tgi {
     type_id: 0,
@@ -47,6 +47,8 @@ pub(super) struct Palette {
     finishes: BTreeMap<u16, lot::FinishPaletteEntry<4>>,
     keys: BTreeMap<u16, Tgi>,
     cache: BTreeMap<u16, Option<u32>>,
+    /// Material names for steps; `None` for a finish without a product.
+    names: BTreeMap<u16, Option<String>>,
 }
 
 impl Palette {
@@ -124,6 +126,35 @@ impl Palette {
         Ok(self.surface(&Lot::read(package, lot)?, id)?.unwrap_or(0))
     }
 
+    /// The pattern of the preset names the material before its product does.
+    pub(super) fn step_material(
+        &mut self,
+        package: &oh_dbpf::Package,
+        lot: u64,
+        id: u16,
+    ) -> Result<Option<String>> {
+        if let Some(name) = self.names.get(&id) {
+            return Ok(name.clone());
+        }
+        let lot = Lot::read(package, lot)?;
+        let Some(product) = self.floor_product(&lot, id)? else {
+            self.names.insert(id, None);
+            return Ok(None);
+        };
+        let pattern = match self.finish(&lot, id)? {
+            Some((_, preset, ordinal)) if preset != EMPTY => self.preset_pattern(&lot, ordinal)?,
+            _ => None,
+        };
+        let name = Some(match pattern.and_then(pattern_name) {
+            Some(name) => name,
+            None => catalog(&lot, product)?
+                .map(|p| p.material)
+                .unwrap_or_default(),
+        });
+        self.names.insert(id, name.clone());
+        Ok(name)
+    }
+
     fn surface(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<u32>> {
         if let Some(&value) = self.cache.get(&id) {
             return Ok(value);
@@ -151,6 +182,16 @@ impl Palette {
     }
 
     fn preset_surface(&self, lot: &Lot<'_>, id: u16) -> Result<Option<u32>> {
+        let Some(pattern) = self.preset_pattern(lot, id)? else {
+            return Ok(None);
+        };
+        let Some(xml) = catalog_resource(pattern)? else {
+            return Ok(None);
+        };
+        pattern_surface(&xml)
+    }
+
+    fn preset_pattern(&self, lot: &Lot<'_>, id: u16) -> Result<Option<Tgi>> {
         let Some(bytes) = resource(
             lot.package,
             Tgi {
@@ -178,13 +219,7 @@ impl Palette {
             .collect::<Result<Vec<_>>>()?;
         let material = objd::parse_inline_material(preset.material, &keys)?;
         // Template zero is the material, followed by its pattern channels.
-        let Some(&pattern) = material.templates.get(1) else {
-            return Ok(None);
-        };
-        let Some(xml) = catalog_resource(pattern)? else {
-            return Ok(None);
-        };
-        pattern_surface(&xml)
+        Ok(material.templates.get(1).copied())
     }
 }
 

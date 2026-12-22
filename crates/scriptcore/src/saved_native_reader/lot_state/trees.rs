@@ -157,7 +157,7 @@ fn update(reader: &mut Reader, owner: &Owner) {
         routing.mark_shapes_stale(guid)
     }
     crate::saved_native_reader::motion::carry_shapes(reader, guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
 }
 
 /// Drop the old footprint before leaving its manager. No managed callback

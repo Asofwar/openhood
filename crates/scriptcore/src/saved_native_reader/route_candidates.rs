@@ -126,7 +126,7 @@ impl Reader {
             let mut joined = Vec::new();
             for (&id, object) in &self.dynamic {
                 if object.manager.is_none()
-                    || range.spatial.contains(&id)
+                    || range.spatial.contains_key(&id)
                     || ignored.contains(&id)
                     || slot_reference == Some(id)
                 {
@@ -186,7 +186,9 @@ impl Reader {
                 .dynamic
                 .iter()
                 .filter(|(id, object)| {
-                    object.manager.is_some() && !range.spatial.contains(id) && !ignored.contains(id)
+                    object.manager.is_some()
+                        && !range.spatial.contains_key(id)
+                        && !ignored.contains(id)
                 })
                 .map(|(&id, object)| (object.manager_order, id))
                 .collect();

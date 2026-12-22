@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use oh_formats::{audio_layers::name_hash, types};
 
 /// Every object is alive and every prop the graph asks for can be built.
-struct Stage;
+pub(super) struct Stage;
 
 impl Scene for Stage {
     fn live(&self, _: u64) -> bool {

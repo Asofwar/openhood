@@ -23,6 +23,26 @@ pub(super) fn with_world<T>(
     query(&world)
 }
 
+/// The level nearest to a world point on this lot. Beside the lot the levels
+/// lie over the world terrain.
+#[cfg(native_stubs)]
+pub(super) fn nearest_level(
+    reader: &super::Reader,
+    package: &oh_dbpf::Package,
+    lot: &LotView,
+    position: [f32; 3],
+) -> Result<i32, Unsupported> {
+    let point = lot.local(position);
+    if lot.contains(point) {
+        return lot.nearest_level(point, false);
+    }
+    with_world(reader, Some(package), |world| {
+        let [x, _, z] = position;
+        let ground = world.ground_sample([x, z], 0, false, false, false)?;
+        lot.nearest_level_over_terrain(point, ground)
+    })
+}
+
 #[cfg(native_stubs)]
 fn lot_query<T: Default>(
     id: u64,
