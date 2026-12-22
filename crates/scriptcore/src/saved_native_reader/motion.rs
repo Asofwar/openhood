@@ -202,6 +202,14 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
 #[cfg(native_stubs)]
 pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     let on_carrier = super::footprints::on_carrier(reader, guid);
+    // An attached object is on the lot and level of its topmost parent, and
+    // a move of that parent leaves its own cached placement behind.
+    let root = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| super::location_root(reader, reader.world.get(handle)?))
+        .filter(|root| root.location.is_some())
+        .map_or(guid, |root| root.guid);
     let Some(routing) = reader
         .routing
         .as_mut()
@@ -211,23 +219,21 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     };
     let after = reader.world.world_pose(guid);
     // The footprint is registered where the object stands. A cached placement
-    // names both lot and level. For an attached object it is the one of its
-    // topmost parent, while the object's own Location may still have no level
-    // from the time it spent outside every lot. Without a cached
+    // names both lot and level. Without a cached
     // placement (as after detaching an object the global manager holds) the
     // lot under its position decides, by the rule route placement uses; lot 0
     // is outside every lot.
     let global = reader.global_object_group;
-    let (lot, level) = match reader.locations.get(&guid) {
+    let (lot, level) = match reader.locations.get(&root) {
         Some(placed) => (Some(placed.lot), Some(placed.level)),
         None => {
-            let position = after.map(|pose| pose.position);
+            let position = reader.world.world_pose(root).map(|pose| pose.position);
             let group = position.and_then(|position| {
                 manager_for_position(global, &reader.lot_ids, Some(&*routing), 0, position)
             });
             let own = reader
                 .world
-                .handle_for_guid(guid)
+                .handle_for_guid(root)
                 .and_then(|handle| reader.world.get(handle)?.location);
             let level = match (own, group, position) {
                 (Some(own), Some(lot), Some(position))
@@ -725,8 +731,10 @@ pub(super) fn set_position(
     if moved && !root_changed {
         pose_changed(reader, guid, pose);
     }
-    if moved {
+    if moved || root_changed {
         register_again(reader, bases);
+    }
+    if moved {
         reader
             .sounds
             .place_owner(guid, crate::object_audio::audio_position(position));
@@ -849,7 +857,9 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
     }
     updates.sort_unstable_by_key(|update| update.guid);
     for update in updates {
+        let bases = child_bases(reader, update.guid);
         update.apply(reader);
+        register_again(reader, bases);
     }
     Ok(())
 }
