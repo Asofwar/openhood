@@ -3298,23 +3298,31 @@ pub(crate) fn is_pos_inside_greenhouse(position: [f32; 3]) -> i8 {
     )
 }
 
+/// The answer of `World_IsPositionOutsideImpl`, or the name of the check that
+/// could not decide it. TS3W finds the lot as `World_GetLotLocationImpl` does.
 #[cfg(native_stubs)]
-fn outside(position: [f32; 3]) -> Option<bool> {
-    let Some((package, lot)) = saved_point_lot(position)? else {
-        return Some(true);
+pub(crate) fn outside(position: [f32; 3]) -> Result<bool, String> {
+    let Some((package, lot)) = saved_frame_lot(position)? else {
+        return Ok(true);
     };
-    crate::save_handles::position_is_outside_on_lot(&package, lot, position).ok()
+    crate::save_handles::position_is_outside_on_lot(&package, lot, position)
+        .map_err(|error| format!("lot_query lot={lot:016X} error=\"{error:#}\""))
 }
 
 #[cfg(native_stubs)]
 pub(crate) fn is_position_outside(position: [f32; 3]) -> i8 {
-    match outside(position) {
-        Some(outside) => i8::from(outside),
-        None => {
-            record_unimplemented("World_IsPositionOutsideImpl");
+    const ENTRY: &str = "World_IsPositionOutsideImpl";
+    outside(position).map_or_else(
+        |check| {
+            if sacs::query_trace() {
+                let [x, y, z] = position;
+                eprintln!("LOT_FAIL entry={ENTRY} check={check} position={x},{y},{z}");
+            }
+            record_unimplemented(ENTRY);
             0
-        }
-    }
+        },
+        i8::from,
+    )
 }
 
 /// `World_GetTerrainTypeImpl` returns the terrain class at a world point as

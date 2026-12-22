@@ -20,6 +20,7 @@ pub(crate) use write::{save_game, save_world};
 
 use crate::{
     resources,
+    roof_volumes::outline::Roofs,
     route_search::height::foundation::{deck_bytes, fountain_at},
     save_resource_scope,
     save_slot::IndexedSaveSlot,
@@ -2062,8 +2063,8 @@ pub(super) fn position_is_outside_on_lot(
     let ([x, z], [width, depth, levels], lowest, level) =
         saved_lot_point(package, lot_id, position, false)?;
     let read = |key| read_lot_resource(package, key);
-    let roof = crate::roof_volumes::covers(package, lot_id, [width, depth], [x, z], level)?;
-    if roof == Some(true) {
+    // Only the roofs of the point's own storey count, without their eaves.
+    if Roofs::read(package, lot_id, [width, depth])?.covers(package, [x, z], level, false)? {
         return Ok(false);
     }
 
@@ -2080,18 +2081,12 @@ pub(super) fn position_is_outside_on_lot(
         let room = primary.room([x, z], layer).unwrap_or(0);
         if room != 0 {
             let classification = read(rooms::classification_key(lot_id))?;
-            let exterior = rooms::ExteriorRooms::parse(&classification)?.contains(room);
-            ensure!(
-                !exterior || roof.is_some(),
-                "unknown roof coverage at exterior room"
-            );
-            return Ok(exterior);
+            return Ok(rooms::ExteriorRooms::parse(&classification)?.contains(room));
         }
         if secondary.room([x, z], layer).unwrap_or(0) == 0 {
             break;
         }
     }
-    ensure!(roof.is_some(), "unknown roof coverage at exterior position");
     Ok(true)
 }
 
@@ -3820,6 +3815,51 @@ mod tests {
             .reader
             .initialize_grid(slot.active_world(), identity)?;
         Ok((staged, mount))
+    }
+
+    /// The `scout-q` run refused this query for objects beside roofs of
+    /// kinds that only the shared roof outline knows.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_saved_object_is_inside_or_outside() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let guids: Vec<_> = saved_world_objects::parse(slot.active_world(), &graph)?
+            .objects
+            .iter()
+            .map(|object| object.guid)
+            .collect();
+        let _mounted = mount_p01()?;
+        let mut counts = [0; 2];
+        let mut refused = Vec::new();
+        for guid in guids {
+            let position = crate::saved_native_reader::object_position(guid);
+            match crate::saved_native_reader::outside(position) {
+                Ok(outside) => counts[usize::from(outside)] += 1,
+                Err(check) => refused.push(format!("{guid:016X} {position:?} {check}")),
+            }
+        }
+        eprintln!("inside {}, outside {}", counts[0], counts[1]);
+        assert!(refused.is_empty(), "{} {refused:#?}", refused.len());
+        assert!(counts.iter().all(|&count| count > 1000), "{counts:?}");
+        // One roof of every kind in the save: the middle of its footprint,
+        // and a point under its eaves 0.25 m past the wall or the tip.
+        for (kind, middle, eaves) in [
+            (1, [1501.31, 15.04, 1468.05], [1499.31, 15.04, 1461.08]),
+            (2, [1450.65, 24.03, 1498.18], [1446.09, 24.03, 1499.49]),
+            (3, [1451.53, 15.03, 1488.57], [1443.60, 15.03, 1490.84]),
+            (5, [1003.01, 14.33, 1558.26], [1001.90, 14.33, 1555.74]),
+            (6, [1486.77, 17.22, 1689.78], [1482.83, 17.22, 1687.12]),
+            (10, [1416.27, 14.29, 1472.21], [1413.73, 14.28, 1466.50]),
+            (13, [1549.28, 15.04, 1628.51], [1548.18, 15.54, 1624.40]),
+        ] {
+            let outside = crate::saved_native_reader::outside;
+            assert_eq!(outside(middle), Ok(false), "roof of kind {kind}");
+            assert_eq!(outside(eaves), Ok(true), "eaves of kind {kind}");
+        }
+        Ok(())
     }
 
     /// Two Sims of the save stood beside these flights for 48 game hours:

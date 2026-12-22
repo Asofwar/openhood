@@ -10,7 +10,7 @@
 use super::{
     allowance, answered, refuse,
     subject::{inside, model_box},
-    trace, PlacementTest, Refusal, Unsupported,
+    trace_rejected, PlacementTest, Refusal, Unsupported,
 };
 use crate::{
     route_search::{
@@ -83,7 +83,7 @@ impl Verdict {
         detail: impl FnOnce() -> String,
     ) {
         if self.fail.is_none() {
-            trace(stage, detail);
+            trace_rejected(stage, detail);
             self.fail = Some((code, self.unknown.is_none()));
         }
     }

@@ -4,8 +4,8 @@ use super::{
     depth, level_text,
     lot::{facings, LotSearch, Rooms},
     mounted::{angle_step, draw_facing, material, model_bounds, Request},
-    refuse, PlacementSubject, PlacementTest, Step, Unsupported, ALLOW_OFF_LOT, BRIDGES, ROUTABLE,
-    SIDEWALKS, STREETS,
+    refuse, PlacementSubject, PlacementTest, Rejected, Step, Unsupported, ALLOW_OFF_LOT, BRIDGES,
+    ROUTABLE, SIDEWALKS, STREETS,
 };
 use crate::{
     roof_volumes::outline::Roofs,
@@ -72,6 +72,7 @@ pub(super) struct Placement {
     replay: Option<Replay>,
     /// Tiles taken from the search so far, for the trace.
     tried: u32,
+    rejected: Rejected,
 }
 
 /// The tile, its drawn first facing and the facing that raised a question.
@@ -223,6 +224,7 @@ impl Placement {
             walls: Default::default(),
             replay: None,
             tried: 0,
+            rejected: Rejected::default(),
         }))
     }
 
@@ -232,10 +234,36 @@ impl Placement {
         request: &Request,
         package: &Package,
         handle: u32,
+        validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
+    ) -> Result<Option<Hit>, Unsupported> {
+        let result = self.search(request, package, handle, validate);
+        self.rejected.report(|| {
+            let end = match &result {
+                Ok(Some(_)) => "found",
+                Ok(None) => "none",
+                Err(_) => "refused",
+            };
+            format!(
+                "{} candidates={} result={end}",
+                self.about(request),
+                self.tried
+            )
+        });
+        result
+    }
+
+    fn search(
+        &mut self,
+        request: &Request,
+        package: &Package,
+        handle: u32,
         mut validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
     ) -> Result<Option<Hit>, Unsupported> {
         super::allowance::scope(|| loop {
-            let probe = self.next_free(request, package, handle)?;
+            let mut rejected = std::mem::take(&mut self.rejected);
+            let probe = rejected.during(|| self.next_free(request, package, handle));
+            self.rejected = rejected;
+            let probe = probe?;
             // A managed overlap exception is asked without the lock; the
             // tile that raised it is then tested again.
             if super::allowance::ask() {
@@ -252,13 +280,16 @@ impl Placement {
             // The script may move or remove objects. The next batch reads a
             // fresh placement cache and the new routing state after a refusal.
             let about = || format!("{} candidates={}", self.about(request), self.tried);
-            if Step::LotMaterial.named(
+            if !Step::LotMaterial.named(
                 material(handle, package, request.flags, position, true),
                 about,
-            )? && Step::LotValidator.named(validate(position, angle), about)?
-            {
+            )? {
+                self.rejected.count("material");
+            } else if Step::LotValidator.named(validate(position, angle), about)? {
                 position[1] += lift;
                 return Ok(Some((position, angle + self.heading)));
+            } else {
+                self.rejected.count("script");
             }
         })
     }

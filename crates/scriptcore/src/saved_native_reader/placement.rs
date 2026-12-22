@@ -52,6 +52,77 @@ pub(crate) fn trace(stage: &str, detail: impl FnOnce() -> String) {
     }
 }
 
+/// The rejected candidates of one lot search, counted by the rule that
+/// rejected them. A search may test every tile and turn of a lot, so the
+/// trace shows the first few and one line with the counts.
+#[cfg(native_stubs)]
+#[derive(Default)]
+pub(super) struct Rejected {
+    counts: std::collections::BTreeMap<&'static str, u32>,
+    /// Rejections by a placement rule; only these have a line of their own.
+    traced: u32,
+}
+
+#[cfg(native_stubs)]
+thread_local! {
+    /// The tally of the search that is testing candidates on this thread.
+    static REJECTED: std::cell::RefCell<Option<Rejected>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(native_stubs)]
+impl Rejected {
+    const SHOWN: u32 = 8;
+
+    /// Counts what `run` rejects. Managed code never runs inside.
+    pub(super) fn during<T>(&mut self, run: impl FnOnce() -> T) -> T {
+        REJECTED.set(Some(std::mem::take(self)));
+        let result = run();
+        *self = REJECTED.take().unwrap_or_default();
+        result
+    }
+
+    pub(super) fn count(&mut self, stage: &'static str) {
+        *self.counts.entry(stage).or_default() += 1;
+    }
+
+    pub(super) fn line(&self, about: &str) -> String {
+        let counts: String = self
+            .counts
+            .iter()
+            .map(|(stage, count)| format!(" {stage}={count}"))
+            .collect();
+        format!("PLACEMENT_SEARCH {about}{counts}")
+    }
+
+    /// Prints the counts of a search that rejected anything.
+    pub(super) fn report(&self, about: impl FnOnce() -> String) {
+        if !self.counts.is_empty() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+            eprintln!("{}", self.line(&about()));
+        }
+    }
+}
+
+/// Counts a rejected candidate and tells whether to print it. Outside a
+/// search every rejection is printed.
+#[cfg(native_stubs)]
+fn shown(stage: &'static str) -> bool {
+    REJECTED.with_borrow_mut(|tally| {
+        tally.as_mut().map_or(true, |tally| {
+            tally.count(stage);
+            tally.traced += 1;
+            tally.traced <= Rejected::SHOWN
+        })
+    })
+}
+
+/// Name the rule that rejected one position.
+#[cfg(native_stubs)]
+pub(super) fn trace_rejected(stage: &'static str, detail: impl FnOnce() -> String) {
+    if shown(stage) {
+        trace(stage, detail);
+    }
+}
+
 #[cfg(native_stubs)]
 fn trace_line(stage: &str, detail: &str) -> String {
     format!("PLACEMENT_FAIL stage={stage} {detail}")
