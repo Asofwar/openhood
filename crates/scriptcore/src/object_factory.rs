@@ -33,6 +33,8 @@ const SLOT_COMPONENT: u32 = 0x2EF1_E401;
 const STEERING_COMPONENT: u32 = 0x61BD_317C;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const SIM_COMPONENT: u32 = 0x2270_6EFA;
+/// FNV-1 of `footprint`.
+const FOOTPRINT_COMPONENT: u32 = 0xC807_312A;
 /// FNV-1 of `lighting`. No other component requires it at creation.
 const LIGHTING_COMPONENT: u32 = 0xDA6C_50FD;
 /// The LITE resource whose reference in the model gives the object Lighting.
@@ -660,10 +662,11 @@ pub(super) fn catalog_parts(
         model_source: visual.filter(|_| has_model && !sim),
         ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
     };
-    // The Footprint component reads both resources from OBJK properties.
-    let footprint = objd::objk_has_component(object_key, 0xC807_312A)?
-        .then(|| objd::parse_objk_footprint_keys(object_key))
-        .transpose()?;
+    let vpxy = match visual.filter(|key| key.type_id == types::VPXY) {
+        Some(key) => catalog_resource(key)?,
+        None => None,
+    };
+    let footprint = catalog_footprint(object_key, vpxy.as_deref())?;
     let animation_rig = if animation && !sim {
         // An explicit rig wins. A null key leaves Animation present without
         // a rig. A Sim resolves its rig separately against the active outfit.
@@ -861,6 +864,27 @@ fn catalog_model_lighting(visual: Option<Tgi>) -> Option<bool> {
 fn model_lighting(vpxy: &[u8]) -> Option<bool> {
     let references = objd::parse_vpxy_references(vpxy).ok()?;
     Some(references.iter().any(|r| r.key.type_id == LITE))
+}
+
+/// The placement and slot area resources of the Footprint component, or
+/// `None` without the component. The OBJK component list requests it, and so
+/// does either resource, from an OBJK property or from the model. A property
+/// wins over the model, and the first area resource of the model wins over
+/// the others.
+fn catalog_footprint(object_key: &[u8], vpxy: Option<&[u8]>) -> Result<Option<[Option<Tgi>; 2]>> {
+    let mut keys = objd::parse_objk_footprint_keys(object_key)?;
+    if let Some(vpxy) = vpxy {
+        let areas = objd::parse_vpxy_references(vpxy)?
+            .into_iter()
+            .map(|reference| reference.key)
+            .find(|key| key.type_id == oh_formats::footprint::TYPE_ID);
+        keys = [
+            keys[0].or(areas),
+            keys[1].or(objd::parse_vpxy_slot_footprint(vpxy)?),
+        ];
+    }
+    let listed = objd::objk_has_component(object_key, FOOTPRINT_COMPONENT)?;
+    Ok((listed || keys != [None; 2]).then_some(keys))
 }
 
 fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<Tgi>> {
@@ -1549,6 +1573,80 @@ pub(crate) mod tests {
         assert_eq!(model_lighting(b"VPXY"), None);
         // A model that is not a VPXY has no established reference list.
         assert_eq!(catalog_model_lighting(Some(key(types::MODL))), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_created_object_takes_its_footprint_from_the_objk_or_the_model() -> Result<()> {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let area = |instance| key(oh_formats::footprint::TYPE_ID, instance);
+        let keyed = |version: u32, body: Vec<u8>, keys: &[Tgi]| {
+            let mut data = version.to_le_bytes().to_vec();
+            data.extend((4 + body.len() as u32).to_le_bytes());
+            data.extend((keys.len() as u32 * 16 + 4).to_le_bytes());
+            data.extend(body);
+            data.extend((keys.len() as u32).to_le_bytes());
+            for key in keys {
+                data.extend(key.type_id.to_le_bytes());
+                data.extend(key.group.to_le_bytes());
+                data.extend(key.instance.to_le_bytes());
+            }
+            data
+        };
+        // An OBJK with a component list and an optional `footprintKey`.
+        let objk = |component: Option<u32>, named: bool| {
+            let mut body = vec![u8::from(component.is_some())];
+            body.extend(component.iter().flat_map(|c| c.to_le_bytes()));
+            body.push(u8::from(named));
+            if named {
+                body.extend(12_u32.to_le_bytes());
+                body.extend(b"footprintKey\x01");
+                body.extend(0_u32.to_le_bytes());
+            }
+            keyed(7, body, &[area(1)])
+        };
+        // A VPXY with the given references and slot area resource.
+        let vpxy = |references: &[u8], slots: Option<u8>| {
+            let mut body = vec![references.len() as u8];
+            for &index in references {
+                body.extend([1, index, 0, 0, 0]);
+            }
+            body.push(2);
+            body.extend([0; 28]);
+            body.push(u8::from(slots.is_some()));
+            body.extend(slots.into_iter().flat_map(|index| [index, 0, 0, 0]));
+            let keys = [key(LITE, 9), area(2), area(3)];
+            [b"VPXY".to_vec(), keyed(4, body, &keys)].concat()
+        };
+        let plain = objk(None, false);
+        let of = |objk: &[u8], vpxy: Option<Vec<u8>>| catalog_footprint(objk, vpxy.as_deref());
+
+        assert_eq!(of(&plain, None)?, None);
+        assert_eq!(of(&plain, Some(vpxy(&[0], None)))?, None);
+        let listed = objk(Some(FOOTPRINT_COMPONENT), false);
+        assert_eq!(of(&listed, None)?, Some([None; 2]));
+        // The model alone gives the component. Its first area resource is
+        // the placement one, the resource after the bounds has the slots.
+        let model = vpxy(&[0, 1, 2], Some(2));
+        assert_eq!(
+            of(&plain, Some(model.clone()))?,
+            Some([Some(area(2)), Some(area(3))])
+        );
+        assert_eq!(
+            of(&plain, Some(vpxy(&[0], Some(2))))?,
+            Some([None, Some(area(3))])
+        );
+        // An OBJK property wins over the model.
+        let named = objk(None, true);
+        assert_eq!(of(&named, None)?, Some([Some(area(1)), None]));
+        assert_eq!(
+            of(&named, Some(model))?,
+            Some([Some(area(1)), Some(area(3))])
+        );
         Ok(())
     }
 
