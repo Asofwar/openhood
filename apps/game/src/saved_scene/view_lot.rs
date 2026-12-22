@@ -19,8 +19,8 @@ use oh_scriptcore::{
 use oh_world::lot_lighting_job::FRAME_BUDGET;
 
 use super::{
-    photo_queue, window, LiveSceneSources, LotDetails, SavedSceneRenderer, Status,
-    OTHER_LOT_LIGHTING,
+    device::DeviceLoss, photo_queue, window, LiveSceneSources, LotDetails, SavedSceneRenderer,
+    Status, OTHER_LOT_LIGHTING,
 };
 
 /// Distance from the camera's target within which a lot without a priority is
@@ -129,12 +129,19 @@ fn looked_at(
     }
 }
 
+/// The next lot of the window since it is open.
+struct Settling {
+    lot: u64,
+    since: Instant,
+    /// The device that it is open on. After a loss it loads anew.
+    device: DeviceLoss,
+}
+
 /// What the render worker remembers about the camera between live frames.
 pub(super) struct View {
     lots: ViewLot,
     last_frame: Instant,
-    /// The next lot of the window since it is open.
-    settling: Option<(u64, Instant)>,
+    settling: Option<Settling>,
 }
 
 impl View {
@@ -169,7 +176,22 @@ impl View {
     /// Whether each live frame draws the lot: the window shows it or is about
     /// to. Any other draw would lack the live state and hide its Sims.
     pub(super) fn draws(&self, lot: u64, shown: u64) -> bool {
-        lot == shown || self.settling.is_some_and(|(settling, _)| settling == lot)
+        lot == shown || self.settling.as_ref().is_some_and(|next| next.lot == lot)
+    }
+
+    /// Since when `lot`, the next one of the window, is open on `device`.
+    fn settle(&mut self, lot: u64, device: &DeviceLoss) -> Instant {
+        let settling = self
+            .settling
+            .take()
+            .filter(|next| next.lot == lot && next.device.same_device(device));
+        self.settling
+            .insert(settling.unwrap_or_else(|| Settling {
+                lot,
+                since: Instant::now(),
+                device: device.clone(),
+            }))
+            .since
     }
 
     /// What the camera of the window or of the scripts looks at. Nothing while
@@ -265,10 +287,7 @@ impl View {
             let Some(frame) = frame else {
                 return Ok(false);
             };
-            let settling = self.settling.filter(|&(lot, _)| lot == wanted);
-            let (_, since) = *self
-                .settling
-                .insert(settling.unwrap_or((wanted, Instant::now())));
+            let since = self.settle(wanted, &renderer.loss);
             let ready = frame.status.pending_resources == 0
                 && frame.pending_nodes == 0
                 && frame.room_lighting != Status::Pending;
@@ -530,8 +549,13 @@ mod tests {
             settling: None,
         };
         assert!(view.draws(HOME, HOME) && !view.draws(NEXT, HOME));
-        view.settling = Some((NEXT, Instant::now()));
+        let device = DeviceLoss::default();
+        let since = view.settle(NEXT, &device);
         assert!(view.draws(NEXT, HOME) && !view.draws(FAR, HOME));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(view.settle(NEXT, &device), since);
+        // It loads anew on the device after a loss, with the whole limit.
+        assert!(view.settle(NEXT, &DeviceLoss::default()) > since);
 
         // A request for such a lot leaves it pending for the next live frame.
         let details = Mutex::new(LotDetails::new([HOME, NEXT, FAR], HOME));
