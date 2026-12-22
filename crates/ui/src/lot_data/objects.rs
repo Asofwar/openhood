@@ -512,6 +512,8 @@ pub struct LotObjects {
     tree_opacity: BTreeMap<u32, f32>,
     /// Time of the last main frame.
     trees_faded_at: Option<Instant>,
+    /// Trees take the opacity of the view at once instead of fading to it.
+    trees_settled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -559,6 +561,7 @@ impl LotObjects {
             tree_fading: TreeFading::default(),
             tree_opacity: BTreeMap::new(),
             trees_faded_at: None,
+            trees_settled: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -649,6 +652,16 @@ impl LotObjects {
 
     pub(super) fn set_lot_visibility(&mut self, inside: bool, outside: bool) {
         self.lot_visible = [inside, outside];
+    }
+
+    /// Forgets what the view of the player and a passing fade hide.
+    pub(super) fn show_for_picture(&mut self) {
+        self.set_focus_visibility(true);
+        self.set_lot_visibility(true, true);
+        self.set_exterior_lod(false);
+        self.set_faded_models(&[]);
+        self.tree_opacity.clear();
+        self.trees_settled = true;
     }
 
     pub(super) fn set_exterior_lod(&mut self, shell: bool) {
@@ -1066,7 +1079,11 @@ impl LotObjects {
         });
         let faded_at = self.trees_faded_at.replace(now).unwrap_or(now);
         let assets = FrameAssets {
-            fade: Some(now.saturating_duration_since(faded_at)),
+            fade: Some(if self.trees_settled {
+                Duration::MAX
+            } else {
+                now.saturating_duration_since(faded_at)
+            }),
             ..assets
         };
         let (frame, main_images) =

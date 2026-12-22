@@ -145,9 +145,7 @@ impl OpenLot {
         let characters = std::mem::take(&mut self.characters);
         let weather = std::mem::take(&mut self.weather);
         let wall = self.wall_cutaway_focus.take();
-        self.objects.set_focus_visibility(true);
-        self.objects.set_lot_visibility(true, true);
-        self.objects.set_exterior_lod(false);
+        self.objects.show_for_picture();
         let start = Instant::now();
         let result = (|| loop {
             if !self.interior_lightmaps_ready() {

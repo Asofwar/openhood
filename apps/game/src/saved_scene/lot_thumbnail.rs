@@ -436,6 +436,12 @@ mod tests {
         for _ in 0..20 {
             renderer.draw(game, &home, None)?;
         }
+        // A passing fade of the live view stays out of the picture.
+        for (_, lot, _) in renderer.lots.values_mut() {
+            let faded: Vec<_> = lot.material_owners().iter().map(|&id| (id, 0.4)).collect();
+            assert!(!faded.is_empty());
+            lot.set_faded_models(&faded);
+        }
         for (frame, alone) in frames.into_iter().zip(alone) {
             let start = Instant::now();
             let open = Snapshot::default().render(&mut renderer, game, &home, None, frame)?;
