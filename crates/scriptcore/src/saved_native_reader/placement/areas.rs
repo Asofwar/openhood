@@ -394,7 +394,7 @@ impl OwnAreas {
             match world.placement_shape_clear(test.lot, at, self.owner, shape) {
                 Ok(true) => {}
                 Ok(false) => verdict.fail(Some((0xe8, 0)), "area_route", || detail("")),
-                Err(Unsupported) => verdict.unknown("area_route", || detail("selector 18")),
+                Err(Unsupported) => verdict.unknown("area_route", || detail("unread")),
             }
         }
         if area.surface & 0x24 == 0 {

@@ -2317,10 +2317,6 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
         missing: Some(missing),
         ..Scene::default()
     };
-    let conditional = Scene {
-        conditional: true,
-        ..Scene::default()
-    };
     let named = |scene: &Scene, jig: bool, unread: bool| {
         let mut stage = None;
         with_lot_scene([0., 5., 0., 0.], false, scene, |_| {
@@ -2349,7 +2345,6 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
     let seen = [
         named(&lost(mask), false, false),
         named(&Scene::default(), false, true),
-        named(&conditional, false, false),
         named(&lost(patterns), true, false),
         named(&lost(rooms), true, false),
     ];
@@ -2358,11 +2353,26 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
         [
             "subject_floor",
             "subject_overlap",
-            "subject_route",
             "area_sector",
             "area_sector_room"
         ]
     );
+}
+
+#[test]
+fn a_footprint_of_selector_18_blocks_the_outline_and_own_areas() {
+    let scene = Scene {
+        conditional: true,
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+        human_sims();
+        let jig = jig_request();
+        flat_jig(jig);
+        for object in [7, jig] {
+            assert_eq!(routable_answer(object, FREE_SPOT), (0, None));
+        }
+    });
 }
 
 #[test]
