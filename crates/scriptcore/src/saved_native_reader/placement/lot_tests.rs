@@ -20,7 +20,7 @@ mod created_shapes;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "option_tests.rs"]
-mod options;
+pub(in crate::saved_native_reader) mod options;
 #[path = "sight_tests.rs"]
 mod sight;
 #[path = "special_lot_tests.rs"]

@@ -164,7 +164,7 @@ pub(super) fn room_passes(attributes: u32, room: i16) -> bool {
 }
 
 /// Tile triangles of the lot that the outline touches, within the lot.
-pub(super) fn sectors(
+pub(in crate::saved_native_reader) fn sectors(
     lot: &LotView,
     level: i32,
     shape: &[[f32; 2]],
