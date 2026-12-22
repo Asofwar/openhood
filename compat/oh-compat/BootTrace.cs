@@ -406,7 +406,8 @@ namespace OpenHood.Compat
 
         private static bool LiveContinueRequested()
         {
-            return LiveContinue() == 1;
+            // A measurement or a check without a window stays strict even when the variable is left set.
+            return LiveWindowRequested() && !SavedProfileRequested() && LiveContinue() == 1;
         }
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_live_continue", ExactSpelling = true)]
