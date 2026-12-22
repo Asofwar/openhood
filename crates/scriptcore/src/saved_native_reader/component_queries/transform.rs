@@ -80,6 +80,13 @@ impl SavedComponents {
         self.animation.as_ref().is_some_and(|t| t.forced != 0)
     }
 
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn force_animation(&mut self) {
+        if let Some(tracks) = &mut self.animation {
+            tracks.forced = 1;
+        }
+    }
+
     fn controller(&self) -> Option<&Controller> {
         let tracks = self.animation.as_ref()?;
         if tracks.bind_pose {

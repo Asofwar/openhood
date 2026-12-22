@@ -11,7 +11,7 @@ use crate::{
     saved_native_reader::{camera, manager_for_position, routes::obstruction::query_world},
 };
 use oh_world::native_objects::NativeTransform;
-use std::{io::Write, sync::OnceLock};
+use std::{cell::Cell, io::Write, sync::OnceLock};
 
 type Completed = extern "system" fn(u64, u64, u8) -> i32;
 static COMPLETED: OnceLock<Completed> = OnceLock::new();
@@ -82,17 +82,17 @@ impl Portal {
         (span * 4. + 0.5) as i32
     }
 
-    fn obstructed(&self, reader: &Reader, id: u64, returning: bool) -> bool {
+    /// Whether someone or something stands at the end the Sim walks to.
+    fn obstructed(&self, reader: &Reader, id: u64, returning: bool) -> Result<bool, Unsupported> {
         let slot = self.slots[usize::from(!returning)];
         let filter = RouteFilter {
             options: [4 << 32, 0],
             ..Default::default()
         };
-        matches!(
-            query_world(reader, filter, |w| w
-                .direct_slot(self.owner, slot, true, id, 0, true)),
-            Ok(3)
-        )
+        query_world(reader, filter, |w| {
+            w.direct_slot(self.owner, slot, true, id, 0, true)
+        })
+        .map(|code| code == 3)
     }
 }
 
@@ -101,24 +101,39 @@ pub(in crate::saved_native_reader) struct Traverse {
     pub(super) run: u64,
     portal: Portal,
     motion: StairMotion,
+    /// Where the pass began, facing the flight.
+    start: NativeTransform,
     from: NativeTransform,
     goal: Option<NativeTransform>,
 }
 
+/// Name a visible Sim that has no stair profile or no first clip and is moved
+/// to the far end instead: once for each kind of Sim and direction.
+fn unanimated(reader: &mut Reader, id: u64, spec: [u32; 4], direction: i32) {
+    if !reader.routes.unanimated_stairs.insert((spec, direction)) {
+        return;
+    }
+    let [style, age, gender, species] = spec;
+    let stage = format!(
+        "stairs-clip style={style:08X} age={age} gender={gender} species={species:X} direction={direction}"
+    );
+    refuse(reader, id, &stage);
+}
+
+/// Start the pass, or put the Sim at the far end when nobody can see it.
+/// The code is the script's `StairTraversalResult`.
 fn start(
     reader: &mut Reader,
     id: u64,
     portal: Portal,
     anim: [u8; 16],
 ) -> Result<(u32, bool), Unsupported> {
-    let Some(object) = reader
+    let object = reader
         .world
         .handle_for_guid(id)
         .and_then(|h| reader.world.get(h))
         .filter(|o| o.spatial.steering)
-    else {
-        return Ok((0, false));
-    };
+        .ok_or(Unsupported)?;
     let [mut from, to] = portal.poses;
     let can_play = object.spatial.steering_kind == 1
         && COMPLETED.get().is_some()
@@ -142,18 +157,14 @@ fn start(
     if delta[0] != 0. || delta[2] != 0. {
         from.rotation = motion::orientation(delta);
     }
-    let Some(motion) = can_play
-        .then(|| {
-            StairMotion::new(
-                route_animation::decode_spec(anim),
-                portal.direction,
-                portal.count(reader),
-                from,
-                to,
-            )
-        })
-        .flatten()
-    else {
+    let spec = route_animation::decode_spec(anim);
+    let motion =
+        can_play.then(|| StairMotion::new(spec, portal.direction, portal.count(reader), from, to));
+    if matches!(motion, Some(None)) {
+        unanimated(reader, id, spec, portal.direction);
+    }
+    let Some(motion) = motion.flatten() else {
+        // The original also takes the script's rotation as it is here.
         return Ok((2, placement::apply(reader, id, to.position, to.rotation)?));
     };
     let lost = placement::apply(reader, id, from.position, from.rotation)?;
@@ -166,6 +177,7 @@ fn start(
             run,
             portal,
             motion,
+            start: from,
             from,
             goal: None,
         },
@@ -198,30 +210,32 @@ pub(in crate::saved_native_reader) fn test_traverse(reader: &mut Reader, id: u64
             run: 1,
             portal,
             motion,
+            start: from,
             from,
             goal: None,
         },
     );
 }
 
+/// `StairTraversalResult` of a pass that did not start. The script takes code
+/// 0 for a running pass and would wait for its end for ever.
+const FAILED: u32 = 1;
+
 pub(crate) fn begin(id: u64, data: [u8; 80], anim: [u8; 16]) -> u32 {
-    let Some(portal) = Portal::decode(data) else {
-        return 0;
-    };
     let (status, lost) = {
         let Ok(mut readers) = READERS.lock() else {
-            return 0;
+            return FAILED;
         };
         let Some(reader) = readers.active.as_mut() else {
-            return 0;
+            return FAILED;
         };
-        start(reader, id, portal, anim).unwrap_or_else(|_| {
-            crate::saved_native_reader::record_unimplemented_in(
-                reader,
-                "RouteManager_BeginPortalRouting",
-            );
-            (0, false)
-        })
+        Portal::decode(data)
+            .ok_or(Unsupported)
+            .and_then(|portal| start(reader, id, portal, anim))
+            .unwrap_or_else(|Unsupported| {
+                refuse(reader, id, "stairs-start");
+                (FAILED, false)
+            })
     };
     if lost {
         camera::disable_object_follow();
@@ -248,7 +262,10 @@ pub(super) fn detach(reader: &mut Reader, id: u64) {
 
 /// A step that cannot be evaluated is counted as a refusal and ends its pass
 /// the way an abandoned climb ends: the Sim is back at the start and the
-/// script gets an unsuccessful completion. A failed completion callback is a transport failure and stops the dispatch pass.
+/// script gets an unsuccessful completion.
+///
+/// A failed completion callback is a transport failure and stops the
+/// dispatch pass.
 pub(super) fn advance(seconds: f32) -> bool {
     let mut finished = Vec::new();
     let mut lost = false;
@@ -263,13 +280,24 @@ pub(super) fn advance(seconds: f32) -> bool {
         for (id, mut actor) in std::mem::take(&mut reader.routes.stairs).into_iter().rev() {
             let before = actor.clone();
             let mut samples = Vec::new();
+            let unknown_exit = Cell::new(false);
             let step = actor.motion.tick(
                 seconds,
                 &mut actor.from,
                 &mut actor.goal,
-                |back| actor.portal.obstructed(reader, id, back),
+                |back| {
+                    // An exit that cannot be tested counts as free.
+                    let blocked = actor.portal.obstructed(reader, id, back);
+                    blocked.unwrap_or_else(|Unsupported| {
+                        unknown_exit.set(true);
+                        false
+                    })
+                },
                 &mut samples,
             );
+            if unknown_exit.get() {
+                refuse(reader, id, "stairs-exit");
+            }
             let update = step.and_then(|(pose, done)| {
                 // Look up the tracks before moving, so a refused step changes nothing.
                 let animated = reader
@@ -296,12 +324,8 @@ pub(super) fn advance(seconds: f32) -> bool {
                     continue;
                 }
                 Err(Unsupported) => {
-                    fail(reader, id, "stairs-step");
-                    crate::saved_native_reader::record_unimplemented_in(
-                        reader,
-                        "RouteManager_BeginPortalRouting",
-                    );
-                    let start = before.portal.poses[0];
+                    refuse(reader, id, "stairs-step");
+                    let start = before.start;
                     lost |= placement::apply(reader, id, start.position, start.rotation)
                         .unwrap_or(false);
                     release(reader, id, before.run);
@@ -327,11 +351,7 @@ pub(super) fn advance(seconds: f32) -> bool {
             valid = false;
             if let Ok(mut readers) = READERS.lock() {
                 if let Some(reader) = readers.active.as_mut() {
-                    fail(reader, actor, "stairs-completed");
-                    crate::saved_native_reader::record_unimplemented_in(
-                        reader,
-                        "RouteManager_BeginPortalRouting",
-                    );
+                    refuse(reader, actor, "stairs-completed");
                 }
             }
         }
@@ -339,13 +359,15 @@ pub(super) fn advance(seconds: f32) -> bool {
     valid
 }
 
-fn fail(reader: &Reader, id: u64, stage: &str) {
+/// Count a refusal of the pass and name its stage.
+fn refuse(reader: &mut Reader, id: u64, stage: &str) {
     if super::advance::fail_traced(reader) {
         let _ = writeln!(
             std::io::stderr(),
             "ROUTE_FAIL follower={id:016X} stage={stage}"
         );
     }
+    crate::saved_native_reader::record_unimplemented_in(reader, "RouteManager_BeginPortalRouting");
 }
 
 #[cfg(test)]

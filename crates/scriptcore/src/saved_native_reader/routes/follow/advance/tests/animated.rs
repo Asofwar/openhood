@@ -568,6 +568,118 @@ extern "system" fn portal_ended(_: u64, actor: u64, success: u8) -> i32 {
     1
 }
 
+/// The callback is registered once per process, by whichever test is first.
+fn hear_portals() {
+    let _ = super::super::super::stairs::oh_stair_callback_v1(Some(portal_ended));
+}
+
+fn ended(guid: u64) -> Vec<u8> {
+    let ended = ENDED.lock().unwrap();
+    ended
+        .iter()
+        .filter(|(id, _)| *id == guid)
+        .map(|&(_, success)| success)
+        .collect()
+}
+
+/// The scripts leave the rotation of both ends at identity.
+fn portal(direction: u32, from: [f32; 3], to: [f32; 3]) -> [u8; 80] {
+    let mut data = [0; 80];
+    data[8..12].copy_from_slice(&direction.to_le_bytes());
+    for (i, value) in [0., 0., 0., 1., 0., 0., 0., 1.]
+        .into_iter()
+        .chain(from)
+        .chain(to)
+        .enumerate()
+    {
+        data[24 + i * 4..28 + i * 4].copy_from_slice(&f32::to_le_bytes(value));
+    }
+    data
+}
+
+#[test]
+fn a_stair_pass_reports_a_refused_start_and_keeps_the_facing_of_the_flight() -> anyhow::Result<()> {
+    use super::super::super::stairs::begin;
+    use crate::saved_native_reader::{
+        component_queries::SavedComponents, route_animation::use_test_table,
+    };
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guid = 231;
+    let (from, to) = ([1000., 0., 0.], [1000.5, 1., 0.]);
+    let _mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([walker(guid, from)])?,
+        [],
+        vec![],
+        99,
+        vec![],
+        Default::default(),
+        Some(crate::saved_world_routing::routing_fixture(7, false)),
+    )?;
+    let sim = |present: bool| {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        if present {
+            let key = oh_dbpf::Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 1,
+            };
+            let mut sim = SavedComponents::created_sim(key, true);
+            sim.force_animation();
+            r.components.insert(guid, sim);
+        } else {
+            r.components.remove(&guid);
+        }
+    };
+    let refusals = || {
+        let readers = READERS.lock().unwrap();
+        let calls = &readers.active.as_ref().unwrap().unimplemented;
+        calls.get("RouteManager_BeginPortalRouting").copied()
+    };
+    let pose = || {
+        let readers = READERS.lock().unwrap();
+        let pose = transform(readers.active.as_ref().unwrap(), guid).unwrap();
+        (pose.position, rotate_vector(pose.rotation, [0., 0., 1.]))
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+    let mut anim = [0; 16];
+    for (i, word) in [0_u32, 32, 4096, 0x100].into_iter().enumerate() {
+        anim[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    hear_portals();
+    sim(true);
+    use_test_table(Some(LOCOMOTION));
+    // Code 0 would leave the script waiting for the end of a pass.
+    assert_eq!(begin(999, portal(1, from, to), anim), 1);
+    assert_eq!(begin(guid, portal(1, from, [f32::NAN; 3]), anim), 1);
+    assert_eq!(refusals(), Some(2));
+    // The table has no flight down: the Sim is moved and the gap counted once.
+    for _ in 0..2 {
+        assert_eq!(begin(guid, portal(0, to, from), anim), 2);
+        assert_eq!(pose(), (from, [0., 0., 1.]));
+    }
+    assert_eq!(refusals(), Some(3));
+    // A pass that breaks off leaves the Sim where it began, facing the flight.
+    assert_eq!(begin(guid, portal(1, from, to), anim), 0);
+    sim(false);
+    assert!(advance_with(1, 0.125, &mut |_| Ok(())));
+    assert_eq!(ended(guid), [0]);
+    assert!(near(pose().0, from) && near(pose().1, [1., 0., 0.]));
+    // A finished one leaves it at the far end, still facing the same way.
+    sim(true);
+    assert_eq!(begin(guid, portal(1, from, to), anim), 0);
+    for time in 2..20 {
+        assert!(advance_with(time, 0.125, &mut |_| Ok(())));
+    }
+    use_test_table(None);
+    assert_eq!(ended(guid), [0, 1]);
+    assert!(near(pose().0, to) && near(pose().1, [1., 0., 0.]));
+    assert_eq!(refusals(), Some(4));
+    Ok(())
+}
+
 #[test]
 fn a_stair_pass_that_cannot_be_stepped_ends_as_a_failed_portal() -> anyhow::Result<()> {
     use super::super::super::stairs;
@@ -589,11 +701,11 @@ fn a_stair_pass_that_cannot_be_stepped_ends_as_a_failed_portal() -> anyhow::Resu
     use_test_table(Some(LOCOMOTION));
     stairs::test_traverse(READERS.lock().unwrap().active.as_mut().unwrap(), guid);
     use_test_table(None);
-    assert_eq!(stairs::oh_stair_callback_v1(Some(portal_ended)), 1);
+    hear_portals();
     for time in 1..=2 {
         assert!(advance_with(time, 0.125, &mut |_| Ok(())));
     }
-    assert_eq!(*ENDED.lock().unwrap(), [(guid, 0)]);
+    assert_eq!(ended(guid), [0]);
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
     assert!(reader.routes.stairs.is_empty());
