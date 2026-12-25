@@ -449,8 +449,6 @@ struct WallSpot {
 
 /// Footprint area flags of the areas TS3W lists an object's tiles by.
 const LISTING_AREAS: u32 = 0x11;
-/// Location flag of an object whose component keeps its angle on the lot.
-const KEPT_ANGLE: u32 = 0x80;
 /// No diagonal object is measured further from its Location than this.
 const WIDEST_PIVOT: f32 = 0.55;
 
@@ -1053,17 +1051,17 @@ impl RouteScene {
         Ok(std::array::from_fn(|i| b[i] - a[i]))
     }
 
-    /// The angle of the Location on the lot. The component keeps its own,
-    /// which the game works out from the pose only after a turn.
+    /// The angle of the Location on the lot: the one its component keeps,
+    /// or else that of the pose, also after a turn in place.
     fn location_angle(
         &self,
         reader: &Reader,
         lot: usize,
         object: &NativeObjectState,
     ) -> Result<f32, &'static str> {
-        use crate::saved_native_reader::footprints::ObjectFootprint;
+        use crate::saved_native_reader::{footprints::ObjectFootprint, keeps_angle};
         let location = object.location.ok_or("window location")?;
-        if location.flags & KEPT_ANGLE != 0 {
+        if keeps_angle(location) {
             let kept = match reader.footprints.get(&object.guid) {
                 Some(ObjectFootprint::Saved(state)) => state.angle,
                 Some(ObjectFootprint::Loaded(state)) => state.angle,

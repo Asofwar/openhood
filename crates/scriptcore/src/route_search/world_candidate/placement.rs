@@ -668,7 +668,7 @@ impl SavedSearchWorld<'_> {
         location: oh_world::native_objects::NativeLocation,
         kept: Option<f32>,
     ) -> Result<(f32, Point), Unsupported> {
-        let angle = if location.flags & 0x80 != 0 {
+        let angle = if crate::saved_native_reader::keeps_angle(location) {
             kept.unwrap_or(0.)
         } else {
             let transform = self

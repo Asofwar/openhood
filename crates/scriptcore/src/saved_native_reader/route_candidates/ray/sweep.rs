@@ -13,8 +13,8 @@ use super::{
 use crate::object_factory::catalog_parts;
 use crate::route_search::world_candidate::wall_pivot;
 use crate::saved_native_reader::{
-    publish_object, stage_catalog_object, y_rotation, CatalogAnimation, SavedPlacedLocation,
-    DETACHED_POSITION, READERS,
+    keeps_angle, publish_object, set_object_rotation, stage_catalog_object, y_rotation,
+    CatalogAnimation, SavedPlacedLocation, DETACHED_POSITION, READERS,
 };
 use crate::scene_ray::FloorLot;
 use oh_dbpf::Tgi;
@@ -22,6 +22,8 @@ use oh_formats::{objd, types};
 
 type Point = [f32; 3];
 type Flat = [f32; 2];
+/// Whether a line gets to its goal, or the refusal and what it is about.
+type Answer = Result<bool, (&'static str, u64)>;
 
 /// How the lines past a set of openings ended.
 #[derive(Default, Debug)]
@@ -147,12 +149,7 @@ impl<W: SightWorld> SightWorld for Watched<W> {
 /// Casts one line of `World_CanSeeObjectImpl` through windows. Nothing
 /// carries the target's GUID, so the line goes on up to its goal; `true`
 /// when it gets there.
-fn cast(
-    scene: &mut RouteScene,
-    reader: &Reader,
-    raised: Lift,
-    [eye, goal]: [Point; 2],
-) -> Result<bool, (&'static str, u64)> {
+fn cast(scene: &mut RouteScene, reader: &Reader, raised: Lift, [eye, goal]: [Point; 2]) -> Answer {
     scene.begin_query();
     let target = u64::MAX;
     let mut world = Watched {
@@ -249,6 +246,60 @@ pub(crate) fn saved_openings() -> Tally {
         }
     }
     tally
+}
+
+/// Turns saved windows whose component keeps their angle a quarter in place,
+/// at most `most` of them, each with a free line straight through its middle.
+/// Returns for each one whether that line is still free.
+pub(crate) fn turned_windows(most: usize) -> Vec<(u64, Answer)> {
+    let lines = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let mut scene = reader.scene_for(SIGHT);
+        let mut lines = Vec::new();
+        for object in reader.world.iter() {
+            let Some(at) = object.location.filter(|&at| keeps_angle(at)) else {
+                continue;
+            };
+            let product = object
+                .catalog
+                .and_then(crate::catalog_products::object_entry);
+            if !product.is_some_and(|product| product.is_window()) {
+                continue;
+            }
+            let bounds = object_bounds(reader, object).ok().flatten();
+            let pose = reader.world.transform_pose(object.guid);
+            let (Some([low, high]), Some(pose)) = (bounds, pose) else {
+                continue;
+            };
+            let [x, y, z] = std::array::from_fn(|i| (low[i] + high[i]) / 2.);
+            // The turned body must stand clear of the line.
+            if (x.abs() - z.abs()).abs() < (high[2] - low[2]) / 2. + 0.1 {
+                continue;
+            }
+            let line = [-0.5, 0.5].map(|side| pose.transform_point([x, y, z + side]));
+            let raised = reader.ray_lot(object.guid).map(|lot| (lot, at.level));
+            if cast(&mut scene, reader, raised, line) == Ok(true) {
+                let [from, to] = [[0.; 3], [1., 0., 0.]].map(|at| pose.transform_point(at));
+                let angle = (from[2] - to[2]).atan2(to[0] - from[0]);
+                lines.push((object.guid, angle, raised, line));
+                if lines.len() == most {
+                    break;
+                }
+            }
+        }
+        lines
+    };
+    for &(guid, angle, ..) in &lines {
+        set_object_rotation(guid, angle + std::f32::consts::FRAC_PI_2);
+    }
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let mut scene = reader.scene_for(SIGHT);
+    lines
+        .into_iter()
+        .map(|(guid, _, raised, line)| (guid, cast(&mut scene, reader, raised, line)))
+        .collect()
 }
 
 /// A free run of wall for an opening.

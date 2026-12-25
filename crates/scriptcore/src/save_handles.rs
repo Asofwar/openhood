@@ -5126,7 +5126,26 @@ mod tests {
         }
     }
 
-    /// Slow without optimization: set `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
+    /// A saved window keeps its angle in its component. Turned a quarter in
+    /// place it stands across its wall, and the wall ends the lines that went
+    /// through it.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_saved_window_turned_in_place_no_longer_opens_its_wall() -> Result<()> {
+        let _mount = mount_p01()?;
+        let turned = crate::saved_native_reader::route_candidates::sweep::turned_windows(20);
+        assert_eq!(turned.len(), 20);
+        for (window, free) in turned {
+            assert_eq!(free, Ok(false), "{window:016X}");
+        }
+        Ok(())
+    }
+
+    /// Run this and the next sweep after every change to sight lines, walls or
+    /// openings: like all tests on the save they are in no shared run.
+    /// `cargo test -p oh-scriptcore --lib answers_the_lines_past_it -- --ignored
+    /// --nocapture --test-threads=1` prints the counts. Slow without
+    /// optimization: set `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn every_saved_opening_answers_the_lines_past_it() -> Result<()> {
@@ -5139,7 +5158,6 @@ mod tests {
 
     /// The same for the windows and doors on sale, in every kind of wall
     /// the save has.
-    /// Slow without optimization: set `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn every_opening_on_sale_answers_the_lines_past_it() -> Result<()> {

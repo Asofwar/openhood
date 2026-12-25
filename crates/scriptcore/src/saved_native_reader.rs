@@ -5864,6 +5864,14 @@ pub(crate) use sacs::release::stop_all_animation;
 /// for a new angle. A record leaves them out, and a loader ignores them.
 pub(crate) const RUNNING_LOCATION: u32 = 0x419;
 
+/// Whether an object stands with the angle its Footprint component holds.
+/// `0x80` says that the component keeps one; after a turn in place `0x10`
+/// asks for a new one, which the game then works out from the pose.
+#[cfg(native_stubs)]
+pub(crate) fn keeps_angle(location: NativeLocation) -> bool {
+    location.flags & 0x90 == 0x80
+}
+
 /// What a Location keeps when it leaves its lot for the world outside.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn clear_lot_place(location: &mut NativeLocation) {
