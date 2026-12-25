@@ -12,7 +12,7 @@ pub(super) const PROP: Tgi = Tgi {
     group: 7,
     instance: 71,
 };
-const CLIP: Tgi = Tgi {
+pub(super) const CLIP: Tgi = Tgi {
     type_id: types::CLIP,
     group: 4,
     instance: 73,
@@ -21,7 +21,7 @@ const CLIP: Tgi = Tgi {
 /// The clip that hides its actor.
 pub(super) const HIDING: u64 = 78;
 
-const RIG: Tgi = Tgi {
+pub(super) const RIG: Tgi = Tgi {
     type_id: types::RIG,
     group: 0,
     instance: 74,

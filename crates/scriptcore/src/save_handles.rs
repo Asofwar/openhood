@@ -34,7 +34,8 @@ use crate::{
         clear_lot_place, SavedNativeReader, SavedPlacedLocation, RUNNING_LOCATION,
     },
     saved_world_objects::{
-        self, deferred_scripts, resource_substitutions, SavedWorldObject, SavedWorldObjects,
+        self, deferred_scripts, refreshed_animation, resource_substitutions, SavedWorldObject,
+        SavedWorldObjects,
     },
     saved_world_routing::SavedWorldRouting,
     scene_ray::{roofs::Roof as RoofPiece, WallBox},
@@ -2677,7 +2678,7 @@ fn world_routing(
 }
 
 pub(crate) fn stage_native_world(
-    saved: SavedWorldObjects,
+    mut saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
     graph: &save_objects::SavedObjects<'_>,
 ) -> Result<StagedNativeWorld> {
@@ -3042,6 +3043,16 @@ pub(crate) fn stage_native_world(
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {
+        let animation = refreshed_animation::resolve(
+            &mut saved.objects,
+            signatures,
+            deferred_scripts::catalog_reader(slot.active_world(), resources::player_vfs()?),
+        );
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tChecked saved Animation components ({} listed, {} added by the catalog, {} absent, {} unknown)",
+            animation.listed, animation.added, animation.absent, animation.unknown
+        );
         let bindings = saved
             .objects
             .iter()

@@ -22,6 +22,8 @@ mod props;
 #[cfg(native_stubs)]
 mod release;
 #[cfg(native_stubs)]
+mod saved_objects;
+#[cfg(native_stubs)]
 mod schedule;
 
 fn key(group: u32) -> Tgi {

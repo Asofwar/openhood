@@ -97,15 +97,15 @@ pub(crate) struct SavedComponents {
     pub(super) transfer: Option<Box<super::inventory::Extras>>,
     /// Kept independently of the active outfit, including across save/load.
     pub(super) delayed_outfit: Option<Tgi>,
-    /// The catalog OBJK listed this object's components, so a missing
-    /// Animation is known. A saved object may have Animation without state.
-    pub(super) catalog: bool,
+    /// The whole component list is known, from the catalog OBJK or from the
+    /// saved record, so a missing Animation is known too.
+    pub(super) components_known: bool,
 }
 
 impl SavedComponents {
     // Component constructors run first. The copy only imports the rig's
     // two creation options, the active Sim outfit and static resources.
-    pub(super) fn copy_for_clone(&self) -> Self {
+    pub(crate) fn copy_for_clone(&self) -> Self {
         let mut fresh = Self {
             elevation: self.elevation,
             #[cfg(native_stubs)]
@@ -113,7 +113,7 @@ impl SavedComponents {
             tree: self.tree.clone(),
             transfer: self.transfer.clone(),
             sim_outfit: self.sim_outfit,
-            catalog: self.catalog,
+            components_known: self.components_known,
             ..Self::created_object(self.animation.is_some())
         };
         if let Some(flags) = self.animation_flags() {
@@ -135,20 +135,20 @@ impl SavedComponents {
     /// Components of an object the catalog factory built from its OBJK.
     pub(super) fn from_catalog(animation: bool) -> Self {
         Self {
-            catalog: true,
+            components_known: true,
             ..Self::created_object(animation)
         }
     }
 
     /// Whether the object is known to have no Animation component.
-    pub(super) fn lacks_animation(&self) -> bool {
-        self.catalog && self.animation.is_none()
+    pub(crate) fn lacks_animation(&self) -> bool {
+        self.components_known && self.animation.is_none()
     }
 
-    /// Names why the object has no Animation component to work on. A save
-    /// lists one only with state, so there its absence is not certain.
-    pub(super) fn missing_animation(&self) -> &'static str {
-        if self.catalog {
+    /// Names why the object has no Animation component to work on. It is not
+    /// certain for a saved object whose catalog could not be asked.
+    pub(crate) fn missing_animation(&self) -> &'static str {
+        if self.components_known {
             "no_animation"
         } else {
             "animation_unknown"
@@ -177,17 +177,15 @@ impl SavedComponents {
     /// A Sim the catalog factory built from its OBJK.
     pub(super) fn catalog_sim(outfit: Tgi, animation: bool) -> Self {
         Self {
-            catalog: true,
+            components_known: true,
             ..Self::created_sim(outfit, animation)
         }
     }
 
     pub(crate) fn from_saved(object: &SavedWorldObject) -> Self {
-        let animation_component = object.animation_rig.is_some()
-            || object.animation_has_controllers
-            || !object.animation_tracks.is_empty();
+        use crate::saved_world_objects::AnimationComponent;
         Self {
-            animation: animation_component.then(|| {
+            animation: (object.animation == AnimationComponent::Present).then(|| {
                 let samples = object.animation_samples.iter().copied();
                 AnimationTracks::restored(
                     object.animation_tracks.iter().copied().collect(),
@@ -196,8 +194,7 @@ impl SavedComponents {
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,
-            // Saved state lists Animation only with a rig, controllers or tracks.
-            catalog: false,
+            components_known: object.animation != AnimationComponent::Unknown,
             elevation: object.elevation,
             #[cfg(native_stubs)]
             rig_request: None,
@@ -234,7 +231,7 @@ impl SavedComponents {
     }
 
     #[cfg(native_stubs)]
-    pub(super) fn has_animation_component(&self) -> bool {
+    pub(crate) fn has_animation_component(&self) -> bool {
         self.animation.is_some()
     }
 
@@ -257,7 +254,7 @@ impl SavedComponents {
         use crate::saved_sacs::TrackChange;
         let Some(tracks) = self.animation.as_mut() else {
             return match change {
-                TrackChange::Play { .. } => Err("no_animation"),
+                TrackChange::Play { .. } => Err(self.missing_animation()),
                 _ => Ok(()),
             };
         };
@@ -1136,14 +1133,14 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_object_without_animation_state_is_not_known_to_lack_the_component() {
+    fn a_missing_animation_is_certain_only_when_the_component_list_is_known() {
         let created = SavedComponents {
-            catalog: true,
+            components_known: true,
             ..SavedComponents::created_object(false)
         };
         assert_eq!(created.missing_animation(), "no_animation");
         let saved = SavedComponents {
-            catalog: false,
+            components_known: false,
             ..created
         };
         assert_eq!(saved.missing_animation(), "animation_unknown");
@@ -1302,7 +1299,8 @@ mod tests {
 
     #[cfg(native_stubs)]
     #[test]
-    fn only_a_created_object_is_known_to_lack_animation_for_a_play_node() -> anyhow::Result<()> {
+    fn a_play_node_is_refused_only_while_the_animation_component_is_unknown() -> anyhow::Result<()>
+    {
         use crate::saved_sacs::{ActiveClip, Listener, TrackChange};
         let _serial = TEST_WORLD
             .lock()
@@ -1323,7 +1321,7 @@ mod tests {
             oh_world::native_objects::appearance::Appearance::from_catalog(false, false),
         )?
         .guid;
-        // A saved object can have Animation without saved animation state.
+        // The catalog of this saved object could not be asked for Animation.
         READERS
             .lock()
             .unwrap()
@@ -1359,7 +1357,7 @@ mod tests {
         // Its Play node therefore still reaches the refusal.
         assert_eq!(
             clone_components.apply_sacs(play, Listener::Live(1)),
-            Err("no_animation")
+            Err("animation_unknown")
         );
         drop(readers);
         drop((saved_clone, created_clone));

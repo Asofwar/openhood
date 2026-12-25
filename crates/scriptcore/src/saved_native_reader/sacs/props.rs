@@ -32,8 +32,8 @@ fn object_key(mut key: Tgi, name: Option<&str>) -> Option<Tgi> {
 }
 
 impl Reader {
-    /// Only components the catalog listed are known; a saved object, or a
-    /// clone of one, may have Animation without saved animation state.
+    /// Whether the object is known to have no Animation component. It stays
+    /// open for a saved object whose catalog could not be asked.
     pub(in crate::saved_native_reader) fn lacks_animation(&self, guid: u64) -> bool {
         self.components
             .get(&guid)
@@ -277,7 +277,7 @@ mod tests {
                 false,
                 ActorBind::Write,
             ),
-            // A saved object may have Animation without saved state.
+            // The component list of this object is not known.
             (
                 Some(&SavedComponents::created_object(false)),
                 false,
