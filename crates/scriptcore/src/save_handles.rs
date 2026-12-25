@@ -31,9 +31,7 @@ use crate::{
     save_stream_bridge,
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
-    saved_native_reader::{
-        clear_lot_place, SavedNativeReader, SavedPlacedLocation, RUNNING_LOCATION,
-    },
+    saved_native_reader::{clear_lot_place, SavedNativeReader, SavedPlacedLocation},
     saved_world_objects::{
         self, deferred_scripts, refreshed_animation, resource_substitutions, SavedWorldObject,
         SavedWorldObjects,
@@ -1222,8 +1220,8 @@ pub(super) fn lot_location_at_floor_on_lot(
     ))
 }
 
-#[cfg(any(native_stubs, test))]
 mod object_placement;
+use object_placement::floor_level_on_lot;
 #[cfg(native_stubs)]
 pub(super) use object_placement::{object_location_on_lot, RoomLocator};
 
@@ -2502,27 +2500,24 @@ impl LotRooms {
     }
 }
 
+/// The only lot under a world position, and the point on it.
 fn saved_lot_at_position(
     footprints: &HashMap<u64, SavedLotFootprint>,
     position: [f32; 3],
-    local: [f32; 2],
-) -> Option<(u64, SavedLotFootprint, [f32; 2])> {
-    let mut matches = footprints.iter().filter_map(|(&id, &lot)| {
-        let [x, z] = lot.local_position(position);
-        let [width, depth] = lot.dimensions.map(|size| size as f32);
-        ((0.0..=width).contains(&x) && (0.0..=depth).contains(&z)).then_some((id, lot, [x, z]))
-    });
-    let (id, lot, candidate) = matches.next()?;
-    // TS3W takes the point from the Transform again. The turn of the lot is
-    // rounded differently here than in the running world, so the last digits
-    // of the two may differ.
-    let same = |axis: usize| (candidate[axis] - local[axis]).abs() < 0.005;
-    if matches.next().is_some() || !same(0) || !same(1) {
-        return None;
+) -> Result<(u64, SavedLotFootprint, [f32; 2]), &'static str> {
+    let mut matches = footprints.iter().filter(|(_, lot)| lot.holds(position));
+    let (&id, &lot) = matches.next().ok_or("no_lot")?;
+    if matches.next().is_some() {
+        return Err("two_lots");
     }
+    let point = lot.local_position(position);
     let [width, depth] = lot.dimensions.map(|size| size as f32);
-    let [x, z] = candidate;
-    (x > 0.0 && z > 0.0 && x < width && z < depth).then_some((id, lot, candidate))
+    let [x, z] = point;
+    if x > 0.0 && z > 0.0 && x < width && z < depth {
+        Ok((id, lot, point))
+    } else {
+        Err("lot_edge")
+    }
 }
 
 /// Empties the Location of every object of the global manager that stands on
@@ -2558,90 +2553,181 @@ fn clear_street_places(
     }
 }
 
+/// Where a saved Location puts its object.
+enum SavedPlace {
+    /// A point on a lot, with the level and, on a roof, without a room.
+    Lot {
+        id: u64,
+        lot: SavedLotFootprint,
+        point: [f32; 2],
+        level: i32,
+        on_roof: bool,
+    },
+    /// No lot lies under the object, which keeps the level it was saved with.
+    Outside { level: i32 },
+}
+
+/// The place of an object as the loader of TS3W finds it: the lot and the room
+/// under its Transform, the level of its Location. A refusal names the first
+/// check that failed.
+///
+/// Of the flags only two change the place: `0x80` keeps the saved point and
+/// level as they are, `0x20` stands for a roof. The others, such as the
+/// disabled floor cutout `0x800`, say nothing about it.
+fn saved_place(
+    object: &NativeObjectState,
+    world: &NativeObjects,
+    global_group: u64,
+    footprints: &HashMap<u64, SavedLotFootprint>,
+    accepts_saved_level: impl Fn(&SavedLevel) -> bool,
+) -> Result<SavedPlace, &'static str> {
+    // Attached objects take the lot, level, and room from the root Location.
+    let mut root = object;
+    while let Some(parent) = root.transform.ok_or("no_transform")?.parent {
+        // A rig bone slot binds only when the parent's rig has it.
+        if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
+            return Err("parent_bone");
+        }
+        let handle = world.handle_for_guid(parent.guid);
+        root = handle.and_then(|h| world.get(h)).ok_or("no_parent")?;
+    }
+    let location = root.location.ok_or("root_without_location")?;
+    if location.level == i32::MAX {
+        return Err("no_level");
+    }
+    let position = root.world_position().ok_or("no_pose")?;
+    if !position[1].is_finite() {
+        return Err("no_pose");
+    }
+    // An attached object may belong to another group, such as a household boat
+    // docked at a lot. TS3W still takes the root's Location.
+    if root.group == global_group && object.group != global_group {
+        return Err("child_of_global");
+    }
+    let saved = [location.x, location.z];
+    let kept = location.flags & 0x80 != 0;
+    let (id, lot, point) = match saved_lot_at_position(footprints, position) {
+        Ok(found) => found,
+        // Only a group that is a lot itself puts its objects on a lot without
+        // the ground under them. A street lamp belongs to a group of the world.
+        Err("no_lot") if !footprints.contains_key(&root.group) => {
+            let level = object.location.map_or(location.level, |own| own.level);
+            return Ok(SavedPlace::Outside { level });
+        }
+        Err(check) => return Err(check),
+    };
+    if id != root.group && footprints.contains_key(&root.group) {
+        return Err("lot_of_other_group");
+    }
+    if !kept && !is_saved_point(point, saved) {
+        return Err("saved_point");
+    }
+    // Without 0x80 the loader still keeps the saved level; only the height is
+    // recomputed. A contradicting routing registration leaves it unresolved.
+    let level = SavedLevel {
+        object: root.guid,
+        lot: id,
+        point: saved,
+        position,
+        level: location.level,
+    };
+    if !kept && root.group != global_group && !accepts_saved_level(&level) {
+        return Err("shape_level");
+    }
+    let [min_level, max_level] = lot.level_range;
+    if !(min_level..=max_level).contains(&location.level) {
+        return Err("level_range");
+    }
+    Ok(SavedPlace::Lot {
+        id,
+        lot,
+        point,
+        level: location.level,
+        on_roof: location.flags & 0x20 != 0,
+    })
+}
+
+/// The level of a saved Location that the loader would compute again.
+struct SavedLevel {
+    object: u64,
+    lot: u64,
+    /// The saved point on the lot.
+    point: [f32; 2],
+    /// The world position of the Transform.
+    position: [f32; 3],
+    level: i32,
+}
+
+/// Whether TS3W wrote the `saved` point for an object that stands at `point`.
+///
+/// The two are the same, except for what hangs on or stands in a wall: its
+/// point is rounded to half tiles and, on a diagonal wall, moved by up to half
+/// a tile along each axis to the middle of the tile in front.
+fn is_saved_point(point: [f32; 2], saved: [f32; 2]) -> bool {
+    // The turn of the lot is rounded differently here than in the running
+    // world, so the last digits of the two may differ.
+    let differs = |a: f32, b: f32| (a - b).abs() >= 0.005;
+    let same = std::iter::zip(point, saved).all(|(a, b)| !differs(a, b));
+    let snapped = std::iter::zip(point, saved)
+        .all(|(a, b)| !differs(b * 2.0, (b * 2.0).round()) && (a - b).abs() < 0.755);
+    same || snapped
+}
+
+/// The places of the saved objects, and by name what kept the others from a
+/// place or a room.
 fn saved_placed_locations(
     package: &oh_dbpf::Package,
     world: &NativeObjects,
     global_group: u64,
     footprints: &HashMap<u64, SavedLotFootprint>,
-    accepts_saved_level: impl Fn(u64, u64, [f32; 2], i32) -> bool,
-) -> HashMap<u64, SavedPlacedLocation> {
+    accepts_saved_level: impl Fn(&SavedLevel) -> bool,
+) -> (HashMap<u64, SavedPlacedLocation>, Vec<(u64, &'static str)>) {
     let mut room_grids = HashMap::new();
-    world
-        .iter()
-        .filter_map(|object| {
-            object.location?;
-            // Attached objects take the lot, level, and room from the root Location.
-            let mut root = object;
-            while let Some(parent) = root.transform?.parent {
-                // A rig bone slot binds only when the parent's rig has it.
-                if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
-                    return None;
+    let mut placed = HashMap::new();
+    let mut refused = Vec::new();
+    for object in world.iter().filter(|object| object.location.is_some()) {
+        let place = saved_place(
+            object,
+            world,
+            global_group,
+            footprints,
+            &accepts_saved_level,
+        );
+        let place = match place {
+            Ok(SavedPlace::Lot {
+                id,
+                lot,
+                point,
+                level,
+                on_roof,
+            }) => {
+                let rooms = room_grids
+                    .entry(id)
+                    .or_insert_with(|| saved_room_bytes(package, id));
+                let room = if on_roof {
+                    Some(0)
+                } else {
+                    let rooms = rooms.as_deref();
+                    rooms.and_then(|bytes| lot.room(bytes, point, level))
+                };
+                if room.is_none() {
+                    refused.push((object.guid, "room"));
                 }
-                root = world.get(world.handle_for_guid(parent.guid)?)?;
-            }
-            let location = root.location?;
-            if location.level == i32::MAX {
-                return None;
-            }
-            let position = root
-                .world_position()
-                .filter(|position| position[1].is_finite())?;
-            let saved_local = [location.x, location.z];
-            let flags = location.flags & !RUNNING_LOCATION;
-            let ordinary = root.group != global_group;
-            // An attached object may belong to another group, such as a
-            // household boat docked at a lot. TS3W still takes the root's Location.
-            let local = if ordinary {
-                if object.guid == root.guid && object.group != root.group {
-                    return None;
-                }
-                // Bit 2 is a separate persisted boolean; the Location loader ignores it.
-                match flags {
-                    0x80 | 0x82 | 0x84 | 0x86 => {
-                        footprints.get(&root.group)?.local_position(position)
-                    }
-                    0 | 2 => saved_local,
-                    _ => return None,
-                }
-            } else {
-                // The global manager holds Sims and what a Sim put down from
-                // an inventory. The place comes from the Transform.
-                if object.group != global_group || !matches!(flags, 0 | 2) {
-                    return None;
-                }
-                saved_local
-            };
-            let (lot_id, lot, point) = saved_lot_at_position(footprints, position, local)?;
-            if ordinary {
-                if lot_id != root.group {
-                    return None;
-                }
-                // Without 0x80 the loader still keeps the saved level; only the height is
-                // recomputed. A contradicting routing registration leaves it unresolved.
-                if matches!(flags, 0 | 2)
-                    && !accepts_saved_level(root.guid, lot_id, local, location.level)
-                {
-                    return None;
-                }
-            }
-            let [min_level, max_level] = lot.level_range;
-            if !(min_level..=max_level).contains(&location.level) {
-                return None;
-            }
-            Some((
-                object.guid,
                 SavedPlacedLocation {
-                    lot: lot_id,
-                    level: location.level,
-                    room: room_grids
-                        .entry(lot_id)
-                        .or_insert_with(|| saved_room_bytes(package, lot_id))
-                        .as_deref()
-                        .and_then(|bytes| lot.room(bytes, point, location.level)),
-                },
-            ))
-        })
-        .collect()
+                    lot: id,
+                    level,
+                    room,
+                }
+            }
+            Ok(SavedPlace::Outside { level }) => SavedPlacedLocation::outside(level),
+            Err(check) => {
+                refused.push((object.guid, check));
+                continue;
+            }
+        };
+        placed.insert(object.guid, place);
+    }
+    (placed, refused)
 }
 
 fn saved_stair_level(
@@ -3124,22 +3210,45 @@ pub(crate) fn stage_native_world(
             "BOOT_STAGE\tNo world routing: the save has no native payload table"
         );
     }
-    let locations = if lot_footprints.len() == saved_lots.len() {
+    let (locations, unplaced) = if lot_footprints.len() == saved_lots.len() {
         saved_placed_locations(
             slot.active_world(),
             &world,
             global_object_group,
             &lot_footprints,
-            |object, lot, local, level| {
+            |saved| {
+                let &SavedLevel {
+                    object,
+                    lot,
+                    point,
+                    position,
+                    level,
+                } = saved;
                 routing.as_ref().is_some_and(|routing| {
                     !routing.contradicts_placement_level(lot, object, level)
-                        || saved_stair_level(routing, object, lot, local, level)
+                        || saved_stair_level(routing, object, lot, point, level)
+                        // The floors under the object decide against its shapes.
+                        || floor_level_on_lot(slot.active_world(), lot, position) == Some(level)
                 })
             },
         )
     } else {
-        HashMap::new()
+        (HashMap::new(), Vec::new())
     };
+    if crate::saved_native_reader::sacs::query_trace() {
+        for (guid, check) in &unplaced {
+            let object = world.handle_for_guid(*guid).and_then(|h| world.get(h));
+            let Some(object) = object else { continue };
+            let own = lot_footprints.get(&object.group);
+            eprintln!(
+                "PLACE_FAIL entry=saved_location object={guid:016X} group={:016X} position={:?} on_group_lot={:?} location={:?} check={check}",
+                object.group,
+                object.world_position(),
+                own.zip(object.world_position()).map(|(lot, at)| (lot.local_position(at), lot.dimensions, lot.level_range)),
+                object.location,
+            );
+        }
+    }
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))
@@ -3194,6 +3303,8 @@ mod tests {
     use super::*;
 
     mod lot_surfaces;
+    #[cfg(native_stubs)]
+    mod post_load;
     mod weather_cover;
 
     fn puddle_lot_fixture(
@@ -3772,7 +3883,12 @@ mod tests {
             .objects
             .iter()
             .filter(|object| object.script.is_some())
-            .filter_map(|object| Some((object.guid, object.spatial.sim, object.location?)))
+            .filter_map(|object| {
+                let record = object.script?.managed_record as usize;
+                let class = graph.classes().nth(graph.typed_record(record)?.0)?;
+                let class = class.plain_name().unwrap_or("generic");
+                Some((object.guid, object.spatial.sim, object.location?, class))
+            })
             .collect();
         let identity = crate::world_name::for_save(&slot).ok();
         let _mount =
@@ -3780,15 +3896,15 @@ mod tests {
         let _staged = stage_native_world(saved, &slot, &graph)?;
         let mut flags = std::collections::BTreeMap::<_, u32>::new();
         let mut unresolved = Vec::new();
-        for &(guid, sim, location) in &objects {
+        for &(guid, sim, location, class) in &objects {
             *flags.entry((sim, location.flags)).or_default() += 1;
             if crate::saved_native_reader::object_location(guid).is_none() {
-                unresolved.push((guid, sim, location));
+                unresolved.push((guid, sim, location, class));
             }
         }
         eprintln!("{} script objects, (sim, flags): {flags:x?}", objects.len());
-        for (guid, sim, location) in &unresolved {
-            eprintln!("unresolved {guid:016X} sim {sim} {location:?}");
+        for (guid, sim, location, class) in &unresolved {
+            eprintln!("unresolved {guid:016X} sim {sim} {class} {location:?}");
         }
         assert!(unresolved.is_empty(), "{} unresolved", unresolved.len());
         Ok(())
@@ -5781,7 +5897,8 @@ mod tests {
             level: 0,
         });
         // A household boat docked on the lot keeps its own group and takes
-        // the lot from its root; an unattached object of another group does not.
+        // the lot from its root. An unattached object of a group that is no lot
+        // takes the lot under it.
         let mut docked = attached.clone();
         docked.guid = 9;
         docked.group = 777;
@@ -5815,7 +5932,34 @@ mod tests {
         edge.location.as_mut().unwrap().x = 0.999;
         let edge_rooms = [0.999, 1.001].map(|x| lot.room(&bytes, [x, 0.25], 0));
         assert_ne!(edge_rooms[0], edge_rooms[1]);
+        // Bit 0x800 is a floor cutout that is switched off, 0x20 a roof: only
+        // the latter says something about the place.
+        let [cutout, unkept, roof] = [(15, 0x882), (16, 0x806), (17, 0xa2)].map(|(guid, flags)| {
+            let mut object = ordinary.clone();
+            object.guid = guid;
+            object.location.as_mut().unwrap().flags = flags;
+            object
+        });
+        // A lamp of a group that is no lot, on the street and on a lot.
+        let mut street = foreign.clone();
+        street.guid = 18;
+        street.transform.as_mut().unwrap().position = [50.0, 0.0, 50.0];
+        street.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.0,
+            z: 0.0,
+            level: 0,
+        });
+        // The lot of such an object is its own group, so it has lost its place.
+        let mut strayed = street.clone();
+        strayed.guid = 19;
+        strayed.group = lot_id;
         let world = NativeObjects::from_saved(states.into_iter().chain([
+            cutout,
+            unkept,
+            roof,
+            street,
+            strayed,
             book,
             edge,
             running,
@@ -5828,24 +5972,41 @@ mod tests {
             docked,
             foreign,
         ]))?;
-        let locations = saved_placed_locations(
+        let (locations, refused) = saved_placed_locations(
             &package,
             &world,
             group,
             &HashMap::from([(lot_id, lot)]),
-            |guid, id, local, level| {
-                [5, 6].contains(&guid) && id == lot_id && local == [1.75, 0.25] && level == 0
+            |saved| {
+                [5, 6, 10, 16].contains(&saved.object)
+                    && saved.lot == lot_id
+                    && saved.point == [1.75, 0.25]
+                    && saved.level == 0
             },
         );
-        assert_eq!(locations.len(), 10);
         assert_eq!(locations[&14].room, edge_rooms[1]);
-        for guid in [1, 2, 4, 5, 8, 9, 11, 12, 13] {
+        for guid in [1, 2, 4, 5, 8, 9, 10, 11, 12, 13, 15, 16] {
             let location = &locations[&guid];
             assert_eq!(
                 (location.lot, location.level, location.room),
-                (lot_id, 0, Some(25))
+                (lot_id, 0, Some(25)),
+                "{guid}"
             );
         }
+        assert_eq!(locations[&17].room, Some(0));
+        assert_eq!(locations[&18], SavedPlacedLocation::outside(0));
+        let refused: std::collections::BTreeMap<_, _> = refused.into_iter().collect();
+        assert_eq!(
+            refused,
+            [
+                (3, "no_level"),
+                (6, "saved_point"),
+                (7, "shape_level"),
+                (19, "no_lot"),
+            ]
+            .into()
+        );
+        assert_eq!(locations.len() + refused.len(), world.len());
         Ok(())
     }
 
@@ -5928,19 +6089,34 @@ mod tests {
         let local = lot.local_position(position);
         assert!((local[0] - 2.0).abs() < 0.0001 && (local[1] - 3.0).abs() < 0.0001);
         let mut lots = HashMap::from([(42, lot)]);
-        assert_eq!(
-            saved_lot_at_position(&lots, position, local).map(|(id, ..)| id),
-            Some(42)
-        );
-        let rounded = local.map(|v| f32::from_bits(v.to_bits() + 2));
-        assert_eq!(
-            saved_lot_at_position(&lots, position, rounded).map(|(id, ..)| id),
-            Some(42)
-        );
-        assert!(saved_lot_at_position(&lots, position, [3.0, 2.0]).is_none());
-        assert!(saved_lot_at_position(&lots, lot.frame.origin, [0.0, 0.0]).is_none());
+        let lot_at = |lots: &_, position| saved_lot_at_position(lots, position).map(|(id, ..)| id);
+        assert_eq!(lot_at(&lots, position), Ok(42));
+        assert_eq!(lot_at(&lots, lot.frame.origin), Err("lot_edge"));
+        assert_eq!(lot_at(&lots, [100.0, 0.0, 18.0]), Err("no_lot"));
         lots.insert(43, lot);
-        assert!(saved_lot_at_position(&lots, position, local).is_none());
+        assert_eq!(lot_at(&lots, position), Err("two_lots"));
+    }
+
+    /// The points are those of saved windows, curtains and wall lamps.
+    #[test]
+    fn a_saved_point_may_be_snapped_to_the_middle_of_a_tile() {
+        for (point, saved, expected) in [
+            // The last digits differ from one run to the next.
+            ([1.75, 0.25], [1.7500002, 0.25], true),
+            ([5.146_423, 19.853_577], [5.5, 19.5], true),
+            ([2.853_576_7, 17.853_577], [2.5, 17.5], true),
+            ([6.999_511, 6.292_359], [7.5, 6.5], true),
+            ([0.15, 0.85], [0.0, 0.5], true),
+            // Off the half tiles, or a tile away.
+            ([1.75, 0.25], [1.75, 0.3], false),
+            ([1.75, 0.25], [2.75, 0.5], false),
+        ] {
+            assert_eq!(
+                is_saved_point(point, saved),
+                expected,
+                "{point:?} {saved:?}"
+            );
+        }
     }
 }
 

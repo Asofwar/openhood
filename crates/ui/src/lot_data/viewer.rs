@@ -3761,6 +3761,53 @@ mod camera_tests {
         top
     }
 
+    /// Reads every lot of every installed world, as entering the lot does.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, reads OPENHOOD_USER_DIR too"]
+    fn every_lot_of_the_installed_worlds_is_read() -> Result<()> {
+        let mut pending = vec![PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        )];
+        if let Some(user) = std::env::var_os("OPENHOOD_USER_DIR") {
+            pending.push(PathBuf::from(user).join("InstalledWorlds"));
+        }
+        let mut worlds = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for file in std::fs::read_dir(dir)? {
+                let path = file?.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("world"))
+                {
+                    worlds.push(path);
+                }
+            }
+        }
+        worlds.sort();
+        let mut refused = 0;
+        for world in &worlds {
+            let package = oh_dbpf::Package::open(world)?;
+            let lots = package
+                .entries()
+                .iter()
+                .map(|entry| entry.tgi)
+                .filter(|key| key.type_id == oh_formats::types::LDES);
+            let (mut read, mut errors) = (0, BTreeMap::<String, Vec<Tgi>>::new());
+            for key in lots {
+                match installed::read_lot(world, key) {
+                    Ok(_) => read += 1,
+                    Err(error) => errors.entry(format!("{error:#}")).or_default().push(key),
+                }
+            }
+            println!("LOTS\t{}\t{read}\t{errors:?}", world.display());
+            refused += errors.len();
+        }
+        ensure!(!worlds.is_empty() && refused == 0, "{refused} refusals");
+        Ok(())
+    }
+
     /// Every wall edge of a save becomes a wall, and the walls under roofs and
     /// under the open sky are as high as in the original's distance models.
     #[test]

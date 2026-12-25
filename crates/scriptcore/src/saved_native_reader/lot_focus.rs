@@ -72,8 +72,12 @@ fn notify_routing(reader: &mut Reader, lot: u64) {
         return;
     };
     if !placement.terrain_footprints_ready(0) && excluded_from_terrain(lot) != Some(true) {
-        // Rebuilding missing category 22 polygons requires the material field.
-        // Do not claim routing is ready when that field has not been rebuilt.
+        // The route costs of the ground need the category 22 polygons. Their
+        // materials are known, but the polygons and costs are not built yet.
+        // Do not claim routing is ready without them.
+        if super::sacs::query_trace() {
+            eprintln!("FOCUS_FAIL lot={lot:016X} check=no_ground_contours");
+        }
         super::record_unimplemented_in(reader, "World_SetFocusLotImpl");
     }
 }

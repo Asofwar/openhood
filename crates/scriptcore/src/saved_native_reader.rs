@@ -659,7 +659,7 @@ pub(crate) struct SavedPlacedLocation {
 }
 
 impl SavedPlacedLocation {
-    fn outside(level: i32) -> Self {
+    pub(crate) fn outside(level: i32) -> Self {
         Self {
             lot: 0,
             level,
@@ -1252,6 +1252,13 @@ pub(crate) fn global_object_manager_id() -> u64 {
                 .map(|reader| reader.global_object_group)
         })
         .unwrap_or(0)
+}
+
+/// The refusals since the last call, by entry point.
+#[cfg(all(test, native_stubs))]
+pub(crate) fn take_refusals() -> BTreeMap<&'static str, usize> {
+    let mut readers = READERS.lock().unwrap();
+    std::mem::take(&mut readers.active.as_mut().unwrap().unimplemented)
 }
 
 pub(crate) fn record_unimplemented(entry_point: &'static str) {
