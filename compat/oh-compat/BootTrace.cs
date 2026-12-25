@@ -431,10 +431,20 @@ namespace OpenHood.Compat
             Console.Error.WriteLine("LIVE_CONTINUE the session keeps going past unsupported calls");
         }
 
+        private static void RequireSupportedCalls(uint nativeReaderHandle, string message)
+        {
+            if (CanPostLoad(nativeReaderHandle) == 1)
+                return;
+            if (!NewGameRequested())
+                throw new InvalidOperationException(message);
+            ContinueOrStop(message);
+        }
+
         private static bool LiveContinueRequested()
         {
             // A measurement or a check without a window stays strict even when the variable is left set.
-            return LiveWindowRequested() && !SavedProfileRequested() && LiveContinue() == 1;
+            // A new game has no window yet, and only a scouting test sets the variable for it.
+            return (LiveWindowRequested() || NewGameRequested()) && !SavedProfileRequested() && LiveContinue() == 1;
         }
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_live_continue", ExactSpelling = true)]
@@ -1211,8 +1221,7 @@ namespace OpenHood.Compat
                 }
                 else
                     FinishWorldFile();
-                if (CanPostLoad(nativeReaderHandle) != 1)
-                    throw new InvalidOperationException("OnObjectGroupsPostLoad requires unsupported native services.");
+                RequireSupportedCalls(nativeReaderHandle, "OnObjectGroupsPostLoad requires unsupported native services.");
                 CheckSavedLookupFailure(scope);
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
@@ -1544,8 +1553,7 @@ namespace OpenHood.Compat
             CheckSavedLookupFailure(scope);
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
-            if (CanPostLoad(nativeReaderHandle) != 1)
-                throw new InvalidOperationException("PendingAdds requested an unsupported native operation.");
+            RequireSupportedCalls(nativeReaderHandle, "PendingAdds requested an unsupported native operation.");
             ulong[] published = scope.Published.ToArray();
             if (SetSavedPublicationOrder(nativeReaderHandle, published, published.Length) != 1)
                 throw new InvalidOperationException("The saved native reader rejected the PendingAdds publication order.");

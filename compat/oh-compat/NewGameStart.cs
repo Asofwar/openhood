@@ -32,6 +32,12 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_unsupported_call_count", ExactSpelling = true)]
         private static extern long UnsupportedCalls(uint nativeReaderHandle);
 
+        private static bool NewGameRequested()
+        {
+            return string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE"))
+                && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_WORLD"));
+        }
+
         private static byte[] CheckNewGame(Assembly scriptCore)
         {
             EnableWorldObjects(scriptCore);

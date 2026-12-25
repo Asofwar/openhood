@@ -2730,6 +2730,43 @@ fn saved_placed_locations(
     (placed, refused)
 }
 
+/// Whether the routing of the world agrees with the saved level.
+fn fits_routing(routing: &SavedWorldRouting, world: &oh_dbpf::Package, saved: &SavedLevel) -> bool {
+    let &SavedLevel {
+        object,
+        lot,
+        point,
+        position,
+        level,
+    } = saved;
+    !routing.contradicts_placement_level(lot, object, level)
+        || saved_stair_level(routing, object, lot, point, level)
+        // The floors under the object decide against its shapes.
+        || floor_level_on_lot(world, lot, position) == Some(level)
+}
+
+/// Names each object without a place in a run that traces its queries.
+fn trace_unplaced(
+    unplaced: &[(u64, &'static str)],
+    world: &NativeObjects,
+    lot_footprints: &HashMap<u64, SavedLotFootprint>,
+) {
+    if crate::saved_native_reader::sacs::query_trace() {
+        for (guid, check) in unplaced {
+            let object = world.handle_for_guid(*guid).and_then(|h| world.get(h));
+            let Some(object) = object else { continue };
+            let own = lot_footprints.get(&object.group);
+            eprintln!(
+                "PLACE_FAIL entry=saved_location object={guid:016X} group={:016X} position={:?} on_group_lot={:?} location={:?} check={check}",
+                object.group,
+                object.world_position(),
+                own.zip(object.world_position()).map(|(lot, at)| (lot.local_position(at), lot.dimensions, lot.level_range)),
+                object.location,
+            );
+        }
+    }
+}
+
 fn saved_stair_level(
     routing: &SavedWorldRouting,
     object: u64,
@@ -3217,38 +3254,14 @@ pub(crate) fn stage_native_world(
             global_object_group,
             &lot_footprints,
             |saved| {
-                let &SavedLevel {
-                    object,
-                    lot,
-                    point,
-                    position,
-                    level,
-                } = saved;
-                routing.as_ref().is_some_and(|routing| {
-                    !routing.contradicts_placement_level(lot, object, level)
-                        || saved_stair_level(routing, object, lot, point, level)
-                        // The floors under the object decide against its shapes.
-                        || floor_level_on_lot(slot.active_world(), lot, position) == Some(level)
-                })
+                let routing = routing.as_ref();
+                routing.is_some_and(|routing| fits_routing(routing, slot.active_world(), saved))
             },
         )
     } else {
         (HashMap::new(), Vec::new())
     };
-    if crate::saved_native_reader::sacs::query_trace() {
-        for (guid, check) in &unplaced {
-            let object = world.handle_for_guid(*guid).and_then(|h| world.get(h));
-            let Some(object) = object else { continue };
-            let own = lot_footprints.get(&object.group);
-            eprintln!(
-                "PLACE_FAIL entry=saved_location object={guid:016X} group={:016X} position={:?} on_group_lot={:?} location={:?} check={check}",
-                object.group,
-                object.world_position(),
-                own.zip(object.world_position()).map(|(lot, at)| (lot.local_position(at), lot.dimensions, lot.level_range)),
-                object.location,
-            );
-        }
-    }
+    trace_unplaced(&unplaced, &world, &lot_footprints);
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))

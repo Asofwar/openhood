@@ -184,10 +184,7 @@ mod tests {
         apply_priority(0x5eed_0002, 2);
         assert_eq!(oh_saved_set_lot_detail_priority_sink(Some(sink)), 1);
         assert_eq!(oh_saved_set_lot_detail_priority_sink(None), 1);
-        assert_eq!(
-            *SEEN.lock().unwrap(),
-            [(0x5eed_0001, 0), (0x5eed_0002, 2)]
-        );
+        assert_eq!(*SEEN.lock().unwrap(), [(0x5eed_0001, 0), (0x5eed_0002, 2)]);
     }
 
     #[test]

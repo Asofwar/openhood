@@ -84,7 +84,13 @@ pub(crate) fn start(
     // No world lock is held across managed reentry.
     let status = save_stream_bridge::read_new_game(&stream, &reader, &to_create)?;
     let managed = (status == save_stream_bridge::WORLD_PREPARED).then(|| ManagedSaveLease(handle));
-    let verification = verify_managed_load(&reader, status);
+    let mut verification = verify_managed_load(&reader, status);
+    if status == save_stream_bridge::WORLD_PREPARED && save_stream_bridge::oh_live_continue() == 1 {
+        // A scouting run names every refusal, so the first one does not end it.
+        if let Err(error) = std::mem::replace(&mut verification, Ok(())) {
+            let _ = writeln!(io::stderr().lock(), "LIVE_CONTINUE {error:#}");
+        }
+    }
     let Some(managed) = managed else {
         verification?;
         bail!("the scripts of the world did not start");
@@ -192,15 +198,21 @@ pub(crate) fn stage(
 
     let routing = SavedWorldRouting::open_without(package, package, name, &placed.objects, removed)
         .context("read the world routing")?;
-    let locations = saved_placed_locations(
+    let (locations, unplaced) = saved_placed_locations(
         package,
         &world,
         placed.global_group,
         &described.footprints,
-        |object, lot, local, level| {
-            !routing.contradicts_placement_level(lot, object, level)
-                || saved_stair_level(&routing, object, lot, local, level)
-        },
+        |saved| fits_routing(&routing, package, saved),
+    );
+    trace_unplaced(&unplaced, &world, &described.footprints);
+    let mut checks = std::collections::BTreeMap::new();
+    for (_, check) in &unplaced {
+        *checks.entry(check).or_insert(0) += 1;
+    }
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tObjects of a new game without a place, by check {checks:?}"
     );
 
     let located = locations.len();
