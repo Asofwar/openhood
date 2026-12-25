@@ -2,7 +2,7 @@
 //! means the mounted lot's original palette should be read.
 
 use crate::model_frame::materials::SurfaceMaterialV1;
-use oh_dbpf::Tgi;
+use oh_dbpf::{Package, Tgi};
 use oh_formats::{catalog_wall, objd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -17,7 +17,9 @@ use crate::design::{
 };
 
 mod floor;
-pub(crate) use floor::apply_floor;
+mod paint;
+pub(crate) use floor::floor_paint;
+pub(crate) use paint::Paint;
 
 #[derive(Clone)]
 struct Finish {
@@ -448,32 +450,44 @@ pub(crate) fn paint(
     let Some(source) = geometry::locate(kind, point, flood, true) else {
         return false;
     };
-    let Some(material) = paint_material(kind, keys, xml) else {
+    let Some(finish) = paint_material(kind, keys, xml) else {
         return false;
     };
-    let Some(change) = commit(source, Some(keys[0]), material.material) else {
+    let Ok(Some(package)) = crate::save_resource_scope::active_package() else {
         return false;
     };
-    crate::user_tools::submit_finish(change);
+    let targets = source.targets.iter();
+    let paint = Paint {
+        lot: source.target.lot,
+        finishes: targets.map(|&target| (target, finish.clone())).collect(),
+    };
+    let Some(paid) = crate::user_tools::funds::charge(point, |cost| paint.price(&package, cost))
+    else {
+        return false;
+    };
+    let Some(change) = commit(source, Some(keys[0]), finish.material) else {
+        return false;
+    };
+    crate::user_tools::submit_finish(change, paid);
     true
 }
 
 type BlueprintFace = (u32, [f32; 3], [Tgi; 3], Option<Vec<u16>>);
 
-/// The caller has already mounted the blueprint geometry. Stage the full set
-/// before publishing any face. A duplicate face keeps the last paint but its
-/// original value appears only once in the blueprint's undo command.
-pub(crate) fn apply_blueprint(faces: Vec<BlueprintFace>) -> Option<FinishChange> {
+/// Prepare the faces of a blueprint on the walls of `package`, which can wait
+/// to be mounted. A duplicate face keeps the last paint but its original value
+/// appears only once in the blueprint's undo command.
+pub(crate) fn blueprint_paint(
+    package: &Package,
+    lot: u64,
+    faces: Vec<BlueprintFace>,
+) -> Option<Paint> {
     let mut materials = BTreeMap::new();
     let mut painted = Map::new();
-    let mut owner = None;
     for (kind, point, keys, xml) in faces {
-        let source = geometry::locate(kind, point, false, true)?;
+        let source = geometry::locate_in(package, lot, kind, point, false, true)?;
         if matches!(kind, 4 | 5 | 6 | 9) && source.product != keys[0] {
             // The structure must already own the requested catalog model.
-            return None;
-        }
-        if *owner.get_or_insert(source.target.lot) != source.target.lot {
             return None;
         }
         let material = match materials.entry((kind, keys, xml)) {
@@ -492,29 +506,9 @@ pub(crate) fn apply_blueprint(faces: Vec<BlueprintFace>) -> Option<FinishChange>
             }
         }
     }
-    install(owner?, painted)
-}
-
-fn install(lot: u64, painted: Map) -> Option<FinishChange> {
-    if painted.is_empty() {
-        return None;
-    }
-    let mut map = surfaces();
-    let edits = painted
-        .into_iter()
-        .map(|(target, after)| {
-            let before = map.insert(target, after.clone());
-            (target, Edit { before, after })
-        })
-        .collect();
-    changed();
-    drop(map);
-    native::lot_state::mark_worth_dirty(lot);
-    crate::save_resource_scope::mark_lot(lot);
-    Some(FinishChange {
+    Some(Paint {
         lot,
-        kind: 0,
-        edits,
+        finishes: painted,
     })
 }
 

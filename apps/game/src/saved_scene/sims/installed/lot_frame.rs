@@ -12,12 +12,43 @@ use oh_ui::lot_data::{
 use super::*;
 use crate::saved_scene::{finish_gpu_work, SavedSceneRenderer, ASSET_BUDGET};
 
-struct Entry {
-    sim: Saved,
-    outfit_bytes: Vec<u8>,
-    world: [[f32; 3]; 4],
-    character: GameCharacter,
-    scene: CharacterScene,
+pub(super) struct Entry {
+    pub sim: Saved,
+    pub outfit_bytes: Vec<u8>,
+    pub world: [[f32; 3]; 4],
+    pub character: GameCharacter,
+    pub scene: CharacterScene,
+}
+
+impl Entry {
+    pub(super) fn assemble(
+        server: &AssetServer,
+        sim: Saved,
+        outfit_bytes: &[u8],
+        world: [[f32; 3]; 4],
+    ) -> Result<Self> {
+        let outfit = sim_presets::parse_simo(outfit_bytes)?;
+        let character = game_character::from_outfit(server.vfs(), sim.outfit, outfit)?;
+        let request = character_assembly::request_installed(server, &character.spec)?;
+        let start = Instant::now();
+        let scene = loop {
+            if let Some(scene) = request.scene() {
+                break scene;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "assembly timeout"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        Ok(Self {
+            sim,
+            outfit_bytes: outfit_bytes.to_vec(),
+            world,
+            character,
+            scene,
+        })
+    }
 }
 
 struct Snapshot {
@@ -97,27 +128,8 @@ fn snapshot(package: &Package, server: AssetServer, lot: &OpenLot, id: u64) -> R
             basis.z_axis.truncate().to_array(),
             transform.position,
         ];
-        let outfit = sim_presets::parse_simo(&outfits[&sim.outfit])?;
-        let character = game_character::from_outfit(server.vfs(), sim.outfit, outfit)?;
-        let request = character_assembly::request_installed(&server, &character.spec)?;
-        let start = Instant::now();
-        let scene = loop {
-            if let Some(scene) = request.scene() {
-                break scene;
-            }
-            ensure!(
-                start.elapsed() < Duration::from_secs(30),
-                "assembly timeout"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        actors.push(Entry {
-            outfit_bytes: outfits[&sim.outfit].clone(),
-            sim,
-            world,
-            character,
-            scene,
-        });
+        let bytes = &outfits[&sim.outfit];
+        actors.push(Entry::assemble(&server, sim, bytes, world)?);
     }
     Ok(Snapshot {
         lot: id,

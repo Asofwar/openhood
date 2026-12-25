@@ -2517,16 +2517,8 @@ mod tests {
         world.restore_appearance(6, Appearance::from_catalog(true, false));
         assert!(world.set_ghost_state(5, 23, 0x2010));
         assert!(!world.set_ghost_state(6, 23, 0x2010));
-        let entity = world
-            .entity_for_handle(world.handle_for_guid(5).unwrap())
-            .unwrap();
-        let visual = world
-            .world
-            .get::<Appearance>(entity)
-            .unwrap()
-            .visual
-            .unwrap();
-        assert_eq!(visual.ghost, [23, 0x2010]);
+        assert_eq!(world.ghost_state(5), Some([23, 0x2010]));
+        assert_eq!(world.ghost_state(6), None);
         Ok(())
     }
 

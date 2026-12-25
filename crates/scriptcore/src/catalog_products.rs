@@ -468,8 +468,12 @@ fn shown_price(key: Tgi, object: &objd::Object) -> f32 {
     charged_price(object.price, build, object.function_categories, scales)
 }
 
+/// What the tools charge for an object or for one unit of a building product.
 pub(crate) fn object_price(key: Tgi) -> Option<f32> {
-    let product = resolve(key).ok().flatten()?;
+    let product = match key.type_id {
+        types::OBJD | types::OBJK => resolve(key).ok().flatten()?,
+        _ => lists::building_product(key)?,
+    };
     Some(shown_price(product.key, &product.object))
 }
 

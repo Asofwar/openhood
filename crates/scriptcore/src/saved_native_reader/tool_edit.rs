@@ -39,7 +39,10 @@ pub(super) use history::{
 pub(crate) use parcel::parcel;
 #[cfg(test)]
 pub(super) use structure::{build_parts, wall_in, Part};
-pub(crate) use structure::{settle_busy_owners, submit_roof};
+pub(crate) use structure::{
+    price::{RETURNED, SECTOR},
+    settle_busy_owners, submit_roof,
+};
 
 pub(crate) fn play_mode() -> Option<user_tools::PlayMode> {
     Some(READERS.lock().ok()?.active.as_ref()?.play_mode)

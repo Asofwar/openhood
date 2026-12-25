@@ -13,16 +13,18 @@ use glam::{Mat4, Vec3};
 use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
-    preview::{wgpu, GpuMesh, PreviewRenderer, Skinning, SkinningPipeline},
+    preview::{wgpu, GhostFrame, GpuMesh, PreviewRenderer, Skinning, SkinningPipeline},
 };
 use oh_scriptcore::sim_frame::{
     self as abi, JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4,
-    SimActorV5, SimSampleV1, VisitSimFrameV2, VisitSimFrameV3, VisitSimFrameV4, VisitSimFrameV5,
+    SimActorV5, SimActorV6, SimSampleV1, VisitSimFrameV2, VisitSimFrameV3, VisitSimFrameV4,
+    VisitSimFrameV5, VisitSimFrameV6,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_vfs::Vfs;
 use oh_world::{lot::CharacterFrame, native_objects::appearance::TRANSPARENT};
 
+mod ghosts;
 mod materials;
 mod model;
 mod mosaic;
@@ -49,12 +51,16 @@ pub(super) enum Source {
     V3(VisitSimFrameV3),
     V4(VisitSimFrameV4),
     V5(VisitSimFrameV5),
+    V6(VisitSimFrameV6),
 }
 
 pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     // SAFETY: Each symbol has its own versioned ABI shared with ScriptCore.
     // The binding keeps the DLL loaded until the renderer's worker exits.
     unsafe {
+        if let Ok(visitor) = library.get::<VisitSimFrameV6>(abi::SYMBOL_V6) {
+            return Ok(Source::V6(*visitor));
+        }
         if let Ok(visitor) = library.get::<VisitSimFrameV5>(abi::SYMBOL_V5) {
             return Ok(Source::V5(*visitor));
         }
@@ -86,7 +92,7 @@ struct Input {
     guid: u64,
     pose: PoseSignature,
     model: Option<model::Model>,
-    opacity: f32,
+    look: ghosts::Look,
 }
 
 /// Marks an error of a Sim's model, which the next frame would meet again.
@@ -120,7 +126,7 @@ extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
 }
 
 fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimSceneV2>) {
-    receive_frame(context, actor, head, None, None, 1.);
+    receive_frame(context, actor, head, None, None, ghosts::Look::living(1.));
 }
 
 extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
@@ -128,7 +134,14 @@ extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_frame(context, &frame.base, None, Some(&frame.rotations), None, 1.);
+    receive_frame(
+        context,
+        &frame.base,
+        None,
+        Some(&frame.rotations),
+        None,
+        ghosts::Look::living(1.),
+    );
 }
 
 extern "system" fn accept_complete(context: *mut c_void, frame: *const SimActorV4) {
@@ -136,7 +149,7 @@ extern "system" fn accept_complete(context: *mut c_void, frame: *const SimActorV
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_complete(context, frame, 1.);
+    receive_complete(context, frame, ghosts::Look::living(1.));
 }
 
 extern "system" fn accept_faded(context: *mut c_void, frame: *const SimActorV5) {
@@ -144,17 +157,30 @@ extern "system" fn accept_faded(context: *mut c_void, frame: *const SimActorV5) 
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_complete(context, &frame.base, frame.opacity);
+    receive_complete(context, &frame.base, ghosts::Look::living(frame.opacity));
 }
 
-fn receive_complete(context: *mut c_void, frame: &SimActorV4, opacity: f32) {
+extern "system" fn accept_ghostly(context: *mut c_void, frame: *const SimActorV6) {
+    // SAFETY: V6 lends the V5 prefix and the ghost look until we return.
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return accept(context, std::ptr::null());
+    };
+    let look = ghosts::Look {
+        opacity: frame.base.opacity,
+        ghost: frame.ghost,
+        shader_seconds: frame.shader_seconds,
+    };
+    receive_complete(context, &frame.base.base, look);
+}
+
+fn receive_complete(context: *mut c_void, frame: &SimActorV4, look: ghosts::Look) {
     receive_frame(
         context,
         &frame.base.base,
         None,
         Some(&frame.base.rotations),
         Some(&frame.translations),
-        opacity,
+        look,
     );
 }
 
@@ -164,7 +190,7 @@ fn receive_frame(
     head: Option<*const abi::UiSimSceneV2>,
     rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
     translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
-    opacity: f32,
+    look: ghosts::Look,
 ) {
     // SAFETY: read_frame lends this context exclusively to one callback at a time.
     let state = unsafe { &mut *context.cast::<Collector<'_>>() };
@@ -188,7 +214,7 @@ fn receive_frame(
                 state.heads.push((actor.handle, *scene));
             }
         }
-        unsafe { state.push(actor, rotations, translations, opacity) }
+        unsafe { state.push(actor, rotations, translations, look) }
             .with_context(|| format!("Sim {:016X}", actor.guid))
     }));
     state.error = result
@@ -202,13 +228,14 @@ impl Collector<'_> {
         actor: &SimActorV2,
         rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
         translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
-        opacity: f32,
+        look: ghosts::Look,
     ) -> Result<()> {
         ensure!(actor.guid != 0 && actor.handle != 0, "invalid Sim identity");
-        ensure!(opacity.is_finite(), "invalid Sim opacity");
+        ensure!(look.opacity.is_finite(), "invalid Sim opacity");
+        ensure!(look.shader_seconds.is_finite(), "invalid Sim clock");
         self.stats.placed += 1;
         // Nobody waits for the model of a Sim that is not drawn.
-        self.stats.detail_pending |= opacity >= TRANSPARENT
+        self.stats.detail_pending |= look.opacity >= TRANSPARENT
             && abi::model_node(actor.status).blocks_lot()
             && (self.has_root)(actor.level);
         match actor.status {
@@ -251,7 +278,7 @@ impl Collector<'_> {
                             translations,
                         },
                         model,
-                        opacity,
+                        look,
                     },
                 );
                 ensure!(prev.is_none(), "duplicate Sim handle");
@@ -284,6 +311,7 @@ fn read_frame(
         Source::V3(visit) => visit(lot, Some(need_model), Some(accept_live), context),
         Source::V4(visit) => visit(lot, Some(need_model), Some(accept_complete), context),
         Source::V5(visit) => visit(lot, Some(need_model), Some(accept_faded), context),
+        Source::V6(visit) => visit(lot, Some(need_model), Some(accept_ghostly), context),
     };
     if let Some(error) = collector.error {
         return Err(error);
@@ -315,6 +343,7 @@ pub(super) struct Scene {
     private: private::Cache,
     pub(super) particle_anchors: ParticleAnchors,
     pipelines: Option<Pipelines>,
+    ghosts: ghosts::Palettes,
     current: Stats,
     reported: Option<Stats>,
     tick: u64,
@@ -376,6 +405,8 @@ impl Pipelines {
             outfit: model.appearance.character.outfit_key,
             center: Vec3::from_array(model.mesh.center),
             rig: model.rig,
+            shaders: model.shaders,
+            ghost: [0; 2],
             skin,
             last: None,
             shown: false,
@@ -390,6 +421,10 @@ struct Actor {
     outfit: Tgi,
     center: Vec3,
     rig: pose::Rig,
+    /// One for each part of the mesh.
+    shaders: Vec<u32>,
+    /// The ghost look the mesh has now.
+    ghost: [u32; 2],
     skin: Skinning,
     last: Option<PoseSignature>,
     /// Its opacity leaves something of the model to draw.
@@ -546,7 +581,11 @@ impl Scene {
                 .actors
                 .get_mut(&id)
                 .context("saved Sim model was not supplied")?;
-            let opacity = input.opacity;
+            let ghosts::Look {
+                opacity,
+                ghost,
+                shader_seconds,
+            } = input.look;
             actor.shown = opacity >= TRANSPARENT;
             let shown = actor.shown;
             let signature = input.pose;
@@ -592,9 +631,21 @@ impl Scene {
                 .map(|get| get(guid))
                 .filter(|height| height.is_finite())
                 .map(|height| height - world_y + placement.w_axis.y);
+            if actor.ghost != ghost {
+                actor.ghost = ghost;
+                let palette = self.ghosts.get(ghost[0], lot.asset_vfs(), gpu, preview);
+                let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
+                actor.dress(gpu.0, mesh, palette);
+            }
             let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
             mesh.set_character_light(gpu.0, gpu.1, light, waterline)?;
             mesh.set_opacity(opacity, placement.w_axis.truncate().to_array());
+            mesh.set_ghost_frame(GhostFrame {
+                across: (placement.x_axis + placement.z_axis).truncate().to_array(),
+                up: placement.y_axis.truncate().to_array(),
+                game_seconds: shader_seconds,
+                real_seconds: ghosts::real_seconds(),
+            });
             lot.set_actor_pick_owner(id, guid, world_level);
             lot.set_actor_visible(id, shown);
         }

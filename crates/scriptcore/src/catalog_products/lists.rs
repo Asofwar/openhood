@@ -443,9 +443,22 @@ pub(crate) fn wall_product(kind: u32) -> Option<Tgi> {
         .map(|p| p.key)
 }
 
+/// The wall that the tools and the room plans take when nobody names one. The
+/// catalog has a free test wall of the same kind.
+fn standard_wall() -> Option<Tgi> {
+    let named = Tgi {
+        type_id: oh_formats::catalog_wall::TYPE,
+        group: 0,
+        instance: oh_formats::catalog_wall::NORMAL,
+    };
+    building_product(named)
+        .map(|row| row.key)
+        .or_else(|| wall_product(1))
+}
+
 pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
     let item = match id {
-        0 => return wall_product(1),
+        0 => return standard_wall(),
         1 | 2 => surfaces()?
             .iter()
             .find(|p| p.object.finish.as_ref().is_some_and(|f| f.kind == 3 - id))?,
@@ -460,6 +473,25 @@ pub(crate) fn tool_default(id: u32) -> Option<Tgi> {
         }
     };
     Some(item.key)
+}
+
+/// A wall, a covering or another part of a building under exactly this key.
+pub(super) fn building_product(key: Tgi) -> Option<Product> {
+    let rows = if key.type_id == oh_formats::catalog_wall::FINISH_TYPE {
+        surfaces()?
+    } else {
+        structural((0..32).find(|&category| family(category) == Some(key.type_id))?)?
+    };
+    rows.binary_search_by_key(&key_order(key), |row| key_order(row.key))
+        .ok()
+        .map(|index| rows[index].clone())
+}
+
+/// The foundation that a deck sector names by the low half of its instance.
+pub(crate) fn deck_product(ordinal: i32) -> Option<Tgi> {
+    let mut rows = structural(3)?.iter();
+    rows.find(|row| row.key.instance as i32 == ordinal)
+        .map(|row| row.key)
 }
 
 pub(crate) fn foundation_product(kind: u32) -> Option<Tgi> {

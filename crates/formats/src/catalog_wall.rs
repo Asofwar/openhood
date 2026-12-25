@@ -9,6 +9,8 @@ pub const TYPE: u32 = 0x9151_E6BC;
 
 /// Instance of the `Pool` wall, the FNV-1 64 hash of `pool`.
 pub const POOL: u64 = 0xACCB_E77E_B1D1_8D97;
+/// Instance of the `Normal` wall, which is built unless another one is named.
+pub const NORMAL: u64 = 0xB76D_4997_A19D_6098;
 /// Instance of the `Fountain` wall.
 pub const FOUNTAIN: u64 = 0xE2E6_DC49_C73E_D2D5;
 /// Instance of the `Deck` wall.

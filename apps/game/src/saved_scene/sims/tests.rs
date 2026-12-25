@@ -435,7 +435,7 @@ fn v5_keeps_the_place_of_a_transparent_sim_and_does_not_wait_for_its_model() -> 
     };
     for (frame, opacity) in [(1, 0.5), (2, 0.)] {
         let (inputs, stats) = read(frame)?;
-        assert_eq!(inputs[&4].opacity, opacity);
+        assert_eq!(inputs[&4].look, ghosts::Look::living(opacity));
         assert_eq!(inputs[&4].pose.world[3], [3., 4., 5.]);
         assert_eq!(stats.placed, 1);
     }
@@ -443,5 +443,52 @@ fn v5_keeps_the_place_of_a_transparent_sim_and_does_not_wait_for_its_model() -> 
     assert!(inputs.is_empty());
     assert_eq!((stats.building, stats.detail_pending), (1, false));
     assert!(read(4).is_err());
+    Ok(())
+}
+
+extern "system" fn ghost_source(
+    frame: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<abi::SimSinkV6>,
+    ctx: *mut c_void,
+) -> i32 {
+    let (Some(need), Some(sink)) = (need, sink) else {
+        return -1;
+    };
+    let actor = SimActorV6 {
+        base: SimActorV5 {
+            base: SimActorV4 {
+                base: SimActorV3 {
+                    base: held_actor(&[]),
+                    rotations: [].as_slice().into(),
+                },
+                translations: [].as_slice().into(),
+            },
+            opacity: 0.5,
+        },
+        ghost: [5, 0x2010],
+        shader_seconds: if frame == 1 { 7.5 } else { f32::NAN },
+    };
+    need(ctx, 12, 4);
+    sink(ctx, &actor);
+    1
+}
+
+#[test]
+fn v6_brings_the_ghost_look_and_its_clock() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let vfs = Vfs::with_cache(Vec::new(), &scratch.path().join("index"))?;
+    let read = |frame| {
+        let source = Source::V6(ghost_source);
+        read_frame(source, frame, &vfs, &|_, _| true, &|_| true)
+    };
+    let (inputs, _) = read(1)?;
+    let expected = ghosts::Look {
+        opacity: 0.5,
+        ghost: [5, 0x2010],
+        shader_seconds: 7.5,
+    };
+    assert_eq!(inputs[&4].look, expected);
+    assert!(read(2).is_err());
     Ok(())
 }

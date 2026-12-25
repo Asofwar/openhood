@@ -18,6 +18,8 @@ pub(crate) struct Node {
     pub translations: Arc<[JointTranslationV1]>,
     pub state: State,
     pub opacity: f32,
+    /// The ghost type, then the age, gender and species.
+    pub ghost: [u32; 2],
 }
 
 impl Node {
@@ -31,6 +33,8 @@ pub(crate) enum Sink {
     V3(SimSinkV3),
     V4(SimSinkV4),
     V5(SimSinkV5),
+    /// With the shader clock of the frame.
+    V6(SimSinkV6, f32),
 }
 
 pub(crate) fn visit_nodes<'a>(
@@ -40,7 +44,7 @@ pub(crate) fn visit_nodes<'a>(
     sink: Sink,
     context: *mut c_void,
 ) -> Result<i32> {
-    let transparent = matches!(sink, Sink::V5(_));
+    let transparent = matches!(sink, Sink::V5(_) | Sink::V6(..));
     publish(
         nodes
             .iter()
@@ -63,6 +67,14 @@ pub(crate) fn visit_nodes<'a>(
                 Sink::V3(sink) => sink(context, &frame.base.base),
                 Sink::V4(sink) => sink(context, &frame.base),
                 Sink::V5(sink) => sink(context, &frame),
+                Sink::V6(sink, shader_seconds) => {
+                    let frame = SimActorV6 {
+                        base: frame,
+                        ghost: node.ghost,
+                        shader_seconds,
+                    };
+                    sink(context, &frame);
+                }
             }
             Ok(())
         },
@@ -291,6 +303,20 @@ pub extern "system" fn oh_saved_visit_sim_pose_v5(
     context: *mut c_void,
 ) -> i32 {
     visit_lot(lot, need, sink.map(Sink::V5), context)
+}
+
+/// V5 with the ghost look of every Sim.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_sim_pose_v6(
+    lot: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<SimSinkV6>,
+    context: *mut c_void,
+) -> i32 {
+    let clock = crate::game_time::shader_seconds();
+    visit_lot(lot, need, sink.map(|sink| Sink::V6(sink, clock)), context)
 }
 
 /// # Safety

@@ -1,6 +1,7 @@
 //! An off-camera subject must use the already dispatched GPU pose.
 use super::*;
 use crate::saved_scene::SavedSceneRenderer;
+use oh_formats::audio_tuning::name_hash;
 use oh_render::preview::{prepare_mesh, Influence};
 use oh_ui::lot_data::{demo, structures::BuildingView, viewer::open_courtyard};
 
@@ -44,6 +45,8 @@ fn actor(guid: u64, skin: Skinning) -> Result<Actor> {
             )?,
             adjustments: Vec::new(),
         },
+        shaders: vec![name_hash("SimSkin")],
+        ghost: [0; 2],
         skin,
         last: None,
         shown: true,
