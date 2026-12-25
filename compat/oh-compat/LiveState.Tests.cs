@@ -227,8 +227,7 @@ public static class LiveStateTests
                     SimClock.Counter -= 10;
             };
         };
-        foreach (var editor in new[] { InWorldState.SubState.BuildMode, InWorldState.SubState.BuyMode,
-            InWorldState.SubState.BlueprintMode })
+        foreach (var editor in Editors)
         {
             enter(InWorldState.SubState.None, editor);
             Require(BootTrace.AdvanceSavedFrame(-1) == ticks && BootTrace.LiveSessionEnded() == 0,
@@ -249,8 +248,7 @@ public static class LiveStateTests
 
         foreach (InWorldState.SubState sub in Enum.GetValues(typeof(InWorldState.SubState)))
         {
-            if (sub == InWorldState.SubState.LiveMode || sub == InWorldState.SubState.BuildMode
-                || sub == InWorldState.SubState.BuyMode || sub == InWorldState.SubState.BlueprintMode)
+            if (sub == InWorldState.SubState.LiveMode || Array.IndexOf(Editors, sub) >= 0)
                 continue;
             foreach (bool between in new[] { false, true })
             {
@@ -275,22 +273,36 @@ public static class LiveStateTests
         Finish();
 
         // The frame driver runs its step in an editor mode. A measurement does not.
-        object driver = RegisterDriver(false);
-        Prepare();
-        GameStates.Sub = InWorldState.SubState.BuildMode;
-        SetSchedule(driver, () => { throw new InvalidOperationException("the scheduler ran"); });
-        Require(Failure(() => BootTrace.AdvanceSavedFrame(-1)).Contains("the scheduler ran")
-            && BootTrace.LiveSessionEnded() == 0, "a live session schedules the editor mode");
-        Finish();
-        driver = RegisterDriver(true);
-        Prepare();
-        GameStates.Sub = InWorldState.SubState.BuildMode;
-        SetSchedule(driver, () => { throw new InvalidOperationException("the scheduler ran"); });
-        string error = Failure(() => BootTrace.AdvanceSavedFrame(-1));
-        Require(error.Contains("left the original live state") && error.Contains("InWorld/BuildMode"),
-            "a measurement names the editor mode: " + error);
-        Finish();
+        foreach (var editor in Editors)
+        {
+            object driver = RegisterDriver(false);
+            Prepare();
+            GameStates.Sub = editor;
+            SetSchedule(driver, () => { throw new InvalidOperationException("the scheduler ran"); });
+            Require(Failure(() => BootTrace.AdvanceSavedFrame(-1)).Contains("the scheduler ran")
+                && BootTrace.LiveSessionEnded() == 0, "a live session schedules " + editor);
+            Finish();
+            driver = RegisterDriver(true);
+            Prepare();
+            GameStates.Sub = editor;
+            SetSchedule(driver, () => { throw new InvalidOperationException("the scheduler ran"); });
+            string error = Failure(() => BootTrace.AdvanceSavedFrame(-1));
+            Require(error.Contains("left the original live state") && error.Contains("InWorld/" + editor),
+                "a measurement names the editor mode: " + error);
+            Finish();
+        }
     }
+
+    // From live mode or the town into each form of Create a Sim, and back.
+    private static readonly InWorldState.SubState[] Editors =
+    {
+        InWorldState.SubState.BuildMode, InWorldState.SubState.BuyMode, InWorldState.SubState.BlueprintMode,
+        InWorldState.SubState.EditTown, InWorldState.SubState.CASFullMode, InWorldState.SubState.CASDresserMode,
+        InWorldState.SubState.CASMirrorMode, InWorldState.SubState.CASTattooMode, InWorldState.SubState.CASStylistMode,
+        InWorldState.SubState.CASTackMode, InWorldState.SubState.CASCollarMode, InWorldState.SubState.CASSurgeryFaceMode,
+        InWorldState.SubState.CASSurgeryBodyMode, InWorldState.SubState.CASMermaidMode, InWorldState.SubState.CABotMode,
+        InWorldState.SubState.CABEditMode
+    };
 
     private static void VerifyStandingPause()
     {
