@@ -1224,6 +1224,9 @@ impl Drop for SavedNativeReader {
             INITIALIZING_READER.store(0, Ordering::Release);
             #[cfg(native_stubs)]
             crate::scene_picture::reset();
+            // Before another world can mount and set priorities of its own.
+            #[cfg(native_stubs)]
+            crate::saved_lot_detail::forget_world();
             let removed = readers.active.take();
             drop(readers);
             #[cfg(native_stubs)]
