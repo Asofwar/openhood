@@ -95,7 +95,7 @@ impl Grown {
         let portions = parts.into_iter().filter_map(|(level, ranges, bark)| {
             let (level, fade) = level.filter(|&(_, fade)| fade < 1.)?;
             let indices = ranges.get(level)?.clone();
-            (!indices.is_empty()).then(|| Portion {
+            (!indices.is_empty()).then_some(Portion {
                 indices,
                 bark,
                 threshold: (CUTOUT + (255. - CUTOUT) * fade) / 255.,
