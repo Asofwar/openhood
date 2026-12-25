@@ -98,6 +98,35 @@ pub(crate) struct Skip {
     /// Set for a subject that cuts the floor: the stacking areas of rugs
     /// are not left out.
     pub(crate) but_rugs: bool,
+    /// The tested object, for areas that leave out their like.
+    pub(crate) subject: Option<Stance>,
+}
+
+/// Catalog flag words of a tested object, its position on the lot and its
+/// angle there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stance {
+    pub(crate) flag_words: [u32; 2],
+    pub(crate) at: Point,
+    pub(crate) angle: f32,
+}
+
+/// Whether two poses on a lot are one: positions within 2^-16 m and the same
+/// angle to the bit. `None` for angles that differ by no more than the
+/// rounding of their sources.
+#[cfg(native_stubs)]
+fn one_pose(at: Point, angle: f32, other: Point, other_angle: f32) -> Option<bool> {
+    const NEAR: f32 = 1. / 65536.;
+    const ROUNDING: f32 = 1e-4;
+    if (0..2).any(|i| (at[i] - other[i]).abs() > NEAR) {
+        return Some(false);
+    }
+    if angle == other_angle {
+        return Some(true);
+    }
+    let turn = std::f32::consts::TAU;
+    let apart = (angle - other_angle).rem_euclid(turn);
+    (apart.min(turn - apart) > ROUNDING).then_some(false)
 }
 
 /// Whether other objects are stacked on this one, as on a rug: build
@@ -1111,8 +1140,8 @@ impl SavedSearchWorld<'_> {
     #[cfg(native_stubs)]
     /// Owners of this lot's registered areas selected by `other` on `level`
     /// that overlap `polygon`, in placement order. Areas that exempt
-    /// themselves from intersections, stacking areas, the two catalog
-    /// exemptions and what `skip` names are left out.
+    /// themselves from intersections, those stacked on their like, the two
+    /// catalog exemptions and what `skip` names are left out.
     pub(crate) fn area_placement_hits(
         &self,
         lot: u64,
@@ -1124,7 +1153,10 @@ impl SavedSearchWorld<'_> {
     ) -> Result<Vec<u64>, Unsupported> {
         self.intersections(lot, polygon, level, false, other, |object, area| {
             let mask = area.intersection;
-            if ignore(object.owner) || mask & 0x80 != 0 || self.skipped(object, area, skip)? {
+            if ignore(object.owner) || self.skipped(object, area, skip)? {
+                return Ok(None);
+            }
+            if mask & 0x80 != 0 && self.stacked(object.owner, skip.subject)? {
                 return Ok(None);
             }
             if mask & 4 != 0
@@ -1143,6 +1175,38 @@ impl SavedSearchWorld<'_> {
                 }
             }
             Ok(Some(object.owner))
+        })
+    }
+
+    /// Whether a placed object and the tested one are of a kind that stacks,
+    /// told by the flag words and build category 17, and stand in one pose.
+    #[cfg(native_stubs)]
+    fn stacked(&self, other: u64, subject: Option<Stance>) -> Result<bool, Unsupported> {
+        let (Some(subject), Some(catalog)) = (subject, self.catalog(other)?) else {
+            return Ok(false);
+        };
+        if subject.flag_words != [catalog.object_flags, catalog.secondary_flags]
+            || categories(&catalog) & 0x2_0000 == 0
+        {
+            return Ok(false);
+        }
+        let state = self.objects.handle_for_guid(other);
+        let state = state.and_then(|handle| self.objects.get(handle));
+        let state = state.ok_or(Unsupported)?;
+        let location = state.location.ok_or(Unsupported)?;
+        let reader = self.reader.ok_or(Unsupported)?;
+        let kept = crate::saved_native_reader::footprints::pair::state(reader, other)?;
+        let kept = kept.as_deref().and_then(|footprint| footprint.angle);
+        let (angle, _) = self.area_frame(state, location, kept)?;
+        let place = [location.x, location.z];
+        one_pose(subject.at, subject.angle, place, angle).ok_or_else(|| {
+            crate::saved_native_reader::placement::trace("stacked_pose", || {
+                format!(
+                    "object={other:016X} angle={angle} subject={}",
+                    subject.angle
+                )
+            });
+            Unsupported
         })
     }
 

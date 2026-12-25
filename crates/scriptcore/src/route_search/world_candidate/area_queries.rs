@@ -34,13 +34,18 @@ impl SavedSearchWorld<'_> {
     }
 
     /// The first wall or fence of `level` that crosses `polygon` or ends
-    /// inside it. A crossed segment of another kind does not count.
+    /// inside it. A crossed segment of another kind does not count, nor does
+    /// what the area `exempts`: walls, and fences.
     pub(crate) fn area_wall(
         &self,
         lot: u64,
         polygon: &[Point],
         level: i32,
+        exempts: [bool; 2],
     ) -> Result<Crossing, Unsupported> {
+        if exempts == [true; 2] {
+            return Ok(Crossing::Clear);
+        }
         let walls = self.lot_walls(lot)?;
         let limits = bounds(polygon).ok_or(Unsupported)?;
         let mut crossed = Vec::new();
@@ -63,7 +68,7 @@ impl SavedSearchWorld<'_> {
                 // Its order is not known, so the codes have to agree.
                 Some(Segment {
                     solid: Some(code), ..
-                }) => {
+                }) if !exempts[usize::from(code != WALL_CODE)] => {
                     let (_, known) = blocked.get_or_insert((edge, Some(code)));
                     *known = known.filter(|&known| known == code);
                 }
@@ -76,6 +81,48 @@ impl SavedSearchWorld<'_> {
             (Some((edge, _)), Some(_)) => Crossing::Blocked(edge, None),
             (None, Some(edge)) => Crossing::Unread(edge),
             (None, None) => Crossing::Clear,
+        })
+    }
+
+    /// A wall or fence of `level` between two points, for an object that a
+    /// slot of another one holds. The original asks for the kind of the first
+    /// segment it meets alone. Its order is not known, so segments of which
+    /// only some count leave the answer open.
+    #[cfg(native_stubs)]
+    pub(crate) fn line_wall(
+        &self,
+        lot: u64,
+        line: [Point; 2],
+        level: i32,
+    ) -> Result<Crossing, Unsupported> {
+        let walls = self.lot_walls(lot)?;
+        let mut met = Vec::new();
+        for edge in &walls.graph.edges {
+            let [a, b] = edge.vertices.map(|v| walls.graph.vertices.get(&v));
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(Unsupported);
+            };
+            let wall = [a.position, b.position];
+            if a.floor == level && crate::save_handles::segment_crosses_wall(line, wall) {
+                let segment = walls.segment(self.package, lot, edge.id);
+                met.push((edge.id, segment.map(|segment| segment.solid)));
+            }
+        }
+        let Some(&(first, _)) = met.first() else {
+            return Ok(Crossing::Clear);
+        };
+        if met.iter().all(|(_, solid)| *solid == Some(None)) {
+            return Ok(Crossing::Clear);
+        }
+        // A low fence has the code of any other fence here.
+        let code = |solid: Option<Option<u64>>| solid.flatten().map(|code| code.min(0x47));
+        let codes: Option<Vec<_>> = met.iter().map(|&(_, solid)| code(solid)).collect();
+        Ok(match codes {
+            Some(codes) => {
+                let same = codes.iter().all(|&code| code == codes[0]);
+                Crossing::Blocked(first, same.then_some(codes[0]))
+            }
+            None => Crossing::Unread(first),
         })
     }
 
@@ -105,7 +152,7 @@ impl SavedSearchWorld<'_> {
                 // Other kinds than the two solid ones may fail on the roof
                 // above them first, with another code.
                 Some(segment) if segment.stands => {
-                    Crossing::Blocked(edge.id, segment.solid.map(|_| 0x46))
+                    Crossing::Blocked(edge.id, segment.solid.map(|_| WALL_CODE))
                 }
                 Some(_) => Crossing::Clear,
                 None => Crossing::Unread(edge.id),
@@ -199,6 +246,10 @@ fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported>
     Ok(Some(bytes.to_vec()))
 }
 
+/// Error code of a solid wall. The other codes are those of fences, and of the
+/// wall product that counts as one.
+const WALL_CODE: u64 = 0x46;
+
 /// How a segment of the wall graph counts for placement.
 #[derive(Clone, Copy)]
 struct Segment {
@@ -233,7 +284,7 @@ fn segment(package: &Package, key: Tgi) -> Option<Segment> {
     let wall = catalog_wall::parse(&data()?).ok()?;
     Some(Segment {
         solid: match wall.field_8c {
-            0 => Some(0x46),
+            0 => Some(WALL_CODE),
             1 => Some(0x47),
             _ => None,
         },

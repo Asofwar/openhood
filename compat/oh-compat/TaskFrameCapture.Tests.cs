@@ -530,7 +530,45 @@ public static class TaskFrameCaptureTests
         Console.WriteLine(act.GetType().GetField("Log").GetValue(act));
     }
 
-    private static void KeptByFile(string name, int waits, string expected)
+    // A start that finds rewritten images rewrites nothing: it loads them with the exported state.
+    private static Assembly LoadKept(string path)
+    {
+        byte[] source = Named("SomeScriptMod");
+        string image = path + ".image", state = path + ".state";
+        if (!File.Exists(image))
+        {
+            Require(AssemblyRewriter.RegisterDependency(source), "registered layout");
+            File.WriteAllBytes(image, Redirected(AssemblyRewriter.Rewrite(source)));
+            File.WriteAllBytes(state, RewriteState.Export());
+        }
+        else
+        {
+            Require(RewriteState.RegisterOriginal(source), "registered original");
+            byte[] exported = File.ReadAllBytes(state);
+            Require(!RewriteState.Import(exported.Take(exported.Length - 1).ToArray()), "a cut state is refused");
+            Require(!RewriteState.Import(exported.Concat(new byte[1]).ToArray()), "a longer state is refused");
+            Require(RewriteState.Import(exported), "a refused state changed nothing");
+            Require(RewriteState.Export().SequenceEqual(exported), "the state came back whole");
+            Require(!RewriteState.Import(exported), "a state does not replace another");
+        }
+        return Assembly.Load(File.ReadAllBytes(image));
+    }
+
+    private static byte[] Redirected(byte[] rewritten)
+    {
+        using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+        {
+            var rows = new StringBuilder();
+            foreach (var method in assembly.MainModule.GetType("ScriptCore.TaskControl").Methods.Where(m => m.IsPInvokeImpl))
+                rows.AppendLine(assembly.Name.Name + "\t" + method.MetadataToken.ToInt32() + "\talias_" + method.Name);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(rows.ToString()));
+            rewritten = PInvokeRedirect.Rewrite(rewritten);
+            Require(PInvokeRedirect.Clear(), "all task imports rewritten");
+            return rewritten;
+        }
+    }
+
+    private static void KeptByFile(string name, int waits, string expected, bool images = false)
     {
         string path = Path.GetTempFileName();
         File.Delete(path);
@@ -541,7 +579,7 @@ public static class TaskFrameCaptureTests
             {
                 Require(session == 0 || File.Exists(path), name + " ends before session " + session);
                 var start = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName,
-                    "\"" + typeof(FrameWorker).Assembly.Location + "\" " + name + " \"" + path + "\"")
+                    "\"" + typeof(FrameWorker).Assembly.Location + "\" " + name + " \"" + path + "\"" + (images ? " images" : ""))
                     { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
                 using (var process = Process.Start(start))
                 {
@@ -554,7 +592,11 @@ public static class TaskFrameCaptureTests
             Require(!File.Exists(path) && log == expected, name + " by file did " + log);
         }
         catch (InvalidOperationException error) { failures.Add(error.Message); }
-        finally { File.Delete(path); }
+        finally
+        {
+            foreach (string file in new[] { path, path + ".image", path + ".state" })
+                File.Delete(file);
+        }
     }
 
     // Runs an action that is saved and loaded at every wait, as if the player did so each time.
@@ -726,6 +768,7 @@ public static class TaskFrameCaptureTests
             try { AssemblyRewriter.Rewrite(Damaged("Sims3StoreObjects", pointer)); }
             catch (InvalidOperationException stopped) { refusal = stopped.Message; }
             Require(refusal != null && refusal.Contains("Sims3StoreObjects"), "an assembly of the game stops the start");
+            Require(RewriteState.Export().Length == 0, "images beside an unread mod are not kept");
         }
     }
 
@@ -747,21 +790,18 @@ public static class TaskFrameCaptureTests
     {
         Require(AssemblyRewriter.TryGetSavedMethodChecksum(typeof(FrameWorker).GetMethod("Simulate"), out original),
             "initial checksum");
+        if (args.Length == 3)
+        {
+            Session(LoadKept(args[1]), args[0], args[1]);
+            return;
+        }
         Require(!Captures(AssemblyRewriter.Rewrite(Named("UI"))), "the interface keeps its code");
         KeepsDamagedMods();
         byte[] source = Named("SomeScriptMod");
         Require(AssemblyRewriter.RegisterDependency(source), "registered layout");
         var rewritten = AssemblyRewriter.Rewrite(source);
         Require(Captures(rewritten), "a script assembly of any name is captured");
-        using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
-        {
-            var rows = new StringBuilder();
-            foreach (var method in assembly.MainModule.GetType("ScriptCore.TaskControl").Methods.Where(m => m.IsPInvokeImpl))
-                rows.AppendLine(assembly.Name.Name + "\t" + method.MetadataToken.ToInt32() + "\talias_" + method.Name);
-            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(rows.ToString()));
-            rewritten = PInvokeRedirect.Rewrite(rewritten);
-            Require(PInvokeRedirect.Clear(), "all task imports rewritten");
-        }
+        rewritten = Redirected(rewritten);
         using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
         {
             var methods = assembly.MainModule.GetType("ScriptCore.TaskControl").Methods;
@@ -811,6 +851,9 @@ public static class TaskFrameCaptureTests
         KeptByFile("RestAct", 2, "[rr]");
         KeptByFile("NestedAct", 4, "[[]0[]1]");
         KeptByFile("GenericMethodAct", 1, "[Chair]");
+        // Every process after the first takes the rewritten images and their state from files.
+        KeptByFile("DelegateAct", 3, "[sFast0sFast1sFast2]", true);
+        KeptByFile("NestedAct", 4, "[[]0[]1]", true);
         // What cannot continue is refused by name and never saved short.
         Refused(loaded, "ListAct", "LoopStep.Invoke: a position inside a delegate list");
         Refused(loaded, "StructAct", "Walk.Go");

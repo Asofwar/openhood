@@ -8,6 +8,10 @@
 
 use std::sync::Mutex;
 
+use oh_world::lot_weather::Haze;
+
+mod noon;
+
 /// Sky hours between two random cloudiness values, unless the sky settings
 /// say otherwise.
 pub(crate) const DEFAULT_INTERVAL: f32 = 8.;
@@ -67,6 +71,8 @@ pub(crate) struct StateFiles {
     pub(crate) environment_ini: String,
     /// `Sky_<state>Sky`: the shared settings of worlds without their own.
     pub(crate) sky_ini: String,
+    /// `Sky_<state>Light`: the shared light and fog of such worlds.
+    pub(crate) light_ini: String,
 }
 
 /// The settings files of the five sky states for a world. The future world
@@ -85,6 +91,7 @@ pub(crate) fn state_files(world_mode: u32, prefix: &str) -> [StateFiles; 5] {
             ENVIRONMENT_STATES[index]
         ),
         sky_ini: format!("Sky_{}Sky", SKY_STATES[index]),
+        light_ini: format!("Sky_{}Light", SKY_STATES[index]),
     })
 }
 
@@ -194,6 +201,8 @@ pub(crate) struct Clouds {
     override_value: f32,
     blend: f32,
     rate: f32,
+    /// What the last update returned.
+    shown: f32,
 }
 
 impl Clouds {
@@ -215,6 +224,7 @@ impl Clouds {
             override_value: 0.,
             blend: 0.,
             rate: 0.,
+            shown: 0.,
         }
     }
 
@@ -262,7 +272,8 @@ impl Clouds {
         self.natural = value;
 
         self.blend = (self.blend + self.rate * seconds).clamp(0., 1.);
-        value + (self.override_value - value) * self.blend
+        self.shown = value + (self.override_value - value) * self.blend;
+        self.shown
     }
 
     /// `GameUtils_SetWeatherOverride`: with a positive time, blend towards
@@ -302,6 +313,33 @@ impl Clouds {
 }
 
 static CLOUDS: Mutex<Option<Clouds>> = Mutex::new(None);
+
+/// The sky states of the mounted world, none until one mounts.
+static NOON: Mutex<Option<[Result<noon::Noon, String>; 5]>> = Mutex::new(None);
+
+/// A world mounted: reads what each of its sky states does to the distance.
+/// `map` reads an environment map and `ini` a settings file, both by name.
+pub(crate) fn read_haze(
+    files: &[StateFiles; 5],
+    map: impl Fn(&str) -> Option<Vec<u8>>,
+    ini: impl Fn(&str) -> Option<Vec<u8>>,
+) {
+    let states = noon::read(files, map, ini);
+    for error in states.iter().filter_map(|state| state.as_ref().err()) {
+        eprintln!("SKY_HAZE_FAIL {error}");
+    }
+    *NOON.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(states);
+}
+
+/// The haze of this moment for the `FOG` and `PRECIPITATION_FOG` values of
+/// the scripts. Unknown without a world or a sky state that it needs.
+pub(crate) fn haze(fog: f32, falling: f32) -> Haze {
+    let cloudiness = with(|clouds| clouds.shown);
+    let states = NOON.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    (states.as_ref())
+        .and_then(|states| noon::haze(states, cloudiness, fog, falling))
+        .unwrap_or_default()
+}
 
 /// Run `f` on the sky's cloud controller, made with no weights until a
 /// world mounts.
@@ -394,7 +432,7 @@ mod tests {
         let game = std::path::PathBuf::from(
             std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
         );
-        let mut pending = vec![game];
+        let mut pending = vec![game.clone()];
         let mut worlds = Vec::new();
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(dir)? {
@@ -427,6 +465,21 @@ mod tests {
                 },
             );
             assert!(interval > 0.);
+            let read = |type_id, name: &str| {
+                find(type_id, name)
+                    .and_then(|entry| package.read(entry).ok().map(|bytes| bytes.into_owned()))
+            };
+            let loose = game.join("GameData/Shared/NonPackaged/Ini");
+            for state in noon::read(
+                &files,
+                |name| read(ENVIRONMENT_TEXTURE_TYPE, name),
+                |name| {
+                    read(SKY_INI_TYPE, name)
+                        .or_else(|| std::fs::read(loose.join(format!("{name}.ini"))).ok())
+                },
+            ) {
+                state.map_err(|error| anyhow::anyhow!("{}: {error}", world.display()))?;
+            }
             own += usize::from(weights.iter().any(|w| *w > 0.));
         }
         let weighted = own;

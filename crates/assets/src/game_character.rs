@@ -194,6 +194,10 @@ fn outfit_rig_key(species: u32, age: u32) -> Option<Tgi> {
         (0x100 | 0x10000, 0x02) => "puRig",
         (0x100 | 0x10000, 0x04) => "cuRig",
         (0x100 | 0x10000, 0x08 | 0x10 | 0x20 | 0x40) => "auRig",
+        // A small dog grows up from the same puppy as a large one.
+        (0x200, 0x04) => "chRig",
+        (0x300, 0x04) => "ccRig",
+        (0x400 | 0x500, 0x04) => "cdRig",
         (0x200, 0x20 | 0x40) => "ahRig",
         (0x300, 0x20 | 0x40) => "acRig",
         (0x400, 0x20 | 0x40) => "adRig",
@@ -386,6 +390,17 @@ mod tests {
         assert_eq!(outfit_rig_key(0x100, 0x04), outfit_rig_key(0x10000, 0x04));
         assert_ne!(outfit_rig_key(0x10000, 0x04), Some(adult));
         assert_ne!(outfit_rig_key(0x400, 0x40), outfit_rig_key(0x500, 0x40));
+        // Foals, kittens and puppies, with one puppy for both sizes of dog.
+        let young = [0x200, 0x300, 0x400, 0x500].map(|species| outfit_rig_key(species, 0x04));
+        assert_eq!(
+            young.map(|rig| rig.map_or(0, |rig| rig.instance)),
+            [
+                885_827_812_177_490_598,
+                16_211_884_107_451_928_547,
+                11_781_438_286_623_925_594,
+                11_781_438_286_623_925_594,
+            ]
+        );
         assert_eq!(outfit_rig_key(0, 0x20), None);
         assert_eq!(outfit_rig_key(0x200, 0x01), None);
     }

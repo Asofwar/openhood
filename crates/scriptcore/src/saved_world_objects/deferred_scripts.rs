@@ -111,6 +111,71 @@ pub(crate) fn inspect(
     report
 }
 
+/// What the installed catalog changed in the scripts of a new game.
+#[cfg(native_stubs)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FollowedCatalog {
+    pub(crate) unchanged: usize,
+    /// Another class, or a class where the world names none.
+    pub(crate) renamed: usize,
+    /// The catalog object has no script any more.
+    pub(crate) dropped: usize,
+    /// The catalog cannot be read: the class of the world stays.
+    pub(crate) unresolved: usize,
+}
+
+/// Gives the scripts of a new game the class of a refreshed catalog. Nothing
+/// refers to them yet, so the class of the world never comes to life.
+#[cfg(native_stubs)]
+pub(crate) fn follow_catalog(
+    placed: &mut super::new_world::NewWorldObjects,
+    world: &Package,
+    vfs: &Vfs,
+    signatures: &InstalledSignatures,
+) -> FollowedCatalog {
+    let read = catalog_reader(world, vfs);
+    let mut report = FollowedCatalog::default();
+    let mut installed = HashMap::new();
+    for script in placed.scripts.iter_mut().filter(|s| s.follows_catalog) {
+        let object = &placed.objects[script.object];
+        match signatures.visual_binding(object.catalog, object.visual, object.signatures) {
+            VisualBinding::Stored => continue,
+            VisualBinding::Unresolved => {
+                report.unresolved += 1;
+                continue;
+            }
+            VisualBinding::RefreshPrimary => {}
+        }
+        let Some(primary) = object.catalog else {
+            report.unresolved += 1;
+            continue;
+        };
+        let class = installed
+            .entry((primary, object.preset))
+            .or_insert_with(|| {
+                refreshed_class(primary, object.preset, &read).unwrap_or(InstalledScript::Unknown)
+            });
+        let class = match class {
+            InstalledScript::Named(class) => Some(class.as_str()),
+            InstalledScript::Absent => None,
+            InstalledScript::Unknown => {
+                report.unresolved += 1;
+                continue;
+            }
+        };
+        if script.class.as_deref() == class {
+            report.unchanged += 1;
+        } else {
+            script.class = class.map(Into::into);
+            match class {
+                Some(_) => report.renamed += 1,
+                None => report.dropped += 1,
+            }
+        }
+    }
+    report
+}
+
 impl DeferredScriptChanges {
     fn record(&mut self, guid: u64, saved: Option<&str>, installed: Option<&str>) {
         match (saved, installed) {
@@ -125,7 +190,8 @@ impl DeferredScriptChanges {
     }
 }
 
-/// Reads the catalog resources of the save, else those of the installation.
+/// Reads the catalog resources of the save or world, else those of the
+/// installation.
 pub(crate) fn catalog_reader<'a>(
     world: &'a Package,
     vfs: &'a Vfs,

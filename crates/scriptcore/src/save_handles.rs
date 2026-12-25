@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
+pub(crate) mod new_game;
 #[allow(unsafe_code)]
 mod write;
 use oh_dbpf::Tgi;
@@ -30,9 +31,7 @@ use crate::{
     save_stream_bridge,
     saved_lot_groups::{self, SavedLotBinding},
     saved_native_payloads,
-    saved_native_reader::{
-        clear_lot_place, SavedNativeReader, SavedPlacedLocation, RUNNING_LOCATION,
-    },
+    saved_native_reader::{clear_lot_place, SavedNativeReader, SavedPlacedLocation},
     saved_world_objects::{
         self, deferred_scripts, refreshed_animation, resource_substitutions, SavedWorldObject,
         SavedWorldObjects,
@@ -522,28 +521,25 @@ type StaticSlotMatrix = ((u64, u32, bool), [[f32; 4]; 3]);
 /// The static frames of the saved links. `resting_bone` gives the rest pose of
 /// a rig bone, for a bone that no slot of its owner follows.
 fn saved_static_slots(
-    saved: &SavedWorldObjects,
+    objects: &[SavedWorldObject],
     mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
     mut resting_bone: impl FnMut(Tgi, u32) -> Option<[[f32; 4]; 3]>,
 ) -> Vec<StaticSlotMatrix> {
-    let slot_resources: HashMap<u64, Tgi> = saved
-        .objects
+    let slot_resources: HashMap<u64, Tgi> = objects
         .iter()
         .filter_map(|object| {
             let key = object.slots?;
             (key.type_id == lot::RSLT_TYPE).then_some((object.guid, key))
         })
         .collect();
-    let attached: std::collections::BTreeSet<_> = saved
-        .objects
+    let attached: std::collections::BTreeSet<_> = objects
         .iter()
         .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
         // Slots named by hash bind whatever the holder byte says; the second
         // byte asks for a rig bone instead.
         .map(|parent| (parent.object_id, parent.slot_hash, parent.flags[1] != 0))
         .collect();
-    let rigs: HashMap<u64, Tgi> = saved
-        .objects
+    let rigs: HashMap<u64, Tgi> = objects
         .iter()
         .filter_map(|object| Some((object.guid, object.animation_rig?)))
         .collect();
@@ -1222,8 +1218,8 @@ pub(super) fn lot_location_at_floor_on_lot(
     ))
 }
 
-#[cfg(any(native_stubs, test))]
 mod object_placement;
+use object_placement::floor_level_on_lot;
 #[cfg(native_stubs)]
 pub(super) use object_placement::{object_location_on_lot, RoomLocator};
 
@@ -2503,27 +2499,24 @@ impl LotRooms {
     }
 }
 
+/// The only lot under a world position, and the point on it.
 fn saved_lot_at_position(
     footprints: &HashMap<u64, SavedLotFootprint>,
     position: [f32; 3],
-    local: [f32; 2],
-) -> Option<(u64, SavedLotFootprint, [f32; 2])> {
-    let mut matches = footprints.iter().filter_map(|(&id, &lot)| {
-        let [x, z] = lot.local_position(position);
-        let [width, depth] = lot.dimensions.map(|size| size as f32);
-        ((0.0..=width).contains(&x) && (0.0..=depth).contains(&z)).then_some((id, lot, [x, z]))
-    });
-    let (id, lot, candidate) = matches.next()?;
-    // TS3W takes the point from the Transform again. The turn of the lot is
-    // rounded differently here than in the running world, so the last digits
-    // of the two may differ.
-    let same = |axis: usize| (candidate[axis] - local[axis]).abs() < 0.005;
-    if matches.next().is_some() || !same(0) || !same(1) {
-        return None;
+) -> Result<(u64, SavedLotFootprint, [f32; 2]), &'static str> {
+    let mut matches = footprints.iter().filter(|(_, lot)| lot.holds(position));
+    let (&id, &lot) = matches.next().ok_or("no_lot")?;
+    if matches.next().is_some() {
+        return Err("two_lots");
     }
+    let point = lot.local_position(position);
     let [width, depth] = lot.dimensions.map(|size| size as f32);
-    let [x, z] = candidate;
-    (x > 0.0 && z > 0.0 && x < width && z < depth).then_some((id, lot, candidate))
+    let [x, z] = point;
+    if x > 0.0 && z > 0.0 && x < width && z < depth {
+        Ok((id, lot, point))
+    } else {
+        Err("lot_edge")
+    }
 }
 
 /// Empties the Location of every object of the global manager that stands on
@@ -2559,90 +2552,279 @@ fn clear_street_places(
     }
 }
 
+/// Where a saved Location puts its object.
+enum SavedPlace {
+    /// A point on a lot, with the level and, on a roof, without a room.
+    Lot {
+        id: u64,
+        lot: SavedLotFootprint,
+        point: [f32; 2],
+        level: i32,
+        on_roof: bool,
+    },
+    /// No lot lies under the object, which keeps the level it was saved with.
+    Outside { level: i32 },
+    /// The Location is empty, which the reader answers without a place.
+    Empty,
+}
+
+/// The place of an object as the loader of TS3W finds it: the lot and the room
+/// under its Transform, the level of its Location. A refusal names the first
+/// check that failed.
+///
+/// Of the flags only two change the place: `0x80` keeps the saved point and
+/// level as they are, `0x20` stands for a roof and keeps the level. The
+/// others, such as the disabled floor cutout `0x800`, say nothing about it.
+///
+/// Without both flags TS3W computes the level again from the floors under the
+/// object and stores it when it differs. It corrects the height or the point
+/// of some objects first, by rules that are not all known. So the saved level
+/// is the answer here in that case too, and [`trace_levels`] names the objects
+/// where the floors under the plain Transform give another one.
+fn saved_place(
+    object: &NativeObjectState,
+    world: &NativeObjects,
+    global_group: u64,
+    footprints: &HashMap<u64, SavedLotFootprint>,
+    accepts_saved_level: impl Fn(&SavedLevel) -> bool,
+) -> Result<SavedPlace, &'static str> {
+    // Attached objects take the lot, level, and room from the root Location.
+    let mut root = object;
+    while let Some(parent) = root.transform.ok_or("no_transform")?.parent {
+        // A rig bone slot binds only when the parent's rig has it.
+        if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
+            return Err("parent_bone");
+        }
+        let handle = world.handle_for_guid(parent.guid);
+        root = handle.and_then(|h| world.get(h)).ok_or("no_parent")?;
+    }
+    let location = root.location.ok_or("root_without_location")?;
+    if crate::saved_native_reader::unplaced_location(location) {
+        return Ok(SavedPlace::Empty);
+    }
+    if location.level == i32::MAX {
+        return Err("no_level");
+    }
+    let position = root.world_position().ok_or("no_pose")?;
+    if !position[1].is_finite() {
+        return Err("no_pose");
+    }
+    // An attached object may belong to another group, such as a household boat
+    // docked at a lot. TS3W still takes the root's Location.
+    if root.group == global_group && object.group != global_group {
+        return Err("child_of_global");
+    }
+    let saved = [location.x, location.z];
+    let kept = location.flags & 0x80 != 0;
+    let (id, lot, point) = match saved_lot_at_position(footprints, position) {
+        Ok(found) => found,
+        // Only a group that is a lot itself puts its objects on a lot without
+        // the ground under them. A street lamp belongs to a group of the world.
+        Err("no_lot") if !footprints.contains_key(&root.group) => {
+            let level = object.location.map_or(location.level, |own| own.level);
+            return Ok(SavedPlace::Outside { level });
+        }
+        Err(check) => return Err(check),
+    };
+    if id != root.group && footprints.contains_key(&root.group) {
+        return Err("lot_of_other_group");
+    }
+    if !kept && !is_saved_point(point, saved) {
+        return Err("saved_point");
+    }
+    // Without 0x80 a routing registration that contradicts the saved level
+    // leaves it unresolved.
+    let level = SavedLevel {
+        object: root.guid,
+        lot: id,
+        point: saved,
+        position,
+        level: location.level,
+    };
+    if !kept && root.group != global_group && !accepts_saved_level(&level) {
+        return Err("shape_level");
+    }
+    let [min_level, max_level] = lot.level_range;
+    if !(min_level..=max_level).contains(&location.level) {
+        return Err("level_range");
+    }
+    Ok(SavedPlace::Lot {
+        id,
+        lot,
+        point,
+        level: location.level,
+        on_roof: location.flags & 0x20 != 0,
+    })
+}
+
+/// The level of a saved Location without the flag that keeps it.
+struct SavedLevel {
+    object: u64,
+    lot: u64,
+    /// The saved point on the lot.
+    point: [f32; 2],
+    /// The world position of the Transform.
+    position: [f32; 3],
+    level: i32,
+}
+
+/// Whether TS3W wrote the `saved` point for an object that stands at `point`.
+///
+/// The two are the same, except for what hangs on or stands in a wall: its
+/// point is rounded to half tiles and, on a diagonal wall, moved by up to half
+/// a tile along each axis to the middle of the tile in front.
+fn is_saved_point(point: [f32; 2], saved: [f32; 2]) -> bool {
+    // The turn of the lot is rounded differently here than in the running
+    // world, so the last digits of the two may differ.
+    let differs = |a: f32, b: f32| (a - b).abs() >= 0.005;
+    let same = std::iter::zip(point, saved).all(|(a, b)| !differs(a, b));
+    let snapped = std::iter::zip(point, saved)
+        .all(|(a, b)| !differs(b * 2.0, (b * 2.0).round()) && (a - b).abs() < 0.755);
+    same || snapped
+}
+
+/// The places of the saved objects, and by name what kept the others from a
+/// place or a room.
 fn saved_placed_locations(
     package: &oh_dbpf::Package,
     world: &NativeObjects,
     global_group: u64,
     footprints: &HashMap<u64, SavedLotFootprint>,
-    accepts_saved_level: impl Fn(u64, u64, [f32; 2], i32) -> bool,
-) -> HashMap<u64, SavedPlacedLocation> {
+    accepts_saved_level: impl Fn(&SavedLevel) -> bool,
+) -> (HashMap<u64, SavedPlacedLocation>, Vec<(u64, &'static str)>) {
     let mut room_grids = HashMap::new();
-    world
-        .iter()
-        .filter_map(|object| {
-            object.location?;
-            // Attached objects take the lot, level, and room from the root Location.
-            let mut root = object;
-            while let Some(parent) = root.transform?.parent {
-                // A rig bone slot binds only when the parent's rig has it.
-                if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
-                    return None;
+    let mut placed = HashMap::new();
+    let mut refused = Vec::new();
+    for object in world.iter().filter(|object| object.location.is_some()) {
+        let place = saved_place(
+            object,
+            world,
+            global_group,
+            footprints,
+            &accepts_saved_level,
+        );
+        let place = match place {
+            Ok(SavedPlace::Lot {
+                id,
+                lot,
+                point,
+                level,
+                on_roof,
+            }) => {
+                let rooms = room_grids
+                    .entry(id)
+                    .or_insert_with(|| saved_room_bytes(package, id));
+                let room = if on_roof {
+                    Some(0)
+                } else {
+                    let rooms = rooms.as_deref();
+                    rooms.and_then(|bytes| lot.room(bytes, point, level))
+                };
+                if room.is_none() {
+                    refused.push((object.guid, "room"));
                 }
-                root = world.get(world.handle_for_guid(parent.guid)?)?;
-            }
-            let location = root.location?;
-            if location.level == i32::MAX {
-                return None;
-            }
-            let position = root
-                .world_position()
-                .filter(|position| position[1].is_finite())?;
-            let saved_local = [location.x, location.z];
-            let flags = location.flags & !RUNNING_LOCATION;
-            let ordinary = root.group != global_group;
-            // An attached object may belong to another group, such as a
-            // household boat docked at a lot. TS3W still takes the root's Location.
-            let local = if ordinary {
-                if object.guid == root.guid && object.group != root.group {
-                    return None;
-                }
-                // Bit 2 is a separate persisted boolean; the Location loader ignores it.
-                match flags {
-                    0x80 | 0x82 | 0x84 | 0x86 => {
-                        footprints.get(&root.group)?.local_position(position)
-                    }
-                    0 | 2 => saved_local,
-                    _ => return None,
-                }
-            } else {
-                // The global manager holds Sims and what a Sim put down from
-                // an inventory. The place comes from the Transform.
-                if object.group != global_group || !matches!(flags, 0 | 2) {
-                    return None;
-                }
-                saved_local
-            };
-            let (lot_id, lot, point) = saved_lot_at_position(footprints, position, local)?;
-            if ordinary {
-                if lot_id != root.group {
-                    return None;
-                }
-                // Without 0x80 the loader still keeps the saved level; only the height is
-                // recomputed. A contradicting routing registration leaves it unresolved.
-                if matches!(flags, 0 | 2)
-                    && !accepts_saved_level(root.guid, lot_id, local, location.level)
-                {
-                    return None;
-                }
-            }
-            let [min_level, max_level] = lot.level_range;
-            if !(min_level..=max_level).contains(&location.level) {
-                return None;
-            }
-            Some((
-                object.guid,
                 SavedPlacedLocation {
-                    lot: lot_id,
-                    level: location.level,
-                    room: room_grids
-                        .entry(lot_id)
-                        .or_insert_with(|| saved_room_bytes(package, lot_id))
-                        .as_deref()
-                        .and_then(|bytes| lot.room(bytes, point, location.level)),
-                },
-            ))
-        })
-        .collect()
+                    lot: id,
+                    level,
+                    room,
+                }
+            }
+            Ok(SavedPlace::Outside { level }) => SavedPlacedLocation::outside(level),
+            Ok(SavedPlace::Empty) => continue,
+            Err(check) => {
+                refused.push((object.guid, check));
+                continue;
+            }
+        };
+        placed.insert(object.guid, place);
+    }
+    (placed, refused)
+}
+
+/// Whether nothing in the lot routing or under the object speaks against the
+/// level it was saved with.
+fn fits_saved_level(
+    routing: &SavedWorldRouting,
+    package: &oh_dbpf::Package,
+    saved: &SavedLevel,
+) -> bool {
+    let &SavedLevel {
+        object,
+        lot,
+        point,
+        position,
+        level,
+    } = saved;
+    !routing.contradicts_placement_level(lot, object, level)
+        || saved_stair_level(routing, object, lot, point, level)
+        // The floors under the object decide against its shapes.
+        || floor_level_on_lot(package, lot, position) == Some(level)
+}
+
+/// Names under the query trace the objects without a place or a room.
+fn trace_unplaced(
+    world: &NativeObjects,
+    footprints: &HashMap<u64, SavedLotFootprint>,
+    unplaced: &[(u64, &'static str)],
+) {
+    if !crate::saved_native_reader::sacs::query_trace() {
+        return;
+    }
+    for (guid, check) in unplaced {
+        let object = world.handle_for_guid(*guid).and_then(|h| world.get(h));
+        let Some(object) = object else { continue };
+        let own = footprints.get(&object.group);
+        eprintln!(
+            "PLACE_FAIL entry=saved_location object={guid:016X} group={:016X} position={:?} on_group_lot={:?} location={:?} check={check}",
+            object.group,
+            object.world_position(),
+            own.zip(object.world_position()).map(|(lot, at)| (lot.local_position(at), lot.dimensions, lot.level_range)),
+            object.location,
+        );
+    }
+}
+
+/// The objects on a lot whose level TS3W computes again, where `floor_level`
+/// finds another one than the saved. Attached objects follow their root.
+fn levels_off_the_floor(
+    world: &NativeObjects,
+    locations: &HashMap<u64, SavedPlacedLocation>,
+    floor_level: impl Fn(u64, [f32; 3]) -> Option<i32>,
+) -> Vec<(u64, i32)> {
+    let computed = |object: &NativeObjectState| {
+        let kept = object.location?.flags & (0x80 | 0x20) != 0;
+        if kept || object.transform?.parent.is_some() {
+            return None;
+        }
+        let place = locations.get(&object.guid).filter(|place| place.lot != 0)?;
+        let level = floor_level(place.lot, object.world_position()?)?;
+        (level != place.level).then_some((object.guid, level))
+    };
+    world.iter().filter_map(computed).collect()
+}
+
+/// Names under the query trace the objects that keep their saved level here,
+/// while the floors under them give another one. This is no refusal: most are
+/// plants that stand a little below the ground.
+fn trace_levels(
+    package: &oh_dbpf::Package,
+    world: &NativeObjects,
+    locations: &HashMap<u64, SavedPlacedLocation>,
+) {
+    if !crate::saved_native_reader::sacs::query_trace() {
+        return;
+    }
+    let floor_level = |lot, position| floor_level_on_lot(package, lot, position);
+    for (guid, floor) in levels_off_the_floor(world, locations, floor_level) {
+        let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
+        let Some(object) = object else { continue };
+        eprintln!(
+            "PLACE_LEVEL entry=saved_location object={guid:016X} lot={:016X} position={:?} location={:?} floor_level={floor}",
+            locations[&guid].lot,
+            object.world_position(),
+            object.location,
+        );
+    }
 }
 
 fn saved_stair_level(
@@ -2676,6 +2858,164 @@ fn world_routing(
     objects: &[SavedWorldObject],
 ) -> Result<SavedWorldRouting> {
     SavedWorldRouting::open_for_objects(slot, objects).context("read the world routing of the save")
+}
+
+/// The lots that a world describes, with the frame and size of each.
+struct DescribedLots {
+    ids: std::collections::BTreeSet<u64>,
+    /// `None` for a lot whose description cannot be read.
+    frames: HashMap<u64, Option<NativeGroupFrame>>,
+    footprints: HashMap<u64, SavedLotFootprint>,
+}
+
+impl DescribedLots {
+    fn read(world: &oh_dbpf::Package) -> Result<Self> {
+        let mut lots = Self {
+            ids: Default::default(),
+            frames: HashMap::new(),
+            footprints: HashMap::new(),
+        };
+        for entry in world
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES)
+        {
+            let id = entry.tgi.instance;
+            ensure!(
+                id != 0 && id != u64::MAX && lots.ids.insert(id),
+                "invalid or duplicate saved lot ID"
+            );
+            let bytes = world.read(entry).ok();
+            let footprint = bytes.and_then(|bytes| SavedLotFootprint::parse(&bytes).ok());
+            lots.frames.insert(id, footprint.map(|lot| lot.frame));
+            lots.footprints.extend(footprint.map(|lot| (id, lot)));
+        }
+        Ok(lots)
+    }
+}
+
+/// The registry entries of the placed objects. `groups` holds the frame of
+/// each container.
+fn native_states(
+    objects: &[SavedWorldObject],
+    groups: &HashMap<u64, ([f32; 3], f32)>,
+    lot_frames: &HashMap<u64, Option<NativeGroupFrame>>,
+) -> Result<Vec<NativeObjectState>> {
+    objects
+        .iter()
+        .map(|object| {
+            let &(group_origin, group_heading) = groups
+                .get(&object.group_id)
+                .context("saved object group frame is unavailable")?;
+            let destination_frame = match lot_frames.get(&object.group_id) {
+                Some(frame) => *frame,
+                None if group_origin == [0.0; 3] && group_heading == 0.0 => {
+                    Some(NativeGroupFrame::default())
+                }
+                None => None,
+            };
+            Ok(NativeObjectState {
+                guid: object.guid,
+                group: object.group_id,
+                group_origin,
+                group_heading,
+                destination_frame,
+                spatial: object.spatial,
+                lighting_dimmer: object.lighting_dimmer,
+                sacs: object.sacs,
+                audio: object.audio,
+                catalog: object.catalog,
+                preset: object.preset,
+                visual: object.visual,
+                slot_resource: object.slots,
+                managed_record: object.script.map(|script| script.managed_record),
+                location: object.location,
+                transform: object.transform.as_ref().map(|transform| NativeTransform {
+                    position: transform.position,
+                    rotation: transform.rotation,
+                    parent: transform.parent.as_ref().map(|parent| NativeParent {
+                        guid: parent.object_id,
+                        slot_hash: parent.slot_hash,
+                        flags: parent.flags,
+                    }),
+                }),
+            })
+        })
+        .collect()
+}
+
+/// What the saved components tell of the look of the objects.
+fn restore_components(world: &mut NativeObjects, objects: &[SavedWorldObject]) {
+    for object in objects {
+        if object.effect {
+            world.mark_saved_effect(object.guid);
+        }
+        if object.effect || object.sim_component {
+            world.exclude_snow_scene(object.guid);
+        }
+        if object.model_material.is_some() || object.visual_state.is_some() {
+            world.restore_appearance(
+                object.guid,
+                oh_world::native_objects::appearance::Appearance {
+                    model_source: object.model_source,
+                    saved_model_bounds: object.model_bounds,
+                    ..oh_world::native_objects::appearance::Appearance::from_saved(
+                        object.model_material,
+                        object.visual_state,
+                    )
+                    .with_saved_visibility(object.visual_state_flags.unwrap_or_default())
+                },
+            );
+        }
+    }
+}
+
+fn set_visual_bindings(
+    handles: &SavedNativeReader,
+    objects: &[SavedWorldObject],
+    signatures: &resource_substitutions::InstalledSignatures,
+) -> Result<()> {
+    let bindings = objects
+        .iter()
+        .map(|object| {
+            (
+                object.guid,
+                signatures.visual_binding(object.catalog, object.visual, object.signatures),
+            )
+        })
+        .collect();
+    let animation_rigs = objects
+        .iter()
+        .filter_map(|object| {
+            Some((
+                object.guid,
+                (object.animation_rig?, object.animation_has_controllers),
+            ))
+        })
+        .collect();
+    handles.set_visual_bindings(bindings, animation_rigs)?;
+    Ok(())
+}
+
+fn set_component_records(handles: &SavedNativeReader, objects: &[SavedWorldObject]) -> Result<()> {
+    handles.set_sacs_drivers(
+        objects
+            .iter()
+            .filter(|object| object.sacs)
+            .map(|object| (object.guid, object.sacs_drivers.clone()))
+            .collect(),
+    )?;
+    handles.set_components(objects)?;
+    Ok(())
+}
+
+fn saved_footprints(
+    objects: &[SavedWorldObject],
+) -> HashMap<u64, crate::footprints::SavedFootprint> {
+    objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.footprint.clone()?)))
+        .collect()
 }
 
 pub(crate) fn stage_native_world(
@@ -2777,38 +3117,11 @@ pub(crate) fn stage_native_world(
             );
         }
     }
-    let mut lot_ids = std::collections::BTreeSet::new();
-    let mut lot_frames = HashMap::new();
-    let mut lot_footprints = HashMap::new();
-    for entry in slot
-        .active_world()
-        .entries()
-        .iter()
-        .filter(|entry| entry.tgi.type_id == types::LDES)
-    {
-        let id = entry.tgi.instance;
-        ensure!(
-            id != 0 && id != u64::MAX && lot_ids.insert(id),
-            "invalid or duplicate saved lot ID"
-        );
-        let frame = slot.active_world().read(entry).ok().and_then(|bytes| {
-            let description = lot::parse_description(&bytes).ok()?;
-            let frame = NativeGroupFrame {
-                origin: description.origin,
-                heading: description.heading,
-            };
-            lot_footprints.insert(
-                id,
-                SavedLotFootprint {
-                    frame,
-                    dimensions: description.dimensions,
-                    level_range: description.level_range,
-                },
-            );
-            Some(frame)
-        });
-        lot_frames.insert(id, frame);
-    }
+    let DescribedLots {
+        ids: lot_ids,
+        frames: lot_frames,
+        footprints: lot_footprints,
+    } = DescribedLots::read(slot.active_world())?;
     ensure!(
         saved.lot_added.len() == lot_ids.len()
             && saved.lot_added.iter().all(|id| lot_ids.contains(id)),
@@ -2837,48 +3150,7 @@ pub(crate) fn stage_native_world(
         .iter()
         .map(|group| (group.key.instance, (group.origin, group.heading)))
         .collect();
-    let mut objects = saved
-        .objects
-        .iter()
-        .map(|object| {
-            let &(group_origin, group_heading) = groups
-                .get(&object.group_id)
-                .context("saved object group frame is unavailable")?;
-            let destination_frame = match lot_frames.get(&object.group_id) {
-                Some(frame) => *frame,
-                None if group_origin == [0.0; 3] && group_heading == 0.0 => {
-                    Some(NativeGroupFrame::default())
-                }
-                None => None,
-            };
-            Ok(NativeObjectState {
-                guid: object.guid,
-                group: object.group_id,
-                group_origin,
-                group_heading,
-                destination_frame,
-                spatial: object.spatial,
-                lighting_dimmer: object.lighting_dimmer,
-                sacs: object.sacs,
-                audio: object.audio,
-                catalog: object.catalog,
-                preset: object.preset,
-                visual: object.visual,
-                slot_resource: object.slots,
-                managed_record: object.script.map(|script| script.managed_record),
-                location: object.location,
-                transform: object.transform.as_ref().map(|transform| NativeTransform {
-                    position: transform.position,
-                    rotation: transform.rotation,
-                    parent: transform.parent.as_ref().map(|parent| NativeParent {
-                        guid: parent.object_id,
-                        slot_hash: parent.slot_hash,
-                        flags: parent.flags,
-                    }),
-                }),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut objects = native_states(&saved.objects, &groups, &lot_frames)?;
     if lot_footprints.len() == saved_lots.len() {
         clear_street_places(&mut objects, global_object_group, &lot_footprints);
     }
@@ -2890,33 +3162,12 @@ pub(crate) fn stage_native_world(
         );
     }
     let slots = saved_static_slots(
-        &saved,
+        &saved.objects,
         |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
         saved_resting_bone,
     );
     let mut world = NativeObjects::from_saved_with_links(objects, slots)?;
-    for object in &saved.objects {
-        if object.effect {
-            world.mark_saved_effect(object.guid);
-        }
-        if object.effect || object.sim_component {
-            world.exclude_snow_scene(object.guid);
-        }
-        if object.model_material.is_some() || object.visual_state.is_some() {
-            world.restore_appearance(
-                object.guid,
-                oh_world::native_objects::appearance::Appearance {
-                    model_source: object.model_source,
-                    saved_model_bounds: object.model_bounds,
-                    ..oh_world::native_objects::appearance::Appearance::from_saved(
-                        object.model_material,
-                        object.visual_state,
-                    )
-                    .with_saved_visibility(object.visual_state_flags.unwrap_or_default())
-                },
-            );
-        }
-    }
+    restore_components(&mut world, &saved.objects);
     let restored_attachments = world
         .iter()
         .filter(|object| {
@@ -2952,22 +3203,23 @@ pub(crate) fn stage_native_world(
             "BOOT_STAGE\tNo world routing: the save has no native payload table"
         );
     }
-    let locations = if lot_footprints.len() == saved_lots.len() {
+    let (locations, unplaced) = if lot_footprints.len() == saved_lots.len() {
         saved_placed_locations(
             slot.active_world(),
             &world,
             global_object_group,
             &lot_footprints,
-            |object, lot, local, level| {
-                routing.as_ref().is_some_and(|routing| {
-                    !routing.contradicts_placement_level(lot, object, level)
-                        || saved_stair_level(routing, object, lot, local, level)
-                })
+            |saved| {
+                routing
+                    .as_ref()
+                    .is_some_and(|routing| fits_saved_level(routing, slot.active_world(), saved))
             },
         )
     } else {
-        HashMap::new()
+        (HashMap::new(), Vec::new())
     };
+    trace_unplaced(&world, &lot_footprints, &unplaced);
+    trace_levels(slot.active_world(), &world, &locations);
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))
@@ -3025,22 +3277,21 @@ pub(crate) fn stage_native_world(
         let resource = vfs.get(&key)?;
         vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
     };
-    let (sky_weights, sky_interval) = crate::clouds::sky_settings(
-        &sky_files,
-        |name| {
-            find(
-                crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
-                crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
-                name,
-            )
-            .is_some()
-        },
-        |name| {
-            find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
-                crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
-            })
-        },
-    );
+    let sky_map = |name: &str| {
+        find(
+            crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
+            crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
+            name,
+        )
+    };
+    let sky_ini = |name: &str| {
+        find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
+            crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
+        })
+    };
+    let (sky_weights, sky_interval) =
+        crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
+    crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {
@@ -3051,41 +3302,12 @@ pub(crate) fn stage_native_world(
         );
         let _ = writeln!(
             io::stdout().lock(),
-            "BOOT_STAGE\tChecked saved Animation components ({} listed, {} added by the catalog, {} absent, {} unknown)",
-            animation.listed, animation.added, animation.absent, animation.unknown
+            "BOOT_STAGE\tChecked saved Animation components ({animation})"
         );
-        let bindings = saved
-            .objects
-            .iter()
-            .map(|object| {
-                (
-                    object.guid,
-                    signatures.visual_binding(object.catalog, object.visual, object.signatures),
-                )
-            })
-            .collect();
-        let animation_rigs = saved
-            .objects
-            .iter()
-            .filter_map(|object| {
-                Some((
-                    object.guid,
-                    (object.animation_rig?, object.animation_has_controllers),
-                ))
-            })
-            .collect();
-        handles.set_visual_bindings(bindings, animation_rigs)?;
+        set_visual_bindings(&handles, &saved.objects, signatures)?;
     }
     handles.set_refreshed_lots(refreshed_lots)?;
-    handles.set_sacs_drivers(
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.sacs)
-            .map(|object| (object.guid, object.sacs_drivers.clone()))
-            .collect(),
-    )?;
-    handles.set_components(&saved.objects)?;
+    set_component_records(&handles, &saved.objects)?;
     // Each Sim component requests its outfit model as the world loads.
     // Staging runs before the world is mounted, so the outfits come from the
     // slot's package directly.
@@ -3118,13 +3340,7 @@ pub(crate) fn stage_native_world(
             .map(|object| (object.guid, object.steering_flags, object.animation_rig)),
     );
     crate::sim_models::start(handles.handle(), sims);
-    handles.set_footprints(
-        saved
-            .objects
-            .iter()
-            .filter_map(|object| Some((object.guid, object.footprint.clone()?)))
-            .collect(),
-    )?;
+    handles.set_footprints(saved_footprints(&saved.objects))?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} script bindings)",
@@ -3144,6 +3360,8 @@ mod tests {
     use super::*;
 
     mod lot_surfaces;
+    #[cfg(native_stubs)]
+    mod post_load;
     mod weather_cover;
 
     fn puddle_lot_fixture(
@@ -3722,7 +3940,12 @@ mod tests {
             .objects
             .iter()
             .filter(|object| object.script.is_some())
-            .filter_map(|object| Some((object.guid, object.spatial.sim, object.location?)))
+            .filter_map(|object| {
+                let record = object.script?.managed_record as usize;
+                let class = graph.classes().nth(graph.typed_record(record)?.0)?;
+                let class = class.plain_name().unwrap_or("generic");
+                Some((object.guid, object.spatial.sim, object.location?, class))
+            })
             .collect();
         let identity = crate::world_name::for_save(&slot).ok();
         let _mount =
@@ -3730,15 +3953,15 @@ mod tests {
         let _staged = stage_native_world(saved, &slot, &graph)?;
         let mut flags = std::collections::BTreeMap::<_, u32>::new();
         let mut unresolved = Vec::new();
-        for &(guid, sim, location) in &objects {
+        for &(guid, sim, location, class) in &objects {
             *flags.entry((sim, location.flags)).or_default() += 1;
             if crate::saved_native_reader::object_location(guid).is_none() {
-                unresolved.push((guid, sim, location));
+                unresolved.push((guid, sim, location, class));
             }
         }
         eprintln!("{} script objects, (sim, flags): {flags:x?}", objects.len());
-        for (guid, sim, location) in &unresolved {
-            eprintln!("unresolved {guid:016X} sim {sim} {location:?}");
+        for (guid, sim, location, class) in &unresolved {
+            eprintln!("unresolved {guid:016X} sim {sim} {class} {location:?}");
         }
         assert!(unresolved.is_empty(), "{} unresolved", unresolved.len());
         Ok(())
@@ -4005,6 +4228,48 @@ mod tests {
         crate::display_levels::set_active(0);
         println!("{tried} flights demolished and built again");
         assert!(tried > 0);
+        Ok(())
+    }
+
+    /// A session ended after build mode, because a query met the trees that
+    /// it had split and joined.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn radius_queries_know_the_trees_that_build_mode_split_and_joined() -> Result<()> {
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        const HOME: u64 = 0xAE66_0050_4969_0AF0;
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let [before, split, joined] =
+            crate::saved_native_reader::tool_edit::mouse_tests::trees_through_build_mode(HOME);
+        println!("trees and undecided objects: {before:?} {split:?} {joined:?}");
+        assert!(split.0 > before.0);
+        assert!(joined.0 < split.0);
+        assert_eq!([before.1, split.1, joined.1], [0; 3]);
+        Ok(())
+    }
+
+    /// Selecting a product, moving, pressing and releasing the mouse buys the
+    /// object and draws the wall.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn the_mouse_buys_an_object_and_draws_a_wall() -> Result<()> {
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        const HOME: u64 = 0xAE66_0050_4969_0AF0;
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let costs = crate::saved_native_reader::tool_edit::mouse_tests::buy_and_draw(HOME);
+        println!("object and wall cost {costs:?}");
         Ok(())
     }
 
@@ -5031,7 +5296,7 @@ mod tests {
             .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
             .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
         let matrices = saved_static_slots(
-            &saved,
+            &saved.objects,
             |key| {
                 load(key)
                     .ok()
@@ -5151,7 +5416,7 @@ mod tests {
         let graph = save_objects::parse(&bytes)?;
         let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
         let frames: HashMap<_, _> = saved_static_slots(
-            &saved,
+            &saved.objects,
             |key| {
                 crate::slots::find_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
                     .ok()?
@@ -5789,7 +6054,8 @@ mod tests {
             level: 0,
         });
         // A household boat docked on the lot keeps its own group and takes
-        // the lot from its root; an unattached object of another group does not.
+        // the lot from its root. An unattached object of a group that is no lot
+        // takes the lot under it.
         let mut docked = attached.clone();
         docked.guid = 9;
         docked.group = 777;
@@ -5823,7 +6089,49 @@ mod tests {
         edge.location.as_mut().unwrap().x = 0.999;
         let edge_rooms = [0.999, 1.001].map(|x| lot.room(&bytes, [x, 0.25], 0));
         assert_ne!(edge_rooms[0], edge_rooms[1]);
+        // Bit 0x800 is a floor cutout that is switched off, 0x20 a roof: only
+        // the latter says something about the place.
+        let [cutout, unkept, roof] = [(15, 0x882), (16, 0x806), (17, 0xa2)].map(|(guid, flags)| {
+            let mut object = ordinary.clone();
+            object.guid = guid;
+            object.location.as_mut().unwrap().flags = flags;
+            object
+        });
+        // A lamp of a group that is no lot, on the street and on a lot.
+        let mut street = foreign.clone();
+        street.guid = 18;
+        street.transform.as_mut().unwrap().position = [50.0, 0.0, 50.0];
+        street.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.0,
+            z: 0.0,
+            level: 0,
+        });
+        // The lot of such an object is its own group, so it has lost its place.
+        let mut strayed = street.clone();
+        strayed.guid = 19;
+        strayed.group = lot_id;
+        // An empty Location is no refusal, nor is that of an object in its slot.
+        let mut empty = ordinary.clone();
+        empty.guid = 20;
+        empty.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.0,
+            z: 0.0,
+            level: i32::MAX,
+        });
+        let mut held = docked.clone();
+        held.guid = 21;
+        let link = held.transform.as_mut().unwrap().parent.as_mut();
+        link.unwrap().guid = 20;
         let world = NativeObjects::from_saved(states.into_iter().chain([
+            cutout,
+            unkept,
+            roof,
+            street,
+            strayed,
+            empty,
+            held,
             book,
             edge,
             running,
@@ -5836,23 +6144,53 @@ mod tests {
             docked,
             foreign,
         ]))?;
-        let locations = saved_placed_locations(
+        let (locations, refused) = saved_placed_locations(
             &package,
             &world,
             group,
             &HashMap::from([(lot_id, lot)]),
-            |guid, id, local, level| {
-                [5, 6].contains(&guid) && id == lot_id && local == [1.75, 0.25] && level == 0
+            |saved| {
+                [5, 6, 10, 16].contains(&saved.object)
+                    && saved.lot == lot_id
+                    && saved.point == [1.75, 0.25]
+                    && saved.level == 0
             },
         );
-        assert_eq!(locations.len(), 10);
         assert_eq!(locations[&14].room, edge_rooms[1]);
-        for guid in [1, 2, 4, 5, 8, 9, 11, 12, 13] {
+        for guid in [1, 2, 4, 5, 8, 9, 10, 11, 12, 13, 15, 16] {
             let location = &locations[&guid];
             assert_eq!(
                 (location.lot, location.level, location.room),
-                (lot_id, 0, Some(25))
+                (lot_id, 0, Some(25)),
+                "{guid}"
             );
+        }
+        assert_eq!(locations[&17].room, Some(0));
+        assert_eq!(locations[&18], SavedPlacedLocation::outside(0));
+        let refused: std::collections::BTreeMap<_, _> = refused.into_iter().collect();
+        assert_eq!(
+            refused,
+            [
+                (3, "no_level"),
+                (6, "saved_point"),
+                (7, "shape_level"),
+                (19, "no_lot"),
+            ]
+            .into()
+        );
+        assert!([20, 21].iter().all(|guid| !locations.contains_key(guid)));
+        assert_eq!(locations.len() + refused.len() + 2, world.len());
+
+        // Neither 0x80 nor 0x20, on a lot and attached to nothing.
+        let mut off = levels_off_the_floor(&world, &locations, |id, _| {
+            assert_eq!(id, lot_id);
+            Some(1)
+        });
+        off.sort_unstable();
+        assert_eq!(off, [1, 2, 5, 10, 11, 12, 14, 16].map(|guid| (guid, 1)));
+        for floor in [Some(0), None] {
+            let off = levels_off_the_floor(&world, &locations, |_, _| floor);
+            assert_eq!(off, []);
         }
         Ok(())
     }
@@ -5936,19 +6274,34 @@ mod tests {
         let local = lot.local_position(position);
         assert!((local[0] - 2.0).abs() < 0.0001 && (local[1] - 3.0).abs() < 0.0001);
         let mut lots = HashMap::from([(42, lot)]);
-        assert_eq!(
-            saved_lot_at_position(&lots, position, local).map(|(id, ..)| id),
-            Some(42)
-        );
-        let rounded = local.map(|v| f32::from_bits(v.to_bits() + 2));
-        assert_eq!(
-            saved_lot_at_position(&lots, position, rounded).map(|(id, ..)| id),
-            Some(42)
-        );
-        assert!(saved_lot_at_position(&lots, position, [3.0, 2.0]).is_none());
-        assert!(saved_lot_at_position(&lots, lot.frame.origin, [0.0, 0.0]).is_none());
+        let lot_at = |lots: &_, position| saved_lot_at_position(lots, position).map(|(id, ..)| id);
+        assert_eq!(lot_at(&lots, position), Ok(42));
+        assert_eq!(lot_at(&lots, lot.frame.origin), Err("lot_edge"));
+        assert_eq!(lot_at(&lots, [100.0, 0.0, 18.0]), Err("no_lot"));
         lots.insert(43, lot);
-        assert!(saved_lot_at_position(&lots, position, local).is_none());
+        assert_eq!(lot_at(&lots, position), Err("two_lots"));
+    }
+
+    /// The points are those of saved windows, curtains and wall lamps.
+    #[test]
+    fn a_saved_point_may_be_snapped_to_the_middle_of_a_tile() {
+        for (point, saved, expected) in [
+            // The last digits differ from one run to the next.
+            ([1.75, 0.25], [1.7500002, 0.25], true),
+            ([5.146_423, 19.853_577], [5.5, 19.5], true),
+            ([2.853_576_7, 17.853_577], [2.5, 17.5], true),
+            ([6.999_511, 6.292_359], [7.5, 6.5], true),
+            ([0.15, 0.85], [0.0, 0.5], true),
+            // Off the half tiles, or a tile away.
+            ([1.75, 0.25], [1.75, 0.3], false),
+            ([1.75, 0.25], [2.75, 0.5], false),
+        ] {
+            assert_eq!(
+                is_saved_point(point, saved),
+                expected,
+                "{point:?} {saved:?}"
+            );
+        }
     }
 }
 

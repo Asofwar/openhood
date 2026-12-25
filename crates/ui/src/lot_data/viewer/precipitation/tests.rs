@@ -7,7 +7,10 @@ use glam::Vec3;
 use oh_render::preview::{
     wgpu, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
-use oh_world::{lot_weather::Snapshot, precipitation::Precipitation};
+use oh_world::{
+    lot_weather::{Haze, Snapshot},
+    precipitation::Precipitation,
+};
 
 use super::super::{
     open_lot_with_install, BuildingView, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot,
@@ -64,7 +67,12 @@ impl Stage {
     }
 
     fn weather(&mut self, kind: u32, strength: f32, seconds: f32) {
+        self.weather_under(Haze::default(), kind, strength, seconds);
+    }
+
+    fn weather_under(&mut self, haze: Haze, kind: u32, strength: f32, seconds: f32) {
         let mut state = Snapshot::default();
+        state.environment.haze = haze;
         state.environment.precipitation = Precipitation {
             kind,
             strength,
@@ -87,6 +95,7 @@ impl Stage {
         timestamps: bool,
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         let camera = LotCamera::facing(eye.into(), aim.into()).view(SIZE)?;
+        let camera = self.lot.weather_camera(camera)?;
         let options = LotFrameOptions {
             view,
             roofs: RoofVisibility::ExteriorOnly,
@@ -253,6 +262,16 @@ fn rain_falls_round_a_saved_house_and_not_in_it() -> Result<()> {
         let rain = stage.picture()?;
         save(&format!("{name}-rain"), &rain)?;
         assert_eq!(changed(&dry, &rain) > 0, wet, "{name}");
+        // The leaves themselves keep it dry, though the view does not hold them.
+        let disc = |corner: &[f32; 3]| {
+            corner[1] > tree.y + 3.
+                && Vec3::from_array(*corner).with_y(tree.y).distance(tree) < width
+        };
+        let sheets = stage.lot.rain.sheets();
+        assert!(
+            !sheets.iter().flatten().any(disc),
+            "{name}: a disc for a crown"
+        );
     }
     // From the hall below the roof, and from there into the yard. Crowns reach
     // over this part of it, so the trees have to go.
@@ -284,13 +303,86 @@ fn rain_falls_round_a_saved_house_and_not_in_it() -> Result<()> {
     Ok(())
 }
 
-/// Prints what rain adds to a frame, step by step. Dry and rainy blocks take
+/// The shared sky of the installed game at noon: clear and stormy.
+const CLEAR: Haze = Haze {
+    distances: [30., 4500., 1.],
+    horizon: [[0.392, 0.471, 0.725]; 2],
+    falling: 0.,
+};
+const STORMY: Haze = Haze {
+    distances: [0., 1000., 0.75],
+    horizon: [[0.51, 0.51, 0.608]; 2],
+    falling: 0.,
+};
+
+/// Every kind of weather a season script can ask for, from the street and
+/// from above.
+#[test]
+#[ignore = "requires the Aurora Skies P01 save, the game and a wgpu adapter"]
+fn every_weather_has_its_own_look() -> Result<()> {
+    let mut stage = Stage::open()?;
+    let [width, depth] = stage.lot.lot_extent;
+    let [x, z] = [width / 2., depth / 2.];
+    // Fog is thin over the few metres to the house and thick from afar.
+    for (name, pose, fogged) in [
+        ("street", [[x, 1.8, depth + 6.], [x, 3., z]], 0.),
+        ("high", [[x + 28., 32., z + 28.], [x, 0., z]], 0.2),
+    ] {
+        let view = BuildingView::Exterior;
+        stage.weather_under(CLEAR, 0, 0., 3.);
+        stage.settle(pose, view)?;
+        let dry = stage.picture()?;
+        save(&format!("{name}-clear"), &dry)?;
+        let mut shares = Vec::new();
+        for (kind, label) in [(2, "hail"), (3, "snow"), (4, "blizzard"), (6, "drizzle")] {
+            stage.weather_under(CLEAR, kind, 1., 3.);
+            stage.settle(pose, view)?;
+            let falling = stage.picture()?;
+            shares.push(changed(&dry, &falling));
+            // With the fog that the scripts ask for together with it.
+            let falls = Haze {
+                falling: 1.,
+                ..CLEAR
+            };
+            stage.weather_under(falls, kind, 1., 3.);
+            stage.settle(pose, view)?;
+            save(&format!("{name}-{label}"), &stage.picture()?)?;
+        }
+        eprintln!("{name}: changed pixels {shares:?}");
+        assert!(
+            shares.iter().all(|&share| share > 1000),
+            "{name}: {shares:?}"
+        );
+        // Five layers of the same flakes hide more than one.
+        assert!(shares[2] > 2 * shares[1], "{name}: {shares:?}");
+        // The heaviest fog comes with a sky as in a storm.
+        let fog = Haze {
+            falling: 1.,
+            ..STORMY
+        };
+        stage.weather_under(fog, 0, 0., 3.);
+        stage.settle(pose, view)?;
+        let foggy = stage.picture()?;
+        save(&format!("{name}-fog"), &foggy)?;
+        let share = changed(&dry, &foggy) as f32 / (SIZE[0] * SIZE[1]) as f32;
+        eprintln!("{name}: fog changes {share} of the picture");
+        assert!(share > fogged, "{name}: fog changes {share} of the picture");
+    }
+    Ok(())
+}
+
+/// Prints what rain adds to a frame, step by step. `OPENHOOD_TEST_FALLING`
+/// names another kind of weather than rain. Dry and rainy blocks take
 /// turns, for other work on the machine moves all the times. Meaningful in an
 /// optimized build only.
 #[test]
 #[ignore = "timing; requires the Aurora Skies P01 save, the game and a wgpu adapter"]
 fn cost_of_rain() -> Result<()> {
     const STEPS: [&str; 4] = ["processor", "color pass", "cover pass", "first frame"];
+    let kind: u32 = match std::env::var("OPENHOOD_TEST_FALLING") {
+        Ok(kind) => kind.parse()?,
+        Err(_) => 1,
+    };
     let mut stage = Stage::open()?;
     let [width, depth] = stage.lot.lot_extent;
     let [x, z] = [width / 2., depth / 2.];
@@ -308,7 +400,7 @@ fn cost_of_rain() -> Result<()> {
             let wet = start % 2;
             stage.weather(0, 0., 3.);
             stage.settle(pose, view)?;
-            stage.weather(wet as u32, 1., 3.);
+            stage.weather(wet as u32 * kind, 1., 3.);
             let mut longest = 0.0_f64;
             for _ in 0..60 {
                 let begin = Instant::now();
@@ -334,7 +426,7 @@ fn cost_of_rain() -> Result<()> {
         let camera = LotCamera::facing(pose[0].into(), pose[1].into()).view(SIZE)?;
         let mut uploads = Vec::new();
         for _ in 0..40 {
-            stage.weather(1, 1., 3.);
+            stage.weather(kind, 1., 3.);
             stage.settle(pose, view)?;
             stage.lot.release_rain();
             let mut longest = 0.0_f64;
@@ -361,7 +453,7 @@ fn cost_of_rain() -> Result<()> {
             uploads[uploads.len() / 2],
             uploads[uploads.len() - 1]
         );
-        stage.weather(1, 1., 3.);
+        stage.weather(kind, 1., 3.);
         stage.settle(pose, view)?;
         let mut times: [[Vec<f64>; 4]; 2] = Default::default();
         // The loaded model waits outside, so a start is only GPU setup.
@@ -372,7 +464,7 @@ fn cost_of_rain() -> Result<()> {
                 stage.lot.rain = kept.take().context("no rain model")?;
             }
             for frame in 0..40 {
-                stage.weather(wet as u32, wet as f32, 3. + frame as f32 / 60.);
+                stage.weather(wet as u32 * kind, wet as f32, 3. + frame as f32 / 60.);
                 let begin = Instant::now();
                 let (_, timing) = stage.submit(pose, view, true)?;
                 let processor = begin.elapsed().as_secs_f64() * 1000.;

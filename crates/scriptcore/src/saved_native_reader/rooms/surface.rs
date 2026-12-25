@@ -82,15 +82,17 @@ pub(in crate::saved_native_reader) fn resolve(
     Ok(Some(terrain_name(&table, index)?))
 }
 
-pub(super) fn contour(reader: &Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
-    with_world(reader, Some(package), |world| {
+/// The material that the contours of a level give to a part, or what they
+/// would give when the record of the lot was saved without them.
+pub(super) fn contour(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
+    let drawn = with_world(reader, Some(package), |world| {
         let lot = world.lot(id).ok_or(Unsupported)?;
         let [width, depth, _] = lot.grid_dimensions()?;
         if lot.layer(part.level).is_none()
             || part.tile[0] as u32 >= width
             || part.tile[1] as u32 >= depth
         {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let portals = world.lot_portals(id, None).ok_or(Unsupported)?;
         let geometry = portals.lot.geometry.as_ref().ok_or(Unsupported)?;
@@ -98,15 +100,19 @@ pub(super) fn contour(reader: &Reader, package: &Package, id: u64, part: Part) -
             && !lot.houseboat
             && !geometry.placement.terrain_footprints_ready(part.level)
         {
-            return Err(Unsupported);
+            return Ok(None);
         }
-        material(geometry, part)
+        material(geometry, part).map(Some)
     })
     .ok()
-    .context("unavailable terrain contours")
+    .context("unavailable terrain contours")?;
+    match drawn {
+        Some(material) => Ok(material),
+        None => terrain_surface::field::material(reader, package, id, part),
+    }
 }
 
-fn material(geometry: &LotGeometry, part: Part) -> Result<u32, Unsupported> {
+pub(super) fn material(geometry: &LotGeometry, part: Part) -> Result<u32, Unsupported> {
     let centre = part_centre(part.tile, part.sector);
     let probe = Probe::circle(centre, 0.01);
     for id in geometry.footprints_in(part.level, probe, false, &Default::default())? {

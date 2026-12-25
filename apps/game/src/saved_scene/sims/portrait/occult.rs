@@ -1,7 +1,7 @@
 //! Apply the prepared appearance to this draw only. The model's GEOM
 //! shader distinguishes skin, eyes and cutout hair sharing a diffuse map.
 use super::*;
-use oh_render::preview::{prepare_texture, PortraitProgram, PortraitSurface};
+use oh_render::preview::{prepare_texture, GhostSurface, PortraitProgram, PortraitSurface};
 use oh_scriptcore::thumbnail_frame::ghost;
 use oh_ui::lot_data::installed::portrait_lights;
 
@@ -31,25 +31,17 @@ fn change(state: u32) -> Option<Change> {
 fn surface(change: Change, shader: u32) -> Option<PortraitSurface> {
     use PortraitSurface::*;
     let matches = |names: &[&str]| names.iter().any(|name| name_hash(name) == shader);
-    if matches(&["SimEyes", "CasSimEyes", "SimGlass"]) {
-        return Some(if change == Change::Ghost {
-            GhostEyes
-        } else {
-            Eyes
+    if change == Change::Ghost {
+        return Some(match ghosts::surface(shader)? {
+            GhostSurface::Body => Ghost,
+            GhostSurface::Horse => GhostHorse,
+            GhostSurface::Fur => GhostFur,
+            GhostSurface::Hair => GhostHair,
+            GhostSurface::Eyes => GhostEyes,
         });
     }
-    if change == Change::Ghost {
-        return Some(
-            if matches(&["SimHair", "SimEyelashes", "CasSimHair", "CasSimHairSimple"]) {
-                GhostHair
-            } else if matches(&["SimHorse"]) {
-                GhostHorse
-            } else if matches(&["SimPetFur"]) {
-                GhostFur
-            } else {
-                Ghost
-            },
-        );
+    if matches(&["SimEyes", "CasSimEyes", "SimGlass"]) {
+        return Some(Eyes);
     }
     if matches!(change, Change::Vampire | Change::Genie)
         && (shader == 0x5388_1019
@@ -178,5 +170,7 @@ mod tests {
             surface(Change::Ghost, hair),
             Some(PortraitSurface::GhostHair)
         );
+        // A pet's face keeps its own material.
+        assert_eq!(surface(Change::Ghost, name_hash("simPetFace")), None);
     }
 }

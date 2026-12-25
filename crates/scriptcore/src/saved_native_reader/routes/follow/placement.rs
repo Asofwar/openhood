@@ -2,8 +2,9 @@
 
 use super::{Reader, Unsupported};
 use crate::saved_native_reader::{
-    camera, clear_lot_place, manager_for_position, SavedPlacedLocation,
+    camera, clear_lot_place, manager_for_position, motion, SavedPlacedLocation,
 };
+use oh_world::native_objects::NativeTransform;
 use std::io::Write;
 
 /// A lost camera target must be reported after releasing the reader lock.
@@ -13,6 +14,17 @@ pub(super) fn apply(
     position: [f32; 3],
     rotation: [f32; 4],
 ) -> Result<bool, Unsupported> {
+    if let Some((old, Some(frame))) = reader.world.edit_frame(guid) {
+        let changed = steer_held(reader, guid, (old, frame), position, rotation);
+        return changed.ok_or(Unsupported).inspect_err(|_| {
+            if reader.routes.trace.is_some() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ROUTE_FAIL follower={guid:016X} stage=placement reason=held_pose position={position:?}"
+                );
+            }
+        });
+    }
     let mut updates = Vec::new();
     let mut placement = None;
     let mut reason = "pose";
@@ -130,6 +142,38 @@ pub(super) fn apply(
     crate::saved_native_reader::motion::carry_stale_subtree(reader, guid);
     reader.touch(guid);
     Ok(camera::update_follow(reader))
+}
+
+/// A follower in a slot, as a Sim in a car, stays there: the step writes its
+/// pose in the frame of the slot, and the holder does not move. Its Location
+/// keeps the lot, level and room of the root and takes its own point.
+fn steer_held(
+    reader: &mut Reader,
+    guid: u64,
+    (old, frame): (NativeTransform, NativeTransform),
+    position: [f32; 3],
+    rotation: [f32; 4],
+) -> Option<bool> {
+    let world = &reader.world;
+    if !world.get(world.handle_for_guid(guid)?)?.spatial.steering {
+        return None;
+    }
+    let pose = NativeTransform {
+        position,
+        rotation,
+        parent: None,
+    };
+    let Some(local) = motion::relative_change(old, frame, pose)? else {
+        return Some(false);
+    };
+    let bases = motion::lag_bases(reader, guid);
+    motion::remember_shape_poses(reader, guid);
+    reader.world.write_edit_pose(guid, local)?;
+    crate::saved_native_reader::slot_links::follow_holder(reader, guid);
+    motion::trace_footprint_lag(reader, bases, "route");
+    motion::carry_stale_subtree(reader, guid);
+    reader.touch(guid);
+    Some(camera::update_follow(reader))
 }
 
 #[cfg(test)]
@@ -300,6 +344,132 @@ mod tests {
         drop(readers);
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
+    }
+
+    /// A step of a seated Sim turns and moves it in its slot. The car stays,
+    /// and so do the link and the lot of the root.
+    #[test]
+    fn a_seated_sim_takes_its_step_in_the_frame_of_the_slot() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut car = walker(1);
+        car.spatial.sim = false;
+        car.spatial.slots = true;
+        // A quarter turn: the local X axis of the car points along -Z.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        car.transform = Some(NativeTransform {
+            position: [3., 0., 3.],
+            rotation: [0., half, 0., half],
+            parent: None,
+        });
+        let seat = NativeParent {
+            guid: 1,
+            slot_hash: 7,
+            flags: [1, 0],
+        };
+        let held = |guid, parent| {
+            let mut held = walker(guid);
+            held.transform = Some(NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: Some(parent),
+            });
+            held
+        };
+        let mut sim = held(2, seat);
+        sim.spatial.slots = true;
+        let book = held(3, NativeParent { guid: 2, ..seat });
+        let frame = [[1., 0., 0., 1.], [0., 1., 0., 0.5], [0., 0., 1., 0.]];
+        let hand = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+        let place = || SavedPlacedLocation {
+            lot: LOT,
+            level: 0,
+            room: Some(0),
+        };
+        let links = [((1, 7), frame), ((2, 7), hand)];
+        let mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved_with_slots([car, sim, book], links)?,
+            [],
+            Vec::new(),
+            GLOBAL,
+            vec![SavedLotBinding {
+                id: LOT,
+                editable: 1,
+                reserved: 0,
+            }],
+            HashMap::from([(1, place()), (2, place()), (3, place())]),
+            Some(crate::saved_world_routing::routing_fixture(0, false)),
+        )?;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let car = reader.world.transform_pose(1).unwrap().position;
+        let step = [3.25, 0.5, 2.];
+        for _ in 0..2 {
+            assert!(super::apply(reader, 2, step, [0., 0., 0., 1.]).is_ok());
+            let world = &reader.world;
+            let near = |guid, [x, y, z]: [f32; 3]| {
+                let at = world.transform_pose(guid).unwrap().position;
+                let gap = [at[0] - x, at[1] - y, at[2] - z];
+                assert!(gap.iter().all(|v| v.abs() < 1e-4), "{guid} {at:?}");
+            };
+            near(1, car);
+            near(2, step);
+            near(3, [3.25, 1.5, 2.]);
+            let sim = world.get(world.handle_for_guid(2).unwrap()).unwrap();
+            let local = sim.transform.unwrap();
+            assert_eq!(local.parent, Some(seat));
+            // The seat is at (3, 0.5, 2), so the step goes along the local Z.
+            assert!((local.position[2] - 0.25).abs() < 1e-4);
+            assert!((local.rotation[1].abs() - half).abs() < 1e-4);
+            assert_eq!(reader.locations[&2].lot, LOT);
+        }
+        drop(readers);
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// The Sims in the vehicles of both saves take a step. Each was refused
+    /// for its pose before.
+    #[test]
+    #[ignore = "requires OPENHOOD_BOOT_SAVE, OPENHOOD_SECOND_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_sims_in_vehicles_take_a_step() {
+        use crate::saved_native_reader::placement::lot_mounted::tests::options::with_save;
+        for (var, count) in [("OPENHOOD_BOOT_SAVE", 2), ("OPENHOOD_SECOND_SAVE", 5)] {
+            let path = std::env::var_os(var).unwrap_or_else(|| panic!("missing {var}"));
+            with_save(std::path::Path::new(&path), |_| {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                let world = &reader.world;
+                let seated: Vec<_> = world
+                    .iter()
+                    .filter(|sim| sim.spatial.sim)
+                    .filter_map(|sim| {
+                        let parent = sim.transform?.parent?;
+                        let holder = world.get(world.handle_for_guid(parent.guid)?)?;
+                        (!holder.spatial.sim).then_some((sim.guid, parent))
+                    })
+                    .collect();
+                assert_eq!(seated.len(), count, "{var}");
+                for (sim, parent) in seated {
+                    let pose = |reader: &super::Reader, guid| {
+                        reader.world.transform_pose(guid).unwrap().position
+                    };
+                    let vehicle = pose(reader, parent.guid);
+                    let [x, y, z] = pose(reader, sim);
+                    let step = [x + 0.25, y, z];
+                    let done = super::apply(reader, sim, step, [0., 0., 0., 1.]);
+                    assert!(done.is_ok(), "{sim:016X}");
+                    let at = pose(reader, sim);
+                    let gap = std::array::from_fn::<_, 3, _>(|i| (at[i] - step[i]).abs());
+                    assert!(gap.iter().all(|&gap| gap < 1e-2), "{sim:016X} {gap:?}");
+                    assert_eq!(pose(reader, parent.guid), vehicle);
+                    let world = &reader.world;
+                    let state = world.get(world.handle_for_guid(sim).unwrap()).unwrap();
+                    assert_eq!(state.transform.unwrap().parent, Some(parent));
+                }
+            });
+        }
     }
 
     /// The shape stays behind while its owner walks. The next registration

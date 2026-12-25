@@ -275,6 +275,24 @@ pub type VisitSimFrameV5 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV5>, *mut c_void) -> i32;
 pub const SYMBOL_V5: &[u8] = b"oh_saved_visit_sim_pose_v5\0";
 
+/// V5 with the ghost look of the Sim and the clock its material moves by.
+#[repr(C)]
+pub struct SimActorV6 {
+    pub base: SimActorV5,
+    /// The type of the ghost, then the age, gender and species the scripts
+    /// passed along with it. A living Sim has type zero.
+    pub ghost: [u32; 2],
+    /// Scaled game time of the frame, which stands still while paused.
+    pub shader_seconds: f32,
+}
+
+/// Receives one borrowed V6 snapshot.
+pub type SimSinkV6 = extern "system" fn(*mut c_void, *const SimActorV6);
+/// Returns the placement count or a negative value on error.
+pub type VisitSimFrameV6 =
+    extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV6>, *mut c_void) -> i32;
+pub const SYMBOL_V6: &[u8] = b"oh_saved_visit_sim_pose_v6\0";
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn actor_records_extend_the_previous_abi_without_reordering_it() {
@@ -292,6 +310,10 @@ fn actor_records_extend_the_previous_abi_without_reordering_it() {
     assert_eq!(offset_of!(SimActorV5, base), 0);
     assert_eq!(offset_of!(SimActorV5, opacity), 128);
     assert_eq!(size_of::<SimActorV5>(), 136);
+    assert_eq!(offset_of!(SimActorV6, base), 0);
+    assert_eq!(offset_of!(SimActorV6, ghost), 136);
+    assert_eq!(offset_of!(SimActorV6, shader_seconds), 144);
+    assert_eq!(size_of::<SimActorV6>(), 152);
     assert_eq!(offset_of!(JointTranslationV1, translation), 4);
     assert_eq!(size_of::<JointTranslationV1>(), 16);
 }

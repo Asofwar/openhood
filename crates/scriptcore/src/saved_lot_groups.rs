@@ -56,14 +56,16 @@ fn has_saved_lot(
         .typed_record(data_record)
         .context("saved lot group data record")?;
     let class = &classes[class];
+    // A record without the two later lists comes from an older script assembly.
+    let fields: Vec<_> = class
+        .fields()
+        .map(|field| (field.name, field.kind))
+        .collect();
+    let known = [("mObjects", 1), ("mObjectGuids", 1), ("mTaskIndices", 1)];
     ensure!(
         class.plain_name() == Some(GROUP_DATA_CLASS)
-            && class.fields().map(|field| (field.name, field.kind)).eq([
-                ("mObjects", 1),
-                ("mObjectGuids", 1),
-                ("mTaskIndices", 1)
-            ])
-            && data.len() == 12,
+            && (fields == known || fields == known[..1])
+            && data.len() == 4 * fields.len(),
         "unsupported saved object group data fields"
     );
     let list_ref = word(data, 0)?;
@@ -137,6 +139,10 @@ mod tests {
     use oh_formats::save_objects;
 
     fn fixture() -> Vec<u8> {
+        fixture_with(&["mObjects", "mObjectGuids", "mTaskIndices"])
+    }
+
+    fn fixture_with(fields: &[&str]) -> Vec<u8> {
         let mut bytes = vec![0; 28];
         bytes[0..4].copy_from_slice(&0x500u32.to_le_bytes());
         bytes[4..8].copy_from_slice(b"OBJS");
@@ -145,11 +151,12 @@ mod tests {
             record_offsets.push(bytes.len() as u32);
             bytes.extend_from_slice(content);
         };
-        record(&[0x10, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let end = 5 + 4 * fields.len();
+        record(&[0x10, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..end]);
         record(&[0x10, 1, 0, 0, 0, 3, 0, 0, 0]);
         record(&[0x11, 1, 0, 0, 0, 0x10, 2, 0, 0, 0, 4, 0, 0, 0]);
         record(&[0x10, 3, 0, 0, 0]);
-        record(&[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        record(&[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..end]);
         let index_start = bytes.len() as u32;
         let record_count = record_offsets.len() as u32;
         for offset in record_offsets {
@@ -158,8 +165,8 @@ mod tests {
         let class_start = bytes.len() as u32;
         bytes.extend([0, GROUP_DATA_CLASS.len() as u8]);
         bytes.extend_from_slice(GROUP_DATA_CLASS.as_bytes());
-        bytes.push(3);
-        for name in ["mObjects", "mObjectGuids", "mTaskIndices"] {
+        bytes.push(fields.len() as u8);
+        for name in fields {
             bytes.push(name.len() as u8);
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(1);
@@ -195,6 +202,21 @@ mod tests {
         assert!(global_group(&graph, [(100, 0), (200, 0), (300, 0)], &lots).is_err());
         assert!(global_group(&graph, [(100, 4), (200, 0)], &lots).is_err());
         assert!(global_group(&graph, [(200, 0)], &lots).is_err());
+        Ok(())
+    }
+
+    /// The world of the university test was written by an older assembly.
+    #[test]
+    fn reads_a_group_of_an_older_assembly() -> Result<()> {
+        let bytes = fixture_with(&["mObjects"]);
+        let graph = save_objects::parse(&bytes)?;
+        assert_eq!(
+            global_group(&graph, [(100, 0), (200, 0)], &[100].into())?,
+            200
+        );
+        let bytes = fixture_with(&["mObjectGuids"]);
+        let graph = save_objects::parse(&bytes)?;
+        assert!(global_group(&graph, [(200, 0)], &Default::default()).is_err());
         Ok(())
     }
 }

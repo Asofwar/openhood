@@ -1,7 +1,8 @@
-//! Decides whether a saved object that lists no Animation component has one.
+//! Decides whether an object of a save or world that lists no Animation component has one.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 
 use anyhow::{Context, Result};
 use oh_dbpf::Tgi;
@@ -20,6 +21,21 @@ pub(crate) struct AnimationCensus {
     pub(crate) added: usize,
     pub(crate) absent: usize,
     pub(crate) unknown: usize,
+}
+
+impl fmt::Display for AnimationCensus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            listed,
+            added,
+            absent,
+            unknown,
+        } = self;
+        write!(
+            f,
+            "{listed} listed, {added} added by the catalog, {absent} absent, {unknown} unknown"
+        )
+    }
 }
 
 /// Settles the objects whose record does not list Animation.

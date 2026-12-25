@@ -428,6 +428,5 @@ fn the_fill_reproduces_stored_passages_and_completes_the_installed_worlds() {
         "the installed worlds need the pass: {opened}"
     );
     assert!(left.is_empty(), "open to every path type: {left:?}");
-    // Its key tables are of version 2.
-    assert_eq!(skipped, ["SWE7UniversityTest"]);
+    assert!(skipped.is_empty(), "unread key tables: {skipped:?}");
 }

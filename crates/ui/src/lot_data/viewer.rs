@@ -215,11 +215,18 @@ impl ClearNoonFog {
         let parameters = profile
             .fog_parameters(self.authored, focus_distance)
             .context("DrawDistance fog properties are unavailable")?;
-        let fog = TerrainFog::new(parameters, self.horizon)?;
+        self.over_water(parameters, self.horizon)
+    }
+
+    /// Fog above the sea and the tint below it, for the effective distances and the
+    /// horizon of the sky. The color of the water stays that of a clear noon, as the
+    /// sea itself does.
+    fn over_water(self, parameters: [f32; 3], horizon: [f32; 3]) -> Result<TerrainFog> {
+        let fog = TerrainFog::new(parameters, [0.; 3])?.with_weather(parameters, horizon, 0.)?;
         if let Some(water_color) = self.water_color {
             // The ordinary camera uses the effective fog end to tint the water and scale depth.
             let tint_weight = ((parameters[1] - 100.) / 2_000.).clamp(0., 1.);
-            let tint = Vec3::from_array(self.horizon)
+            let tint = Vec3::from_array(horizon)
                 .lerp(Vec3::from_array(water_color), tint_weight)
                 .to_array();
             fog.with_underwater(self.sea_surface_y, 5. * tint_weight, 0.04, tint)
@@ -3221,6 +3228,13 @@ impl OpenLot {
         let shadow_frustum =
             world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
         self.objects.hide_unbound(cas);
+        // The view of a basement leaves out everything outdoors.
+        let precipitation = if self.weather.exterior() {
+            self.weather.state.environment.precipitation
+        } else {
+            Default::default()
+        };
+        self.objects.set_rain(live && precipitation.falls());
         let (casters, mut frame) = if options.view == BuildingView::SavedExterior {
             (
                 shadow_frustum
@@ -3278,12 +3292,6 @@ impl OpenLot {
         indicators.retain(|draw| draw.visible(camera));
         let ground_visible =
             selected.is_none_or(|levels| ground_level.is_some_and(|level| levels.contains(&level)));
-        // The view of a basement leaves out everything outdoors.
-        let precipitation = if self.weather.exterior() {
-            self.weather.state.environment.precipitation
-        } else {
-            Default::default()
-        };
         let mut burnt = if cas {
             Vec::new()
         } else {
@@ -3759,6 +3767,53 @@ mod camera_tests {
             }
         }
         top
+    }
+
+    /// Reads every lot of every installed world, as entering the lot does.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, reads OPENHOOD_USER_DIR too"]
+    fn every_lot_of_the_installed_worlds_is_read() -> Result<()> {
+        let mut pending = vec![PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        )];
+        if let Some(user) = std::env::var_os("OPENHOOD_USER_DIR") {
+            pending.push(PathBuf::from(user).join("InstalledWorlds"));
+        }
+        let mut worlds = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for file in std::fs::read_dir(dir)? {
+                let path = file?.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("world"))
+                {
+                    worlds.push(path);
+                }
+            }
+        }
+        worlds.sort();
+        let mut refused = 0;
+        for world in &worlds {
+            let package = oh_dbpf::Package::open(world)?;
+            let lots = package
+                .entries()
+                .iter()
+                .map(|entry| entry.tgi)
+                .filter(|key| key.type_id == oh_formats::types::LDES);
+            let (mut read, mut errors) = (0, BTreeMap::<String, Vec<Tgi>>::new());
+            for key in lots {
+                match installed::read_lot(world, key) {
+                    Ok(_) => read += 1,
+                    Err(error) => errors.entry(format!("{error:#}")).or_default().push(key),
+                }
+            }
+            println!("LOTS\t{}\t{read}\t{errors:?}", world.display());
+            refused += errors.len();
+        }
+        ensure!(!worlds.is_empty() && refused == 0, "{refused} refusals");
+        Ok(())
     }
 
     /// Every wall edge of a save becomes a wall, and the walls under roofs and

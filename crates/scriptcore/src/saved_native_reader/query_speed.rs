@@ -22,8 +22,9 @@ fn with_reader<R>(f: impl FnOnce(&mut Reader) -> R) -> R {
 /// Placed objects that `wanted` accepts, in handle order.
 fn placed(wanted: impl Fn(&NativeObjectState) -> bool) -> Vec<(u64, [f32; 3])> {
     with_reader(|reader| {
-        (0..u32::try_from(reader.world.len() * 2).expect("object count"))
-            .filter_map(|handle| reader.world.get(handle))
+        reader
+            .world
+            .iter()
             .filter(|object| wanted(object))
             .filter_map(|object| Some((object.guid, object.world_position()?)))
             .collect()
