@@ -203,9 +203,9 @@ pub(crate) fn stage(
         &world,
         placed.global_group,
         &described.footprints,
-        |saved| fits_routing(&routing, package, saved),
+        |saved| fits_saved_level(&routing, package, saved),
     );
-    trace_unplaced(&unplaced, &world, &described.footprints);
+    trace_unplaced(&world, &described.footprints, &unplaced);
     let mut checks = std::collections::BTreeMap::new();
     for (_, check) in &unplaced {
         *checks.entry(check).or_insert(0) += 1;
