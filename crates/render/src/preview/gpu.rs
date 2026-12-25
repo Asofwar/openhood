@@ -359,6 +359,27 @@ impl GpuMesh {
         solid.or(self.sim.as_ref())
     }
 
+    /// Puts other color maps on the same parts, as bound by
+    /// [`PreviewRenderer::bind_character_colors`]. What was added to the mesh
+    /// since its upload stays.
+    pub fn set_character_colors(
+        &mut self,
+        materials: GpuMaterials,
+        part_images: Vec<Option<usize>>,
+    ) -> Result<()> {
+        ensure!(
+            part_images.len() == self.draws.len()
+                && part_images
+                    .iter()
+                    .flatten()
+                    .all(|&index| index < materials.bindings.len()),
+            "mesh draw ranges do not match the material bindings"
+        );
+        self.materials = materials;
+        self.part_images = part_images;
+        Ok(())
+    }
+
     fn has_solid_part(&self, part: usize) -> bool {
         !self.meteor_shadow
             && !self.particle_jets.iter().any(|jet| jet.ordinal == part)

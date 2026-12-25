@@ -16,9 +16,22 @@ pub use pelt::{apply_animal_body, apply_hair, paint_pelt, Marking, PeltLayer};
 pub use skin::prepare_skin_tone;
 
 use crate::{
-    gpu_texture::{image, upload},
+    gpu_texture::{image, upload_levels},
     preview::{PixelLayout, PreparedTexture},
 };
+
+/// The compositor has no room for another map. It has again once others are
+/// released, unlike with an error of the material itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetExceeded;
+
+impl std::fmt::Display for BudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("character material texture budget exceeded")
+    }
+}
+
+impl std::error::Error for BudgetExceeded {}
 
 /// Texture interpretation used for a composed map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,6 +164,11 @@ impl Compositor {
     /// Reports output payloads and temporary textures in flight.
     pub fn resident_bytes(&self) -> usize {
         *self.resident.lock().unwrap()
+    }
+
+    /// The most that [`Self::resident_bytes`] can report.
+    pub fn budget_bytes(&self) -> usize {
+        self.budget
     }
 
     /// Queues source-over composition and returns an owned, straight-alpha texture.
@@ -332,7 +350,7 @@ impl Compositor {
         *resident = resident
             .checked_add(bytes)
             .filter(|&new| new <= self.budget)
-            .context("character material texture budget exceeded")?;
+            .ok_or(BudgetExceeded)?;
         Ok(Allocation {
             bytes,
             resident: self.resident.clone(),
@@ -419,9 +437,11 @@ fn layer_binding(
     vertex_masks: bool,
 ) -> BindGroup {
     let (data, mask, opacity) = source;
-    let color = upload(device, queue, data, srgb).create_view(&Default::default());
-    let mask_view =
-        mask.map(|mask| upload(device, queue, mask, false).create_view(&Default::default()));
+    // The passes read the full level only, so a source needs no smaller ones.
+    let upload =
+        |data, srgb| upload_levels(device, queue, data, srgb, &[]).create_view(&Default::default());
+    let color = upload(data, srgb);
+    let mask_view = mask.map(|mask| upload(mask, false));
     let mask_mode = if mask.is_some() {
         1 + u32::from(vertex_masks)
     } else {

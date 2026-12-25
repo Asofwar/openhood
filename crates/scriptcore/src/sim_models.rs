@@ -1090,6 +1090,49 @@ pub(crate) mod tests {
         let look = [5, 0x2010];
         assert_eq!(visits.ghosts, [(look, 7.5), (look, 8.)]);
         assert_eq!(visits.translations, [end; 4]);
+        // A model that cannot be sent leaves its Sim and the others in the frame.
+        let State::Built(good) = &nodes[0].state else {
+            unreachable!()
+        };
+        let mut broken = Model::clone(good);
+        broken.scene = Arc::new(character_assembly::CharacterScene {
+            parts: Vec::new(),
+            bounds: None,
+            issues: Vec::new(),
+            usable: true,
+        });
+        let good = std::mem::replace(&mut nodes[0].state, State::Built(Arc::new(broken)));
+        let [bad] = nodes;
+        let whole = Node {
+            guid: 5,
+            handle: 8,
+            level: bad.level,
+            world: bad.world,
+            state: good,
+            samples: bad.samples.clone(),
+            rotations: bad.rotations.clone(),
+            translations: bad.translations.clone(),
+            rig: bad.rig,
+            opacity: 1.,
+            ghost: [0; 2],
+        };
+        let mut visits = Visits::default();
+        let context = std::ptr::from_mut(&mut visits).cast();
+        let nodes = [bad, whole];
+        assert_eq!(
+            visit_nodes(&nodes, || Ok(vfs), None, Sink::V2(sink), context)?,
+            1
+        );
+        assert_eq!(visits.seen, [(5, 8, READY, 23)]);
+        let mut visits = Visits::default();
+        let context = std::ptr::from_mut(&mut visits).cast();
+        assert_eq!(
+            visit_nodes(&nodes, || Ok(vfs), None, Sink::V5(faded), context)?,
+            2
+        );
+        let both = [(0x1_0000_0004, 7, READY, 23), (5, 8, READY, 23)];
+        assert_eq!(visits.seen, both);
+        assert_eq!(visits.uploads, [(3, 3, 3)]);
         Ok(())
     }
 

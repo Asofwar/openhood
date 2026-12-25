@@ -292,7 +292,7 @@ fn the_frame_time_of_a_crowd_with_and_without_ghosts() -> Result<()> {
     let mut scene = Scene {
         pipelines: Some(Pipelines {
             skinning: SkinningPipeline::new(&stage.render.device)?,
-            colors: Compositor::new(&stage.render.device, 8 * ASSET_BUDGET),
+            colors: Compositor::new(&stage.render.device, 8 * ASSET_BUDGET).into(),
         }),
         ..Default::default()
     };

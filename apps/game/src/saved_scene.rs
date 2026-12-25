@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use eframe::egui_wgpu::WgpuSetupExisting;
+use oh_render::character_material::Compositor;
 use oh_render::preview::{
     wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
 };
@@ -80,6 +81,7 @@ mod weather;
 mod window;
 
 use device::{Next, Patient, Rebuild, Retry};
+use sims::portrait::elsewhere::Elsewhere;
 
 pub(super) use window::{
     interventions, requested_death, requested_events, requested_follow, requested_save,
@@ -1556,6 +1558,10 @@ struct SavedSceneRenderer {
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
     object_budget: u64,
+    /// Composes the colors of the Sims on all lots within one budget.
+    sim_colors: Arc<Compositor>,
+    /// The unreadable design images that the log has named.
+    bad_images: BTreeSet<oh_dbpf::Tgi>,
     /// The lot is only being made ready: it loads, but draws no picture.
     unseen: bool,
     lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
@@ -1563,7 +1569,7 @@ struct SavedSceneRenderer {
     /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
     active_lot_high_lod: Option<bool>,
     particles: particles::SceneParticles,
-    portraits: sims::portrait::elsewhere::Elsewhere,
+    portraits: Elsewhere,
     frames: u64,
     /// The pending nodes, walls and lighting of the last drawn active lot.
     last_answer: Option<(u64, u32, Status, Status)>,
@@ -1610,6 +1616,10 @@ impl Rebuild for SavedSceneRenderer {
         self.last_answer = old.last_answer;
         self.devices = old.devices + 1;
         self.object_budget = device::object_budget(&self.adapter, true);
+        let budget = device::sim_budget(&self.adapter, true);
+        self.sim_colors = Arc::new(Compositor::new(&self.device, budget));
+        self.bad_images = old.bad_images;
+        self.portraits = Elsewhere::sharing(&self.device, &self.sim_colors)?;
         self.live_shadows = old.live_shadows;
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
@@ -1644,6 +1654,9 @@ impl SavedSceneRenderer {
         let preview = Arc::new(PreviewRenderer::new(&device, &queue));
         let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
         let target = RenderTarget::new(&device, FRAME_SIZE);
+        let sim_budget = device::sim_budget(&adapter, false);
+        let sim_colors = Arc::new(Compositor::new(&device, sim_budget));
+        let portraits = Elsewhere::sharing(&device, &sim_colors)?;
         finish_gpu_work(&device, validation)?;
         Ok(Self {
             loader: Default::default(),
@@ -1659,6 +1672,8 @@ impl SavedSceneRenderer {
             preview,
             renderer,
             object_budget,
+            sim_colors,
+            bad_images: BTreeSet::new(),
             screen_effect: None,
             target,
             detail_target: None,
@@ -1667,7 +1682,7 @@ impl SavedSceneRenderer {
             live_shadows: None,
             active_lot_high_lod: None,
             particles: Default::default(),
-            portraits: Default::default(),
+            portraits,
             frames: 0,
             last_view: None,
             redraw_failed: false,
@@ -1754,8 +1769,8 @@ impl SavedSceneRenderer {
         let state = LotState::read(sources, lot_id)?;
         if !matches!(self.lots.get(&lot_id), Some((opened, ..)) if *opened == state) {
             let lot = self.opening(game, selection, sources)?(&AtomicBool::new(false))?;
-            self.lots
-                .insert(lot_id, (state, lot, sims::Scene::default()));
+            let sims = sims::Scene::sharing(&self.device, &self.sim_colors)?;
+            self.lots.insert(lot_id, (state, lot, sims));
         }
         Ok(())
     }
@@ -1775,9 +1790,13 @@ impl SavedSceneRenderer {
         self.loader = loader;
         if let Some((lot_id, state, mut lot)) = opened {
             lot.set_watched(false);
-            let lot = (state, lot, sims::Scene::default());
-            if let Some((_, old, _)) = self.lots.insert(lot_id, lot) {
-                lot_loader::discard(old);
+            let sims =
+                sims::Scene::sharing(&self.device, &self.sim_colors).unwrap_or_else(|error| {
+                    eprintln!("Sims of lot {lot_id:016X}: {error:#}");
+                    Default::default()
+                });
+            if let Some((_, old, sims)) = self.lots.insert(lot_id, (state, lot, sims)) {
+                lot_loader::discard((old, sims));
             }
         }
     }
@@ -1843,7 +1862,7 @@ impl SavedSceneRenderer {
                 )
             },
             |handle, guid| lots.values().any(|(.., sims)| sims.holds(handle, guid)),
-            lot.asset_vfs(),
+            lot.character_assets(),
             (&self.device, &self.queue),
             &self.preview,
         );
@@ -1877,8 +1896,8 @@ impl SavedSceneRenderer {
 
     fn close_lot(&mut self, lot: u64) {
         self.loader.withdraw(lot);
-        if let Some((_, lot, _)) = self.lots.remove(&lot) {
-            lot_loader::discard(lot);
+        if let Some((_, lot, sims)) = self.lots.remove(&lot) {
+            lot_loader::discard((lot, sims));
         }
     }
 
@@ -1910,8 +1929,11 @@ impl SavedSceneRenderer {
             .and_then(|state| self.lots.get(&state.focus))
             .map(|(_, lot, _)| lot.houseboat);
         if live.is_some() {
-            for (_, (_, lot, _)) in self.lots.iter_mut().filter(|(&id, _)| id != lot_id) {
+            for (id, (_, lot, sims)) in self.lots.iter_mut().filter(|(&id, _)| id != lot_id) {
                 lot.release_rain();
+                if let Err(error) = sims.rest(lot, (&self.device, &self.queue), &self.preview) {
+                    eprintln!("Sims of lot {id:016X} keep their memory: {error:#}");
+                }
             }
         }
         let (_, lot, sims) = self
@@ -2028,9 +2050,10 @@ impl SavedSceneRenderer {
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
             .unwrap_or_default();
-        lot.set_design_images(&bound, |key| match live {
-            Some((sources, _)) => sources.materials.design_image(key),
-            None => Ok(None),
+        let bad_images = &mut self.bad_images;
+        lot.set_design_images(&bound, |key| {
+            let image = live.map(|(sources, _)| sources.materials.design_image(key));
+            Ok(image.and_then(|image| materials::readable(bad_images, key, image)))
         })?;
         lot.set_object_materials(&bound);
         lot.set_object_overlays(&overlays);
@@ -2093,6 +2116,7 @@ impl SavedSceneRenderer {
             (target, camera, BuildingView::Exterior, false)
         };
         let camera = lot.weather_camera(camera)?;
+        sims.see(&camera);
         let view = lot.weather_view(view);
         let wall_focus = live.filter(|_| cut).and_then(|(sources, _)| {
             cutaway_point(

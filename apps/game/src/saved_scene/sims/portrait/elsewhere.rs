@@ -1,9 +1,11 @@
 //! Models of the Sims in the HUD that no open lot holds, for their portraits.
 use std::cell::Cell;
 
+use oh_assets::AssetServer;
 use oh_scriptcore::sim_frame::{NeedSimModelV1, SimSinkV2};
 
 use super::*;
+use crate::saved_scene::sims::dresser::{Dresser, Work};
 
 /// The household is in the HUD wherever the camera and its Sims are, so its
 /// portraits must not depend on the lots that the renderer has open.
@@ -16,23 +18,35 @@ pub(in crate::saved_scene) struct Elsewhere {
     /// outfit, so none of them is tried again while the HUD asks for it.
     failed: BTreeMap<u32, u64>,
     pipelines: Option<Pipelines>,
+    dresser: Dresser,
     pub(in crate::saved_scene) error: Option<String>,
 }
 
 impl Elsewhere {
+    /// The colors share the budget of the renderer.
+    pub(in crate::saved_scene) fn sharing(
+        device: &wgpu::Device,
+        colors: &Arc<Compositor>,
+    ) -> Result<Self> {
+        Ok(Self {
+            pipelines: Some(Pipelines::sharing(device, colors)?),
+            ..Default::default()
+        })
+    }
+
     /// Reads which models the Sims have now and loads one that is neither held
-    /// here nor `open` on a lot. One upload in a frame keeps the frame short.
+    /// here nor `open` on a lot. Its colors are composed on another thread.
     /// An error leaves the other Sims to the next frames.
     pub(in crate::saved_scene) fn refresh(
         &mut self,
         visit: impl FnOnce(NeedSimModelV1, SimSinkV2, *mut c_void) -> i32,
         open: impl Fn(u32, u64) -> bool,
-        vfs: &Vfs,
+        assets: &AssetServer,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<()> {
         let asked = Cell::new(None);
-        let loaded = self.load_one(visit, open, &asked, vfs, gpu, preview);
+        let loaded = self.load_one(visit, open, &asked, assets, gpu, preview);
         // Only the Sim asked for brings a model. Any other error may pass.
         let bad = loaded.as_ref().is_err_and(|error| error.is::<BadModel>());
         if let Some((handle, guid)) = asked.get().filter(|_| bad) {
@@ -47,19 +61,19 @@ impl Elsewhere {
         visit: impl FnOnce(NeedSimModelV1, SimSinkV2, *mut c_void) -> i32,
         open: impl Fn(u32, u64) -> bool,
         asked: &Cell<Option<(u32, u64)>>,
-        vfs: &Vfs,
+        assets: &AssetServer,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<()> {
-        let (actors, failed) = (&self.actors, &self.failed);
+        let (actors, failed, dresser) = (&self.actors, &self.failed, &self.dresser);
         let mut collector = Collector {
-            vfs,
             has_root: &|_| false,
             active: &|handle, guid| {
                 let held = open(handle, guid)
                     || actors.get(&handle).is_some_and(|(a, _)| a.guid == guid)
                     || failed.get(&handle) == Some(&guid)
-                    || asked.get().is_some();
+                    || asked.get().is_some()
+                    || dresser.busy();
                 if !held {
                     asked.set(Some((handle, guid)));
                 }
@@ -83,18 +97,47 @@ impl Elsewhere {
             "incomplete portrait Sims"
         );
         let inputs = collector.inputs;
+        for input in inputs.values() {
+            input.check()?;
+        }
         self.current = inputs.keys().copied().collect();
         self.failed.retain(|handle, _| inputs.contains_key(handle));
         self.actors
             .retain(|handle, (actor, _)| inputs.contains_key(handle) && !open(*handle, actor.guid));
+        let wanted: BTreeMap<u32, u64> = inputs.iter().map(|(&id, i)| (id, i.guid)).collect();
+        self.dresser
+            .retain(|handle, guid| wanted.get(&handle) == Some(&guid));
+        let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
         for (handle, input) in inputs {
             if let Some(model) = input.model {
-                let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-                let built = pipelines
-                    .upload(input.guid, model, vfs, gpu, preview)
-                    .context(BadModel)?;
-                self.actors.insert(handle, built);
+                let model = model.context(BadModel)?;
+                let ready = model.outfit().and_then(|(key, bytes, materials)| {
+                    tcc::lookup((key, bytes, &materials), [u32::MAX; 2])
+                });
+                self.dresser.start(
+                    (handle, input.guid),
+                    Work::New(Box::new(model), ready.map(|colors| (colors, true))),
+                    assets.shared_vfs(),
+                    gpu,
+                    &pipelines.colors,
+                )?;
             }
+        }
+        // A frame does not wait for the model, but a test does.
+        #[cfg(test)]
+        self.dresser.wait();
+        while let Some(((handle, guid), dressed)) = self.dresser.take() {
+            if wanted.get(&handle) != Some(&guid) {
+                continue;
+            }
+            // The Sim that failed may not be the one asked for in this frame.
+            asked.set(Some((handle, guid)));
+            let dressed = dressed.context(BadModel)?;
+            let model = dressed.model.context("missing dressed model")?;
+            let (actor, mesh, _) = pipelines
+                .bind(guid, model, &dressed.colors, gpu, preview)
+                .context(BadModel)?;
+            self.actors.insert(handle, (actor, mesh));
         }
         Ok(())
     }
