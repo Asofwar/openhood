@@ -7,7 +7,9 @@ using OpenHood.Compat;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Core;
+using Sims3.Gameplay.Objects.Vehicles;
 using Sims3.Gameplay.Services;
+using Sims3.Gameplay.Situations;
 using Sims3.SimIFace;
 
 public static class LiveEventsTests
@@ -31,6 +33,8 @@ public static class LiveEventsTests
             return 0;
         }
         VerifyBurglar();
+        VerifyServices();
+        VerifyUfo();
         VerifyRefusals();
         VerifyDebugInteraction();
         VerifyQueue();
@@ -59,7 +63,7 @@ public static class LiveEventsTests
         Require(Log.Count == 0, "an unchanged state is not logged again");
 
         var thief = new Sim("Bo Thief", 2);
-        var visit = new BurglarSituation { Worker = thief };
+        var visit = new BurglarSituation(burglar, ada.LotHome) { Worker = thief };
         burglar.IsRequested = false;
         Observe(events, 6);
         RequireOnly("EVENT_STATE 1 burglar@3 BurglarSituation; participants Bo Thief 0x0000000000000002");
@@ -77,9 +81,9 @@ public static class LiveEventsTests
         Require(Log.Count == 0, "an event ends once");
 
         // A situation that was there before belongs to nobody's request.
-        new BurglarSituation { Worker = thief };
         events = Request("burglar,repo-man");
         var repo = Service.Add("Repoman");
+        new ServiceSituation(repo, ada.LotHome) { Worker = thief };
         Service.Add("Burglar").IsRequested = true;
         Observe(events, 1);
         Simulator.RunTasks();
@@ -87,6 +91,68 @@ public static class LiveEventsTests
             && Logged("EVENT_START 2 repo-man in game minute 1: Repoman is requested for the home lot"),
             "one line for each event");
         Require(home.DelinquentFunds == 5000 && repo.Calls.Count == 1, "the repo man comes for unpaid bills");
+    }
+
+    // Another service, and the same one on another lot, belong to other events.
+    private static void VerifyServices()
+    {
+        object events = Request("burglar@1,repo-man@2");
+        var burglar = Service.Add("Burglar");
+        var repo = Service.Add("Repoman");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Log.Clear();
+
+        var elsewhere = new BurglarSituation(burglar, new Lot(8)) { Worker = new Sim("Al Other", 4) };
+        var debt = new ServiceSituation(repo, ada.LotHome) { Worker = new Sim("Rex Repo", 3) };
+        repo.IsRequested = false;
+        Observe(events, 3);
+        RequireOnly("EVENT_STATE 2 repo-man@2 ServiceSituation; participants Rex Repo 0x0000000000000003");
+        var theft = new BurglarSituation(burglar, ada.LotHome) { Worker = new Sim("Bo Thief", 2) };
+        burglar.IsRequested = false;
+        Observe(events, 4);
+        RequireOnly("EVENT_STATE 1 burglar@1 BurglarSituation; participants Bo Thief 0x0000000000000002");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(theft);
+        Observe(events, 5);
+        RequireOnly("EVENT_END 1 burglar@1 after 4 game minutes: the last ServiceSituation is over; "
+            + "participants Bo Thief 0x0000000000000002");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(debt);
+        Observe(events, 6);
+        RequireOnly("EVENT_END 2 repo-man@2 after 4 game minutes: the last ServiceSituation is over; "
+            + "participants Rex Repo 0x0000000000000003");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(elsewhere);
+    }
+
+    // The game's own test of the invasion chooses the UFO.
+    private static void VerifyUfo()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP8);
+        LotManager.AllLots.Add(new Lot(7));
+        LotManager.AllLots.Add(new Lot(9) { IsCommunityLot = true });
+        Queries.Objects.Clear();
+        object events = Request("ufo,ufo@2,ufo@3");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 ufo there is no UFO in the world; needs EP8, a UFO with laser cannons ");
+
+        var plain = new CarUFO(20);
+        Queries.Objects.Add(plain);
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 2 ufo@2 the game's own test of InvadeCommunityLot answers Def_TestFailed "
+            + "(needs lasers); needs EP8, a UFO with laser cannons ");
+        Require(!plain.HasJig, "a refused invasion leaves nothing behind");
+
+        var armed = new CarUFO(21) { LaserCannons = true };
+        Queries.Objects.Add(armed);
+        Observe(events, 3);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 3 ufo@3 in game minute 3: UFOInvasionSituation; "
+            + "participants Ada Lane 0x0000000000000001");
+        Require(!plain.HasJig && armed.HasJig && UFOInvasionSituation.Last == "lot 9 UFO 21", "the armed UFO invades");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Clear();
     }
 
     private static void VerifyRefusals()
@@ -213,9 +279,24 @@ public static class LiveEventsTests
         Simulator.Refuse = false;
         Log.Clear();
 
-        Service.AllServices[1].Error = "the scene is gone";
+        // The first look at the state can fail as well.
+        events = Request("burglar");
+        Service.Add("Burglar").ErrorAfterRequest = "no state";
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Simulator.Dropped == 0, "the log has the error, the task has none");
+        RequireOnly("EVENT_OPEN 1 burglar its state cannot be read: System.InvalidOperationException: no state");
+        Stop(events);
+        Require(Log.Count == 0, "the event is closed already");
+
+        events = Request("service:maid");
+        Service.Add("Maid");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Log.Clear();
+        Service.AllServices[0].Error = "the scene is gone";
         Observe(events, 3);
-        RequireOnly("EVENT_OPEN 2 service:maid its state cannot be read any more: "
+        RequireOnly("EVENT_OPEN 1 service:maid its state cannot be read: "
             + "System.InvalidOperationException: the scene is gone");
     }
 
@@ -386,6 +467,12 @@ namespace Sims3.SimIFace
         public static bool IsInstalled(ProductVersion pack) { return Packs.Contains(pack); }
     }
 
+    public static class Queries
+    {
+        public static readonly List<object> Objects = new List<object>();
+        public static object[] GetObjects(Type type) { return Objects.FindAll(type.IsInstanceOfType).ToArray(); }
+    }
+
     public static class Simulator
     {
         public static readonly List<object> Tasks = new List<object>();
@@ -521,13 +608,20 @@ namespace Sims3.Gameplay.Autonomy
 {
     public sealed class InteractionObjectPair
     {
-        public InteractionObjectPair(Interactions.InteractionDefinition definition, Interfaces.IGameObject target) { }
+        public InteractionObjectPair(Interactions.InteractionDefinition definition, Interfaces.IGameObject target)
+        {
+            Target = target;
+        }
+
+        public Interfaces.IGameObject Target { get; private set; }
     }
 
     public abstract class Situation
     {
         public static List<Situation> sAllSituations = new List<Situation>();
         private readonly Dictionary<Sim, bool> sims = new Dictionary<Sim, bool>();
+        protected Situation(Lot lot) { Lot = lot; }
+        public Lot Lot { get; private set; }
         public Situation Child { get; set; }
         public ICollection<Sim> SimsWithInteractions { get { return sims.Keys; } }
     }
@@ -629,6 +723,7 @@ namespace Sims3.Gameplay.Core
         private readonly ulong id;
         public Lot(ulong id) { this.id = id; }
         public ulong LotId { get { return id; } }
+        public bool IsCommunityLot { get; set; }
     }
 
     public static class PlumbBob
@@ -640,6 +735,7 @@ namespace Sims3.Gameplay.Core
     {
         private static readonly List<Sim> List = new List<Sim>();
         public static IList<Sim> Actors { get { return List; } }
+        public static readonly List<Lot> AllLots = new List<Lot>();
     }
 
     public static class Cheats
@@ -684,6 +780,7 @@ namespace Sims3.Gameplay.Services
         public ServiceType ServiceType { get; private set; }
         public bool IsRequested;
         public string Error;
+        public string ErrorAfterRequest;
 
         public static Service Add(string kind)
         {
@@ -696,6 +793,7 @@ namespace Sims3.Gameplay.Services
         {
             Calls.Add("lot " + lot.LotId + " " + active + " " + sim);
             IsRequested = active;
+            Error = ErrorAfterRequest;
         }
 
         public bool IsServiceRequested(Lot lot)
@@ -710,13 +808,90 @@ namespace Sims3.Gameplay.Services
 
     public class ServiceSituation : Autonomy.Situation
     {
+        public readonly Service Service;
         public Sim Worker;
+
+        public ServiceSituation(Service service, Lot lot) : base(lot)
+        {
+            Service = service;
+            sAllSituations.Add(this);
+        }
     }
 
     public sealed class BurglarSituation : ServiceSituation
     {
-        public sealed class Steal : Autonomy.Situation { }
+        public sealed class Steal : Autonomy.Situation
+        {
+            public Steal() : base(null) { }
+        }
+
         public readonly List<Sim> Helpers = new List<Sim>();
-        public BurglarSituation() { sAllSituations.Add(this); }
+        public BurglarSituation(Service service, Lot lot) : base(service, lot) { }
+    }
+}
+
+namespace Sims3.Gameplay.Situations
+{
+    public sealed class UFOInvasionSituation : Autonomy.Situation
+    {
+        public static string Last;
+        public readonly Sim Invader;
+
+        private UFOInvasionSituation(Lot lot, Sim invader) : base(lot) { Invader = invader; }
+
+        public static UFOInvasionSituation Create(Lot lot, Sim invader, CarUFO ufo, bool fromInventory)
+        {
+            var situation = new UFOInvasionSituation(lot, invader);
+            sAllSituations.Add(situation);
+            Last = "lot " + lot.LotId + " UFO " + ufo.ObjectId;
+            return situation;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.Island
+{
+    public static class UnchartedIslandMarker
+    {
+        public static bool DoesLotHaveUnchartedIslandMarker(Lot lot) { return false; }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.Vehicles
+{
+    public sealed class CarUFO : Abstracts.GameObject
+    {
+        public bool LaserCannons;
+        public bool HasJig;
+
+        public CarUFO(ulong id) : base(id) { }
+        public bool CreateInvasionJig() { return HasJig = true; }
+        public void CleanupInvasionJig() { HasJig = false; }
+        public bool TryPlaceInvasionJigAtRandomSpot(Lot lot, bool testOnly) { return HasJig && testOnly; }
+
+        private sealed class InvadeCommunityLot
+        {
+            public static readonly Interactions.InteractionDefinition Singleton = new Definition();
+            private static bool IsInvadableLotType(Lot lot) { return true; }
+            private static bool DoesLotHaveShellOnIt(Lot lot) { return false; }
+
+            private sealed class Definition : Interactions.InteractionDefinition
+            {
+                public Interactions.InteractionTestResult Test(ref Interactions.InteractionInstanceParameters parameters,
+                    ref Sims3.UI.GreyedOutTooltipCallback tooltip)
+                {
+                    if (((CarUFO)parameters.Pair.Target).LaserCannons)
+                        return Interactions.InteractionTestResult.Pass;
+                    tooltip = () => "needs lasers";
+                    return Interactions.InteractionTestResult.Def_TestFailed;
+                }
+
+                public Interactions.InteractionInstance CreateInstanceFromParameters(
+                    ref Interactions.InteractionInstanceParameters parameters)
+                {
+                    throw new InvalidOperationException("the invasion asks the player for a lot");
+                }
+            }
+        }
     }
 }

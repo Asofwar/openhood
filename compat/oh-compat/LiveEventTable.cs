@@ -55,7 +55,7 @@ namespace OpenHood.Compat
             "Core.Mailbox+Debug_TriggerAlienAbduction", "Singleton");
         private static readonly LiveMember AlienVisit = LiveMember.Value(
             "Core.Mailbox+Debug_TriggerAlienVisit", "Singleton");
-        private static readonly LiveMember UsedBy = LiveMember.Method(Ufo, "CanBeUsedBy", Sim, "Boolean");
+        private static readonly LiveMember Invade = LiveMember.Value(Invasion, "Singleton");
         private static readonly LiveMember InvasionJig = LiveMember.Method(Ufo, "CreateInvasionJig");
         private static readonly LiveMember PlaceInvasion = LiveMember.Method(Ufo, "TryPlaceInvasionJigAtRandomSpot",
             "Core.Lot", "Boolean");
@@ -65,8 +65,6 @@ namespace OpenHood.Compat
         private static readonly LiveMember Uncharted = LiveMember.Method("Objects.Island.UnchartedIslandMarker",
             "DoesLotHaveUnchartedIslandMarker", "Core.Lot");
         private static readonly LiveMember CommunityLot = LiveMember.Value("Core.Lot", "IsCommunityLot");
-        private static readonly LiveMember InvasionExists = LiveMember.Method("Situations.UFOInvasionSituation",
-            "DoesUFOInvasionSituationExist");
         private static readonly LiveMember NewInvasion = LiveMember.Method("Situations.UFOInvasionSituation",
             "Create", "Core.Lot", Sim, Ufo, "Boolean");
 
@@ -113,6 +111,8 @@ namespace OpenHood.Compat
             "Core.Lot", "Boolean", "ObjectGuid");
         private static readonly LiveMember Requested = LiveMember.Method(Service, "IsServiceRequested", "Core.Lot");
         private static readonly LiveMember Assigned = LiveMember.Method(Service, "IsAnySimAssignedToLot", "Core.Lot");
+        private static readonly LiveMember ServiceOf = LiveMember.Value("Services.ServiceSituation", "Service");
+        private static readonly LiveMember SituationLot = LiveMember.Value("Autonomy.Situation", "Lot");
         private static readonly LiveMember Household = LiveMember.Value(Sim, "Household");
         private static readonly LiveMember Delinquent = LiveMember.Value("CAS.Household", "DelinquentFunds");
 
@@ -254,7 +254,7 @@ namespace OpenHood.Compat
                 AtMailbox(run, Abduction, "Situations.AlienAbductionSituation")),
             new LiveEventEntry("alien-visit", 1, "EP8 and an alien of the alien household who is not in the world", run =>
                 AtMailbox(run, AlienVisit, "Situations.AlienSituation")),
-            new LiveEventEntry("ufo", 1, "EP8, a UFO the selected Sim may use and a community lot with room", UfoInvasion),
+            new LiveEventEntry("ufo", 1, "EP8, a UFO with laser cannons that the selected Sim may use now and a community lot with room", UfoInvasion),
             new LiveEventEntry("weather", 2, "EP8 and a town with seasons", Weather),
             new LiveEventEntry("season", 2, "EP8 and a town with seasons", Season),
             new LiveEventEntry("lightning", 2, "EP8; the Sim must be outside without a roof", Lightning),
@@ -378,14 +378,16 @@ namespace OpenHood.Compat
                     : "full moon, " + LiveGame.Items(game.Get(Zombies)).Count + " Sims became zombies");
         }
 
+        // The interaction asks the player for a lot, so only its test runs here.
         private static void UfoInvasion(LiveEvent run)
         {
             LiveEventSteps.Pack(run, "EP8");
             var game = run.Game;
             object pilot = LiveEventSteps.Selected(run);
-            object ufo = new List<object>(game.Objects(Ufo)).Find(item => (bool)game.Call(UsedBy, item, pilot, false));
-            LiveEventSteps.Require(run, ufo != null, "no UFO in the world that " + game.Name(pilot) + " may use");
-            LiveEventSteps.Require(run, !(bool)game.Call(InvasionExists, null), "an invasion is running");
+            string answer = "there is no UFO in the world";
+            object ufo = new List<object>(game.Objects(Ufo)).Find(item =>
+                LiveEventSteps.Ask(run, game.Get(Invade), item, pilot, null, out answer) != null);
+            LiveEventSteps.Require(run, ufo != null, answer);
             LiveEventSteps.Require(run, (bool)game.Call(InvasionJig, ufo), "the UFO got no place holder to land");
             object lot = LiveGame.Items(game.Get(AllLots)).Find(item => game.Is(CommunityLot, item)
                 && (bool)game.Call(InvadableLot, null, item) && !(bool)game.Call(ShellOn, null, item)
@@ -556,7 +558,9 @@ namespace OpenHood.Compat
                 game.Call(RequestService, service, lot, true, game.Guid(sim));
             }, () => (bool)game.Call(Requested, service, lot) ? kind + " is requested for the home lot"
                 : (bool)game.Call(Assigned, service, lot) ? kind + " has a Sim for the home lot"
-                : kind + " has neither a request nor a Sim for the home lot");
+                : kind + " has neither a request nor a Sim for the home lot",
+                item => ReferenceEquals(game.Get(ServiceOf, item), service)
+                    && ReferenceEquals(game.Get(SituationLot, item), lot));
         }
 
         // The game offers each cause only with its expansion and to its kind of Sim.

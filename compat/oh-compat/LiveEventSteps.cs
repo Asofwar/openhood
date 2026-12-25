@@ -115,9 +115,9 @@ namespace OpenHood.Compat
             return (bool)run.Game.Call(HasBuff, run.Game.Get(Buffs, sim), buff);
         }
 
-        // Asks an interaction of the game whether it may run, and runs it as
-        // the player's choice in the menu would. Null is a refusal in answer.
-        internal static object TryInteract(LiveEvent run, object definition, object target, object actor, object hit,
+        // Asks an interaction of the game whether it may run as the player's
+        // choice in the menu. Gives its parameters; null is a refusal in answer.
+        internal static object Ask(LiveEvent run, object definition, object target, object actor, object hit,
             out string answer)
         {
             var game = run.Game;
@@ -129,12 +129,21 @@ namespace OpenHood.Compat
             // The test fills in the tooltip and may change the parameters.
             var test = new[] { parameters, null };
             answer = game.Call(TestOf, definition, test).ToString();
-            if (!answer.StartsWith("Pass"))
-            {
-                answer = "the game's own test of " + Owner(definition) + " answers " + answer + Tooltip(test[1]);
+            if (answer.StartsWith("Pass"))
+                return test[0];
+            answer = "the game's own test of " + Owner(definition) + " answers " + answer + Tooltip(test[1]);
+            return null;
+        }
+
+        // Runs the interaction when its test allows it. Null is a refusal in answer.
+        internal static object TryInteract(LiveEvent run, object definition, object target, object actor, object hit,
+            out string answer)
+        {
+            var game = run.Game;
+            object parameters = Ask(run, definition, target, actor, hit, out answer);
+            if (parameters == null)
                 return null;
-            }
-            object instance = game.Call(CreateFrom, definition, new[] { test[0] });
+            object instance = game.Call(CreateFrom, definition, new[] { parameters });
             Require(run, instance != null, Owner(definition) + " made no interaction");
             if (!game.Type("Interactions.IImmediateInteraction").IsInstanceOfType(instance))
                 Require(run, (bool)game.Call(AddToQueue, game.Get(Queue, actor), instance),
@@ -197,7 +206,9 @@ namespace OpenHood.Compat
 
         // Situations the call began, until the last of them is over. Some
         // begin later: pending names what the game waits for, null means none.
-        internal static void Situations(LiveEvent run, string type, Action start, Func<string> pending)
+        // Where others of the type can begin meanwhile, own picks those of the event.
+        internal static void Situations(LiveEvent run, string type, Action start, Func<string> pending,
+            Predicate<object> own = null)
         {
             var game = run.Game;
             var kind = game.Type(type);
@@ -207,7 +218,8 @@ namespace OpenHood.Compat
             Func<List<object>> active = () =>
             {
                 var found = LiveGame.Items(game.Get(AllSituations))
-                    .FindAll(item => kind.IsInstanceOfType(item) && !known.Contains(item));
+                    .FindAll(item => kind.IsInstanceOfType(item) && !known.Contains(item)
+                        && (own == null || own(item)));
                 foreach (object item in found)
                     if (!seen.Contains(item))
                         seen.Add(item);

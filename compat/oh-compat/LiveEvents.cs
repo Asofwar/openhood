@@ -117,8 +117,12 @@ namespace OpenHood.Compat
                 return;
             step = Step.Running;
             started = minute;
-            last = state == null ? End("the game did it at once") : state();
-            Join();
+            last = "the call of the game returned in game minute " + minute;
+            string now;
+            bool joined;
+            if (!Read(out now, out joined))
+                return;
+            last = now;
             Report("EVENT_START", "in game minute " + minute + ": "
                 + (last ?? end) + (names.Count == 0 ? "" : "; participants " + Participants));
             Close(minute);
@@ -135,17 +139,8 @@ namespace OpenHood.Compat
                 return;
             string now;
             bool joined;
-            try
-            {
-                now = state();
-                joined = Join();
-            }
-            catch (Exception error)
-            {
-                Finish("EVENT_OPEN", "its state cannot be read any more: " + LiveGame.Unwrap(error)
-                    + "; last seen: " + last);
+            if (!Read(out now, out joined))
                 return;
-            }
             string before = last;
             last = now;
             if (now == null)
@@ -157,6 +152,26 @@ namespace OpenHood.Compat
             {
                 Report("EVENT_STATE", now + (joined ? "; participants " + Participants : "")
                     + (changes == StateLimit ? "; it changes too often to be named further" : ""));
+            }
+        }
+
+        // The event goes on in the game when its state cannot be read, but
+        // nothing follows it any more.
+        private bool Read(out string now, out bool joined)
+        {
+            now = null;
+            joined = false;
+            try
+            {
+                now = state == null ? End("the game did it at once") : state();
+                joined = Join();
+                return true;
+            }
+            catch (Exception error)
+            {
+                Finish("EVENT_OPEN", "its state cannot be read: " + LiveGame.Unwrap(error)
+                    + "; last seen: " + last);
+                return false;
             }
         }
 
