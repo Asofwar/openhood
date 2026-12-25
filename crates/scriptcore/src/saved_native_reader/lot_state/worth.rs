@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-mod structure;
+pub(in crate::saved_native_reader) mod structure;
 
 const DRAG: u32 = 1 << 16;
 const SHELL: u32 = 1 << 26;

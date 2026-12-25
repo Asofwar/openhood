@@ -4,11 +4,13 @@ use super::{
     history, lot,
     structure::{
         pools::{BUILT_FOUNTAIN, POOL},
+        price::RETURNED,
         Workspace,
     },
 };
 use crate::{
     catalog_products::lists, design::swap, saved_native_reader::foundation_kind, scene_pick::kind,
+    user_tools::funds,
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -221,7 +223,13 @@ impl Gesture {
             31 => self.curve(&mut work, points[0], level)?,
             _ => return Ok(false),
         }
-        Ok(work.finish()?.is_some_and(history::structure))
+        let Some(change) = work.finish()? else {
+            return Ok(false);
+        };
+        // Only a wall that moves is worth its whole price where it stood.
+        let returned = if self.tool == 25 { 1. } else { RETURNED };
+        Ok(funds::charge(self.end, |cost| change.price(returned, cost))
+            .is_some_and(|paid| history::structure(change, paid)))
     }
 
     fn floor_area(&self) -> Result<bool> {
@@ -273,14 +281,21 @@ impl Gesture {
         for (&at, &mask) in &cells {
             work.floor(at, level, mask, (!erase).then_some(keys[0]))?;
         }
+        let package = work.package();
         let geometry = work.finish()?;
+        let xml = if erase { None } else { self.xml.clone() };
+        let quarter = self.turn.rem_euclid(8) as u8 / 2;
+        let Some(paint) = swap::floor_paint(id, layer, &cells, keys, xml, quarter) else {
+            return Ok(false);
+        };
+        let Some(paid) = funds::charge(self.end, |cost| paint.price(&package, cost)) else {
+            return Ok(false);
+        };
         if let Some(change) = &geometry {
             change.publish(true)?;
         }
-        let xml = if erase { None } else { self.xml.clone() };
-        let quarter = self.turn.rem_euclid(8) as u8 / 2;
-        if let Some(materials) = swap::apply_floor(id, layer, &cells, keys, xml, quarter) {
-            return Ok(history::surfaces(geometry, materials));
+        if let Some(materials) = paint.install() {
+            return Ok(history::surfaces(geometry, materials, paid));
         }
         if let Some(change) = &geometry {
             change.publish(false)?;
@@ -308,8 +323,9 @@ pub(crate) fn roof_selection(tool: u32, product: Tgi) {
             let mut work = Workspace::open(id)?;
             work.roof_pattern(product)?;
             if let Some(change) = work.finish()? {
+                // The selection of a material is free.
                 ensure!(
-                    history::structure(change),
+                    history::structure(change, 0.),
                     "roof pattern publication failed"
                 );
             }

@@ -66,23 +66,56 @@ pub(crate) struct Source {
 
 impl Source {
     pub(crate) fn xml(&self) -> Option<Vec<u16>> {
-        if self.preset == EMPTY {
-            return None;
-        }
         let package = crate::save_resource_scope::active_package().ok()??;
-        let lot = Lot::read(&package, self.target.lot).ok()?;
-        let keys = lot.keys()?;
-        let bytes = lot.data(types::WALL_FLOOR_COMPOSITOR, 0)?;
-        let entry = lot::parse_compositor_presets(&bytes)
-            .ok()?
-            .into_iter()
-            .find(|entry| keys.get(&entry.external_ordinal) == Some(&self.preset))?;
-        let references = entry
-            .references
-            .iter()
-            .map(|id| keys.get(id).copied())
-            .collect::<Option<Vec<_>>>()?;
-        objd::inline_design_xml(entry.material, &references).ok()
+        Lot::read(&package, self.target.lot).ok()?.xml(self.preset)
+    }
+}
+
+/// The finishes of a lot as one package has them, without any newer paint.
+pub(crate) struct SavedFinishes<'a> {
+    lot: Lot<'a>,
+    patterns: Option<Cow<'a, [u8]>>,
+    palette: super::finishes::Palette,
+    walls: Option<walls::Finishes>,
+}
+
+impl<'a> SavedFinishes<'a> {
+    pub(crate) fn read(package: &'a oh_dbpf::Package, id: u64) -> Option<Self> {
+        let lot = Lot::read(package, id).ok()?;
+        Some(Self {
+            patterns: lot.data(types::LOT_GRID, 0x0093_deb7),
+            palette: Default::default(),
+            walls: walls::Finishes::read(&lot, WALL),
+            lot,
+        })
+    }
+
+    /// Product and preset of a wall side or a floor sector that has a finish.
+    pub(crate) fn get(&mut self, piece: Piece) -> Option<(Tgi, Tgi)> {
+        let (product, preset) = match piece {
+            Piece::Edge { edge, side } => self.walls.as_ref()?.face(WALL, edge, side)?,
+            Piece::Tile {
+                layer,
+                tile,
+                sector,
+            } => {
+                let grid = lot::floors::FloorPatterns::parse(self.patterns.as_ref()?).ok()?;
+                let id = grid.pattern(tile, layer, sector)?;
+                let (product, preset, _) = self.palette.finish(&self.lot, id).ok()??;
+                (product, preset)
+            }
+            _ => return None,
+        };
+        (product.type_id == oh_formats::catalog_wall::FINISH_TYPE).then_some((product, preset))
+    }
+
+    /// The catalog product of a wall.
+    pub(crate) fn wall(&self, edge: u32) -> Option<Tgi> {
+        self.walls.as_ref()?.wall(edge)
+    }
+
+    pub(crate) fn xml(&self, preset: Tgi) -> Option<Vec<u16>> {
+        self.lot.xml(preset)
     }
 }
 
@@ -105,6 +138,25 @@ impl<'a> Lot<'a> {
                 .ok()?
                 .keys,
         )
+    }
+
+    /// The text of a design that the lot keeps under a preset key.
+    fn xml(&self, preset: Tgi) -> Option<Vec<u16>> {
+        if preset == EMPTY {
+            return None;
+        }
+        let keys = self.keys()?;
+        let bytes = self.data(types::WALL_FLOOR_COMPOSITOR, 0)?;
+        let entry = lot::parse_compositor_presets(&bytes)
+            .ok()?
+            .into_iter()
+            .find(|entry| keys.get(&entry.external_ordinal) == Some(&preset))?;
+        let references = entry
+            .references
+            .iter()
+            .map(|id| keys.get(id).copied())
+            .collect::<Option<Vec<_>>>()?;
+        objd::inline_design_xml(entry.material, &references).ok()
     }
 
     fn source_for(&self, kind: u32, piece: Piece, product: Tgi, preset: Tgi) -> Source {
@@ -131,13 +183,25 @@ pub(crate) fn locate(kind: u32, position: [f32; 3], flood: bool, paint: bool) ->
         return None;
     }
     let (package, id) = super::super::saved_frame_lot(position).ok()??;
-    let view = LotView::read(&package, id)?;
+    locate_in(&package, id, kind, position, flood, paint)
+}
+
+/// The same on one lot of a package that does not have to be mounted.
+pub(crate) fn locate_in(
+    package: &oh_dbpf::Package,
+    id: u64,
+    kind: u32,
+    position: [f32; 3],
+    flood: bool,
+    paint: bool,
+) -> Option<Source> {
+    let view = LotView::read(package, id)?;
     let point = view.local(position);
     if !view.contains(point) {
         return None;
     }
     let xz = [point.x, point.z];
-    let lot = Lot::read(&package, id).ok()?;
+    let lot = Lot::read(package, id).ok()?;
     // Flights and railings belong to the storey under the point.
     let level = match kind {
         STAIRS | RAILING => view.floor_level(point),

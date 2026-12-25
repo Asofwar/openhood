@@ -6,7 +6,9 @@ mod read;
 
 use self::read::{Plan, Style};
 use super::{
-    blueprint_candidates, events, funds, history, is_blueprint, structure::Workspace, READERS,
+    blueprint_candidates, funds, history, is_blueprint,
+    structure::{price::RETURNED, Workspace},
+    READERS,
 };
 use crate::{catalog_products::lists, design, object_factory, saved_native_reader};
 use anyhow::{ensure, Context, Result};
@@ -265,7 +267,10 @@ impl Contents {
                 self.floors.put(work.layer(level)?, tile, mask, brush);
             } else {
                 let product = lists::foundation_product(3).context("missing pool product")?;
-                work.deck(tile, level, mask, Some(product))?;
+                // The plan names the level of the water surface. Its walls and
+                // the curves of the pool already stand one level below.
+                let dug = work.water_level(level)?;
+                work.deck(tile, dug, mask, Some(product))?;
                 if floor.cutout {
                     work.cut_floor(tile, level, mask)?;
                     self.floors.put(work.layer(level)?, tile, mask, None);
@@ -357,15 +362,33 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
     if room.sources.is_empty() {
         return Ok(false);
     }
-    let Some(paid) = funds::room(room.items.iter().map(|item| item.key)) else {
-        let point = READERS.lock().ok().and_then(|readers| {
-            let pose = readers.active.as_ref()?.world.world_pose(room.sources[0])?;
-            Some(pose.position)
-        });
-        events::cannot_afford(point.unwrap_or_default());
+    let current = work.package();
+    let mut structure = work.finish()?;
+    let built = match &structure {
+        Some(change) => change.staged(&current)?,
+        None => current,
+    };
+    let faces = std::mem::take(&mut room.faces);
+    let faces = (!faces.is_empty())
+        .then(|| design::swap::blueprint_paint(&built, lot, faces))
+        .map(|paint| paint.context("blueprint material assignment refused"))
+        .transpose()?;
+    let point = READERS.lock().ok().and_then(|readers| {
+        let pose = readers.active.as_ref()?.world.world_pose(room.sources[0])?;
+        Some(pose.position)
+    });
+    let Some(paid) = funds::charge(point.unwrap_or_default(), |cost| {
+        let objects: f32 = room.items.iter().map(|item| cost(item.key)).sum();
+        let faces = faces
+            .as_ref()
+            .map_or(Ok(0.), |paint| paint.price(&built, cost))?;
+        let structure = structure
+            .as_ref()
+            .map_or(Ok(0.), |change| change.price(RETURNED, cost))?;
+        Ok(objects + faces + structure)
+    }) else {
         return Ok(false);
     };
-    let mut structure = work.finish()?;
     if let Some(edit) = &structure {
         edit.publish(true)?;
     }
@@ -373,15 +396,11 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
     let mut materials = None;
     let result = (|| -> Result<()> {
         room.spawn(lot, &mut created)?;
-        if !room.faces.is_empty() {
-            materials = Some(
-                design::swap::apply_blueprint(std::mem::take(&mut room.faces))
-                    .context("blueprint material assignment refused")?,
-            );
-        }
+        materials = faces.and_then(|paint| paint.install());
         for (layer, brush, cells) in std::mem::take(&mut room.floors).batches() {
             let change =
-                design::swap::apply_floor(lot, layer, &cells, brush.keys, brush.xml, brush.quarter)
+                design::swap::floor_paint(lot, layer, &cells, brush.keys, brush.xml, brush.quarter)
+                    .and_then(|paint| paint.install())
                     .context("blueprint floor assignment refused")?;
             // Accumulate immediately so a failed later batch rolls back all
             // preceding finishes with the room geometry and objects.
@@ -444,10 +463,12 @@ mod tests {
         Ok(())
     }
 
-    /// A room must cost what its furniture can bring.
+    /// The price of a plan in the catalog was summed up by hand, so it checks
+    /// the rules: a wall costs its length, a side its covering, a floor or a
+    /// pool a quarter of its price for each sector.
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with the installed object catalog"]
-    fn every_object_of_an_installed_room_plan_has_a_price() -> Result<()> {
+    fn an_installed_room_plan_costs_the_sum_of_its_parts() -> Result<()> {
         use crate::{catalog_products, resources};
         extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
@@ -455,27 +476,62 @@ mod tests {
         // Another test in this process may have mounted the packages.
         resources::oh_xml_enable(Some(no_xml));
         let index = resources::catalog_index().context("installed packages")?;
-        let mut plans = 0;
+        let cost = |key: Tgi| {
+            let price = catalog_products::object_price(key);
+            price.with_context(|| format!("no price for {key}"))
+        };
+        let wall = lists::tool_default(0).context("no wall")?;
+        let pool = cost(lists::foundation_product(3).context("no pool")?)?;
+        let (mut plans, mut pools) = (0, 0);
+        let (mut unlike, mut worst) = (Vec::new(), 0_f32);
+        let mut sums = [0_f64; 2];
         for product in index.iter_type(oh_formats::types::OBJD).map(|r| r.tgi()) {
             let Some(key) = lists::blueprint_key(product) else {
                 continue;
             };
             let plan = Plan::parse(&resources::read_installed_resource(key)?)?;
+            let dug = plan.floors.iter().any(|floor| floor.style.is_none());
             let mut sum = 0.;
-            for object in &plan.objects {
-                let price = catalog_products::object_price(object.style.product)
-                    .with_context(|| format!("no price for {}", object.style.product))?;
-                ensure!(price.is_finite() && price >= 0., "price {price}");
-                sum += price;
+            for part in plan.partitions.iter().filter(|part| !part.post) {
+                let [dx, dz] = [0, 1].map(|i| (part.end[i] - part.start[i]).abs());
+                let length = dx.max(dz);
+                let style = part.style.map(|style| style.product);
+                // The walls without a name below the water are sides of the
+                // pool, which has them for nothing.
+                if style.is_some() || !dug || part.level >= 0 {
+                    sum += length * cost(style.unwrap_or(wall))?;
+                }
+                for side in part.sides.iter().flatten() {
+                    if side.product != EMPTY {
+                        sum += length * cost(side.product)?;
+                    }
+                }
             }
-            let shown = catalog_products::object_price(product);
-            eprintln!(
-                "{product} asks {shown:?}, {} objects cost {sum}",
-                plan.objects.len()
-            );
+            for floor in &plan.floors {
+                let price = floor.style.map_or(Ok(pool), |style| cost(style.product))?;
+                sum += price * 0.25 * floor.rotated(0).0.count_ones() as f32;
+            }
+            for object in &plan.objects {
+                sum += cost(object.style.product)?;
+            }
+            let shown = cost(product)?;
+            if dug {
+                eprintln!("POOL {product} asks {shown}, its parts {sum}");
+                pools += 1;
+                worst = worst.max((shown - sum).abs() / shown);
+            } else if shown != sum {
+                eprintln!("ODD {product} asks {shown}, its parts {sum}");
+                unlike.push(product.instance);
+            }
+            sums[0] += f64::from(shown);
+            sums[1] += f64::from(sum);
             plans += 1;
         }
-        ensure!(plans > 0, "no installed room plan");
+        eprintln!("PLANS {plans} with a pool {pools}, {sums:?}, worst pool {worst}");
+        assert_eq!((plans, pools), (138, 40));
+        // Nothing is known about these two, 12 above and 20 below their parts.
+        assert_eq!(unlike, [0x98_B1B2, 0x98_B4F6]);
+        assert!(worst < 0.05, "{worst}");
         Ok(())
     }
 

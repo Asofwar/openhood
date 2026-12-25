@@ -6,10 +6,7 @@
 
 use super::events;
 use oh_dbpf::Tgi;
-use std::{
-    collections::BTreeSet,
-    sync::{Mutex, Once},
-};
+use std::{collections::BTreeSet, sync::Mutex};
 
 const QUERY_AVAILABLE: u32 = 49;
 const MAKE_CHANGE: u32 = 50;
@@ -26,7 +23,7 @@ fn affordable(price: f32) -> bool {
 
 /// What the family pays for a new object. `None` refuses the purchase.
 pub(crate) fn purchase(key: Option<Tgi>) -> Option<f32> {
-    let price = price(key);
+    let price = price_of(key);
     if !charged() {
         return Some(0.);
     }
@@ -44,7 +41,7 @@ pub(crate) fn sale(id: u64, key: Option<Tgi>, script: bool) -> f32 {
             0
         }) as f32
     } else {
-        price(key)
+        price_of(key)
     };
     0. - value
 }
@@ -53,22 +50,40 @@ pub(crate) fn make_change(amount: i32) {
     events::world(MAKE_CHANGE, 0, i64::from(amount) as u64);
 }
 
-/// What the family pays for the furniture of a room plan. Each object costs
-/// what the catalog asks for it, as it does in the original. `None` refuses.
-pub(crate) fn room(objects: impl Iterator<Item = Tgi>) -> Option<f32> {
+/// What the family pays for an edit of a building. `edit` adds up the prices
+/// that it is given for the products; what it takes away counts below zero.
+pub(crate) fn price(edit: impl FnOnce(&dyn Fn(Tgi) -> f32) -> anyhow::Result<f32>) -> f32 {
     if !charged() {
-        return Some(0.);
+        return 0.;
     }
-    static STRUCTURE: Once = Once::new();
-    STRUCTURE.call_once(|| {
-        eprintln!("BUILD_BUY_FREE reason=structure Walls and floors of a room plan cost nothing.");
-    });
-    let price = objects.map(|key| price(Some(key))).sum();
-    affordable(price).then_some(price)
+    edit(&|key| price_of(Some(key)))
+        .and_then(|price| {
+            anyhow::ensure!(price.is_finite(), "the price is not a number");
+            Ok(price)
+        })
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "BUILD_BUY_PRICE_UNKNOWN source=structure error=\"{error:#}\" Counted as zero."
+            );
+            0.
+        })
+}
+
+/// The same before the edit is made. `None` refuses it, and the scripts know.
+pub(crate) fn charge(
+    point: [f32; 3],
+    edit: impl FnOnce(&dyn Fn(Tgi) -> f32) -> anyhow::Result<f32>,
+) -> Option<f32> {
+    let price = price(edit);
+    if !affordable(price) {
+        events::cannot_afford(point);
+        return None;
+    }
+    Some(price)
 }
 
 /// A price that is not a number would stay in the money put aside for good.
-fn price(key: Option<Tgi>) -> f32 {
+fn price_of(key: Option<Tgi>) -> f32 {
     catalog_price(key)
         .filter(|price| price.is_finite())
         .unwrap_or_else(|| {

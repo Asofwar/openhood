@@ -338,7 +338,7 @@ fn wall_amount(source: &Source<'_>, space: &Space<'_>, catalog: &mut Catalog) ->
     sum as i32
 }
 
-fn stair_steps([x, z]: [f32; 2], orientation: u32) -> f64 {
+pub(in crate::saved_native_reader) fn stair_steps([x, z]: [f32; 2], orientation: u32) -> f64 {
     let (width, run) = match orientation {
         0 => (x, -z),
         2 => (-z, -x),
