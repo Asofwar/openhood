@@ -65,6 +65,7 @@ impl PlacementTest<'_> {
             doors: self.has(IN_FRONT_OF_DOORS),
             discouraged: self.has(IGNORE_DISCOURAGED),
             but_rugs: false,
+            subject: None,
         }
     }
 

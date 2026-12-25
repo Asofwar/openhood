@@ -19,7 +19,7 @@ use crate::{
         height::foundation::sector_mask,
         planner::world_grid::{bounds, overlap},
         world::SavedSearchWorld,
-        world_candidate::{Crossing, Skip},
+        world_candidate::{Crossing, Skip, Stance},
         world_lot::{AreaSector, LotPoint, LotView},
     },
     saved_native_reader::{
@@ -781,7 +781,7 @@ impl OwnAreas {
                 });
             }
         }
-        if !(self.flat_exempt || self.uneven) && area.attributes & UNEVEN == 0 {
+        if !(self.flat_exempt || self.uneven || self.on_fence()) && area.attributes & UNEVEN == 0 {
             for &(tile, side) in &check.sectors {
                 let flat = answered("area_flat", lot.flat_sector(tile, at, side), || {
                     detail(&format!("tile={tile:?} sector={side}"))
@@ -801,6 +801,12 @@ impl OwnAreas {
             verdict.fail(None, "area_platform", || detail(""));
         }
         Ok(())
+    }
+
+    /// Whether an area may stand on a fence. One such area frees the whole
+    /// object from the checks of stairs and of an even floor.
+    fn on_fence(&self) -> bool {
+        self.areas.iter().any(|a| a.surface & FENCE_POINT != 0)
     }
 
     /// Walls, objects, height, stairs, routing and the pool table.
@@ -848,9 +854,7 @@ impl OwnAreas {
         {
             self.clearance(verdict, check)?;
         }
-        // One area that may stand on a fence frees the whole object.
-        let on_fence = self.areas.iter().any(|a| a.surface & FENCE_POINT != 0);
-        if hit & NO_STAIRS == 0 && !on_fence {
+        if hit & NO_STAIRS == 0 && !self.on_fence() {
             match self.model {
                 Some(false) => {
                     verdict.fail(Some((0xe8, 0)), "area_stairs", || detail("no model bounds"))
@@ -1104,6 +1108,11 @@ impl OwnAreas {
         };
         let skip = Skip {
             but_rugs: self.floor_cut.is_some() && level == at,
+            subject: Some(Stance {
+                flag_words: self.flag_words,
+                at: test.local,
+                angle: test.angle,
+            }),
             ..test.skip()
         };
         let hits = world.area_placement_hits(test.lot, shape, at, test.others(), skip, ignore);

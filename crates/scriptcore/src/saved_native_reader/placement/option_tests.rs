@@ -96,6 +96,16 @@ fn placed_areas(object: u64, areas: Vec<Area>) {
     reader.components.get_mut(&object).unwrap().script_class = None;
 }
 
+/// Turns a placed object on its lot, as its Footprint component keeps it.
+fn turn_areas(object: u64, angle: f32) {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&object) else {
+        panic!("no loaded footprint");
+    };
+    state.angle = Some(angle);
+}
+
 #[test]
 fn every_option_of_the_scripts_answers_on_a_free_spot() {
     with_lot(|_| {
@@ -769,6 +779,55 @@ fn objects_with_the_same_catalog_flags_do_not_count_for_an_area_that_says_so() {
     }
 }
 
+/// The area of the placed object can name its like as well. It counts for
+/// all others, and for its like unless both stack and stand in one pose.
+#[test]
+fn an_area_that_leaves_out_its_like_counts_for_the_others() {
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    const ASIDE: [f32; 3] = [1.6, 5., 0.5];
+    const STACKS: u32 = 0x2_0000;
+    // What the unturned rotation of a pose test comes to.
+    const UNTURNED: f32 = f32::from_bits(0x3a35_04f3);
+    let words = |flags, build: u32| {
+        let mut catalog = catalog_definition(0x1a, &[flags, 0x100, 0, 0x1c, 0, 0]);
+        // The last word before the floor fields holds the build categories.
+        let end = catalog.len() - 36 - 28;
+        catalog[end - 4..end].copy_from_slice(&build.to_le_bytes());
+        catalog
+    };
+    let unread = (0, Some("area_object".to_owned()));
+    for (own, build, turn, at_one) in [
+        (0x2, STACKS, UNTURNED, YES),
+        (0x2, STACKS, UNTURNED + 0.01, NO),
+        (0x2, STACKS, UNTURNED + 1e-5, unread),
+        (0x2, 0, UNTURNED, NO),
+        (0x42, STACKS, UNTURNED, NO),
+    ] {
+        let scene = Scene {
+            replaced: vec![
+                (JIG_MODEL, words(own, 0)),
+                (MOVABLE_MODEL, words(0x2, build)),
+            ],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let placed = neighbour(MOVABLE_MODEL, 1);
+            let mut like = area(5, 0.3, 1);
+            like.intersection = 0x88;
+            placed_areas(placed, vec![like]);
+            turn_areas(placed, turn);
+            let object = exempting(JIG_MODEL, 0);
+            let about = format!("{own:#x} {build:#x} {turn}");
+            assert_eq!(pose_answer(object, 0, SPOT), at_one, "{about}");
+            assert_eq!(pose_answer(object, 0, ASIDE), NO, "{about}");
+            // The tested area leaves out its like without a look at the other.
+            if build == 0 {
+                assert_eq!(pose_answer(exempting(JIG_MODEL, 0x80), 0, SPOT), YES);
+            }
+        });
+    }
+}
+
 #[test]
 fn an_area_can_leave_out_counters_and_windows() {
     const SPOT: [f32; 3] = [1.5, 5., 0.5];
@@ -822,7 +881,7 @@ fn an_area_can_leave_out_walls_and_fences() {
 }
 
 /// A fountain jet names a point where a fence can stand, and with it no
-/// stairs count for any of its areas.
+/// stairs and no uneven floor count for any of its areas.
 #[test]
 fn an_area_can_leave_out_stairs_and_the_height_above() {
     let stairs = level_flight(1.5);
@@ -833,6 +892,14 @@ fn an_area_can_leave_out_stairs_and_the_height_above() {
     with_lot_scene(FRAME, false, &scene, |_| {
         assert_eq!(pose_answer(exempting(FREE_MODEL, 0), 0, FREE_SPOT), NO);
         assert_eq!(pose_answer(exempting(FREE_MODEL, 0x40), 0, FREE_SPOT), YES);
+        assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), NO);
+        assert_eq!(pose_answer(on_ground(0x3f, 0.4), 0, FREE_SPOT), YES);
+    });
+    let slope = Scene {
+        replaced: vec![special_lot::heights(|x, _| 5. + x as f32 * 0.5)],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &slope, |_| {
         assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), NO);
         assert_eq!(pose_answer(on_ground(0x3f, 0.4), 0, FREE_SPOT), YES);
     });
