@@ -101,6 +101,7 @@ pub(crate) fn stage(
     );
 
     trace_unplaced(&world, &described.footprints, &unplaced);
+    trace_levels(package, &world, &locations);
 
     // A lamp of the street has a place of its own without a lot.
     let located = locations.values().filter(|place| place.lot != 0).count();
