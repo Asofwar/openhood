@@ -125,7 +125,8 @@ fn read(reader: &Reader, guid: u64) -> Option<Owner> {
     })
 }
 
-fn update(reader: &mut Reader, owner: &Owner) {
+/// The Tree component of an owner, with its reach in the spatial index.
+fn shape(reader: &mut Reader, owner: &Owner) -> Tree {
     let guid = owner.guid;
     let plants = PlantGroup {
         model: owner.bucket.0,
@@ -146,6 +147,22 @@ fn update(reader: &mut Reader, owner: &Owner) {
     } else {
         reader.tree_bounds.remove(&guid);
     }
+    tree
+}
+
+/// A tree bought or copied in play has no saved bounds. Its index node
+/// needs them as soon as a manager accepts the tree.
+pub(in crate::saved_native_reader) fn measure(reader: &mut Reader, guid: u64) {
+    if !reader.tree_bounds.contains_key(&guid) {
+        if let Some(owner) = read(reader, guid) {
+            shape(reader, &owner);
+        }
+    }
+}
+
+fn update(reader: &mut Reader, owner: &Owner) {
+    let guid = owner.guid;
+    let tree = shape(reader, owner);
     let components = reader.components.entry(guid).or_default();
     components.tree = Some(Box::new(tree));
     components
