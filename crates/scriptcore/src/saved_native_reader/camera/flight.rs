@@ -131,7 +131,8 @@ struct Path {
     keys: Vec<Key>,
 }
 
-pub(crate) fn load(handle: u32, slot: &crate::save_slot::IndexedSaveSlot) {
+/// `base` is the installed world of a save.
+pub(crate) fn load(handle: u32, world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>) {
     let load_ini = |instance| {
         let key = oh_dbpf::Tgi {
             type_id: 0x1f88_6ead,
@@ -142,14 +143,12 @@ pub(crate) fn load(handle: u32, slot: &crate::save_slot::IndexedSaveSlot) {
             let e = p.entries().iter().find(|e| e.tgi == key)?;
             Some(p.read(e).ok()?.into_owned())
         };
-        read(slot.active_world())
-            .or_else(|| read(slot.installed_base().ok()?))
-            .or_else(|| {
-                crate::resources::find_installed_resource(key)
-                    .ok()
-                    .flatten()
-                    .map(|v| v.into_owned())
-            })
+        read(world).or_else(|| read(base?)).or_else(|| {
+            crate::resources::find_installed_resource(key)
+                .ok()
+                .flatten()
+                .map(|v| v.into_owned())
+        })
     };
     let paths = load_ini(0x7886_a7f5_9355_762f)
         .as_deref()

@@ -561,14 +561,7 @@ impl SavedSceneBinding {
             requests.take();
             anyhow::bail!("native library rejected saved lot detail status registration");
         }
-        if detail_priority_setter(Some(set_lot_detail_priority)) != 1 {
-            (detail_status_setter)(None);
-            (setter)(None);
-            requests.take();
-            anyhow::bail!("native library rejected saved lot detail priority registration");
-        }
         if set_photo(Some(photo_queue::capture)) != 1 {
-            (detail_priority_setter)(None);
             (detail_status_setter)(None);
             (setter)(None);
             requests.take();
@@ -576,7 +569,6 @@ impl SavedSceneBinding {
         }
         if set_tcc(Some(sims::tcc::produce)) != 1 {
             set_photo(None);
-            (detail_priority_setter)(None);
             (detail_status_setter)(None);
             (setter)(None);
             requests.take();
@@ -585,7 +577,6 @@ impl SavedSceneBinding {
         if set_portrait(Some(export_portrait::produce)) != 1 {
             set_tcc(None);
             set_photo(None);
-            (detail_priority_setter)(None);
             (detail_status_setter)(None);
             (setter)(None);
             requests.take();
@@ -595,11 +586,26 @@ impl SavedSceneBinding {
             set_portrait(None);
             set_tcc(None);
             set_photo(None);
-            (detail_priority_setter)(None);
             (detail_status_setter)(None);
             (setter)(None);
             requests.take();
             anyhow::bail!("native library rejected group portrait registration");
+        }
+        // The library hands over the earlier priorities at once, and their
+        // callback locks the requests.
+        drop(requests);
+        if detail_priority_setter(Some(set_lot_detail_priority)) != 1 {
+            set_group_portrait(None);
+            set_portrait(None);
+            set_tcc(None);
+            set_photo(None);
+            (detail_status_setter)(None);
+            (setter)(None);
+            REQUESTS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            anyhow::bail!("native library rejected saved lot detail priority registration");
         }
         // The offscreen texture has no presentation clock or fullscreen surface.
         set_display(FRAME_SIZE[0], FRAME_SIZE[1], 0, 0);

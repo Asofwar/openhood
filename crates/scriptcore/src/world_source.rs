@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{save_native, save_objects};
 
@@ -77,12 +77,15 @@ fn unique(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
     Ok(Some(package.read(entry)?))
 }
 
-/// Reads the source of a new game and places its objects. The events of a
-/// first start come next and do not exist yet, so this always ends in an error
-/// that names the step, and the placed world is released again.
-pub(crate) fn start(path: &Path, package: Package) -> Result<()> {
+/// Reads the source of a new game, places its objects and starts their scripts.
+pub(crate) fn start(path: &Path) -> Result<()> {
+    ensure!(
+        !new_game::world_is_prepared(),
+        "unload the running world before starting another one"
+    );
+    let package = Package::open(path).context("open the world")?;
     let world = WorldSource::read(path, package, sky_time::shared)?;
-    let objects = world.objects()?;
+    let objects = world.objects()?.into_owned();
     let graph = save_objects::parse(&objects).context("index world script objects")?;
     let title = world.title.as_deref().map(String::from_utf16_lossy);
     let _ = writeln!(
@@ -109,7 +112,21 @@ pub(crate) fn start(path: &Path, package: Package) -> Result<()> {
         staged.without_class,
         staged.unlisted
     );
-    bail!("starting the scripts of an installed world is not supported yet")
+    let WorldSource {
+        file_name,
+        package,
+        identity,
+        title,
+        sky_times,
+        ..
+    } = world;
+    let facts = new_game::WorldFacts {
+        file_name,
+        identity,
+        title,
+        sky_times,
+    };
+    new_game::start(path, Arc::new(package), facts, objects, staged)
 }
 
 #[cfg(test)]
