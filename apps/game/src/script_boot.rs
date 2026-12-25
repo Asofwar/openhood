@@ -197,7 +197,13 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
                 None if live => Player::Window(keep_speed),
                 None => Player::Measurement,
             },
-            (weather, death, follow, save, events),
+            Requests {
+                weather,
+                death,
+                follow,
+                save,
+                events,
+            },
             saved_profile.as_deref(),
             profile_path.as_deref(),
         )?;
@@ -241,18 +247,27 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
     crate::automation_exit::finish(&library)
 }
 
+/// What the environment asks of a live session.
+struct Requests {
+    weather: Option<LiveWeather>,
+    death: Option<LiveDeath>,
+    follow: Option<LiveFollow>,
+    save: Option<i32>,
+    events: Option<String>,
+}
+
 fn run_saved_session(
     host: &mut ScriptHost,
     library: &Path,
     scene: &SavedSceneBinding,
     player: Player,
-    (weather, death, follow, save, events): (
-        Option<LiveWeather>,
-        Option<LiveDeath>,
-        Option<LiveFollow>,
-        Option<i32>,
-        Option<String>,
-    ),
+    Requests {
+        weather,
+        death,
+        follow,
+        save,
+        events,
+    }: Requests,
     output: Option<&Path>,
     mono: Option<&Path>,
 ) -> Result<()> {
