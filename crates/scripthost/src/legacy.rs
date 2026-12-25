@@ -320,8 +320,10 @@ impl ScriptHost {
 
         let redirect_imports = aliases.is_some();
         // Saved task stacks continue unless OPENHOOD_RESTORE_SAVED_TASKS=0 turns them off.
+        // The scripts of a new game need the services that come with them.
         let restore_saved_tasks = redirect_imports
-            && std::env::var_os("OPENHOOD_BOOT_SAVE").is_some()
+            && (std::env::var_os("OPENHOOD_BOOT_SAVE").is_some()
+                || std::env::var_os("OPENHOOD_BOOT_WORLD").is_some_and(|name| !name.is_empty()))
             && std::env::var("OPENHOOD_RESTORE_SAVED_TASKS").map_or(true, |value| value != "0");
         if restore_saved_tasks {
             ensure!(

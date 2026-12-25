@@ -196,6 +196,14 @@ mod block_line_tests {
     }
 }
 
+/// How many calls of this world had no implementation so far.
+#[cfg(native_stubs)]
+pub(super) fn unsupported_call_count(handle: u32) -> Option<usize> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref().filter(|r| r.handle == handle)?;
+    Some(reader.unimplemented.values().sum())
+}
+
 pub(super) fn can_post_load(handle: u32) -> bool {
     READERS.lock().is_ok_and(|readers| {
         readers.active.as_ref().is_some_and(|reader| {
@@ -1216,6 +1224,9 @@ impl Drop for SavedNativeReader {
             INITIALIZING_READER.store(0, Ordering::Release);
             #[cfg(native_stubs)]
             crate::scene_picture::reset();
+            // Before another world can mount and set priorities of its own.
+            #[cfg(native_stubs)]
+            crate::saved_lot_detail::forget_world();
             let removed = readers.active.take();
             drop(readers);
             #[cfg(native_stubs)]
@@ -3861,7 +3872,10 @@ pub(crate) fn door_rooms_to(
 ) -> *mut c_void {
     let write =
         || door_sides(guid, definition)?.map_or(Ok(std::ptr::null_mut()), |rows| write(&rows));
-    write().unwrap_or_else(|_| {
+    write().unwrap_or_else(|error| {
+        if sacs::query_trace() {
+            eprintln!("DOOR_FAIL object={guid:016X} definition={definition} error=\"{error:#}\"");
+        }
         record_unimplemented("World_GetDoorRoomsImpl");
         std::ptr::null_mut()
     })
@@ -3891,10 +3905,13 @@ fn door_sides(guid: u64, definition: i32) -> Result<Option<Vec<u32>>> {
             .locations
             .get(&guid)
             .context("missing saved door room location")?;
+        if placed.lot == 0 {
+            return Ok(None);
+        }
+        // The original takes the point and the level of the Location as they
+        // are, whatever its flags say about how they came to be.
         ensure!(
-            object.group == placed.lot
-                && location.level == placed.level
-                && matches!(location.flags, 0x80 | 0x82),
+            object.group == placed.lot && location.level == placed.level,
             "unsupported non-wall door placement"
         );
         let [qx, qy, qz, qw] = transform.rotation;

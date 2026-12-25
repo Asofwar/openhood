@@ -171,8 +171,12 @@ pub(crate) fn lighting(index: i32) {
 
 /// Saved worlds usually omit the shared lighting INIs. Resolve the base
 /// world once while it is mounted, outside the reader lock.
-pub(crate) fn load_profiles(handle: u32, slot: &crate::save_slot::IndexedSaveSlot) {
-    let profiles = lighting::Profiles::load(slot);
+pub(crate) fn load_profiles(
+    handle: u32,
+    world: &oh_dbpf::Package,
+    base: Option<&oh_dbpf::Package>,
+) {
+    let profiles = lighting::Profiles::load(world, base);
     let strobe_default = lighting::strobe_default().unwrap_or_default();
     update(|reader| {
         if reader.handle == handle {
