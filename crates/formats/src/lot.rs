@@ -669,61 +669,6 @@ fn finish_palette<const N: usize>(
     Ok(entries)
 }
 
-#[cfg(test)]
-mod finish_tests {
-    use super::*;
-
-    #[test]
-    fn sparse_bindings_allow_edge_zero_and_reject_overflow_or_duplicates() {
-        let encoded = |last: u32, finish: u32| {
-            [1, 2, 0, 3, last, finish]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            parse_edge_finishes(&encoded(41, 9)).unwrap(),
-            BTreeMap::from([(0, 3), (41, 9)])
-        );
-        assert!(parse_edge_finishes(&encoded(0, 9)).is_err());
-        assert!(parse_edge_finishes(&encoded(41, 65536)).is_err());
-        assert!(parse_edge_finishes(&encoded(41, 9)[..23]).is_err());
-    }
-
-    #[test]
-    fn finish_palette_rejects_duplicate_local_indices() {
-        let mut bytes = vec![0; 24];
-        bytes[0] = 2;
-        bytes[20] = 2;
-        for ordinal in [0x104_u16, 0x105] {
-            bytes.extend(ordinal.to_le_bytes());
-            bytes.extend(43_u32.to_le_bytes());
-            bytes.extend(11_u32.to_le_bytes());
-        }
-        assert!(parse_wall_finish_palette(&bytes).is_err());
-        bytes.truncate(34);
-        bytes[20] = 1;
-        let rows = parse_wall_finish_palette(&bytes).unwrap();
-        assert_eq!(rows[&43].key_ordinals, [0x104]);
-        assert_eq!(rows[&43].use_count, 11);
-    }
-
-    #[test]
-    fn floor_finish_grid_keeps_native_z_major_coordinates() {
-        let mut bytes = Vec::new();
-        for header_word in [1_u32, 2, 3, 1] {
-            bytes.extend(header_word.to_le_bytes());
-        }
-        for index in 0..24_u16 {
-            bytes.extend(index.to_le_bytes());
-        }
-        let grid = parse_floor_patterns(&bytes).unwrap();
-        assert_eq!(grid.sample(0, 0, 1), Some([4, 5, 6, 7]));
-        assert_eq!(grid.sample(0, 1, 0), Some([12, 13, 14, 15]));
-        assert_eq!(grid.sample(0, 0, 3), None);
-    }
-}
-
 fn grid_index([width, depth]: [u32; 2], levels: u32, level: u32, x: u32, z: u32) -> Option<usize> {
     if level >= levels || x >= width || z >= depth {
         return None;
@@ -1191,5 +1136,60 @@ pub fn companion_key(description: Tgi, type_id: u32) -> Tgi {
     Tgi {
         type_id,
         ..description
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_bindings_allow_edge_zero_and_reject_overflow_or_duplicates() {
+        let encoded = |last: u32, finish: u32| {
+            [1, 2, 0, 3, last, finish]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_edge_finishes(&encoded(41, 9)).unwrap(),
+            BTreeMap::from([(0, 3), (41, 9)])
+        );
+        assert!(parse_edge_finishes(&encoded(0, 9)).is_err());
+        assert!(parse_edge_finishes(&encoded(41, 65536)).is_err());
+        assert!(parse_edge_finishes(&encoded(41, 9)[..23]).is_err());
+    }
+
+    #[test]
+    fn finish_palette_rejects_duplicate_local_indices() {
+        let mut bytes = vec![0; 24];
+        bytes[0] = 2;
+        bytes[20] = 2;
+        for ordinal in [0x104_u16, 0x105] {
+            bytes.extend(ordinal.to_le_bytes());
+            bytes.extend(43_u32.to_le_bytes());
+            bytes.extend(11_u32.to_le_bytes());
+        }
+        assert!(parse_wall_finish_palette(&bytes).is_err());
+        bytes.truncate(34);
+        bytes[20] = 1;
+        let rows = parse_wall_finish_palette(&bytes).unwrap();
+        assert_eq!(rows[&43].key_ordinals, [0x104]);
+        assert_eq!(rows[&43].use_count, 11);
+    }
+
+    #[test]
+    fn floor_finish_grid_keeps_native_z_major_coordinates() {
+        let mut bytes = Vec::new();
+        for header_word in [1_u32, 2, 3, 1] {
+            bytes.extend(header_word.to_le_bytes());
+        }
+        for index in 0..24_u16 {
+            bytes.extend(index.to_le_bytes());
+        }
+        let grid = parse_floor_patterns(&bytes).unwrap();
+        assert_eq!(grid.sample(0, 0, 1), Some([4, 5, 6, 7]));
+        assert_eq!(grid.sample(0, 1, 0), Some([12, 13, 14, 15]));
+        assert_eq!(grid.sample(0, 0, 3), None);
     }
 }

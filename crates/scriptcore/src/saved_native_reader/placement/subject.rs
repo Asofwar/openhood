@@ -176,6 +176,7 @@ impl PlacementSubject {
             None
         } else {
             own_area_subject(subject, level, &areas)?;
+            slot_boxes(reader, subject)?;
             let (catalog, _) = own_catalog(subject)?;
             off_platforms = catalog.object_flags & NO_PLATFORM != 0;
             let model = subject
@@ -198,7 +199,9 @@ impl PlacementSubject {
                 free_sides: catalog.wall_placement & FREE_SIDES,
                 side_box,
                 scripted: scripted(reader, owner),
-                restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
+                restricted_editor: modes::is_restricted()
+                    && reader.play_mode.editor()
+                    && !any_zone(subject, &catalog),
                 roofs: Default::default(),
                 stairs: Default::default(),
                 areas,
@@ -208,7 +211,7 @@ impl PlacementSubject {
             owner,
             contents: contents(reader, owner),
             level,
-            sim_outline: subject.spatial.sim,
+            sim_outline: subject.spatial.sim && own.is_none(),
             off_platforms,
             own,
         })
@@ -425,33 +428,35 @@ fn placement_areas(
             format!("object={:016X} state={state}", subject.guid)
         })
     };
-    let collect = |state: &footprints::FootprintState| {
-        state
-            .active_placement_shapes()
-            .into_iter()
-            .map(|(name, shape)| OwnArea {
-                name,
-                points: shape.points.clone(),
-                offset: i32::from(shape.level),
-                intersection: shape.intersection(),
-                surface: shape.surface_type(),
-                attributes: shape.surface_attributes(),
-            })
-            .collect()
-    };
     let resolved = match reader.footprints.get(&subject.guid) {
         None if !subject.spatial.footprint => return Ok(Vec::new()),
         None => return fail("missing"),
         Some(ObjectFootprint::Unavailable) => return fail("unavailable"),
         Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
         Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys),
-        Some(ObjectFootprint::Loaded(state)) => return Ok(collect(state)),
+        Some(ObjectFootprint::Loaded(state)) => return Ok(own_areas(state)),
     };
     match resolved {
-        Ok(Some(state)) => Ok(collect(&state)),
+        Ok(Some(state)) => Ok(own_areas(&state)),
         Ok(None) => fail("unresolved"),
         Err(_) => fail("unreadable"),
     }
+}
+
+/// The enabled placement areas of a footprint.
+pub(super) fn own_areas(state: &footprints::FootprintState) -> Vec<OwnArea> {
+    state
+        .active_placement_shapes()
+        .into_iter()
+        .map(|(name, shape)| OwnArea {
+            name,
+            points: shape.points.clone(),
+            offset: i32::from(shape.level),
+            intersection: shape.intersection(),
+            surface: shape.surface_type(),
+            attributes: shape.surface_attributes(),
+        })
+        .collect()
 }
 
 /// The area a script gave the object for a placement test, as on a lane of
@@ -514,10 +519,21 @@ pub(super) fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<
     map_tag::local_bounds(reader, subject).ok().map(|_| true)
 }
 
-/// In an editor with the building restriction on, the original sends a car
-/// (Steering type 2) through the general zone rule of the whole-object
-/// check under an extra condition that is not analysed. Other non-Sim
-/// steered models take the any-zone answer.
+/// The building restriction of an editor lets a steered object into any zone
+/// of a lot. Only a Sim and a stroller, a car (Steering type 2) with a
+/// subcategory of its own, follow the zone rule of every other object.
+fn any_zone(subject: &NativeObjectState, catalog: &objd::Object) -> bool {
+    let spatial = &subject.spatial;
+    let stroller = spatial.steering_kind == 2 && catalog.first_subcategories & STROLLER != 0;
+    spatial.steering && !spatial.sim && !stroller
+}
+
+/// First subcategory of a stroller; see `objd::catalog_is_stroller`.
+const STROLLER: u64 = 1 << 55;
+
+/// In an editor with the building restriction on, a stroller follows the
+/// general zone rule of the whole-object check, which is not implemented.
+/// Other non-Sim steered models take the any-zone answer.
 pub(super) fn car_build_restriction(
     reader: &Reader,
     subject: &NativeObjectState,
@@ -528,6 +544,7 @@ pub(super) fn car_build_restriction(
         && !spatial.sim
         && modes::is_restricted()
         && reader.play_mode.editor()
+        && !own_catalog(subject).is_ok_and(|(catalog, _)| any_zone(subject, &catalog))
     {
         return refuse("subject_catalog", || {
             format!(
@@ -573,7 +590,7 @@ fn plain_catalog(catalog: &CatalogPlacement, level: i32, level_key: bool) -> boo
 /// original reads and OpenHood does not model. Every other catalog, and
 /// every area outside the analysed surface masks and intersection bits, is
 /// refused by name.
-fn own_area_subject(
+pub(super) fn own_area_subject(
     subject: &NativeObjectState,
     level: i32,
     areas: &[OwnArea],
@@ -601,12 +618,12 @@ fn own_area_subject(
             )
         })
     };
-    if subject.spatial.sim
-        || subject.spatial.tree
-        || subject.spatial.steering
-        || subject.spatial.effect
-    {
-        return fail("components".into());
+    // The area checks read neither Steering nor Effect of the subject, and a
+    // Sim with own areas takes the same checks as an object. A Tree brings a
+    // box of its own, another one against stairs and a lift of the found
+    // place, which are not implemented.
+    if subject.spatial.tree {
+        return fail("components=tree".into());
     }
     let Ok((profile, level_key)) = own_catalog(subject) else {
         return fail("unreadable_objd".into());
@@ -659,6 +676,26 @@ fn contents(reader: &Reader, owner: u64) -> Vec<u64> {
     found
 }
 
+/// The original adds the boxes of what the subject's slots hold to the box of
+/// its model. That is not implemented, so a Sim, a steered object or an
+/// effect that holds a model is refused.
+fn slot_boxes(reader: &Reader, subject: &NativeObjectState) -> Result<(), Unsupported> {
+    let spatial = &subject.spatial;
+    if !spatial.model || !(spatial.sim || spatial.steering || spatial.effect) {
+        return Ok(());
+    }
+    let mut children = reader.world.children(subject.guid);
+    match children.find(|child| child.spatial.model || child.spatial.tree) {
+        None => Ok(()),
+        Some(child) => refuse("subject_area", || {
+            format!(
+                "object={:016X} reason=components=slot child={:016X}",
+                subject.guid, child.guid
+            )
+        }),
+    }
+}
+
 /// The original places an object in a slot of the subject on its own only
 /// when the slot or the object's catalog asks for it, as the overlap check
 /// does. What a Sim carries, and an effect, never do. The separate test of
@@ -707,8 +744,6 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
         // The lot test reads Steering only to waive the building zone check
         // for a non-Sim, so a steered model follows the model rules below.
         // Placement without a model, or of an effect, is not analysed.
-        // Own areas still refuse Steering: their per-area checks are
-        // not analysed for vehicles.
         let unanalysed = if !subject.spatial.model {
             Some("no_model")
         } else if subject.spatial.effect {

@@ -15,6 +15,8 @@ mod manager_order;
 #[cfg(native_stubs)]
 pub(crate) mod new_world;
 #[cfg(native_stubs)]
+pub(crate) mod refreshed_animation;
+#[cfg(native_stubs)]
 pub(crate) use manager_order::{edit_lot_manager, world_layers};
 pub(crate) mod resource_substitutions;
 
@@ -98,6 +100,8 @@ pub(crate) struct SavedWorldObject {
     #[cfg(native_stubs)]
     pub(crate) model_bounds: Option<lot::ModelBounds>,
     #[cfg(native_stubs)]
+    pub(crate) animation: AnimationComponent,
+    #[cfg(native_stubs)]
     pub(crate) animation_rig: Option<Tgi>,
     #[cfg(native_stubs)]
     pub(crate) animation_has_controllers: bool,
@@ -121,6 +125,20 @@ pub(crate) struct SavedWorldObject {
     #[cfg(native_stubs)]
     pub(crate) script_class: Option<std::sync::Arc<str>>,
     pub(crate) script: Option<SavedScriptLink>,
+}
+
+/// Whether a saved object has an Animation component.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnimationComponent {
+    /// The record lists it, or the catalog of a refreshed object adds it.
+    /// It may have neither a rig nor any other state.
+    Present,
+    /// The record does not list it and nothing adds it.
+    Absent,
+    /// The record does not list it, and whether the catalog adds it is not
+    /// known: see [`refreshed_animation::resolve`].
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -511,6 +529,14 @@ fn join_placement(
         transfer,
         #[cfg(native_stubs)]
         model_bounds: placement.model_bounds.map(known_box),
+        // The writer lists every component of the object, with or without
+        // state, so a listed one exists.
+        #[cfg(native_stubs)]
+        animation: if placement.animation_ref.is_some() {
+            AnimationComponent::Present
+        } else {
+            AnimationComponent::Unknown
+        },
         #[cfg(native_stubs)]
         animation_rig: placement
             .animation_ref
@@ -583,7 +609,7 @@ fn known_box(saved: lot::ModelBounds) -> lot::ModelBounds {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use oh_dbpf::PackageWriter;
     use oh_formats::{save_objects, types};
@@ -700,6 +726,16 @@ mod tests {
             &key_bytes(),
             key_group,
         )
+    }
+
+    /// The saved object whose record lists these components besides Script
+    /// and Location, each with its version and its bytes.
+    #[cfg(native_stubs)]
+    pub(crate) fn recorded(components: &[(u32, u16, &[u8])]) -> Result<SavedWorldObject> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, components)?;
+        parse(&package, &graph)?.objects.pop().context("no object")
     }
 
     fn package_of(placements: &[u8], keys: &[u8], key_group: u32) -> Result<Package> {

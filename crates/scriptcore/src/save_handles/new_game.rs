@@ -45,6 +45,18 @@ pub(crate) fn stage(
         "BOOT_STAGE\tChecked the script classes of a new game ({unchanged} unchanged, {renamed} with another class, {dropped} without a script in the catalog, {unresolved} unresolved)"
     );
 
+    // The original reads a record of a world as it reads one of a save, so the
+    // list of the record and its signatures decide here as well.
+    let animation = refreshed_animation::resolve(
+        &mut placed.objects,
+        signatures,
+        deferred_scripts::catalog_reader(package, resources::player_vfs()?),
+    );
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tChecked the Animation components of a new game ({animation})"
+    );
+
     let mut described = DescribedLots::read(package)?;
     let removed = &placed.unlisted;
     described.ids.retain(|id| !removed.contains(id));
@@ -134,6 +146,7 @@ pub(crate) fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saved_native_reader::component_queries;
     use std::path::{Path, PathBuf};
 
     fn worlds(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
@@ -186,8 +199,10 @@ mod tests {
                     continue;
                 }
             };
+            let [present, absent, unknown] = component_queries::count_animations();
+            assert_eq!(present + absent + unknown, world.reader.object_count());
             println!(
-                "PLACED\t{name}\t{} lots\t{} objects\t{} located\t{} restored\t{} to create\t{} without class\t{} unlisted",
+                "PLACED\t{name}\t{} lots\t{} objects\t{} located\t{} restored\t{} to create\t{} without class\t{} unlisted\tAnimation {present} present {absent} absent {unknown} unknown",
                 world.reader.lots().len(),
                 world.reader.object_count(),
                 world.located,
@@ -196,6 +211,10 @@ mod tests {
                 world.without_class,
                 world.unlisted
             );
+            // Two objects of Moonlight Falls name a catalog object that neither
+            // the world nor the installation has.
+            let undecided = if name == "Moonlight Falls" { 2 } else { 0 };
+            assert_eq!(unknown, undecided, "{name}");
             // Counted before by a separate reading of the file.
             let known = match &*name {
                 "SWE7UniversityTest" => Some((19, 1602)),

@@ -15,7 +15,7 @@ namespace OpenHood.Compat
         private Func<int> schedule;
         internal long Frames { get; private set; }
         internal long Dispatches { get; private set; }
-        // Set for an interactive session: the game may leave the live state.
+        // Set for an interactive session: the game may leave for a state it cannot follow.
         internal Func<bool> HasLeft { private get; set; }
         internal Func<string> Describe { private get; set; }
 

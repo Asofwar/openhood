@@ -183,10 +183,13 @@ namespace OpenHood.Compat
         internal static SavedProfileFrameDriver RegisterLive(Assembly gameplay, Assembly simInterface, object savedHousehold,
             ulong lotId, Func<bool> sceneReady, Action checkFrame, bool profile)
         {
-            var driver = new SavedProfileFrameDriver(lotId, sceneReady);
+            // A measurement accepts live mode only.
+            var inState = profile ? SavedProfileFrameDriver.BindLiveState(gameplay) : LiveState.BindFollowed(gameplay);
+            Func<bool> ready = () => sceneReady() && inState();
+            var driver = new SavedProfileFrameDriver(lotId, ready);
             var controls = profile ? null : SavedProfileSpeed.BindSpeed(gameplay, simInterface, "User");
             Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface) : new Action(() => controls(1));
-            Register(gameplay, savedHousehold, sceneReady, start, () =>
+            Register(gameplay, savedHousehold, ready, start, () =>
             {
                 driver.AdvanceFrame();
                 checkFrame();
@@ -198,7 +201,7 @@ namespace OpenHood.Compat
             var state = installed.state;
             driver.Describe = installed.DescribeState;
             if (!profile)
-                driver.HasLeft = () => !state.IsLive;
+                driver.HasLeft = () => !state.IsFollowed;
             return driver;
         }
 
@@ -352,11 +355,11 @@ namespace OpenHood.Compat
             }
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
-            if (workload.changeSpeed != null && workload.state != null && !workload.state.IsLive)
+            if (workload.changeSpeed != null && workload.state != null && !workload.state.IsFollowed)
             {
                 // The next state may already have reset the calendar.
                 workload.ended = true;
-                BootTrace.Stage("LIVE_SESSION_END the game left live mode, which this session cannot follow; "
+                BootTrace.Stage("LIVE_SESSION_END the game left for a state that this session cannot follow; "
                     + workload.DescribeState());
                 return workload.window.LastElapsedTicks;
             }

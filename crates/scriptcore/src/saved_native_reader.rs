@@ -2692,7 +2692,7 @@ fn stage_identified_object(
     } else {
         // The OBJK lists every component, so a missing Animation or SACS is
         // known: component queries answer as for any object without them.
-        reader.components.entry(guid).or_default().catalog = true;
+        reader.components.entry(guid).or_default().components_known = true;
     }
     #[cfg(native_stubs)]
     if let Some(keys) = footprint {
