@@ -3023,22 +3023,21 @@ pub(crate) fn stage_native_world(
         let resource = vfs.get(&key)?;
         vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
     };
-    let (sky_weights, sky_interval) = crate::clouds::sky_settings(
-        &sky_files,
-        |name| {
-            find(
-                crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
-                crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
-                name,
-            )
-            .is_some()
-        },
-        |name| {
-            find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
-                crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
-            })
-        },
-    );
+    let sky_map = |name: &str| {
+        find(
+            crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
+            crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
+            name,
+        )
+    };
+    let sky_ini = |name: &str| {
+        find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
+            crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
+        })
+    };
+    let (sky_weights, sky_interval) =
+        crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
+    crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {

@@ -51,6 +51,8 @@ impl ViewFrustum {
 pub struct TerrainFog {
     parameters: [f32; 3],
     horizon: [f32; 3],
+    /// Strength of the rain, snow or hail between the eye and the scene.
+    falling: f32,
     underwater: [[f32; 4]; 2],
 }
 
@@ -71,8 +73,29 @@ impl TerrainFog {
         Ok(Self {
             parameters: [start, end, curve],
             horizon,
+            falling: 0.,
             underwater: [[0.; 4]; 2],
         })
+    }
+
+    /// Takes the weather's distances, horizon color and strength of what
+    /// falls, and keeps the underwater tint. A horizon can be brighter than one.
+    pub fn with_weather(
+        mut self,
+        parameters: [f32; 3],
+        horizon: [f32; 3],
+        falling: f32,
+    ) -> Result<Self> {
+        ensure!(
+            horizon.iter().all(|channel| (0.0..=8.0).contains(channel))
+                && falling.is_finite()
+                && falling >= 0.,
+            "invalid weather fog color or strength"
+        );
+        self.parameters = Self::new(parameters, [0.; 3])?.parameters;
+        self.horizon = horizon;
+        self.falling = falling;
+        Ok(self)
     }
 
     /// Adds submerged-terrain fog below the given lot-local water surface height.
@@ -113,7 +136,7 @@ impl TerrainFog {
         let [water_parameters, water_color] = self.underwater;
         [
             [start, end, curve, 1.],
-            [r, g, b, 0.],
+            [r, g, b, self.falling],
             water_parameters,
             water_color,
         ]
@@ -433,6 +456,22 @@ impl CameraView {
         self.terrain_fog
     }
 
+    /// Lets the weather dim everything outdoors, not only the ground.
+    pub fn with_weather_fog(
+        mut self,
+        parameters: [f32; 3],
+        horizon: [f32; 3],
+        falling: f32,
+    ) -> Result<Self> {
+        let base = match self.terrain_fog {
+            Some(fog) => fog,
+            None => TerrainFog::new(parameters, [0.; 3])?,
+        };
+        self.terrain_fog = Some(base.with_weather(parameters, horizon, falling)?);
+        self.area_fog = true;
+        Ok(self)
+    }
+
     /// Interpolate only the air fog distances, retaining any underwater
     /// tint and sky profile. A clear camera starts at its far clip plane.
     pub fn with_area_fog(mut self, planes: [f32; 2], weight: f32) -> Self {
@@ -450,6 +489,7 @@ impl CameraView {
         let mut fog = self.terrain_fog.unwrap_or(TerrainFog {
             parameters: [self.depths[1], self.depths[1] + planes[1], 1.],
             horizon: horizon.map(|c| c.clamp(0., 1.)),
+            falling: 0.,
             underwater: [[0.; 4]; 2],
         });
         let t = weight.min(1.);
@@ -964,6 +1004,27 @@ mod tests {
         assert_eq!(blended.parameters, [8., 80., 1.5]);
         assert_eq!(blended.horizon, base.horizon);
         assert_eq!(blended.underwater, base.underwater);
+        Ok(())
+    }
+
+    #[test]
+    fn weather_fog_replaces_the_air_and_keeps_the_water() -> Result<()> {
+        let sea = TerrainFog::new([10., 100., 1.5], [0.2, 0.6, 0.8])?
+            .with_underwater(4., 2., 1., [0.1; 3])?;
+        let clear = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 1000.])?;
+        let weather = |camera: CameraView, falling| {
+            camera.with_weather_fog([0., 800., 0.75], [0.5, 0.5, 1.2], falling)
+        };
+        let fog = weather(clear, 0.5)?.terrain_fog().unwrap().uniforms();
+        assert_eq!(fog[..2], [[0., 800., 0.75, 1.], [0.5, 0.5, 1.2, 0.5]]);
+        let clear = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 1000.])?;
+        let wet = weather(clear.with_terrain_fog(sea), 0.)?;
+        assert!(wet.area_fog, "objects have to fade as well");
+        let wet = wet.terrain_fog().unwrap().uniforms();
+        assert_eq!(wet[..2], [[0., 800., 0.75, 1.], [0.5, 0.5, 1.2, 0.]]);
+        assert_eq!(wet[2..], sea.uniforms()[2..]);
+        let clear = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 1000.])?;
+        assert!(weather(clear, f32::NAN).is_err());
         Ok(())
     }
 

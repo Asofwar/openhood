@@ -1,5 +1,6 @@
-//! Falling rain round the camera: which weather falls, how dense it is and
-//! which cells of space hold a model of it. See `WeatherControl.md`.
+//! Falling rain, hail and snow round the camera: which weather falls, how
+//! dense it is and which cells of space hold a model of it. See
+//! `WeatherControl.md`.
 
 /// Size of one cell in metres: X, height, Z.
 pub const CELL: [f32; 3] = [10., 7.5, 10.];
@@ -7,6 +8,9 @@ pub const CELL: [f32; 3] = [10., 7.5, 10.];
 pub const CELLS: usize = 12;
 /// A weaker precipitation is not drawn.
 const FAINT: f32 = 0.01;
+
+/// A snowstorm: the snow model several times in each cell.
+const BLIZZARD: u32 = 4;
 
 /// What the scripts let fall now, in the numbers of their weather settings.
 #[repr(C)]
@@ -30,10 +34,22 @@ impl Precipitation {
     pub fn model(&self) -> Option<u64> {
         let model = match self.kind {
             1 => 0x0046_C1BA,
+            2 => 0x00F4_CA97,
+            3 | BLIZZARD => 0x00B8_63FB,
             5 => 0x0088_6989,
+            6 => 0x00BE_8014,
             _ => return None,
         };
         self.falls().then_some(model)
+    }
+
+    /// Copies of the model in one cell, turned evenly round its middle.
+    pub fn layers(&self) -> u32 {
+        if self.kind == BLIZZARD {
+            5
+        } else {
+            1
+        }
     }
 
     /// How many times thinner the model is than at full strength.
@@ -117,12 +133,34 @@ mod tests {
     }
 
     #[test]
-    fn only_falling_rain_has_a_model() {
-        assert_eq!(rain(1, 1.).model(), Some(0x0046_C1BA));
-        assert_eq!(rain(5, 0.02).model(), Some(0x0088_6989));
-        for dry in [rain(0, 1.), rain(1, 0.), rain(1, 0.01), rain(1, f32::NAN)] {
+    fn whatever_falls_has_its_own_model() {
+        let models = [1, 2, 3, 4, 5, 6].map(|kind| rain(kind, 0.02).model());
+        assert_eq!(
+            models,
+            [
+                Some(0x0046_C1BA),
+                Some(0x00F4_CA97),
+                Some(0x00B8_63FB),
+                Some(0x00B8_63FB),
+                Some(0x0088_6989),
+                Some(0x00BE_8014)
+            ]
+        );
+        for dry in [
+            rain(0, 1.),
+            rain(7, 1.),
+            rain(1, 0.),
+            rain(3, 0.01),
+            rain(1, f32::NAN),
+        ] {
             assert_eq!(dry.model(), None, "{dry:?}");
         }
+    }
+
+    #[test]
+    fn only_a_snowstorm_fills_a_cell_five_times() {
+        let layers = [0, 1, 2, 3, 4, 5, 6].map(|kind| rain(kind, 1.).layers());
+        assert_eq!(layers, [1, 1, 1, 1, 5, 1, 1]);
     }
 
     #[test]

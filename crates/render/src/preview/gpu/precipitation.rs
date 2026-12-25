@@ -2,7 +2,7 @@
 //! The pipelines belong to the renderer. The depth map from above and the
 //! places of the models exist only while it rains.
 
-use std::ops::Range;
+use std::{f32::consts::TAU, ops::Range};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
@@ -25,8 +25,10 @@ const SHEET: usize = 3 * size_of::<super::Vertex>();
 pub struct PrecipitationDraw<'a> {
     /// A model with [`PreviewRenderer::set_mesh_particle_jets`] applied.
     pub model: &'a GpuMesh,
-    /// Where the copies of the model stand.
+    /// The cells that hold the model.
     pub places: &'a [[f32; 3]],
+    /// Copies in each cell, turned evenly round its middle.
+    pub layers: u32,
     pub seconds: f32,
     /// How many times thinner the rain is than the model.
     pub thinning: f32,
@@ -38,6 +40,10 @@ pub struct PrecipitationDraw<'a> {
 }
 
 impl PrecipitationDraw<'_> {
+    fn copies(&self) -> usize {
+        self.places.len() * self.layers as usize
+    }
+
     /// Whether a surface with these bounds can cover rain seen from `eye`.
     pub fn covers(eye: [f32; 3], [low, high]: [[f32; 3]; 2]) -> bool {
         // One texel more than the map, for the step of its position.
@@ -143,7 +149,7 @@ impl Precipitation {
             cover,
             places: buffer(
                 "Rain cells",
-                rain.places.len(),
+                rain.copies(),
                 size_of::<particle_jet::Placement>(),
             ),
             sheets: buffer("Rain sheets", rain.sheets.len(), SHEET),
@@ -151,7 +157,7 @@ impl Precipitation {
     }
 
     pub(super) fn holds(&self, rain: &PrecipitationDraw<'_>) -> bool {
-        self.places.size() >= (rain.places.len() * size_of::<particle_jet::Placement>()) as u64
+        self.places.size() >= (rain.copies() * size_of::<particle_jet::Placement>()) as u64
             && self.sheets.size() >= (rain.sheets.len() * SHEET) as u64
     }
 
@@ -169,8 +175,10 @@ impl Precipitation {
         let places: Vec<particle_jet::Placement> = rain
             .places
             .iter()
-            .map(|&place| {
-                let [position, clock, rate] = Instance::new(place, 1., 0.)
+            .flat_map(|&place| (0..rain.layers).map(move |layer| (place, layer)))
+            .map(|(place, layer)| {
+                let yaw = layer as f32 * TAU / rain.layers as f32;
+                let [position, clock, rate] = Instance::new(place, 1., yaw)
                     .with_particle_jet(rain.seconds, Some([rain.thinning, 0., 0., 0.]))
                     .jet_data();
                 [position, clock, rate, axes]
@@ -248,7 +256,7 @@ impl Precipitation {
         rain: &PrecipitationDraw<'_>,
         lighting: &BindGroup,
     ) -> Result<()> {
-        let count = u32::try_from(rain.places.len()).context("too many rain cells")?;
+        let count = u32::try_from(rain.copies()).context("too many rain cells")?;
         pass.set_bind_group(0, &preview.view, &[]);
         pass.set_bind_group(2, lighting, &[]);
         pass.set_vertex_buffer(1, self.places.slice(..));

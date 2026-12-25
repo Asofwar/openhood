@@ -18,7 +18,7 @@ pub(crate) const SETTINGS: usize = 23;
 #[allow(dead_code)]
 pub(crate) mod index {
     /// Precipitation type; the integer part counts. 1 and 5 rain, 2 hail,
-    /// 3 snow, 4 blizzard.
+    /// 3 snow, 4 blizzard, 6 the drizzle of the reviving sprinkle.
     pub(crate) const PRECIPITATION_TYPE: usize = 0;
     pub(crate) const PRECIPITATION_INTENSITY: usize = 1;
     /// Season code: 2 autumn, 4 winter, 8 spring; other values summer.
@@ -39,6 +39,7 @@ pub(crate) mod index {
     /// Non-zero selects the autumn foliage set.
     pub(crate) const AUTUMN_FOLIAGE: usize = 13;
     pub(crate) const FOLIAGE_COLOR: usize = 14;
+    /// Dims the distance while something falls, 0..1.
     pub(crate) const PRECIPITATION_FOG: usize = 15;
     /// Ice cover of ponds 0..1; the mixer's `isfrozen`.
     pub(crate) const POND_FREEZE: usize = 16;
@@ -49,6 +50,7 @@ pub(crate) mod index {
     /// Lowest sky cloudiness on the 0..4 scale.
     pub(crate) const CLOUDINESS_TARGET: usize = 20;
     pub(crate) const WIND_STRENGTH: usize = 21;
+    /// Lets the sky and its fog look up to three states cloudier, 0..1.
     pub(crate) const FOG: usize = 22;
 }
 

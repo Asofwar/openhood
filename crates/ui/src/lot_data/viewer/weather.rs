@@ -1,10 +1,14 @@
 //! Apply live lot state to the main and reflection passes. Neither the
 //! script callback nor a pointer into its data is retained here.
 use anyhow::Result;
-use oh_render::preview::{CameraView, GammaCurve, PartLighting};
-use oh_world::lot_weather::{AreaFog, Environment, Snapshot};
+use glam::Vec3;
+use oh_render::preview::{CameraView, GammaCurve, PartLighting, SceneLight};
+use oh_world::lot_weather::{AreaFog, Environment, Haze, Snapshot};
 
-use super::{interior_lightmaps::LightmapRooms, BuildingView, CharacterFrame, OpenLot, Structures};
+use super::{
+    interior_lightmaps::LightmapRooms, BuildingView, CharacterFrame, LotProjection, OpenLot,
+    Structures,
+};
 
 mod black_light;
 mod overlays;
@@ -128,6 +132,28 @@ impl OpenLot {
         self.weather.state = state;
     }
 
+    /// Fades the scene into the horizon the sky and the scripts ask for. The
+    /// draw distance bounds the fog as it does without weather.
+    fn haze_camera(&self, camera: CameraView, haze: &Haze) -> Result<CameraView> {
+        let [eye, target] = [camera.eye(), camera.target()].map(Vec3::from_array);
+        let distances = match self.start.projection {
+            LotProjection::Installed(Some(profile)) => {
+                profile.fog_parameters(haze.distances, eye.distance(target))
+            }
+            _ => None,
+        };
+        let toward_sun = camera.sky_gradient().map_or_else(
+            || Vec3::from_array(SceneLight::default().toward_light).normalize_or_zero(),
+            |sky| Vec3::from_array(sky.toward_sun()),
+        );
+        let forward = (target - eye).normalize_or_zero();
+        camera.with_weather_fog(
+            distances.unwrap_or(haze.distances),
+            haze.color(forward.to_array(), toward_sun.to_array()),
+            haze.falling,
+        )
+    }
+
     /// Apply script lighting to a newly projected view. Fog emitters are
     /// in world coordinates while the scene camera is lot-local.
     pub fn weather_camera(&self, mut camera: CameraView) -> Result<CameraView> {
@@ -136,6 +162,10 @@ impl OpenLot {
             camera = camera.with_black_light(coefficients);
         }
         let light = state.environment.lighting;
+        let haze = state.environment.haze;
+        if haze.known() {
+            camera = self.haze_camera(camera, &haze)?;
+        }
         if let Some((planes, weight)) = self
             .camera_world_pose(&camera)
             .and_then(|(eye, _)| AreaFog::blend(&state.areas, eye, state.environment.hour))
