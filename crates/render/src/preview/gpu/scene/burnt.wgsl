@@ -9,6 +9,7 @@ struct BurntVarying {
     @location(0) cell: vec2<f32>,
     @location(1) light_uv: vec2<f32>,
     @location(2) @interpolate(flat) room: vec4<f32>,
+    @location(3) fog: f32,
 }
 
 @vertex
@@ -17,7 +18,13 @@ fn burnt_vertex(
     @location(1) light_uv: vec2<f32>,
     @location(2) room: vec4<f32>,
 ) -> BurntVarying {
-    return BurntVarying(view_projection * vec4(position, 1.0), position.xz, light_uv, room);
+    // The game keeps snow in the material of the ground, which fades into the horizon.
+    // Leaves and burn marks have programs of their own, without any fog.
+    var fog = 0.0;
+    if room.w == -2.0 {
+        fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, position));
+    }
+    return BurntVarying(view_projection * vec4(position, 1.0), position.xz, light_uv, room, fog);
 }
 
 @fragment
@@ -57,5 +64,6 @@ fn shade_burnt(input: BurntVarying) -> @location(0) vec4<f32> {
         let up = vec3(0.0, 1.0, 0.0);
         light = exterior_lighting(up, up, 1.0);
     }
-    return vec4(encode_scene_lighting(stain * light, 0.0).rgb, alpha);
+    let seen = mix(stain * light, sunlight.terrain_fog_color.rgb, input.fog);
+    return vec4(encode_scene_lighting(seen, 0.0).rgb, alpha);
 }
