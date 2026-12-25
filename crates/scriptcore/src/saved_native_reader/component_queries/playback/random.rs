@@ -5,7 +5,7 @@ use super::{
     dispatch_finished, key_from_bytes, with_components, Actor, AnimationTracks, Known, SimSampleV1,
     Tgi,
 };
-use crate::sim_frame::SimKeyV1;
+use crate::{saved_sacs::next_serial, sim_frame::SimKeyV1};
 use std::{
     collections::VecDeque,
     sync::{
@@ -14,17 +14,7 @@ use std::{
     },
 };
 
-static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static RANDOM: AtomicU32 = AtomicU32::new(0);
-
-fn controller_id() -> u32 {
-    loop {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
-}
 
 fn seed() -> u32 {
     #[cfg(target_arch = "x86_64")]
@@ -58,6 +48,8 @@ fn draw() -> f64 {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Choice {
+    /// Kept for a save also when no package has the clip.
+    key: Tgi,
     total: f32,
     repeat: f32,
     clip: Option<Actor>,
@@ -84,10 +76,11 @@ impl Settings {
                     group: 0,
                     instance,
                 };
-                let clip = Actor::load(key, 1., false, false)
+                let clip = Actor::load(key, 1., false)
                     .ok()
                     .filter(|a| a.duration.is_some());
                 Choice {
+                    key,
                     clip,
                     repeat,
                     total: cumulative,
@@ -145,18 +138,52 @@ impl Slot {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Sequence {
-    id: u32,
+    pub(super) id: u32,
     settings: Settings,
     queue: VecDeque<Slot>,
     previous: Option<Actor>,
     repeat: f32,
-    stopping: bool,
+    pub(super) stopping: bool,
 }
 
 impl Sequence {
+    /// The controller a save describes. It keeps neither the playing clip nor
+    /// the mask and the length of the transitions, and the game chooses anew.
+    pub(super) fn restored(id: u32, stopping: bool, clips: &[(Tgi, f32, f32)]) -> Self {
+        let choices = clips.iter().map(|&(key, total, repeat)| Choice {
+            total,
+            repeat,
+            clip: Actor::load(key, 1., false)
+                .ok()
+                .filter(|clip| clip.duration.is_some()),
+            key,
+        });
+        let settings = Settings {
+            choices: choices.collect(),
+            ..Settings::default()
+        };
+        let mut sequence = Self {
+            id,
+            settings,
+            stopping,
+            ..Self::new()
+        };
+        sequence.fill();
+        sequence
+    }
+
+    /// The choices the way a save keeps them.
+    pub(super) fn clips(&self) -> Vec<(Tgi, f32, f32)> {
+        let choices = self.settings.choices.iter();
+        choices
+            .map(|choice| (choice.key, choice.total, choice.repeat))
+            .collect()
+    }
+
     fn new() -> Self {
         Self {
-            id: controller_id(),
+            // A script keeps the number, also in its save.
+            id: next_serial(),
             settings: Settings::default(),
             queue: VecDeque::new(),
             previous: None,
@@ -358,6 +385,7 @@ mod tests {
             instance,
         };
         Choice {
+            key,
             total,
             repeat: 0.,
             clip: Some(Actor {
@@ -365,9 +393,11 @@ mod tests {
                 duration: Some(1.),
                 speed: 1.,
                 seconds: 0.,
-                looping: false,
+                rounds: super::super::Rounds::default(),
+                paced: true,
                 notify: false,
                 interruptible: true,
+                sent: -1,
                 procedural: None,
                 events: None,
             }),

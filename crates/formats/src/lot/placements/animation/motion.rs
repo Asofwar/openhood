@@ -1,0 +1,317 @@
+//! What a saved track needs to play on after a load, and the records of the
+//! tracks a session has started itself.
+
+use super::{
+    AnimationTrack, Controller, ControllerBody, Link, LinkSettings, Nested, Playback, Tgi,
+    TransformBones,
+};
+use crate::types;
+
+/// Transition fields of a track on which none runs.
+const NO_TRANSITION: f32 = -1.;
+
+/// The motion of one track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedMotion {
+    pub priority: u32,
+    pub motion: TrackMotion,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackMotion {
+    /// The playing clip and the one that follows it. A track that holds a
+    /// pose has only a follower.
+    Clips {
+        current: Option<MovingClip>,
+        next: Option<MovingClip>,
+    },
+    RandomClip {
+        serial: u32,
+        stopping: bool,
+        /// Clip, its cumulative weight and the chance that it repeats.
+        clips: Vec<(Tgi, f32, f32)>,
+    },
+    Transform {
+        serial: u32,
+        bones: Vec<BoneMove>,
+    },
+}
+
+/// One clip of a track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovingClip {
+    /// Number of the clip controller, by which a SACS driver knows it.
+    pub serial: u32,
+    pub clip: Tgi,
+    pub mask: Option<Tgi>,
+    /// Speed of the wrapper a script plays a clip with. A SACS clip has none.
+    pub speed: Option<f32>,
+    pub settings: LinkSettings,
+    pub playback: Playback,
+}
+
+/// The way of one bone between two offsets, in game minutes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoneMove {
+    pub bone: u32,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub current: [f32; 3],
+    pub duration: f32,
+    pub elapsed: f32,
+    /// Minute of the day of the last step.
+    pub last: f32,
+}
+
+impl BoneMove {
+    fn read(bone: u32, bytes: &[u8; 48]) -> Self {
+        let value = |i: usize| {
+            let at = 4 * i;
+            f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let vector = |i: usize| [value(i), value(i + 1), value(i + 2)];
+        Self {
+            bone,
+            from: vector(0),
+            to: vector(3),
+            current: vector(6),
+            duration: value(9),
+            elapsed: value(10),
+            last: value(11),
+        }
+    }
+
+    fn bytes(&self) -> [u8; 48] {
+        let mut bytes = [0; 48];
+        let values = [self.from, self.to, self.current].concat();
+        let values = values
+            .iter()
+            .chain([&self.duration, &self.elapsed, &self.last]);
+        for (field, value) in bytes.chunks_exact_mut(4).zip(values) {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+impl<'a> Link<'a> {
+    /// The clip of this link, bare or paced by a script.
+    fn clip(&self) -> Option<MovingClip> {
+        let root = self.controller.as_deref()?;
+        let (controller, speed) = match &root.body {
+            ControllerBody::TimeScale { nested, timing } => (&**nested, Some(timing[0])),
+            _ => (root, None),
+        };
+        let ControllerBody::Clip(clip) = &controller.body else {
+            return None;
+        };
+        let playback = clip.playback().filter(|_| clip.version >= 2)?;
+        let runs = clip.clip.type_id == types::CLIP
+            && !playback.backwards
+            && playback.seconds.is_finite()
+            && speed.map_or(true, |speed| speed.is_finite() && speed > 0.);
+        runs.then(|| MovingClip {
+            serial: controller.serial,
+            clip: clip.clip,
+            mask: clip.mask(),
+            speed,
+            settings: self.settings,
+            playback,
+        })
+    }
+}
+
+impl<'a> Controller<'a> {
+    pub(super) fn motion(&self) -> Option<TrackMotion> {
+        let ControllerBody::Sequence { links, queue, .. } = &self.body else {
+            return None;
+        };
+        let next = match &queue[..] {
+            [] => None,
+            [next] => Some(next.clip()?),
+            // OpenHood keeps one follower and must not lose the others.
+            _ => return None,
+        };
+        let Some(current) = links[1].controller.as_deref() else {
+            return next.map(|next| TrackMotion::Clips {
+                current: None,
+                next: Some(next),
+            });
+        };
+        if let Some(clip) = links[1].clip() {
+            return Some(TrackMotion::Clips {
+                current: Some(clip),
+                next,
+            });
+        }
+        if next.is_some() {
+            return None;
+        }
+        match &current.body {
+            ControllerBody::RandomClip { stopping, clips } => Some(TrackMotion::RandomClip {
+                serial: current.serial,
+                stopping: *stopping,
+                clips: clips.clone(),
+            }),
+            ControllerBody::Transform(TransformBones::Saved { bones, .. }) => {
+                Some(TrackMotion::Transform {
+                    serial: current.serial,
+                    bones: bones.iter().map(|(b, s)| BoneMove::read(*b, s)).collect(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn random_clip(serial: u32, stopping: bool, clips: Vec<(Tgi, f32, f32)>) -> Self {
+        let body = ControllerBody::RandomClip { stopping, clips };
+        Self::new(serial, body)
+    }
+
+    pub fn transform(serial: u32, bones: &[BoneMove]) -> Self {
+        let bones = bones.iter().map(|move_| (move_.bone, move_.bytes()));
+        let body = TransformBones::Saved {
+            version: 2,
+            bones: bones.collect(),
+        };
+        Self::new(serial, ControllerBody::Transform(body))
+    }
+
+    pub fn new(serial: u32, body: ControllerBody<'a>) -> Self {
+        Self {
+            serial,
+            flag: 0,
+            body,
+        }
+    }
+
+    /// Plays this controller at another speed, for a script.
+    pub fn scaled(self, serial: u32, speed: f32, seconds: f32) -> Self {
+        let body = ControllerBody::TimeScale {
+            nested: Box::new(self),
+            timing: [speed, seconds / speed],
+        };
+        Self::new(serial, body)
+    }
+
+    /// The controller with this number as the track plays it: with its pacing
+    /// wrapper, but without the one that holds a pose.
+    pub fn link(&self, serial: u32) -> Option<&Link<'a>> {
+        let ControllerBody::Sequence { links, queue, .. } = &self.body else {
+            return None;
+        };
+        let mut links = links.iter().chain(queue);
+        links.find(|link| link.clip().is_some_and(|clip| clip.serial == serial))
+    }
+
+    /// The controller that plays on this track, if no transition hides it.
+    pub fn playing(&mut self) -> Option<&mut Controller<'a>> {
+        match &mut self.body {
+            ControllerBody::Sequence { links, .. } => links[1].controller.as_deref_mut(),
+            _ => None,
+        }
+    }
+
+    /// Whether this track has exactly these links, besides a transition from
+    /// an older one.
+    pub fn plays(&self, current: &Link<'a>, next: Option<&Link<'a>>) -> bool {
+        match &self.body {
+            ControllerBody::Sequence { links, queue, .. } => {
+                links[1] == *current && queue.iter().eq(next)
+            }
+            _ => false,
+        }
+    }
+
+    /// The still pose a waiting clip will replace.
+    pub fn waiting_pose(&self) -> Option<&Link<'a>> {
+        match &self.body {
+            ControllerBody::Sequence { links, .. } if links[1].controller.is_none() => {
+                Some(&links[0]).filter(|link| link.controller.is_some())
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets the moves of a transform controller. Bones without a new move
+    /// keep theirs. Returns false for any other controller.
+    pub fn set_moves(&mut self, moves: &[BoneMove]) -> bool {
+        let ControllerBody::Transform(TransformBones::Saved { bones, .. }) = &mut self.body else {
+            return false;
+        };
+        for new in moves {
+            match bones.iter_mut().find(|(bone, _)| *bone == new.bone) {
+                Some((_, bytes)) => *bytes = new.bytes(),
+                None => bones.push((new.bone, new.bytes())),
+            }
+        }
+        true
+    }
+
+    /// Where the clip in this controller stands.
+    pub fn playback(&self) -> Option<Playback> {
+        match &self.body {
+            ControllerBody::TimeScale { nested, .. } => nested.playback(),
+            ControllerBody::Clip(clip) => clip.playback(),
+            _ => None,
+        }
+    }
+
+    /// Sets where the clip in this controller stands. `ended` marks that its
+    /// end has been reported.
+    pub fn set_playback(&mut self, playback: Playback, ended: bool) {
+        self.flag |= u8::from(ended);
+        match &mut self.body {
+            ControllerBody::TimeScale { nested, .. } => nested.set_playback(playback, ended),
+            ControllerBody::Clip(clip) => clip.set_playback(playback),
+            _ => {}
+        }
+    }
+}
+
+impl<'a> AnimationTrack<'a> {
+    /// A track without a running transition. `held` is the pose an ended
+    /// controller leaves, `current` the controller that plays.
+    pub fn new(
+        priority: u32,
+        serial: u32,
+        held: Option<Link<'a>>,
+        current: Option<Link<'a>>,
+        next: Option<Link<'a>>,
+    ) -> Self {
+        let empty = || Link {
+            controller: None,
+            settings: LinkSettings::default(),
+        };
+        let mut timing = [0; 8];
+        timing[4..].copy_from_slice(&NO_TRANSITION.to_le_bytes());
+        let body = ControllerBody::Sequence {
+            timing,
+            blend: NO_TRANSITION,
+            links: [held.unwrap_or_else(empty), current.unwrap_or_else(empty)],
+            queue: next.into_iter().collect(),
+        };
+        Self {
+            priority,
+            root: Some(Controller::new(serial, body)),
+        }
+    }
+}
+
+impl<'a> Link<'a> {
+    pub fn new(controller: Controller<'a>, settings: LinkSettings) -> Self {
+        Self {
+            controller: Some(Box::new(controller)),
+            settings,
+        }
+    }
+
+    /// The link of an ended controller, which holds its last pose.
+    pub fn held(self, serial: u32) -> Self {
+        let nested: Nested<'a> = self.controller;
+        Self::new(
+            Controller::new(serial, ControllerBody::HoldPose(nested)),
+            self.settings,
+        )
+    }
+}

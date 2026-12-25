@@ -12,7 +12,7 @@ use crate::{
 /// Saved state of the Animation component.
 pub mod animation;
 pub use animation::AnimationSample;
-use animation::AnimationState;
+use animation::{AnimationState, SavedMotion};
 
 /// Component tag of the saved [`AnimationState`].
 pub const ANIMATION_COMPONENT: u32 = 0xee17_c6ad;
@@ -209,8 +209,10 @@ pub struct Placement<'a> {
     pub animation_tracks: Vec<u32>,
     /// Active clips in track and transition order, excluding the pending queue.
     pub animation_samples: Vec<AnimationSample>,
-    /// Names of the saved controllers that were moving the object.
-    pub animation_moving: Vec<&'static str>,
+    /// Tracks that can play on from the saved instant.
+    pub animation_motions: Vec<SavedMotion>,
+    /// Names of the saved controllers that were moving the object and cannot.
+    pub animation_standing: Vec<&'static str>,
     /// NOBJ indices of the drivers listed by the SACS component.
     pub sacs_drivers: Vec<i32>,
     /// Key ordinals of the current and delayed outfits in the Sim component.
@@ -454,7 +456,8 @@ impl<'a> Placements<'a> {
             let mut animation_controller_count = 0;
             let mut animation_tracks = Vec::new();
             let mut animation_samples = Vec::new();
-            let mut animation_moving = Vec::new();
+            let mut animation_motions = Vec::new();
+            let mut animation_standing = Vec::new();
             let mut sacs_drivers = Vec::new();
             let mut sim_outfit_refs = None;
             let mut visual_state = None;
@@ -504,7 +507,8 @@ impl<'a> Placements<'a> {
                     (ANIMATION_COMPONENT, 7) => AnimationState::read(&mut reader).map(|state| {
                         animation_ref = Some(state.rig);
                         animation_samples = state.samples();
-                        animation_moving = state.moving();
+                        animation_motions = state.motions();
+                        animation_standing = state.standing();
                         let tracks = state.tracks.unwrap_or_default();
                         animation_controller_count = tracks.len();
                         animation_tracks = tracks
@@ -611,7 +615,8 @@ impl<'a> Placements<'a> {
                     animation_controller_count,
                     animation_tracks,
                     animation_samples,
-                    animation_moving,
+                    animation_motions,
+                    animation_standing,
                     sacs_drivers,
                     sim_outfit_refs,
                     visual_state,
@@ -1498,7 +1503,8 @@ mod tests {
             animation_controller_count: 0,
             animation_tracks: Vec::new(),
             animation_samples: Vec::new(),
-            animation_moving: Vec::new(),
+            animation_motions: Vec::new(),
+            animation_standing: Vec::new(),
             sacs_drivers: Vec::new(),
             sim_outfit_refs: None,
             visual_state: None,

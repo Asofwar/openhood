@@ -2668,7 +2668,7 @@ fn a_load_sets_every_restored_role_in_motion() {
     let resumed = |states, control, flags| {
         let mut driver = restored(states, control, flags);
         assert!(!driver.needs_update());
-        driver.resume_restored();
+        driver.resume_restored(&mut |_| None);
         driver
     };
     // On the way to a target, with and without the next edge chosen.
@@ -2688,7 +2688,7 @@ fn a_load_sets_every_restored_role_in_motion() {
         .unwrap()
         .transitions
         .insert(4, state(9, &[2], vec![]));
-    driver.resume_restored();
+    driver.resume_restored(&mut |_| None);
     let mut out = Frame::default();
     assert_eq!(step(&mut driver, &mut out), []);
     assert_eq!(driver.actors[&22].current, 2);
@@ -2711,23 +2711,99 @@ fn a_load_sets_every_restored_role_in_motion() {
 fn a_load_leaves_a_role_that_waits_or_stands_nowhere_alone() {
     let mut out = Frame::default();
     let mut paused = restored([1, 1, 0, 3, 3, 2], 6, NORMAL);
-    paused.resume_restored();
+    paused.resume_restored(&mut |_| None);
     assert!(!paused.needs_update());
     assert!(paused.set_paused(22, false));
     assert!(paused.needs_update());
     let mut bridged = restored([1, 1, 0, 3, 3, 2], 5, NORMAL | WAIT_BRIDGE);
-    bridged.resume_restored();
+    bridged.resume_restored(&mut |_| None);
     // No clip of this session can end the wait: only the answer does.
     assert!(!bridged.needs_update());
     assert_eq!(step(&mut bridged, &mut out), []);
     assert!(bridged.resume_bridge(22));
     let mut absent = restored([0; 6], 0, NORMAL);
-    absent.resume_restored();
+    absent.resume_restored(&mut |_| None);
     assert!(!absent.needs_update());
     // Only the load does this, however often it is asked for.
     let mut idle = restored([3, 3, 0, 0, 3, 0], 0, NORMAL);
-    idle.resume_restored();
+    idle.resume_restored(&mut |_| None);
     step(&mut idle, &mut out);
-    idle.resume_restored();
+    idle.resume_restored(&mut |_| None);
     assert!(!idle.needs_update());
+}
+
+/// The save of a role that waits for clip 40 with another clip beside it.
+#[cfg(native_stubs)]
+fn saved_in_a_clip(counter: u32, flags: [u8; 2]) -> SavedDriver {
+    use oh_formats::save_native::sacs::Layer;
+    let mut driver = restored([1, 1, 0, 3, 3, 2], 1, NORMAL);
+    let DriverSource::Saved(saved) = &mut driver.source else {
+        unreachable!()
+    };
+    let layer = |(id, value, flags)| Layer {
+        id,
+        value,
+        flags: [flags, 0, 0],
+        bindings: vec![(7, 22), (22, 22)],
+    };
+    saved.actors[0].track.layers = [(801, 40, flags[0]), (802, 41, flags[1])].map(layer).into();
+    saved.actors[0].track.counter = counter;
+    driver
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn a_restored_role_goes_on_when_its_saved_clip_ends() {
+    let mut driver = saved_in_a_clip(40, [2, 0]);
+    let mut asked = Vec::new();
+    let mut playing = Vec::new();
+    driver.resume_restored(&mut |clip| {
+        asked.push((clip.object, clip.serial, clip.awaited));
+        assert!(clip.names.is_assigned(22));
+        let ticket = ActiveClip::restored(clip.serial, None, false, true);
+        let ticket = Arc::new(ticket.adopted(clip.names));
+        playing.push(Arc::clone(&ticket));
+        Some((10_000, ticket))
+    });
+    // The awaited clip comes last and takes the place of another one.
+    assert_eq!(asked, [(802, 41, false), (801, 40, true)]);
+    let mut out = Frame::default();
+    let waits = [(4, 22), (4, 1)];
+    assert_eq!(step(&mut driver, &mut out), waits);
+    assert_eq!(driver.actors[&22].current, 1);
+    // The next save names both again, with their roles.
+    playing[0].begin();
+    playing[1].begin();
+    let saved = driver.persisted(|_| None).unwrap();
+    let track = &saved.actors[0].track;
+    assert_eq!((saved.actors[0].control, track.counter), (2, 40));
+    let layers: Vec<_> = track.layers.iter().map(|l| (l.id, l.value)).collect();
+    assert_eq!(layers, [(801, 40), (802, 41)]);
+    assert_eq!(track.layers[0].bindings, [(22, 22)]);
+    // Only the end of the awaited one moves the role on.
+    playing.retain(|clip| clip.serial() == 40);
+    assert_eq!(step(&mut driver, &mut out), waits);
+    assert_eq!(driver.actors[&22].current, 1);
+    playing.clear();
+    for _ in 0..3 {
+        step(&mut driver, &mut out);
+    }
+    assert_eq!(driver.actors[&22].current, 3);
+}
+
+/// A clip that no track plays any more holds nothing up.
+#[cfg(native_stubs)]
+#[test]
+fn a_restored_role_does_not_wait_for_a_clip_that_is_gone() {
+    let mut driver = saved_in_a_clip(40, [2, 0]);
+    driver.resume_restored(&mut |_| None);
+    let mut out = Frame::default();
+    for _ in 0..3 {
+        step(&mut driver, &mut out);
+    }
+    assert_eq!(driver.actors[&22].current, 3);
+    // The wait is over for the next save too.
+    let actor = &driver.persisted(|_| None).unwrap().actors[0];
+    assert!(actor.track.layers.is_empty());
+    assert_eq!((actor.control, actor.track.counter), (0, 0));
 }

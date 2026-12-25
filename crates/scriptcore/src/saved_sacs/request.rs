@@ -1782,9 +1782,9 @@ impl SavedDriver {
                         self.trace_missing_animation(state, reference, actor, object, clip, key);
                         // A prop this pass creates is bound only after it.
                         let names = self.event_names(|role| {
-                            self.bindings.contains_key(&role)
-                                || self.owned_props.contains(&role)
-                                || props.live_binding(self, role).is_some()
+                            let known = self.bindings.contains_key(&role)
+                                || self.owned_props.contains(&role);
+                            props.live_binding(self, role).or(known.then_some(0))
                         });
                         TrackChange::Play {
                             object,

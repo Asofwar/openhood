@@ -1,6 +1,7 @@
 //! A writer owns one NOBJ namespace. Keep loaded ordinals stable for the
 //! references held by native components, even when managed code visits the
 //! same objects in a different order.
+use super::component_queries::playback::save::Lost;
 use super::{Reader, SavedPayload, READERS, READER_TAG};
 use crate::{
     host_handles::Table,
@@ -17,6 +18,7 @@ use oh_formats::save_native::{
 };
 use std::{
     collections::HashMap,
+    io::{self, Write},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -45,6 +47,8 @@ struct Writer {
     ids: HashMap<Id, i32>,
     goals: Vec<(Arc<RouteGoal>, i32)>,
     failed: bool,
+    /// Motion that the records of this save cannot hold.
+    lost_motion: Lost,
 }
 
 impl Writer {
@@ -341,8 +345,25 @@ impl Session {
                 }
             }
         }
+        if let Some(line) = lost_line(&writer.lost_motion) {
+            let _ = writeln!(io::stdout().lock(), "BOOT_STAGE\t{line}");
+        }
         writer.encode()
     }
+}
+
+/// Names what a save cannot hold of the animations. Their poses are in it.
+fn lost_line(lost: &Lost) -> Option<String> {
+    let kinds: Vec<_> = lost
+        .iter()
+        .map(|(kind, count)| format!("{count} {kind}"))
+        .collect();
+    (!kinds.is_empty()).then(|| {
+        format!(
+            "Saved without a part of the animations ({})",
+            kinds.join(", ")
+        )
+    })
 }
 
 impl Drop for Session {

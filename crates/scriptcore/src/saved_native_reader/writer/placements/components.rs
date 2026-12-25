@@ -2,7 +2,8 @@
 //! data. Moving a placement between managers also moves its local key references.
 use super::{Id, Keys, Ordinals, Reader, SourceRow, Writer, SCRIPT};
 use crate::saved_native_reader::{
-    footprints::ObjectFootprint, map_tag, INITIAL_MODEL_BOUNDS, RUNNING_LOCATION,
+    component_queries::playback::save::Owner, footprints::ObjectFootprint, map_tag,
+    INITIAL_MODEL_BOUNDS, RUNNING_LOCATION,
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -496,6 +497,19 @@ pub(super) fn encode(
                     bytes.push(0);
                 } else if moved {
                     remap(bytes, 0, &original.keys, keys)?;
+                }
+                if let Some(tracks) = live.and_then(|p| p.tracks()) {
+                    let owner = Owner {
+                        guid: id,
+                        sim: obj.spatial.sim,
+                        clock: reader.time_controllers.contains_key(&id),
+                    };
+                    match tracks.written(owner, bytes, &mut writer.lost_motion) {
+                        Ok(Some(record)) => *bytes = record,
+                        Ok(None) => {}
+                        // The record of the save goes over as it is.
+                        Err(_) => *writer.lost_motion.entry("an unread record").or_default() += 1,
+                    }
                 }
             }
             PHYSICS if version == 1 => {
@@ -1032,6 +1046,102 @@ mod tests {
             if let Some(bytes) = record {
                 assert_eq!(parts, [(super::ANIMATION, bytes.to_vec())]);
             }
+        }
+        Ok(())
+    }
+
+    /// The tracks of a session replace the record, and the save goes on when
+    /// it cannot be read.
+    #[test]
+    fn a_live_track_reaches_the_record_and_a_bad_record_stays() -> anyhow::Result<()> {
+        use crate::saved_world_objects::tests::recorded;
+        use oh_formats::lot::{self, animation::AnimationState};
+        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeSpatialComponents};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let object = NativeObjectState {
+            guid: 1,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: NativeSpatialComponents::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([object.clone()])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let empty: &[u8] = &[1, 0, 0];
+        let saved = recorded(&[(super::ANIMATION, 7, empty)])?;
+        let components = reader::component_queries::SavedComponents::from_saved(&saved);
+        let clip = oh_dbpf::Tgi {
+            type_id: oh_formats::types::CLIP,
+            group: 9,
+            instance: 5,
+        };
+        let mut package = oh_dbpf::PackageWriter::new();
+        let bytes = reader::component_queries::playback::fixture_clip(5, 0.125);
+        package.add(clip, &bytes, false)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(
+            oh_dbpf::Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let mut readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let tracks = reader.components.entry(1).or_insert(components);
+        tracks
+            .animation_mut()
+            .unwrap()
+            .start(clip, 10_000, 1., false);
+        for (record, tracks, lost) in [(empty, 1, 0), (&[1, 0], 0, 1)] {
+            let table = lot::KeyTable {
+                keys: Default::default(),
+                tail: &[],
+            };
+            let mut keys = super::Keys::new(&[], table);
+            let source = super::SourceRow {
+                keys: keys.input.clone(),
+                parts: vec![(super::ANIMATION, record.to_vec())],
+                script: None,
+                sequence: 0,
+            };
+            let mut writer = super::Writer::default();
+            let versions = [(super::ANIMATION, 7)].into();
+            let parts = super::encode(
+                reader,
+                &mut writer,
+                &object,
+                Some(source),
+                &mut keys,
+                &versions,
+            )?;
+            let [(super::ANIMATION, written)] = &parts[..] else {
+                panic!("{parts:?}");
+            };
+            if tracks == 0 {
+                assert_eq!(written, record);
+            } else {
+                let state = AnimationState::parse(written)?;
+                assert_eq!(state.motions().len(), tracks);
+            }
+            assert_eq!(writer.lost_motion.values().sum::<usize>(), lost);
         }
         Ok(())
     }
