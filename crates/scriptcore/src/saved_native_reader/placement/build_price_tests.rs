@@ -47,7 +47,7 @@ fn on_places(run: impl FnOnce(&mut std::vec::IntoIter<Place>)) {
 /// Paints the wall from `[1, 3]` to `[2, 3]`, over the ground.
 fn paint(place: Place, key: Tgi) -> bool {
     let [x, y, z] = stand_on(place, [1.5, 3.05], 0).unwrap();
-    swap::paint(3, [x, y + 0.5, z], [key, NO_KEY, NO_KEY], None, false)
+    swap::paint(3, [x, y + 0.5, z], [key, NO_KEY, NO_KEY], None, false).is_ok()
 }
 
 #[test]

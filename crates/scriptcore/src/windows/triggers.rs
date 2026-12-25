@@ -11,6 +11,11 @@ const TRIGGER_TYPES: [u32; 2] = [0xf0ff_5598, 0x11c2_58c0];
 const TRIGGER_DOWN: u32 = 24;
 const TRIGGER_UP: u32 = 25;
 
+/// Stands for the owner of the maps that the build and buy tools bring along.
+/// No window has this handle.
+pub(super) const TOOL: u32 = 0;
+const TOOL_PRIORITY: i32 = 10_000;
+
 struct Hook {
     owner: u32,
     priority: i32,
@@ -26,6 +31,8 @@ pub(super) struct Manager {
     active: Vec<u32>,
     // Release follows the binding selected on press, even if a modifier changed.
     held: BTreeMap<i32, Held>,
+    /// The hooks of the maps that a tool has used so far, by map name.
+    tools: BTreeMap<&'static str, u32>,
 }
 
 struct Held {
@@ -93,6 +100,27 @@ impl Manager {
             _ => {}
         }
         true
+    }
+
+    pub(super) fn add_tool_map(&mut self, name: &'static str, bindings: Vec<Binding>) {
+        let id = self.allocate();
+        self.hooks.insert(
+            id,
+            Hook {
+                owner: TOOL,
+                priority: TOOL_PRIORITY,
+                modal: false,
+                bindings,
+            },
+        );
+        self.tools.insert(name, id);
+    }
+
+    /// Leaves only the named map of a tool active.
+    fn use_tool_map(&mut self, name: Option<&str>) {
+        for (map, id) in self.tools.clone() {
+            self.activate(id, name == Some(map));
+        }
     }
 
     pub(super) fn focus(&mut self, owner: u32, gained: bool) {
@@ -176,9 +204,14 @@ pub(crate) fn add_trigger_hook(
     if !lock(&WINDOWS).windows.contains_key(&handle) {
         return Some(0);
     }
-    let instance = instance(name);
     // Resolve the installed table without holding the window lock.
-    let mut bindings = None;
+    let bindings = installed_map(name)?;
+    register(&mut lock(&WINDOWS), handle, mode, priority, modal, bindings)
+}
+
+/// The named table of the packages, `Some(None)` without one.
+fn installed_map(name: &str) -> Option<Option<Vec<Binding>>> {
+    let instance = instance(name);
     for type_id in TRIGGER_TYPES {
         let key = Tgi {
             type_id,
@@ -186,11 +219,21 @@ pub(crate) fn add_trigger_hook(
             instance,
         };
         if let Some(bytes) = crate::resources::installed_bytes(key).ok()? {
-            bindings = Some(table::parse(&bytes));
-            break;
+            return Some(Some(table::parse(&bytes)));
         }
     }
-    register(&mut lock(&WINDOWS), handle, mode, priority, modal, bindings)
+    Some(None)
+}
+
+/// Puts the key map of the tool in use over the maps of the scripts.
+pub(super) fn follow_tool(windows: &Mutex<WindowRegistry>, map: Option<&'static str>) {
+    if let Some(name) = map {
+        if !lock(windows).triggers.tools.contains_key(name) {
+            let bindings = installed_map(name).flatten().unwrap_or_default();
+            lock(windows).triggers.add_tool_map(name, bindings);
+        }
+    }
+    lock(windows).triggers.use_tool_map(map);
 }
 
 pub(super) fn register(
