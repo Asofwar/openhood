@@ -651,7 +651,7 @@ pub(crate) struct SavedPlacedLocation {
 }
 
 impl SavedPlacedLocation {
-    fn outside(level: i32) -> Self {
+    pub(crate) fn outside(level: i32) -> Self {
         Self {
             lot: 0,
             level,
