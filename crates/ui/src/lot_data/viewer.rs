@@ -3430,13 +3430,7 @@ impl OpenLot {
             ground: precipitation.ground - self.world_origin.map_or(0., |[_, y, _]| y),
             sea: self.sea.as_ref().map(|sea| sea.surface_y),
         };
-        let mut falls = false;
-        if live {
-            match (self.rain).update(gpu, preview, &self.assets, &precipitation, &around) {
-                Ok(ready) => falls = ready,
-                Err(error) => self.structure_issues.push(format!("Rain: {error:#}")),
-            }
-        }
+        let falls = live && (self.rain).update(gpu, preview, &self.assets, &precipitation, &around);
         let mut rain_cover = Vec::new();
         if falls {
             let building = self.rain.cover(camera.eye(), self.structures.as_ref())?;
@@ -3526,6 +3520,7 @@ impl OpenLot {
             issues: self.structure_issues.clone(),
             ..Default::default()
         };
+        status.issues.extend(self.rain.issue());
         if live && exterior {
             self.indicators
                 .report(&mut status.issues, has_reflection_probe);

@@ -52,7 +52,7 @@ const CROWN_CORNERS: usize = 16;
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
-    radius: f32,
+    pub(super) radius: f32,
 }
 
 pub(super) enum ObjectImage {
@@ -67,7 +67,7 @@ type Upload<'a> = (&'a PreparedTexture, Option<&'a MipLevels>);
 impl ObjectImage {
     /// Makes the smaller levels here, on the loading thread, for the thread
     /// that draws the frames.
-    fn still(image: PreparedTexture) -> Self {
+    pub(super) fn still(image: PreparedTexture) -> Self {
         let levels = image.srgb_mip_chain();
         Self::Static(image, levels)
     }
