@@ -8,6 +8,7 @@ use crate::saved_event_queues::{
     tests::{connect, drain},
 };
 use crate::saved_native_reader::{self as reader, component_queries, sacs};
+use anyhow::Context;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex,
@@ -182,6 +183,95 @@ fn a_clip_restored_from_a_save_sends_nothing() -> Result<()> {
     component_queries::stop_all_animation(HOST);
     assert_eq!(playing(), 0);
     assert_eq!(drain(queue), []);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Saves the host and its driver in the middle of a clip and loads both, up
+/// to the first frame.
+fn save_and_load(handle: u32) -> Result<(u32, u32)> {
+    use component_queries::playback::save::{Lost, Owner};
+    use oh_formats::lot::ANIMATION_COMPONENT;
+    let driver = with_driver(handle, |driver| driver.persisted(|_| None)).unwrap();
+    let driver = driver.context("the driver was not saved")?;
+    let owner = Owner {
+        guid: HOST,
+        sim: false,
+        clock: false,
+    };
+    let mut lost = Lost::default();
+    let record = active(|reader| {
+        let tracks = reader.components[&HOST].tracks().unwrap();
+        tracks.written(owner, &[1, 0, 0], &mut lost)
+    })?;
+    let record = record.context("no track was saved")?;
+    assert!(lost.is_empty());
+    // The world ends here. A closed driver would still go its way.
+    component_queries::stop_all_animation(HOST);
+    active(|reader| {
+        reader.runtime_drivers.remove(&handle);
+        reader.runtime_driver_hosts.remove(&handle);
+        reader.object_handles.remove(&handle);
+        reader.saved_sacs_resumed = false;
+    });
+    let object = crate::saved_world_objects::tests::recorded(&[(ANIMATION_COMPONENT, 7, &record)])?;
+    restore(vec![SavedDriver::new(driver, graph_with_exit())?]);
+    let world = active(|reader| {
+        let host = component_queries::SavedComponents::from_saved(&object);
+        reader.components.insert(HOST, host);
+        reader.handle
+    });
+    let handle = reader::load_object(world, 0);
+    let queue = connect(|_| ());
+    with_driver(handle, |driver| driver.attach_queue(retain(queue)));
+    listen(handle, SCRIPT, 0, PERSISTENT);
+    listen(handle, ENTRY, 0, PERSISTENT);
+    sacs::resume_saved_sacs();
+    // A load reports one end to a script that slept over the save. No script
+    // runs here, and only some tests register the callback that takes it.
+    component_queries::playback::dispatch_finished(HOST);
+    sacs::update_sacs();
+    Ok((handle, queue))
+}
+
+/// The save catches a driver between two states. It goes on to the next one
+/// when the clip of its save ends and not with the first frame, and its
+/// script hears the rest of the clip.
+#[test]
+fn a_driver_saved_in_a_clip_waits_for_the_rest_of_it_after_a_load() -> Result<()> {
+    world!(world);
+    let (handle, queue) = listening(|_| ());
+    enter(handle, 1);
+    assert_eq!(sacs::request_state(handle, SOURCE, 3, LEAVE, 0, 0, 0), 0);
+    while playing() != clip(2).instance {
+        end_clips();
+    }
+    play(0.25);
+    release(queue);
+
+    let (handle, queue) = save_and_load(handle)?;
+    let shown = || {
+        active(|reader| {
+            let sample = reader.components[&HOST].samples().unwrap()[0];
+            (sample.clip_instance, sample.seconds)
+        })
+    };
+    assert_eq!(shown(), (clip(2).instance, 0.25));
+    assert!(reader::has_pending_sacs());
+    assert_eq!(drain(queue), []);
+    play(0.125);
+    sacs::update_sacs();
+    assert_eq!(shown().0, clip(2).instance);
+
+    // A second save of the restored driver still names the clip.
+    release(queue);
+    let (_, queue) = save_and_load(handle)?;
+    assert_eq!(shown(), (clip(2).instance, 0.375));
+    assert!(reader::has_pending_sacs());
+    end_clips();
+    assert_eq!(playing(), clip(3).instance);
+    assert_eq!(drain(queue), [(SCRIPT, 102), (ENTRY, 3)]);
     release(queue);
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())
