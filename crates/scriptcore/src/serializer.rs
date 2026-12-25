@@ -115,9 +115,7 @@ pub unsafe extern "system" fn oh_serializer_bytes_v1(
 mod tests {
     #[test]
     fn layout_and_field_fallback() {
-        let widths: Vec<_> = (0..=17)
-            .map(|code| super::oh_serializer_width(code))
-            .collect();
+        let widths: Vec<_> = (0..=17).map(super::oh_serializer_width).collect();
         assert_eq!(
             widths,
             [0, 0, 1, 1, 0, 0, 0, 8, 2, 4, 8, 1, 4, 2, 4, 8, 0, 0]
