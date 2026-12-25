@@ -55,6 +55,8 @@ extern "system" fn visit(
         let count = crowd.copies * actors.len();
         for index in 0..count {
             let (copy, entry) = (index / actors.len(), &actors[index % actors.len()]);
+            // Each copy is a Sim of its own: a Sim wears one model at a time.
+            let guid = entry.sim.guid ^ ((copy as u64) << 48);
             let mut world = entry.world;
             world[3][2] += 1.2 * copy as f32 * (actors.len() as f32 / 9.).ceil();
             let state = entry.character.outfit.appearance.age_gender_species();
@@ -64,7 +66,7 @@ extern "system" fn visit(
                     base: SimActorV4 {
                         base: SimActorV3 {
                             base: SimActorV2 {
-                                guid: entry.sim.guid,
+                                guid,
                                 handle: index as u32 + 1,
                                 level: 0,
                                 world,
@@ -81,7 +83,7 @@ extern "system" fn visit(
                 ghost: [kind, state],
                 shader_seconds: 3.,
             };
-            if need(context, entry.sim.guid, index as u32 + 1) == 0 {
+            if need(context, guid, index as u32 + 1) == 0 {
                 sink(context, &actor);
                 continue;
             }
