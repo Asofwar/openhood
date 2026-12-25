@@ -496,3 +496,44 @@ fn a_press_after_a_resize_during_a_step_waits_for_the_resize() -> Result<()> {
     assert_eq!(take(), [format!("mouse {}", UiMouseV1::DOWN)]);
     Ok(())
 }
+
+/// Typed text follows the key that made it, and only a field that has the
+/// keyboard hears a held key again.
+#[test]
+fn text_and_held_keys_reach_a_field_in_order() -> Result<()> {
+    thread_local! {
+        static SENT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    extern "C" fn key(code: i32, _: i32, state: u8) -> i32 {
+        SENT.with_borrow_mut(|sent| sent.push(format!("{code}:{state}")));
+        2
+    }
+    unsafe extern "C" fn text(text: *const u8, len: usize, paste: u8) -> i32 {
+        // SAFETY: the layer passes the bytes of a live string.
+        let bytes = unsafe { std::slice::from_raw_parts(text, len) };
+        let text = std::str::from_utf8(bytes).unwrap();
+        SENT.with_borrow_mut(|sent| sent.push(format!("{text}:{paste}")));
+        2
+    }
+    let mut layer = layer(true);
+    layer.source.queue_key = Some(key);
+    layer.source.queue_text = Some(text);
+    let press = |repeat| egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: egui::Modifiers::NONE,
+    };
+    submit(
+        &mut layer,
+        vec![
+            press(false),
+            egui::Event::Text("\u{444}".into()),
+            press(true),
+            egui::Event::Paste("Goth".into()),
+        ],
+    )?;
+    assert_eq!(SENT.take(), ["65:1", "\u{444}:0", "65:2", "Goth:1"]);
+    Ok(())
+}

@@ -2501,6 +2501,21 @@ pub(super) fn bind_catalog_materials(
     }
 }
 
+/// Hands a finished model to the scene node of a staged object.
+#[cfg(native_stubs)]
+pub(super) fn give_model(object: StagedObject, model: Arc<crate::sim_models::Model>) {
+    crate::sim_models::swap::install(object.reader, object.guid, Some(model), false, None);
+}
+
+/// The slot table of an object, if it has the component.
+#[cfg(all(native_stubs, test))]
+pub(super) fn slot_table(guid: u64) -> Option<Option<Tgi>> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    object.spatial.slots.then_some(object.slot_resource)
+}
+
 #[cfg(native_stubs)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CreatedScript {
