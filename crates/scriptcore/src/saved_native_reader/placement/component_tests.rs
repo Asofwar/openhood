@@ -5,7 +5,10 @@ use super::*;
 use crate::{
     footprints::FootprintState,
     saved_native_reader::{
-        add_object_to_managers, footprints::ObjectFootprint, lot_state::modes, placement::subject,
+        add_object_to_managers,
+        footprints::ObjectFootprint,
+        lot_state::modes,
+        placement::{areas::OwnArea, subject},
         publish_object, slot_links, stage_catalog_object, CatalogModel, DETACHED_POSITION,
     },
     user_tools::PlayMode,
@@ -323,13 +326,9 @@ fn only_a_stroller_waits_for_the_zone_rule_of_a_restricted_editor() {
     }
 }
 
-/// Every catalog object with own placement areas: Steering, Effect or Sim
-/// must not decide whether its placement test is answered.
-#[test]
-#[ignore = "requires OPENHOOD_GAME_DIR"]
-fn no_installed_object_is_refused_for_its_steering() {
-    let mut counts = BTreeMap::<String, [usize; 3]>::new();
-    let mut bird = None;
+/// Every catalog object with own placement areas, as the game would create
+/// it, with those areas.
+fn installed_own_areas(mut visit: impl FnMut(&NativeObjectState, &[OwnArea])) {
     with_lot(|_| {
         let base = {
             let readers = READERS.lock().unwrap();
@@ -358,34 +357,107 @@ fn no_installed_object_is_refused_for_its_steering() {
             if areas.is_empty() {
                 continue;
             }
-            let object = |steering: Option<u32>, effect| NativeObjectState {
+            let object = NativeObjectState {
                 guid: 40,
                 catalog: Some(entry.tgi()),
                 spatial: NativeSpatialComponents {
                     model: model.appearance.material.is_some(),
-                    steering: steering.is_some(),
-                    steering_kind: steering.unwrap_or(0),
-                    effect,
+                    steering: model.steering.is_some(),
+                    steering_kind: model.steering.unwrap_or(0),
+                    effect: receivers.effect,
                     tree: receivers.tree,
                     ..PLAIN
                 },
                 ..base.clone()
             };
-            let answered = |object| subject::own_area_subject(&object, 0, &areas).is_ok();
-            let own = answered(object(model.steering, receivers.effect));
-            assert_eq!(own, answered(object(None, false)), "{}", entry.tgi());
-            let kind = format!(
-                "steering={:?} effect={} tree={}",
-                model.steering, receivers.effect, receivers.tree
-            );
-            let count = counts.entry(kind).or_default();
-            count[0] += 1;
-            count[1 + usize::from(!own)] += 1;
-            if entry.tgi().instance == 10_004_928 {
-                bird = Some((model.steering, own));
-            }
+            visit(&object, &areas);
+        }
+    });
+}
+
+/// Steering, Effect or Sim must not decide whether the placement test of an
+/// installed object is answered.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR"]
+fn no_installed_object_is_refused_for_its_steering() {
+    let mut counts = BTreeMap::<String, [usize; 3]>::new();
+    let mut bird = None;
+    installed_own_areas(|object, areas| {
+        let answered = |object| subject::own_area_subject(object, 0, areas).is_ok();
+        let own = answered(object);
+        let spatial = object.spatial;
+        let steering = spatial.steering.then_some(spatial.steering_kind);
+        let mut bare = object.clone();
+        bare.spatial.steering = false;
+        bare.spatial.steering_kind = 0;
+        bare.spatial.effect = false;
+        let key = object.catalog.unwrap();
+        assert_eq!(own, answered(&bare), "{key}");
+        let kind = format!(
+            "steering={steering:?} effect={} tree={}",
+            spatial.effect, spatial.tree
+        );
+        let count = counts.entry(kind).or_default();
+        count[0] += 1;
+        count[1 + usize::from(!own)] += 1;
+        if key.instance == 10_004_928 {
+            bird = Some((steering, own));
         }
     });
     eprintln!("own areas [all, answered, refused]: {counts:#?}");
     assert_eq!(bird, Some((Some(1), true)));
+}
+
+/// How many installed objects the area words alone still refuse, by those
+/// words, and that the jigs of the events the game starts are none of them.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR"]
+fn the_jigs_of_installed_events_are_answered() {
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    // The installed names belong to the same resources.
+    crate::resources::oh_xml_enable(Some(no_xml));
+    let jigs: BTreeMap<u64, &str> = [
+        "MeteorImpactJig",
+        "MeteorImpactJigEp11",
+        "poolLounger_jig",
+        "skatingPondSpinSingle_jig",
+        "skatingPondSpinCouple_jig",
+        "UnderwaterSocial_Jig",
+        "lifeguardRescueWater_jig",
+        "playingInOcean_jig",
+        "barBrawlJig",
+        "jetpackFlyAround_jig",
+        "BoatBackUpJigSmall",
+        "BoatBackUpJigLarge",
+    ]
+    .map(|name| (crate::resources::guid_by_name(Some(name)), name))
+    .into();
+    let (mut catalog, mut answered) = (0, 0);
+    let mut words = BTreeMap::<String, usize>::new();
+    let mut found = BTreeMap::new();
+    installed_own_areas(|object, areas| {
+        let own = subject::own_area_subject(object, 0, areas).is_ok();
+        let unknown = areas.iter().filter(|area| !area.known());
+        let mut refused: Vec<String> = unknown
+            .map(|area| format!("{:#x}/{:#x}", area.intersection, area.surface))
+            .collect();
+        refused.sort();
+        refused.dedup();
+        if own {
+            answered += 1;
+        } else if refused.is_empty() {
+            catalog += 1;
+        } else {
+            *words.entry(refused.join(" ")).or_default() += 1;
+        }
+        let key = object.catalog.unwrap();
+        if let Some(name) = jigs.get(&key.instance) {
+            found.insert(*name, own);
+        }
+    });
+    eprintln!("answered={answered} refused by catalog={catalog} by areas={words:#?}");
+    let expected = jigs.values().map(|name| (*name, true)).collect();
+    assert_eq!(found, expected);
 }

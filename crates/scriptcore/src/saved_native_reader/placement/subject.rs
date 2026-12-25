@@ -3,8 +3,8 @@
 use super::{
     answered,
     areas::{
-        floor_cut, idle_in_slot, known_surface, sectors, side_box, surface_passes, OwnArea,
-        OwnAreas, FLOOR_CUT, FREE_SIDES, GROUND,
+        floor_cut, idle_in_slot, sectors, side_box, surface_passes, OwnArea, OwnAreas, FLOOR_CUT,
+        FREE_SIDES, GROUND,
     },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
@@ -191,6 +191,7 @@ impl PlacementSubject {
                 clearance_exempt: catalog.room_categories & 0x800 != 0,
                 flat_exempt: catalog.object_flags & (0x2_0000 | WATER_OBJECT) != 0,
                 uneven: false,
+                flag_words: [catalog.object_flags, catalog.secondary_flags],
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
                 off_platforms,
@@ -325,10 +326,8 @@ impl PlacementSubject {
         for &(tile, side) in &touched {
             let facts = lot.area_sector(tile, level, side, sea);
             let facts = answered("subject_surface", facts, about)?;
-            // A special lot differs only above water, which is no floor.
-            let passes = surface_passes(GROUND, level, false, test.has(IN_SEA), &facts);
-            firm &= passes == Some(true);
-            wet |= facts.sea;
+            firm &= surface_passes(GROUND, level, test.has(IN_SEA), &facts);
+            wet |= level == 0 && facts.sea;
         }
         if firm && support.is_some() && wet && test.has(IN_SEA) {
             // The original does not read the floor mask. Whether a hole in
@@ -653,12 +652,7 @@ pub(super) fn own_area_subject(
             profile.first_subcategories
         ));
     }
-    if let Some(area) = areas.iter().find(|a| {
-        !known_surface(a.surface)
-            || a.intersection & !0x8 != 0
-            || a.attributes & !7 != 0
-            || a.points.is_empty()
-    }) {
+    if let Some(area) = areas.iter().find(|area| !area.known()) {
         return fail(format!("area={:08X}", area.name));
     }
     Ok(())
