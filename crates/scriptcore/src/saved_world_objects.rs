@@ -13,6 +13,8 @@ use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 pub(crate) mod deferred_scripts;
 mod manager_order;
 #[cfg(native_stubs)]
+pub(crate) mod new_world;
+#[cfg(native_stubs)]
 pub(crate) mod refreshed_animation;
 #[cfg(native_stubs)]
 pub(crate) use manager_order::{edit_lot_manager, world_layers};
@@ -166,22 +168,22 @@ impl SavedWorldObjects {
         })
     }
 
-    /// The object whose component lists a driver, by the driver's ordinal.
-    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    #[cfg(native_stubs)]
     pub(crate) fn driver_owners(&self) -> HashMap<usize, u64> {
-        #[cfg(native_stubs)]
-        let owners = self
-            .objects
-            .iter()
-            .flat_map(|object| {
-                let drivers = object.sacs_drivers.iter();
-                drivers.filter_map(|&ordinal| Some((usize::try_from(ordinal).ok()?, object.guid)))
-            })
-            .collect();
-        #[cfg(not(native_stubs))]
-        let owners = HashMap::new();
-        owners
+        driver_owners(&self.objects)
     }
+}
+
+/// The object whose component lists a driver, by the driver's ordinal.
+#[cfg(native_stubs)]
+pub(crate) fn driver_owners(objects: &[SavedWorldObject]) -> HashMap<usize, u64> {
+    objects
+        .iter()
+        .flat_map(|object| {
+            let drivers = object.sacs_drivers.iter();
+            drivers.filter_map(|&ordinal| Some((usize::try_from(ordinal).ok()?, object.guid)))
+        })
+        .collect()
 }
 
 /// Every container of a save shares the native table of its world. One with a
@@ -288,14 +290,9 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
                                 require_saved_component(kind, version)?;
                             }
                         }
-                        let object = join_placement(
-                            graph,
-                            &classes,
-                            &keys,
-                            &signatures,
-                            group_id,
-                            placement,
-                        )?;
+                        let script = saved_script(graph, &classes, &placement)?;
+                        let object =
+                            join_placement(&keys, &signatures, group_id, placement, script)?;
                         ensure!(guids.insert(object.guid), "duplicate saved object GUID");
                         if let Some(script) = object.script {
                             ensure!(
@@ -427,49 +424,58 @@ fn read_resource<'a>(
     Ok(bytes)
 }
 
-fn join_placement(
+/// The managed record that the Script component of a placement names.
+fn saved_script(
     graph: &SavedObjects<'_>,
     classes: &[SavedClass<'_>],
+    placement: &Placement<'_>,
+) -> Result<Option<SavedScriptLink>> {
+    let Some(script) = placement.script else {
+        ensure!(
+            !placement.prefix.components.contains(&SCRIPT),
+            "saved script link uses an unsupported layout"
+        );
+        return Ok(None);
+    };
+    ensure!(
+        script.task_stack_index >= -1,
+        "saved task-stack slot is out of range"
+    );
+    let (class, _) = graph
+        .typed_record(script.managed_record as usize)
+        .context("invalid saved managed record reference")?;
+    ensure!(
+        classes[class].plain_name() == Some(script.class_name),
+        "saved managed record type does not match its native script"
+    );
+    Ok(Some(SavedScriptLink {
+        task_stack_index: script.task_stack_index,
+        managed_record: script.managed_record,
+        allow_catalog_class_update: script.flag != 0,
+    }))
+}
+
+fn join_placement(
     keys: &KeyTable<'_>,
     signatures: &resource_substitutions::GroupSignatures,
     group_id: u64,
     placement: Placement<'_>,
+    script: Option<SavedScriptLink>,
 ) -> Result<SavedWorldObject> {
     #[cfg(native_stubs)]
     let transfer = crate::saved_native_reader::inventory::from_placement(&placement, keys);
     let prefix = placement.prefix;
     ensure!(prefix.id != 0, "saved object GUID is null");
-    ensure!(
-        !prefix.components.contains(&SCRIPT) || placement.script.is_some(),
-        "saved script link uses an unsupported layout"
-    );
-    let script = if let Some(script) = placement.script {
-        ensure!(
-            script.task_stack_index >= -1,
-            "saved task-stack slot is out of range"
-        );
-        let (class, _) = graph
-            .typed_record(script.managed_record as usize)
-            .context("invalid saved managed record reference")?;
-        ensure!(
-            classes[class].plain_name() == Some(script.class_name),
-            "saved managed record type does not match its native script"
-        );
-        Some(SavedScriptLink {
-            task_stack_index: script.task_stack_index,
-            managed_record: script.managed_record,
-            allow_catalog_class_update: script.flag != 0,
-        })
-    } else {
-        None
-    };
-    let catalog = resolve_key(keys, prefix.catalog_ref).context("saved catalog reference")?;
-    let visual = resolve_key(keys, prefix.visual_ref).context("saved visual reference")?;
+    // A failed lookup of these three leaves the key null and does not end the
+    // reading of the object. Installed worlds have such references.
+    let key = |ordinal| resolve_key(keys, ordinal).ok().flatten();
+    let catalog = key(prefix.catalog_ref);
+    let visual = key(prefix.visual_ref);
     Ok(SavedWorldObject {
         guid: prefix.id,
         group_id,
         catalog,
-        preset: resolve_key(keys, prefix.preset_ref).context("saved preset reference")?,
+        preset: key(prefix.preset_ref),
         visual,
         signatures: signatures.signatures(catalog, visual),
         #[cfg(native_stubs)]
@@ -608,9 +614,9 @@ pub(crate) mod tests {
     use oh_dbpf::PackageWriter;
     use oh_formats::{save_objects, types};
 
-    const GROUP: u64 = 31;
-    const OBJECT: u64 = 1_000_000_001;
-    const CLASS: &str = "Fixture.Object";
+    pub(super) const GROUP: u64 = 31;
+    pub(super) const OBJECT: u64 = 1_000_000_001;
+    pub(super) const CLASS: &str = "Fixture.Object";
     const ORIGIN: [f32; 3] = [2.5, -1.0, 4.0];
     const HEADING: f32 = 0.25;
     const CATALOG: Tgi = Tgi {
@@ -619,7 +625,7 @@ pub(crate) mod tests {
         instance: 17,
     };
 
-    fn put_word(bytes: &mut Vec<u8>, word: u32) {
+    pub(super) fn put_word(bytes: &mut Vec<u8>, word: u32) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
 
@@ -656,7 +662,11 @@ pub(crate) mod tests {
         bytes
     }
 
-    fn placement_bytes(class: &str, guids: &[u64], components: &[(u32, u16, &[u8])]) -> Vec<u8> {
+    pub(super) fn placement_bytes(
+        class: &str,
+        guids: &[u64],
+        components: &[(u32, u16, &[u8])],
+    ) -> Vec<u8> {
         let mut bytes = Vec::new();
         for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
             put_word(&mut bytes, word);
@@ -755,7 +765,7 @@ pub(crate) mod tests {
         Ok(Package::from_bytes(writer.finish()?)?)
     }
 
-    fn key_bytes() -> Vec<u8> {
+    pub(super) fn key_bytes() -> Vec<u8> {
         let mut keys = vec![3, 0, 0];
         put_word(&mut keys, 4);
         put_word(&mut keys, CATALOG.type_id);
