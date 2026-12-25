@@ -29,7 +29,7 @@ const HEADROOM: usize = 64 << 20;
 /// The farthest reach of a Sim or a horse from its middle, in meters.
 const REACH: f32 = 2.;
 /// Pauses before a failed Sim is tried again.
-const FULL_PAUSE: Duration = Duration::from_secs(1);
+pub(super) const FULL_PAUSE: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 
@@ -93,6 +93,30 @@ pub(super) fn plan(needs: &[Need], room: usize) -> Vec<usize> {
         }
     }
     levels
+}
+
+/// What one Sim in the making may take.
+fn portion(budget: usize) -> usize {
+    HEADROOM.min(budget / 4)
+}
+
+/// Whether this many Sims can be composed at once in what is free.
+pub(super) fn has_room(colors: &Compositor, count: usize) -> bool {
+    fits(colors.budget_bytes(), colors.resident_bytes(), count)
+}
+
+fn fits(budget: usize, resident: usize, count: usize) -> bool {
+    resident + portion(budget) * count <= budget
+}
+
+/// What the looks of a crowd may take so that the next Sim still [`fits`].
+/// `others` is all that is not theirs, with the work in progress. `foreign` is
+/// the part that stays after that work: portraits, windows and other lots.
+/// There is nothing left for the crowd if these take too much.
+fn share(budget: usize, others: usize, foreign: usize) -> Option<usize> {
+    let headroom = (HEADROOM * WORKERS).min(budget / 4);
+    // The work in progress has the headroom.
+    budget.checked_sub(others.max(foreign + headroom))
 }
 
 fn halved([mut width, mut height]: [u32; 2], level: usize) -> [u32; 2] {
@@ -162,6 +186,9 @@ pub(super) struct Crowd {
     pub waiting: bool,
     /// All Sims are at the last level and still take too much.
     crammed: bool,
+    /// Bytes of maps that are not of this crowd, when it last had no work in
+    /// progress.
+    foreign: usize,
 }
 
 /// Which models a frame asks for: one, so that copying it stays short, and
@@ -201,9 +228,7 @@ impl Crowd {
     /// Without room it waits until the others are reduced.
     fn has_room(&self, colors: &Compositor) -> bool {
         let busy = WORKERS - self.dresser.free();
-        let budget = colors.budget_bytes();
-        let need = HEADROOM.min(budget / 4) * (busy + 1);
-        busy < WORKERS && (colors.resident_bytes() + need <= budget || (busy == 0 && self.crammed))
+        busy < WORKERS && (has_room(colors, busy + 1) || (busy == 0 && self.crammed))
     }
 
     /// Whether this Sim failed a short time ago.
@@ -386,33 +411,17 @@ impl Crowd {
             .collect();
         let own: usize = self.looks.values().map(|l| l.bytes[l.level]).sum();
         let others = colors.resident_bytes().saturating_sub(own);
-        let budget = colors.budget_bytes();
-        let headroom = (HEADROOM * WORKERS).min(budget / 4);
-        // The work in progress is among the others and has the headroom.
-        let room = budget.saturating_sub(others.max(headroom));
+        if !self.dresser.busy() {
+            self.foreign = others;
+        }
+        let share = share(colors.budget_bytes(), others, self.foreign);
+        let room = share.unwrap_or(0);
         let lowest = plan(&needs, room);
         let least = |(need, &level): (&Need, &usize)| need.bytes[level];
-        self.crammed = needs.iter().zip(&lowest).map(least).sum::<usize>() > room;
+        self.crammed =
+            share.is_none() || needs.iter().zip(&lowest).map(least).sum::<usize>() > room;
         for (&handle, &level) in handles.iter().zip(&lowest) {
-            let Some(look) = self.looks.get(&handle).filter(|l| l.level < level) else {
-                continue;
-            };
-            let lowered = lower(&look.colors, level, gpu, colors)
-                .and_then(|colors| repaint(lot, handle, &colors, gpu, preview).map(|()| colors));
-            match lowered {
-                Ok(colors) => {
-                    if let Some(look) = self.looks.get_mut(&handle) {
-                        (look.colors, look.level) = (colors, level);
-                    }
-                }
-                // The next frame tries it again, after this one frees its work.
-                Err(error) if is_full(&error) => {}
-                Err(error) => {
-                    if let Some(guid) = guid(handle).filter(|_| !self.failed(handle)) {
-                        self.fail((handle, guid), &error);
-                    }
-                }
-            }
+            self.reduce((handle, guid(handle)), level, lot, gpu, preview, colors);
         }
         if self.waiting || !self.has_room(colors) {
             return;
@@ -439,25 +448,53 @@ impl Crowd {
         }
     }
 
-    /// Makes the Sims of a lot that is not drawn small when memory is short.
-    /// Their portraits still use them.
-    pub fn rest(
+    /// Brings a Sim down to a level. Without memory for the smaller copy it
+    /// stays as it is, and the next frame tries again after this one frees its
+    /// work.
+    fn reduce(
         &mut self,
+        (handle, guid): (u32, Option<u64>),
+        level: usize,
         lot: &mut OpenLot,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
         colors: &Compositor,
-    ) -> Result<()> {
+    ) {
+        let Some(look) = self.looks.get_mut(&handle).filter(|l| l.level < level) else {
+            return;
+        };
+        let lowered = lower(&look.colors, level, gpu, colors)
+            .and_then(|colors| repaint(lot, handle, &colors, gpu, preview).map(|()| colors));
+        match lowered {
+            Ok(colors) => (look.colors, look.level) = (colors, level),
+            Err(error) if is_full(&error) => {}
+            Err(error) => {
+                if let Some(guid) = guid.filter(|_| !self.failed(handle)) {
+                    self.fail((handle, guid), &error);
+                }
+            }
+        }
+    }
+
+    /// Makes the Sims of a lot that is not shown small when memory is short.
+    /// Their portraits still use them.
+    pub fn rest(
+        &mut self,
+        actors: &BTreeMap<u32, Actor>,
+        lot: &mut OpenLot,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+        colors: &Compositor,
+    ) {
         const LEVEL: usize = 2;
         if colors.resident_bytes() <= colors.budget_bytes() / 2 {
-            return Ok(());
+            return;
         }
-        for (&handle, look) in self.looks.iter_mut().filter(|(_, l)| l.level < LEVEL) {
-            let lowered = lower(&look.colors, LEVEL, gpu, colors)?;
-            repaint(lot, handle, &lowered, gpu, preview)?;
-            (look.colors, look.level) = (lowered, LEVEL);
+        let handles: Vec<u32> = self.looks.keys().copied().collect();
+        for handle in handles {
+            let guid = actors.get(&handle).map(|actor| actor.guid);
+            self.reduce((handle, guid), LEVEL, lot, gpu, preview, colors);
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -550,6 +587,44 @@ mod tests {
         assert_eq!(plan(&sims, 4 * 64 - 1), [0, 0, 3, 0]);
         assert_eq!(plan(&sims, 2 * 64 + 2), [0, 0, 3, 3]);
         assert_eq!(plan(&sims, 64 + 3), [0, 3, 3, 3]);
+    }
+
+    /// Whoever else holds maps, the next Sim finds room once the plan is done,
+    /// or the crowd knows that it cannot give more.
+    #[test]
+    fn maps_of_others_never_lock_out_the_next_sim() {
+        const MIB: usize = 1 << 20;
+        let sim = |distance| Need {
+            bytes: [20 * MIB, 5 * MIB, 5 * MIB / 4, 5 * MIB / 16],
+            ..at(distance)
+        };
+        for budget in [256, 512, 998].map(|n| n * MIB) {
+            for foreign in (0..=budget).step_by(4 * MIB) {
+                for count in 0..60 {
+                    let sims: Vec<Need> = (0..count).map(|n| sim(n as f32)).collect();
+                    let least: usize = sims.iter().map(|sim| sim.bytes[LEVELS - 1]).sum();
+                    let Some(room) = share(budget, foreign, foreign) else {
+                        continue;
+                    };
+                    let levels = plan(&sims, room);
+                    let own: usize = sims.iter().zip(levels).map(|(s, l)| s.bytes[l]).sum();
+                    assert!(
+                        fits(budget, foreign + own, 1) || least > room,
+                        "{count} Sims next to {foreign} of {budget} bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Two Sims in the making fit into the headroom, so nobody gives way.
+    #[test]
+    fn work_in_progress_takes_no_detail_from_the_others() {
+        let budget = 1 << 30;
+        let calm = share(budget, 100, 100);
+        assert_eq!(calm, Some(budget - 2 * HEADROOM - 100));
+        assert_eq!(share(budget, 100 + 2 * HEADROOM, 100), calm);
+        assert!(share(budget, 101 + 2 * HEADROOM, 100) < calm);
     }
 
     /// Maps of the texture cache are not ours to release.

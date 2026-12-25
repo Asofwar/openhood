@@ -1,11 +1,20 @@
 //! Models of the Sims in the HUD that no open lot holds, for their portraits.
-use std::cell::Cell;
+use std::{cell::Cell, time::Instant};
 
 use oh_assets::AssetServer;
 use oh_scriptcore::sim_frame::{NeedSimModelV1, SimSinkV2};
 
 use super::*;
-use crate::saved_scene::sims::dresser::{Dresser, Work};
+use crate::saved_scene::sims::{
+    crowd::{has_room, FULL_PAUSE},
+    dresser::{is_full, Dresser, Work},
+};
+
+struct Failure {
+    guid: u64,
+    /// When to try again, if only memory was short.
+    again: Option<Instant>,
+}
 
 /// The household is in the HUD wherever the camera and its Sims are, so its
 /// portraits must not depend on the lots that the renderer has open.
@@ -15,8 +24,8 @@ pub(in crate::saved_scene) struct Elsewhere {
     /// Handles of the current models of the Sims last asked for.
     current: Vec<u32>,
     /// Models that could not be loaded. A Sim gets another one with its next
-    /// outfit, so none of them is tried again while the HUD asks for it.
-    failed: BTreeMap<u32, u64>,
+    /// outfit, so a bad one is not tried again while the HUD asks for it.
+    failed: BTreeMap<u32, Failure>,
     pipelines: Option<Pipelines>,
     dresser: Dresser,
     pub(in crate::saved_scene) error: Option<String>,
@@ -47,13 +56,20 @@ impl Elsewhere {
     ) -> Result<()> {
         let asked = Cell::new(None);
         let loaded = self.load_one(visit, open, &asked, assets, gpu, preview);
+        let Err(error) = loaded else {
+            return Ok(());
+        };
         // Only the Sim asked for brings a model. Any other error may pass.
-        let bad = loaded.as_ref().is_err_and(|error| error.is::<BadModel>());
-        if let Some((handle, guid)) = asked.get().filter(|_| bad) {
-            self.failed.insert(handle, guid);
-            return loaded.with_context(|| format!("load the model of Sim {guid:016X}"));
+        let Some((handle, guid)) = asked.get().filter(|_| error.is::<BadModel>()) else {
+            return Err(error);
+        };
+        let again = is_full(&error).then(|| Instant::now() + FULL_PAUSE);
+        let old = self.failed.insert(handle, Failure { guid, again });
+        if again.is_some() && old.is_some_and(|old| old.guid == guid) {
+            // Named already.
+            return Ok(());
         }
-        loaded
+        Err(error.context(format!("load the model of Sim {guid:016X}")))
     }
 
     fn load_one(
@@ -66,12 +82,21 @@ impl Elsewhere {
         preview: &PreviewRenderer,
     ) -> Result<()> {
         let (actors, failed, dresser) = (&self.actors, &self.failed, &self.dresser);
+        // Without room it waits: the crowd on the shown lot makes some.
+        let room = (self.pipelines.as_ref()).map_or(true, |p| has_room(&p.colors, 1));
+        let failed = |handle, guid| {
+            failed.get(&handle).is_some_and(|failure| {
+                let paused = failure.again.map_or(true, |again| Instant::now() < again);
+                failure.guid == guid && paused
+            })
+        };
         let mut collector = Collector {
             has_root: &|_| false,
             active: &|handle, guid| {
                 let held = open(handle, guid)
                     || actors.get(&handle).is_some_and(|(a, _)| a.guid == guid)
-                    || failed.get(&handle) == Some(&guid)
+                    || failed(handle, guid)
+                    || !room
                     || asked.get().is_some()
                     || dresser.busy();
                 if !held {
@@ -138,6 +163,11 @@ impl Elsewhere {
                 .bind(guid, model, &dressed.colors, gpu, preview)
                 .context(BadModel)?;
             self.actors.insert(handle, (actor, mesh));
+            self.failed.remove(&handle);
+            if let Some(flaw) = dressed.flaw {
+                // The Sim is drawn without the map, and the log names it once.
+                return Err(flaw.context(format!("a map of Sim {guid:016X} is missing")));
+            }
         }
         Ok(())
     }

@@ -1336,6 +1336,9 @@ fn draw_lot(
             saved_renderer(renderer)?,
             |renderer| {
                 renderer.open_now(game, selection, sources)?;
+                if live.is_some() {
+                    renderer.rest_sims(selection.key.instance);
+                }
                 let frame = renderer.draw(game, selection, live)?;
                 if let Some(sources) = sources.filter(|_| portraits) {
                     renderer.publish_portraits(sources, selection.key.instance)?;
@@ -1901,6 +1904,16 @@ impl SavedSceneRenderer {
         }
     }
 
+    /// Lets the Sims of all other lots give way to those of the shown one. A
+    /// lot drawn aside, for a photo or a request of the scripts, must not ask
+    /// for this: the shown lot would lose its detail.
+    fn rest_sims(&mut self, shown: u64) {
+        let gpu = (&self.device, &self.queue);
+        for (_, (_, lot, sims)) in self.lots.iter_mut().filter(|(&id, _)| id != shown) {
+            sims.rest(lot, gpu, &self.preview);
+        }
+    }
+
     /// Draws an open lot.
     fn draw(
         &mut self,
@@ -1929,11 +1942,8 @@ impl SavedSceneRenderer {
             .and_then(|state| self.lots.get(&state.focus))
             .map(|(_, lot, _)| lot.houseboat);
         if live.is_some() {
-            for (id, (_, lot, sims)) in self.lots.iter_mut().filter(|(&id, _)| id != lot_id) {
+            for (_, (_, lot, _)) in self.lots.iter_mut().filter(|(&id, _)| id != lot_id) {
                 lot.release_rain();
-                if let Err(error) = sims.rest(lot, (&self.device, &self.queue), &self.preview) {
-                    eprintln!("Sims of lot {id:016X} keep their memory: {error:#}");
-                }
             }
         }
         let (_, lot, sims) = self

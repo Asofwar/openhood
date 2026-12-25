@@ -18,7 +18,6 @@ use super::{
     portrait::Packed,
     *,
 };
-use crate::saved_scene::finish_gpu_work;
 
 /// Sims composed at the same time.
 pub(super) const WORKERS: usize = 2;
@@ -168,7 +167,11 @@ fn dress(
     // Error scopes belong to a thread, so the frame does not see this one.
     let validation = gpu.0.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = compose(work, vfs, gpu, colors, stop);
-    finish_gpu_work(gpu.0, validation)?;
+    // Each map was waited for already. Another wait would block the device
+    // until the frame's own work is done.
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        return Err(error).context("validate the maps of a Sim");
+    }
     result
 }
 

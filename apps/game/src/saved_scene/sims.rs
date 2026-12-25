@@ -554,16 +554,11 @@ impl Scene {
         self.crowd.see(camera);
     }
 
-    /// Lets the Sims of a lot that is not drawn give way when memory is short.
-    pub(super) fn rest(
-        &mut self,
-        lot: &mut OpenLot,
-        gpu: Gpu<'_>,
-        preview: &PreviewRenderer,
-    ) -> Result<()> {
-        match &self.pipelines {
-            Some(pipelines) => self.crowd.rest(lot, gpu, preview, &pipelines.colors),
-            None => Ok(()),
+    /// Lets the Sims of a lot that is not shown give way when memory is short.
+    pub(super) fn rest(&mut self, lot: &mut OpenLot, gpu: Gpu<'_>, preview: &PreviewRenderer) {
+        if let Some(pipelines) = &self.pipelines {
+            self.crowd
+                .rest(&self.actors, lot, gpu, preview, &pipelines.colors);
         }
     }
 

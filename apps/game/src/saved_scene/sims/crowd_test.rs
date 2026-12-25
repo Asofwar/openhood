@@ -5,7 +5,7 @@ use oh_formats::types;
 use oh_render::preview::{prepare_mesh, CameraView, Influence};
 use oh_ui::lot_data::{demo, viewer::open_lot};
 
-use super::*;
+use super::{portrait::elsewhere::Elsewhere, *};
 use crate::saved_scene::{SavedSceneRenderer, ASSET_BUDGET};
 
 /// The type of rig keys whose models [`model`] builds. The instance selects
@@ -150,6 +150,34 @@ fn paint() -> Vec<u8> {
     dds
 }
 
+fn open_courtyard(render: &SavedSceneRenderer, folder: &std::path::Path) -> Result<OpenLot> {
+    let file = folder.join("lot.json");
+    let mut lot = open_lot(
+        file.to_str().context("a path that is not Unicode")?,
+        &[folder.join("paint.package")],
+        0,
+        ASSET_BUDGET,
+        (&render.device, &render.queue),
+        &render.preview,
+    )?;
+    lot.place_in_world([0.; 3]);
+    Ok(lot)
+}
+
+/// Takes some MiB of the budget with reduced copies, which need no more than
+/// they keep.
+fn fill(
+    colors: &Compositor,
+    source: &super::materials::Colors,
+    gpu: Gpu<'_>,
+    mib: usize,
+) -> Result<Vec<oh_render::character_material::ComposedMaterial>> {
+    let copy = |_| colors.downsample(gpu.0, gpu.1, &source.maps[0]);
+    let copies = (0..mib).map(copy).collect::<Result<_>>()?;
+    gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
+    Ok(copies)
+}
+
 struct Stage {
     render: SavedSceneRenderer,
     lot: OpenLot,
@@ -169,15 +197,7 @@ impl Stage {
         let file = folder.path().join("lot.json");
         std::fs::write(&file, serde_json::to_vec(&demo::courtyard())?)?;
         let render = SavedSceneRenderer::open()?;
-        let mut lot = open_lot(
-            file.to_str().context("a path that is not Unicode")?,
-            &[package],
-            0,
-            ASSET_BUDGET,
-            (&render.device, &render.queue),
-            &render.preview,
-        )?;
-        lot.place_in_world([0.; 3]);
+        let lot = open_courtyard(&render, folder.path())?;
         let colors = Arc::new(Compositor::new(&render.device, budget));
         let scene = Scene::sharing(&render.device, &colors)?;
         Ok(Self {
@@ -221,6 +241,18 @@ impl Stage {
             std::thread::sleep(Duration::from_millis(2));
         }
         anyhow::bail!("the crowd does not come to rest")
+    }
+
+    /// Maps in the same budget that are not of the crowd, as of portraits.
+    fn hold(&self, count: usize) -> Result<Vec<super::materials::Colors>> {
+        let gpu = (&self.render.device, &self.render.queue);
+        let look = model(900)?.appearance;
+        let compose = |_| {
+            let colors = look.compose(self.lot.asset_vfs(), gpu, &self.colors)?;
+            gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
+            Ok(colors)
+        };
+        (0..count).map(compose).collect()
     }
 
     fn drawn(&self) -> Vec<u32> {
@@ -277,6 +309,158 @@ fn a_crowd_beyond_the_budget_loses_detail_far_away_and_gets_it_back() -> Result<
     assert_eq!(stage.colors.resident_bytes(), 7 * FULL);
     stage.settle(&[], None)?;
     assert_eq!(stage.colors.resident_bytes(), 0);
+    Ok(())
+}
+
+/// Portraits of the household and Sims of other lots take from the same
+/// budget. The crowd gives way until the next guest has room.
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn guests_go_on_coming_while_portraits_hold_maps() -> Result<()> {
+    let _alone = alone();
+    let budget = 64 * MIB;
+    let mut stage = Stage::open(budget)?;
+    let held = stage.hold(3)?;
+    assert_eq!(stage.colors.resident_bytes(), 3 * FULL);
+    let mut sims = Vec::new();
+    for guest in row(20) {
+        sims.push(guest);
+        stage.frame(&sims, None)?;
+        assert_eq!(stage.drawn().len(), sims.len());
+    }
+    stage.settle(&sims, None)?;
+    assert!(stage.colors.resident_bytes() <= budget);
+    // The portraits go, and detail returns to all that fit with some room to
+    // spare.
+    drop(held);
+    stage.settle(&sims[..10], None)?;
+    assert_eq!(stage.scene.crowd.levels(), [0; 10]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn only_the_sims_of_lots_that_are_not_shown_give_way() -> Result<()> {
+    const SHOWN: u64 = 1;
+    const OTHER: u64 = 2;
+    let _alone = alone();
+    let mut stage = Stage::open(64 * MIB)?;
+    stage.settle(&row(6), None)?;
+    let lot = open_courtyard(&stage.render, stage._folder.path())?;
+    let lot = std::mem::replace(&mut stage.lot, lot);
+    let scene = Scene::sharing(&stage.render.device, &stage.colors)?;
+    let scene = std::mem::replace(&mut stage.scene, scene);
+    stage.settle(&row(6), None)?;
+    let held = stage.hold(1)?;
+    let Stage {
+        _folder,
+        mut render,
+        lot: other_lot,
+        scene: other_scene,
+        colors,
+    } = stage;
+    render.lots = BTreeMap::from([
+        (SHOWN, (Default::default(), lot, scene)),
+        (OTHER, (Default::default(), other_lot, other_scene)),
+    ]);
+    let levels = |render: &SavedSceneRenderer, lot| render.lots[&lot].2.crowd.levels();
+    assert_eq!(levels(&render, SHOWN), [0; 6]);
+    assert_eq!(levels(&render, OTHER), [0; 6]);
+
+    // Nothing is free for the smaller copies: that is no failure of a Sim.
+    let gpu = (&render.device, &render.queue);
+    let filler = fill(&colors, &held[0], gpu, 64 - 13 * 4)?;
+    assert_eq!(colors.resident_bytes(), colors.budget_bytes());
+    render.rest_sims(SHOWN);
+    assert_eq!(levels(&render, OTHER), [0; 6]);
+    assert!((1..=6).all(|handle| !render.lots[&OTHER].2.crowd.failed(handle)));
+
+    drop((held, filler));
+    render.rest_sims(SHOWN);
+    assert_eq!(levels(&render, OTHER), [2; 6]);
+    assert_eq!(levels(&render, SHOWN), [0; 6], "the shown lot keeps detail");
+    Ok(())
+}
+
+/// One frame in which the HUD asks for the portrait model of one Sim. Returns
+/// whether the model was sent and whether it is there.
+fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, bool)> {
+    let mut sent = false;
+    portraits.refresh(
+        |need, sink, context| {
+            let key = |type_id| abi::SimKeyV1 {
+                type_id,
+                group: 0,
+                instance: u64::from(outfit),
+            };
+            let model = abi::SimModelV2 {
+                rig: key(SYNTHETIC),
+                outfit: key(types::SIMO),
+                outfit_bytes: [].as_slice().into(),
+                meshes: [].as_slice().into(),
+                deltas: [].as_slice().into(),
+            };
+            sent = need(context, 5, outfit) != 0;
+            let actor = SimActorV2 {
+                guid: 5,
+                handle: outfit,
+                level: 0,
+                world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]],
+                status: abi::READY,
+                samples: [].as_slice().into(),
+                model: if sent { &model } else { std::ptr::null() },
+            };
+            sink(context, &actor);
+            1
+        },
+        |_, _| false,
+        stage.lot.character_assets(),
+        (&stage.render.device, &stage.render.queue),
+        &stage.render.preview,
+    )?;
+    (stage.render.device).poll(wgpu::PollType::wait_indefinitely())?;
+    let mut models = Vec::new();
+    portraits.publish([].into_iter(), &mut models);
+    Ok((sent, models.len() == 1))
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_portrait_without_memory_comes_when_there_is_some() -> Result<()> {
+    let _alone = alone();
+    let pause = || std::thread::sleep(crowd::FULL_PAUSE + Duration::from_millis(50));
+    let stage = Stage::open(16 * MIB)?;
+    let mut portraits = Elsewhere::sharing(&stage.render.device, &stage.colors)?;
+    // Enough to begin with, too little to finish.
+    let gpu = (&stage.render.device, &stage.render.queue);
+    let held = stage.hold(1)?;
+    let filler = fill(&stage.colors, &held[0], gpu, 8)?;
+    let error = ask(&mut portraits, &stage, 1).expect_err("no memory");
+    assert!(dresser::is_full(&error), "{error:#}");
+    assert_eq!(ask(&mut portraits, &stage, 1)?, (false, false), "a pause");
+    pause();
+    // The log names the Sim once.
+    assert_eq!(ask(&mut portraits, &stage, 1)?, (true, false));
+    // Without room nobody tries.
+    let rest = fill(&stage.colors, &held[0], gpu, 4)?;
+    pause();
+    assert_eq!(ask(&mut portraits, &stage, 1)?, (false, false));
+    drop((held, filler, rest));
+    assert_eq!(ask(&mut portraits, &stage, 1)?, (true, true));
+    assert_eq!(ask(&mut portraits, &stage, 1)?, (false, true));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_portrait_without_a_texture_is_drawn_and_named_once() -> Result<()> {
+    let _alone = alone();
+    let stage = Stage::open(ASSET_BUDGET)?;
+    let mut portraits = Elsewhere::sharing(&stage.render.device, &stage.colors)?;
+    set(&NO_PAINT, &[3]);
+    let error = ask(&mut portraits, &stage, 3).expect_err("a missing texture");
+    assert!(format!("{error:#}").starts_with("a map of Sim 0000000000000005 is missing"));
+    assert_eq!(ask(&mut portraits, &stage, 3)?, (false, true));
     Ok(())
 }
 
