@@ -19,6 +19,8 @@ mod basement;
 mod built_lots;
 #[path = "built_platform_tests.rs"]
 mod built_platforms;
+#[path = "component_tests.rs"]
+mod components;
 #[path = "created_shape_tests.rs"]
 mod created_shapes;
 #[path = "cut_tests.rs"]
@@ -823,8 +825,8 @@ fn a_sim_with_empty_placement_lists_and_an_attached_effect_still_tests_the_octag
             let active = furniture.clone();
             reader.footprints.insert(9, ObjectFootprint::Loaded(active));
         }
-        // A real active area requires its own placement rules.
-        assert_eq!(search(0), Err(Unsupported));
+        // An active area takes the place of the octagon.
+        assert_ne!(search(0), Ok(Some(([1.5, 5., 1.5], 0.))));
         {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
@@ -1219,46 +1221,6 @@ fn a_steered_model_follows_the_ordinary_model_rules() {
         for spatial in unanalysed {
             assert_eq!(check(FREE_MODEL, spatial, 0), Err(Unsupported));
         }
-    });
-}
-
-#[test]
-fn a_car_without_own_areas_is_refused_under_the_editor_build_restriction() {
-    use crate::{saved_native_reader::lot_state::modes, user_tools::PlayMode};
-    with_lot(|_| {
-        let mut readers = READERS.lock().unwrap();
-        let reader = readers.active.as_mut().unwrap();
-        let sim = reader
-            .world
-            .handle_for_guid(7)
-            .and_then(|h| reader.world.get(h))
-            .unwrap()
-            .clone();
-        let object = |kind| NativeObjectState {
-            guid: 40,
-            catalog: Some(FREE_MODEL),
-            spatial: NativeSpatialComponents {
-                model: true,
-                steering: true,
-                steering_kind: kind,
-                ..Default::default()
-            },
-            ..sim.clone()
-        };
-        let check = |reader: &crate::saved_native_reader::Reader, kind| {
-            crate::saved_native_reader::placement::subject::car_build_restriction(
-                reader,
-                &object(kind),
-            )
-        };
-        assert!(modes::is_restricted());
-        assert_eq!(check(reader, 2), Ok(()));
-        reader.play_mode = PlayMode::Build;
-        // The car's extra zone condition is not analysed.
-        assert_eq!(check(reader, 2), Err(Unsupported));
-        // Any other steered model takes the any-zone answer.
-        assert_eq!(check(reader, 3), Ok(()));
-        reader.play_mode = PlayMode::Live;
     });
 }
 

@@ -2,7 +2,10 @@
 
 mod cost;
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    hash::{BuildHasherDefault, Hasher},
+};
 
 use super::connectivity::PortalGoal;
 use super::open_list::{OpenEntry, OpenList};
@@ -54,14 +57,43 @@ pub(crate) trait CellWorld {
 
 type CellKey = (i32, u32, u32, u32);
 
+/// A search asks for the squares around each square, so most of its time would
+/// go to the default hash. Nothing depends on the order of the entries.
+pub(crate) type CellMap<V> = HashMap<CellKey, V, BuildHasherDefault<CellHasher>>;
+
+#[derive(Default)]
+pub(crate) struct CellHasher(u64);
+
+impl Hasher for CellHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u32(u32::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        let mixed = self.0.rotate_left(5) ^ u64::from(value);
+        self.0 = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write_i32(&mut self, value: i32) {
+        self.write_u32(value as u32);
+    }
+
+    /// Coordinates end in zero bits, and only the high half mixes them all.
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+/// The identity of a square: its floor, centre and side.
+pub(crate) fn cell_key(level: i32, [x, z, size]: [f32; 3]) -> CellKey {
+    (level, x.to_bits(), z.to_bits(), size.to_bits())
+}
+
 impl Cell {
     fn key(self) -> CellKey {
-        (
-            self.level,
-            self.x.to_bits(),
-            self.z.to_bits(),
-            self.size.to_bits(),
-        )
+        cell_key(self.level, [self.x, self.z, self.size])
     }
 
     fn min(self) -> [f32; 2] {
@@ -169,7 +201,7 @@ struct Frontier {
     focus: Option<[f32; 2]>,
     open: OpenList,
     nodes: Vec<Node>,
-    cells: HashMap<CellKey, usize>,
+    cells: CellMap<usize>,
 }
 
 impl Frontier {
@@ -178,7 +210,7 @@ impl Frontier {
             focus,
             open: OpenList::new(),
             nodes: Vec::new(),
-            cells: HashMap::new(),
+            cells: CellMap::default(),
         }
     }
 
@@ -290,7 +322,7 @@ fn run<W: CellWorld>(
     if !frontier.open.has_nodes() {
         return Ok(None);
     }
-    let mut attached: HashMap<CellKey, Vec<usize>> = HashMap::new();
+    let mut attached: CellMap<Vec<usize>> = CellMap::default();
     let mut has_open_goal = false;
     for (index, goal) in goals.iter().enumerate() {
         if let Some(cell) = world.cell(goal.point, cache)? {

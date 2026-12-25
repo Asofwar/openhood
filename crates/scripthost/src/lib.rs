@@ -14,11 +14,12 @@ use anyhow::{anyhow, ensure, Context, Result};
 mod ffi;
 mod legacy;
 mod profiler;
+mod rewrite_cache;
 pub mod scheduler;
 mod script_time;
 pub mod task_runtime;
 
-pub use legacy::{read_legacy_install, LegacyLoadReport, ReplacementStatus};
+pub use legacy::{read_legacy_install, LegacyLoadReport, ReplacementStatus, RewriteCacheUse};
 
 /// Environment variable with the default method replacement configuration.
 ///

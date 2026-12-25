@@ -38,6 +38,7 @@ use super::{
 };
 
 mod death;
+mod event;
 mod follow;
 mod save;
 mod speed;
@@ -45,6 +46,7 @@ mod step;
 mod weather;
 
 pub(crate) use death::{interventions, requested as requested_death, LiveDeath};
+pub(crate) use event::requested as requested_events;
 pub(crate) use follow::{requested as requested_follow, LiveFollow};
 pub(crate) use save::requested as requested_save;
 pub(crate) use speed::requested as requested_speed;

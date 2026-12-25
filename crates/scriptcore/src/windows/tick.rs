@@ -28,6 +28,10 @@ impl WindowRegistry {
             return;
         };
         if enabled {
+            // The first type installs the script procedure in front.
+            if window.events.is_empty() {
+                window.before_script = 0;
+            }
             window.events.insert(kind);
         } else {
             window.events.remove(&kind);

@@ -71,8 +71,8 @@ impl GroupSignatures {
 /// Authored signature stamps for the dependency lookups used by this OBJN row.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SavedSignatures {
-    object: Option<u32>,
-    visual: Option<u32>,
+    pub(super) object: Option<u32>,
+    pub(super) visual: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -138,8 +138,8 @@ fn read_table(bytes: &mut &[u8]) -> Result<(u32, Signatures)> {
 
 #[derive(Default)]
 pub(crate) struct InstalledSignatures {
-    object_keys: HashMap<u64, Option<u32>>,
-    visuals: HashMap<u64, Option<u32>>,
+    pub(super) object_keys: HashMap<u64, Option<u32>>,
+    pub(super) visuals: HashMap<u64, Option<u32>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

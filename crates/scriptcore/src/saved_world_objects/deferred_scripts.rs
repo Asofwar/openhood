@@ -68,23 +68,7 @@ pub(crate) fn inspect(
     signatures: &InstalledSignatures,
 ) -> DeferredScriptChanges {
     let classes = graph.classes().collect::<Vec<_>>();
-    let saved_resources: HashMap<_, _> = world
-        .entries()
-        .iter()
-        .filter(|entry| matches!(entry.tgi.type_id, types::OBJD | types::OBJK))
-        .map(|entry| (entry.tgi, entry))
-        .collect();
-    let read = |key| {
-        for key in crate::manager_key::candidates(key) {
-            if let Some(entry) = saved_resources.get(&key) {
-                return Ok(Some(world.read(entry)?));
-            }
-            if let Some(resource) = vfs.get(&key) {
-                return Ok(Some(vfs.read(&resource)?));
-            }
-        }
-        Ok(None)
-    };
+    let read = catalog_reader(world, vfs);
 
     let mut report = DeferredScriptChanges::default();
     let mut installed_classes = HashMap::new();
@@ -115,13 +99,78 @@ pub(crate) fn inspect(
         let installed = match installed_classes.entry((primary, object.preset)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(
-                refreshed_class(primary, object.preset, read).unwrap_or(InstalledScript::Unknown),
+                refreshed_class(primary, object.preset, &read).unwrap_or(InstalledScript::Unknown),
             ),
         };
         match installed {
             InstalledScript::Named(installed) => report.record(object.guid, saved, Some(installed)),
             InstalledScript::Absent if object.script.is_none() => report.without_script += 1,
             _ => report.unresolved += 1,
+        }
+    }
+    report
+}
+
+/// What the installed catalog changed in the scripts of a new game.
+#[cfg(native_stubs)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FollowedCatalog {
+    pub(crate) unchanged: usize,
+    /// Another class, or a class where the world names none.
+    pub(crate) renamed: usize,
+    /// The catalog object has no script any more.
+    pub(crate) dropped: usize,
+    /// The catalog cannot be read: the class of the world stays.
+    pub(crate) unresolved: usize,
+}
+
+/// Gives the scripts of a new game the class of a refreshed catalog. Nothing
+/// refers to them yet, so the class of the world never comes to life.
+#[cfg(native_stubs)]
+pub(crate) fn follow_catalog(
+    placed: &mut super::new_world::NewWorldObjects,
+    world: &Package,
+    vfs: &Vfs,
+    signatures: &InstalledSignatures,
+) -> FollowedCatalog {
+    let read = catalog_reader(world, vfs);
+    let mut report = FollowedCatalog::default();
+    let mut installed = HashMap::new();
+    for script in placed.scripts.iter_mut().filter(|s| s.follows_catalog) {
+        let object = &placed.objects[script.object];
+        match signatures.visual_binding(object.catalog, object.visual, object.signatures) {
+            VisualBinding::Stored => continue,
+            VisualBinding::Unresolved => {
+                report.unresolved += 1;
+                continue;
+            }
+            VisualBinding::RefreshPrimary => {}
+        }
+        let Some(primary) = object.catalog else {
+            report.unresolved += 1;
+            continue;
+        };
+        let class = installed
+            .entry((primary, object.preset))
+            .or_insert_with(|| {
+                refreshed_class(primary, object.preset, &read).unwrap_or(InstalledScript::Unknown)
+            });
+        let class = match class {
+            InstalledScript::Named(class) => Some(class.as_str()),
+            InstalledScript::Absent => None,
+            InstalledScript::Unknown => {
+                report.unresolved += 1;
+                continue;
+            }
+        };
+        if script.class.as_deref() == class {
+            report.unchanged += 1;
+        } else {
+            script.class = class.map(Into::into);
+            match class {
+                Some(_) => report.renamed += 1,
+                None => report.dropped += 1,
+            }
         }
     }
     report
@@ -141,38 +190,70 @@ impl DeferredScriptChanges {
     }
 }
 
+/// Reads the catalog resources of the save or world, else those of the
+/// installation.
+pub(crate) fn catalog_reader<'a>(
+    world: &'a Package,
+    vfs: &'a Vfs,
+) -> impl Fn(Tgi) -> Result<Option<Cow<'a, [u8]>>> {
+    let saved: HashMap<_, _> = world
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.tgi.type_id, types::OBJD | types::OBJK | types::VPXY))
+        .map(|entry| (entry.tgi, entry))
+        .collect();
+    move |key| {
+        for key in crate::manager_key::candidates(key) {
+            if let Some(entry) = saved.get(&key) {
+                return Ok(Some(world.read(entry)?));
+            }
+            if let Some(resource) = vfs.get(&key) {
+                return Ok(Some(vfs.read(&resource)?));
+            }
+        }
+        Ok(None)
+    }
+}
+
 fn refreshed_class<'a>(
     primary: Tgi,
     alternate: Option<Tgi>,
     read: impl Fn(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
 ) -> Result<InstalledScript> {
+    let Some(object_key) = refreshed_object_key(primary, alternate, read)? else {
+        return Ok(InstalledScript::Unknown);
+    };
+    let class = objd::parse_objk_script_class(&object_key)?.filter(|name| !name.is_empty());
+    Ok(match class {
+        Some(name) => InstalledScript::Named(name.to_owned()),
+        None if !objd::objk_has_component(&object_key, SCRIPT_COMPONENT)? => {
+            InstalledScript::Absent
+        }
+        None => InstalledScript::Unknown,
+    })
+}
+
+/// The OBJK a refreshed object takes its catalog properties from: that of the
+/// primary key, or of the alternate one when the primary does not open.
+pub(super) fn refreshed_object_key<'a>(
+    primary: Tgi,
+    alternate: Option<Tgi>,
+    read: impl Fn(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
+) -> Result<Option<Cow<'a, [u8]>>> {
     for key in std::iter::once(primary).chain(alternate) {
         if !matches!(key.type_id, types::OBJD | types::OBJK) {
-            return Ok(InstalledScript::Unknown);
+            return Ok(None);
         }
         let Some(bytes) = read(key)? else {
             continue;
         };
-        let object_key = if key.type_id == types::OBJD {
-            let Some(key) = objd::model_link(&bytes)?.filter(|key| key.type_id == types::OBJK)
-            else {
-                return Ok(InstalledScript::Unknown);
-            };
-            let Some(bytes) = read(key)? else {
-                return Ok(InstalledScript::Unknown);
-            };
-            bytes
-        } else {
-            bytes
+        if key.type_id == types::OBJK {
+            return Ok(Some(bytes));
+        }
+        return match objd::model_link(&bytes)?.filter(|key| key.type_id == types::OBJK) {
+            Some(key) => read(key),
+            None => Ok(None),
         };
-        let class = objd::parse_objk_script_class(&object_key)?.filter(|name| !name.is_empty());
-        return Ok(match class {
-            Some(name) => InstalledScript::Named(name.to_owned()),
-            None if !objd::objk_has_component(&object_key, SCRIPT_COMPONENT)? => {
-                InstalledScript::Absent
-            }
-            None => InstalledScript::Unknown,
-        });
     }
-    Ok(InstalledScript::Unknown)
+    Ok(None)
 }

@@ -2692,7 +2692,7 @@ fn stage_identified_object(
     } else {
         // The OBJK lists every component, so a missing Animation or SACS is
         // known: component queries answer as for any object without them.
-        reader.components.entry(guid).or_default().catalog = true;
+        reader.components.entry(guid).or_default().components_known = true;
     }
     #[cfg(native_stubs)]
     if let Some(keys) = footprint {
@@ -3315,10 +3315,11 @@ fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     if reader.world.get(handle).is_some_and(|object| {
         let spatial = object.spatial;
         spatial.physics_visible_for_los.is_some()
-            && (object.managed_record.is_some() || spatial.sim || spatial.model)
+            && (object.managed_record.is_some() || spatial.sim || spatial.model || spatial.tree)
     }) && !reader.spatial_guids.contains(&guid)
     {
         reader.spatial_guids.push(guid);
+        lot_state::trees::measure(reader, guid);
     }
 }
 

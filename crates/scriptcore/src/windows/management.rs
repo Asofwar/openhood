@@ -227,7 +227,7 @@ pub(crate) fn set_modal(handle: u32, begin: bool) -> bool {
     )
 }
 
-fn modal_with(
+pub(super) fn modal_with(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     focus: &dyn Fn(u32),

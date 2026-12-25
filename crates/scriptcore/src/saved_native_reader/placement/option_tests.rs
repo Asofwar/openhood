@@ -9,6 +9,9 @@ use oh_formats::{
     lot::floors,
 };
 
+#[path = "carried_tests.rs"]
+mod carried;
+
 /// What the scripts ask before an animal turns on the spot.
 const TURN: u32 = 0x5_a240;
 const IN_FRONT_OF_DOORS: u32 = 0x200;
@@ -1639,9 +1642,9 @@ fn a_curved_pool_edge_below_an_area_over_water_stops_it() {
 }
 
 /// What lies in an ordinary slot moves with its holder and asks for no test
-/// of its own. A catalog may ask for one, which is not implemented.
+/// of its own, and neither does what an effect slot holds.
 #[test]
-fn an_object_in_a_slot_of_the_subject_is_tested_only_when_its_catalog_asks() {
+fn an_object_in_an_effect_slot_of_the_subject_has_no_test_of_its_own() {
     use crate::saved_native_reader::slot_links;
     // The slot placement flags end the record before the 36 bytes of keys.
     let mut marked = catalog_definition(0x1a, &[0; 6]);
@@ -1655,8 +1658,7 @@ fn an_object_in_a_slot_of_the_subject_is_tested_only_when_its_catalog_asks() {
         replaced: vec![(JIG_MODEL, marked)],
         ..Scene::default()
     };
-    let unread = (0, Some("subject_children".to_owned()));
-    for (catalog, answer) in [(MOVABLE_MODEL, YES), (JIG_MODEL, unread)] {
+    for catalog in [MOVABLE_MODEL, JIG_MODEL] {
         with_lot_scene(FRAME, false, &scene, |_| {
             let jig = slot_holder(None);
             with_areas(jig, vec![area(7, 0.4, 3)]);
@@ -1664,7 +1666,7 @@ fn an_object_in_a_slot_of_the_subject_is_tested_only_when_its_catalog_asks() {
             human_sims();
             let child = model_request(catalog).object;
             assert_eq!(slot_links::attach_to_slot(child, jig, 45, 0, 0), 0);
-            assert_eq!(pose_answer(jig, 0, FREE_SPOT), answer);
+            assert_eq!(pose_answer(jig, 0, FREE_SPOT), YES);
         });
     }
 }
@@ -3309,7 +3311,10 @@ pub(in crate::saved_native_reader) fn with_p01(run: impl FnOnce(&Arc<Package>)) 
 }
 
 /// Loads the world of a save slot, without its managed objects.
-pub(super) fn with_save(path: &std::path::Path, run: impl FnOnce(&Arc<Package>)) {
+pub(in crate::saved_native_reader) fn with_save(
+    path: &std::path::Path,
+    run: impl FnOnce(&Arc<Package>),
+) {
     extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
