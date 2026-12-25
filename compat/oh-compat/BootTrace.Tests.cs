@@ -150,6 +150,10 @@ public static class BootTraceTests
         VerifyCreatedProxyRegistration();
         VerifyCreationReports();
         VerifyCatalogTaskPublication();
+        VerifyNewGameScriptOrder();
+        VerifyNewGameGroups();
+        VerifyNewGameScripts();
+        VerifyNewGameConfirmation();
         VerifySavedSpatialTargets(fixture);
         VerifyEventQueueFactory(fixture);
         VerifyRandomGenerator(fixture);
@@ -251,7 +255,7 @@ public static class BootTraceTests
 
         // The original records what a script's handler throws and loads on.
         World.ThrowOnWorldLoad = true;
-        foreach (uint id in new uint[] { 5, 10, 7 })
+        foreach (uint id in new uint[] { 5, 10, 9, 7 })
         {
             var deliver = typeof(BootTrace).GetMethod("NotifySavedWorld", statics);
             var arguments = id == 10 ? new object[] { 3u } : new object[0];
@@ -261,7 +265,7 @@ public static class BootTraceTests
                 "a throwing handler of event " + id + " is named: " + failures);
         }
         World.ThrowOnWorldLoad = false;
-        Require(World.CompletionNotifications == 3, "each handler ran once");
+        Require(World.CompletionNotifications == 4, "each handler ran once");
         Require(Rejects(typeof(BootTrace).GetMethod("NotifySavedWorld", statics),
             new object[] { typeof(InvalidSaveNotification), 10u, new object[] { 3u } }), "a missing handler still stops the load");
     }
@@ -1066,6 +1070,159 @@ public static class BootTraceTests
         }
     }
 
+    // Restored and new scripts share one list in file order, whatever table they came from.
+    private static void VerifyNewGameScriptOrder()
+    {
+        var read = typeof(BootTrace).GetMethod("ReadNewScripts", BindingFlags.Static | BindingFlags.NonPublic);
+        const int size = 24;
+        IntPtr rows = Marshal.AllocHGlobal(3 * size), name = Marshal.StringToHGlobalAnsi("Game.LotScript");
+        Action<int, ulong, int, int> row = (index, guid, length, before) =>
+        {
+            IntPtr at = IntPtr.Add(rows, index * size);
+            Marshal.WriteInt64(at, unchecked((long)guid));
+            Marshal.WriteIntPtr(at, 8, name);
+            Marshal.WriteInt32(at, 16, length);
+            Marshal.WriteInt32(at, 20, before);
+        };
+        try
+        {
+            row(0, 30, 14, 0);
+            row(1, 31, 4, 1);
+            row(2, 32, 14, 1);
+            var bound = new ulong[] { 7, 8 };
+            var args = new object[] { rows, 3, bound, null };
+            var order = (ulong[])read.Invoke(null, args);
+            Require(string.Join(",", Array.ConvertAll(order, id => id.ToString())) == "30,7,31,32,8",
+                "new scripts keep their place between the restored ones");
+            var classes = (Dictionary<ulong, string>)args[3];
+            Require(classes.Count == 3 && classes[30] == "Game.LotScript" && classes[31] == "Game",
+                "each new script keeps its class");
+            args = new object[] { IntPtr.Zero, 0, bound, null };
+            Require(((ulong[])read.Invoke(null, args)).Length == 2, "a world can have nothing to create");
+            row(2, 7, 14, 1);
+            Require(Rejects(read, new object[] { rows, 3, bound, null }), "an object cannot be restored and created");
+            row(2, 32, 14, 0);
+            Require(Rejects(read, new object[] { rows, 3, bound, null }), "the file order cannot go back");
+            row(2, 32, 14, 3);
+            Require(Rejects(read, new object[] { rows, 3, bound, null }), "a row cannot follow more bindings than exist");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(rows);
+            Marshal.FreeHGlobal(name);
+        }
+    }
+
+    private static class GroupManager
+    {
+        internal static readonly List<ulong> Groups = new List<ulong>();
+
+        private static void StaticCreateObjectGroup(ulong id)
+        {
+            Groups.Add(id);
+            if (id == 11) throw new InvalidOperationException("handler");
+        }
+    }
+
+    // A lot of a world file has no managed group, so the scripts make one for each.
+    private static void VerifyNewGameGroups()
+    {
+        var create = typeof(BootTrace).GetMethod("CreateObjectGroups", BindingFlags.Static | BindingFlags.NonPublic);
+        IntPtr lots = Marshal.AllocHGlobal(32);
+        try
+        {
+            WriteRow(lots, 0, 11, 1, 0);
+            WriteRow(lots, 16, 12, 1, 0);
+            create.Invoke(null, new object[] { typeof(GroupManager), 5ul, lots, 2 });
+            Require(string.Join(",", Array.ConvertAll(GroupManager.Groups.ToArray(), id => id.ToString())) == "5,11,12",
+                "the global layer comes first, and a failed handler does not stop the next lot");
+        }
+        finally { Marshal.FreeHGlobal(lots); }
+    }
+
+    private sealed class NewScriptProxy
+    {
+        internal static readonly List<string> Calls = new List<string>();
+        public Sims3.SimIFace.ObjectGuid ObjectId { get; internal set; }
+        public object Target { get; private set; }
+        internal object mSavedTaskContext = null;
+
+        private static bool RestoreObjectStack(ulong id) { return false; }
+
+        internal bool CreateLogic(string name)
+        {
+            Calls.Add(ObjectId.mValue + " " + name);
+            if (name == "Throws") throw new InvalidOperationException("constructor");
+            Target = name;
+            return name != "Refuses";
+        }
+
+        public void PostLoad() { Calls.Add(ObjectId.mValue + " loaded"); }
+    }
+
+    // The original notes a script that does not start and goes on with the next object.
+    private static void VerifyNewGameScripts()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var scopeField = boot.GetField("postLoadProxyScope", statics);
+        var restored = new NewScriptProxy { ObjectId = new Sims3.SimIFace.ObjectGuid(7) };
+        var proxies = new Dictionary<ulong, object> { { 7, restored } };
+        var scope = Activator.CreateInstance(scopeField.FieldType, instance, null,
+            new object[] { proxies, typeof(NewScriptProxy).GetProperty("Target") }, null);
+        var barrierType = boot.Assembly.GetType("OpenHood.Compat.WorldReadyBarrier", true);
+        var barrier = Activator.CreateInstance(barrierType, true);
+        scope.GetType().GetField("Readiness", instance).SetValue(scope, barrier);
+        var classes = new Dictionary<ulong, string> { { 30, "Throws" }, { 31, "Works" }, { 32, "Refuses" } };
+        barrierType.GetMethod("Block", instance).Invoke(barrier, null);
+        foreach (ulong id in classes.Keys)
+            barrierType.GetMethod("AddCreated", instance).Invoke(barrier, new object[] { id, true });
+        barrierType.GetMethod("Unblock", instance).Invoke(barrier, null);
+        var start = boot.GetMethod("StartWorldScript", statics);
+        var restore = typeof(NewScriptProxy).GetMethod("RestoreObjectStack", statics);
+        Func<ulong, bool> run = id => (bool)start.Invoke(null, new object[] { scope, restore, id, classes, 0, 4 });
+        scopeField.SetValue(null, scope);
+        try
+        {
+            Require(!run(30) && run(7) && run(31) && !run(32), "only the working scripts start");
+            Require(string.Join(",", NewScriptProxy.Calls.ToArray()) == "30 Throws,7 loaded,31 Works,32 Refuses",
+                "each object starts at its turn, a restored one through its post-load");
+            Require(proxies.Count == 2 && proxies.ContainsKey(31), "a script that did not start leaves its object");
+            var order = (ulong[])boot.GetMethod("WithoutFailedScripts", statics)
+                .Invoke(null, new object[] { scope, new ulong[] { 30, 7, 31, 32 } });
+            Require(order.Length == 2 && order[0] == 7 && order[1] == 31, "only started scripts are published");
+            barrierType.GetMethod("CompletePublished", instance).Invoke(barrier, new object[] { order });
+            Require((int)barrierType.GetProperty("Pending", instance).GetValue(barrier, null) == -1,
+                "no failed script holds the world back");
+            string failures = System.Text.Encoding.UTF8.GetString(BootTrace.ScriptFailureReport());
+            Require(failures.Contains("start of Throws System.InvalidOperationException 1"),
+                "the failed class is named: " + failures);
+        }
+        finally { scopeField.SetValue(null, null); }
+    }
+
+    private static void VerifyNewGameConfirmation()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var assembly = typeof(BootTrace).Assembly;
+        var type = assembly.GetType("OpenHood.Compat.SavedWorldActivation", true);
+        var activation = Activator.CreateInstance(type, true);
+        var barrierType = assembly.GetType("OpenHood.Compat.WorldReadyBarrier", true);
+        var barrier = Activator.CreateInstance(barrierType, true);
+        Func<bool, bool> confirm = state => (bool)type.GetMethod("ConfirmNewGame", instance)
+            .Invoke(activation, new object[] { state });
+        Require(!confirm(true), "a state before the end of the load starts no game");
+        barrierType.GetMethod("Block", instance).Invoke(barrier, null);
+        barrierType.GetMethod("ObserveDeferredCatalogChanges", instance).Invoke(barrier, new object[] { 0 });
+        barrierType.GetMethod("Unblock", instance).Invoke(barrier, null);
+        Require((bool)type.GetMethod("Notify", instance).Invoke(activation,
+            new object[] { barrier, 0L, true, new Action<uint>(count => { }), new Action(() => { }) }),
+            "the loaded world hears its end");
+        Require(!confirm(false) && confirm(true) && !confirm(true),
+            "the choice of a household starts the game once, without a household");
+    }
+
     private static void WriteRow(IntPtr rows, int offset, long id, int editable, int reserved)
     {
         Marshal.WriteInt64(rows, offset, id);
@@ -1185,6 +1342,7 @@ namespace Sims3.SimIFace
 
         private static void OnWorldLoadStarted() { WorldLoadEvent(); }
         private static void OnFinishedLoadingSaveGame(uint count) { WorldLoadEvent(); }
+        private static void OnFinishedLoadingWorldFile() { WorldLoadEvent(); }
         private static void OnWorldLoadFinished() { WorldLoadEvent(); }
     }
 

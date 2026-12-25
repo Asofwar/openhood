@@ -356,8 +356,10 @@ fn read_saved_objects(id: u32) -> Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mount(&name, slot.companion_packages());
     }
-    crate::saved_native_reader::camera::flight::load(staged.reader.handle(), slot);
-    crate::saved_native_reader::world_weather::load_profiles(staged.reader.handle(), slot);
+    let (handle, world) = (staged.reader.handle(), slot.active_world());
+    let base = slot.installed_base().ok();
+    crate::saved_native_reader::camera::flight::load(handle, world, base);
+    crate::saved_native_reader::world_weather::load_profiles(handle, world, base);
     if let Err(error) = staged
         .reader
         .initialize_grid(slot.active_world(), world_identity)
@@ -3018,6 +3020,125 @@ fn saved_footprints(
         .collect()
 }
 
+/// Whether the installed catalog differs from the one each lot was written with.
+fn refreshed_lots(
+    groups: &HashMap<u64, resource_substitutions::GroupSignatures>,
+    signatures: Option<&resource_substitutions::InstalledSignatures>,
+    substitutions: Option<&resource_substitutions::ObjnSubstitutions>,
+) -> HashMap<u64, Option<bool>> {
+    let lots: HashMap<u64, Option<bool>> = groups
+        .iter()
+        .map(|(&group_id, group)| {
+            let refreshed = signatures
+                .zip(substitutions)
+                .and_then(|(installed, report)| {
+                    resource_substitutions::lot_was_refreshed(installed, group, group_id, report)
+                });
+            (group_id, refreshed)
+        })
+        .collect();
+    let count = |flag| lots.values().filter(|lot| **lot == flag).count();
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tChecked saved group refresh flags ({} refreshed, {} unchanged, {} unknown)",
+        count(Some(true)),
+        count(Some(false)),
+        count(None)
+    );
+    lots
+}
+
+/// Starts the sky, its moon and the ambience of a world. `base` is the
+/// installed world of a save.
+fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Option<&str>) {
+    let world_state = world
+        .entries()
+        .iter()
+        .find(|entry| {
+            entry.tgi
+                == Tgi {
+                    type_id: crate::lunar_cycle::WORLD_STATE_TYPE,
+                    group: 1,
+                    instance: 1,
+                }
+        })
+        .and_then(|entry| world.read(entry).ok());
+    let moon_day = world_state
+        .as_deref()
+        .and_then(crate::lunar_cycle::saved_day);
+    let world_mode = world_state
+        .as_deref()
+        .and_then(crate::lunar_cycle::saved_world_mode)
+        .unwrap_or(0);
+    let sky_files = crate::clouds::state_files(world_mode, crate::clouds::world_prefix(name));
+    // The world package first, then its installed base and the game's
+    // packages; the shared state files lie loose in the installation.
+    let find = |type_id: u32, group: u32, name: &str| -> Option<Vec<u8>> {
+        let key = Tgi {
+            type_id,
+            group,
+            instance: crate::clouds::ini_instance(name),
+        };
+        for package in std::iter::once(world).chain(base) {
+            if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
+                return package.read(entry).ok().map(|bytes| bytes.into_owned());
+            }
+        }
+        let vfs = crate::resources::player_vfs().ok()?;
+        let resource = vfs.get(&key)?;
+        vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
+    };
+    let sky_map = |name: &str| {
+        find(
+            crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
+            crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
+            name,
+        )
+    };
+    let sky_ini = |name: &str| {
+        find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
+            crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
+        })
+    };
+    let (sky_weights, sky_interval) =
+        crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
+    crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
+    crate::clouds::start(sky_weights, sky_interval);
+    crate::saved_native_reader::ambience::start(name, moon_day, world_mode);
+}
+
+/// Each Sim component requests its outfit model as the world loads. Staging
+/// runs before the world is mounted, so the outfits come from its package.
+fn start_sims(handle: u32, world: &oh_dbpf::Package, objects: &[SavedWorldObject]) {
+    let sims = crate::sim_models::saved_sims(
+        world,
+        objects
+            .iter()
+            .filter(|object| object.sim_component)
+            .map(|object| (object.guid, object.sim_outfit)),
+    );
+    // The outfit's age, gender and species pick each Sim's query body.
+    crate::saved_native_reader::set_saved_sim_flags(
+        sims.iter()
+            .map(|sim| {
+                let flags = sim
+                    .bytes
+                    .as_deref()
+                    .and_then(crate::saved_native_reader::outfit_flags);
+                (sim.guid, flags)
+            })
+            .collect(),
+    );
+    // Steering keeps the flags it was saved with, whatever the outfit says.
+    crate::saved_native_reader::set_saved_steering_flags(
+        objects
+            .iter()
+            .filter(|object| object.spatial.steering)
+            .map(|object| (object.guid, object.steering_flags, object.animation_rig)),
+    );
+    crate::sim_models::start(handle, sims);
+}
+
 pub(crate) fn stage_native_world(
     mut saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
@@ -3078,26 +3199,10 @@ pub(crate) fn stage_native_world(
             None
         }
     };
-    let refreshed_lots: HashMap<u64, Option<bool>> = saved
-        .group_signatures
-        .iter()
-        .map(|(&group_id, group)| {
-            let refreshed = match (&signatures, &substitutions) {
-                (Ok(installed), Ok(report)) => {
-                    resource_substitutions::lot_was_refreshed(installed, group, group_id, report)
-                }
-                _ => None,
-            };
-            (group_id, refreshed)
-        })
-        .collect();
-    let _ =
-        writeln!(
-        io::stdout().lock(),
-        "BOOT_STAGE\tChecked saved group refresh flags ({} refreshed, {} unchanged, {} unknown)",
-        refreshed_lots.values().filter(|flag| **flag == Some(true)).count(),
-        refreshed_lots.values().filter(|flag| **flag == Some(false)).count(),
-        refreshed_lots.values().filter(|flag| flag.is_none()).count()
+    let refreshed_lots = refreshed_lots(
+        &saved.group_signatures,
+        signatures.as_ref().ok().copied(),
+        substitutions.as_ref().ok(),
     );
     match substitutions {
         Ok(report) => {
@@ -3234,66 +3339,11 @@ pub(crate) fn stage_native_world(
         locations,
         routing,
     )?;
-    let world_state = slot
-        .active_world()
-        .entries()
-        .iter()
-        .find(|entry| {
-            entry.tgi
-                == Tgi {
-                    type_id: crate::lunar_cycle::WORLD_STATE_TYPE,
-                    group: 1,
-                    instance: 1,
-                }
-        })
-        .and_then(|entry| slot.active_world().read(entry).ok());
-    let moon_day = world_state
-        .as_deref()
-        .and_then(crate::lunar_cycle::saved_day);
-    let world_mode = world_state
-        .as_deref()
-        .and_then(crate::lunar_cycle::saved_world_mode)
-        .unwrap_or(0);
-    let sky_files = crate::clouds::state_files(
-        world_mode,
-        crate::clouds::world_prefix(slot.active_world_name()),
+    start_sky(
+        slot.active_world(),
+        slot.installed_base().ok(),
+        slot.active_world_name(),
     );
-    // The world package first, then its installed base and the game's
-    // packages; the shared state files lie loose in the installation.
-    let find = |type_id: u32, group: u32, name: &str| -> Option<Vec<u8>> {
-        let key = Tgi {
-            type_id,
-            group,
-            instance: crate::clouds::ini_instance(name),
-        };
-        let mut packages = vec![slot.active_world()];
-        packages.extend(slot.installed_base().ok());
-        for package in packages {
-            if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
-                return package.read(entry).ok().map(|bytes| bytes.into_owned());
-            }
-        }
-        let vfs = crate::resources::player_vfs().ok()?;
-        let resource = vfs.get(&key)?;
-        vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
-    };
-    let sky_map = |name: &str| {
-        find(
-            crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
-            crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
-            name,
-        )
-    };
-    let sky_ini = |name: &str| {
-        find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
-            crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
-        })
-    };
-    let (sky_weights, sky_interval) =
-        crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
-    crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
-    crate::clouds::start(sky_weights, sky_interval);
-    crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {
         let animation = refreshed_animation::resolve(
             &mut saved.objects,
@@ -3308,38 +3358,7 @@ pub(crate) fn stage_native_world(
     }
     handles.set_refreshed_lots(refreshed_lots)?;
     set_component_records(&handles, &saved.objects)?;
-    // Each Sim component requests its outfit model as the world loads.
-    // Staging runs before the world is mounted, so the outfits come from the
-    // slot's package directly.
-    let sims = crate::sim_models::saved_sims(
-        slot.active_world(),
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.sim_component)
-            .map(|object| (object.guid, object.sim_outfit)),
-    );
-    // The outfit's age, gender and species pick each Sim's query body.
-    crate::saved_native_reader::set_saved_sim_flags(
-        sims.iter()
-            .map(|sim| {
-                let flags = sim
-                    .bytes
-                    .as_deref()
-                    .and_then(crate::saved_native_reader::outfit_flags);
-                (sim.guid, flags)
-            })
-            .collect(),
-    );
-    // Steering keeps the flags it was saved with, whatever the outfit says.
-    crate::saved_native_reader::set_saved_steering_flags(
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.spatial.steering)
-            .map(|object| (object.guid, object.steering_flags, object.animation_rig)),
-    );
-    crate::sim_models::start(handles.handle(), sims);
+    start_sims(handles.handle(), slot.active_world(), &saved.objects);
     handles.set_footprints(saved_footprints(&saved.objects))?;
     let _ = writeln!(
         io::stdout().lock(),

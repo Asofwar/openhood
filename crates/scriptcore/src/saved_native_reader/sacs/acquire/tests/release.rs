@@ -333,7 +333,7 @@ fn a_role_an_older_build_saved_in_its_bridge_wait_goes_on_once_loaded() -> Resul
 }
 
 /// Puts `drivers` in place of the saved objects. The host lists them all.
-fn restore(drivers: Vec<SavedDriver>) {
+pub(super) fn restore(drivers: Vec<SavedDriver>) {
     close(acquire_on_host());
     active(|reader| {
         reader

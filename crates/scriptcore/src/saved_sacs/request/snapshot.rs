@@ -1,7 +1,7 @@
-//! Materialize the current actor walkers, retaining opaque saved track data.
-use super::{Bridge, DriverSource, Playback, SavedDriver, CONTROL_BRIDGE, WAIT_BRIDGE};
+//! Materialize the current actor walkers and the clips they started.
+use super::{Bridge, DriverSource, Playback, SavedDriver, CONTROL_BRIDGE, NORMAL, WAIT_BRIDGE};
 use crate::saved_sacs::repair;
-use oh_formats::save_native::sacs::{Actor, Driver, DriverOperation, Track};
+use oh_formats::save_native::sacs::{Actor, Driver, DriverOperation, Layer, Track};
 
 impl SavedDriver {
     pub(crate) fn persisted(
@@ -52,6 +52,11 @@ impl SavedDriver {
                 | (u16::from(self.mirrored.contains(&name)) << 1);
             if let Some(current) = self.actors.get(&name) {
                 current.persist(actor, &mut ordinal)?;
+                // A driver that has not moved yet still has the clips of its save.
+                if !self.restored {
+                    current
+                        .persist_clips(actor, |priority| priority == self.animation_priority(0, 0));
+                }
             } else if matches!(self.source, DriverSource::Runtime { .. }) {
                 self.playback(name).persist(actor, &mut ordinal)?;
             } else {
@@ -95,7 +100,12 @@ impl Playback {
             self.pending,
         ];
         actor.flags = self.destination.map_or(0, |v| v.flags);
-        let waits = self.destination.is_some_and(|v| v.flags & WAIT_BRIDGE != 0);
+        // The end of a clip has already answered instead of the bridge, only
+        // the next update of the driver comes after this save.
+        if self.watches() && !self.hears_live_clip() && self.end_frees() {
+            actor.flags &= !WAIT_BRIDGE;
+        }
+        let waits = actor.flags & WAIT_BRIDGE != 0;
         actor.control = if waits && self.control != 6 {
             CONTROL_BRIDGE
         } else {
@@ -112,6 +122,63 @@ impl Playback {
             });
         }
         Some(())
+    }
+
+    /// Lists the clips that still play or wait to. After a load the game and
+    /// OpenHood find them on their tracks by number. The control word says
+    /// whether the actor waits for one of them: the game knows a wait for
+    /// the start of a clip and one for its end, and only one clip can end it.
+    fn persist_clips(&self, actor: &mut Actor, own_priority: impl Fn(u32) -> bool) {
+        const REPORTED: u8 = 1;
+        const LEADING: u8 = 2;
+        /// The clip has not started.
+        const QUEUED: u8 = 4;
+        const CONTROL_START: u32 = 1;
+        const CONTROL_END: u32 = 2;
+        let track = &mut actor.track;
+        track.layers.clear();
+        track.counter = 0;
+        // Without a clip the end has come since the last update of the driver.
+        // It is still owed, and a load reports it for an actor that waits for
+        // a clip nobody plays.
+        let mut wait = CONTROL_END;
+        for (&key, clip) in &self.tracks {
+            let Some(clip) = clip.upgrade() else {
+                continue;
+            };
+            let (object, priority) = key;
+            let leads = object == actor.object && own_priority(priority);
+            let mut flags = if leads { LEADING } else { 0 };
+            if clip.end.reached() {
+                flags |= REPORTED;
+            }
+            if !clip.started() {
+                flags |= QUEUED;
+            }
+            let holds = !self.loose.contains(&key) && (self.playing || self.watched);
+            // The numbers grow, so this is the clip that was started last.
+            if holds && clip.serial() > track.counter {
+                track.counter = clip.serial();
+                wait = if clip.started() {
+                    CONTROL_END
+                } else {
+                    CONTROL_START
+                };
+            }
+            track.layers.push(Layer {
+                id: object,
+                value: clip.serial(),
+                flags: [flags, 0, 0],
+                bindings: clip.links(),
+            });
+        }
+        if matches!(actor.control, 0..=3 | 7) {
+            let owed = self.watched && !self.hears_live_clip();
+            actor.control = if self.playing || owed { wait } else { 0 };
+        }
+        if let Some(request) = self.destination {
+            track.flags[0] = u8::from(request.flags & NORMAL == 0);
+        }
     }
 }
 

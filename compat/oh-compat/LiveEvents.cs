@@ -53,6 +53,12 @@ namespace OpenHood.Compat
         private Func<IEnumerable<object>> sims;
         private Func<string> state;
 
+        // Runs an action in a script task of the game. Set by the requests.
+        internal Action<LiveEvent, Action> Tasks { private get; set; }
+
+        // The state is read each frame, for an event that stops the clock.
+        internal bool EachFrame { get; private set; }
+
         internal LiveEvent(LiveGame game, LiveEventEntry entry, int number, string request, string argument,
             long minute, Action<string> log)
         {
@@ -85,6 +91,31 @@ namespace OpenHood.Compat
         {
             this.sims = sims;
             this.state = state;
+        }
+
+        internal void FollowFrames(Func<string> state)
+        {
+            this.state = state;
+            EachFrame = true;
+        }
+
+        // A later step of a running event. Its calls may yield like the start.
+        internal void InTask(Action action)
+        {
+            Tasks(this, () =>
+            {
+                if (step != Step.Running)
+                    return;
+                try
+                {
+                    action();
+                }
+                catch (Exception error)
+                {
+                    Fail(error);
+                    throw;
+                }
+            });
         }
 
         internal string End(string reason)
@@ -236,7 +267,7 @@ namespace OpenHood.Compat
         private readonly LiveGame game;
         private readonly long minuteTicks;
         private readonly List<LiveEvent> events = new List<LiveEvent>();
-        private readonly Queue<LiveEvent> due = new Queue<LiveEvent>();
+        private readonly Queue<Action> due = new Queue<Action>();
         private long minute = -1;
 
         // The value is name[:argument][@minute], separated by commas. The host
@@ -262,7 +293,7 @@ namespace OpenHood.Compat
                     continue;
                 }
                 events.Add(new LiveEvent(game, entry, number, request, name.Length == 1 ? null : name[1],
-                    parts.Length == 1 ? 1 : long.Parse(parts[1]), log));
+                    parts.Length == 1 ? 1 : long.Parse(parts[1]), log) { Tasks = Start });
             }
         }
 
@@ -281,20 +312,21 @@ namespace OpenHood.Compat
             return new LiveEvents(assemblies.ToArray(), household, requests, minuteTicks, log);
         }
 
-        // Called between frames on the driver thread, once in a game minute.
+        // Called between frames on the driver thread. Most events are looked at
+        // once in a game minute.
         internal void Observe(long elapsed)
         {
             long now = elapsed / minuteTicks;
-            if (now == minute)
-                return;
+            bool next = now != minute;
             minute = now;
             foreach (var item in events)
             {
-                if (item.IsDue(now))
+                if (next && item.IsDue(now))
                 {
-                    Start(item);
+                    var started = item;
+                    Start(started, () => started.Run(minute));
                 }
-                else
+                else if (next || item.EachFrame)
                 {
                     item.Observe(now);
                 }
@@ -302,13 +334,13 @@ namespace OpenHood.Compat
         }
 
         // An event without its task is one failed event, not the end of the session.
-        private void Start(LiveEvent item)
+        private void Start(LiveEvent item, Action action)
         {
             try
             {
                 game.StartTask(typeof(LiveEvents).GetMethod("RunTask", BindingFlags.Static | BindingFlags.NonPublic));
                 current = this;
-                due.Enqueue(item);
+                due.Enqueue(action);
             }
             catch (Exception error)
             {
@@ -329,7 +361,7 @@ namespace OpenHood.Compat
         {
             var requests = current;
             if (requests != null && requests.due.Count != 0)
-                requests.due.Dequeue().Run(requests.minute);
+                requests.due.Dequeue()();
         }
     }
 }

@@ -533,6 +533,13 @@ namespace OpenHood.Compat
 
         internal static void RunInitialization(ulong id, Action callback)
         {
+            if (!TryRunInitialization(id, callback))
+                throw new InvalidOperationException("PostLoad did not complete on its initialization permit.");
+        }
+
+        /// Runs a callback on one permit. A callback that suspends is ended, and the answer is false.
+        internal static bool TryRunInitialization(ulong id, Action callback)
+        {
             lock (scripts)
                 loadingReset = 0;
             var worker = new System.Threading.Tasks.Task(() => Run(id, callback));
@@ -556,8 +563,7 @@ namespace OpenHood.Compat
             if (!worker.Wait(timeout))
                 throw new TimeoutException("The PostLoad worker did not finish after its permit ended.");
             CheckFailures();
-            if (suspended != 0)
-                throw new InvalidOperationException("PostLoad did not complete on its initialization permit.");
+            return suspended == 0;
         }
 
         internal static Thread RestoreBeforeFirstPermit(ulong id, object proxy, Func<bool> restore)

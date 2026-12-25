@@ -284,6 +284,10 @@ struct CatalogOverrides<'a> {
     outfit: Option<Tgi>,
     /// The key of the Model component. A null key leaves it without a model.
     model: Option<Tgi>,
+    /// The handle of a finished model, which replaces the key.
+    ready_model: Option<u32>,
+    /// The table of the Slot component. A null key leaves it without one.
+    slots: Option<Option<Tgi>>,
 }
 
 // Component lookups use the same folded FNV-1 ID as catalog properties.
@@ -307,7 +311,11 @@ impl<'a> CatalogOverrides<'a> {
         const RIG_KEY: u32 = 0x8415_534a;
         const SIM_OUTFIT_KEY: u32 = 0xd290_37b8;
         const MODEL_KEY: u32 = 0xa6e5_f629;
+        const MODEL_POINTER: u32 = 0x95ca_0562;
+        const CAN_HAVE_FUR: u32 = 0xc9b2_ec36;
+        const SLOT_KEY: u32 = 0x9e2a_3b0e;
         let mut args = Self::default();
+        let mut fur = false;
         for parameter in object_overrides::parse(bytes)? {
             match (override_id(parameter.key), parameter.value) {
                 (SCRIPT_CLASS, Value::String(class)) if args.script_class.is_none() => {
@@ -326,12 +334,30 @@ impl<'a> CatalogOverrides<'a> {
                 (MODEL_KEY, Value::Resource(key)) if args.model.is_none() => {
                     args.model = Some(key);
                 }
+                (MODEL_POINTER, Value::Integer(handle)) if args.ready_model.is_none() => {
+                    args.ready_model = Some(handle);
+                }
+                (CAN_HAVE_FUR, Value::Integer(_)) if !fur => fur = true,
+                (SLOT_KEY, Value::Resource(key)) if args.slots.is_none() => {
+                    let table = Some(key).filter(|key| key.instance != 0);
+                    ensure!(
+                        table.map_or(true, |key| key.type_id == oh_formats::lot::RSLT_TYPE),
+                        "invalid slot table {key}"
+                    );
+                    args.slots = Some(table);
+                }
                 _ => anyhow::bail!(
                     "unsupported or duplicate catalog override {}",
                     parameter.key
                 ),
             }
         }
+        // The property chooses the scene node that loads a model by its key.
+        // A finished model brings its fur, so nothing is left to choose.
+        ensure!(
+            !fur || args.ready_model.is_some_and(|handle| handle != 0),
+            "unsupported catalog override canHaveFur without a finished model"
+        );
         Ok(args)
     }
 
@@ -491,11 +517,34 @@ fn create_from_objk(
         // and the Lighting properties there are not read.
         model.lighting = None;
     }
+    // Transform implies Slot, and so does the property itself.
+    if let Some(table) = overrides.slots {
+        model.slots = Some(table);
+    }
     let mut drawn = model.visual;
-    if let Some(key) = overrides
-        .model
-        .filter(|_| model.appearance.material.is_some())
-    {
+    // A finished model comes without a key: the component keeps its initial
+    // box, and the scene draws the model at once.
+    let ready = overrides
+        .ready_model
+        .filter(|&handle| handle != 0 && model.appearance.material.is_some())
+        .map(|handle| {
+            crate::sim_builder::model::lookup(handle)
+                .with_context(|| format!("no finished model {handle:08X}"))
+        })
+        .transpose()
+        .map_err(at("model"))?;
+    let model_key = if ready.is_some() {
+        Some(Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        })
+    } else {
+        overrides
+            .model
+            .filter(|_| model.appearance.material.is_some())
+    };
+    if let Some(key) = model_key {
         drawn = Some(key).filter(|key| key.instance != 0);
         override_model(&mut model.appearance, drawn).map_err(at("components"))?;
     }
@@ -527,6 +576,9 @@ fn create_from_objk(
         components = reader::CatalogAnimation::default();
     }
     let object = reader::stage_import(key, model, components, reserved).map_err(at("stage"))?;
+    if let Some(ready) = ready {
+        reader::give_model(object, ready);
+    }
     let staged = match &script {
         Some(script) => reader::stage_script(object, script.clone()),
         None => reader::stage_without_script(object),
@@ -548,7 +600,7 @@ fn create_from_objk(
     let materials = match drawn {
         Some(key) => catalog_materials(key).ok(),
         // No model has no variants, which is not the same as unread ones.
-        None => overrides.model.map(|_| CatalogMaterials {
+        None => model_key.map(|_| CatalogMaterials {
             materials: Default::default(),
             geometry: Default::default(),
             base_geometry: Default::default(),
@@ -1479,11 +1531,82 @@ pub(crate) mod tests {
             group: 0,
             instance: 0,
         };
-        for name in ["modelPtr", "canHaveFur", "slotKey"] {
+        for name in ["modelPtr", "canHaveFur", "footprintKey"] {
             let failure = create_object(PROP, &creation_data(&[(name, key)])).unwrap_err();
             assert_eq!(failure.stage, "overrides");
             assert!(failure.error.to_string().contains(name));
         }
+        // Fur without a finished model would choose how its key is loaded.
+        for model in [&[][..], &[("modelPtr", 0)]] {
+            let mut numbers = vec![("canHaveFur", 1)];
+            numbers.extend(model);
+            let failure = create_object(PROP, &numbers_data(&numbers)).unwrap_err();
+            assert_eq!(failure.stage, "overrides");
+        }
+    }
+
+    fn numbers_data(numbers: &[(&str, u32)]) -> Vec<u8> {
+        let mut bytes = (numbers.len() as u32).to_le_bytes().to_vec();
+        for (name, value) in numbers {
+            bytes.extend([2, name.len() as u8]);
+            bytes.extend(name.as_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Creation data of the Sim that Create a Sim shows.
+    pub(crate) fn preview_data(model: u32, slots: Tgi) -> Vec<u8> {
+        let mut data = numbers_data(&[
+            ("modelPtr", model),
+            ("enableSimPoseProcessing", 1),
+            ("animationRunsInRealtime", 1),
+            ("canHaveFur", 1),
+        ]);
+        entry(&mut data, b"slotKey", slots);
+        data[..4].copy_from_slice(&5_u32.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn the_slot_table_of_the_creation_data_replaces_the_one_of_the_model() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = mount()?;
+        let table = Tgi {
+            type_id: oh_formats::lot::RSLT_TYPE,
+            group: 0,
+            instance: 0x77,
+        };
+        let catalog = Tgi {
+            instance: 0x88,
+            ..table
+        };
+        let data = objk_naming(&[TRANSFORM_COMPONENT, 0x2954_E734], "slotKey", catalog);
+        let null = Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        };
+        for (given, expected) in [
+            (None, Some(catalog)),
+            (Some(table), Some(table)),
+            (Some(null), None),
+        ] {
+            let given = given.map(|key| creation_data(&[("slotKey", key)]));
+            let object = create_entry(&data, given.as_deref().unwrap_or_default())?;
+            assert_eq!(
+                reader::slot_table(object.context("no object")?),
+                Some(expected)
+            );
+        }
+        let wrong = Tgi {
+            type_id: types::RIG,
+            ..table
+        };
+        assert!(create_entry(&data, &creation_data(&[("slotKey", wrong)])).is_err());
+        Ok(())
     }
 
     #[test]

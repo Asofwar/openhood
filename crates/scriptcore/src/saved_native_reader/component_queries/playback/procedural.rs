@@ -55,7 +55,7 @@ pub(crate) fn play(id: u64, priority: u32, key: [u8; 16], start: [u8; 12], end: 
         let Some(t) = c.animation_mut() else {
             return Some(());
         };
-        let mut actor = Actor::load(key, 1., false, true).ok()?;
+        let mut actor = Actor::load(key, 1., true).ok()?;
         let root = route_animation::displacement(key)?;
         let (motion, speed) = Motion::plan(
             crate::native::read_vector3(start),

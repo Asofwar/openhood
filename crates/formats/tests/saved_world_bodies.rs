@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
-    lot::{self, animation::AnimationState},
+    lot::{
+        self,
+        animation::{AnimationState, TrackMotion},
+    },
     save_native::{
         self,
         route::{self, ROUTE_GOAL_TYPE, ROUTE_TYPE},
@@ -30,6 +33,29 @@ fn reads_every_placement_and_native_body_of_a_save() -> Result<(), Box<dyn std::
     }
     assert!(failures.is_empty(), "{} {failures:#?}", failures.len());
     Ok(())
+}
+
+/// Whether every moving clip is found by its number, and setting its own time
+/// again changes nothing.
+fn plays_on(state: &AnimationState) -> bool {
+    let tracks = state.tracks.iter().flatten();
+    state.motions().iter().all(|saved| {
+        let TrackMotion::Clips { current, next } = &saved.motion else {
+            return true;
+        };
+        let track = tracks.clone().find(|t| t.priority == saved.priority);
+        let root = track.and_then(|track| track.root.as_ref());
+        current.iter().chain(next).all(|clip| {
+            let link = root.and_then(|root| root.link(clip.serial, clip.clip));
+            link.is_some_and(|link| {
+                let mut same = link.clone();
+                if let Some(controller) = &mut same.controller {
+                    controller.set_playback(clip.playback, false);
+                }
+                same == *link
+            })
+        })
+    })
 }
 
 fn read_save(
@@ -73,7 +99,7 @@ fn read_save(
                     state.visit(&mut |controller| {
                         *controllers.entry(controller.type_id()).or_default() += 1;
                     });
-                    if state.to_bytes() != part {
+                    if state.to_bytes() != part || !plays_on(&state) {
                         failures.push(format!("animation of {object:016X} differs"));
                     }
                 }
