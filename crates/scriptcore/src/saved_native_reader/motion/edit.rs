@@ -138,6 +138,9 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     if let Some(at) = location {
         world.set_placement(guid, group, at)?
     }
+    if !matches!(edit, Edit::Height(_) | Edit::Level(_)) {
+        reader.list_again(guid);
+    }
     if changed {
         let position = reader.world.world_pose(guid)?.position;
         if moved && location.is_some() {

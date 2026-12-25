@@ -1199,6 +1199,7 @@ pub(super) fn set_position(
     } else {
         reader.world.set_saved_position(guid, requested)?;
     }
+    reader.list_again(guid);
     if moved {
         reindex_moved(reader, before);
     }

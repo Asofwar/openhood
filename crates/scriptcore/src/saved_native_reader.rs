@@ -391,6 +391,13 @@ pub(crate) struct Reader {
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
+    /// When an object last entered the tile lists of its lot, for those that
+    /// did after the save was read.
+    #[cfg(native_stubs)]
+    listed: HashMap<u64, u64>,
+    /// How often [`Self::list_again`] ran.
+    #[cfg(native_stubs)]
+    listings: u64,
     /// Each loaded world starts in Live independently of tool and view changes.
     #[cfg(native_stubs)]
     play_mode: crate::user_tools::PlayMode,
@@ -641,6 +648,17 @@ pub(crate) mod terrain;
 pub(crate) mod wall_placement;
 #[cfg(native_stubs)]
 pub(crate) mod world_weather;
+
+#[cfg(native_stubs)]
+impl Reader {
+    /// The object left the tile lists of its lot and entered them again at
+    /// their end. Joining a lot does that, and so does every call that sets
+    /// the position or the rotation, even to the same one.
+    fn list_again(&mut self, guid: u64) {
+        self.listings += 1;
+        self.listed.insert(guid, self.listings);
+    }
+}
 
 /// Resolved position, with lot zero for a known point outside all lots.
 #[derive(Debug, PartialEq)]
@@ -993,6 +1011,10 @@ impl SavedNativeReader {
             absent_props: BTreeSet::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
+            #[cfg(native_stubs)]
+            listed: HashMap::new(),
+            #[cfg(native_stubs)]
+            listings: 0,
             #[cfg(native_stubs)]
             play_mode: crate::user_tools::PlayMode::default(),
             #[cfg(native_stubs)]
@@ -3242,6 +3264,7 @@ fn register_created_object(
     dynamic.manager = Some(manager);
     reader.manager_adds += 1;
     dynamic.manager_order = reader.manager_adds;
+    reader.list_again(guid);
     index_managed_body(reader, handle, guid);
     Some(())
 }
