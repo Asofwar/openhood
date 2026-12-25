@@ -152,6 +152,7 @@ namespace OpenHood.Compat
         private LiveWeather weather;
         private LiveDeath death;
         private LiveSave save;
+        private LiveEvents events;
         private LiveSims sims;
         private LiveCamera camera;
         private long nextProgress;
@@ -299,6 +300,16 @@ namespace OpenHood.Compat
                 workload.window.TargetTicks / 3000, log);
         }
 
+        // Minutes count from the start of the prepared window.
+        internal static void RequestEvents(string requests, Action<string> log)
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.changeSpeed == null)
+                throw new InvalidOperationException("Requesting events requires a live interactive window.");
+            workload.events = LiveEvents.Create(workload.gameplay, workload.savedHousehold, requests,
+                workload.window.TargetTicks / 3000, log);
+        }
+
         internal static void RequestFollow(Assembly simInterface, ulong id, string name)
         {
             var workload = installed;
@@ -367,6 +378,8 @@ namespace OpenHood.Compat
                 workload.death.Observe(elapsed);
             if (workload.save != null)
                 workload.save.Observe(elapsed);
+            if (workload.events != null)
+                workload.events.Observe(elapsed);
             if (workload.sims != null)
                 workload.sims.Observe(elapsed, workload.window.CurrentTicks);
             if (workload.camera != null)
@@ -420,6 +433,8 @@ namespace OpenHood.Compat
                 workload.death.Stop();
             if (workload != null && workload.save != null)
                 workload.save.Stop();
+            if (workload != null && workload.events != null)
+                workload.events.Stop();
             if (workload != null && workload.camera != null)
                 workload.camera.Stop();
             ManagedTaskBridge.KeepPlaying(false);

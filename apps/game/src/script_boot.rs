@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 use crate::saved_scene::{
-    requested_death, requested_follow, requested_save, requested_speed, requested_weather,
-    LiveDeath, LiveFollow, LiveWeather, SavedSceneBinding, WindowDriver,
+    requested_death, requested_events, requested_follow, requested_save, requested_speed,
+    requested_weather, LiveDeath, LiveFollow, LiveWeather, SavedSceneBinding, WindowDriver,
 };
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
@@ -171,12 +171,16 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
             requested_follow(requested.as_deref(), saved_profile.is_some())?;
         let requested = std::env::var_os("OPENHOOD_LIVE_SAVE");
         let (save, save_warning) = requested_save(requested.as_deref(), saved_profile.is_some())?;
+        let requested = std::env::var_os("OPENHOOD_LIVE_EVENT");
+        let (events, events_warning) =
+            requested_events(requested.as_deref(), saved_profile.is_some())?;
         for warning in [
             warning,
             death_warning,
             weather_warning,
             follow_warning,
             save_warning,
+            events_warning,
         ]
         .into_iter()
         .flatten()
@@ -193,7 +197,7 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
                 None if live => Player::Window(keep_speed),
                 None => Player::Measurement,
             },
-            (weather, death, follow, save),
+            (weather, death, follow, save, events),
             saved_profile.as_deref(),
             profile_path.as_deref(),
         )?;
@@ -242,11 +246,12 @@ fn run_saved_session(
     library: &Path,
     scene: &SavedSceneBinding,
     player: Player,
-    (weather, death, follow, save): (
+    (weather, death, follow, save, events): (
         Option<LiveWeather>,
         Option<LiveDeath>,
         Option<LiveFollow>,
         Option<i32>,
+        Option<String>,
     ),
     output: Option<&Path>,
     mono: Option<&Path>,
@@ -294,6 +299,11 @@ fn run_saved_session(
     if let Some(minutes) = save {
         host.invoke_static(BOOT_TRACE, "RequestLiveSave", &[ManagedValue::I32(minutes)])
             .context("request a save in the live session")?;
+    }
+    if let Some(events) = events {
+        let events = ManagedValue::Bytes(events.into_bytes());
+        host.invoke_static(BOOT_TRACE, "RequestLiveEvents", &[events])
+            .context("request events in the live session")?;
     }
     let window = if let Player::Window(keep_speed) = player {
         let mut window = scene.live_window()?;

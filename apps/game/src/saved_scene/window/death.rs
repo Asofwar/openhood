@@ -74,6 +74,10 @@ pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<
         let name = super::save::VARIABLE;
         found.push(format!("{name}={}", save.to_string_lossy()));
     }
+    let events = value(super::event::VARIABLE);
+    if let Ok((Some(events), _)) = super::event::requested(Some(&events), false) {
+        found.push(format!("{}={events}", super::event::VARIABLE));
+    }
     found
 }
 
@@ -139,30 +143,32 @@ mod tests {
 
     #[test]
     fn the_records_name_only_requests_that_take_effect() {
-        let named = |death: &str, weather: &str, follow: &str, save: &str| {
+        let named = |death: &str, weather: &str, follow: &str, save: &str, events: &str| {
             interventions(|name| {
                 Some(match name {
                     VARIABLE => death.into(),
                     super::super::weather::VARIABLE => weather.into(),
                     super::super::save::VARIABLE => save.into(),
+                    super::super::event::VARIABLE => events.into(),
                     _ => follow.into(),
                 })
             })
         };
         assert_eq!(
-            named("kill:5", "storm", "1", "60"),
+            named("kill:5", "storm", "1", "60", "burglar@5,ghost"),
             [
                 "OPENHOOD_LIVE_METEOR=kill:5",
                 "OPENHOOD_LIVE_WEATHER=storm",
                 "OPENHOOD_LIVE_FOLLOW=1",
-                "OPENHOOD_LIVE_SAVE=60"
+                "OPENHOOD_LIVE_SAVE=60",
+                "OPENHOOD_LIVE_EVENT=burglar@5,ghost"
             ]
         );
         assert_eq!(
-            named("", "", "Ada Lane", ""),
+            named("", "", "Ada Lane", "", ""),
             ["OPENHOOD_LIVE_FOLLOW=<name>"]
         );
-        assert_eq!(named("0", "rain", "0", "0"), [""; 0]);
+        assert_eq!(named("0", "rain", "0", "0", "ghost@0"), [""; 0]);
         assert_eq!(interventions(|_| None), [""; 0]);
     }
 }

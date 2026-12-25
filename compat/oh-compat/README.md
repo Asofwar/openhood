@@ -42,6 +42,7 @@ $sources = @(
     'CameraFollowBridge.cs', 'PhotoBridge.cs', 'SacsEventBridge.cs', 'AnimationPlaybackBridge.cs', 'CasModelBridge.cs',
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'TaskControlBridge.cs', 'OriginalScriptImports.cs', 'TaskFrameCapture.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
     'SavedProfileFrameDriver.cs', 'LiveWeather.cs', 'LiveDeath.cs', 'LiveSave.cs', 'LiveSims.cs', 'LiveCamera.cs',
+    'LiveEvents.cs', 'LiveEventGame.cs', 'LiveEventSteps.cs', 'LiveEventTable.cs',
     'RouteLockBridge.cs', 'RouteQueryBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'ScriptFailures.cs', 'ScriptRestarts.cs', 'LiveState.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
@@ -59,7 +60,7 @@ rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -platform:x86 -target:
 if ($LASTEXITCODE -ne 0) { throw 'oh-vp6 build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveSave.Tests.cs', 'LiveCamera.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveSave.Tests.cs', 'LiveCamera.Tests.cs', 'LiveEvents.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }
@@ -84,6 +85,10 @@ rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim"
 rtk proxy $mono $test $assemblies
 if ($LASTEXITCODE -ne 0) { throw 'the death trace does not match the installed assemblies' }
 ```
+
+`LiveEvents.Tests.cs` с тем же аргументом ищет все члены, типы и значения перечислений, которые нужны
+событиям `OPENHOOD_LIVE_EVENT`. Запускайте его после каждой правки `LiveEventTable.cs`: опечатка в имени
+члена иначе видна только в игре, строкой `EVENT_FAILED`.
 
 Результаты сборки лежат в `$shimOut`. В репозиторий входят только исходники и синтетические тесты.
 
