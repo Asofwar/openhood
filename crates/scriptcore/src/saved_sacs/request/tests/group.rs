@@ -300,7 +300,7 @@ fn a_save_keeps_the_wait_for_the_others() {
     let saved = driver.persisted(|_| None).unwrap();
     assert_eq!(saved.actors[0].control, CONTROL_GROUP);
     let mut restored = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
-    restored.resume_restored();
+    restored.resume_restored(&mut |_| None);
     settle(&mut restored, &mut out);
     assert_eq!(standing(&restored), [2, 1]);
     ask(&mut restored, 23, LAST, &mut out);

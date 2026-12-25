@@ -398,6 +398,22 @@ impl Playback {
         self.watched || self.waits_for_bridge() && !self.tracks.is_empty()
     }
 
+    /// Whether a clip still plays whose end the actor hears.
+    fn hears_live_clip(&self) -> bool {
+        self.tracks.iter().any(|(key, clip)| {
+            clip.strong_count() != 0
+                && (!self.loose.contains(key) || self.holders.contains_key(key))
+        })
+    }
+
+    /// Whether the end of the clips lets the request go on without its bridge,
+    /// once none of them plays.
+    fn end_frees(&self) -> bool {
+        // A restored actor has no clip of this session; it counts as ended.
+        let ended = self.tracks.is_empty() || self.holders.values().any(ClipEnd::reached);
+        ended && self.destination.is_some_and(|r| r.flags & NORMAL != 0)
+    }
+
     fn from_saved(actor: &oh_formats::save_native::sacs::Actor) -> Self {
         let [current, last_played, loop_state, target, returning, pending] = actor.states;
         // The answer to a bridge, and a clip that replaces the wait, change
@@ -1518,24 +1534,23 @@ impl SavedDriver {
         if !p.watches() {
             return;
         }
-        // A restored actor has no clip of this session; it counts as ended.
-        let restored = p.tracks.is_empty();
+        let freed = p.end_frees();
+        let plays = p.hears_live_clip();
         p.forget_ended_tracks();
-        if p.has_held_track() || p.holders.keys().any(|key| p.tracks.contains_key(key)) {
+        if plays {
             return;
         }
         if std::mem::take(&mut p.watched) {
             let graph = Arc::clone(&self.graph);
             self.report_clip(actor, p.current, &graph, out);
         }
-        let ended = restored || p.holders.values().any(ClipEnd::reached);
         p.holders.clear();
         if let Some(request) = p
             .destination
             .as_mut()
             .filter(|r| r.flags & WAIT_BRIDGE != 0)
         {
-            if ended && request.flags & NORMAL != 0 {
+            if freed {
                 request.flags &= !WAIT_BRIDGE;
                 p.dirty = true;
             } else if p.tracks.is_empty() {
@@ -1782,9 +1797,9 @@ impl SavedDriver {
                         self.trace_missing_animation(state, reference, actor, object, clip, key);
                         // A prop this pass creates is bound only after it.
                         let names = self.event_names(|role| {
-                            self.bindings.contains_key(&role)
-                                || self.owned_props.contains(&role)
-                                || props.live_binding(self, role).is_some()
+                            let known = self.bindings.contains_key(&role)
+                                || self.owned_props.contains(&role);
+                            props.live_binding(self, role).or(known.then_some(0))
                         });
                         TrackChange::Play {
                             object,

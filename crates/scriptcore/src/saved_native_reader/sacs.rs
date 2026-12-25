@@ -2,7 +2,7 @@
 //! delegates only after releasing it, including for synchronous notifications.
 
 #[cfg(native_stubs)]
-use super::component_queries::{SavedComponents, RUNS_IN_REALTIME};
+use super::component_queries::{playback::find_clip, SavedComponents, RUNS_IN_REALTIME};
 use super::{live_driver, record_unimplemented, Reader, READERS, SACS_ENTER_STATE};
 use crate::route_search::scoring::NativeRandom;
 #[cfg(native_stubs)]
@@ -711,13 +711,15 @@ pub(crate) fn resume_saved_sacs() {
     }
     // Saved drivers were in the list before any call of a script.
     let queued = std::mem::take(&mut reader.pending_sacs_entries);
+    super::component_queries::playback::resume(reader);
     let mut resumed = std::collections::BTreeSet::new();
     for ordinal in 0..reader.saved_payload_count {
         let Some(Some(super::SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal)
         else {
             continue;
         };
-        driver.resume_restored();
+        let components = &mut reader.components;
+        driver.resume_restored(&mut |clip| find_clip(components, ordinal, clip));
         let moves = driver.needs_update();
         // One that only waits needs a handle too, or it would miss the answer.
         if !moves && driver.is_idle() {

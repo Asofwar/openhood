@@ -1,8 +1,9 @@
 //! Transform channels are sampled against the world's time of day. They
 //! occupy an animation track even when the rig has no matching joint.
-use super::{playback, with_components, SavedComponents, READERS};
+use super::{playback, with_components, AnimationTracks, SavedComponents, READERS};
 use crate::{clock_frame::PositionV1, sim_frame::JointTranslationV1};
 use oh_dbpf::Tgi;
+use oh_formats::lot::animation::BoneMove;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) const PRIORITY: u32 = 15_000;
@@ -75,6 +76,69 @@ impl Controller {
     }
 }
 
+impl From<&BoneMove> for Transition {
+    fn from(saved: &BoneMove) -> Self {
+        Self {
+            from: saved.from,
+            to: saved.to,
+            current: saved.current,
+            duration: saved.duration,
+            elapsed: saved.elapsed,
+            last: saved.last,
+        }
+    }
+}
+
+impl Controller {
+    /// The controller on the rig of its object.
+    fn on_rig(key: Tgi, bytes: &[u8]) -> Option<Self> {
+        let rig = oh_formats::rig::parse(bytes).ok()?;
+        Some(Self {
+            rig: Some(key),
+            bones: rig.bones.iter().map(|bone| bone.hash).collect(),
+            channels: BTreeMap::new(),
+        })
+    }
+
+    /// The moves of all bones the way a save keeps them.
+    pub(super) fn moves(&self) -> Vec<BoneMove> {
+        let channels = self.channels.iter();
+        channels
+            .map(|(&index, v)| BoneMove {
+                bone: self.bones[index],
+                from: v.from,
+                to: v.to,
+                current: v.current,
+                duration: v.duration,
+                elapsed: v.elapsed,
+                last: v.last,
+            })
+            .collect()
+    }
+}
+
+impl AnimationTracks {
+    /// Takes up the saved moves. Without the rig the track stands.
+    pub(super) fn resume_transform(&mut self, rig: Option<Tgi>) {
+        let Some(saved) = self.playback.saved_transform(PRIORITY) else {
+            return;
+        };
+        let controller = rig.and_then(|key| {
+            let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
+            Controller::on_rig(key, &bytes)
+        });
+        let Some(mut controller) = controller else {
+            return;
+        };
+        for saved in &saved {
+            if let Some(index) = controller.bones.iter().position(|&b| b == saved.bone) {
+                controller.channels.insert(index, saved.into());
+            }
+        }
+        self.transform = Some(Box::new(controller));
+    }
+}
+
 impl SavedComponents {
     fn controller(&self) -> Option<&Controller> {
         let tracks = self.animation.as_ref()?;
@@ -121,9 +185,8 @@ pub(crate) fn create(id: u64) {
     };
     let mut controller = Controller::default();
     if let Ok(Some((key, bytes))) = source.rig_bytes(crate::object_factory::saved_or_catalog) {
-        if let Ok(rig) = oh_formats::rig::parse(&bytes) {
-            controller.rig = Some(key);
-            controller.bones = rig.bones.iter().map(|b| b.hash).collect();
+        if let Some(ready) = Controller::on_rig(key, &bytes) {
+            controller = ready;
         }
     }
     {
@@ -191,6 +254,17 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<PositionV1>> {
         }
     }
     Some(out)
+}
+
+/// A controller on its way to `target` with one bone.
+#[cfg(all(test, native_stubs))]
+pub(super) fn moving(bone: u32, target: [f32; 3]) -> Controller {
+    let mut controller = Controller {
+        bones: vec![bone],
+        ..Controller::default()
+    };
+    controller.request(bone, target, 4., 0.);
+    controller
 }
 
 #[cfg(test)]

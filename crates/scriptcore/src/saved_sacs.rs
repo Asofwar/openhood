@@ -1,6 +1,7 @@
 //! Native state for persisted and newly acquired SACS drivers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
@@ -8,7 +9,7 @@ use oh_dbpf::Tgi;
 use oh_formats::save_native::sacs::{Driver, GraphDefinitions};
 
 use crate::saved_event_queues::{Event, SavedEventQueue};
-use event_names::EventNames;
+pub(crate) use event_names::EventNames;
 
 mod clip_names;
 mod event_names;
@@ -17,6 +18,8 @@ pub(crate) mod repair;
 mod request;
 #[cfg(native_stubs)]
 pub(super) use props::{PropOutcome, Scene};
+#[cfg(native_stubs)]
+pub(super) use request::closing::RestoredClip;
 #[cfg(native_stubs)]
 pub(super) use request::Place;
 #[cfg(any(native_stubs, test))]
@@ -79,6 +82,80 @@ pub(crate) struct ActiveClip {
     /// its track takes another clip or stops.
     pub holds_pose: bool,
     pub names: EventNames,
+    pub(crate) roles: std::sync::OnceLock<BTreeMap<u32, u32>>,
+    pub(crate) serial: std::sync::OnceLock<u32>,
+    /// Set when the clip leaves the queue of its track.
+    pub(crate) begun: std::sync::OnceLock<()>,
+}
+
+/// Numbers of the animation controllers. The game counts them from one, and a
+/// save names a clip by its number.
+static LAST_SERIAL: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn next_serial() -> u32 {
+    LAST_SERIAL
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1)
+        .max(1)
+}
+
+/// Keeps the numbers of new controllers above one that a save brought.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn reserve_serial(saved: u32) {
+    LAST_SERIAL.fetch_max(saved, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+impl ActiveClip {
+    /// The ticket of a clip that a save caught.
+    pub fn restored(serial: u32, mask: Option<Tgi>, mirrored: bool, holds_pose: bool) -> Self {
+        reserve_serial(serial);
+        Self {
+            mirrored,
+            mask,
+            holds_pose,
+            serial: serial.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The same clip for the driver that waits for it.
+    pub fn adopted(&self, names: EventNames) -> Self {
+        Self {
+            names,
+            begun: self.begun.clone(),
+            ..Self::restored(self.serial(), self.mask, self.mirrored, self.holds_pose)
+        }
+    }
+
+    pub fn begin(&self) {
+        self.begun.get_or_init(|| ());
+    }
+
+    pub fn started(&self) -> bool {
+        self.begun.get().is_some()
+    }
+
+    /// The number of the clip in a save.
+    pub fn serial(&self) -> u32 {
+        *self.serial.get_or_init(next_serial)
+    }
+
+    /// The roles by the names the clip uses, see [`EventNames::roles`].
+    pub fn roles(&self, clip: Tgi, source: impl FnOnce() -> Option<u32>) -> &BTreeMap<u32, u32> {
+        self.roles.get_or_init(|| self.names.roles(clip, source))
+    }
+
+    /// Names and roles the way a save lists them for a clip that has started.
+    pub fn links(&self) -> Vec<(u32, u32)> {
+        let roles = self.names.objects().keys().map(|&role| (role, role));
+        let names = self.roles.get().into_iter().flatten();
+        names
+            .map(|(&name, &role)| (name, role))
+            .filter(|(name, role)| name != role)
+            .chain(roles)
+            .collect()
+    }
 }
 
 /// Set once a clip has played to its end. It outlives the clip and tells an
@@ -88,11 +165,11 @@ pub(crate) struct ClipEnd(Arc<std::sync::atomic::AtomicBool>);
 
 impl ClipEnd {
     pub fn mark(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.store(true, Ordering::Relaxed);
     }
 
     pub fn reached(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed)
     }
 }
 

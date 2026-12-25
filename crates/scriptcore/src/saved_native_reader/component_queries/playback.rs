@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use oh_formats::audio_layers::name_hash;
 use oh_formats::clip::{Event, EventKind};
+use oh_formats::lot::animation::TrackMotion;
 use oh_world::native_objects::{slot_rotation, NativeTransform};
 
 use crate::saved_sacs::{
@@ -20,6 +21,10 @@ use super::{
 
 pub(crate) mod procedural;
 pub(crate) mod random;
+mod restore;
+pub(in crate::saved_native_reader) mod save;
+
+pub(in crate::saved_native_reader) use restore::{find_clip, resume};
 
 type Register = extern "system" fn(*mut c_void) -> i32;
 type Finished = extern "system" fn(u64) -> i32;
@@ -94,7 +99,7 @@ pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32
         let Some(tracks) = components.animation_mut() else {
             return Ok(());
         };
-        let actor = Actor::load(key_from_bytes(key), speed, false, yielding)?;
+        let actor = Actor::load(key_from_bytes(key), speed, yielding)?;
         tracks.play(priority, actor);
         Ok::<_, anyhow::Error>(())
     });
@@ -188,6 +193,8 @@ struct PendingEvent {
     time: f32,
     /// A clip that stops early sends this event at once.
     survives_stop: bool,
+    /// Place in the table of the clip. A save names the last one sent by it.
+    index: i32,
     action: ClipAction,
 }
 
@@ -281,14 +288,14 @@ impl PendingEvents {
             let source = oh_formats::clip::source_name(bytes).ok()?;
             Some(name_hash(source))
         };
-        let names = driver.map(|(_, clip)| clip.names.roles(key, source));
+        let names = driver.map(|(_, clip)| clip.roles(key, source));
         let named = |name| {
-            let role = names.as_ref().and_then(|names| names.get(&name));
+            let role = names.and_then(|names| names.get(&name));
             role.copied().unwrap_or(name)
         };
         let token = Arc::new(());
         let place = |name| {
-            let role = names.as_ref().and_then(|names| names.get(&name));
+            let role = names.and_then(|names| names.get(&name));
             let known = driver.is_some_and(|(listener, clip)| {
                 // A gait ends the effects of its clips itself.
                 listener == Listener::Gait || clip.names.is_assigned(name)
@@ -307,8 +314,9 @@ impl PendingEvents {
         let queue: VecDeque<_> = table
             .events
             .iter()
-            .filter(|event| !event.disabled())
-            .filter_map(|event| {
+            .zip(0..)
+            .filter(|(event, _)| !event.disabled())
+            .filter_map(|(event, index)| {
                 let action = match event.kind {
                     EventKind::Script => ClipAction::Script {
                         listener: driver?.0,
@@ -351,6 +359,7 @@ impl PendingEvents {
                 Some(PendingEvent {
                     time: event.time,
                     survives_stop: event.survives_stop(),
+                    index,
                     action,
                 })
             })
@@ -397,6 +406,7 @@ impl GaitEvents {
         let event = |&(id, time)| PendingEvent {
             time,
             survives_stop: true,
+            index: 0,
             action: ClipAction::Script {
                 listener: Listener::Gait,
                 id,
@@ -427,6 +437,43 @@ impl GaitEvents {
     }
 }
 
+/// Rounds of a clip. Only a clip from a save can have more than one: here a
+/// looping state starts its clip anew each time.
+#[derive(Clone, Debug, PartialEq)]
+struct Rounds {
+    /// Zero for no end.
+    asked: u32,
+    played: u32,
+    /// Seconds of the rounds already played.
+    before: f32,
+    /// The events of each further round.
+    events: Vec<PendingEvent>,
+}
+
+impl Default for Rounds {
+    fn default() -> Self {
+        Self {
+            asked: 1,
+            played: 0,
+            before: 0.,
+            events: Vec::new(),
+        }
+    }
+}
+
+impl Rounds {
+    fn on_last(&self) -> bool {
+        self.asked != 0 && self.played.saturating_add(1) >= self.asked
+    }
+
+    /// A clip without end that something waits for plays out its round.
+    fn end_here(&mut self) {
+        if self.asked == 0 {
+            self.asked = self.played.saturating_add(1);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Actor {
     key: Tgi,
@@ -434,16 +481,20 @@ struct Actor {
     duration: Option<f32>,
     speed: f32,
     seconds: f32,
-    looping: bool,
+    rounds: Rounds,
+    /// A script plays the clip itself, at a speed of its choice.
+    paced: bool,
     notify: bool,
     interruptible: bool,
+    /// The last event a save had sent, or -1.
+    sent: i32,
     procedural: Option<procedural::Motion>,
     events: Option<PendingEvents>,
 }
 
 impl Actor {
-    fn load(key: Tgi, speed: f32, looping: bool, notify: bool) -> anyhow::Result<Self> {
-        Self::load_for(None, key, speed, looping, notify)
+    fn load(key: Tgi, speed: f32, notify: bool) -> anyhow::Result<Self> {
+        Self::load_for(None, key, speed, notify)
     }
 
     /// Only a `driver` takes script events and knows roles. A clip a script
@@ -452,7 +503,6 @@ impl Actor {
         driver: Option<(Listener, &ActiveClip)>,
         key: Tgi,
         speed: f32,
-        looping: bool,
         notify: bool,
     ) -> anyhow::Result<Self> {
         let key = clip_key(key);
@@ -466,9 +516,11 @@ impl Actor {
             duration,
             speed,
             seconds: 0.,
-            looping,
+            rounds: Rounds::default(),
+            paced: driver.is_none(),
             notify,
             interruptible: true,
+            sent: -1,
             procedural: None,
             events,
         })
@@ -478,7 +530,7 @@ impl Actor {
     fn fire(&mut self, fired: &mut Vec<ClipAction>) {
         let ended = self
             .duration
-            .filter(|&end| !self.looping && self.seconds > end);
+            .filter(|&end| self.rounds.on_last() && self.seconds > end);
         if let Some(events) = &mut self.events {
             // The end also sends what lies up to a second behind it.
             events.reach(ended.map_or(self.seconds, |end| end + 1.), fired);
@@ -500,10 +552,32 @@ impl Actor {
 
     fn expired(&self) -> bool {
         let remaining = match self.duration {
-            Some(end) if !self.looping => end - self.seconds,
+            Some(end) if self.rounds.on_last() => end - self.seconds,
             _ => f32::MAX,
         };
         remaining * self.speed <= 0.
+    }
+
+    /// Goes on to the next round once this one is over. Returns false when
+    /// there is none.
+    fn next_round(&mut self, end: f32, fired: &mut Vec<ClipAction>) -> bool {
+        while self.seconds > end {
+            if self.rounds.on_last() {
+                return false;
+            }
+            if end <= 0. {
+                self.seconds = end;
+                break;
+            }
+            self.seconds -= end;
+            self.rounds.before += end;
+            self.rounds.played = self.rounds.played.saturating_add(1);
+            if let Some(events) = &mut self.events {
+                events.queue = self.rounds.events.iter().cloned().collect();
+            }
+            self.fire(fired);
+        }
+        true
     }
 
     fn finish(&mut self) -> usize {
@@ -529,6 +603,8 @@ struct Track {
     next_sacs: Option<Arc<ActiveClip>>,
     /// Of an ended clip whose effects stay with its held pose.
     held: Option<Arc<()>>,
+    /// The clip that has ended, for the next save.
+    ended: Option<Box<save::Ended>>,
 }
 
 impl Track {
@@ -554,9 +630,11 @@ impl Track {
         replace_sample(samples, occupied, priority, next.contributes());
         next.fire(fired);
         self.held = None;
+        self.ended = None;
         self.current = Some(next);
         self.sacs = self.next_sacs.take();
         if let Some(ticket) = &self.sacs {
+            ticket.begin();
             AnimationTracks::apply_ticket(samples, priority, ticket);
         }
     }
@@ -565,6 +643,9 @@ impl Track {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Playback {
     tracks: BTreeMap<u32, Track>,
+    /// Tracks whose record in the save is still theirs, with the motion that
+    /// has not been taken up yet.
+    saved: BTreeMap<u32, Option<TrackMotion>>,
     finished: usize,
     fired: Vec<ClipAction>,
     movement: [f32; 3],
@@ -583,6 +664,9 @@ impl Playback {
     }
 
     fn remove(&mut self, priority: u32) {
+        if let Some(Some(motion)) = self.saved.remove(&priority) {
+            self.finished += restore::sleepers(&motion);
+        }
         if let Some(track) = self.tracks.remove(&priority) {
             self.finished += track.cancellations();
             if let Some(actor) = track.current {
@@ -651,19 +735,6 @@ impl super::SavedComponents {
 }
 
 impl AnimationTracks {
-    /// Tracks as a save left them: they stand in their pose and no clip runs
-    /// on. A script may have gone to sleep until one of them ends, and only
-    /// that notice wakes it, so the end is owed on the next update or call.
-    pub(super) fn restored(occupied: BTreeSet<u32>, samples: Arc<[SimSampleV1]>) -> Self {
-        let mut tracks = Self {
-            occupied,
-            samples,
-            ..Self::default()
-        };
-        tracks.playback.finished = usize::from(!tracks.occupied.is_empty());
-        tracks
-    }
-
     pub(super) fn has_live_pose(&self) -> bool {
         self.transform.is_some()
             || self
@@ -734,10 +805,11 @@ impl AnimationTracks {
     }
 
     fn play(&mut self, priority: u32, actor: Actor) {
+        self.resume_clips();
         if actor.notify && (self.has(priority) || self.playback.tracks.contains_key(&priority)) {
             let track = self.playback.tracks.entry(priority).or_default();
             if let Some(current) = &mut track.current {
-                current.looping = false;
+                current.rounds.end_here();
             }
             track.next_sacs = None;
             if let Some(previous) = track.next.replace(actor) {
@@ -757,9 +829,10 @@ impl AnimationTracks {
         speed: f32,
         looping: bool,
     ) -> bool {
-        let Ok(actor) = Actor::load(key, speed, looping, false) else {
+        let Ok(mut actor) = Actor::load(key, speed, false) else {
             return false;
         };
+        actor.rounds.asked = u32::from(!looping);
         let resolved = actor.duration.is_some();
         self.play(priority, actor);
         resolved
@@ -806,6 +879,7 @@ impl AnimationTracks {
     }
 
     fn mark_interruptible(&mut self, priority: u32, enabled: bool) {
+        self.resume_clips();
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
             for node in track.current.iter_mut().chain(&mut track.next) {
                 node.interruptible = enabled;
@@ -814,8 +888,11 @@ impl AnimationTracks {
     }
 
     fn queue_sacs(&mut self, priority: u32, actor: Actor, flags: u32, ticket: Arc<ActiveClip>) {
+        self.resume_clips();
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
-            if flags & 1 != 0 && track.current.as_ref().is_some_and(|a| !a.interruptible) {
+            let busy = track.current.as_mut().filter(|clip| !clip.interruptible);
+            if let Some(current) = busy.filter(|_| flags & 1 != 0) {
+                current.rounds.end_here();
                 if let Some(previous) = track.next.replace(actor) {
                     self.playback.finished += usize::from(previous.notify);
                 }
@@ -827,6 +904,7 @@ impl AnimationTracks {
         self.replace(priority, Some(actor), key);
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
             Self::apply_ticket(&mut self.samples, priority, &ticket);
+            ticket.begin();
             track.sacs = Some(ticket);
         }
     }
@@ -854,13 +932,15 @@ impl AnimationTracks {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
         let driver = Some((listener, &*ticket));
-        let Ok(actor) = Actor::load_for(driver, key, speed, false, false) else {
+        let Ok(actor) = Actor::load_for(driver, key, speed, false) else {
             return Err("clip_unreadable");
         };
         let resolved = actor.duration.is_some();
         if actor.events.as_ref().is_some_and(PendingEvents::name_roles) {
             ticket.names_roles.get_or_init(|| ());
         }
+        // The numbers follow the order in which the clips were started.
+        ticket.serial();
         self.queue_sacs(priority, actor, flags, ticket);
         if resolved {
             Ok(())
@@ -872,6 +952,9 @@ impl AnimationTracks {
     pub(in crate::saved_native_reader) fn cancel_playback(&mut self) {
         self.transform = None;
         for priority in Vec::from_iter(self.playback.tracks.keys().copied()) {
+            self.playback.remove(priority);
+        }
+        for priority in Vec::from_iter(self.playback.saved.keys().copied()) {
             self.playback.remove(priority);
         }
         self.playback.movement = [0.; 3];
@@ -917,8 +1000,11 @@ impl AnimationTracks {
                     if let Some(ticket) = &track.sacs {
                         ticket.end.mark();
                     }
-                    track.sacs = None;
+                    let ticket = track.sacs.take();
                     if let Some(actor) = track.current.take() {
+                        if track.ended.is_none() {
+                            track.ended = Some(save::Ended::new(&actor, ticket.as_deref()));
+                        }
                         let events = actor.events.as_ref().filter(|events| events.outlasts);
                         track.held = events.map(|events| Arc::clone(&events.clip));
                         actor.stop(&mut self.playback.fired);
@@ -949,19 +1035,17 @@ impl AnimationTracks {
                 if let Some(ticket) = track
                     .sacs
                     .as_ref()
-                    .filter(|_| end - actor.seconds < CLIP_END)
+                    .filter(|_| actor.rounds.on_last() && end - actor.seconds < CLIP_END)
                 {
                     ticket.end.mark();
                 }
                 // Crossing the endpoint sends completion during this update.
                 // Landing on it exactly leaves completion for the next one.
-                if actor.seconds > end {
-                    if actor.looping {
-                        actor.seconds -= end;
-                    } else {
-                        self.playback.finished += actor.finish();
-                        track.sacs = None;
-                    }
+                if !actor.next_round(end, &mut self.playback.fired) {
+                    self.playback.finished += actor.finish();
+                    // Its driver stops waiting, but the save still needs it.
+                    let ticket = track.sacs.take();
+                    track.ended = Some(save::Ended::new(actor, ticket.as_deref()));
                 }
                 if let Some(sample) = Arc::make_mut(&mut self.samples)
                     .iter_mut()

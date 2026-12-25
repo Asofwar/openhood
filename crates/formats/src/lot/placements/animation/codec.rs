@@ -1,8 +1,8 @@
 //! Reading and writing of the controller records.
 
 use super::{
-    AnimationState, AnimationTrack, Clip, Controller, ControllerBody, Error, Link, Nested, Reader,
-    Tgi, TransformBones,
+    AnimationState, AnimationTrack, Clip, Controller, ControllerBody, Error, Link, LinkSettings,
+    Nested, Reader, Tgi, TransformBones,
 };
 use crate::lot::table;
 
@@ -52,9 +52,8 @@ impl<'a> AnimationState<'a> {
         })
     }
 
-    /// Encodes the component the way the game writes it. Saving a world does
-    /// not need this: it carries the bytes of the component over. Here it
-    /// proves that nothing in the record was read wrongly.
+    /// Encodes the component the way the game writes it. An untouched track
+    /// comes back byte for byte.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = self.rig.to_le_bytes().to_vec();
         out.push(u8::from(self.tracks.is_some()));
@@ -109,7 +108,12 @@ fn read_body<'a>(
     let link = |reader: &mut Reader<'a>| -> Result<Link<'a>, Error> {
         Ok(Link {
             controller: nested(reader)?,
-            settings: chunk(reader)?,
+            settings: LinkSettings {
+                partner: reader.word()?,
+                flags: reader.word()?,
+                blend_in: float(reader)?,
+                blend_out: float(reader)?,
+            },
         })
     };
     let version =
@@ -118,7 +122,7 @@ fn read_body<'a>(
         0x067c_5cab => {
             version(reader)?;
             ControllerBody::Sequence {
-                timing: chunk(reader)?,
+                timing: reader.array()?,
                 blend: float(reader)?,
                 links: [link(reader)?, link(reader)?],
                 queue: {
@@ -248,8 +252,8 @@ fn read_clip<'a>(reader: &mut Reader<'a>) -> Result<Clip<'a>, Error> {
         flags,
         clip,
         mask,
-        data,
-        playback,
+        data: data.into(),
+        playback: playback.into(),
     })
 }
 
@@ -269,14 +273,14 @@ fn read_random_clip<'a>(reader: &mut Reader<'a>) -> Result<ControllerBody<'a>, E
     Ok(ControllerBody::RandomClip { stopping, clips })
 }
 
-fn read_transform_bones<'a>(reader: &mut Reader<'a>) -> Result<TransformBones<'a>, Error> {
+fn read_transform_bones(reader: &mut Reader<'_>) -> Result<TransformBones, Error> {
     let version = read_version(reader, 2, "lot animation transform controller")?;
     if version == 1 {
         return Ok(TransformBones::Unsaved);
     }
     let count = bounded_count(reader, 52)?;
     let bones = (0..count)
-        .map(|_| Ok((reader.word()?, chunk(reader)?)))
+        .map(|_| Ok((reader.word()?, reader.array()?)))
         .collect::<Result<_, Error>>()?;
     Ok(TransformBones::Saved { version, bones })
 }
@@ -315,8 +319,8 @@ fn write_controller(controller: Option<&Controller<'_>>, out: &mut Vec<u8>) {
                 put(out, [key.type_id, key.group]);
                 out.extend(key.instance.to_le_bytes());
             }
-            out.extend(clip.data);
-            out.extend(clip.playback);
+            out.extend(&*clip.data);
+            out.extend(&*clip.playback);
         }
         ControllerBody::Time => put(out, [VERSION]),
         ControllerBody::Rotate(word) => put(out, [*word, VERSION]),
@@ -404,7 +408,9 @@ fn write_controller(controller: Option<&Controller<'_>>, out: &mut Vec<u8>) {
 
 fn write_link(link: &Link<'_>, out: &mut Vec<u8>) {
     write_controller(link.controller.as_deref(), out);
-    out.extend(link.settings);
+    let settings = link.settings;
+    put(out, [settings.partner, settings.flags]);
+    put_floats(out, &[settings.blend_in, settings.blend_out]);
 }
 
 fn put<const N: usize>(out: &mut Vec<u8>, words: [u32; N]) {
@@ -438,13 +444,6 @@ fn floats<const N: usize>(reader: &mut Reader<'_>) -> Result<[f32; N], Error> {
         *value = float(reader)?;
     }
     Ok(values)
-}
-
-fn chunk<'a, const N: usize>(reader: &mut Reader<'a>) -> Result<&'a [u8; N], Error> {
-    reader
-        .take(N)?
-        .first_chunk()
-        .ok_or(Error::Truncated("lot animation controller"))
 }
 
 fn read_version(reader: &mut Reader<'_>, maximum: u32, kind: &'static str) -> Result<u32, Error> {

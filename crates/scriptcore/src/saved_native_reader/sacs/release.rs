@@ -6,6 +6,8 @@
 //! that: the exit still plays, and a driver bridged to it still gets its
 //! answer.
 
+#[cfg(native_stubs)]
+use super::super::component_queries::playback::find_clip;
 use super::super::SavedPayload;
 use super::{driver, schedule, Reader};
 #[cfg(native_stubs)]
@@ -58,6 +60,17 @@ pub(super) fn saved_driver_handle(
     Some(handle)
 }
 
+/// Sets one driver of the save in motion together with its clips.
+fn resume(reader: &mut Reader, ordinal: usize) {
+    let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal) else {
+        return;
+    };
+    #[cfg(native_stubs)]
+    driver.resume_restored(&mut |clip| find_clip(&mut reader.components, ordinal, clip));
+    #[cfg(not(native_stubs))]
+    driver.resume_restored(&mut |_| None);
+}
+
 pub(in crate::saved_native_reader) fn close(reader: &mut Reader, handle: u32) {
     if reader.closed_drivers.contains(&handle) || driver(reader, handle).is_none() {
         return;
@@ -73,8 +86,10 @@ pub(in crate::saved_native_reader) fn close(reader: &mut Reader, handle: u32) {
         return;
     }
     if hosted(reader, handle) {
+        if let Some(&ordinal) = reader.object_handles.get(&handle) {
+            resume(reader, ordinal);
+        }
         if let Some(driver) = driver(reader, handle) {
-            driver.resume_restored();
             if driver.is_idle() {
                 driver.settle();
             }
@@ -144,10 +159,10 @@ fn lists_restored(reader: &mut Reader, ordinal: usize) -> bool {
         .object_handles
         .iter()
         .any(|(handle, &slot)| slot == ordinal && !reader.closed_drivers.contains(handle));
+    resume(reader, ordinal);
     let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal) else {
         return false;
     };
-    driver.resume_restored();
     open || !driver.is_idle()
 }
 

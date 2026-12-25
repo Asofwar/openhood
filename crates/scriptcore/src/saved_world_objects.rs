@@ -110,6 +110,12 @@ pub(crate) struct SavedWorldObject {
     pub(crate) animation_tracks: Vec<u32>,
     #[cfg(native_stubs)]
     pub(crate) animation_samples: Vec<lot::AnimationSample>,
+    /// Tracks that play on from the saved instant.
+    #[cfg(native_stubs)]
+    pub(crate) animation_motions: Vec<lot::animation::SavedMotion>,
+    /// The highest number of a saved controller, whether it plays on or not.
+    #[cfg(native_stubs)]
+    pub(crate) animation_serial: u32,
     /// Outfit key of the Sim component; `None` without the component or for a null key.
     #[cfg(native_stubs)]
     pub(crate) sim_outfit: Option<Tgi>,
@@ -282,7 +288,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         let mut join = Ok(());
         placements
             .read_records(&keys, |placement| {
-                standing.add(&placement.animation_moving);
+                standing.add(&placement.animation_standing);
                 if join.is_ok() {
                     join = (|| {
                         for &kind in &placement.prefix.components {
@@ -358,9 +364,9 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
     })
 }
 
-/// Counts the saved controllers that moved their object. None of them runs
-/// after loading: the object stands in the saved pose until a script animates
-/// it again.
+/// Counts the saved controllers that moved their object and cannot go on after
+/// loading: the object stands in the saved pose until a script animates it
+/// again.
 #[derive(Default)]
 struct Standing {
     objects: usize,
@@ -383,7 +389,7 @@ impl Standing {
             .collect();
         (!counts.is_empty()).then(|| {
             format!(
-                "Saved animations do not run on, {} objects stand in their saved pose ({})",
+                "Some saved animations do not run on, {} objects stand in their saved pose ({})",
                 self.objects,
                 counts.join(", ")
             )
@@ -550,6 +556,10 @@ fn join_placement(
         animation_tracks: placement.animation_tracks,
         #[cfg(native_stubs)]
         animation_samples: placement.animation_samples,
+        #[cfg(native_stubs)]
+        animation_motions: placement.animation_motions,
+        #[cfg(native_stubs)]
+        animation_serial: placement.animation_serial,
         #[cfg(native_stubs)]
         sim_outfit: placement
             .sim_outfit_refs
@@ -1048,7 +1058,7 @@ pub(crate) mod tests {
         standing.add(&["Clip"]);
         assert_eq!(
             standing.line().unwrap(),
-            "Saved animations do not run on, 2 objects stand in their saved pose (2 Clip, 1 Time)"
+            "Some saved animations do not run on, 2 objects stand in their saved pose (2 Clip, 1 Time)"
         );
     }
 
