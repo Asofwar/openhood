@@ -82,8 +82,9 @@ mod window;
 use device::{Next, Patient, Rebuild, Retry};
 
 pub(super) use window::{
-    interventions, requested_death, requested_follow, requested_save, requested_speed,
-    requested_weather, LiveDeath, LiveFollow, LiveWeather, LiveWindow, WindowDriver,
+    interventions, requested_death, requested_events, requested_follow, requested_save,
+    requested_speed, requested_weather, LiveDeath, LiveFollow, LiveWeather, LiveWindow,
+    WindowDriver,
 };
 
 type SubmissionMarker = extern "system" fn(u8);
