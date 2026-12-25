@@ -233,7 +233,7 @@ impl WindowRegistry {
     }
 }
 
-fn effect_list_with(
+pub(super) fn effect_list_with(
     registry: &mut WindowRegistry,
     handle: u32,
     op: u32,

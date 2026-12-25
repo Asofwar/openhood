@@ -12,9 +12,10 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        QueueUiKeyV1, QueueUiMouseV1, ResizeUiV1, TakeCursorPositionV1, UiCursorV1, UiWindowV1,
-        VisitUiFontV1, VisitUiFrameV1, VisitUiPointerFrameV1, QUEUE_UI_KEY_SYMBOL_V1,
-        QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1, TAKE_CURSOR_POSITION_SYMBOL_V1,
+        GetUiEditV1, QueueUiKeyV1, QueueUiMouseV1, QueueUiTextV1, ResizeUiV1, TakeCursorPositionV1,
+        UiCursorV1, UiEditV1, UiWindowV1, VisitUiFontV1, VisitUiFrameV1, VisitUiPointerFrameV1,
+        QUEUE_UI_KEY_SYMBOL_V1, QUEUE_UI_MOUSE_SYMBOL_V1, QUEUE_UI_TEXT_SYMBOL_V1,
+        RESIZE_UI_SYMBOL_V1, TAKE_CURSOR_POSITION_SYMBOL_V1, TEXT_EDIT_CLASS, UI_EDIT_SYMBOL_V1,
         UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
@@ -46,6 +47,8 @@ pub(super) struct Source {
     pointer: Option<VisitUiPointerFrameV1>,
     queue_mouse: Option<QueueUiMouseV1>,
     queue_key: Option<QueueUiKeyV1>,
+    queue_text: Option<QueueUiTextV1>,
+    edit: Option<GetUiEditV1>,
     take_cursor: Option<TakeCursorPositionV1>,
     images: VisitUiImageV1,
     bytes: VisitUiImageBytesV1,
@@ -100,6 +103,14 @@ impl Source {
                     .get::<QueueUiKeyV1>(QUEUE_UI_KEY_SYMBOL_V1)
                     .ok()
                     .map(|queue| *queue),
+                queue_text: library
+                    .get::<QueueUiTextV1>(QUEUE_UI_TEXT_SYMBOL_V1)
+                    .ok()
+                    .map(|queue| *queue),
+                edit: library
+                    .get::<GetUiEditV1>(UI_EDIT_SYMBOL_V1)
+                    .ok()
+                    .map(|read| *read),
                 images: *library
                     .get::<VisitUiImageV1>(b"oh_visit_ui_image_v1")
                     .context("find the live drawable visitor")?,
@@ -209,6 +220,8 @@ impl Source {
             pointer: None,
             queue_mouse: None,
             queue_key: None,
+            queue_text: None,
+            edit: None,
             take_cursor: None,
             images,
             bytes,
@@ -358,6 +371,7 @@ impl Layer {
             source.pointer = None;
             source.queue_mouse = None;
             source.queue_key = None;
+            source.queue_text = None;
             source.take_cursor = None;
         }
         Self::new(source)
@@ -604,18 +618,33 @@ impl Frame<'_> {
                 )?;
             }
         }
-        if window.text_len > 0 {
+        let edit = self.text_field(window);
+        if window.text_len > 0 || edit.is_some() {
             if window.font_pixels <= 0. {
                 self.counts.unresolved_text += 1;
-            } else if self
-                .layer
-                .fonts
-                .draw(&painter, &plane, window, self.layer.source.font)?
-            {
+            } else if self.layer.fonts.draw(
+                &painter,
+                &plane,
+                window,
+                edit,
+                self.layer.source.font,
+            )? {
                 self.counts.text += 1;
             }
         }
         Ok(())
+    }
+
+    /// The caret and the selection of a text field.
+    fn text_field(&self, window: &UiWindowV1) -> Option<UiEditV1> {
+        let read = self
+            .layer
+            .source
+            .edit
+            .filter(|_| window.class == TEXT_EDIT_CLASS)?;
+        let mut edit = UiEditV1::default();
+        // SAFETY: `edit` is a live local, and the DLL writes one value to it.
+        (unsafe { read(window.handle, &mut edit) } == 1).then_some(edit)
     }
 
     fn draw_image(

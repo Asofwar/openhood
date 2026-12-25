@@ -11,7 +11,7 @@ mod tests;
 const BUTTON_BORDER: u32 = 0xeec1_d006;
 const PRESSED_OFFSET: u32 = 0xeec1_d00a;
 const TEXT_BORDER: u32 = 0x6f43_fcce;
-const EDIT_BORDER: u32 = 0x0ff1_1732;
+pub(super) const EDIT_BORDER: u32 = 0x0ff1_1732;
 const EDIT_INTERVAL: u32 = 0x0ff1_1733;
 const EDIT_SCROLL_OFFSETS: u32 = 0x0ff1_173f;
 const CAPTION_INSETS: u32 = 0xaf58_f7dc;

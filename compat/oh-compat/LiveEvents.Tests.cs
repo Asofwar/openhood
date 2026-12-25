@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using OpenHood.Compat;
+using Sims3.Gameplay;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Core;
@@ -11,6 +12,9 @@ using Sims3.Gameplay.Objects.Vehicles;
 using Sims3.Gameplay.Services;
 using Sims3.Gameplay.Situations;
 using Sims3.SimIFace;
+using Sims3.SimIFace.CAS;
+using Sims3.UI;
+using Sims3.UI.CAS;
 
 public static class LiveEventsTests
 {
@@ -42,6 +46,8 @@ public static class LiveEventsTests
         VerifyStory();
         VerifyFailures();
         VerifyOpenEvents();
+        VerifyEditor();
+        VerifyEditorRefusals();
         Console.WriteLine("Live events check passed.");
         return 0;
     }
@@ -320,6 +326,111 @@ public static class LiveEventsTests
         Require(Log.Count == 0, "a task that runs after the end asks for nothing");
     }
 
+    // The game's clock stands in the editor: each frame shows the same minute.
+    private static void VerifyEditor()
+    {
+        object events = Request("cas:edit-30");
+        double seconds = 100;
+        SetRealTime(() => seconds);
+        Observe(events, 1);
+        Require(GameStates.Next == InWorldState.SubState.None, "no game call outside a script task");
+        Simulator.RunTasks();
+        Require(CASLogic.Single.Loaded == "Ada Lane Everyday 0" && CASLogic.Single.UseTempSimDesc
+            && GameStates.Next == InWorldState.SubState.CASFullMode, "load the Sim as the cheat does");
+        RequireOnly("EVENT_START 1 cas:edit-30 in game minute 1: the game goes to CASFullMode");
+
+        GameStates.Sub = null;
+        Observe(events, 1);
+        Require(Log.Count == 0, "wait between the states");
+        GameStates.Enter(InWorldState.SubState.CASFullMode);
+        LoadScreen.Shown = true;
+        Observe(events, 1);
+        RequireOnly("EVENT_STATE 1 cas:edit-30 CASFullMode is loading");
+        CASController.Singleton.SetCurrentState(new CASState { mTopState = CASTopState.CreateASim });
+        seconds = 500;
+        Observe(events, 1);
+        Require(Log.Count == 0, "the time to load is no stay");
+        LoadScreen.Shown = false;
+        Observe(events, 1);
+        RequireOnly("EVENT_STATE 1 cas:edit-30 CASFullMode is open");
+        seconds = 529.5;
+        Observe(events, 1);
+        CASLogic.Single.Busy = true;
+        seconds = 530;
+        Observe(events, 1);
+        Require(Log.Count == 0 && Simulator.Tasks.Count == 0, "stay for the time, and while the model is built");
+        CASLogic.Single.Busy = false;
+        Observe(events, 1);
+        Observe(events, 1);
+        Require(Simulator.Tasks.Count == 1, "ask once");
+        RequireOnly("EVENT_STATE 1 cas:edit-30 CASFullMode is asked to close");
+        Simulator.RunTasks();
+        Require(CASLogic.Single.Dropped && !CASController.Singleton.Camera
+            && CASController.Singleton.CurrentState.mTopState == CASTopState.None, "close as the close button does");
+        GameStates.Enter(InWorldState.SubState.LiveMode);
+        Observe(events, 1);
+        Require(Gameflow.Locked, "the screen of the game unlocks the speed");
+        RequireOnly("EVENT_END 1 cas:edit-30 after 0 game minutes: the game is in LiveMode again");
+
+        // Without dialogs that screen does not open. The player closes this one.
+        events = Request("cas:mirror");
+        ModalDialog.EnableModalDialogs = false;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        GameStates.Enter(InWorldState.SubState.CASMirrorMode);
+        CASController.Singleton.SetCurrentState(new CASState { mTopState = CASTopState.CreateASim });
+        Observe(events, 1);
+        seconds = 90000;
+        Observe(events, 1);
+        Require(Simulator.Tasks.Count == 0 && Logged("EVENT_START"), "no time to leave was asked for");
+        GameStates.Enter(InWorldState.SubState.LiveMode);
+        Log.Clear();
+        Observe(events, 1);
+        Observe(events, 1);
+        Require(Gameflow.Locked && Simulator.Tasks.Count == 1, "unlock once, in a script task");
+        RequireOnly("EVENT_STATE 1 cas:mirror the game is in LiveMode again and its speed is locked");
+        Simulator.RunTasks();
+        Require(!Gameflow.Locked, "the speed is free");
+        Observe(events, 1);
+        RequireOnly("EVENT_END 1 cas:mirror after 0 game minutes: the game is in LiveMode again");
+    }
+
+    private static void VerifyEditorRefusals()
+    {
+        foreach (string argument in new[] { "swim", "edit-", "edit-0", "edit--5", "new-x" })
+            RefusedEditor(argument, "'" + argument + "' is unknown; known are edit, new, dresser, mirror", null);
+        RefusedEditor("edit", "the game is in BuyMode", () => GameStates.Enter(InWorldState.SubState.BuyMode));
+        RefusedEditor("edit", "Ada Lane 0x0000000000000001 is a baby", () => ada.SimDescription.Baby = true);
+        RefusedEditor("edit", "Ada Lane 0x0000000000000001 is pregnant", () => ada.SimDescription.IsPregnant = true);
+        RefusedEditor("edit", "Ada Lane 0x0000000000000001 is a bot", () => ada.SimDescription.IsEP11Bot = true);
+        RefusedEditor("edit", "Ada Lane 0x0000000000000001 wears Career",
+            () => ada.CurrentOutfitCategory = OutfitCategories.Career);
+        RefusedEditor("dresser", "Ada Lane 0x0000000000000001 is an animal", () => ada.SimDescription.IsHuman = false);
+        RefusedEditor("new", "the game did not go to CASFullMode", () => GameStates.Quitting = true);
+
+        object events = Request("cas:new");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(CASLogic.Single.Loaded == null && Logged("EVENT_START"), "a new Sim needs no loaded one");
+    }
+
+    private static void RefusedEditor(string argument, string reason, Action prepare)
+    {
+        object events = Request("cas:" + argument);
+        if (prepare != null)
+            prepare();
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(CASLogic.Single.Loaded == null && GameStates.Next == InWorldState.SubState.None, "nothing is begun");
+        RequireOnly("EVENT_REFUSED 1 cas:" + argument + " " + reason);
+    }
+
+    private static void SetRealTime(Func<double> seconds)
+    {
+        typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveEventTable", true).GetField("realSeconds", Any)
+            .SetValue(null, seconds);
+    }
+
     private static void VerifyTable()
     {
         var table = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveEventTable", true);
@@ -333,9 +444,9 @@ public static class LiveEventsTests
             Require(!string.IsNullOrEmpty((string)field("Needs")) && field("Start") != null, known + " says what it needs");
             sections.Add((int)field("Section"));
         }
-        for (int section = 1; section <= 11; section++)
+        for (int section = 1; section <= 12; section++)
             Require(sections.Contains(section), "an event of section " + section);
-        Require(sections.Count == 11, "no other section");
+        Require(sections.Count == 12, "no other section");
     }
 
     private static void VerifyInstalledMembers(string directory)
@@ -406,6 +517,7 @@ public static class LiveEventsTests
         Simulator.Tasks.Clear();
         Simulator.Dropped = 0;
         Service.AllServices.Clear();
+        GameStates.Reset();
         if (family)
         {
             home = new Household();
@@ -498,14 +610,102 @@ namespace Sims3.SimIFace
     }
 }
 
+namespace Sims3.SimIFace.CAS
+{
+    public enum OutfitCategories { Everyday, Career }
+}
+
 namespace Sims3.UI
 {
     public delegate string GreyedOutTooltipCallback();
+
+    public static class ModalDialog
+    {
+        public static bool EnableModalDialogs { get; set; }
+    }
+}
+
+namespace Sims3.UI.CAS
+{
+    public enum CASTopState { None, CreateASim }
+
+    public struct CASState
+    {
+        public static readonly CASState None = new CASState();
+        public CASTopState mTopState;
+    }
+
+    public static class LoadScreen
+    {
+        public static bool Shown;
+        public static bool Loading() { return Shown; }
+    }
+
+    public sealed class CASController
+    {
+        public static CASController Singleton { get; set; }
+        public bool Camera = true;
+        public CASState CurrentState { get; private set; }
+        internal bool SetCurrentState(CASState state) { CurrentState = state; return true; }
+        public void AllowCameraMovement(bool allow) { Camera = allow; }
+    }
 }
 
 namespace Sims3.Gameplay
 {
     public delegate void Function();
+
+    public static class InWorldState
+    {
+        public enum SubState { LiveMode, BuyMode, CASFullMode, CASDresserMode, CASMirrorMode, None }
+    }
+
+    public sealed class InWorldSubState
+    {
+        public int StateId { get; set; }
+    }
+
+    public static class Gameflow
+    {
+        public static bool Locked;
+        public static void UnlockGameSpeed() { Locked = false; }
+    }
+
+    public static class GameStates
+    {
+        public static InWorldSubState Sub;
+        public static InWorldState.SubState Next;
+        public static bool Quitting;
+        public static InWorldState.SubState NextInWorldStateId { get { return Next; } }
+        public static InWorldSubState GetInWorldSubState() { return Sub; }
+        public static void TransitionToCASMode() { Go(InWorldState.SubState.CASFullMode); }
+        public static void TransitionToCASDresserMode() { Go(InWorldState.SubState.CASDresserMode); }
+        public static void TransitionToCASMirrorMode() { Go(InWorldState.SubState.CASMirrorMode); }
+
+        private static void Go(InWorldState.SubState state)
+        {
+            if (!Quitting)
+                Next = state;
+        }
+
+        public static void Enter(InWorldState.SubState state)
+        {
+            Sub = new InWorldSubState { StateId = (int)state };
+            Next = InWorldState.SubState.None;
+            Gameflow.Locked |= state != InWorldState.SubState.LiveMode;
+        }
+
+        public static void Reset()
+        {
+            Enter(InWorldState.SubState.LiveMode);
+            Quitting = false;
+            Gameflow.Locked = false;
+            LoadScreen.Shown = false;
+            ModalDialog.EnableModalDialogs = true;
+            CASController.Singleton = new CASController();
+            CASLogic.Single = new CASLogic();
+        }
+    }
 
     public sealed class OneShotFunctionTask
     {
@@ -538,6 +738,23 @@ namespace Sims3.Gameplay.CAS
 {
     public enum CASAgeGenderFlags { Teen, Adult }
 
+    public sealed class CASLogic
+    {
+        public static CASLogic Single;
+        public string Loaded;
+        public bool Busy;
+        public bool Dropped;
+        public bool UseTempSimDesc { get; set; }
+        public static CASLogic GetSingleton() { return Single; }
+        public bool IsProcessing() { return Busy; }
+        public void RequestClearChangeReport() { Dropped = true; }
+
+        public void LoadSim(SimDescription sim, OutfitCategories category, int index)
+        {
+            Loaded = sim.FullName + " " + category + " " + index;
+        }
+    }
+
     public sealed class SimDescription
     {
         public enum DeathType { None, OldAge, Thirst }
@@ -545,7 +762,11 @@ namespace Sims3.Gameplay.CAS
         public CASAgeGenderFlags Age { get; set; }
         public DeathType DeathStyle { get; set; }
         public bool IsDead { get { return DeathStyle != DeathType.None; } }
-        public bool IsHuman { get { return true; } }
+        public bool IsHuman = true;
+        public bool IsEP11Bot;
+        public bool Baby;
+        public bool IsPregnant;
+        public bool IsVisuallyPregnant;
         public bool IsGhost { get { return false; } }
         public bool IsVampire { get { return false; } }
         public Sim CreatedSim { get; set; }
@@ -699,6 +920,7 @@ namespace Sims3.Gameplay.Actors
         public SimDescription SimDescription { get; private set; }
         public Household Household { get; set; }
         public Lot LotHome { get; set; }
+        public OutfitCategories CurrentOutfitCategory { get; set; }
         public ActorSystems.InteractionQueue InteractionQueue { get; private set; }
         public bool CanBeKilled() { return true; }
 
