@@ -11,6 +11,7 @@ namespace OpenHood.Compat
         private const string UiManagerType = "Sims3.UI.UIManager";
         private const string EntryPoint = "ProcessEventCallback";
         private static readonly UiEventSink sink = Dispatch;
+        private static readonly UiTextEventSink textSink = DispatchText;
         private static readonly RetainSink retain = RetainProperties;
         private static readonly ApplySink apply = ApplyProperty;
         private static readonly ReadSink read = ReadProperty;
@@ -44,6 +45,13 @@ namespace OpenHood.Compat
         private static extern int EnableNative(IntPtr callback);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int UiTextEventSink(uint window, uint type, uint source, uint destination,
+            int arg1, int arg2, int arg3, IntPtr text, int length);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_enable_text_events_v1", ExactSpelling = true)]
+        private static extern int EnableText(IntPtr callback);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr RetainSink(IntPtr getter, IntPtr setter);
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ApplySink(IntPtr token, uint window, uint property, ushort kind, IntPtr data, int size);
@@ -62,6 +70,8 @@ namespace OpenHood.Compat
         {
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(sink)) != 1)
                 throw new InvalidOperationException("Unable to initialize the UI event bridge.");
+            if (EnableText(Marshal.GetFunctionPointerForDelegate(textSink)) != 1)
+                throw new InvalidOperationException("Unable to initialize the UI text event bridge.");
             if (EnableServices(Marshal.GetFunctionPointerForDelegate(install),
                 Marshal.GetFunctionPointerForDelegate(hold), Marshal.GetFunctionPointerForDelegate(notify)) != 1)
                 throw new InvalidOperationException("Unable to initialize UI service callbacks.");
@@ -293,26 +303,44 @@ namespace OpenHood.Compat
         private static int Dispatch(uint window, uint type, uint source, uint destination,
             int arg1, int arg2, int arg3, float left, float top, float right, float bottom)
         {
+            bool result = type == 19;
+            return Deliver(type, source, result, new object[]
+            {
+                window, type, source, destination, arg1, arg2, arg3,
+                left, top, right, bottom, result, null
+            });
+        }
+
+        // A text field starts every text event with the result true.
+        private static int DispatchText(uint window, uint type, uint source, uint destination,
+            int arg1, int arg2, int arg3, IntPtr text, int length)
+        {
+            string value = length == 0 ? "" : Marshal.PtrToStringUni(text, length);
+            return Deliver(type, source, true, new object[]
+            {
+                window, type, source, destination, arg1, arg2, arg3,
+                0f, 0f, 0f, 0f, true, value
+            });
+        }
+
+        // The result travels in bit one only when the sender asked for one.
+        private static int Deliver(uint type, uint source, bool asked, object[] arguments)
+        {
             try
             {
                 Delegate[] callbacks = registered;
                 if (callbacks != null && callbacks[0] == null)
-                    return 0;
-                var arguments = new object[]
-                {
-                    window, type, source, destination, arg1, arg2, arg3,
-                    left, top, right, bottom, type == 19, null
-                };
+                    return arguments[12] != null ? 2 : 0;
                 object handled = callbacks == null
                     ? (processEvent ?? (processEvent = Find())).Invoke(null, arguments)
                     : callbacks[0].DynamicInvoke(arguments);
                 int status = handled is bool && (bool)handled ? 1 : 0;
-                return type == 19 && (bool)arguments[11] ? status | 2 : status;
+                return asked && (bool)arguments[11] ? status | 2 : status;
             }
             catch (Exception error)
             {
                 ManagedTaskBridge.CallbackFailed("UI event 0x" + type.ToString("X8"), source, error);
-                return type == 19 ? 2 : 0;
+                return asked ? 2 : 0;
             }
         }
 
