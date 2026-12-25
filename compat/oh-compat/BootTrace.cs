@@ -708,11 +708,10 @@ namespace OpenHood.Compat
             if (scope == null || Volatile.Read(ref scope.Prepared) || scope.Household == null)
                 throw new InvalidOperationException("The selected save has no active restored household.");
             var gameplay = scope.Household.GetType().Assembly;
-            var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
             var lotId = (ulong)ReadField(scope.Household, "mLotId");
             liveDriver = SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
                 lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
-                    && !Volatile.Read(ref scope.Prepared) && isLive(),
+                    && !Volatile.Read(ref scope.Prepared),
                 () =>
                 {
                     CheckSavedLookupFailure(scope);

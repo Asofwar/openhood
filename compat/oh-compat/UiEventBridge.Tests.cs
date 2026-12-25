@@ -117,6 +117,39 @@ public static class UiEventBridgeTests
         }
     }
 
+    private static bool CheckText(uint window, uint type, uint source, uint destination,
+        int first, int second, int third, float x, float y, float z, float w, ref bool result, string text)
+    {
+        if (window != 21 || source != 22 || destination != 23 || first != 1 || second != 2 || third != 3
+            || x != 0f || y != 0f || z != 0f || w != 0f || !result)
+            throw new InvalidOperationException("Incorrect text event arguments.");
+        result = text == "" || text == "\u2603";
+        return type == 5;
+    }
+
+    private static int SendText(uint type, string text)
+    {
+        IntPtr units = Marshal.StringToCoTaskMemUni(text + "tail");
+        try { return (int)Invoke("DispatchText", 21u, type, 22u, 23u, 1, 2, 3, units, text.Length); }
+        finally { Marshal.FreeCoTaskMem(units); }
+    }
+
+    private static void CheckTextDispatch()
+    {
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        var callback = Bridge.GetField("processEvent", flags);
+        callback.SetValue(null, typeof(UiEventBridgeTests).GetMethod("CheckText", flags));
+        try
+        {
+            if (SendText(5, "\u2603") != 3 || SendText(6, "") != 2 || SendText(6, "a") != 0)
+                throw new InvalidOperationException("A text event must carry its text and return the result.");
+        }
+        finally
+        {
+            callback.SetValue(null, null);
+        }
+    }
+
     private static void CheckRegistration()
     {
         uint closed = 0;
@@ -168,6 +201,7 @@ public static class UiEventBridgeTests
     public static int Main()
     {
         CheckDispatch();
+        CheckTextDispatch();
         CheckRegistration();
         CheckGetter();
         bool flag = false;

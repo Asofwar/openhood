@@ -25,6 +25,7 @@ pub(crate) mod scene;
 mod scroll_window;
 pub(crate) mod services;
 mod text;
+mod text_edit;
 mod thumbnails;
 mod tick;
 mod triggers;
@@ -3489,9 +3490,19 @@ pub(crate) fn string_property(handle: u32, property: u32) -> *mut core::ffi::c_v
 
 /// `UIManager_SetStringPropertyImpl` stores a changed caption and sends
 /// message 0xE (2) to an attached window. `Tooltip` (`0xEEC1B00F`) uses the
-/// generic setter and `Window` refresh. Unsupported windows, classes or
+/// generic setter and `Window` refresh. A `TextEdit` replaces its text
+/// instead: see [`text_edit`]. Unsupported windows, classes or
 /// properties return false.
 pub(crate) fn set_string_property(handle: u32, property: u32, text: String) -> bool {
+    let edit = property == CAPTION_PROPERTY
+        && lock(&WINDOWS)
+            .windows
+            .get(&handle)
+            .is_some_and(|window| family(window) == Family::TextEdit);
+    if edit {
+        text_edit::set_caption(handle, &text);
+        return true;
+    }
     let ok = set_string_with(&WINDOWS, &send_to_script, handle, property, text);
     traced_ok("UIManager_SetStringPropertyImpl", handle, property, ok)
 }
