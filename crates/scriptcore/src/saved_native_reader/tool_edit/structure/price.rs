@@ -7,9 +7,9 @@
 use super::{bytes, lot, types, BTreeMap, Change, Context, Result, Tgi};
 use crate::{
     catalog_products::lists, save_handles::WALL_QUERY_GRAPH_GROUP, save_resource_scope,
-    saved_native_reader::lot_state::worth::structure::stair_steps,
+    saved_native_reader::lot_state::worth::structure::stair_steps, user_tools::funds,
 };
-use oh_formats::{catalog_wall, lot::floors};
+use oh_formats::{catalog_foundation, catalog_wall, lot::floors};
 
 /// The part of its price that a removed part gives back.
 pub(crate) const RETURNED: f32 = 0.8;
@@ -88,11 +88,8 @@ impl Change {
         let [old, new] = self.pair(types::LOT_KEYS, 0)?;
         let table = new.or(old).context("missing lot key table")?;
         let keys = lot::parse_key_table(&table)?.keys;
-        let part = |ordinal: u16| {
-            let key = keys.get(&ordinal);
-            key.filter(|key| key.type_id != 0)
-                .map_or(0., |&key| cost(key))
-        };
+        let named = |ordinal| self.named(&keys, ordinal);
+        let part = |ordinal| named(ordinal).map_or(0., cost);
         let mut sum = 0.;
         if self.touches(types::LOT_WALL_ATTRIBUTES) || self.touches(types::LOT_WALL) {
             sum += self.walls(returned, &part)?;
@@ -103,7 +100,21 @@ impl Change {
         if self.touches(types::LOT_ROOF) {
             sum += self.roofs(&part)?;
         }
-        Ok(sum + self.decks(cost)? + self.floors(&keys, cost)?)
+        Ok(sum + self.decks(cost)? + self.floors(named, cost)?)
+    }
+
+    /// The product under a number of the key table. Zero stands for none.
+    fn named(&self, keys: &BTreeMap<u16, Tgi>, ordinal: u16) -> Option<Tgi> {
+        let key = keys.get(&ordinal).copied();
+        if key.is_none() && ordinal != 0 {
+            let table = Tgi {
+                type_id: types::LOT_KEYS,
+                group: 0,
+                instance: self.lot,
+            };
+            funds::unknown(Some(table), "lot_keys");
+        }
+        key.filter(|key| key.type_id != 0)
     }
 
     fn walls(&self, returned: f32, cost: &impl Fn(u16) -> f32) -> Result<f32> {
@@ -178,7 +189,13 @@ impl Change {
         }
         let price = |ordinal: i32| match ordinal {
             -1 => 0.,
-            ordinal => lists::deck_product(ordinal).map_or(0., cost),
+            // One that is not installed is priced under the half of its
+            // instance that is known, so that the missing price is reported.
+            ordinal => cost(lists::deck_product(ordinal).unwrap_or(Tgi {
+                type_id: catalog_foundation::TYPE,
+                group: 0,
+                instance: u64::from(ordinal as u32),
+            })),
         };
         let sectors = differing::<4>(&self.versions(key)?).into_iter();
         let sum: f32 = sectors
@@ -193,7 +210,7 @@ impl Change {
 
     /// A covering costs its full price over another one, which is lost. Only
     /// a floor that is taken away returns something.
-    fn floors(&self, keys: &BTreeMap<u16, Tgi>, cost: &dyn Fn(Tgi) -> f32) -> Result<f32> {
+    fn floors(&self, named: impl Fn(u16) -> Option<Tgi>, cost: &dyn Fn(Tgi) -> f32) -> Result<f32> {
         let key = floors::floor_pattern_key(self.lot);
         if !self.streams.iter().any(|stream| stream.key == key) {
             return Ok(0.);
@@ -208,8 +225,7 @@ impl Change {
         let product = |version: usize, id: u16| {
             let ordinal = rows[version].get(&id)?.key_ordinals[0];
             // A cut hole has a key of its own that is no covering.
-            let key = keys.get(&ordinal)?;
-            (key.type_id == catalog_wall::FINISH_TYPE).then_some(*key)
+            named(ordinal).filter(|key| key.type_id == catalog_wall::FINISH_TYPE)
         };
         let sectors = differing::<2>(&self.versions(key)?).into_iter();
         let sum: f32 = sectors
@@ -315,6 +331,29 @@ mod tests {
         assert_eq!(walls(&[(1, 1)], &[(1, 2)], RETURNED), -70.);
         assert_eq!(walls(&[(1, 1)], &[(2, 1)], RETURNED), 20.);
         assert_eq!(walls(&[(1, 1)], &[(2, 1)], 1.), 0.);
+    }
+
+    /// The lot was built with a package that is not installed any more.
+    #[test]
+    fn a_deck_that_is_not_installed_is_asked_for_its_price() {
+        let deck = |ordinals: [i32; 4]| {
+            let mut data = words(&[1, 1, 1, 1]);
+            data.extend(ordinals.iter().flat_map(|v| v.to_le_bytes()));
+            data
+        };
+        let grid = (
+            floors::deck_foundation_key(LOT),
+            deck([1; 4]),
+            deck([2, 2, -1, -1]),
+        );
+        assert_eq!(price(vec![grid], RETURNED), -85.);
+    }
+
+    #[test]
+    fn a_wall_without_its_key_is_reported() {
+        // The table has two keys.
+        assert_eq!(walls(&[(1, 9)], &[], RETURNED), 0.);
+        assert!(!funds::unknown(Some(key(types::LOT_KEYS, 0)), "lot_keys"));
     }
 
     #[test]

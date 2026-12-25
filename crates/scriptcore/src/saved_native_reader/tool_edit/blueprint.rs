@@ -491,6 +491,13 @@ mod tests {
             };
             let plan = Plan::parse(&resources::read_installed_resource(key)?)?;
             let dug = plan.floors.iter().any(|floor| floor.style.is_none());
+            // Every pool comes with walls under its water. So a lot without that
+            // level takes no such plan, wherever the pool itself is dug.
+            for pool in plan.floors.iter().filter(|floor| floor.style.is_none()) {
+                let mut parts = plan.partitions.iter();
+                let below = parts.any(|part| part.level < pool.level);
+                ensure!(below, "{product} has no walls under the water");
+            }
             let mut sum = 0.;
             for part in plan.partitions.iter().filter(|part| !part.post) {
                 let [dx, dz] = [0, 1].map(|i| (part.end[i] - part.start[i]).abs());

@@ -28,9 +28,12 @@ fn design(finish: &Finish) -> Tgi {
     finish.material.as_ref().map_or(EMPTY, |m| m.key)
 }
 
-/// One wall side. The old covering pays a part of the new one.
-fn side(old: Option<Tgi>, new: Option<Tgi>, cost: impl Fn(Tgi) -> f32) -> f32 {
-    new.map_or(0., &cost) - old.map_or(0., &cost) * RETURNED
+/// One wall side. The old covering is lost under a new one. It returns a part
+/// only when the side gets back the covering that its wall has from the start.
+fn side(bare: Tgi, old: Tgi, new: Tgi, cost: impl Fn(Tgi) -> f32) -> f32 {
+    let price = |key| if key == EMPTY { 0. } else { cost(key) };
+    let returned = if new == bare { price(old) } else { 0. };
+    price(new) - returned * RETURNED
 }
 
 /// One floor sector. The old covering is lost, unless it is only taken away.
@@ -48,7 +51,7 @@ impl Paint {
         let current = surfaces();
         // A flood has few designs and products over many surfaces.
         let mut same = BTreeMap::new();
-        let mut attics = BTreeMap::new();
+        let mut bares = BTreeMap::new();
         let mut sum = 0.;
         for (target, finish) in &self.finishes {
             let painted = current.get(target);
@@ -56,7 +59,19 @@ impl Paint {
                 Some(finish) => (finish.product, design(finish)),
                 None => saved.get(target.piece).unwrap_or((EMPTY, EMPTY)),
             };
-            let new = finish.product;
+            let wall_side = matches!(target.piece, Piece::Edge { .. }) && target.kind == 3;
+            let mut bare = EMPTY;
+            if let (Piece::Edge { edge, .. }, true) = (target.piece, wall_side) {
+                let wall = walls.wall(edge);
+                let read = || wall.map_or_else(Bare::default, Bare::read);
+                let wall = bares.entry(wall).or_insert_with(read);
+                if wall.attic {
+                    continue;
+                }
+                bare = wall.covering.unwrap_or(EMPTY);
+            }
+            // A side that names no covering shows the one of its wall.
+            let [old, new] = [old, finish.product].map(|key| if key == EMPTY { bare } else { key });
             if old == new {
                 let equal = *same
                     .entry((new, before, design(finish)))
@@ -70,19 +85,12 @@ impl Paint {
                     continue;
                 }
             }
-            let [old, new] = [old, new].map(|key| (key != EMPTY).then_some(key));
             sum += match target.piece {
-                Piece::Edge { edge, .. } if target.kind == 3 => {
-                    let wall = walls.wall(edge);
-                    if *attics
-                        .entry(wall)
-                        .or_insert_with(|| wall.is_some_and(attic))
-                    {
-                        continue;
-                    }
-                    side(old, new, cost)
+                _ if wall_side => side(bare, old, new, cost),
+                Piece::Tile { .. } if target.kind == 2 => {
+                    let [old, new] = [old, new].map(|key| (key != EMPTY).then_some(key));
+                    sector(old, new, cost)
                 }
-                Piece::Tile { .. } if target.kind == 2 => sector(old, new, cost),
                 _ => 0.,
             };
         }
@@ -114,13 +122,29 @@ impl Paint {
     }
 }
 
-/// The walls under a roof are covered for nothing.
-fn attic(wall: Tgi) -> bool {
-    const ATTIC: u32 = 2;
-    crate::resources::read_installed_resource(wall)
-        .ok()
-        .and_then(|data| catalog_wall::parse(&data).ok())
-        .is_some_and(|wall| wall.kind == ATTIC)
+/// What a wall product says about its sides.
+#[derive(Default)]
+struct Bare {
+    /// The walls under a roof are covered for nothing.
+    attic: bool,
+    /// The covering of a side that nobody painted.
+    covering: Option<Tgi>,
+}
+
+impl Bare {
+    fn read(wall: Tgi) -> Self {
+        const ATTIC: u32 = 2;
+        if wall.type_id != catalog_wall::TYPE {
+            return Self::default();
+        }
+        let Ok(data) = crate::resources::read_installed_resource(wall) else {
+            return Self::default();
+        };
+        Self {
+            attic: catalog_wall::parse(&data).is_ok_and(|wall| wall.kind == ATTIC),
+            covering: catalog_wall::default_finish(&data).ok().flatten(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,11 +163,14 @@ mod tests {
     }
 
     #[test]
-    fn a_wall_side_returns_a_part_of_its_old_covering() {
-        assert_eq!(side(None, Some(NEW), cost), 4.);
-        assert_eq!(side(Some(OLD), Some(NEW), cost), -4.);
-        assert_eq!(side(Some(OLD), None, cost), -8.);
-        assert_eq!(side(None, None, cost), 0.);
+    fn a_wall_side_returns_its_covering_only_for_the_one_of_the_wall() {
+        const BARE: Tgi = Tgi { instance: 1, ..OLD };
+        assert_eq!(side(BARE, BARE, NEW, cost), 4.);
+        assert_eq!(side(BARE, OLD, NEW, cost), 4.);
+        assert_eq!(side(BARE, OLD, BARE, cost), -7.);
+        // A wall without a covering of its own.
+        assert_eq!(side(EMPTY, OLD, NEW, cost), 4.);
+        assert_eq!(side(EMPTY, OLD, EMPTY, cost), -8.);
     }
 
     #[test]

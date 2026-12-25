@@ -93,7 +93,7 @@ fn price_of(key: Option<Tgi>) -> f32 {
 }
 
 /// Reports a missing price once for each product and source.
-fn unknown(key: Option<Tgi>, source: &'static str) -> bool {
+pub(crate) fn unknown(key: Option<Tgi>, source: &'static str) -> bool {
     static REPORTED: Mutex<BTreeSet<(Option<Tgi>, &'static str)>> = Mutex::new(BTreeSet::new());
     let first = REPORTED
         .lock()

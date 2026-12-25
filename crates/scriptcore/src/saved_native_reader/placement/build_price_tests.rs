@@ -171,10 +171,15 @@ fn a_family_pays_for_each_building_tool_and_gets_it_back() {
 
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
-fn a_wall_side_pays_the_difference_to_its_old_covering() {
+fn a_wall_side_pays_for_a_new_covering_and_returns_only_an_erased_one() {
     on_places(|places| {
         let [first, other] = coverings(2);
         let wall = lists::tool_default(0).unwrap();
+        // The wall names the covering that its sides have from the start.
+        let bare = crate::resources::read_installed_resource(wall).unwrap();
+        let bare = catalog_wall::default_finish(&bare).unwrap().unwrap();
+        let drawn = swap::preset(3, bare, u32::MAX).is_some();
+        eprintln!("PRICE bare side {bare} {} design {drawn}", price(bare));
         let wall = Use::new(0, wall, [1., 3.], [6., 3.]);
         scripts::family(None);
         let place = places.find(|&place| {
@@ -187,8 +192,8 @@ fn a_wall_side_pays_the_difference_to_its_old_covering() {
         for (key, cost) in [
             (first, price(first)),
             (first, 0.),
-            (other, price(other) - 0.8 * price(first)),
-            (NO_KEY, -0.8 * price(other)),
+            (other, price(other)),
+            (NO_KEY, price(bare) - 0.8 * price(other)),
         ] {
             paint(place, key);
             funds -= cost;
