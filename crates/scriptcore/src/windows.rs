@@ -2,6 +2,8 @@
 
 pub(crate) mod button_size;
 pub(crate) mod combo;
+#[cfg(test)]
+mod create_a_sim;
 mod cursor;
 mod custom;
 pub(crate) mod custom_music;
