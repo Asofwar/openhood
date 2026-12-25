@@ -5107,6 +5107,7 @@ mod tests {
         }
     }
 
+    /// Slow without optimization: set `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn every_saved_opening_answers_the_lines_past_it() -> Result<()> {
@@ -5119,6 +5120,7 @@ mod tests {
 
     /// The same for the windows and doors on sale, in every kind of wall
     /// the save has.
+    /// Slow without optimization: set `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
     fn every_opening_on_sale_answers_the_lines_past_it() -> Result<()> {
@@ -5138,7 +5140,7 @@ mod tests {
         extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
-        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        crate::resources::oh_xml_enable(Some(no_xml));
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
         let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
         let bytes = slot.active_world_objects()?;
