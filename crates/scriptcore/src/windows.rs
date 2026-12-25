@@ -316,6 +316,7 @@ struct Window {
     /// The grid's scroll and selection state.
     grid: GridState,
     combo: Option<Box<combo::State>>,
+    slider: input::SliderParts,
 }
 
 impl Window {
@@ -702,6 +703,7 @@ impl Window {
             draw_state: 0,
             grid: GridState::default(),
             combo: (class == COMBO_BOX_CLASS).then(Box::default),
+            slider: input::SliderParts::default(),
         }
     }
 }
@@ -3050,6 +3052,7 @@ enum Family {
     Button,
     Grid,
     Scrollbar,
+    Slider,
     Text,
     Dialog,
     Other,
@@ -3066,6 +3069,7 @@ fn family(window: &Window) -> Family {
         BUTTON_CLASS | 0x03aa_4138 => Family::Button,
         GRID_CLASS => Family::Grid,
         SCROLLBAR_CLASS => Family::Scrollbar,
+        uint32::SLIDER => Family::Slider,
         DIALOG_CLASS => Family::Dialog,
         COMBO_BOX_CLASS => Family::Combo,
         _ => Family::Other,
@@ -3411,9 +3415,11 @@ fn store_area(
     };
     let button = match family(window) {
         Family::Window | Family::Text | Family::TextEdit | Family::Grid => false,
-        // For scroll bars and dialogs, slot `0x94` calls the class's slot
-        // `0x9C` first.
-        Family::Button | Family::Scrollbar | Family::Dialog | Family::Combo => true,
+        // For scroll bars, sliders and dialogs, slot `0x94` calls the class's
+        // slot `0x9C` first.
+        Family::Button | Family::Scrollbar | Family::Slider | Family::Dialog | Family::Combo => {
+            true
+        }
         Family::Other => return false,
     };
     if window.attached && area_reaches_procedures(&registry, handle) {
@@ -3515,7 +3521,7 @@ fn set_string_with(
         CAPTION_PROPERTY => {
             if matches!(
                 family(window),
-                Family::TextEdit | Family::Dialog | Family::Other
+                Family::TextEdit | Family::Slider | Family::Dialog | Family::Other
             ) {
                 return false;
             }
