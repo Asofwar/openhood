@@ -1,6 +1,5 @@
 //! Refractive model parts on actor slots share one snapshot of the lit scene.
 use super::{vertex_layouts, CameraView, GpuCube, GpuMesh, PreviewRenderer, COLOR, DEPTH};
-use crate::gpu_texture::image;
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -68,36 +67,26 @@ impl IndicatorDraw<'_> {
 
 pub(super) struct IndicatorPass {
     pipeline: RenderPipeline,
-    copy: Texture,
-    binding: BindGroup,
     instances: Buffer,
 }
 
 impl IndicatorPass {
-    pub fn new(device: &Device, preview: &PreviewRenderer, size: [u32; 2], count: usize) -> Self {
+    pub fn new(
+        device: &Device,
+        preview: &PreviewRenderer,
+        snapshot: &BindGroupLayout,
+        count: usize,
+    ) -> Self {
         let module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Actor indicator"),
             source: ShaderSource::Wgsl(include_str!("indicator.wgsl").into()),
-        });
-        let background = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Indicator refraction layout"),
-            entries: &[BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Float { filterable: true },
-                    view_dimension: TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
         });
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Indicator layout"),
             bind_group_layouts: &[
                 Some(&preview.view_layout),
                 Some(&preview.mirrors.cube_layout),
-                Some(&background),
+                Some(snapshot),
             ],
             immediate_size: 0,
         });
@@ -140,35 +129,10 @@ impl IndicatorPass {
             multiview_mask: None,
             cache: None,
         });
-        let (copy, binding) = Self::background(device, &pipeline, size);
         Self {
             pipeline,
-            copy,
-            binding,
             instances: Self::buffer(device, count),
         }
-    }
-
-    fn background(
-        device: &Device,
-        pipeline: &RenderPipeline,
-        size: [u32; 2],
-    ) -> (Texture, BindGroup) {
-        let texture = image(
-            device,
-            size,
-            COLOR,
-            TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
-        );
-        let binding = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Indicator background"),
-            layout: &pipeline.get_bind_group_layout(2),
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&texture.create_view(&Default::default())),
-            }],
-        });
-        (texture, binding)
     }
 
     fn buffer(device: &Device, count: usize) -> Buffer {
@@ -183,8 +147,6 @@ impl IndicatorPass {
     pub fn prepare(
         &mut self,
         (device, queue): (&Device, &Queue),
-        encoder: &mut CommandEncoder,
-        source: &Texture,
         draws: &[IndicatorDraw<'_>],
         (camera, sun, yaw): (&CameraView, Vec3, [f32; 2]),
     ) -> Result<()> {
@@ -196,20 +158,11 @@ impl IndicatorPass {
             );
             rows.push(draw.instance(camera, sun, yaw));
         }
-        if source.size() != self.copy.size() {
-            (self.copy, self.binding) =
-                Self::background(device, &self.pipeline, [source.width(), source.height()]);
-        }
         let data = bytemuck::cast_slice(&rows);
         if self.instances.size() < data.len() as u64 {
             self.instances = Self::buffer(device, draws.len());
         }
         queue.write_buffer(&self.instances, 0, data);
-        encoder.copy_texture_to_texture(
-            source.as_image_copy(),
-            self.copy.as_image_copy(),
-            source.size(),
-        );
         Ok(())
     }
 
@@ -217,13 +170,13 @@ impl IndicatorPass {
         &self,
         pass: &mut RenderPass<'_>,
         preview: &PreviewRenderer,
-        cube: &GpuCube,
+        (cube, snapshot): (&GpuCube, &BindGroup),
         draws: &[IndicatorDraw<'_>],
     ) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &preview.view, &[]);
         pass.set_bind_group(1, &cube.0, &[]);
-        pass.set_bind_group(2, &self.binding, &[]);
+        pass.set_bind_group(2, snapshot, &[]);
         pass.set_vertex_buffer(1, self.instances.slice(..));
         for (idx, draw) in draws.iter().enumerate() {
             let mesh = draw.mesh;

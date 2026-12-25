@@ -275,6 +275,61 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
     Ok(())
 }
 
+/// Sunset Valley saves half of its lots before anybody asked for their
+/// ground, so their records have no contours and no commonest material.
+#[test]
+fn a_lot_saved_without_contours_answers_with_its_own_ground() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The ground is cut out of the whole lot, or it is all there.
+    for (ground, expected) in [(0u8, 35), (15, 1)] {
+        let mut location = location(0, 0);
+        // The levels that have their contours.
+        location[263..267].fill(0);
+        let mut writer = PackageWriter::new();
+        let base = package(&location, 0.)?;
+        for entry in base.entries() {
+            let mut bytes = base.read(entry)?.into_owned();
+            if entry.tgi == floors::floor_mask_key(ID) {
+                bytes[16..20].fill(ground);
+            }
+            writer.add(entry.tgi, &bytes, false)?;
+        }
+        let package = Package::from_bytes(writer.finish()?)?;
+        let mut routing = routing_fixture(0, false);
+        routing
+            .lots
+            .push(lot_routing::parse(&location)?.placement());
+        let (blank, map) = flat_ground();
+        routing.terrain = Terrain::read(&package, &blank, &map)?;
+        routing.heightmap = map;
+        // The sea is all around the lot.
+        routing.sea_level = Some(2.);
+        routing.extents = Some([0., 0., 256., 256.]);
+        let _resources = mount_saved_world(package.into(), None, None)?;
+        let _reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![SavedLotBinding {
+                id: ID,
+                editable: 1,
+                reserved: 0,
+            }],
+            Default::default(),
+            Some(routing),
+        )?;
+        assert_eq!(terrain_surface::index(0.5, 0.1, 0), expected);
+        // A floor answers by itself, and a hole in it has nothing to say.
+        assert_eq!(terrain_surface::index(0.5, 0.1, 1), 6);
+        assert_eq!(terrain_surface::index(0.5, 0.9, 1), 0);
+        assert!(crate::saved_native_reader::take_refusals().is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn names_keep_table_order_and_original_text() {
     let xml = "<Root><TerrainType name=\"X\"/><TerrainType name=\"Я &amp; Z\"><Texture/></TerrainType></Root>";

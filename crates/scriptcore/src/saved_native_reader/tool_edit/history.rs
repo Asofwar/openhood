@@ -60,7 +60,9 @@ enum Command {
     Finish(Box<FinishChange>),
     Terrain(Box<TerrainChange>),
     Structure(Box<super::structure::Change>),
-    Batch(Vec<Command>),
+    /// One command of the player and what it costs beside the objects in it.
+    /// The price is charged and returned as that of `Objects` is.
+    Batch(Vec<Command>, f32),
 }
 
 pub(in crate::saved_native_reader) struct Member {
@@ -256,7 +258,7 @@ impl Command {
             }
             Self::Finish(change) => change.replace_object(old, new),
             Self::Terrain(_) | Self::Structure(_) => {}
-            Self::Batch(commands) => {
+            Self::Batch(commands, _) => {
                 for command in commands {
                     command.replace_object(old, new);
                 }
@@ -275,7 +277,7 @@ impl Command {
                         .map(|s| s.id),
                 );
             }
-            Self::Batch(commands) => {
+            Self::Batch(commands, _) => {
                 for command in commands {
                     command.discard(effects);
                 }
@@ -407,7 +409,7 @@ impl Command {
                 effects.structure(change);
                 true
             }
-            Self::Batch(commands) => {
+            Self::Batch(commands, paid) => {
                 // Apply in transaction order on redo and in reverse on undo.
                 // Do not publish notifications for a partially applied room.
                 let mut pending = Effects::default();
@@ -427,6 +429,7 @@ impl Command {
                 effects.rebuild.extend(pending.rebuild);
                 effects.retire.extend(pending.retire);
                 effects.paid += pending.paid;
+                effects.pay(if redo { *paid } else { -*paid });
                 true
             }
             Self::Terrain(change) => {
@@ -757,14 +760,9 @@ pub(crate) fn replace(old: u64, new: u64) {
     }
 }
 
-pub(crate) fn submit_finish(change: FinishChange) -> bool {
-    user_tools::running()
-        && update(|reader, effects| {
-            reader
-                .tool_history
-                .push(Command::Finish(Box::new(change)), effects);
-            true
-        })
+/// Records paint that is already in place, which cost the family `paid`.
+pub(crate) fn submit_finish(change: FinishChange, paid: f32) -> bool {
+    user_tools::running() && surfaces(None, change, paid)
 }
 
 pub(crate) fn terrain(lot: u64, stroke: Stroke<'_>) -> bool {
@@ -788,9 +786,9 @@ pub(crate) fn terrain(lot: u64, stroke: Stroke<'_>) -> bool {
     })
 }
 
-pub(super) fn structure(change: super::structure::Change) -> bool {
+pub(super) fn structure(change: super::structure::Change, paid: f32) -> bool {
     update(|reader, effects| {
-        let mut command = Command::Structure(Box::new(change));
+        let mut command = Command::Batch(vec![Command::Structure(Box::new(change))], paid);
         if !command.apply(reader, true, effects) {
             return false;
         }
@@ -807,6 +805,7 @@ pub(super) fn flight(
     created: bool,
     change: &mut Option<super::structure::Change>,
     finish: &mut Option<FinishChange>,
+    paid: f32,
 ) -> bool {
     update(|reader, effects| {
         if manager_of_object(reader, owner) != Some(lot) {
@@ -836,7 +835,10 @@ pub(super) fn flight(
             paid: 0.,
             stowed: false,
         });
-        reader.tool_history.push(Command::Batch(commands), effects);
+        effects.pay(paid);
+        reader
+            .tool_history
+            .push(Command::Batch(commands, paid), effects);
         true
     })
 }
@@ -844,16 +846,19 @@ pub(super) fn flight(
 pub(super) fn surfaces(
     geometry: Option<super::structure::Change>,
     materials: FinishChange,
+    paid: f32,
 ) -> bool {
     update(|reader, effects| {
-        let finish = Command::Finish(Box::new(materials));
-        let command = if let Some(change) = geometry {
+        let mut commands = Vec::with_capacity(2);
+        if let Some(change) = geometry {
             effects.structure(&change);
-            Command::Batch(vec![Command::Structure(Box::new(change)), finish])
-        } else {
-            finish
-        };
-        reader.tool_history.push(command, effects);
+            commands.push(Command::Structure(Box::new(change)));
+        }
+        commands.push(Command::Finish(Box::new(materials)));
+        effects.pay(paid);
+        reader
+            .tool_history
+            .push(Command::Batch(commands, paid), effects);
         true
     })
 }
@@ -861,8 +866,8 @@ pub(super) fn surfaces(
 /// Construction resources and material overrides have already been
 /// published. The caller keeps them for rollback until all managers agree.
 ///
-/// `paid` is the price of all created objects. Their command keeps it, so an
-/// undo returns exactly that.
+/// `paid` is the price of the whole room. The command keeps it, so an undo
+/// returns exactly that.
 pub(super) fn realized(
     lot: u64,
     sources: &[u64],
@@ -910,17 +915,19 @@ pub(super) fn realized(
                 creation: true,
                 blueprint: false,
                 hand: false,
-                paid,
+                paid: 0.,
                 stowed: false,
             });
-            effects.pay(paid);
             for &id in created {
                 rooms::changes::follow(reader, id);
                 effects.event(18, id, lot);
             }
         }
         effects.dirty.push(lot);
-        reader.tool_history.push(Command::Batch(batch), effects);
+        effects.pay(paid);
+        reader
+            .tool_history
+            .push(Command::Batch(batch, paid), effects);
         true
     })
 }
@@ -1314,7 +1321,9 @@ mod tests {
         history.redo.push(pending);
         assert_eq!(history.visible_counts(Build, false), (0, 0));
         assert_eq!(history.visible_counts(Blueprint, false), (0, 1));
-        history.redo.push(Command::Batch(vec![object(2, false)]));
+        history
+            .redo
+            .push(Command::Batch(vec![object(2, false)], 0.));
         assert_eq!(history.visible_counts(Build, false), (0, 2));
         assert_eq!(history.visible_counts(Build, true), (0, 0));
     }

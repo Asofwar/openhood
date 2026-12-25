@@ -271,7 +271,7 @@ fn not_found(name: &str) -> String {
     format!("world {name:?} was not found in the installation")
 }
 
-#[cfg(any(native_stubs, test))]
+#[cfg(any(native_stubs, all(test, windows)))]
 fn select_world<'a>(name: &str, sources: impl Iterator<Item = &'a Path>) -> Result<&'a Path> {
     find_world(name, sources)?.with_context(|| not_found(name))
 }

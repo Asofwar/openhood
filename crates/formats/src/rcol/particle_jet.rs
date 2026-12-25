@@ -114,6 +114,7 @@ impl JetMaterial {
         let vector = |hash| required(hash, 3).map(|[x, y, z, _]| [x, y, z]);
         let optional = |hash, default| get(hash, 1).map_or(default, |v| v[0]);
         let flag = |hash| optional(hash, 0.) > 0.;
+        let rotate = scalar(0x16bf_7a44)? != 0.;
         let destination = scalar(0x9bde_cb37)?;
         if scalar(0x2d13_b939)? != 1.
             || scalar(0x0995_e96c)? != 5.
@@ -139,8 +140,10 @@ impl JetMaterial {
             random_start: optional(0x7211_f24f, 0.),
             night_only: flag(0xac5d_0a82),
             always_on: flag(0xf019_641d),
-            rotate: scalar(0x16bf_7a44)? != 0.,
-            align: flag(0x17b7_8af6),
+            rotate,
+            // The shader has no form that turns quads and lays them along
+            // their way. Turning wins: snow asks for both.
+            align: flag(0x17b7_8af6) && !rotate,
             across: flag(0x0188_5886),
             lighting: flag(0xa15e_4594),
             direct_scale: optional(0xef27_0ee4, 0.),
@@ -225,6 +228,61 @@ impl ParticleJet {
 mod tests {
     use super::*;
     use crate::rcol::vrtf::Element;
+
+    /// A material with the fields every jet has, turned and laid along as asked.
+    fn material(rotate: f32, align: f32) -> Vec<u8> {
+        let fields: [(u32, &[f32]); 17] = [
+            (0x2d13_b939, &[1.]),
+            (0x0995_e96c, &[5.]),
+            (0x9bde_cb37, &[2.]),
+            (0x637d_aa05, &[1.; 4]),
+            (0x0081_ae98, &[40., 0.025, 10., 0.1]),
+            (0x568e_0367, &[0., 10., 20., 30.]),
+            (0xeba4_727b, &[0.; 3]),
+            (0xef36_d180, &[0.; 3]),
+            (0x1467_7578, &[0.; 3]),
+            (0x8e35_ccc0, &[0.]),
+            (0x9a6c_2ec8, &[0.02; 2]),
+            (0x891a_3133, &[0.02; 2]),
+            (0x406a_de00, &[0.001]),
+            (0x1e5b_2324, &[0.25, 2., 0.5, 0.5]),
+            (0xe29b_a4ac, &[0.6]),
+            (0x16bf_7a44, &[rotate]),
+            (0x17b7_8af6, &[align]),
+        ];
+        let mut block = b"MTNF\0\0\0\0\0\0\0\0".to_vec();
+        block.extend((fields.len() as u32).to_le_bytes());
+        let mut values = Vec::new();
+        for (hash, value) in fields {
+            let offset = 16 + 16 * fields.len() + values.len();
+            for word in [hash, 1, value.len() as u32, offset as u32] {
+                block.extend(word.to_le_bytes());
+            }
+            values.extend(value.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        block.extend(values);
+        block
+    }
+
+    #[test]
+    fn a_jet_that_turns_does_not_lie_along_its_way() -> Result<(), Error> {
+        let graph = Rcol {
+            version: 3,
+            chunks: Vec::new(),
+            external: Vec::new(),
+            public: 0,
+        };
+        for (rotate, align, expected) in [
+            (0., 1., (false, true)),
+            (1., 1., (true, false)),
+            (5., 1., (true, false)),
+            (0., 0., (false, false)),
+        ] {
+            let read = JetMaterial::read(&graph, &material(rotate, align))?;
+            assert_eq!((read.rotate, read.align), expected, "{rotate} {align}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn particle_jet_declaration_keeps_both_layouts_and_signed_ramp_coordinates() -> Result<(), Error>

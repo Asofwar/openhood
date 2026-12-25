@@ -1,4 +1,4 @@
-// Falling rain. The models use the ParticleJet stream and motion. A thinner
+// Falling rain, hail and snow. The models use the ParticleJet stream and motion. A thinner
 // rain leaves out whole births, and a depth map seen from above hides drops
 // below a cover.
 @group(3) @binding(14) var<uniform> rain_cover_projection: mat4x4<f32>;
@@ -9,8 +9,7 @@ struct RainOutput {
     @location(0) uv: vec2<f32>,
     @location(1) ramp: vec2<f32>,
     @location(2) normal: vec3<f32>,
-    @location(3) fog: f32,
-    @location(4) world: vec3<f32>,
+    @location(3) world: vec3<f32>,
 }
 
 // Births count in groups of fifty, and only the first of them fall.
@@ -27,7 +26,8 @@ fn rain_phase(clock: vec2<f32>, seed: f32, now: f32, thinning: f32) -> f32 {
 fn rain_vertex(input: JetInput) -> RainOutput {
     let phase = rain_phase(input.corner_clock.zw, input.ramp.x, input.yaw_clock.z, input.rate.x);
     let drop = jet_place(input, phase);
-    return RainOutput(drop.clip, drop.uv, drop.ramp, drop.normal, drop.fog, drop.world);
+    // Drops do not fade into the fog that they make.
+    return RainOutput(drop.clip, drop.uv, drop.ramp, drop.normal, drop.world);
 }
 
 // Any covered texel round the point hides it, so no drop comes through a seam.
@@ -48,7 +48,7 @@ fn rain_covered(world: vec3<f32>) -> bool {
 
 @fragment
 fn rain_fragment(input: RainOutput) -> @location(0) vec4<f32> {
-    let color = jet_color(JetOutput(input.clip, input.uv, input.ramp, input.normal, input.fog));
+    let color = jet_color(JetOutput(input.clip, input.uv, input.ramp, input.normal, 0.0));
     if rain_covered(input.world) {
         discard;
     }

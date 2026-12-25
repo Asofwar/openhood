@@ -13,6 +13,7 @@ use crate::{
     saved_native_reader::{lot_queries::with_world, record_unimplemented, sound_objects},
 };
 
+pub(crate) mod field;
 mod paint;
 #[cfg(test)]
 mod tests;
@@ -23,10 +24,14 @@ pub(super) const PUDDLE: u32 = 38;
 pub(in crate::saved_native_reader) struct Cache {
     palettes: HashMap<u64, Palette>,
     paint: HashMap<u64, paint::Paint>,
+    /// The commonest ground of lots saved without their contours.
+    grounds: HashMap<u64, u32>,
 }
 
 #[derive(PartialEq)]
 pub(super) enum Layers {
+    /// Water and puddles over the material map of the world.
+    World,
     Ground,
     All,
     Finish,
@@ -139,7 +144,10 @@ pub(crate) fn index(x: f32, z: f32, level: i32) -> i32 {
         let package = package.as_deref().context("missing mounted world")?;
         resolve(reader, package, [x, z], level, Layers::All)
     };
-    read().unwrap_or_else(|_| {
+    read().unwrap_or_else(|error| {
+        if crate::saved_native_reader::sacs::query_trace() {
+            eprintln!("SURFACE_FAIL x={x} z={z} level={level} check={error:#}");
+        }
         record_unimplemented("World_GetTerrainSurfaceTypeImpl");
         0
     }) as i32
@@ -281,43 +289,50 @@ fn lot_surface(
     if layers != Layers::Finish && has_puddle(reader, package, id, part)? {
         return Ok(PUDDLE);
     }
-    if matches!(layers, Layers::Finish | Layers::All) {
-        let finish = with_world(reader, Some(package), |world| {
-            let lot = world.lot(id).ok_or(crate::route_plan::Unsupported)?;
-            if lot.layer(part.level).is_none() {
-                return Ok(0);
-            }
-            lot.floor_finish(part.tile, part.level, part.sector.trailing_zeros() as usize)
-        })
-        .ok()
-        .context("invalid floor finish grid")?;
-        let cache = &mut reader.terrain_surfaces;
-        if finish != 0 {
-            let material = cache
-                .palettes
-                .entry(id)
-                .or_default()
-                .mounted_surface(package, id, finish)?;
+    match layers {
+        Layers::World => return Ok(0),
+        Layers::Finish => return finish(reader, package, id, part),
+        Layers::All => {
+            let material = finish(reader, package, id, part)?;
             if material != 0 {
                 return Ok(material);
             }
         }
-        if layers == Layers::Finish {
-            return Ok(0);
-        }
+        Layers::Ground | Layers::Paint => {}
     }
     if matches!(layers, Layers::All | Layers::Paint) {
-        let cache = &mut reader.terrain_surfaces;
-        let paint = match cache.paint.entry(id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(paint::Paint::read(&Lot::read(package, id)?)?),
-        };
-        if let Some(texture) = paint.texture(part)? {
-            let material = brush_surface(texture)?;
-            if material != 0 {
-                return Ok(material);
-            }
+        let material = painted(reader, package, id, part)?;
+        if material != 0 {
+            return Ok(material);
         }
     }
     surface::contour(reader, package, id, part)
+}
+
+/// The material of the floor laid on a part, or zero.
+fn finish(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
+    let finish = with_world(reader, Some(package), |world| {
+        let lot = world.lot(id).ok_or(crate::route_plan::Unsupported)?;
+        if lot.layer(part.level).is_none() {
+            return Ok(0);
+        }
+        lot.floor_finish(part.tile, part.level, part.sector.trailing_zeros() as usize)
+    })
+    .ok()
+    .context("invalid floor finish grid")?;
+    if finish == 0 {
+        return Ok(0);
+    }
+    let palettes = &mut reader.terrain_surfaces.palettes;
+    let palette = palettes.entry(id).or_default();
+    palette.mounted_surface(package, id, finish)
+}
+
+/// The material of the paint on a part, or zero.
+fn painted(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
+    let paint = match reader.terrain_surfaces.paint.entry(id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(paint::Paint::read(&Lot::read(package, id)?)?),
+    };
+    paint.texture(part)?.map_or(Ok(0), brush_surface)
 }
