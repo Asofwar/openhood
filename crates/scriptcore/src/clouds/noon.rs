@@ -22,6 +22,8 @@ const HORIZON_LIGHT_ROW: usize = 19;
 const HORIZON_DARK_ROW: usize = 23;
 /// The brightest color of a map.
 const MAP_SCALE: f32 = 1.5;
+/// The brightest horizon the scene takes.
+const BRIGHTEST: f32 = 8.;
 
 /// One sky state at noon.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,13 +46,20 @@ pub(crate) fn read(
     };
     let distances = |name: &str| {
         let bytes = ini(name).ok_or_else(|| format!("{name} is missing"))?;
-        track(
+        let fog = track(
             name,
             &bytes,
             "FogDistance",
             ["start", "end", "curve"],
             [Some(300.), Some(2000.), Some(1.)],
-        )
+        )?;
+        // Two usable states stay usable when the clouds blend them.
+        let [start, end, curve] = fog;
+        if start >= 0. && end > start && curve > 0. {
+            Ok(fog)
+        } else {
+            Err(format!("{name} has an unusable FogDistance {fog:?}"))
+        }
     };
     std::array::from_fn(|index| {
         let state = &files[index];
@@ -65,14 +74,19 @@ pub(crate) fn read(
         let name = &state.sky_ini;
         let sky = ini(name).ok_or_else(|| format!("{name} is missing"))?;
         let color = |prefix| {
-            track(
+            let color = track(
                 name,
                 &sky,
                 prefix,
                 ["red", "green", "blue"],
                 [None, None, None],
-            )
-            .map(|color| color.map(|channel| channel / 255.))
+            )?
+            .map(|channel| channel / 255.);
+            if color.iter().all(|value| (0.0..=BRIGHTEST).contains(value)) {
+                Ok(color)
+            } else {
+                Err(format!("{name} has an unusable {prefix}"))
+            }
         };
         Ok(Noon {
             distances: distances(&state.light_ini)?,
@@ -257,6 +271,37 @@ mod tests {
         assert_eq!(haze(&states, 1.5, 0., 0.), None);
         assert_eq!(haze(&states, 0., 1., 0.), None);
         assert_eq!(states[2], Err("Sky_OvercastSky is missing".into()));
+    }
+
+    #[test]
+    fn numbers_that_make_no_fog_leave_the_haze_unknown() {
+        let files = state_files(0, "");
+        let one = |light: &str, sky: Vec<u8>| {
+            let light = format!("[FogDistance1]\n{light}\ntimeOfDay = 12\n").into_bytes();
+            let [clear, ..] = read(
+                &files,
+                |_| None,
+                |name| match name {
+                    "Sky_ClearLight" => Some(light.clone()),
+                    "Sky_ClearSky" => Some(sky.clone()),
+                    _ => None,
+                },
+            );
+            clear.map(|_| ())
+        };
+        assert_eq!(one("start = 0\nend = 9\ncurve = 1", sky(0)), Ok(()));
+        for (light, numbers) in [
+            ("start = 0\nend = 9\ncurve = 0", "[0.0, 9.0, 0.0]"),
+            ("start = -1\nend = 9\ncurve = 1", "[-1.0, 9.0, 1.0]"),
+            ("start = 9\nend = 9\ncurve = 1", "[9.0, 9.0, 1.0]"),
+        ] {
+            let error = format!("Sky_ClearLight has an unusable FogDistance {numbers}");
+            assert_eq!(one(light, sky(0)), Err(error));
+        }
+        assert_eq!(
+            one("start = 0\nend = 9\ncurve = 1", sky(9000)),
+            Err("Sky_ClearSky has an unusable HorizonDark".into())
+        );
     }
 
     #[test]
