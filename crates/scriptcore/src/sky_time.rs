@@ -52,27 +52,21 @@ pub(crate) fn for_save(slot: &crate::save_slot::IndexedSaveSlot) -> Result<SkyTi
 #[cfg(native_stubs)]
 pub(crate) fn for_world(
     package: &oh_dbpf::Package,
-    shared: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    shared: impl FnOnce() -> Option<Vec<u8>>,
 ) -> Result<SkyTimes> {
     let mut entries = package.entries().iter().filter(|entry| entry.tgi == KEY);
     if let Some(entry) = entries.next() {
         ensure!(entries.next().is_none(), "duplicate SkyCommon.ini");
         return parse(&package.read(entry)?);
     }
-    let bytes = shared()?.context("no SkyCommon.ini in the world or the installation")?;
+    let bytes = shared().context("no SkyCommon.ini in the world or the settings of the game")?;
     parse(&bytes)
 }
 
-/// `SkyCommon.ini` of the installed packages, then of the loose settings.
+/// The `SkyCommon.ini` that all worlds share, a loose file of the game. No
+/// package holds a shared one: a copy in a package belongs to one world.
 #[cfg(native_stubs)]
-pub(crate) fn shared() -> Result<Option<Vec<u8>>> {
-    Ok(crate::resources::find_installed_resource(KEY)?
-        .map(std::borrow::Cow::into_owned)
-        .or_else(loose))
-}
-
-#[cfg(native_stubs)]
-pub(crate) fn loose() -> Option<Vec<u8>> {
+pub(crate) fn shared() -> Option<Vec<u8>> {
     crate::resources::game_file("GameData/Shared/NonPackaged/Ini/SkyCommon.ini")
 }
 
@@ -178,6 +172,27 @@ mod tests {
             SkyTimes {
                 sunrise: 6.0,
                 sunset: 18.1
+            }
+        );
+        Ok(())
+    }
+
+    /// Other worlds of the installation bring their own `SkyCommon.ini`. The
+    /// first of them once answered for Sunset Valley.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn the_shared_sky_is_not_the_sky_of_another_world() -> Result<()> {
+        crate::resources::configure_for_tests()?;
+        let of_a_world = crate::resources::find_installed_resource(KEY)?;
+        let of_a_world = of_a_world.context("no installed world has its own sky")?;
+        let shared = shared().context("no shared sky")?;
+        ensure!(*of_a_world != *shared, "the two files are the same");
+        assert_eq!(
+            parse(&shared)?,
+            SkyTimes {
+                sunrise: 6.0,
+                sunset: 18.0
             }
         );
         Ok(())

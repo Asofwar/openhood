@@ -45,7 +45,7 @@ impl Route {
     }
 }
 
-/// Route filter record version 5.
+/// Route filter record with the fields of version 5.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
     /// Primary and secondary option banks, followed by the follower's lock key.
@@ -128,10 +128,13 @@ pub enum Error {
     Trailing(&'static str),
 }
 
-/// Decodes a routing route version 8 using its counted sections.
+/// Decodes a routing route using its counted sections.
+///
+/// Saves hold version 8, installed worlds also 4 and 6. A field that an older
+/// version does not hold is zero or empty.
 pub fn parse_route(bytes: &[u8]) -> Result<Route, Error> {
     let mut input = Reader::new(bytes, "route");
-    input.version(8)?;
+    let version = input.version(&[4, 6, 8])?;
 
     let initial_arrays = [
         input.counted(4, Reader::word)?,
@@ -142,7 +145,9 @@ pub fn parse_route(bytes: &[u8]) -> Result<Route, Error> {
     let routing_words = input.words()?;
 
     input.marker(0x0538_3C7F)?;
-    let filter_words = input.words()?;
+    let [first, second, third] = input.words()?;
+    let fourth = if version >= 7 { input.word()? } else { 0 };
+    let filter_words = [first, second, third, fourth];
     let filter = parse_filter(&mut input)?;
 
     input.marker(0x0538_3D30)?;
@@ -160,12 +165,24 @@ pub fn parse_route(bytes: &[u8]) -> Result<Route, Error> {
     };
 
     input.marker(0x0538_3DC9)?;
-    let signed_count = i32::from_le_bytes(input.take()?);
-    let count = usize::try_from(signed_count).map_err(|_| Error::Count(input.kind))?;
+    let count = if version >= 5 {
+        let count = i32::from_le_bytes(input.take()?);
+        usize::try_from(count).map_err(|_| Error::Count(input.kind))?
+    } else {
+        0
+    };
+    // Version 6 holds three floats of a position, and what the game then has
+    // in the fourth is not known.
+    if version < 7 && count != 0 {
+        return Err(Error::Version {
+            kind: "route position",
+            version,
+        });
+    }
     let positions = input.records(count, 16, Reader::floats)?;
     let position_objects = input.records(count, 8, Reader::object)?;
     let position_flag = (count != 0).then(|| input.boolean()).transpose()?;
-    let final_word = input.word()?;
+    let final_word = if version >= 8 { input.word()? } else { 0 };
     input.finish()?;
 
     Ok(Route {
@@ -187,42 +204,56 @@ pub fn parse_route(bytes: &[u8]) -> Result<Route, Error> {
 
 fn parse_filter(input: &mut Reader<'_>) -> Result<Filter, Error> {
     let version = u32::from(input.half()?);
-    if version != 5 {
+    if !(1..=5).contains(&version) {
         return Err(Error::Version {
             kind: "route filter",
             version,
         });
     }
+    let primary = match version {
+        1 => input.word()?.into(),
+        _ => input.object()?,
+    };
+    let secondary = if version >= 5 { input.object()? } else { 0 };
     Ok(Filter {
-        leading_objects: input.objects()?,
+        leading_objects: [primary, secondary, input.object()?],
         leading_lists: [
             input.counted(8, Reader::object)?,
             input.counted(8, Reader::object)?,
         ],
-        trailing_object: input.object()?,
-        trailing_list: input.counted(8, Reader::object)?,
+        trailing_object: if version >= 3 { input.object()? } else { 0 },
+        trailing_list: if version >= 4 {
+            input.counted(8, Reader::object)?
+        } else {
+            Vec::new()
+        },
     })
 }
 
 /// Decodes a routing goal version 6 with its four registered destination variants.
+///
+/// Saves hold destinations of version 4, installed worlds also 2. The slots of
+/// an older version have no type and no flag. The result counts as version 4.
 pub fn parse_goal(bytes: &[u8]) -> Result<RouteGoal, Error> {
     let mut input = Reader::new(bytes, "route goal");
-    input.version(6)?;
+    input.version(&[6])?;
     let destination_version = input.word()?;
     let count = input.word()? as usize;
-    if destination_version != 4 {
+    if !(2..=4).contains(&destination_version) {
         return Err(Error::Version {
             kind: "route goal destination",
             version: destination_version,
         });
     }
-    let destinations = input.records(count, 24, parse_destination)?;
+    let destinations = (0..input.fitting(count, 24)?)
+        .map(|_| parse_destination(&mut input, destination_version))
+        .collect::<Result<_, _>>()?;
     let trailing_word = input.word()?;
     let trailing_objects = input.objects()?;
     let trailing_values = input.counted(4, Reader::float)?;
     input.finish()?;
     Ok(RouteGoal {
-        destination_version,
+        destination_version: 4,
         destinations,
         trailing_word,
         trailing_objects,
@@ -230,7 +261,7 @@ pub fn parse_goal(bytes: &[u8]) -> Result<RouteGoal, Error> {
     })
 }
 
-fn parse_destination(input: &mut Reader<'_>) -> Result<Destination, Error> {
+fn parse_destination(input: &mut Reader<'_>, version: u32) -> Result<Destination, Error> {
     let type_id = input.word()?;
     let tag = input.word()?;
     let weight = input.float()?;
@@ -257,8 +288,8 @@ fn parse_destination(input: &mut Reader<'_>) -> Result<Destination, Error> {
         },
         SLOTS => DestinationShape::SlotArray {
             object_fields: input.objects()?,
-            slot_type: input.word()?,
-            flag: input.boolean()?,
+            slot_type: if version >= 3 { input.word()? } else { 0 },
+            flag: version >= 4 && input.boolean()?,
             slots: input.counted(8, |reader| Ok((reader.word()?, reader.float()?)))?,
         },
         _ => return Err(Error::DestinationType(type_id)),
@@ -335,10 +366,10 @@ impl<'a> Reader<'a> {
         Ok(values)
     }
 
-    fn version(&mut self, expected: u32) -> Result<(), Error> {
+    fn version(&mut self, known: &[u32]) -> Result<u32, Error> {
         let version = u32::from(self.half()?);
-        if version == expected {
-            Ok(())
+        if known.contains(&version) {
+            Ok(version)
         } else {
             Err(Error::Version {
                 kind: self.kind,
@@ -356,16 +387,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The count, if so many records of at least this width can follow.
+    fn fitting(&self, count: usize, min_width: usize) -> Result<usize, Error> {
+        if count > self.remaining.len() / min_width {
+            return Err(Error::Count(self.kind));
+        }
+        Ok(count)
+    }
+
     fn records<T>(
         &mut self,
         count: usize,
         min_width: usize,
         read: fn(&mut Self) -> Result<T, Error>,
     ) -> Result<Vec<T>, Error> {
-        if count > self.remaining.len() / min_width {
-            return Err(Error::Count(self.kind));
-        }
-        (0..count).map(|_| read(self)).collect()
+        (0..self.fitting(count, min_width)?)
+            .map(|_| read(self))
+            .collect()
     }
 
     fn counted<T>(
