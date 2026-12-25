@@ -1,4 +1,5 @@
-use oh_world::lot::{CharacterFrame, LotScene, LotSpec, ObjectSpec, RoomSpec};
+use oh_formats::types;
+use oh_world::lot::{AssetKey, CharacterFrame, LotScene, LotSpec, ObjectSpec, RoomSpec};
 use serde_json::{json, Value};
 
 #[test]
@@ -44,6 +45,25 @@ fn ground_edits_preserve_characters_and_reject_mismatched_grids() -> anyhow::Res
     assert!(scene.set_ground_heights([2, 1], &[f32::NAN; 6]).is_err());
     assert_eq!(scene.snapshot().unwrap().terrain.heights, heights);
     assert_eq!(scene.character(2).unwrap().tick, 3);
+    Ok(())
+}
+
+/// The live lot takes the finish of a painted surface as one of its materials.
+#[test]
+fn a_composed_finish_is_a_texture_of_the_lot() -> anyhow::Result<()> {
+    let mut scene = LotScene::default();
+    scene.replace_json(&serde_json::to_vec(&fixture())?)?;
+    let mut lot = scene.snapshot().unwrap();
+    let mut finish = |type_id| {
+        lot.materials[0].texture = Some(AssetKey(oh_dbpf::Tgi {
+            type_id,
+            group: 0,
+            instance: 1,
+        }));
+        lot.validate().is_ok()
+    };
+    assert!(finish(types::IMAG_PNG));
+    assert!(!finish(types::OBJD));
     Ok(())
 }
 
