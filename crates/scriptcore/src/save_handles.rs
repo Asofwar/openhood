@@ -3241,6 +3241,8 @@ mod tests {
     use super::*;
 
     mod lot_surfaces;
+    #[cfg(native_stubs)]
+    mod post_load;
     mod weather_cover;
 
     fn puddle_lot_fixture(
