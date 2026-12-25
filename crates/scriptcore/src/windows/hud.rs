@@ -174,8 +174,12 @@ impl Window {
             || registry.popup_drawable(handle).is_some();
         let button = family(self) == Family::Button;
         let combo = self.combo.is_some();
+        let edit = family(self) == Family::TextEdit;
+        let enabled = self.flags & 2 != 0;
         let fill = if self.scene_manager || button && drawable {
             0
+        } else if edit && !drawable {
+            text_edit::typing::colors(self)[if enabled { 1 } else { 3 }]
         } else {
             self.word_or(FILL_COLOR, 0)
         };
@@ -186,8 +190,8 @@ impl Window {
             }
             _ => "",
         };
-        if !self.scene_manager && !self.camera_flash && fill == 0 && !drawable && caption.is_empty()
-        {
+        let silent = !drawable && !edit && caption.is_empty();
+        if !self.scene_manager && !self.camera_flash && fill == 0 && silent {
             return None;
         }
         let (local_clip, clip) = layer.clips(ancestors, screen)?;
@@ -196,9 +200,16 @@ impl Window {
             return None;
         }
         intersect(clip, bounds(corners))?;
-        let border = if button { 0xeec1_d006 } else { TEXT_BORDER };
+        let border = if button {
+            0xeec1_d006
+        } else if edit {
+            float_fields::EDIT_BORDER
+        } else {
+            TEXT_BORDER
+        };
         let mut text_border = match self.properties.get(&border) {
             Some(PropertyValue::Rect(rect)) => *rect,
+            _ if edit => [4.; 4],
             _ => [0.0; 4],
         };
         let buttons = self.state_word().unwrap_or(self.draw_state);
@@ -215,11 +226,23 @@ impl Window {
             self.combo_text_color()
         } else if button {
             button_color(self, buttons)
+        } else if edit {
+            text_edit::typing::colors(self)[if enabled { 0 } else { 2 }]
         } else {
             self.word_or(0x6f43_fccd, u32::MAX)
         };
-        let align = if button { 0xeec1_d00c } else { 0x6f43_fccf };
-        let mut overflow = self.word_or(align + 3, if combo { 2 } else { 0 });
+        let align = if button {
+            0xeec1_d00c
+        } else if edit {
+            0x0ff1_173d
+        } else {
+            0x6f43_fccf
+        };
+        let mut overflow = if edit {
+            1
+        } else {
+            self.word_or(align + 3, if combo { 2 } else { 0 })
+        };
         if button && overflow == 0 && !matches!(self.word_or(0xeec1_d003, 1), 2 | 3) {
             overflow = 2;
         }
@@ -245,7 +268,11 @@ impl Window {
             text_border,
             horizontal_align: self.word_or(align, 4),
             vertical_align: self.word_or(align + 1, 3),
-            word_wrap: self.word_or(align + 2, if button || combo { 0 } else { 5 }),
+            word_wrap: if edit {
+                text_edit::typing::word_wrap(self)
+            } else {
+                self.word_or(align + 2, if button || combo { 0 } else { 5 })
+            },
             overflow,
             font_family: "".as_ptr(),
             font_family_len: 0,
@@ -531,7 +558,8 @@ fn publish<'a>(
             continue;
         }
         window.text = caption.as_ptr();
-        if !caption.is_empty() {
+        // The caret of an empty field has the height of its font.
+        if !caption.is_empty() || window.class == TEXT_EDIT_CLASS {
             if let Some(style) = style(window.font_id) {
                 window.font_pixels = style.pixels;
                 window.line_spacing = style.line_spacing;

@@ -68,8 +68,7 @@ fn keyboard(m: egui::Modifiers) -> i32 {
     i32::from(m.shift) | (i32::from(m.ctrl) << 1) | (i32::from(m.alt) << 2)
 }
 
-/// Trigger maps use virtual key codes. Only key edges enter the queue, never
-/// text, paste contents, or other editor events.
+/// Trigger maps and text fields use virtual key codes.
 fn virtual_key(key: egui::Key) -> Option<i32> {
     use egui::Key::*;
     Some(match key {
@@ -126,6 +125,8 @@ fn queued(event: &Event) -> bool {
         event,
         Event::ModifiersChanged(_)
             | Event::Key { .. }
+            | Event::Text(_)
+            | Event::Paste(_)
             | Event::PointerMoved(_)
             | Event::MouseWheel { .. }
             | Event::PointerButton { .. }
@@ -402,6 +403,18 @@ impl Layer {
                         repeat,
                     } => {
                         self.mouse.modifiers = modifiers;
+                        // Only what holds the keyboard hears a held key again.
+                        if repeat && self.mouse.claimed.contains(&key) {
+                            if let (Some(send), Some(code)) = (
+                                self.source.queue_key,
+                                virtual_key(physical_key.unwrap_or(key)),
+                            ) {
+                                ensure!(
+                                    send(code, keyboard(modifiers), 2) > 0,
+                                    "the UI manager rejected a repeated key"
+                                );
+                            }
+                        }
                         if !repeat {
                             let mut owned = false;
                             if let (Some(send), Some(code)) = (
@@ -423,6 +436,17 @@ impl Layer {
                         }
                         if pressed && self.mouse.claimed.contains(&key) {
                             consume.push((modifiers, key));
+                        }
+                        continue;
+                    }
+                    Event::Text(ref text) | Event::Paste(ref text) => {
+                        if let Some(send) = self.source.queue_text {
+                            let paste = matches!(event, Event::Paste(_));
+                            // SAFETY: the bytes stay borrowed during the call,
+                            // which copies them.
+                            let status =
+                                unsafe { send(text.as_ptr(), text.len(), u8::from(paste)) };
+                            ensure!(status > 0, "the UI manager rejected typed text");
                         }
                         continue;
                     }

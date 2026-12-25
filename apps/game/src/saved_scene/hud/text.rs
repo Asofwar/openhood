@@ -6,8 +6,12 @@ use std::{
 };
 
 use anyhow::{ensure, Result};
-use eframe::egui::{self, text::LayoutJob, Align, FontFamily, FontId, Painter, Pos2, Rect};
-use oh_scriptcore::ui_frame::{UiWindowV1, VisitUiFontV1};
+use eframe::egui::{
+    self,
+    text::{CCursor, LayoutJob},
+    Align, Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Vec2,
+};
+use oh_scriptcore::ui_frame::{UiEditV1, UiWindowV1, VisitUiFontV1};
 
 use super::geometry::{tint, Plane};
 
@@ -86,6 +90,7 @@ impl Fonts {
         painter: &Painter,
         plane: &Plane,
         window: &UiWindowV1,
+        edit: Option<UiEditV1>,
         visit: Option<VisitUiFontV1>,
     ) -> Result<bool> {
         let color = tint(window.text_color, window.color);
@@ -137,6 +142,10 @@ impl Fonts {
         if line_height > 0. {
             job.sections[0].format.line_height = Some(line_height);
         }
+        if let Some(edit) = edit {
+            let selected = tint(edit.selected_text_color, window.color);
+            color_selection(&mut job, edit.selection, selected);
+        }
         if ellipsis {
             job.wrap.max_rows = if wrap {
                 (area.height() / line_height.max(1.)).floor().max(1.) as usize
@@ -161,6 +170,7 @@ impl Fonts {
         // Keep row UVs in atlas texels until epaint tessellates the frame.
         // The atlas can grow after another label is laid out.
         let local_origin = egui::vec2(x, y);
+        let marks = edit.map(|edit| marks(&galley, local_origin, edit));
         let g = Arc::make_mut(&mut galley);
         g.mesh_bounds = Rect::NOTHING;
         for row in &mut g.rows {
@@ -187,9 +197,81 @@ impl Fonts {
         } else {
             plane.clip
         };
-        painter
-            .with_clip_rect(clip)
-            .galley(Pos2::ZERO, galley, color);
+        let painter = painter.with_clip_rect(clip);
+        if let Some((edit, (selection, _))) = edit.zip(marks.as_ref()) {
+            for &area in selection {
+                plane.fill_area(&painter, area, tint(edit.selection_color, window.color));
+            }
+        }
+        painter.galley(Pos2::ZERO, galley, color);
+        if let Some((edit, (_, Some(caret)))) = edit.zip(marks) {
+            plane.fill_area(&painter, caret, tint(edit.caret_color, window.color));
+        }
         Ok(true)
     }
 }
+
+/// Splits the only section of a text around its selection.
+fn color_selection(job: &mut LayoutJob, [start, end]: [u32; 2], color: Color32) {
+    let byte = |character: u32| {
+        let mut places = job.text.char_indices().map(|(at, _)| at);
+        places.nth(character as usize).unwrap_or(job.text.len())
+    };
+    let (start, end) = (byte(start), byte(end));
+    if start >= end {
+        return;
+    }
+    let format = job.sections[0].format.clone();
+    let mut selected = format.clone();
+    selected.color = color;
+    let text = std::mem::take(&mut job.text);
+    job.sections.clear();
+    for (part, format) in [
+        (&text[..start], format.clone()),
+        (&text[start..end], selected),
+        (&text[end..], format),
+    ] {
+        if !part.is_empty() {
+            job.append(part, 0., format);
+        }
+    }
+}
+
+/// The areas behind selected characters, one a row, and the caret's.
+fn marks(galley: &Galley, origin: Vec2, edit: UiEditV1) -> (Vec<Rect>, Option<Rect>) {
+    let place = |character: u32| {
+        let cursor = CCursor::new(character as usize);
+        galley.pos_from_cursor(cursor).translate(origin)
+    };
+    let [first, last] = edit.selection.map(place);
+    let selection = if edit.selection[0] >= edit.selection[1] {
+        Vec::new()
+    } else {
+        galley
+            .rows
+            .iter()
+            .map(|row| row.rect().translate(origin))
+            .filter(|row| row.center().y >= first.min.y && row.center().y <= last.max.y)
+            .map(|mut row| {
+                if row.y_range().contains(first.center().y) {
+                    row.min.x = first.min.x;
+                }
+                if row.y_range().contains(last.center().y) {
+                    row.max.x = last.min.x;
+                }
+                row
+            })
+            .collect()
+    };
+    let caret = (edit.caret != u32::MAX).then(|| {
+        let mut caret = place(edit.caret);
+        // It covers the end of the character before it.
+        caret.min.x -= f32::from(u8::from(edit.caret > 0));
+        caret.max.x = caret.min.x + 1.;
+        caret
+    });
+    (selection, caret)
+}
+
+#[cfg(test)]
+mod tests;
