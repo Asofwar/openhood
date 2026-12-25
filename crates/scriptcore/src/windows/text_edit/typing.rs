@@ -117,7 +117,7 @@ pub(in crate::windows) fn character(
         let content = Content::read(window);
         let mut range = content.selection();
         if range.is_empty() && state & OVERWRITE != 0 {
-            range.end += 1;
+            range.end = next(&content.text, content.caret);
         }
         range
     };
@@ -351,7 +351,7 @@ pub(in crate::windows) fn drawn(
     let mut caret = visible && selection.is_empty();
     if caret && state & OVERWRITE != 0 {
         caret = false;
-        selection.end += 1;
+        selection.end = next(&content.text, content.caret);
     } else if !focused && state & HIDE_INACTIVE_SELECTION != 0 {
         selection.end = selection.start;
     }

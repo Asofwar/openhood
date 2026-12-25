@@ -230,6 +230,36 @@ fn the_clipboard_gives_one_line_and_the_insert_key_overwrites() {
 }
 
 #[test]
+fn overwriting_takes_the_whole_next_character() {
+    for (text, marked) in [("\u{1f600}", 1), ("e\u{301}", 2)] {
+        let field = Field::new(&[]);
+        field.typed(text);
+        field.key(HOME, 0);
+        field.key(45, 0);
+        lock(&field.windows).input.focus_fixture(field.handle);
+        let edit = drawn(&lock(&field.windows), field.handle, Instant::now()).unwrap();
+        assert_eq!(edit.selection, [0, marked], "{text:?}");
+        field.typed("x");
+        assert_eq!(field.text(), "x|", "{text:?}");
+        field.typed("y");
+        assert_eq!(field.text(), "xy|", "{text:?}");
+    }
+}
+
+#[test]
+fn control_does_not_widen_a_deletion_or_select_everything() {
+    let field = Field::new(&[]);
+    field.typed("Bella Goth");
+    field.key(65, CONTROL);
+    assert_eq!(field.text(), "Bella Goth|");
+    field.key(8, CONTROL);
+    assert_eq!(field.text(), "Bella Got|");
+    field.key(HOME, 0);
+    field.key(46, CONTROL);
+    assert_eq!(field.text(), "|ella Got");
+}
+
+#[test]
 fn the_caret_blinks_with_the_keyboard_and_counts_characters() {
     let field = Field::new(&[]);
     field.typed("\u{1f600}b");
