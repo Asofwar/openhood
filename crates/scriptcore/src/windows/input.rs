@@ -5,6 +5,7 @@ use crate::ui_frame::{LivePointerV1, UiMouseV1};
 mod button;
 mod combo_box;
 mod focus;
+mod grid_control;
 mod hit;
 mod scroll;
 #[cfg(test)]
@@ -244,6 +245,7 @@ impl Router<'_> {
             if self.trigger_pointer(window, event)
                 || self.handled(event)
                 || self.scroll_control(event)
+                || self.grid_control(event)
                 || self.button(window, input.kind)
                 || self.combo_control(event)
             {

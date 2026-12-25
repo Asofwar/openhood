@@ -1,5 +1,5 @@
-//! Input for the direct bars owned by a ScrollWindow. Popup grids and
-//! ordinary controls have their own command routing.
+//! The scroll bar's own mouse procedure. A changed value goes out as a command
+//! that a ScrollWindow or the script answers.
 use super::*;
 use std::time::Instant;
 
@@ -26,12 +26,14 @@ impl WindowRegistry {
         let bar = self.windows.get(&handle)?;
         if !bar.attached
             || family(bar) != Family::Scrollbar
-            || !SCROLLBAR_IDS.contains(&bar.id)
             || bar.flags & 3 != 3
+            // OpenHood does not move a grid with the bars the grid made.
+            || self
+                .grid_window(bar.parent?)
+                .is_some_and(|grid| grid.grid.owns_bar(handle))
         {
             return None;
         }
-        scroll_window::modes(self, bar.parent?)?;
         Some(usize::from(
             scrollbar_field(bar, SCROLLBAR_ORIENTATION) != 1,
         ))
@@ -276,6 +278,49 @@ impl Router<'_> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// `ItemGrid` keeps its scroll bars beside the grid and scrolls it itself.
+    #[test]
+    fn a_bar_beside_a_grid_reports_its_value_to_the_script() {
+        use std::cell::RefCell;
+        let mut r = WindowRegistry::new();
+        r.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., 200., 80.]);
+        let (h, _) = r.create(SCROLLBAR_CLASS).unwrap();
+        let bar = r.windows.get_mut(&h).unwrap();
+        bar.set_requested_area([0., 0., 16., 80.]);
+        bar.properties.extend(
+            [
+                (SCROLLBAR_ORIENTATION, 2),
+                (SCROLLBAR_MIN, 0),
+                (SCROLLBAR_TOP, 10),
+                (SCROLLBAR_VISIBLE, 2),
+                (SCROLLBAR_VALUE, 3),
+                (SCROLLBAR_ARROW, 1),
+            ]
+            .map(|(id, value)| (id, PropertyValue::Signed(value))),
+        );
+        bar.events.insert(scroll_window::CHANGED);
+        let windows = Mutex::new(r);
+        add_child(&windows, &|_| {}, MAIN_WINDOW, h);
+        let sent = RefCell::new(Vec::new());
+        let callback = |event: UiEvent| {
+            sent.borrow_mut().push(event.kind);
+            1
+        };
+        let router = Router {
+            windows: &windows,
+            callback: &callback,
+        };
+        for kind in [DOWN, UP] {
+            assert!(router.scroll_control(UiEvent {
+                area: [8., 79., 0., 0.],
+                ..window_event(h, kind, 1000)
+            }));
+        }
+        let value = scrollbar_field(&lock(&windows).windows[&h], SCROLLBAR_VALUE);
+        assert_eq!(value, 4);
+        assert_eq!(sent.take(), [scroll_window::CHANGED]);
+    }
 
     #[test]
     fn dragging_and_holding_use_the_same_track_and_release_capture() {
