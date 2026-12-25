@@ -99,6 +99,7 @@ impl TerrainFog {
     }
 
     /// Adds submerged-terrain fog below the given lot-local water surface height.
+    /// The tint can be as bright as the horizon of the weather.
     pub fn with_underwater(
         mut self,
         surface_y: f32,
@@ -115,7 +116,7 @@ impl TerrainFog {
             "invalid underwater terrain fog surface or scale"
         );
         ensure!(
-            tint.iter().all(|channel| (0.0..=1.0).contains(channel)),
+            tint.iter().all(|channel| (0.0..=8.0).contains(channel)),
             "invalid underwater terrain fog tint"
         );
         let [r, g, b] = tint;
@@ -1065,7 +1066,7 @@ mod tests {
         ] {
             assert!(fog.with_underwater(surface, depth, murk, tint).is_err());
         }
-        assert!(fog.with_underwater(-2., 0.25, 0., [1.1, 1., 0.]).is_err());
+        assert!(fog.with_underwater(-2., 0.25, 0., [8.1, 1., 0.]).is_err());
         assert!(fog
             .with_underwater(-2., 0.25, 0., [f32::NAN, 1., 0.])
             .is_err());

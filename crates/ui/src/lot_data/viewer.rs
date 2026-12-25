@@ -215,11 +215,18 @@ impl ClearNoonFog {
         let parameters = profile
             .fog_parameters(self.authored, focus_distance)
             .context("DrawDistance fog properties are unavailable")?;
-        let fog = TerrainFog::new(parameters, self.horizon)?;
+        self.over_water(parameters, self.horizon)
+    }
+
+    /// Fog above the sea and the tint below it, for the effective distances and the
+    /// horizon of the sky. The color of the water stays that of a clear noon, as the
+    /// sea itself does.
+    fn over_water(self, parameters: [f32; 3], horizon: [f32; 3]) -> Result<TerrainFog> {
+        let fog = TerrainFog::new(parameters, [0.; 3])?.with_weather(parameters, horizon, 0.)?;
         if let Some(water_color) = self.water_color {
             // The ordinary camera uses the effective fog end to tint the water and scale depth.
             let tint_weight = ((parameters[1] - 100.) / 2_000.).clamp(0., 1.);
-            let tint = Vec3::from_array(self.horizon)
+            let tint = Vec3::from_array(horizon)
                 .lerp(Vec3::from_array(water_color), tint_weight)
                 .to_array();
             fog.with_underwater(self.sea_surface_y, 5. * tint_weight, 0.04, tint)
