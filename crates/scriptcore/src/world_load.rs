@@ -161,14 +161,23 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
         .context("set OPENHOOD_GAME_DIR")?;
     let root = PathBuf::from(root).canonicalize()?;
     let install = GameInstall::discover(&root)?;
-    let world = select_world(name, install.sources().iter().map(|source| source.path()))?;
-    let path = world.canonicalize()?;
+    let world = find_world(name, install.sources().iter().map(|source| source.path()))?;
+    // A world from the store lies in the player's folder.
+    #[cfg(native_stubs)]
+    if world.is_none() {
+        return open_world(installed_world_path(name)?);
+    }
+    let path = world.with_context(|| not_found(name))?.canonicalize()?;
     ensure!(
         path.starts_with(root),
         "world source is outside the installation"
     );
     #[cfg(native_stubs)]
     let path = crate::save_changes::edited_world(&path)?;
+    open_world(path)
+}
+
+fn open_world(path: PathBuf) -> Result<IndexedWorld> {
     let package =
         Package::open(&path).with_context(|| format!("open world package {}", path.display()))?;
     let lots = index_lots(&package)?;
@@ -258,7 +267,16 @@ pub(crate) fn index_lots(package: &Package) -> Result<WorldLots> {
     })
 }
 
+fn not_found(name: &str) -> String {
+    format!("world {name:?} was not found in the installation")
+}
+
+#[cfg(any(native_stubs, test))]
 fn select_world<'a>(name: &str, sources: impl Iterator<Item = &'a Path>) -> Result<&'a Path> {
+    find_world(name, sources)?.with_context(|| not_found(name))
+}
+
+fn find_world<'a>(name: &str, sources: impl Iterator<Item = &'a Path>) -> Result<Option<&'a Path>> {
     let requested = Path::new(name);
     crate::validate_world_selection(requested)?;
     let absolute = requested.is_absolute();
@@ -276,9 +294,7 @@ fn select_world<'a>(name: &str, sources: impl Iterator<Item = &'a Path>) -> Resu
             }
     };
     let mut matches = sources.filter(matches);
-    let world = matches
-        .next()
-        .with_context(|| format!("world {name:?} was not found in the installation"))?;
+    let world = matches.next();
     ensure!(matches.next().is_none(), "world name {name:?} is ambiguous");
     Ok(world)
 }
@@ -315,6 +331,20 @@ mod tests {
         store(None);
         assert_eq!(oh_world_load_status(), 0);
         assert_eq!(current_file_name()?, None);
+        Ok(())
+    }
+
+    /// Only the player's folder has Aurora Skies.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR with Aurora Skies"]
+    fn a_world_of_the_store_is_found_by_its_name() -> Result<()> {
+        let world = index_world("Aurora Skies.world")?;
+        assert!(world.path.ends_with("Aurora Skies.world"));
+        let error = index_world("No Such World.world")
+            .err()
+            .context("a world without a file")?;
+        assert!(format!("{error:#}").contains("was not found in the installation"));
         Ok(())
     }
 

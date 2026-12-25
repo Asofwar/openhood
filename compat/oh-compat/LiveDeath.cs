@@ -452,10 +452,15 @@ namespace OpenHood.Compat
         // Null when the game would accept Kill.
         private string Refusal(object sim)
         {
+            return Refusal(gameplay, sim);
+        }
+
+        internal static string Refusal(Assembly gameplay, object sim)
+        {
             if ((bool)Call(sim, "CanBeKilled"))
                 return null;
             var description = Get(sim, "SimDescription");
-            if (IsImaginary(sim))
+            if (IsImaginary(gameplay, sim))
                 return "an imaginary friend that is not real";
             object role = Get(description, "AssignedRole");
             if (role != null && gameplay.GetType("Sims3.Gameplay.Roles.NPCAnimal", true).IsInstanceOfType(role))
@@ -465,7 +470,7 @@ namespace OpenHood.Compat
             if ((bool)hasOccult.Invoke(occult,
                 new[] { Enum.Parse(hasOccult.GetParameters()[0].ParameterType, "TimeTraveler") }))
                 return "a time traveler";
-            if (Ask("Sims3.Gameplay.Situations.HolographicProjectionSituation", "IsSimHolographicallyProjected", sim))
+            if (Ask(gameplay, "Sims3.Gameplay.Situations.HolographicProjectionSituation", "IsSimHolographicallyProjected", sim))
                 return "a holographic projection";
             if ((bool)Get(description, "IsPregnant"))
                 return "pregnant";
@@ -484,7 +489,7 @@ namespace OpenHood.Compat
                 throw new MissingMethodException(queue.GetType().FullName, "HasInteractionOfType");
             if ((bool)queued.Invoke(queue, new[] { definition }))
                 return "KillSim is already queued";
-            if (Ask("Sims3.Gameplay.Services.ServiceSituation", "IsSimOnJob", sim)
+            if (Ask(gameplay, "Sims3.Gameplay.Services.ServiceSituation", "IsSimOnJob", sim)
                 && !(bool)Get(description, "CanBeKilledOnJob"))
                 return "a service Sim on the job";
             object lot = Get(sim, "LotCurrent");
@@ -497,7 +502,7 @@ namespace OpenHood.Compat
             return "a condition this trace does not know";
         }
 
-        private bool IsImaginary(object sim)
+        private static bool IsImaginary(Assembly gameplay, object sim)
         {
             var type = gameplay.GetType("Sims3.Gameplay.ActorSystems.OccultImaginaryFriend", true);
             var arguments = new[] { sim, null };
@@ -505,7 +510,7 @@ namespace OpenHood.Compat
                 && !(bool)Get(arguments[1], "IsReal");
         }
 
-        private bool Ask(string type, string method, object sim)
+        private static bool Ask(Assembly gameplay, string type, string method, object sim)
         {
             return (bool)Method(gameplay.GetType(type, true), method).Invoke(null, new[] { sim });
         }

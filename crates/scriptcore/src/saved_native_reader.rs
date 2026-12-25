@@ -3315,10 +3315,11 @@ fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     if reader.world.get(handle).is_some_and(|object| {
         let spatial = object.spatial;
         spatial.physics_visible_for_los.is_some()
-            && (object.managed_record.is_some() || spatial.sim || spatial.model)
+            && (object.managed_record.is_some() || spatial.sim || spatial.model || spatial.tree)
     }) && !reader.spatial_guids.contains(&guid)
     {
         reader.spatial_guids.push(guid);
+        lot_state::trees::measure(reader, guid);
     }
 }
 

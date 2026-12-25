@@ -374,6 +374,27 @@ enum Known<T> {
     Saved(T),
 }
 
+/// The objects of the mounted world with an Animation component, without one,
+/// and those where that is not known.
+#[cfg(all(test, native_stubs))]
+pub(crate) fn count_animations() -> [usize; 3] {
+    let readers = READERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut counts = [0; 3];
+    for components in readers.active.iter().flat_map(|r| r.components.values()) {
+        let answer = if components.has_animation_component() {
+            0
+        } else if components.lacks_animation() {
+            1
+        } else {
+            2
+        };
+        counts[answer] += 1;
+    }
+    counts
+}
+
 fn with_components<R>(guid: u64, read: impl FnOnce(&mut SavedComponents) -> R) -> Known<R> {
     let Ok(mut readers) = READERS.lock() else {
         return Known::Missing;

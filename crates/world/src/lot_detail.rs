@@ -131,11 +131,14 @@ struct Scans {
     // building before the suspended script runs again.
     clear: [u64; SELECTORS.len()],
     queued: bool,
+    // A frame has begun to read the lot and may have missed what came after.
+    running: bool,
 }
 
 impl Scans {
     fn observe(&mut self, pending: u32) {
         self.queued = false;
+        self.running = false;
         self.number = self.number.saturating_add(1);
         for (slot, mask) in self.clear.iter_mut().zip(SELECTORS) {
             if pending & mask == 0 {
@@ -323,7 +326,8 @@ impl Registry {
             return Poll::base(Status::Complete);
         }
         let after = if after == 0 {
-            let Some(next) = state.scans.number.checked_add(1) else {
+            let scans = &state.scans;
+            let Some(next) = scans.number.checked_add(1 + u64::from(scans.running)) else {
                 return Poll::base(Status::Failed);
             };
             next
@@ -347,6 +351,17 @@ impl Registry {
             lot,
             revision: state.revision,
         })
+    }
+
+    /// A frame starts to read the lot. A waiter that comes from now on needs the scan after it.
+    pub fn start_scan(&mut self, request: Request) {
+        if let Some(state) = self
+            .lots
+            .get_mut(&request.lot)
+            .filter(|state| state.revision == request.revision)
+        {
+            state.scans.running = true;
+        }
     }
 
     /// A render completion only covers the residency that produced it.
@@ -560,6 +575,28 @@ mod tests {
             Poll::base(Status::Complete)
         );
         assert_eq!(world.poll(1, SIM | OBJECT, second.after), second);
+    }
+
+    #[test]
+    fn a_scan_that_already_runs_does_not_satisfy_a_new_waiter() {
+        let mut world = Registry::new([1], 1);
+        let load = world.next_frame(1).unwrap();
+        world.finish_frame(load, Status::Complete);
+        let before = world.poll(1, OBJECT, 0);
+        world.start_scan(load);
+        let during = world.poll(1, OBJECT, 0);
+        world.publish_nodes(load, 0);
+        assert_eq!(
+            world.poll(1, OBJECT, before.after),
+            Poll::base(Status::Complete)
+        );
+        assert_eq!(world.poll(1, OBJECT, during.after), during);
+        assert_eq!(world.queue_scan(1), Some(load));
+        world.publish_nodes(load, 0);
+        assert_eq!(
+            world.poll(1, OBJECT, during.after),
+            Poll::base(Status::Complete)
+        );
     }
 
     #[test]

@@ -3,30 +3,34 @@
 use super::{
     answered,
     areas::{
-        floor_cut, idle_in_slot, known_surface, sectors, side_box, surface_passes, OwnArea,
+        floor_cut, idle_in_slot, known_surface, sectors, side_box, surface_passes, Holder, OwnArea,
         OwnAreas, FLOOR_CUT, FREE_SIDES, GROUND,
     },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
-    refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
+    refuse, trace, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
 };
 use crate::{
     footprints,
     route_search::{
         planner::world_grid::{bounds, overlap},
         world::SavedSearchWorld,
-        world_candidate::{OtherAreas, Skip},
+        world_candidate::{Crossing, OtherAreas, Skip},
         world_lot::{LotPoint, LotView},
     },
     saved_native_reader::{
         component_queries::on_roof,
         footprints::{scripted, ObjectFootprint},
         lot_state::modes,
-        map_tag, Reader,
+        map_tag::{self, Bounds},
+        Reader,
     },
     special_lot_placement::CatalogPlacement,
 };
-use oh_formats::{objd, types};
-use oh_world::native_objects::{DynamicFootprintKind, NativeObjectState};
+use oh_formats::{lot, objd, types};
+use oh_world::native_objects::{
+    rotate_vector, slot_rotation, DynamicFootprintKind, NativeObjectState, NativeTransform,
+};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[derive(Clone, Copy)]
 pub(in crate::saved_native_reader) struct PlacementTest<'a> {
@@ -146,6 +150,11 @@ pub(in crate::saved_native_reader) struct PlacementSubject {
     /// The catalog keeps the subject off platforms.
     off_platforms: bool,
     own: Option<OwnAreas>,
+    /// The attached objects with a test of their own, each with its pose in
+    /// the subject's frame.
+    held: Vec<(u64, NativeTransform)>,
+    /// Their subjects by object and level.
+    held_subjects: RefCell<HashMap<(u64, i32), Rc<PlacementSubject>>>,
 }
 
 impl PlacementSubject {
@@ -154,6 +163,13 @@ impl PlacementSubject {
         owner: u64,
         level: i32,
     ) -> Result<Self, Unsupported> {
+        let mut subject = Self::without_held(reader, owner, level)?;
+        subject.held = tested_children(reader, owner)?;
+        Ok(subject)
+    }
+
+    /// The subject whose slots ask for no test.
+    fn without_held(reader: &Reader, owner: u64, level: i32) -> Result<Self, Unsupported> {
         let subject = reader
             .world
             .handle_for_guid(owner)
@@ -166,7 +182,6 @@ impl PlacementSubject {
             ordinary_subject(subject, level)?;
             car_build_restriction(reader, subject)?;
         }
-        idle_children(reader, subject)?;
         let mut off_platforms = false;
         let own = if areas.is_empty() {
             if !subject.spatial.sim {
@@ -176,18 +191,13 @@ impl PlacementSubject {
             None
         } else {
             own_area_subject(subject, level, &areas)?;
-            slot_boxes(reader, subject)?;
+            let corners = joined_corners(reader, subject)?;
             let (catalog, _) = own_catalog(subject)?;
             off_platforms = catalog.object_flags & NO_PLATFORM != 0;
-            let model = subject
-                .spatial
-                .model
-                .then(|| map_tag::local_bounds(reader, subject).ok())
-                .flatten();
             Some(OwnAreas {
                 owner,
                 model: model_box(reader, subject),
-                corners: model,
+                corners,
                 clearance_exempt: catalog.room_categories & 0x800 != 0,
                 flat_exempt: catalog.object_flags & (0x2_0000 | WATER_OBJECT) != 0,
                 uneven: false,
@@ -214,6 +224,8 @@ impl PlacementSubject {
             sim_outline: subject.spatial.sim && own.is_none(),
             off_platforms,
             own,
+            held: Vec::new(),
+            held_subjects: RefCell::default(),
         })
     }
 
@@ -225,7 +237,7 @@ impl PlacementSubject {
         reader: &Reader,
         owner: u64,
     ) -> Result<Self, Unsupported> {
-        let mut subject = Self::new(reader, owner, 0)?;
+        let mut subject = Self::without_held(reader, owner, 0)?;
         if let Some(own) = &mut subject.own {
             own.restricted_editor = false;
         }
@@ -278,10 +290,103 @@ impl PlacementSubject {
         )
     }
 
+    /// The subject itself, then what its slots hold.
     pub(in crate::saved_native_reader) fn refusal(
         &self,
         world: &SavedSearchWorld<'_>,
         test: PlacementTest<'_>,
+    ) -> Result<Option<Refusal>, Unsupported> {
+        self.refusal_from(world, test, None)
+    }
+
+    fn refusal_from(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        test: PlacementTest<'_>,
+        holder: Option<Holder>,
+    ) -> Result<Option<Refusal>, Unsupported> {
+        match self.refusal_alone(world, test, holder)? {
+            None => self.held_refusal(world, test),
+            refusal => Ok(refusal),
+        }
+    }
+
+    /// Tests each attached object that asks for it where it lands with the
+    /// subject, in the order of the slots: the lot and the objects to leave
+    /// out are the subject's, and no option of the call reaches it.
+    fn held_refusal(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        test: PlacementTest<'_>,
+    ) -> Result<Option<Refusal>, Unsupported> {
+        if self.held.is_empty() {
+            return Ok(None);
+        }
+        let about = || self.about(&test);
+        let lot = answered("subject_lot", world.lot(test.lot).ok_or(Unsupported), about)?;
+        let [x, z] = test.local;
+        let floor = lot.floor(LotPoint { x, y: 0., z }, self.level);
+        let floor = answered("held_floor", floor, about)? as f32;
+        let (sin, cos) = test.angle.sin_cos();
+        let subject = NativeTransform {
+            position: [x, floor + test.height, z],
+            rotation: slot_rotation([cos, 0., -sin], [0., 1., 0.], [sin, 0., cos]),
+            parent: None,
+        };
+        let mut ignored = test.ignored.to_vec();
+        ignored.push(self.owner);
+        ignored.extend(&self.contents);
+        let holder = Holder {
+            local: test.local,
+            level: self.level,
+        };
+        for &(guid, pose) in &self.held {
+            let pose = subject.compose_child(pose);
+            let [x, y, z] = pose.position;
+            let point = LotPoint { x, y, z };
+            if !lot.contains(point) {
+                return Ok(Some(Refusal::Outside));
+            }
+            let level = answered("held_level", lot.floor_level(point), about)?;
+            let held = self.held_subject(world, guid, level)?;
+            let test = PlacementTest {
+                lot: test.lot,
+                local: [x, z],
+                angle: held_angle(pose.rotation),
+                options: 0,
+                height: test.height,
+                ignored: &ignored,
+            };
+            let refusal = held.refusal_from(world, test, Some(holder))?;
+            if refusal.is_some() {
+                return Ok(refusal);
+            }
+        }
+        Ok(None)
+    }
+
+    fn held_subject(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        guid: u64,
+        level: i32,
+    ) -> Result<Rc<Self>, Unsupported> {
+        if let Some(subject) = self.held_subjects.borrow().get(&(guid, level)) {
+            return Ok(Rc::clone(subject));
+        }
+        let reader = world.reader().ok_or(Unsupported);
+        let reader = answered("held_reader", reader, || format!("object={guid:016X}"))?;
+        let subject = Rc::new(Self::new(reader, guid, level)?);
+        let mut known = self.held_subjects.borrow_mut();
+        known.insert((guid, level), Rc::clone(&subject));
+        Ok(subject)
+    }
+
+    fn refusal_alone(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        test: PlacementTest<'_>,
+        holder: Option<Holder>,
     ) -> Result<Option<Refusal>, Unsupported> {
         let about = || self.about(&test);
         let lot = answered("subject_lot", world.lot(test.lot).ok_or(Unsupported), about)?;
@@ -300,7 +405,7 @@ impl PlacementSubject {
         let ignore =
             |id| id == self.owner || self.contents.contains(&id) || test.ignored.contains(&id);
         if let Some(own) = &self.own {
-            return own.refusal(world.reader(), world, lot, test, level, ignore);
+            return own.refusal(world, lot, test, holder, level, ignore);
         }
         if !self.sim_outline {
             let platform = self.off_platforms && {
@@ -344,6 +449,17 @@ impl PlacementSubject {
                 code: None,
                 owner: self.owner,
             }));
+        }
+        if let Some(holder) = holder.filter(|holder| holder.level == level) {
+            let code = match world.line_wall(test.lot, [holder.local, test.local], level) {
+                Ok(Crossing::Clear) => None,
+                Ok(Crossing::Blocked(_, code)) => Some(code.map(|code| (code, 0))),
+                Ok(Crossing::Unread(_)) | Err(Unsupported) => return refuse("subject_held", about),
+            };
+            if let Some(code) = code {
+                let owner = self.owner;
+                return Ok(Some(Refusal::Area { code, owner }));
+            }
         }
         let blocker = world.sim_placement_blocker(
             test.lot,
@@ -676,44 +792,153 @@ fn contents(reader: &Reader, owner: u64) -> Vec<u64> {
     found
 }
 
-/// The original adds the boxes of what the subject's slots hold to the box of
-/// its model. That is not implemented, so a Sim, a steered object or an
-/// effect that holds a model is refused.
-fn slot_boxes(reader: &Reader, subject: &NativeObjectState) -> Result<(), Unsupported> {
-    let spatial = &subject.spatial;
-    if !spatial.model || !(spatial.sim || spatial.steering || spatial.effect) {
-        return Ok(());
+/// The objects in the containment slots of `holder`, in the order of its slot
+/// table, then those on its bones. A child of a routing or an effect slot is
+/// not among them. With each comes whether its place is known: without a
+/// table no slot has one.
+fn slot_children<'r>(
+    reader: &'r Reader,
+    holder: &NativeObjectState,
+) -> Vec<(&'r NativeObjectState, bool)> {
+    let children: Vec<_> = reader.world.children(holder.guid).collect();
+    if children.is_empty() {
+        return Vec::new();
     }
-    let mut children = reader.world.children(subject.guid);
-    match children.find(|child| child.spatial.model || child.spatial.tree) {
-        None => Ok(()),
-        Some(child) => refuse("subject_area", || {
-            format!(
-                "object={:016X} reason=components=slot child={:016X}",
-                subject.guid, child.guid
-            )
-        }),
+    let table = holder.slot_resource.and_then(|key| {
+        crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
+    });
+    let mut placed = Vec::new();
+    for child in children {
+        let Some(parent) = child.transform.and_then(|t| t.parent) else {
+            continue;
+        };
+        if parent.flags[1] != 0 {
+            placed.push((usize::MAX, child, true));
+            continue;
+        }
+        let Some(table) = &table else {
+            placed.push((0, child, false));
+            continue;
+        };
+        let mut rows = table.containment.iter();
+        if let Some(row) = rows.position(|slot| slot.name_hash == parent.slot_hash) {
+            placed.push((row, child, true));
+        }
     }
+    placed.sort_by_key(|&(row, ..)| row);
+    placed
+        .into_iter()
+        .map(|(_, child, known)| (child, known))
+        .collect()
 }
 
-/// The original places an object in a slot of the subject on its own only
-/// when the slot or the object's catalog asks for it, as the overlap check
-/// does. What a Sim carries, and an effect, never do. The separate test of
-/// a child that counts is not implemented.
-fn idle_children(reader: &Reader, subject: &NativeObjectState) -> Result<(), Unsupported> {
-    for child in reader.world.children(subject.guid) {
-        if idle_in_slot(reader, child.guid) != Some(true) {
-            return refuse("subject_children", || {
+/// The box of an object's model in its own frame, joined with the boxes of
+/// everything its slots hold, whatever the slots say. An object without a box
+/// adds nothing, nor does what it holds. The error names the object whose box
+/// or slot cannot be read; the box of a Tree is not implemented.
+pub(super) fn joined_box(
+    reader: &Reader,
+    object: &NativeObjectState,
+) -> Result<Option<Bounds>, u64> {
+    if !object.spatial.model {
+        return if object.spatial.tree {
+            Err(object.guid)
+        } else {
+            Ok(None)
+        };
+    }
+    let own = map_tag::local_bounds(reader, object).map_err(|_| object.guid)?;
+    let [mut low, mut high] = own;
+    for (child, known) in slot_children(reader, object) {
+        let Some([from, to]) = joined_box(reader, child)? else {
+            continue;
+        };
+        if !known {
+            return Err(child.guid);
+        }
+        let pose = reader.world.held_transform(child.guid).ok_or(child.guid)?;
+        for corner in 0..8 {
+            let point = std::array::from_fn(|i| if corner >> i & 1 == 0 { from } else { to }[i]);
+            let turned = rotate_vector(pose.rotation, point);
+            for i in 0..3 {
+                let at = turned[i] + pose.position[i];
+                low[i] = low[i].min(at);
+                high[i] = high[i].max(at);
+            }
+        }
+    }
+    Ok(Some([low, high]))
+}
+
+/// The box the height, stairs and overlap checks take for the subject. One
+/// that cannot be read refuses a Sim, a steered object and an effect; any
+/// other subject is then tested with the box of its own model.
+fn joined_corners(
+    reader: &Reader,
+    subject: &NativeObjectState,
+) -> Result<Option<Bounds>, Unsupported> {
+    let child = match joined_box(reader, subject) {
+        Ok(corners) => return Ok(corners),
+        Err(id) if id == subject.guid => return Ok(None),
+        Err(child) => child,
+    };
+    let about = || {
+        format!(
+            "object={:016X} reason=components=slot child={child:016X}",
+            subject.guid
+        )
+    };
+    let spatial = &subject.spatial;
+    if spatial.sim || spatial.steering || spatial.effect {
+        return refuse("subject_area", about);
+    }
+    trace("subject_box", about);
+    Ok(map_tag::local_bounds(reader, subject).ok())
+}
+
+/// The attached objects that are tested on their own after the subject: the
+/// slot or the object's catalog asks for it, as in the overlap check. They
+/// come in the order of the slots, each with its pose in the subject's frame.
+fn tested_children(
+    reader: &Reader,
+    owner: u64,
+) -> Result<Vec<(u64, NativeTransform)>, Unsupported> {
+    let world = &reader.world;
+    let Some(holder) = world.handle_for_guid(owner).and_then(|h| world.get(h)) else {
+        return Ok(Vec::new());
+    };
+    let mut held = Vec::new();
+    for (child, known) in slot_children(reader, holder) {
+        let fail = |reason: &str| {
+            refuse("subject_children", || {
                 let parent = child.transform.and_then(|t| t.parent);
                 let slot = parent.map_or(0, |parent| parent.slot_hash);
                 format!(
-                    "object={:016X} child={:016X} slot={slot:#010x}",
-                    subject.guid, child.guid
+                    "object={owner:016X} child={:016X} slot={slot:#010x} reason={reason}",
+                    child.guid
                 )
-            });
+            })
+        };
+        match idle_in_slot(reader, child.guid) {
+            Some(true) => continue,
+            Some(false) if child.location.is_none() => continue,
+            Some(false) if known => {}
+            Some(false) => return fail("slot"),
+            None => return fail("flags"),
         }
+        let Some(pose) = world.held_transform(child.guid) else {
+            return fail("pose");
+        };
+        held.push((child.guid, pose));
     }
-    Ok(())
+    Ok(held)
+}
+
+/// The angle at which an attached object is tested. The original takes it
+/// from the scalar part of the rotation alone, so a turn by a negative angle
+/// becomes the positive one. Rounding past one leaves no angle.
+pub(super) fn held_angle([_, _, _, w]: [f32; 4]) -> f32 {
+    (f64::from(w).acos() as f32) * 2.
 }
 
 /// Object flag of a catalog that may not stand on a platform, as bookcases.

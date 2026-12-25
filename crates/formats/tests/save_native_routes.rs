@@ -165,13 +165,86 @@ fn rejects_unverified_versions_and_incomplete_or_extra_sections() {
     }
     route.push(0);
     assert_eq!(route::parse_route(&route), Err(Error::Trailing("route")));
-    goal[2] = 3;
+    goal[2] = 1;
     assert_eq!(
         route::parse_goal(&goal),
         Err(Error::Version {
             kind: "route goal destination",
-            version: 3,
+            version: 1,
         })
+    );
+}
+
+/// The layouts of routes in installed worlds, with invented values.
+#[test]
+fn decodes_the_older_layouts_of_installed_worlds() {
+    let head = |version: u16| {
+        let mut bytes = version.to_le_bytes().to_vec();
+        words(&mut bytes, [0, 0]);
+        objects(&mut bytes, [32, 33]);
+        words(&mut bytes, [0, 7, 8, 9, 0x0538_3c7f, 10, 11, 12]);
+        bytes
+    };
+    let mut oldest = head(4);
+    oldest.extend(1u16.to_le_bytes());
+    words(&mut oldest, [19]);
+    objects(&mut oldest, [21]);
+    words(&mut oldest, [0, 0, 0x0538_3d30, 1, 5, 0x0538_3dc9]);
+    let route = route::parse_route(&oldest).unwrap();
+    assert_eq!(route.filter_words, [10, 11, 12, 0]);
+    assert_eq!(route.filter.leading_objects, [19, 0, 21]);
+    assert_eq!(route.filter.trailing_object, 0);
+    assert_eq!(route.goal_ordinal, Some(5));
+    assert!(route.positions.is_empty());
+
+    let mut middle = head(6);
+    middle.extend(3u16.to_le_bytes());
+    objects(&mut middle, [19, 21]);
+    words(&mut middle, [0, 0]);
+    objects(&mut middle, [99]);
+    words(&mut middle, [0x0538_3d30, 0, 0x0538_3dc9, 0]);
+    let route = route::parse_route(&middle).unwrap();
+    assert_eq!(route.filter.leading_objects, [19, 0, 21]);
+    assert_eq!(route.filter.trailing_object, 99);
+    let count = middle.len() - 4;
+    middle[count] = 1;
+    assert!(route::parse_route(&middle).is_err());
+
+    // Version 8 with the filter of version 4, which has a last list.
+    let mut newest = head(8);
+    words(&mut newest, [13]);
+    newest.extend(4u16.to_le_bytes());
+    objects(&mut newest, [19, 21]);
+    words(&mut newest, [0, 0]);
+    objects(&mut newest, [99]);
+    words(&mut newest, [1]);
+    objects(&mut newest, [77]);
+    words(&mut newest, [0x0538_3d30, 0, 0x0538_3dc9, 0, 29]);
+    let route = route::parse_route(&newest).unwrap();
+    assert_eq!(route.filter.leading_objects, [19, 0, 21]);
+    assert_eq!(route.filter.trailing_list, [77]);
+    assert_eq!(route.final_word, 29);
+
+    let mut goal = 6u16.to_le_bytes().to_vec();
+    words(&mut goal, [2, 1, 0x0721_6aad, 4]);
+    floats(&mut goal, [5.0]);
+    words(&mut goal, [0]);
+    objects(&mut goal, [47, 48]);
+    words(&mut goal, [1, 92]);
+    floats(&mut goal, [-1.0]);
+    words(&mut goal, [2]);
+    objects(&mut goal, [49, 50]);
+    words(&mut goal, [0]);
+    let goal = route::parse_goal(&goal).unwrap();
+    assert_eq!(goal.destination_version, 4);
+    assert_eq!(
+        goal.destinations[0].shape,
+        DestinationShape::SlotArray {
+            object_fields: [47, 48],
+            slot_type: 0,
+            flag: false,
+            slots: vec![(92, -1.0)],
+        }
     );
 }
 

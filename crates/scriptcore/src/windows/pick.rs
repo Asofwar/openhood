@@ -22,6 +22,13 @@ pub(super) struct Snapshot {
     cas_id: i32,
 }
 
+impl Snapshot {
+    /// Whether the renderer took this sample at a point of the window.
+    pub(super) fn at(&self, point: [f32; 2]) -> bool {
+        self.point == point.map(|p| p.floor() as i32)
+    }
+}
+
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
@@ -38,7 +45,14 @@ impl Default for Snapshot {
 /// Bind a forwarded tool event to the matching live view. A delayed sample
 /// from another window or position cannot be used to edit an object.
 pub(crate) fn tool_hit(point: [i32; 2]) -> Option<(u32, u64, [f32; 3])> {
-    let registry = lock(&WINDOWS);
+    tool_hit_in(&WINDOWS, point)
+}
+
+pub(super) fn tool_hit_in(
+    registry: &Mutex<WindowRegistry>,
+    point: [i32; 2],
+) -> Option<(u32, u64, [f32; 3])> {
+    let registry = lock(registry);
     let pointer = registry.cursor.pointer?;
     if pointer.scene != 1 || pointer.position.map(|p| p.floor() as i32) != point {
         return None;
@@ -55,6 +69,36 @@ pub(crate) fn tool_hit(point: [i32; 2]) -> Option<(u32, u64, [f32; 3])> {
     ))
 }
 
+/// Puts the pointer over the scene as if a frame had been drawn there.
+#[cfg(test)]
+pub(crate) fn point_at(kind: u32, object: u64, world: [f32; 3]) -> [f32; 2] {
+    let scene = {
+        let registry = lock(&WINDOWS);
+        let mut windows = registry.windows.iter();
+        windows.find_map(|(&handle, w)| w.scene_pick.is_some().then_some(handle))
+    };
+    let handle =
+        scene.unwrap_or_else(|| super::init_scene_with(&WINDOWS, &|_| {}, 640, 480).unwrap());
+    // Each place of the world gets its own pixel.
+    let position = [world[0], world[2]].map(|v| (v * 4.).rem_euclid(480.).floor());
+    let pointer = crate::ui_frame::LivePointerV1 {
+        handle,
+        position,
+        root_size: [640., 480.],
+        scene: 1,
+    };
+    lock(&WINDOWS).cursor.pointer = Some(pointer);
+    let sample = ScenePickV1 {
+        pointer,
+        kind,
+        object,
+        world,
+        cas_id: -1,
+    };
+    assert_eq!(publish(&WINDOWS, sample), 1);
+    position
+}
+
 fn road_kind(
     surface: u32,
     point: [f32; 2],
@@ -69,7 +113,7 @@ fn road_kind(
     }
 }
 
-fn publish(registry: &Mutex<WindowRegistry>, mut sample: ScenePickV1) -> i32 {
+pub(super) fn publish(registry: &Mutex<WindowRegistry>, mut sample: ScenePickV1) -> i32 {
     let pointer = sample.pointer;
     if pointer.scene != 1
         || !sample.world.into_iter().all(f32::is_finite)
