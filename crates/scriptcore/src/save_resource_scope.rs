@@ -502,12 +502,27 @@ fn read_saved_outfits(package: &Package) -> Result<SavedOutfits> {
         return Ok(outfits);
     };
     let ids = saved_outfits::parse_key_ids(&table).context("read the world key table")?;
+    let part = |instance| Tgi {
+        type_id: saved_outfits::STREAM_TYPE,
+        group: 0,
+        instance,
+    };
+    // Installed worlds of the first years keep one resource for all of it.
+    let whole = part(saved_outfits::WHOLE_STREAM);
+    if !entries.contains_key(&part(saved_outfits::PRESET_CHUNK)) {
+        if let Some(stream) = read(&whole)? {
+            let stream = saved_outfits::parse_whole_stream(&stream, &ids)
+                .with_context(|| format!("read {whole}"))?;
+            outfits.extend(
+                stream
+                    .into_iter()
+                    .map(|(key, bytes)| (key, Arc::from(bytes))),
+            );
+            return Ok(outfits);
+        }
+    }
     for instance in saved_outfits::FIRST_OUTFIT_CHUNK.. {
-        let key = Tgi {
-            type_id: saved_outfits::STREAM_TYPE,
-            group: 0,
-            instance,
-        };
+        let key = part(instance);
         let Some(chunk) = read(&key)? else { break };
         for (outfit, bytes) in saved_outfits::parse_outfit_chunk(&chunk, &ids)
             .with_context(|| format!("read {key}"))?
