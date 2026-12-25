@@ -376,6 +376,12 @@ impl NativeObjects {
         true
     }
 
+    /// The ghost look the scene last received, all zeroes for a living object.
+    pub fn ghost_state(&self, owner: u64) -> Option<[u32; 2]> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        Some(self.world.get::<Appearance>(entity)?.visual?.ghost)
+    }
+
     /// The version-eight loader clears the propagate-fade bit before PostLoad.
     pub fn propagate_fade(&mut self, owner: u64, enabled: bool) -> bool {
         self.touch(owner);
