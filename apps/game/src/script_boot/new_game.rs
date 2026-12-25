@@ -30,7 +30,7 @@ struct Start {
     entered: bool,
     /// The first line that names a refusal.
     first_refusal: Option<String>,
-    /// How often each refused operation or failed script occurs.
+    /// How often each refused operation, failed script or `*_FAIL` line occurs.
     refusals: BTreeMap<String, usize>,
 }
 
@@ -48,6 +48,10 @@ impl Start {
                 // The list of refused calls repeats its totals.
                 let total = start.refusals.entry(what.to_owned()).or_default();
                 *total = count.max(*total);
+            }
+            if let Some(what) = failure(stage) {
+                start.first_refusal.get_or_insert_with(|| stage.to_owned());
+                *start.refusals.entry(what).or_default() += 1;
             }
         }
         start
@@ -75,6 +79,23 @@ fn refusals(line: &str) -> Vec<(&str, usize)> {
     }
     let error = line.strip_prefix("Error: ");
     error.map(|error| (error, 1)).into_iter().collect()
+}
+
+/// What a `*_FAIL` line names: a refusal that does not stop the start. The
+/// objects and positions of the line are left out, so equal ones add up.
+fn failure(line: &str) -> Option<String> {
+    let mut words = line.split(' ');
+    let mut what = words
+        .next()
+        .filter(|kind| kind.ends_with("_FAIL"))?
+        .to_owned();
+    for word in words {
+        if let Some(("entry" | "stage" | "check" | "name", value)) = word.split_once('=') {
+            what.push(' ');
+            what.push_str(value.trim_end_matches(':'));
+        }
+    }
+    Some(what)
 }
 
 fn worlds(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
@@ -180,4 +201,23 @@ fn a_log_names_its_first_refusal_and_counts_the_rest() {
     );
     assert!(!stopped.entered);
     assert_eq!(stopped.refusals["the world did not start"], 1);
+}
+
+#[test]
+fn a_log_counts_the_failures_that_do_not_stop_the_start() {
+    let start = Start::read(
+        "SWARM_FAIL entry=Swarm_Start effect=0x90 name=bowl: unsupported modifiers\n\
+        SWARM_FAIL entry=Swarm_Start effect=0xB0 name=bowl: missing Swarm effect\n\
+        LOT_FAIL check=roofs lot=0000000000000007: no roof\n\
+        BOOT_STAGE\tentered original InWorld state of a new game (household choice True)\n",
+    );
+    assert!(start.entered);
+    let first = start.first_refusal.as_deref();
+    assert_eq!(
+        first,
+        Some("SWARM_FAIL entry=Swarm_Start effect=0x90 name=bowl: unsupported modifiers")
+    );
+    let expected = [("LOT_FAIL roofs", 1), ("SWARM_FAIL Swarm_Start bowl", 2)];
+    let expected = expected.map(|(what, count)| (what.to_owned(), count));
+    assert_eq!(start.refusals, BTreeMap::from(expected));
 }
