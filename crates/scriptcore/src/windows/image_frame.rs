@@ -526,7 +526,7 @@ pub(super) fn button_size(handle: u32) -> Option<[f32; 2]> {
 
 /// Hit testing must use the same atlas dimensions as the painter. Read
 /// resource dimensions only after releasing the window registry.
-pub(super) fn scrollbar_regions(
+pub(super) fn control_regions(
     windows: &std::sync::Mutex<WindowRegistry>,
     handle: u32,
 ) -> Option<[[f32; 4]; 7]> {

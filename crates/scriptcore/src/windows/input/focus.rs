@@ -66,6 +66,9 @@ impl Router<'_> {
         let handled = self.handled(event);
         if !handled && context == MOUSE {
             self.combo_focus(window, gained);
+            if !gained {
+                self.slider_leave(window);
+            }
         }
         if !handled && self.is_button(window) {
             if context == MOUSE {
