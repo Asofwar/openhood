@@ -112,6 +112,10 @@ pub(crate) fn running() -> bool {
     MANAGER.lock().is_ok_and(|manager| manager.is_some())
 }
 
+pub(crate) fn has_tool() -> bool {
+    input::current_id().is_some()
+}
+
 pub(crate) fn has_hand() -> bool {
     input::current_id() == Some(4)
 }
@@ -248,6 +252,9 @@ pub(crate) fn generic(operation: u32) {
         Some(Switch::Mode(mode)) => {
             let previous = tool_edit::play_mode();
             crate::saved_native_reader::set_play_mode(mode);
+            if tool_edit::play_mode().is_some_and(|now| now != mode) {
+                trace_refusal(operation);
+            }
             if previous.is_some_and(|old| old.editor() != mode.editor())
                 && tool_edit::play_mode() == Some(mode)
             {
@@ -267,7 +274,22 @@ pub(crate) fn generic(operation: u32) {
                 VIEW_MODE.store(mode, Ordering::Release);
             }
         }
-        None => crate::saved_native_reader::record_unimplemented(GENERIC),
+        Some(Switch::EditorLight) | Some(Switch::DisplacedObjects) => {}
+        None => {
+            trace_refusal(operation);
+            crate::saved_native_reader::record_unimplemented(GENERIC);
+        }
+    }
+}
+
+fn refusal_line(operation: u32) -> String {
+    format!("USER_TOOL_REFUSED entry={GENERIC} operation={operation}")
+}
+
+/// Names the refused operation, which the counted entry point does not show.
+fn trace_refusal(operation: u32) {
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        eprintln!("{}", refusal_line(operation));
     }
 }
 
@@ -306,6 +328,13 @@ enum Switch {
     Mode(PlayMode),
     Tool(u32),
     View(u32),
+    /// The light of the editor modes: 500 follows the clock, 501 swaps day
+    /// and night. The live window always draws noon, so nothing reads it yet.
+    EditorLight,
+    /// Objects that lose their place to a structure edit: 600 keeps them, 601
+    /// may delete them. Edits here never displace an object, so nothing reads
+    /// it yet.
+    DisplacedObjects,
 }
 
 fn tool_switch(operation: u32) -> Option<Switch> {
@@ -317,6 +346,8 @@ fn tool_switch(operation: u32) -> Option<Switch> {
         204 => Some(Switch::Mode(PlayMode::Blueprint)),
         300..=302 => Some(Switch::Tool(operation)),
         400 | 401 => Some(Switch::View(operation)),
+        500 | 501 => Some(Switch::EditorLight),
+        600 | 601 => Some(Switch::DisplacedObjects),
         _ => None,
     }
 }
@@ -425,6 +456,34 @@ mod tests {
         assert_eq!(tool_switch(401), Some(Switch::View(401)));
         assert_eq!(tool_switch(402), None);
         assert_eq!(tool_switch(100), None);
+    }
+
+    #[test]
+    fn entering_an_editor_mode_sends_only_known_world_switches() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+        shutdown_manager();
+        let mounted = SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        init_manager();
+        for operation in [500, 501, 600, 601] {
+            generic_with_product(operation, 0, 0, 0, 0);
+            assert!(can_post_load(mounted.handle()), "{operation}");
+        }
+        generic_with_product(602, 0, 0, 0, 0);
+        assert!(!can_post_load(mounted.handle()));
+        assert_eq!(
+            refusal_line(602),
+            "USER_TOOL_REFUSED entry=UserToolUtils_UserToolGenericImpl operation=602"
+        );
+        shutdown_manager();
+        Ok(())
     }
 
     #[test]

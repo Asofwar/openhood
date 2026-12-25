@@ -27,7 +27,7 @@ namespace OpenHood.Compat
         private readonly Func<object> selectedActor;
         private readonly Func<object> activeHousehold;
         private readonly Func<object> subState;
-        private readonly Func<bool> isLive;
+        private readonly Func<bool> isFollowed;
         private readonly Func<long> speed;
         private object home;
         private object actor;
@@ -52,13 +52,35 @@ namespace OpenHood.Compat
             selectedActor = Getter(gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true), "get_SelectedActor");
             activeHousehold = Getter(gameplay.GetType("Sims3.Gameplay.CAS.Household", true), "get_ActiveHousehold");
             subState = Getter(gameplay.GetType("Sims3.Gameplay.GameStates", true), "GetInWorldSubState");
-            isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
+            isFollowed = BindFollowed(gameplay);
         }
 
-        // False once the game has left live mode for another main or sub state.
-        internal bool IsLive
+        // False once the game has left for a main or sub state that an
+        // interactive session cannot follow.
+        internal bool IsFollowed
         {
-            get { return isLive(); }
+            get { return isFollowed(); }
+        }
+
+        // The household keeps its lot, scene and calendar in these sub states,
+        // and the game returns from them to live mode by itself.
+        private static readonly string[] Followed = { "LiveMode", "BuildMode", "BuyMode", "BlueprintMode" };
+
+        // The state machine can stand between two sub states for some frames.
+        // The session then goes on when the next one is followed too.
+        internal static Func<bool> BindFollowed(Assembly gameplay)
+        {
+            var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
+            var subState = Getter(gameplay.GetType("Sims3.Gameplay.GameStates", true), "GetInWorldSubState");
+            return () =>
+            {
+                if (isLive())
+                    return true;
+                object sub = subState();
+                string name = sub != null ? SubStateName(gameplay, sub)
+                    : MainState(gameplay) == "InWorld" ? NextSubState(gameplay) : null;
+                return Array.IndexOf(Followed, name) >= 0;
+            };
         }
 
         // Called between frames on the driver thread. Never throws: a trace
@@ -179,16 +201,31 @@ namespace OpenHood.Compat
 
         private string Mode(object newSub)
         {
-            var states = gameplay.GetType("Sims3.Gameplay.InWorldState+SubState", true);
             if (newSub != null)
-                return "InWorld/" + Enum.ToObject(states, Value(newSub, "StateId"));
+                return "InWorld/" + SubStateName(gameplay, newSub);
+            // Between two sub states the game already names the next one.
+            string main = MainState(gameplay);
+            return main != "InWorld" ? main : "InWorld/None, next " + NextSubState(gameplay);
+        }
+
+        private static string SubStateName(Assembly gameplay, object sub)
+        {
+            return Enum.ToObject(gameplay.GetType("Sims3.Gameplay.InWorldState+SubState", true),
+                Value(sub, "StateId")).ToString();
+        }
+
+        private static string MainState(Assembly gameplay)
+        {
             var game = gameplay.GetType("Sims3.Gameplay.GameStates", true);
             object machine = Value(Field(game, "sSingleton", Static).GetValue(null), "mStateMachine");
-            var main = Enum.ToObject(gameplay.GetType("Sims3.Gameplay.GameState", true),
+            return Enum.ToObject(gameplay.GetType("Sims3.Gameplay.GameState", true),
                 Value(machine, "CurStateId")).ToString();
-            // Between two sub states the game already names the next one.
-            return main != "InWorld" ? main
-                : "InWorld/None, next " + game.GetProperty("NextInWorldStateId", Static).GetValue(null, null);
+        }
+
+        private static string NextSubState(Assembly gameplay)
+        {
+            return gameplay.GetType("Sims3.Gameplay.GameStates", true)
+                .GetProperty("NextInWorldStateId", Static).GetValue(null, null).ToString();
         }
 
         private static string ActorLabel(object sim)

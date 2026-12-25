@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use super::management;
 use super::{
@@ -112,6 +113,12 @@ pub(super) const GRID_VERTICAL_SCROLL_METRICS: u32 = 50;
 /// Window messages sent during detach.
 const DETACH_MESSAGE: u32 = 0x11;
 
+/// A hit kind (`CursorHitTestResult`) with a column and row.
+pub(super) type Spot = (u32, (i32, i32));
+/// `CursorHitTestResult.CellArea`.
+pub(super) const CELL_AREA: u32 = 5;
+pub(super) const NO_CELL: (i32, i32) = (-1, -1);
+
 /// One cell of the table (`+0x380`, 0x1C bytes): kind 1 holds a window
 /// (`+0xC`) with its stretch flags (`+0x18` bits 1 and 2), kind 0 only the
 /// extra data (`+0x14`). An image cell retains one image handle. Text payloads
@@ -186,6 +193,12 @@ pub(super) struct GridState {
     pub(super) cells: BTreeMap<(i32, i32), Cell>,
     pub(super) columns: BTreeMap<i32, Track>,
     pub(super) rows: BTreeMap<i32, Track>,
+    /// The hit kind and cell of the last press (`+0x3FC`) and of the last
+    /// pointer move (`+0x408`): no hit from the constructor.
+    pub(super) clicked: Spot,
+    pub(super) hovered: Spot,
+    /// When the last press started the double click clock (`+0x2F0`).
+    pub(super) pressed: Option<Instant>,
     /// Extra data of columns (`+0x434`), rows (`+0x414`) and the grid
     /// (`+0x454`).
     pub(super) column_data: BTreeMap<i32, u32>,
@@ -212,6 +225,9 @@ impl Default for GridState {
             cells: BTreeMap::new(),
             columns: BTreeMap::new(),
             rows: BTreeMap::new(),
+            clicked: (0, NO_CELL),
+            hovered: (0, NO_CELL),
+            pressed: None,
             column_data: BTreeMap::new(),
             row_data: BTreeMap::new(),
             data: 0,
@@ -222,6 +238,10 @@ impl Default for GridState {
 }
 
 impl GridState {
+    pub(super) fn owns_bar(&self, handle: u32) -> bool {
+        self.bars.contains(&Some(handle))
+    }
+
     /// Last occupied column and row, or zero for an empty table.
     pub(super) fn last_cell(&self) -> [i32; 2] {
         let column = self.cells.keys().map(|&(column, _)| column).max();
@@ -396,13 +416,13 @@ impl WindowRegistry {
         }
     }
 
-    fn grid_window(&self, handle: u32) -> Option<&Window> {
+    pub(super) fn grid_window(&self, handle: u32) -> Option<&Window> {
         self.windows
             .get(&handle)
             .filter(|window| window.class == GRID_CLASS && !window.factory)
     }
 
-    fn grid_mut(&mut self, handle: u32) -> Option<&mut GridState> {
+    pub(super) fn grid_mut(&mut self, handle: u32) -> Option<&mut GridState> {
         self.windows
             .get_mut(&handle)
             .filter(|window| window.class == GRID_CLASS && !window.factory)
@@ -1346,13 +1366,25 @@ fn forward_state(
     row: i32,
     on: bool,
 ) -> Option<()> {
+    let state = move |old: u32| if on { (old & 7) | 8 } else { old & !8 };
+    change_cell_state(windows, events, grid, (column, row), &state)
+}
+
+/// Store the draw state `next` makes of a cell window's own, as above.
+pub(super) fn change_cell_state(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+    position: (i32, i32),
+    next: &dyn Fn(u32) -> u32,
+) -> Option<()> {
     let cell = {
         let registry = lock(windows);
         let window = registry.grid_window(grid)?;
         if word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS) & GRID_FORWARD_DRAW_STATES == 0 {
             return Some(());
         }
-        match window.grid.cells.get(&(column, row)) {
+        match window.grid.cells.get(&position) {
             Some(Cell {
                 window: Some(cell), ..
             }) => *cell,
@@ -1364,7 +1396,7 @@ fn forward_state(
         let window = registry.windows.get_mut(&cell)?;
         let button = family(window) == Family::Button;
         let old = window.state_word()?;
-        let new = if on { (old & 7) | 8 } else { old & !8 };
+        let new = next(old);
         let mut sent = Vec::new();
         if new != old {
             window.store_state(new);
@@ -1398,7 +1430,7 @@ fn unforward_selection(
 
 /// `ClearSelection` (slot `0xE8`) clears draw states before emptying the
 /// selection list.
-fn clear_selection(
+pub(super) fn clear_selection(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     grid: u32,
@@ -1416,7 +1448,7 @@ fn clear_selection(
 /// match by column, row or cell, then clears draw state 8 on the *next* entry.
 /// After the last entry, the list head's fields (`+0x31C`, `+0x320`) name no
 /// cell, so no draw state changes.
-fn select_cell(
+pub(super) fn select_cell(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     grid: u32,
@@ -1476,6 +1508,7 @@ fn set_selection(
     clear_selection(windows, events, grid)?;
     select_cell(windows, events, grid, column, row, true)?;
     forward_state(windows, events, grid, column, row, true)?;
+    lock(windows).grid_mut(grid)?.clicked = (CELL_AREA, (column, row));
     Some(true)
 }
 
@@ -1493,7 +1526,7 @@ fn set_selection(
 /// `ColumnCount` as the exclusive limit. Columns skip the fill step.
 ///
 /// A changed first cell marks the layout dirty. Return true.
-fn scroll_cells(
+pub(super) fn scroll_cells(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     grid: u32,
@@ -1926,7 +1959,18 @@ pub(super) fn grid_generic_with(
             *third = registry.retain_image(image)?;
             Some(true)
         }
-        GRID_CURSOR_HIT_TEST => registry.grid_hit_test(handle, first, second, third),
+        GRID_CURSOR_HIT_TEST => {
+            let point = [*first as f32, *second as f32];
+            *third = 0;
+            Some(match registry.grid_hit_test(handle, point)? {
+                Some((kind, cell)) => {
+                    *third = kind;
+                    (*first, *second) = cell;
+                    true
+                }
+                None => false,
+            })
+        }
         // The wrapper reports success after scrolling both axes.
         GRID_SCROLL_TO_CELL => {
             let state = registry.grid_mut(handle)?;

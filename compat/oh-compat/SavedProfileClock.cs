@@ -152,6 +152,7 @@ namespace OpenHood.Compat
         private LiveWeather weather;
         private LiveDeath death;
         private LiveSave save;
+        private LiveEvents events;
         private LiveSims sims;
         private LiveCamera camera;
         private long nextProgress;
@@ -183,10 +184,13 @@ namespace OpenHood.Compat
         internal static SavedProfileFrameDriver RegisterLive(Assembly gameplay, Assembly simInterface, object savedHousehold,
             ulong lotId, Func<bool> sceneReady, Action checkFrame, bool profile)
         {
-            var driver = new SavedProfileFrameDriver(lotId, sceneReady);
+            // A measurement accepts live mode only.
+            var inState = profile ? SavedProfileFrameDriver.BindLiveState(gameplay) : LiveState.BindFollowed(gameplay);
+            Func<bool> ready = () => sceneReady() && inState();
+            var driver = new SavedProfileFrameDriver(lotId, ready);
             var controls = profile ? null : SavedProfileSpeed.BindSpeed(gameplay, simInterface, "User");
             Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface) : new Action(() => controls(1));
-            Register(gameplay, savedHousehold, sceneReady, start, () =>
+            Register(gameplay, savedHousehold, ready, start, () =>
             {
                 driver.AdvanceFrame();
                 checkFrame();
@@ -198,7 +202,7 @@ namespace OpenHood.Compat
             var state = installed.state;
             driver.Describe = installed.DescribeState;
             if (!profile)
-                driver.HasLeft = () => !state.IsLive;
+                driver.HasLeft = () => !state.IsFollowed;
             return driver;
         }
 
@@ -299,6 +303,16 @@ namespace OpenHood.Compat
                 workload.window.TargetTicks / 3000, log);
         }
 
+        // Minutes count from the start of the prepared window.
+        internal static void RequestEvents(string requests, Action<string> log)
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.changeSpeed == null)
+                throw new InvalidOperationException("Requesting events requires a live interactive window.");
+            workload.events = LiveEvents.Create(workload.gameplay, workload.savedHousehold, requests,
+                workload.window.TargetTicks / 3000, log);
+        }
+
         internal static void RequestFollow(Assembly simInterface, ulong id, string name)
         {
             var workload = installed;
@@ -352,11 +366,11 @@ namespace OpenHood.Compat
             }
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
-            if (workload.changeSpeed != null && workload.state != null && !workload.state.IsLive)
+            if (workload.changeSpeed != null && workload.state != null && !workload.state.IsFollowed)
             {
                 // The next state may already have reset the calendar.
                 workload.ended = true;
-                BootTrace.Stage("LIVE_SESSION_END the game left live mode, which this session cannot follow; "
+                BootTrace.Stage("LIVE_SESSION_END the game left for a state that this session cannot follow; "
                     + workload.DescribeState());
                 return workload.window.LastElapsedTicks;
             }
@@ -367,6 +381,8 @@ namespace OpenHood.Compat
                 workload.death.Observe(elapsed);
             if (workload.save != null)
                 workload.save.Observe(elapsed);
+            if (workload.events != null)
+                workload.events.Observe(elapsed);
             if (workload.sims != null)
                 workload.sims.Observe(elapsed, workload.window.CurrentTicks);
             if (workload.camera != null)
@@ -420,6 +436,8 @@ namespace OpenHood.Compat
                 workload.death.Stop();
             if (workload != null && workload.save != null)
                 workload.save.Stop();
+            if (workload != null && workload.events != null)
+                workload.events.Stop();
             if (workload != null && workload.camera != null)
                 workload.camera.Stop();
             ManagedTaskBridge.KeepPlaying(false);

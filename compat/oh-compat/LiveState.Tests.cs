@@ -26,6 +26,7 @@ public static class LiveStateTests
         VerifyMeasurement();
         VerifyLiveSession();
         VerifyFrameDriver();
+        VerifyBuildAndBuy();
         VerifyStandingPause();
         return 0;
     }
@@ -209,6 +210,88 @@ public static class LiveStateTests
         Finish();
     }
 
+    // The player goes through the editor modes and returns; the same session
+    // goes on. Every other state ends it by name.
+    private static void VerifyBuildAndBuy()
+    {
+        Register(false);
+        Prepare();
+        long ticks = 0;
+        Action<InWorldState.SubState, InWorldState.SubState> enter = (sub, next) =>
+        {
+            nextFrame = () =>
+            {
+                GameStates.Sub = sub;
+                GameStates.NextInWorldStateId = next;
+                if (sub != InWorldState.SubState.LiveMode)
+                    SimClock.Counter -= 10;
+            };
+        };
+        foreach (var editor in new[] { InWorldState.SubState.BuildMode, InWorldState.SubState.BuyMode,
+            InWorldState.SubState.BlueprintMode })
+        {
+            enter(InWorldState.SubState.None, editor);
+            Require(BootTrace.AdvanceSavedFrame(-1) == ticks && BootTrace.LiveSessionEnded() == 0,
+                "wait between the sub states for " + editor);
+            for (int step = 0; step < 3; ++step)
+            {
+                enter(editor, editor);
+                Require(BootTrace.AdvanceSavedFrame(-1) == ticks && BootTrace.LiveSessionEnded() == 0,
+                    "stay in " + editor + " while the clock stands");
+            }
+        }
+        enter(InWorldState.SubState.None, InWorldState.SubState.LiveMode);
+        BootTrace.AdvanceSavedFrame(-1);
+        enter(InWorldState.SubState.LiveMode, InWorldState.SubState.LiveMode);
+        Require(BootTrace.AdvanceSavedFrame(-1) == 10 && BootTrace.LiveSessionEnded() == 0,
+            "return to the same live session");
+        Finish();
+
+        foreach (InWorldState.SubState sub in Enum.GetValues(typeof(InWorldState.SubState)))
+        {
+            if (sub == InWorldState.SubState.LiveMode || sub == InWorldState.SubState.BuildMode
+                || sub == InWorldState.SubState.BuyMode || sub == InWorldState.SubState.BlueprintMode)
+                continue;
+            foreach (bool between in new[] { false, true })
+            {
+                Register(false);
+                Prepare();
+                enter(between ? InWorldState.SubState.None : sub, sub);
+                Require(BootTrace.AdvanceSavedFrame(-1) == 0 && BootTrace.LiveSessionEnded() == 1,
+                    sub + " ends the session");
+                Finish();
+            }
+        }
+        Register(false);
+        Prepare();
+        nextFrame = () =>
+        {
+            GameStates.Main = GameState.ToMainMenu;
+            GameStates.Sub = InWorldState.SubState.None;
+            GameStates.NextInWorldStateId = InWorldState.SubState.BuildMode;
+        };
+        BootTrace.AdvanceSavedFrame(-1);
+        Require(BootTrace.LiveSessionEnded() == 1, "the main menu ends the session");
+        Finish();
+
+        // The frame driver runs its step in an editor mode. A measurement does not.
+        object driver = RegisterDriver(false);
+        Prepare();
+        GameStates.Sub = InWorldState.SubState.BuildMode;
+        SetSchedule(driver, () => { throw new InvalidOperationException("the scheduler ran"); });
+        Require(Failure(() => BootTrace.AdvanceSavedFrame(-1)).Contains("the scheduler ran")
+            && BootTrace.LiveSessionEnded() == 0, "a live session schedules the editor mode");
+        Finish();
+        driver = RegisterDriver(true);
+        Prepare();
+        GameStates.Sub = InWorldState.SubState.BuildMode;
+        SetSchedule(driver, () => { throw new InvalidOperationException("the scheduler ran"); });
+        string error = Failure(() => BootTrace.AdvanceSavedFrame(-1));
+        Require(error.Contains("left the original live state") && error.Contains("InWorld/BuildMode"),
+            "a measurement names the editor mode: " + error);
+        Finish();
+    }
+
     private static void VerifyStandingPause()
     {
         var log = new List<string>();
@@ -264,7 +347,7 @@ public static class LiveStateTests
         Reset();
         return Workload.GetMethod("RegisterLive", Static).Invoke(null, new object[]
         {
-            Fixture, Fixture, Saved, 7UL, new Func<bool>(() => GameStates.IsLiveState), new Action(() => { }), profile
+            Fixture, Fixture, Saved, 7UL, new Func<bool>(() => true), new Action(() => { }), profile
         });
     }
 
@@ -436,7 +519,12 @@ namespace Sims3.Gameplay
 
     public sealed class InWorldState
     {
-        public enum SubState { LiveMode = 0, BuildMode = 1, PlayFlow = 15, None = 21 }
+        public enum SubState
+        {
+            LiveMode, BuildMode, BuyMode, CASFullMode, CASDresserMode, CASMirrorMode, CASTattooMode, CASStylistMode,
+            CASTackMode, CASCollarMode, CASSurgeryFaceMode, CASSurgeryBodyMode, ShoppingMode, CareerSelectionMode,
+            EditTown, PlayFlow, BlueprintMode, CASMermaidMode, CABotMode, CABEditMode, None = 21
+        }
     }
 
     public sealed class InWorldSubState

@@ -949,6 +949,93 @@ mod tests {
         Ok(())
     }
 
+    /// The record of an object without Animation gets none, and one that lists
+    /// it without a rig or a state is not touched. Only a component that the
+    /// catalog of a refreshed object added is new to the record.
+    #[test]
+    fn a_saved_object_keeps_its_answer_about_animation() -> anyhow::Result<()> {
+        use crate::saved_world_objects::{tests::recorded, AnimationComponent};
+        use oh_formats::lot;
+        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeSpatialComponents};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let object = NativeObjectState {
+            guid: 1,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: NativeSpatialComponents::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        let empty: &[u8] = &[1, 0, 0];
+        let listed = recorded(&[(super::ANIMATION, 7, empty)])?;
+        let absent = crate::saved_world_objects::SavedWorldObject {
+            animation: AnimationComponent::Absent,
+            ..recorded(&[])?
+        };
+        let added = crate::saved_world_objects::SavedWorldObject {
+            animation: AnimationComponent::Present,
+            ..recorded(&[])?
+        };
+        for (saved, record, written) in [
+            (listed, Some(empty), true),
+            (absent, None, false),
+            (added, None, true),
+        ] {
+            let mut readers = reader::READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let components = reader::component_queries::SavedComponents::from_saved(&saved);
+            reader.components.insert(1, components);
+            let table = lot::KeyTable {
+                keys: Default::default(),
+                tail: &[],
+            };
+            let mut keys = super::Keys::new(&[], table);
+            let source = super::SourceRow {
+                keys: keys.input.clone(),
+                parts: record
+                    .map(|bytes| (super::ANIMATION, bytes.to_vec()))
+                    .into_iter()
+                    .collect(),
+                script: None,
+                sequence: 0,
+            };
+            let parts = super::encode(
+                reader,
+                &mut super::Writer::default(),
+                &object,
+                Some(source),
+                &mut keys,
+                &[(super::ANIMATION, 7)].into(),
+            )?;
+            assert_eq!(parts.len(), usize::from(written));
+            if let Some(bytes) = record {
+                assert_eq!(parts, [(super::ANIMATION, bytes.to_vec())]);
+            }
+        }
+        Ok(())
+    }
+
     /// Four bits describe the running world and are not part of the record.
     #[test]
     fn a_written_location_leaves_out_the_running_state() -> anyhow::Result<()> {

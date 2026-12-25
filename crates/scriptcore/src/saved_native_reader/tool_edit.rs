@@ -17,6 +17,8 @@ mod blueprint;
 mod gesture;
 mod grid;
 mod history;
+#[cfg(test)]
+pub(crate) mod mouse_tests;
 mod parcel;
 mod scene;
 pub(super) mod structure;

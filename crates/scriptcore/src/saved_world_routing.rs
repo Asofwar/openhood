@@ -1022,11 +1022,23 @@ impl SavedWorldRouting {
     }
 
     /// Reads the world in `saved`, taking what it lacks from `installed`.
-    fn open_packages(
+    pub(crate) fn open_packages(
         saved: &Package,
         installed: &Package,
         name: Option<&str>,
         objects: &[SavedWorldObject],
+    ) -> Result<Self> {
+        Self::open_without(saved, installed, name, objects, &HashSet::new())
+    }
+
+    /// As [`Self::open_packages`], but the lots in `removed` are not part of
+    /// the world although its package still has their resources.
+    pub(crate) fn open_without(
+        saved: &Package,
+        installed: &Package,
+        name: Option<&str>,
+        objects: &[SavedWorldObject],
+        removed: &HashSet<u64>,
     ) -> Result<Self> {
         let load = |type_id| resource(saved, installed, type_id);
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
@@ -1062,15 +1074,14 @@ impl SavedWorldRouting {
             .iter()
             .filter(|entry| entry.tgi.type_id == types::LDES)
             .map(|entry| entry.tgi.instance)
+            .filter(|id| !removed.contains(id))
             .collect();
         let mut lots = Vec::with_capacity(lot_ids.len());
         let mut portals = HashMap::with_capacity(lot_ids.len());
         let mut shape_spaces = HashMap::with_capacity(lot_ids.len());
-        for entry in saved
-            .entries()
-            .iter()
-            .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
-        {
+        for entry in saved.entries().iter().filter(|entry| {
+            entry.tgi.type_id == types::LOT_LOCATION && !removed.contains(&entry.tgi.instance)
+        }) {
             let bytes = saved.read(entry)?;
             let routing = lot_routing::parse(&bytes)
                 .with_context(|| format!("read saved lot routing {}", entry.tgi))?;

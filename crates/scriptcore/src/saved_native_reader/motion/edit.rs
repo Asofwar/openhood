@@ -44,6 +44,22 @@ fn inverse(frame: NativeTransform) -> Option<NativeTransform> {
     })
 }
 
+/// The local pose that puts an attached object at a world pose, or `None`
+/// when it changes no component beyond the tolerance of the setter.
+pub(in crate::saved_native_reader) fn relative_change(
+    old: NativeTransform,
+    frame: NativeTransform,
+    pose: NativeTransform,
+) -> Option<Option<NativeTransform>> {
+    let mut local = inverse(frame)?.compose_child(pose);
+    local.parent = old.parent;
+    let known = local.position.iter().chain(&local.rotation);
+    if !known.into_iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(matrix_changes(old, local).then_some(local))
+}
+
 fn matrix_changes(old: NativeTransform, next: NativeTransform) -> bool {
     let fields = |t: NativeTransform| t.rotation.into_iter().chain(t.position);
     fields(old)

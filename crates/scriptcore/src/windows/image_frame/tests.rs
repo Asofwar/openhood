@@ -259,6 +259,10 @@ fn single_image_banks_use_only_the_thumb_or_arrow_as_a_button_atlas() {
         let control = registry.windows.get_mut(&owner).unwrap();
         control.class = window_class;
         control.flags |= 2;
+        // A slider without an orientation is vertical.
+        control
+            .properties
+            .insert(0xeec1_e004, PropertyValue::Unsigned(1));
         let layers = registry.snapshot(owner, &|_| true).unwrap().position();
         assert_eq!(layers.len(), 2);
         assert_eq!(layers[1].index, part);
@@ -272,7 +276,7 @@ fn single_image_banks_use_only_the_thumb_or_arrow_as_a_button_atlas() {
                 .get_mut(&owner)
                 .unwrap()
                 .properties
-                .insert(0xeec1_e004, PropertyValue::Unsigned(2));
+                .remove(&0xeec1_e004);
             let vertical = registry.snapshot(owner, &|_| true).unwrap().position();
             assert_eq!(vertical[0].scale_area, [0., 0.25, 0., 0.25]);
         } else {
