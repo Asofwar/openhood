@@ -2433,6 +2433,7 @@ fn sim_nodes(
                 .unwrap_or_default(),
             state: state.clone(),
             opacity,
+            ghost: reader.world.ghost_state(guid).unwrap_or_default(),
         })
     }))
 }
@@ -3330,10 +3331,11 @@ fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     if reader.world.get(handle).is_some_and(|object| {
         let spatial = object.spatial;
         spatial.physics_visible_for_los.is_some()
-            && (object.managed_record.is_some() || spatial.sim || spatial.model)
+            && (object.managed_record.is_some() || spatial.sim || spatial.model || spatial.tree)
     }) && !reader.spatial_guids.contains(&guid)
     {
         reader.spatial_guids.push(guid);
+        lot_state::trees::measure(reader, guid);
     }
 }
 
@@ -5830,7 +5832,8 @@ pub(crate) fn clear_lot_place(location: &mut NativeLocation) {
     location.level = i32::MAX;
 }
 
-fn unplaced_location(location: NativeLocation) -> bool {
+/// Whether the Location is empty: its object is on no lot and says so.
+pub(crate) fn unplaced_location(location: NativeLocation) -> bool {
     // The loader may set bit 1. Setting a direction adds bit 4 without
     // assigning a lot, floor or room. Bit 2 says nothing about the place.
     matches!(location.flags & !RUNNING_LOCATION, 0 | 2 | 4 | 6)

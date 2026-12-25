@@ -43,7 +43,7 @@ fn mask_threshold_and_noise_blend_lit_pixels_without_writing_bloom() -> Result<(
     let noise = dds([0x20000, 0, 8, 255, 0, 0, 0], &[128]);
     let material = BurntMaterial::from_dds((&device, &queue), &stain, &noise)?;
     let map = preview.upload_lightmap(&device, &queue, [1, 1], &[[255, 0, 0, 255]])?;
-    let surface = |room| {
+    let surface_of = |material: &BurntMaterial, room: [f32; 4]| {
         let vertices = [[0., 0.], [0., 1.], [1., 1.], [0., 0.], [1., 1.], [1., 0.]].map(|[x, z]| {
             BurntVertex {
                 position: [x, 0., z],
@@ -53,11 +53,12 @@ fn mask_threshold_and_noise_blend_lit_pixels_without_writing_bloom() -> Result<(
         });
         renderer.burnt_floor(
             &device,
-            &material,
+            material,
             &vertices,
             (room[3] == 1.).then_some(&map),
         )
     };
+    let surface = |room| surface_of(&material, room);
     let indoor = surface([0., 1., 0., 1.])?;
     let outdoor = surface([0.; 4])?;
     let pixel = device.create_buffer(&wgpu::BufferDescriptor {
@@ -66,55 +67,57 @@ fn mask_threshold_and_noise_blend_lit_pixels_without_writing_bloom() -> Result<(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let draw = |floor: &oh_render::preview::BurntFloor, value| -> Result<[u8; 4]> {
-        let mut mask = [0; 4096];
-        mask[0] = value;
-        floor.write_mask(&queue, &mask);
-        renderer.draw_with_effects(
-            (&device, &queue),
-            &preview,
-            &target,
-            (&camera, 0., None, None),
-            &SceneBatches {
-                surfaces: &[],
-                objects: None,
-            },
-            (
-                SceneLight {
-                    shadows: false,
-                    toward_light: [0., 1., 0.],
-                    ..Default::default()
+    let draw_from =
+        |camera: &CameraView, floor: &oh_render::preview::BurntFloor, value| -> Result<[u8; 4]> {
+            let mut mask = [0; 4096];
+            mask[0] = value;
+            floor.write_mask(&queue, &mask);
+            renderer.draw_with_effects(
+                (&device, &queue),
+                &preview,
+                &target,
+                (camera, 0., None, None),
+                &SceneBatches {
+                    surfaces: &[],
+                    objects: None,
                 },
-                SceneEffects {
-                    burnt: &[floor],
-                    ..Default::default()
+                (
+                    SceneLight {
+                        shadows: false,
+                        toward_light: [0., 1., 0.],
+                        ..Default::default()
+                    },
+                    SceneEffects {
+                        burnt: &[floor],
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                target.color.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &pixel,
+                    layout: Default::default(),
                 },
-            ),
-        )?;
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.color.texture().as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &pixel,
-                layout: Default::default(),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |result| result.unwrap());
-        queue.submit([encoder.finish()]);
-        device.poll(wgpu::PollType::wait_indefinitely())?;
-        let rgba = *pixel
-            .slice(..)
-            .get_mapped_range()?
-            .first_chunk::<4>()
-            .unwrap();
-        pixel.unmap();
-        Ok(rgba)
-    };
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |result| result.unwrap());
+            queue.submit([encoder.finish()]);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            let rgba = *pixel
+                .slice(..)
+                .get_mapped_range()?
+                .first_chunk::<4>()
+                .unwrap();
+            pixel.unmap();
+            Ok(rgba)
+        };
+    let draw = |floor: &oh_render::preview::BurntFloor, value| draw_from(&camera, floor, value);
     let base = draw(&indoor, 0)?;
     assert_eq!(draw(&indoor, 38)?, base);
     for value in [77, 255] {
@@ -128,6 +131,23 @@ fn mask_threshold_and_noise_blend_lit_pixels_without_writing_bloom() -> Result<(
     }
     let exterior = draw(&outdoor, 255)?;
     assert!(exterior[2] > base[2]);
+    // Snow is part of the ground and fades into the horizon with it. Leaves and burn
+    // marks do not.
+    let foggy = CameraView::look_at([0.5, 2., 1.], [0.5, 0., 0.5], 1., [0.1, 10.])?
+        .with_weather_fog([0., 0.1, 1.], [0., 0., 1.], 0.)?;
+    let leaf = dds([0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000], &[255; 4]);
+    let leaves = BurntMaterial::from_leaves((&device, &queue), [&leaf; 3], &noise)?;
+    for (material, code, fades) in [
+        (&material, -2., true),
+        (&leaves, -1., false),
+        (&material, 0., false),
+    ] {
+        let ground = surface_of(material, [0., 0., 0., code])?;
+        let clear = draw(&ground, 255)?;
+        assert!(clear[0] > 100, "{code}: {clear:?}");
+        let expected = if fades { [0, 0, 255, clear[3]] } else { clear };
+        assert_eq!(draw_from(&foggy, &ground, 255)?, expected, "{code}");
+    }
     assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None);
     Ok(())
 }

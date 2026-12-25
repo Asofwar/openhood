@@ -215,7 +215,10 @@ pub(crate) fn stage(
         "BOOT_STAGE\tObjects of a new game without a place, by check {checks:?}"
     );
 
-    let located = locations.len();
+    trace_levels(package, &world, &locations);
+
+    // A lamp of the street has a place of its own without a lot.
+    let located = locations.values().filter(|place| place.lot != 0).count();
 
     let owners = saved_world_objects::driver_owners(&placed.objects);
     let mut payloads = Vec::new();

@@ -17,6 +17,9 @@ mod burnt;
 pub use burnt::{BurntFloor, BurntMaterial, BurntVertex};
 mod diffuse_probe;
 mod gamma;
+mod ghosts;
+pub(super) use ghosts::Ghost;
+pub use ghosts::{GhostFrame, GhostMaterial, GhostSurface};
 mod indicator;
 pub use indicator::IndicatorDraw;
 mod particles;
@@ -24,11 +27,13 @@ pub use particles::{
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
 };
 mod plants;
+pub(super) use plants::PlantPass;
 pub use plants::{PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex};
 mod probe;
 mod probe_mips;
 mod resources;
 mod sky;
+mod snapshot;
 mod timing;
 pub use probe::SceneProbe;
 pub(super) use resources::ShadowView;
@@ -170,7 +175,14 @@ pub struct SceneRenderer {
     settings: CascadeSettings,
     resources: Resources,
     terrain_shadow: Mutex<()>,
-    indicators: Mutex<Option<indicator::IndicatorPass>>,
+    refraction: Mutex<Option<Refraction>>,
+}
+
+/// The passes over a snapshot of the scene. Each is made on its first use.
+struct Refraction {
+    snapshot: snapshot::Snapshot,
+    ghosts: Option<ghosts::GhostPass>,
+    indicators: Option<indicator::IndicatorPass>,
 }
 
 impl SceneRenderer {
@@ -191,7 +203,7 @@ impl SceneRenderer {
             settings,
             resources: Resources::new(device, preview, settings.resolution),
             terrain_shadow: Mutex::new(()),
-            indicators: Mutex::new(None),
+            refraction: Mutex::new(None),
         })
     }
 
@@ -585,7 +597,7 @@ impl SceneRenderer {
                     BatchPass::Material(&self.resources.depth, None, None),
                 );
                 if let Some(plants) = plants {
-                    plants.draw(&mut pass, &self.resources.plants.shadow, true);
+                    plants.draw(&mut pass, &self.resources.plants.shadow, PlantPass::Shadow);
                 }
             }
         }
@@ -642,7 +654,12 @@ impl SceneRenderer {
         let color = gamma
             .as_deref()
             .map_or(&target.color, gamma::GammaBlit::source);
-        let refract = !effects.indicators.is_empty();
+        let ghosts: Vec<_> = scene
+            .surfaces
+            .iter()
+            .filter_map(|batch| Some((batch.mesh, batch.mesh.visible_ghost(camera)?)))
+            .collect();
+        let refract = !(effects.indicators.is_empty() && ghosts.is_empty());
         {
             let mut pass = scene_pass(
                 &mut encoder,
@@ -685,7 +702,7 @@ impl SceneRenderer {
                 ),
             );
             if let Some(plants) = plants {
-                plants.draw(&mut pass, &self.resources.plants.color, false);
+                plants.draw(&mut pass, &self.resources.plants.color, PlantPass::Color);
             }
             if let Some(particles) = effects.particles {
                 particles.draw_models(&mut pass, &self.resources.particle_models);
@@ -752,25 +769,48 @@ impl SceneRenderer {
             }
         }
         if refract {
-            let cube = probe
-                .and_then(SceneProbe::captured_cube)
-                .or(effects.fallback)
-                .context("missing indicator reflection probe")?;
-            let draws = effects.indicators;
+            let yaw = [world_sin, world_cos];
             let mut cache = self
-                .indicators
+                .refraction
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let pipeline = cache.get_or_insert_with(|| {
-                indicator::IndicatorPass::new(device, preview, target.size, draws.len())
+            let Refraction {
+                snapshot,
+                ghosts: ghost_pass,
+                indicators: indicator_pass,
+            } = cache.get_or_insert_with(|| Refraction {
+                snapshot: snapshot::Snapshot::new(device),
+                ghosts: None,
+                indicators: None,
             });
-            pipeline.prepare(
-                (device, queue),
-                &mut encoder,
-                color.texture(),
-                draws,
-                (camera, direction, [world_sin, world_cos]),
-            )?;
+            let ghost_pass = (!ghosts.is_empty()).then(|| {
+                let pass = ghost_pass.get_or_insert_with(|| {
+                    ghosts::GhostPass::new(device, preview, &snapshot.layout)
+                });
+                let view = ghosts::View {
+                    camera,
+                    yaw,
+                    linear: gamma.is_some(),
+                    bloom: bloom.is_some(),
+                };
+                pass.prepare((device, queue), &ghosts, view);
+                pass
+            });
+            let draws = effects.indicators;
+            let indicator_pass = if draws.is_empty() {
+                None
+            } else {
+                let cube = probe
+                    .and_then(SceneProbe::captured_cube)
+                    .or(effects.fallback)
+                    .context("missing indicator reflection probe")?;
+                let pass = indicator_pass.get_or_insert_with(|| {
+                    indicator::IndicatorPass::new(device, preview, &snapshot.layout, draws.len())
+                });
+                pass.prepare((device, queue), draws, (camera, direction, yaw))?;
+                Some((pass, cube))
+            };
+            let background = snapshot.take(device, &mut encoder, color.texture());
             let mut pass = scene_pass(
                 &mut encoder,
                 color,
@@ -783,7 +823,12 @@ impl SceneRenderer {
             if self.no_fill {
                 pass.set_scissor_rect(0, 0, 0, 0);
             }
-            pipeline.draw(&mut pass, preview, cube, draws);
+            if let Some(ghost_pass) = ghost_pass {
+                ghost_pass.draw(&mut pass, preview, background, &ghosts);
+            }
+            if let Some((indicators, cube)) = indicator_pass {
+                indicators.draw(&mut pass, preview, (cube, background), draws);
+            }
             if let Some(particles) = effects.particles {
                 particles.draw(&mut pass);
             }
@@ -815,7 +860,7 @@ impl SceneRenderer {
     ) {
         let characters = scene.surfaces.iter().filter_map(|batch| {
             let mesh = batch.mesh;
-            let faded = match (mesh.fade, &mesh.sim) {
+            let faded = match (mesh.fade, mesh.sim_parts()) {
                 (Some(opacity), _) => Faded::Character(batch, opacity),
                 (None, Some(sim)) if !sim.hair.is_empty() => Faded::HairEdges(mesh, &sim.hair),
                 _ => return None,
@@ -881,7 +926,7 @@ impl SceneRenderer {
                     pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
                     pass.set_stencil_reference(mark);
                     set_opacity(pass, opacity);
-                    let Some(sim) = &batch.mesh.sim else {
+                    let Some(sim) = batch.mesh.sim_parts() else {
                         nearest(pass, batch.mesh, batch.parts, &(0..1));
                         continue;
                     };
@@ -1141,7 +1186,7 @@ fn draw_batches_with_casters(
             }
             pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
             if let BatchPass::Material(pipelines, bloom, _) = batch_pass {
-                if let Some((sims, sim)) = pipelines.sims.as_ref().zip(batch.mesh.sim.as_ref()) {
+                if let Some((sims, sim)) = pipelines.sims.as_ref().zip(batch.mesh.sim_parts()) {
                     draw_sim(preview, pass, batch.mesh, sim, sims, bloom.is_some());
                     pass.set_pipeline(&pipelines.regular);
                     continue;

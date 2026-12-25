@@ -3,7 +3,7 @@ use oh_dbpf::Tgi;
 use oh_formats::character_materials::{encode_recipe, Recipe, Step, StepParameter};
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{install, paint_material, FinishChange, Map, Piece, Target};
+use super::{paint_material, Map, Paint, Piece, Target};
 use crate::design::{DIFFUSE, SPECULAR};
 
 /// Rotate the composed surface once. Rotating every input separately would
@@ -40,14 +40,15 @@ fn turn(recipe: &mut Recipe, quarter: u8) {
     ]);
 }
 
-pub(crate) fn apply_floor(
+/// Prepare the brush over the sectors of a floor, installed or not.
+pub(crate) fn floor_paint(
     lot: u64,
     layer: u32,
     cells: &BTreeMap<[u32; 2], u8>,
     keys: [Tgi; 3],
     xml: Option<Vec<u16>>,
     quarter: u8,
-) -> Option<FinishChange> {
+) -> Option<Paint> {
     let mut finish = paint_material(2, keys, xml)?;
     if let Some(material) = finish.material.as_mut().filter(|_| quarter & 3 != 0) {
         let material = Arc::make_mut(material);
@@ -87,7 +88,10 @@ pub(crate) fn apply_floor(
             }
         }
     }
-    install(lot, painted)
+    Some(Paint {
+        lot,
+        finishes: painted,
+    })
 }
 
 #[cfg(test)]

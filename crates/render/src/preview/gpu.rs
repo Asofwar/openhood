@@ -28,11 +28,11 @@ pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
-    BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticleModel, ParticleModelDraw,
-    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw,
-    PlantInstances, PlantMesh, PlantPart, PlantVertex, PreparedTerrainShadow, SceneBatches,
-    SceneEffects, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
-    TerrainShadowFrame,
+    BurntFloor, BurntMaterial, BurntVertex, GhostFrame, GhostMaterial, GhostSurface, IndicatorDraw,
+    ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+    PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex,
+    PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneProbe,
+    SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
@@ -127,6 +127,7 @@ pub struct GpuMesh {
     /// The lot position, which orders characters by distance.
     place: Vec3,
     sim: Option<SimParts>,
+    ghost: Option<scene::Ghost>,
     portrait: Vec<Option<BindGroup>>,
     /// Lighting and waterline for a character already skinned into lot space.
     room_instance: Option<(InstanceTransform, Buffer)>,
@@ -135,6 +136,7 @@ pub struct GpuMesh {
     lines: Buffer,
     materials: GpuMaterials,
     part_images: Vec<Option<usize>>,
+    black_parts: Vec<usize>,
     bloom_parts: Vec<Option<BindGroup>>,
     fullbright: Option<FullBrightMesh>,
     particle_jets: Vec<particle_jet::Part>,
@@ -349,6 +351,13 @@ impl GpuMesh {
             hair,
             two_sided,
         });
+    }
+
+    /// The parts of a Sim that the main color passes draw. Shadow maps keep
+    /// those of a ghost too.
+    fn sim_parts(&self) -> Option<&SimParts> {
+        let solid = self.ghost.as_ref().map(|ghost| &ghost.solid);
+        solid.or(self.sim.as_ref())
     }
 
     fn has_solid_part(&self, part: usize) -> bool {
@@ -759,6 +768,8 @@ pub struct PreviewRenderer {
     no_bloom: Buffer,
     overlay_params: Buffer,
     neutral: BindGroup,
+    /// For a part whose material lets no diffuse light through.
+    black: BindGroup,
     neutral_view: TextureView,
     identity: Buffer,
 }
@@ -877,25 +888,25 @@ impl PreviewRenderer {
             ..Default::default()
         });
         let no_bloom = material_uniform(device, 0., [1.; 3], None);
-        let neutral_texture = upload(
-            device,
-            queue,
-            &PreparedTexture {
+        let plain = |rgba: [u8; 4]| {
+            let texture = PreparedTexture {
                 size: [1, 1],
                 row_pitch: 4,
                 layout: PixelLayout::Rgba8,
-                data: vec![185, 193, 204, 255],
-            },
-            true,
-        );
-        let neutral_view = neutral_texture.create_view(&TextureViewDescriptor::default());
-        let neutral = material_binding(
-            device,
-            &material_layout,
-            (&sampler, &bloom_sampler),
-            (&neutral_view, &neutral_view),
-            &no_bloom,
-        );
+                data: rgba.to_vec(),
+            };
+            let view = upload(device, queue, &texture, true).create_view(&Default::default());
+            let binding = material_binding(
+                device,
+                &material_layout,
+                (&sampler, &bloom_sampler),
+                (&view, &view),
+                &no_bloom,
+            );
+            (view, binding)
+        };
+        let (neutral_view, neutral) = plain([185, 193, 204, 255]);
+        let (_, black) = plain([0, 0, 0, 255]);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Preview shader"),
             source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
@@ -980,6 +991,7 @@ impl PreviewRenderer {
                 usage: BufferUsages::UNIFORM,
             }),
             neutral,
+            black,
             neutral_view,
             portrait: Default::default(),
             identity,
@@ -1689,6 +1701,7 @@ impl PreviewRenderer {
             fade: None,
             place: Vec3::ZERO,
             sim: None,
+            ghost: None,
             room_instance: None,
             portrait: Vec::new(),
             vertex_count: mesh.vertices.len(),
@@ -1696,6 +1709,7 @@ impl PreviewRenderer {
             lines,
             materials: materials.clone(),
             part_images: part_images.to_vec(),
+            black_parts: mesh.black_parts.clone(),
             bloom_parts: Vec::new(),
             fullbright: None,
             particle_jets: Vec::new(),
@@ -2009,7 +2023,11 @@ impl PreviewRenderer {
         }
         .or_else(|| mesh.lighting_parts.get(part).and_then(Option::as_ref))
         .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
-        .unwrap_or(&self.neutral)
+        .unwrap_or(if mesh.black_parts.contains(&part) {
+            &self.black
+        } else {
+            &self.neutral
+        })
     }
 
     /// The room light and waterline of a surface, or none of both.

@@ -1,6 +1,8 @@
 use super::super::{key_bytes, SavedComponents};
 use super::*;
 
+mod restored;
+
 fn key(instance: u64) -> Tgi {
     Tgi {
         type_id: 0,
@@ -173,7 +175,9 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         speed,
         notify,
         interruptible: true,
-        looping: false,
+        rounds: Rounds::default(),
+        paced: true,
+        sent: -1,
         seconds: 0.,
         events: None,
     }
@@ -185,6 +189,7 @@ fn scripted(speed: f32) -> Actor {
     let event = |id, time, survives_stop| PendingEvent {
         time,
         survives_stop,
+        index: 0,
         action: ClipAction::Script { listener, id },
     };
     let pending = [
@@ -328,7 +333,7 @@ fn a_restored_track_keeps_its_pose_and_owes_its_end_once() {
         weight: 1.,
         ..Default::default()
     };
-    let restored = || AnimationTracks::restored([10_000].into(), [sample].into());
+    let restored = || AnimationTracks::restored([10_000].into(), [sample].into(), &[]);
 
     let mut waiting = restored();
     // A paused world wakes nobody.
@@ -347,7 +352,7 @@ fn a_restored_track_keeps_its_pose_and_owes_its_end_once() {
     replaced.advance(0.125);
     assert_eq!(replaced.take_finished(), 0);
 
-    let mut empty = AnimationTracks::restored(BTreeSet::new(), Arc::default());
+    let mut empty = AnimationTracks::restored(BTreeSet::new(), Arc::default(), &[]);
     empty.advance(0.1);
     assert_eq!(empty.take_finished(), 0);
 }
@@ -473,7 +478,7 @@ fn non_positive_scale_does_not_advance_and_explicit_loops_keep_the_endpoint() {
     }
     let mut tracks = AnimationTracks::default();
     let mut looping = actor(1, 1., false);
-    looping.looping = true;
+    looping.rounds.asked = 0;
     tracks.play(4, looping);
     tracks.advance(0.5);
     assert_eq!(tracks.samples[0].seconds, 0.5);

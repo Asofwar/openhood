@@ -258,13 +258,14 @@ fn scene_color(input: VertexOutput, front: bool) -> vec4<f32> {
         // the vertex light is the room's directional term plus its ambient, without the sun
         // or the exterior probe, and the pixel shader doubles the clamped half-scaled light.
         if color.a < cutout { discard; }
-        lit = color.rgb * (2.0 * input.interior_light);
+        lit = room_fog(color.rgb * (2.0 * input.interior_light), input.world);
     } else if lighting != 0.0 {
         // Room floors and wall sides without a light map (see `shaded_interior`) keep the
         // probe-free model instead of exterior light.
         lit = shade_material_linear(
             input, color, front, sunlight.toward_light.xyz, visibility, 1.0, vec3(0.0),
         );
+        lit = room_fog(lit, input.world);
     } else {
         lit = shade_exterior(input, color, front, visibility);
     }
@@ -335,7 +336,7 @@ fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
         incident = incident * response.w + strength * (emission.yyz - incident * emission.x);
         bloom += strength;
     }
-    let rgb = mix(color.rgb * incident, color.rgb, flash);
+    let rgb = room_fog(mix(color.rgb * incident, color.rgb, flash), input.world);
     return encode_scene_lighting(parcel_color(input, rgb), clamp(bloom, 0.0, 1.0));
 }
 
@@ -406,12 +407,39 @@ fn shaded_baked_lot(input: VertexOutput, @builtin(front_facing) front: bool) -> 
     return encode_scene_lighting(mix(parcel_color(input, lit), sunlight.terrain_fog_color.rgb, input.terrain_fog), 0.0);
 }
 
+// What falls dims at most a quarter of the light, over 64 m from 10 m on.
+const FALLING_SHARE: f32 = 0.25;
+const FALLING_START: f32 = 10.0;
+const FALLING_FADE: f32 = 64.0;
+// Rooms stay clear up to 40 m and join the fog over the next 32 m.
+const ROOM_FOG: vec2<f32> = vec2(40.0, 32.0);
+
+fn air_fog(eye_distance: f32) -> f32 {
+    let fog = sunlight.terrain_fog_parameters;
+    let falling = clamp((eye_distance - FALLING_START) / FALLING_FADE, 0.0, 1.0)
+        * FALLING_SHARE * sunlight.terrain_fog_color.w;
+    let air = clamp((eye_distance - fog.x) / (fog.y - fog.x), 0.0, 1.0);
+    return clamp(air + falling, 0.0, 1.0);
+}
+
 fn terrain_fog_weight(eye_distance: f32) -> f32 {
     let fog = sunlight.terrain_fog_parameters;
     if fog.w == 0.0 {
         return 0.0;
     }
-    return pow(clamp((eye_distance - fog.x) / (fog.y - fog.x), 0.0, 1.0), fog.z);
+    return pow(air_fog(eye_distance), fog.z);
+}
+
+// Only what falls outside brings the fog of the air into a room.
+fn room_fog(rgb: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let fog = sunlight.terrain_fog_parameters;
+    if fog.w == 0.0 || sunlight.terrain_fog_color.w <= 0.0 {
+        return rgb;
+    }
+    let eye_distance = distance(sunlight.camera_eye.xyz, world);
+    let reach = clamp((eye_distance - ROOM_FOG.x) / ROOM_FOG.y, 0.0, 1.0);
+    let weight = pow(air_fog(eye_distance) * reach, fog.z);
+    return mix(rgb, sunlight.terrain_fog_color.rgb, weight);
 }
 
 fn terrain_water_depth(world_y: f32) -> f32 {

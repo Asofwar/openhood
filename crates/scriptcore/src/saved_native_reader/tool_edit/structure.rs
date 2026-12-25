@@ -5,6 +5,7 @@ mod floors;
 pub(in crate::saved_native_reader) mod platforms;
 pub(in crate::saved_native_reader) mod pools;
 mod posts;
+pub(crate) mod price;
 mod roof;
 mod rooms;
 mod stairs;
@@ -14,6 +15,7 @@ use super::{Reader, READERS};
 use crate::{
     save_resource_scope,
     saved_native_reader::{motion, record_unimplemented_in, routes::built_lots},
+    user_tools::funds,
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -123,6 +125,14 @@ impl Change {
         Ok(())
     }
 
+    /// The lot after the edit, which only the caller sees.
+    pub(super) fn staged(&self, package: &Package) -> Result<Arc<Package>> {
+        let edits = self.streams.iter();
+        Ok(package
+            .with_overlay(edits.map(|edit| (edit.key, Some(edit.after.clone()))))?
+            .into())
+    }
+
     pub(super) fn publish(&self, redo: bool) -> Result<()> {
         let mut readers = READERS
             .lock()
@@ -151,14 +161,19 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
             streams.push(Stream { key, before, after });
         }
     }
-    !streams.is_empty()
-        && super::history::structure(Change {
-            lot,
-            roof_tool: true,
-            stair: None,
-            streams,
-            rooms: BTreeSet::new(),
-        })
+    if streams.is_empty() {
+        return false;
+    }
+    let change = Change {
+        lot,
+        roof_tool: true,
+        stair: None,
+        streams,
+        rooms: BTreeSet::new(),
+    };
+    // A whole roof only goes here. It returns money, so no family is too poor.
+    let paid = funds::price(|cost| change.price(price::RETURNED, cost));
+    super::history::structure(change, paid)
 }
 
 /// Brings the objects that the engine keeps for parts of the lot up to an
@@ -399,6 +414,11 @@ impl Workspace {
         self.key_additions.push((key, next));
         self.keys.insert(key, next);
         Ok(next)
+    }
+
+    /// The saved world that the work starts from.
+    pub(super) fn package(&self) -> Arc<Package> {
+        self.package.clone()
     }
 
     pub(super) fn layer(&self, level: i32) -> Result<u32> {

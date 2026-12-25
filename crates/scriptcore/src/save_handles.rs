@@ -2565,6 +2565,8 @@ enum SavedPlace {
     },
     /// No lot lies under the object, which keeps the level it was saved with.
     Outside { level: i32 },
+    /// The Location is empty, which the reader answers without a place.
+    Empty,
 }
 
 /// The place of an object as the loader of TS3W finds it: the lot and the room
@@ -2572,8 +2574,14 @@ enum SavedPlace {
 /// check that failed.
 ///
 /// Of the flags only two change the place: `0x80` keeps the saved point and
-/// level as they are, `0x20` stands for a roof. The others, such as the
-/// disabled floor cutout `0x800`, say nothing about it.
+/// level as they are, `0x20` stands for a roof and keeps the level. The
+/// others, such as the disabled floor cutout `0x800`, say nothing about it.
+///
+/// Without both flags TS3W computes the level again from the floors under the
+/// object and stores it when it differs. It corrects the height or the point
+/// of some objects first, by rules that are not all known. So the saved level
+/// is the answer here in that case too, and [`trace_levels`] names the objects
+/// where the floors under the plain Transform give another one.
 fn saved_place(
     object: &NativeObjectState,
     world: &NativeObjects,
@@ -2592,6 +2600,9 @@ fn saved_place(
         root = handle.and_then(|h| world.get(h)).ok_or("no_parent")?;
     }
     let location = root.location.ok_or("root_without_location")?;
+    if crate::saved_native_reader::unplaced_location(location) {
+        return Ok(SavedPlace::Empty);
+    }
     if location.level == i32::MAX {
         return Err("no_level");
     }
@@ -2622,8 +2633,8 @@ fn saved_place(
     if !kept && !is_saved_point(point, saved) {
         return Err("saved_point");
     }
-    // Without 0x80 the loader still keeps the saved level; only the height is
-    // recomputed. A contradicting routing registration leaves it unresolved.
+    // Without 0x80 a routing registration that contradicts the saved level
+    // leaves it unresolved.
     let level = SavedLevel {
         object: root.guid,
         lot: id,
@@ -2647,7 +2658,7 @@ fn saved_place(
     })
 }
 
-/// The level of a saved Location that the loader would compute again.
+/// The level of a saved Location without the flag that keeps it.
 struct SavedLevel {
     object: u64,
     lot: u64,
@@ -2720,6 +2731,7 @@ fn saved_placed_locations(
                 }
             }
             Ok(SavedPlace::Outside { level }) => SavedPlacedLocation::outside(level),
+            Ok(SavedPlace::Empty) => continue,
             Err(check) => {
                 refused.push((object.guid, check));
                 continue;
@@ -2768,6 +2780,49 @@ fn trace_unplaced(
             object.group,
             object.world_position(),
             own.zip(object.world_position()).map(|(lot, at)| (lot.local_position(at), lot.dimensions, lot.level_range)),
+            object.location,
+        );
+    }
+}
+
+/// The objects on a lot whose level TS3W computes again, where `floor_level`
+/// finds another one than the saved. Attached objects follow their root.
+fn levels_off_the_floor(
+    world: &NativeObjects,
+    locations: &HashMap<u64, SavedPlacedLocation>,
+    floor_level: impl Fn(u64, [f32; 3]) -> Option<i32>,
+) -> Vec<(u64, i32)> {
+    let computed = |object: &NativeObjectState| {
+        let kept = object.location?.flags & (0x80 | 0x20) != 0;
+        if kept || object.transform?.parent.is_some() {
+            return None;
+        }
+        let place = locations.get(&object.guid).filter(|place| place.lot != 0)?;
+        let level = floor_level(place.lot, object.world_position()?)?;
+        (level != place.level).then_some((object.guid, level))
+    };
+    world.iter().filter_map(computed).collect()
+}
+
+/// Names under the query trace the objects that keep their saved level here,
+/// while the floors under them give another one. This is no refusal: most are
+/// plants that stand a little below the ground.
+fn trace_levels(
+    package: &oh_dbpf::Package,
+    world: &NativeObjects,
+    locations: &HashMap<u64, SavedPlacedLocation>,
+) {
+    if !crate::saved_native_reader::sacs::query_trace() {
+        return;
+    }
+    let floor_level = |lot, position| floor_level_on_lot(package, lot, position);
+    for (guid, floor) in levels_off_the_floor(world, locations, floor_level) {
+        let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
+        let Some(object) = object else { continue };
+        eprintln!(
+            "PLACE_LEVEL entry=saved_location object={guid:016X} lot={:016X} position={:?} location={:?} floor_level={floor}",
+            locations[&guid].lot,
+            object.world_position(),
             object.location,
         );
     }
@@ -3032,22 +3087,21 @@ fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Op
         let resource = vfs.get(&key)?;
         vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
     };
-    let (sky_weights, sky_interval) = crate::clouds::sky_settings(
-        &sky_files,
-        |name| {
-            find(
-                crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
-                crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
-                name,
-            )
-            .is_some()
-        },
-        |name| {
-            find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
-                crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
-            })
-        },
-    );
+    let sky_map = |name: &str| {
+        find(
+            crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
+            crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
+            name,
+        )
+    };
+    let sky_ini = |name: &str| {
+        find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
+            crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
+        })
+    };
+    let (sky_weights, sky_interval) =
+        crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
+    crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(name, moon_day, world_mode);
 }
@@ -3269,6 +3323,7 @@ pub(crate) fn stage_native_world(
         (HashMap::new(), Vec::new())
     };
     trace_unplaced(&world, &lot_footprints, &unplaced);
+    trace_levels(slot.active_world(), &world, &locations);
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))
@@ -4191,6 +4246,48 @@ mod tests {
         crate::display_levels::set_active(0);
         println!("{tried} flights demolished and built again");
         assert!(tried > 0);
+        Ok(())
+    }
+
+    /// A session ended after build mode, because a query met the trees that
+    /// it had split and joined.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn radius_queries_know_the_trees_that_build_mode_split_and_joined() -> Result<()> {
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        const HOME: u64 = 0xAE66_0050_4969_0AF0;
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let [before, split, joined] =
+            crate::saved_native_reader::tool_edit::mouse_tests::trees_through_build_mode(HOME);
+        println!("trees and undecided objects: {before:?} {split:?} {joined:?}");
+        assert!(split.0 > before.0);
+        assert!(joined.0 < split.0);
+        assert_eq!([before.1, split.1, joined.1], [0; 3]);
+        Ok(())
+    }
+
+    /// Selecting a product, moving, pressing and releasing the mouse buys the
+    /// object and draws the wall.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn the_mouse_buys_an_object_and_draws_a_wall() -> Result<()> {
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        const HOME: u64 = 0xAE66_0050_4969_0AF0;
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let costs = crate::saved_native_reader::tool_edit::mouse_tests::buy_and_draw(HOME);
+        println!("object and wall cost {costs:?}");
         Ok(())
     }
 
@@ -5974,12 +6071,27 @@ mod tests {
         let mut strayed = street.clone();
         strayed.guid = 19;
         strayed.group = lot_id;
+        // An empty Location is no refusal, nor is that of an object in its slot.
+        let mut empty = ordinary.clone();
+        empty.guid = 20;
+        empty.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.0,
+            z: 0.0,
+            level: i32::MAX,
+        });
+        let mut held = docked.clone();
+        held.guid = 21;
+        let link = held.transform.as_mut().unwrap().parent.as_mut();
+        link.unwrap().guid = 20;
         let world = NativeObjects::from_saved(states.into_iter().chain([
             cutout,
             unkept,
             roof,
             street,
             strayed,
+            empty,
+            held,
             book,
             edge,
             running,
@@ -6026,7 +6138,20 @@ mod tests {
             ]
             .into()
         );
-        assert_eq!(locations.len() + refused.len(), world.len());
+        assert!([20, 21].iter().all(|guid| !locations.contains_key(guid)));
+        assert_eq!(locations.len() + refused.len() + 2, world.len());
+
+        // Neither 0x80 nor 0x20, on a lot and attached to nothing.
+        let mut off = levels_off_the_floor(&world, &locations, |id, _| {
+            assert_eq!(id, lot_id);
+            Some(1)
+        });
+        off.sort_unstable();
+        assert_eq!(off, [1, 2, 5, 10, 11, 12, 14, 16].map(|guid| (guid, 1)));
+        for floor in [Some(0), None] {
+            let off = levels_off_the_floor(&world, &locations, |_, _| floor);
+            assert_eq!(off, []);
+        }
         Ok(())
     }
 

@@ -152,6 +152,13 @@ fn atlas_modulates_the_visible_surface_without_writing_depth() -> Result<()> {
             "{nearer:?} → {both:?}"
         );
     }
+    // A part without an image is grey, unless its material makes it black.
+    for (black_parts, black) in [(Vec::new(), false), (vec![0], true)] {
+        let mut plain = triangle(None, 0.);
+        plain.black_parts = black_parts;
+        let plain = preview.upload(&device, &prepare_mesh(&plain)?, &images, &[None])?;
+        assert_eq!(draw(&plain, &[0.25])?[..3] == [0; 3], black);
+    }
     assert!(pollster::block_on(scope.pop()).is_none());
     Ok(())
 }

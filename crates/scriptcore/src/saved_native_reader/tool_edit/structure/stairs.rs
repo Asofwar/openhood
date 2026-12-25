@@ -1,15 +1,19 @@
 //! A staircase owns a logical object, one portal per lane and independently
 //! replaceable stair/rail styles. Stage them before publishing a command.
 use super::super::{history, Gesture};
-use super::{bytes, ensure, lot, types, Context, Reader, Result, Tgi, Workspace, READERS};
+use super::{
+    bytes, ensure, lot, price::RETURNED, types, Context, Reader, Result, Tgi, Workspace, READERS,
+};
 use crate::{
     catalog_products::lists,
     design::swap,
     object_factory,
     resources::read_installed_resource,
     route_search::world_lot::on_lot,
+    save_resource_scope::active_package,
     saved_native_reader::{add_object_to_managers, routes::slot_portals::edit_flight},
     saved_world_routing::SavedWorldRouting,
+    user_tools::funds,
 };
 use oh_formats::{
     lot::{
@@ -446,15 +450,21 @@ impl Workspace {
         let face = face
             .filter(|face| face.3.as_ref().is_some_and(|s| !s.is_empty()) || face.2[1] != EMPTY);
         if owner.is_none() && face.is_none() {
-            return Ok(change.is_some_and(history::structure));
+            // Railings have no price.
+            return Ok(change.is_some_and(|change| history::structure(change, 0.)));
         }
         let Some(edit) = &change else {
+            return Ok(false);
+        };
+        let Some(paid) = funds::charge(gesture.end, |cost| edit.price(RETURNED, cost)) else {
             return Ok(false);
         };
         edit.publish(true)?;
         let mut material = match face {
             Some(face) => {
-                let Some(change) = swap::apply_blueprint(vec![face]) else {
+                let package = active_package()?.context("missing save")?;
+                let paint = swap::blueprint_paint(&package, lot_id, vec![face]);
+                let Some(change) = paint.and_then(|paint| paint.install()) else {
                     edit.publish(false)?;
                     return Ok(false);
                 };
@@ -463,7 +473,7 @@ impl Workspace {
             _ => None,
         };
         if let Some(owner) = owner {
-            if history::flight(lot_id, owner, created, &mut change, &mut material) {
+            if history::flight(lot_id, owner, created, &mut change, &mut material, paid) {
                 helper.0 = None;
                 return Ok(true);
             }
@@ -480,6 +490,7 @@ impl Workspace {
             Ok(history::surfaces(
                 change,
                 material.context("missing railing finish")?,
+                paid,
             ))
         }
     }

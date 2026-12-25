@@ -186,10 +186,12 @@ impl SavedComponents {
         use crate::saved_world_objects::AnimationComponent;
         Self {
             animation: (object.animation == AnimationComponent::Present).then(|| {
+                crate::saved_sacs::reserve_serial(object.animation_serial);
                 let samples = object.animation_samples.iter().copied();
                 AnimationTracks::restored(
                     object.animation_tracks.iter().copied().collect(),
                     samples.map(Into::into).collect(),
+                    &object.animation_motions,
                 )
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
@@ -237,6 +239,10 @@ impl SavedComponents {
 
     pub(super) fn animation_mut(&mut self) -> Option<&mut AnimationTracks> {
         self.animation.as_mut()
+    }
+
+    pub(super) fn tracks(&self) -> Option<&AnimationTracks> {
+        self.animation.as_ref()
     }
 
     pub(super) fn install_menu_pose(&mut self) {

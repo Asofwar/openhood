@@ -376,7 +376,195 @@ fn names_what_was_moving_but_not_a_held_clip() {
     typed_controller(&mut data, 0x0664_fb68);
     push_words(&mut data, [1]);
     assert_eq!(
-        AnimationState::parse(&data).unwrap().moving(),
+        AnimationState::parse(&data).unwrap().standing(),
         ["Clip", "Time"]
     );
+}
+
+fn playback(seconds: f32) -> Playback {
+    Playback {
+        seconds,
+        total: 2.5,
+        since_pose: 0.25,
+        rounds: 3,
+        played: 1,
+        event: 4,
+        started: true,
+        mirrored: true,
+        interruptible: true,
+        backwards: false,
+    }
+}
+
+fn clip_key(instance: u64) -> Tgi {
+    Tgi {
+        type_id: types::CLIP,
+        group: 7,
+        instance,
+    }
+}
+
+fn new_clip(serial: u32, seconds: f32) -> Controller<'static> {
+    let chains = [vec![([0, 5, 6], 77), ([1, 8, 9], 0)], Vec::new()];
+    let clip = Clip::new(
+        clip_key(4),
+        Some(Tgi {
+            type_id: types::TRACK_MASK,
+            ..clip_key(9)
+        }),
+        77,
+        &chains,
+        &[(5, 77), (8, 0)],
+        playback(seconds),
+    );
+    Controller::new(serial, ControllerBody::Clip(clip))
+}
+
+/// Writes one track, checks that it reads back equal and gives its motion.
+fn motion_of(track: AnimationTrack<'_>) -> Option<TrackMotion> {
+    let state = AnimationState {
+        rig: 1,
+        tracks: Some(vec![track]),
+    };
+    let bytes = state.to_bytes();
+    let read = AnimationState::parse(&bytes).unwrap();
+    assert_eq!(read, state);
+    read.motions().pop().map(|saved| {
+        assert_eq!(saved.priority, 10_000);
+        saved.motion
+    })
+}
+
+#[test]
+fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
+    let settings = LinkSettings {
+        flags: LinkSettings::HOLDS_POSE,
+        blend_out: -1.,
+        ..LinkSettings::default()
+    };
+    let moving = |serial, speed, seconds| MovingClip {
+        serial,
+        clip: clip_key(4),
+        mask: Some(Tgi {
+            type_id: types::TRACK_MASK,
+            ..clip_key(9)
+        }),
+        speed,
+        settings,
+        playback: playback(seconds),
+    };
+    let link = |controller| Some(Link::new(controller, settings));
+    let playing = || link(new_clip(3, 0.5));
+    let paced = || link(new_clip(5, 0.75).scaled(6, 2., 3.));
+
+    let both = AnimationTrack::new(10_000, 1, None, playing(), paced());
+    assert_eq!(
+        motion_of(both),
+        Some(TrackMotion::Clips {
+            current: Some(moving(3, None, 0.5)),
+            next: Some(moving(5, Some(2.), 0.75)),
+        })
+    );
+    // A held pose does not move, but what waits behind it starts.
+    let held = || playing().map(|link| link.held(2));
+    let waiting = AnimationTrack::new(10_000, 1, held(), None, paced());
+    assert_eq!(
+        motion_of(waiting),
+        Some(TrackMotion::Clips {
+            current: None,
+            next: Some(moving(5, Some(2.), 0.75)),
+        })
+    );
+    assert_eq!(
+        motion_of(AnimationTrack::new(10_000, 1, held(), None, None)),
+        None
+    );
+    // A pose of speed zero never ends and has nothing to play.
+    let pose = link(new_clip(5, 0.).scaled(6, 0., 3.));
+    assert_eq!(
+        motion_of(AnimationTrack::new(10_000, 1, None, pose, None)),
+        None
+    );
+}
+
+#[test]
+fn random_clips_and_moving_bones_read_back_with_their_state() {
+    let track = |controller| {
+        let link = Link::new(controller, LinkSettings::default());
+        AnimationTrack::new(10_000, 1, None, Some(link), None)
+    };
+    let clips = vec![(clip_key(8), 0.5, 0.), (clip_key(9), 1., 0.25)];
+    assert_eq!(
+        motion_of(track(Controller::random_clip(4, true, clips.clone()))),
+        Some(TrackMotion::RandomClip {
+            serial: 4,
+            stopping: true,
+            clips,
+        })
+    );
+    let bones = vec![BoneMove {
+        bone: 5,
+        from: [1., 2., 3.],
+        to: [4., 5., 6.],
+        current: [7., 8., 9.],
+        duration: 10.,
+        elapsed: 11.,
+        last: 12.,
+    }];
+    assert_eq!(
+        motion_of(track(Controller::transform(4, &bones))),
+        Some(TrackMotion::Transform { serial: 4, bones })
+    );
+}
+
+/// Everything the session does not know about a saved clip must survive.
+#[test]
+fn moving_a_saved_clip_on_changes_only_its_playback_fields() {
+    let link = Link::new(new_clip(5, 0.75).scaled(6, 2., 3.), LinkSettings::default());
+    let track = AnimationTrack::new(10_000, 1, None, Some(link), None);
+    let mut state = AnimationState {
+        rig: 1,
+        tracks: Some(vec![track]),
+    };
+    let before = state.to_bytes();
+    let root = state.tracks.as_ref().unwrap()[0].root.as_ref().unwrap();
+    assert!(root.link(6, clip_key(4)).is_none());
+    // A new clip can have the number of an old one.
+    assert!(root.link(5, clip_key(3)).is_none());
+    let mut link = root.link(5, clip_key(4)).unwrap().clone();
+    let controller = link.controller.as_mut().unwrap();
+    controller.set_playback(playback(0.75), false);
+    assert_eq!(Some(&link), root.link(5, clip_key(4)));
+    let controller = link.controller.as_mut().unwrap();
+    controller.set_playback(playback(1.), false);
+    state.tracks = Some(vec![AnimationTrack::new(10_000, 1, None, Some(link), None)]);
+    let after = state.to_bytes();
+    assert_eq!(before.len(), after.len());
+    let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+    // 0.75 and 1.0 differ in two bytes at most; nothing else moved.
+    assert!((1..=2).contains(&changed), "{changed}");
+}
+
+#[test]
+fn new_moves_keep_the_bones_that_have_none() {
+    let moved = |bone, x| BoneMove {
+        bone,
+        to: [x, 0., 0.],
+        ..BoneMove::default()
+    };
+    let transform = Controller::transform(4, &[moved(5, 1.), moved(6, 2.)]);
+    let link = Link::new(transform, LinkSettings::default());
+    let mut root = AnimationTrack::new(10_000, 1, None, Some(link), None).root;
+    let playing = root.as_mut().and_then(Controller::playing).unwrap();
+    assert!(playing.set_moves(&[moved(6, 3.), moved(7, 4.)]));
+    let expected = [moved(5, 1.), moved(6, 3.), moved(7, 4.)];
+    assert_eq!(*playing, Controller::transform(4, &expected));
+    assert!(!new_clip(3, 0.).set_moves(&[]));
+
+    let held = || Some(Link::new(new_clip(3, 0.), LinkSettings::default()).held(2));
+    let waiting = AnimationTrack::new(10_000, 1, held(), None, None)
+        .root
+        .unwrap();
+    assert_eq!(waiting.waiting_pose(), held().as_ref());
+    assert_eq!(root.unwrap().waiting_pose(), None);
 }

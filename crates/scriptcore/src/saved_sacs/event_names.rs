@@ -4,24 +4,49 @@
 use super::SavedDriver;
 use oh_dbpf::Tgi;
 use oh_formats::{audio_layers::name_hash, save_native::sacs::GraphDefinitions};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// What a driver knows of such names when it starts a clip.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct EventNames {
     graph: Option<Arc<GraphDefinitions>>,
-    /// Roles that had an object by then. The others are passed over.
-    assigned: BTreeSet<u32>,
+    /// Roles that had an object by then, with the object. The others are
+    /// passed over.
+    assigned: BTreeMap<u32, u64>,
     /// Names and roles from the parameters, in their order.
     pairs: Vec<(u32, u32)>,
 }
 
 impl EventNames {
+    /// The names a save keeps for a clip. A name that stands for a role comes
+    /// before the role of that name.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub fn restored(names: &[(u32, u32)], object: impl Fn(u32) -> u64) -> Self {
+        // Zero is a role nobody has.
+        let mut pairs = names.to_vec();
+        pairs.retain(|&(_, role)| role != 0);
+        pairs.sort_by_key(|&(name, role)| name == role);
+        Self {
+            graph: None,
+            assigned: pairs
+                .iter()
+                .map(|&(_, role)| (role, object(role)))
+                .collect(),
+            pairs,
+        }
+    }
+
+    /// Roles by their own names, with their objects.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub fn objects(&self) -> &BTreeMap<u32, u64> {
+        &self.assigned
+    }
+
     /// Whether the graph has this role and it had an object by then.
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     pub fn is_assigned(&self, role: u32) -> bool {
-        self.assigned.contains(&role)
+        self.assigned.contains_key(&role)
     }
 
     /// The roles of a clip by its names. A name that is not here is the name
@@ -41,7 +66,7 @@ impl EventNames {
                 }
             }
             names.extend(found.map(|(&(_, name), &role)| (name, role)));
-            names.retain(|_, role| self.assigned.contains(role));
+            names.retain(|_, role| self.assigned.contains_key(role));
         }
         for &(name, role) in &self.pairs {
             names.entry(name).or_insert(role);
@@ -51,8 +76,9 @@ impl EventNames {
 }
 
 impl SavedDriver {
-    /// Roles count as `assigned` when they had an object, even a former one.
-    pub(super) fn event_names(&self, assigned: impl Fn(u32) -> bool) -> EventNames {
+    /// Roles count as `assigned` when they had an object, even a former one,
+    /// for which zero stands.
+    pub(super) fn event_names(&self, assigned: impl Fn(u32) -> Option<u64>) -> EventNames {
         let value = |index: u32, end: &str| {
             let parameter = name_hash(&format!("NamespaceMap{index}{end}"));
             let default = self.graph.parameters.get(&parameter)?;
@@ -62,12 +88,14 @@ impl SavedDriver {
         // The first gap in the numbers ends the pairs.
         let pairs = (0..)
             .map_while(|index| Some((value(index, "From")?, value(index, "To"))))
-            .filter_map(|(name, role)| Some((name, role.filter(|&role| assigned(role))?)))
+            .filter_map(|(name, role)| Some((name, role.filter(|&role| assigned(role).is_some())?)))
             .collect();
         let roles = self.graph.actors.iter().copied();
         EventNames {
             graph: Some(Arc::clone(&self.graph)),
-            assigned: roles.filter(|&role| assigned(role)).collect(),
+            assigned: roles
+                .filter_map(|role| Some((role, assigned(role)?)))
+                .collect(),
             pairs,
         }
     }

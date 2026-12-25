@@ -4,8 +4,8 @@
 use anyhow::Result;
 use oh_formats::rcol::{JetMaterial, JetVertex, Mesh, MeshPart, ParticleJet, PRECIPITATION_SHADER};
 use oh_render::preview::{
-    prepare_mesh, wgpu, CameraView, CascadeSettings, Instance, InstanceBuffer, PixelLayout,
-    PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PrecipitationDraw,
+    prepare_mesh, wgpu, CameraView, CascadeSettings, Instance, InstanceBuffer, PartLighting,
+    PixelLayout, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PrecipitationDraw,
     PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects, SceneLight,
     SceneRenderer, StaticBatch,
 };
@@ -22,12 +22,18 @@ fn part(indices: std::ops::Range<usize>) -> MeshPart {
 
 /// One large drop that hangs still at the origin during every birth.
 fn drop() -> Mesh {
+    drop_at(0.)
+}
+
+/// The same drop `aside` metres along X.
+fn drop_at(aside: f32) -> Mesh {
     let positions = vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
     let vertices = positions
         .iter()
         .map(|&[x, y, _]| JetVertex {
             corner_clock: [x, y, 0., 1.],
             lifetime: [1.; 4],
+            origin: [[aside; 4], [0.; 4], [0.; 4]],
             direction: [[0.; 4], [1.; 4], [0.; 4]],
             ..Default::default()
         })
@@ -115,6 +121,10 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("{error}");
     }
+    let source = drop_at(1.5);
+    let mut aside = upload(&source)?;
+    preview.set_mesh_particle_jets(&device, &mut aside, &source.particle_jets, &[None])?;
+    let layers = std::cell::Cell::new(1);
     let shot = |seconds,
                 thinning,
                 places: &[[f32; 3]],
@@ -139,8 +149,9 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
                 },
                 SceneEffects {
                     precipitation: Some(PrecipitationDraw {
-                        model: &rain,
+                        model: if layers.get() > 1 { &aside } else { &rain },
                         places,
+                        layers: layers.get(),
                         seconds,
                         thinning,
                         cover,
@@ -206,7 +217,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
     let atlas = preview.upload_image(&device, &queue, &leaf);
     let mesh = PlantMesh::new(&device, &corners, &[0, 1, 2, 0, 2, 3], [None, Some(atlas)])?;
     let buffer = InstanceBuffer::new_with_billboards(&device, 1)?;
-    let below_plant = |height, threshold, opacity| {
+    let below = |height, threshold, opacity, out_of_view| {
         let unit = [0., 0., 1., 1.];
         let transforms = [Instance::new([0., height, 0.], 1., 0.)
             .with_billboard_frames(unit, unit, 0., threshold)];
@@ -219,6 +230,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
             mesh: &mesh,
             parts: &parts,
             opacity,
+            out_of_view,
         }];
         let plants = PlantInstances {
             buffer: &buffer,
@@ -227,12 +239,23 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
         };
         shot(0.25, 1., &here, &[], &[], Some(plants))
     };
+    let below_plant = |height, threshold, opacity| below(height, threshold, opacity, false);
     assert_eq!(below_plant(5., 0.33, 1.)?, dry);
+    // One that the camera does not see does so too.
+    assert_eq!(below(5., 0.33, 1., true)?, dry);
     // One that faded near the camera still keeps the rain out.
     assert_eq!(below_plant(5., 0.33, 0.)?, dry);
     assert_eq!(below_plant(-5., 0.33, 1.)?, wet);
     // Rain falls through where the leaf is cut away.
     assert_eq!(below_plant(5., 0.9, 1.)?, wet);
+    // Of two layers the second is turned half round, so its drop hangs on the
+    // other side of the cell's middle. A third of a turn brings none there.
+    for (count, shown) in [(2, true), (3, false)] {
+        layers.set(count);
+        let red = draw(0.25, 1., &[[1.5, 0., 0.]], &[])?;
+        assert_eq!(red > dry + 50, shown, "{count} layers");
+    }
+    layers.set(1);
     // At half density the births up to the twenty-fifth of fifty fall.
     for (birth, falls) in [
         (0., true),
@@ -245,5 +268,95 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
         assert_eq!(shown, falls, "birth {birth}");
         assert!(draw(birth + 0.25, 1., &here, &[])? > dry + 50);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn what_falls_dims_the_distance_and_rooms_only_from_afar() -> Result<()> {
+    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
+    let red = PreparedTexture {
+        size: [1; 2],
+        row_pitch: 4,
+        layout: PixelLayout::Rgba8,
+        data: vec![255, 0, 0, 255],
+    };
+    let materials = preview.upload_images(&device, &queue, &[red]);
+    let upload = || preview.upload(&device, &prepare_mesh(&roof(0.))?, &materials, &[Some(0)]);
+    let (street, mut room) = (upload()?, upload()?);
+    preview.set_mesh_part_lighting(&device, &mut room, &[PartLighting::Interior])?;
+    let target = RenderTarget::new(&device, [1; 2]);
+    let pixel = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    // How much of the blue horizon the red floor takes on.
+    let blue = |mesh, distance: f32, start: f32, falling| {
+        let eye = [0., distance * 0.8, distance * 0.6];
+        let camera = CameraView::look_at(eye, [0.; 3], 1., [0.1, 200.])?.with_weather_fog(
+            [start, start + 100., 1.],
+            [0., 0., 1.],
+            falling,
+        )?;
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer.draw_with_effects(
+            (&device, &queue),
+            &preview,
+            &target,
+            (&camera, 0., None, None),
+            &SceneBatches {
+                surfaces: &[StaticBatch { mesh, parts: None }],
+                objects: None,
+            },
+            (
+                SceneLight {
+                    shadows: false,
+                    ..Default::default()
+                },
+                SceneEffects::default(),
+            ),
+        )?;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.color.texture().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixel,
+                layout: Default::default(),
+            },
+            target.color.texture().size(),
+        );
+        encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |r| r.unwrap());
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        if let Some(error) = pollster::block_on(validation.pop()) {
+            anyhow::bail!("{error}");
+        }
+        let rgba = pixel.slice(..).get_mapped_range()?.to_vec();
+        pixel.unmap();
+        assert_eq!(rgba[1], 0, "the floor is out of the picture: {rgba:?}");
+        anyhow::Ok(rgba[2])
+    };
+    let far = 1000.;
+    assert_eq!(blue(&street, 74., far, 0.)?, 0);
+    assert_eq!(blue(&street, 9., far, 1.)?, 0);
+    let [half, near, full, beyond] = [(74., 0.5), (42., 1.), (74., 1.), (140., 1.)]
+        .map(|(distance, falling)| blue(&street, distance, far, falling));
+    let (half, near, full, beyond) = (half?, near?, full?, beyond?);
+    assert!(half > 0 && full > half, "{half} {full}");
+    assert_eq!((near, beyond), (half, full), "the fog grows over 64 m");
+    // A room keeps out the fog of the sky, and that of the rain up to 40 m.
+    assert!(blue(&street, 74., 0., 0.)? > 100);
+    assert_eq!(blue(&room, 74., 0., 0.)?, 0);
+    assert_eq!(blue(&room, 39., 0., 1.)?, 0);
+    let half_way = blue(&room, 56., 0., 1.)?;
+    let away = blue(&room, 74., 0., 1.)?;
+    assert!(0 < half_way && half_way < away, "{half_way} {away}");
+    assert_eq!(away, blue(&street, 74., 0., 1.)?);
     Ok(())
 }

@@ -407,6 +407,12 @@ mod tests {
         assert_eq!(nodes[0].level, 2);
         assert_eq!(nodes[0].world.unwrap()[3], position);
         assert!(matches!(nodes[0].state, sim_models::State::Built(_)));
+        // The ghost look goes along with every frame, both ways.
+        assert_eq!(nodes[0].ghost, [0; 2]);
+        reader::object_set_ghost_state(guid, 5, 0x2010);
+        assert_eq!(reader::sim_frame(23).unwrap()[0].ghost, [5, 0x2010]);
+        reader::object_set_ghost_state(guid, 0, 0x2010);
+        assert_eq!(reader::sim_frame(23).unwrap()[0].ghost, [0, 0x2010]);
         assert_eq!(reader::destroy_dynamic(guid), Some(true));
         assert_eq!(guids(), [18]);
         assert!(reader::sim_frame(23).unwrap().is_empty());
