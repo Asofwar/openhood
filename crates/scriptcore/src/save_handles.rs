@@ -4039,6 +4039,48 @@ mod tests {
         Ok(())
     }
 
+    /// A session ended after build mode, because a query met the trees that
+    /// it had split and joined.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn radius_queries_know_the_trees_that_build_mode_split_and_joined() -> Result<()> {
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        const HOME: u64 = 0xAE66_0050_4969_0AF0;
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let [before, split, joined] =
+            crate::saved_native_reader::tool_edit::mouse_tests::trees_through_build_mode(HOME);
+        println!("trees and undecided objects: {before:?} {split:?} {joined:?}");
+        assert!(split.0 > before.0);
+        assert!(joined.0 < split.0);
+        assert_eq!([before.1, split.1, joined.1], [0; 3]);
+        Ok(())
+    }
+
+    /// Selecting a product, moving, pressing and releasing the mouse buys the
+    /// object and draws the wall.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn the_mouse_buys_an_object_and_draws_a_wall() -> Result<()> {
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        const HOME: u64 = 0xAE66_0050_4969_0AF0;
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let costs = crate::saved_native_reader::tool_edit::mouse_tests::buy_and_draw(HOME);
+        println!("object and wall cost {costs:?}");
+        Ok(())
+    }
+
     /// The passages that the engine gives a door follow from its slots alone.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]

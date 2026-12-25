@@ -335,6 +335,49 @@ fn created_models_join_the_range_index_in_manager_order() {
         .is_empty());
 }
 
+/// Build mode splits every group of trees on the lot into new objects.
+#[test]
+fn created_trees_join_the_range_index() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let center = [710., 1., 704.];
+    let tree = NativeSpatialComponents {
+        tree: true,
+        physics_visible_for_los: Some(false),
+        query_visible: true,
+        ..Default::default()
+    };
+    let mut world = NativeObjects::from_saved([]).unwrap();
+    let mut created = placed(9, center, tree, None);
+    created.managed_record = None;
+    world.insert_dynamic(created).unwrap();
+    let reader = mount(world, HashMap::new());
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .dynamic
+        .insert(
+            9,
+            DynamicObject {
+                has_transform: true,
+                published: true,
+                ..Default::default()
+            },
+        );
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(reader.handle(), &[9]).unwrap(),
+    );
+    assert_eq!(add_object_to_managers(9, GLOBAL, center, [0., 0., 1.]), 1);
+    assert_eq!(confirmed_near(center), Some(vec![9]));
+    assert_eq!(confirmed_near([713., 1., 704.]), Some(vec![]));
+    remove_object_from_manager(9);
+    assert_eq!(confirmed_near(center), Some(vec![]));
+}
+
 #[test]
 fn range_counts_update_membership_after_the_spatial_cache_is_built() {
     let _fixture = TEST_WORLD
