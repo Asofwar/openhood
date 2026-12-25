@@ -243,7 +243,7 @@ impl Pair<'_> {
             return Ok(Decision::Clear);
         }
         let same = self.a.catalog.is_some() && self.a.catalog == self.b.catalog;
-        let angle = if p.flags & 0x80 != 0 {
+        let angle = if crate::saved_native_reader::keeps_angle(p) {
             state(self.r, self.b.guid)?
                 .and_then(|s| s.angle)
                 .unwrap_or_default()
