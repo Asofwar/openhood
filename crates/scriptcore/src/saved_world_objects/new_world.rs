@@ -32,6 +32,9 @@ pub(crate) struct NewWorldObjects {
     /// Containers that no manager list names. They stay in the file from
     /// removed lots, and the game loads only what the lists name.
     pub(crate) unlisted: HashSet<u64>,
+    pub(crate) substitution_requests: Vec<resource_substitutions::SubstitutionRequest>,
+    /// Dependency signature tables of the containers.
+    pub(crate) group_signatures: HashMap<u64, resource_substitutions::GroupSignatures>,
     natives: Vec<ContainerNatives>,
 }
 
@@ -98,6 +101,8 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
         objects: Vec::new(),
         scripts: Vec::new(),
         unlisted: HashSet::new(),
+        substitution_requests: Vec::new(),
+        group_signatures: HashMap::new(),
         natives: Vec::new(),
     };
     let mut global = None;
@@ -149,6 +154,9 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
                             follows_catalog,
                         });
                     }
+                    world.substitution_requests.extend(
+                        resource_substitutions::SubstitutionRequest::from_object(&object),
+                    );
                     world.objects.push(object);
                     anyhow::Ok(())
                 })()
@@ -156,6 +164,7 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
             })
             .with_context(|| format!("parse the objects of container {group_id:016X}"))?;
         join?;
+        world.group_signatures.insert(group_id, signatures);
         world
             .frames
             .insert(group_id, (placements.origin, placements.heading));

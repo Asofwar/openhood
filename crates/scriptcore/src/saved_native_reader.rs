@@ -196,6 +196,14 @@ mod block_line_tests {
     }
 }
 
+/// How many calls of this world had no implementation so far.
+#[cfg(native_stubs)]
+pub(super) fn unsupported_call_count(handle: u32) -> Option<usize> {
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref().filter(|r| r.handle == handle)?;
+    Some(reader.unimplemented.values().sum())
+}
+
 pub(super) fn can_post_load(handle: u32) -> bool {
     READERS.lock().is_ok_and(|readers| {
         readers.active.as_ref().is_some_and(|reader| {

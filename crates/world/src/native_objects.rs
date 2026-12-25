@@ -251,6 +251,10 @@ pub struct NativeObjectState {
     pub location: Option<NativeLocation>,
 }
 
+/// [`NativeObjectState::managed_record`] of an object whose script no graph
+/// holds: a new game creates it from the class in the world file.
+pub const NEW_SCRIPT_RECORD: u32 = u32::MAX;
+
 impl NativeObjectState {
     /// Whether the entity has the native slot component, including an empty table.
     pub fn has_slots(&self) -> bool {

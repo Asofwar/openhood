@@ -1,7 +1,11 @@
 //! Places the objects of an installed world for a game without a save.
 //!
-//! The same steps as [`super::stage_native_world`]. What belongs to the
-//! running scene (models of the Sims, weather, sounds) is not started here.
+//! [`stage`] takes the same steps as [`super::stage_native_world`]. [`start`]
+//! then hands the world to the scripts.
+
+use std::sync::Arc;
+
+use oh_world::native_objects::NEW_SCRIPT_RECORD;
 
 use super::*;
 use crate::saved_world_objects::{
@@ -9,16 +13,106 @@ use crate::saved_world_objects::{
     new_world,
 };
 
+/// A script that the game creates by its class.
+pub(crate) struct NewScript {
+    pub(crate) guid: u64,
+    pub(crate) class: Box<str>,
+    /// How many objects before it bind to a record.
+    pub(crate) bindings_before: usize,
+}
+
 pub(crate) struct PlacedWorld {
     pub(crate) reader: SavedNativeReader,
     /// Objects whose script the game creates, in load order.
-    pub(crate) to_create: Vec<(u64, Box<str>)>,
+    pub(crate) to_create: Vec<NewScript>,
     /// Objects with a Script component but no class and no record.
     pub(crate) without_class: usize,
     /// Containers of the file that no manager list names.
     pub(crate) unlisted: usize,
     /// Objects with a known lot, level and room grid.
     pub(crate) located: usize,
+    /// What the running scene and the lots ask for later.
+    pub(crate) objects: Vec<SavedWorldObject>,
+}
+
+/// The files of a world that [`stage`] does not read.
+pub(crate) struct WorldFacts {
+    pub(crate) file_name: String,
+    pub(crate) identity: crate::world_name::WorldIdentity,
+    pub(crate) title: Option<Arc<[u16]>>,
+    pub(crate) sky_times: crate::sky_time::SkyTimes,
+}
+
+/// Runs the first start of the placed world. Its resources stay mounted while
+/// the game runs in it.
+pub(crate) fn start(
+    path: &Path,
+    package: Arc<oh_dbpf::Package>,
+    facts: WorldFacts,
+    graph: Vec<u8>,
+    placed: PlacedWorld,
+) -> Result<()> {
+    let PlacedWorld {
+        reader,
+        to_create,
+        objects,
+        ..
+    } = placed;
+    let handle = reader.handle();
+    start_sky(
+        &package,
+        None,
+        path.file_stem().and_then(|name| name.to_str()),
+    );
+    start_sims(handle, &package, &objects);
+    drop(objects);
+    let stream = SaveStream::open(graph)
+        .map_err(|status| anyhow!("could not open the stream of the script objects ({status})"))?;
+    let identity = Some(facts.identity);
+    let mount =
+        save_resource_scope::mount_saved_world(package.clone(), identity, Some(facts.sky_times))?;
+    save_resource_scope::set_file_name(Some(facts.file_name));
+    save_resource_scope::set_world_name_key(facts.title);
+    crate::saved_native_reader::camera::flight::load(handle, &package, None);
+    crate::saved_native_reader::world_weather::load_profiles(handle, &package, None);
+    if let Err(error) = reader.initialize_grid(&package, identity) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Water routing of the new game unavailable: {error:#}"
+        );
+    }
+    // No world lock is held across managed reentry.
+    let status = save_stream_bridge::read_new_game(&stream, &reader, &to_create)?;
+    let managed = (status == save_stream_bridge::WORLD_PREPARED).then(|| ManagedSaveLease(handle));
+    let verification = verify_managed_load(&reader, status);
+    let Some(managed) = managed else {
+        verification?;
+        bail!("the scripts of the world did not start");
+    };
+    *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
+        source: path.to_owned(),
+        household_lot: 0,
+        managed,
+        reader,
+        objn_substitutions: None,
+        _resources: mount,
+    });
+    if let Err(error) = verification {
+        ensure!(
+            unload_prepared_world(handle),
+            "{error:#}, and the world still awaits its unload"
+        );
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Whether a world is still loaded, so another one cannot start.
+pub(crate) fn world_is_prepared() -> bool {
+    PREPARED_SAVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
 }
 
 pub(crate) fn stage(
@@ -80,7 +174,13 @@ pub(crate) fn stage(
         })
         .collect();
 
+    let to_create = scripts_to_create(&placed);
     let mut states = native_states(&placed.objects, &placed.frames, &described.frames)?;
+    // The object has its script from the start, though the game makes it later.
+    let created: std::collections::HashSet<_> = to_create.iter().map(|new| new.guid).collect();
+    for state in states.iter_mut().filter(|s| created.contains(&s.guid)) {
+        state.managed_record = Some(NEW_SCRIPT_RECORD);
+    }
     clear_street_places(&mut states, placed.global_group, &described.footprints);
     let slots = saved_static_slots(
         &placed.objects,
@@ -126,21 +226,50 @@ pub(crate) fn stage(
     set_visual_bindings(&reader, &placed.objects, signatures)?;
     set_component_records(&reader, &placed.objects)?;
     reader.set_footprints(saved_footprints(&placed.objects))?;
+    let substitutions = resource_substitutions::audit(
+        &placed.substitution_requests,
+        package,
+        resources::player_vfs()?,
+        signatures,
+    )
+    .context("check the installed catalog signatures")?;
+    reader.set_refreshed_lots(refreshed_lots(
+        &placed.group_signatures,
+        Some(signatures),
+        Some(&substitutions),
+    ))?;
 
     let unlisted = placed.unlisted.len();
     let without_class = placed.scripts.iter().filter(|s| s.class.is_none()).count();
-    let to_create = placed
-        .scripts
-        .into_iter()
-        .filter_map(|script| Some((placed.objects[script.object].guid, script.class?)))
-        .collect();
     Ok(PlacedWorld {
         reader,
+        objects: placed.objects,
         to_create,
         without_class,
         unlisted,
         located,
     })
+}
+
+fn scripts_to_create(placed: &new_world::NewWorldObjects) -> Vec<NewScript> {
+    let (mut counted, mut bindings_before) = (0, 0);
+    placed
+        .scripts
+        .iter()
+        .filter_map(|script| {
+            let class = script.class.clone()?;
+            bindings_before += placed.objects[counted..script.object]
+                .iter()
+                .filter(|object| object.script.is_some())
+                .count();
+            counted = script.object;
+            Some(NewScript {
+                guid: placed.objects[script.object].guid,
+                class,
+                bindings_before,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

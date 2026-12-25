@@ -42,6 +42,10 @@ impl Deferred {
     }
 }
 
+/// Priorities set while no view of the world is attached, as in a new game
+/// before the choice of a household. The next view takes them.
+static UNSEEN: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+
 static DEFERRED: Mutex<Deferred> = Mutex::new(Deferred(None));
 
 pub(crate) fn freeze(frozen: bool) {
@@ -85,7 +89,18 @@ pub extern "system" fn oh_saved_set_lot_detail_priority_sink(sink: Option<Monito
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0 = None;
     }
-    replace(&PRIORITY_SINK, sink)
+    let unseen = std::mem::take(
+        &mut *UNSEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let replaced = replace(&PRIORITY_SINK, sink);
+    if sink.is_some() && replaced == 1 {
+        for (lot, priority) in unseen {
+            apply_priority(lot, priority);
+        }
+    }
+    replaced
 }
 
 fn replace<T>(slot: &RwLock<Option<T>>, monitor: Option<T>) -> i32 {
@@ -115,9 +130,15 @@ pub(crate) fn set_priority(lot_id: u64, priority: i32) {
 }
 
 fn apply_priority(lot_id: u64, priority: u32) {
-    let accepted = PRIORITY_SINK.read().is_ok_and(|sink| {
-        sink.as_ref()
-            .is_some_and(|update| update(lot_id, priority) == 1)
+    let accepted = PRIORITY_SINK.read().is_ok_and(|sink| match &*sink {
+        Some(update) => update(lot_id, priority) == 1,
+        None => {
+            UNSEEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(lot_id, priority);
+            true
+        }
     });
     if !accepted {
         crate::saved_native_reader::record_initialization_stub("World_LotSetDetailPriority");
@@ -149,6 +170,24 @@ mod tests {
         assert_eq!(openhood_lots_frozen_v1(), 1);
         freeze(false);
         assert_eq!(openhood_lots_frozen_v1(), 0);
+    }
+
+    #[test]
+    fn a_new_view_takes_the_priorities_set_before_it() {
+        static SEEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+        extern "system" fn sink(lot: u64, priority: u32) -> i32 {
+            SEEN.lock().unwrap().push((lot, priority));
+            1
+        }
+        apply_priority(0x5eed_0002, 1);
+        apply_priority(0x5eed_0001, 0);
+        apply_priority(0x5eed_0002, 2);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(Some(sink)), 1);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(None), 1);
+        assert_eq!(
+            *SEEN.lock().unwrap(),
+            [(0x5eed_0001, 0), (0x5eed_0002, 2)]
+        );
     }
 
     #[test]

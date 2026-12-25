@@ -177,5 +177,15 @@ namespace OpenHood.Compat
             Volatile.Write(ref scenePending, false);
             return true;
         }
+
+        /// A new game has no household yet. It has started once the scripts show one of their own screens.
+        internal bool ConfirmNewGame(bool originalState)
+        {
+            if (!ScenePending || !originalState || active)
+                return false;
+            active = true;
+            Volatile.Write(ref scenePending, false);
+            return true;
+        }
     }
 }
