@@ -1,0 +1,252 @@
+//! What the family pays for each building tool on a lot of the save, with the
+//! prices of the installed catalog.
+
+use super::*;
+use crate::{
+    catalog_products::object_price,
+    design::swap,
+    saved_native_reader::{location_events::tests as scripts, set_object_forward},
+};
+use oh_formats::catalog_wall;
+
+const RICH: i32 = 1_000_000;
+const MOVE_WALL: u32 = 25;
+
+fn price(key: Tgi) -> f32 {
+    object_price(key).unwrap()
+}
+
+/// Two coverings of a wall (kind 2) or a floor (kind 1) that cost something.
+fn coverings(kind: u32) -> [Tgi; 2] {
+    let index = crate::resources::catalog_index().unwrap();
+    let keys = index
+        .iter_type(catalog_wall::FINISH_TYPE)
+        .map(|entry| entry.tgi());
+    let mut keys = keys.filter(|&key| {
+        let data = crate::resources::read_installed_resource(key).unwrap();
+        let finish = catalog_wall::parse_finish(&data);
+        finish.is_ok_and(|finish| finish.kind == kind)
+            && object_price(key).is_some_and(|price| price > 0.)
+            && swap::preset(kind + 1, key, u32::MAX).is_some()
+    });
+    let first = keys.next().unwrap();
+    let other = keys.find(|&key| price(key) != price(first)).unwrap();
+    [first, other]
+}
+
+fn on_places(run: impl FnOnce(&mut std::vec::IntoIter<Place>)) {
+    let source = std::env::var_os("OPENHOOD_BOOT_SAVE").unwrap();
+    with_save(Path::new(&source), |_| {
+        user_tools::init_manager();
+        run(&mut Place::find().into_iter());
+        user_tools::shutdown_manager();
+        scripts::family(None);
+    });
+}
+
+/// Paints the wall from `[1, 3]` to `[2, 3]`, over the ground.
+fn paint(place: Place, key: Tgi) -> bool {
+    let [x, y, z] = stand_on(place, [1.5, 3.05], 0).unwrap();
+    swap::paint(3, [x, y + 0.5, z], [key, NO_KEY, NO_KEY], None, false)
+}
+
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_family_pays_for_each_building_tool_and_gets_it_back() {
+    on_places(|places| {
+        let key = |tool| lists::tool_default(tool).unwrap();
+        let deck = |kind| lists::foundation_product(kind).unwrap();
+        let [tiles, other] = coverings(1);
+        let wall = Use::new(0, key(0), [1., 3.], [6., 3.]);
+        let fence = Use::new(8, key(8), [1., 3.], [6., 3.]);
+        let floor = Use::new(2, tiles, [1.5, 1.5], [4.5, 4.5]).on(1);
+        let base = Use::new(3, deck(FOUNDATION), [1.5, 1.5], [4.5, 4.5]);
+        let pool = Use {
+            key: deck(POOL),
+            ..base
+        };
+        let platform = Use {
+            key: deck(PLATFORM),
+            ..base
+        };
+        let roof = Use::new(6, key(6), [1., 1.], [5., 5.]);
+        let unroof = Use {
+            from: [3., 3.],
+            to: [3., 3.],
+            ..roof
+        }
+        .ctrl();
+        let moved = Use::new(MOVE_WALL, NO_KEY, [1.5, 3.], [1.5, 5.]);
+        let [wall_price, fence_price, floor_price, base_price] =
+            [key(0), key(8), tiles, deck(FOUNDATION)].map(price);
+        assert_eq!(wall_price, 70.);
+        // Five edges, sixteen tiles. Taking away returns eight tenths.
+        let cases: Vec<(&str, Vec<Use>, f32)> = vec![
+            ("wall", vec![wall], 5. * wall_price),
+            ("wall removed", vec![wall, wall.ctrl()], -4. * wall_price),
+            ("wall moved", vec![wall, moved], 0.),
+            (
+                "room",
+                vec![Use {
+                    to: [5., 7.],
+                    ..wall
+                }
+                .mode(2)],
+                16. * wall_price,
+            ),
+            ("fence", vec![fence], 5. * fence_price),
+            ("floor", vec![floor], 16. * floor_price),
+            (
+                "other floor",
+                vec![
+                    floor,
+                    Use {
+                        key: other,
+                        ..floor
+                    },
+                ],
+                16. * price(other),
+            ),
+            (
+                "floor removed",
+                vec![floor, floor.ctrl()],
+                -12.8 * floor_price,
+            ),
+            ("foundation", vec![base], 16. * base_price),
+            (
+                "foundation removed",
+                vec![base, base.ctrl()],
+                -12.8 * base_price,
+            ),
+            ("pool", vec![pool], 16. * price(deck(POOL))),
+            ("platform", vec![platform], 16. * price(deck(PLATFORM))),
+            ("roof", vec![roof], 16. * price(key(6))),
+            ("roof removed", vec![roof, unroof], -12.8 * price(key(6))),
+        ];
+        let mut problems = Vec::new();
+        for (name, uses, expected) in cases {
+            let (last, earlier) = uses.split_last().unwrap();
+            scripts::family(None);
+            let place = places.find(|&place| {
+                editing(place.lot, true);
+                let done = earlier.iter().all(|step| step.run(place)) && last.run(place);
+                if !done {
+                    editing(place.lot, false);
+                }
+                done
+            });
+            let place = place.unwrap_or_else(|| panic!("no place takes the edit: {name}"));
+            tool_edit::change_history(false);
+            let expected = expected.round_ties_even() as i32;
+            let mut check = |step: &str, funds: i32| {
+                if scripts::family_funds() != Some(funds) {
+                    let found = scripts::family_funds();
+                    problems.push(format!("{name} {step}: {found:?} is not {funds}"));
+                }
+            };
+            scripts::family(Some(RICH));
+            assert!(last.run(place));
+            check("bought", RICH - expected);
+            tool_edit::change_history(false);
+            check("undone", RICH);
+            tool_edit::change_history(true);
+            check("redone", RICH - expected);
+            tool_edit::change_history(false);
+            check("undone again", RICH);
+            if expected > 0 {
+                scripts::family(Some(expected - 1));
+                let refused = !last.run(place) && scripts::told().contains(&63);
+                check("refused", expected - 1);
+                assert!(refused, "{name} is sold for less than it costs");
+                scripts::family(Some(expected));
+                assert!(last.run(place), "{name} is refused for its exact price");
+                check("last money", 0);
+            }
+            eprintln!("PRICE {name} {expected}");
+            editing(place.lot, false);
+        }
+        assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    });
+}
+
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_wall_side_pays_for_a_new_covering_and_returns_only_an_erased_one() {
+    on_places(|places| {
+        let [first, other] = coverings(2);
+        let wall = lists::tool_default(0).unwrap();
+        // The wall names the covering that its sides have from the start.
+        let bare = crate::resources::read_installed_resource(wall).unwrap();
+        let bare = catalog_wall::default_finish(&bare).unwrap().unwrap();
+        let drawn = swap::preset(3, bare, u32::MAX).is_some();
+        eprintln!("PRICE bare side {bare} {} design {drawn}", price(bare));
+        let wall = Use::new(0, wall, [1., 3.], [6., 3.]);
+        scripts::family(None);
+        let place = places.find(|&place| {
+            editing(place.lot, true);
+            wall.run(place)
+        });
+        let place = place.unwrap();
+        let mut funds = RICH as f32;
+        scripts::family(Some(RICH));
+        for (key, cost) in [
+            (first, price(first)),
+            (first, 0.),
+            (other, price(other)),
+            (NO_KEY, price(bare) - 0.8 * price(other)),
+        ] {
+            paint(place, key);
+            funds -= cost;
+            let left = scripts::family_funds().unwrap() as f32;
+            assert!((left - funds).abs() <= 1., "{key}: {left} is not {funds}");
+        }
+        for _ in 0..4 {
+            tool_edit::change_history(false);
+        }
+        assert_eq!(scripts::family_funds(), Some(RICH));
+        scripts::family(Some(price(first) as i32 - 1));
+        assert!(!paint(place, first));
+        assert!(scripts::told().contains(&63));
+        editing(place.lot, false);
+    });
+}
+
+/// A plan whose furniture the family can pay, but not its walls, stays.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_room_plan_waits_until_the_family_can_pay_for_its_walls_too() {
+    on_places(|places| {
+        // Three objects in a room of 18 walls, for just the price in the
+        // catalog. The sides of a pool of 21 tiles are free, or they would
+        // cost 1400 more. Its tiles cover some of each other.
+        for (product, little, enough) in [(0x98_B1B8, 1892, 1893), (0x98_B51D, 2800, 2931)] {
+            let place = places.find(|&place| stand_on(place, [3.5; 2], -1).is_some());
+            let place = place.unwrap();
+            editing(place.lot, true);
+            let plan = installed(installed_object(product));
+            // A plan looks along an axis of its lot.
+            let [point, ahead] = [3.5, 4.5].map(|z| stand_on(place, [3.5, z], 0).unwrap());
+            set_object_position(plan, point);
+            set_object_forward(plan, [ahead[0] - point[0], 0., ahead[2] - point[2]]);
+            assert!(tool_edit::has_blueprint());
+            let world = || {
+                let package = crate::save_resource_scope::active_package();
+                package.unwrap().unwrap()
+            };
+            let before = world();
+            scripts::family(Some(little));
+            assert!(!tool_edit::realize(place.lot));
+            assert_eq!(scripts::told(), [51, 49, 63], "{product:X}");
+            assert_eq!(scripts::family_funds(), Some(little));
+            assert!(std::sync::Arc::ptr_eq(&before, &world()));
+            assert!(tool_edit::has_blueprint());
+            // This test has no script host to create the furniture, so the
+            // room fails after the money was found.
+            scripts::family(Some(enough));
+            tool_edit::realize(place.lot);
+            assert!(!scripts::told().contains(&63), "{product:X}");
+            assert_eq!(scripts::family_funds(), Some(enough));
+            editing(place.lot, false);
+        }
+    });
+}

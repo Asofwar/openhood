@@ -4,7 +4,7 @@
 use super::*;
 use crate::design::swap;
 
-struct Finishes {
+pub(super) struct Finishes {
     structural: BTreeMap<u32, lot::WallEdgeAttributes>,
     products: BTreeMap<u16, lot::FinishPaletteEntry<1>>,
     bindings: BTreeMap<u32, lot::WallEdgeAttributes>,
@@ -15,7 +15,7 @@ struct Finishes {
 }
 
 impl Finishes {
-    fn read(lot: &Lot<'_>, kind: u32) -> Option<Self> {
+    pub(super) fn read(lot: &Lot<'_>, kind: u32) -> Option<Self> {
         let attributes = |group| {
             lot::parse_wall_edge_attributes(&lot.data(types::LOT_WALL_ATTRIBUTES, group)?).ok()
         };
@@ -53,7 +53,13 @@ impl Finishes {
         })
     }
 
-    fn face(&self, kind: u32, edge: u32, side: usize) -> Option<(Tgi, Tgi)> {
+    pub(super) fn wall(&self, edge: u32) -> Option<Tgi> {
+        self.keys
+            .get(&self.structural.get(&edge)?.metadata)
+            .copied()
+    }
+
+    pub(super) fn face(&self, kind: u32, edge: u32, side: usize) -> Option<(Tgi, Tgi)> {
         let key = |n: &u16| self.keys.get(n).copied().unwrap_or(EMPTY);
         let structure = self.structural.get(&edge);
         let catalog = structure.map(|s| key(&s.metadata)).unwrap_or(EMPTY);

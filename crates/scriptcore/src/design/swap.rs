@@ -19,7 +19,7 @@ mod finishes;
 pub(crate) use finishes::lay_floor;
 pub(super) use finishes::{applied, saved, texture};
 pub(crate) use finishes::{
-    apply_blueprint, apply_floor, floor_finish, floor_product, has_floor_changes, paint, pick,
+    blueprint_paint, floor_finish, floor_paint, floor_product, has_floor_changes, paint, pick,
     preset, wall_product, FinishChange,
 };
 pub(crate) use finishes::{finish_key, has_finish, snapshot};
@@ -156,7 +156,7 @@ pub(crate) fn disable(handle: u32, value: bool) {
         swap.disable(value)
     };
     for change in changes {
-        crate::user_tools::submit_finish(change);
+        crate::user_tools::submit_finish(change, 0.);
     }
 }
 
@@ -291,7 +291,7 @@ pub(crate) fn apply(handle: u32) {
                     return;
                 }
             }
-            crate::user_tools::submit_finish(change);
+            crate::user_tools::submit_finish(change, 0.);
         }
     }
 }

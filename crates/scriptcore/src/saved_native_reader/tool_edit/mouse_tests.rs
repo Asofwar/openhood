@@ -148,6 +148,7 @@ pub(crate) fn buy_and_draw(lot: u64) -> [i64; 2] {
         });
     assert!(drawn.is_some(), "no wall could be drawn");
     let wall = before - FUNDS.load(Ordering::Relaxed);
+    assert!(wall > 0, "a wall costs money");
     user_tools::shutdown_manager();
     display_levels::set_active(0);
     [price, wall]

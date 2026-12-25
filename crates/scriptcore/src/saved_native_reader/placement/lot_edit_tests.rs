@@ -19,6 +19,9 @@ use options::{installed, with_save};
 use std::path::Path;
 use tool_edit::{Gesture, Stroke};
 
+#[path = "build_price_tests.rs"]
+mod prices;
+
 const NO_KEY: Tgi = Tgi {
     type_id: 0,
     group: 0,
