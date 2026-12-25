@@ -218,8 +218,7 @@ pub(super) fn register(
     for keys in [false, true] {
         let procedure = LayoutProc::Hook { keys };
         if (!keys || mode == 1) && !window.layouts.contains(&procedure) {
-            window.layouts.insert(0, procedure);
-            window.procedures = true;
+            window.insert_procedure(procedure);
         }
     }
     if mode == 0 || mode == 1 && registry.input.focused(2) == Some(owner) {

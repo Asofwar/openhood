@@ -37,23 +37,20 @@ impl WindowRegistry {
         }
     }
 
-    /// Coordinates are already rounded to grid-local pixels by the caller.
+    /// The hit kind and cell at a grid-local point; inner `None` is a miss.
+    /// The script's own test rounds its coordinates to whole pixels first.
     /// The far edge of each track belongs to the next track. An empty slot
     /// inside the occupied bounds is still a miss.
-    pub(super) fn grid_hit_test(
+    pub(in crate::windows) fn grid_hit_test(
         &mut self,
         handle: u32,
-        x: &mut i32,
-        y: &mut i32,
-        kind: &mut u32,
-    ) -> Option<bool> {
-        let point = [*x as f32, *y as f32];
-        *kind = 0;
+        point: [f32; 2],
+    ) -> Option<Option<Spot>> {
         let contains =
             |r: [f32; 4]| (r[0]..=r[2]).contains(&point[0]) && (r[1]..=r[3]).contains(&point[1]);
         let outer = self.cell_area(handle)?;
         if !contains(outer) {
-            return Some(false);
+            return Some(None);
         }
         let client = self.client_area(handle)?;
         let window = self.grid_window(handle)?;
@@ -64,7 +61,7 @@ impl WindowRegistry {
             let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
             let headers = GRID_HEADER_COLUMN | GRID_HEADER_ROW;
             if flags & headers != headers {
-                return Some(false);
+                return Some(None);
             }
             match (
                 (outer[0]..HEADER_COLUMN_WIDTH).contains(&point[0]),
@@ -73,7 +70,7 @@ impl WindowRegistry {
                 (true, true) => 4,
                 (true, false) => 2,
                 (false, true) => 3,
-                (false, false) => return Some(false),
+                (false, false) => return Some(None),
             }
         };
         let first = window.grid.first;
@@ -102,11 +99,9 @@ impl WindowRegistry {
                 .cells
                 .contains_key(&(cell[0], cell[1]))
         {
-            return Some(false);
+            return Some(None);
         }
-        *kind = hit;
-        [*x, *y] = cell;
-        Some(true)
+        Some(Some((hit, (cell[0], cell[1]))))
     }
 }
 

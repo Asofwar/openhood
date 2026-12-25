@@ -67,6 +67,7 @@ impl Router<'_> {
         if !handled && context == MOUSE {
             self.combo_focus(window, gained);
             if !gained {
+                self.leave_grid(window);
                 self.slider_leave(window);
             }
         }

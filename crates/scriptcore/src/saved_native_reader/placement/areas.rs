@@ -456,7 +456,6 @@ impl AreaTest<'_, '_> {
 impl OwnAreas {
     pub(super) fn refusal(
         &self,
-        reader: Option<&Reader>,
         world: &SavedSearchWorld<'_>,
         lot: &LotView,
         test: PlacementTest<'_>,
@@ -464,6 +463,7 @@ impl OwnAreas {
         level: i32,
         ignore: impl Fn(u64) -> bool + Copy,
     ) -> Result<Option<Refusal>, Unsupported> {
+        let reader = world.reader();
         let mut verdict = Verdict::default();
         let owner = self.owner;
         let [lowest, highest] = lot.level_range();

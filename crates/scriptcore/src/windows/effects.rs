@@ -154,6 +154,7 @@ impl WindowRegistry {
             self.effects.unlist(id, handle);
         }
         window.procedures = true;
+        window.before_script = 0;
         window.layouts = procs
             .iter()
             .map(|&layout| match layout {
@@ -261,8 +262,7 @@ pub(super) fn effect_list_with(
             if !window.layouts.contains(&LayoutProc::Effect(id)) {
                 let entry = registry.effects.objects.get_mut(&id)?;
                 entry.lists = entry.lists.checked_add(1)?;
-                window.layouts.insert(0, LayoutProc::Effect(id));
-                window.procedures = true;
+                window.insert_procedure(LayoutProc::Effect(id));
                 if window.attached {
                     registry.attach_effect(id, handle);
                 }
@@ -279,9 +279,9 @@ pub(super) fn effect_list_with(
             if removed.is_empty() {
                 return Some(1);
             }
-            window
-                .layouts
-                .retain(|proc| !matches!(proc, LayoutProc::Effect(key) if removed.contains(key)));
+            window.retain_procedures(
+                |proc| !matches!(proc, LayoutProc::Effect(key) if removed.contains(key)),
+            );
             window.procedures = !window.layouts.is_empty();
             for key in removed {
                 registry.effects.unlist(key, handle);

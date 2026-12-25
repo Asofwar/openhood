@@ -112,6 +112,10 @@ pub(crate) fn running() -> bool {
     MANAGER.lock().is_ok_and(|manager| manager.is_some())
 }
 
+pub(crate) fn has_tool() -> bool {
+    input::current_id().is_some()
+}
+
 pub(crate) fn has_hand() -> bool {
     input::current_id() == Some(4)
 }
