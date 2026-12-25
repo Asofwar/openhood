@@ -6,7 +6,7 @@ use crate::{
     footprints::FootprintState,
     saved_native_reader::{
         add_object_to_managers, footprints::ObjectFootprint, lot_state::modes, placement::subject,
-        publish_object, slot_links, stage_catalog_object, CatalogModel, DETACHED_POSITION,
+        publish_object, stage_catalog_object, CatalogModel, DETACHED_POSITION,
     },
     user_tools::PlayMode,
 };
@@ -255,7 +255,7 @@ fn an_effect_without_a_model_is_answered_as_an_object_without_one() {
 }
 
 #[test]
-fn a_tree_and_a_held_model_stay_refused_by_name() {
+fn a_tree_and_a_held_tree_stay_refused_by_name() {
     let refused = (0, Some("subject_area".to_owned()));
     with_words(false, || {
         let tree = NativeSpatialComponents {
@@ -263,12 +263,19 @@ fn a_tree_and_a_held_model_stay_refused_by_name() {
             ..PLAIN
         };
         assert_eq!(pose_answer(created(tree), 0, FREE_SPOT), refused);
-        // The box of what a slot holds belongs to the box of its holder. A
-        // plain holder keeps the answer it had.
-        for (holder, answer) in [(steered(1), refused), (PLAIN, (1, None))] {
-            let holder = created(holder);
-            let held = created(PLAIN);
-            assert_eq!(slot_links::attach_to_slot(held, holder, 45, 0, 0), 0);
+        // The box of what is held belongs to the box of its holder. A plain
+        // holder keeps the answer it had.
+        let tree = NativeSpatialComponents {
+            model: false,
+            ..tree
+        };
+        for (holder, held, answer) in [
+            (steered(1), PLAIN, (1, None)),
+            (steered(1), tree, refused),
+            (PLAIN, tree, (1, None)),
+        ] {
+            let (holder, held) = (created(holder), created(held));
+            options::hold(held, holder, true, [0.; 3], None);
             assert_eq!(pose_answer(holder, 0, FREE_SPOT), answer);
         }
     });
