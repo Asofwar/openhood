@@ -2,7 +2,7 @@ pub(crate) mod changes;
 mod filters;
 mod package;
 
-use super::{extent, LotGeometry};
+use super::{extent, flood, LotGeometry};
 use crate::route_plan::Unsupported;
 use crate::route_search::planner::connectivity::PortalGoal;
 use crate::route_search::{
@@ -311,6 +311,34 @@ fn connectivity_uses_record_positions_and_skips_closed_starts() {
     );
     assert_eq!(g.connected(&cache, &goals[0], &goals), Ok(None));
     assert_eq!(g.connected(&cache, &goals[3], &goals[..1]), Ok(None));
+}
+
+#[test]
+fn one_flood_classifies_a_square_once_and_as_a_single_lookup_does() {
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let wall = f.shape(3, 1, 8, 2.0, 0);
+    f.leaf(0, &[(floor, 0b1011), (wall, 1 << 9)]);
+    let g = f.geometry();
+    let mut cache = PortalCheckCache::default();
+    for flags in [0, 0x11_0000, 0x20, 0x20_002f] {
+        cache.flags = flags;
+        let cells = flood::FloodCells::new(&g, &cache);
+        let mut squares = std::collections::HashSet::new();
+        for step in 0..32 * 32 {
+            let point = at(
+                (step % 32) as f32 * 0.25 - 0.9,
+                (step / 32) as f32 * 0.25 - 0.9,
+            );
+            let single = g.tree_cell(point, &cache).unwrap().unwrap();
+            assert_eq!(cells.tree_cell(point, &cache), Ok(Some(single)));
+            assert_eq!(cells.cell(point, &cache), g.cell(point, &cache));
+            squares.insert([single.x, single.z, single.size].map(f32::to_bits));
+        }
+        assert!(squares.len() > 1 && squares.len() < 32 * 32);
+        assert_eq!(cells.classified(), squares.len());
+        assert_eq!(cells.cell(at(-9., 0.), &cache), Ok(None));
+    }
 }
 
 #[test]

@@ -3,8 +3,15 @@
 use super::*;
 use crate::{
     route_search::{
-        planner::{job::PlanPoint, point_check::open_class},
+        planner::{
+            connectivity::{refresh_area, ConnectivityWorld, LotConnectivity, PortalGoal},
+            job::PlanPoint,
+            point_check::open_class,
+            portal_state::PortalCheckCache,
+            quadtree::{self, CellStart},
+        },
         world::{RouteFilter, SavedSearchWorld},
+        world_portals::LotPortalWorld,
     },
     saved_native_reader::{
         finish_editor_routing, route_replay,
@@ -843,5 +850,90 @@ fn the_time_of_an_edit_on_the_largest_lot() {
         times.sort_unstable();
         let [middle, last] = [times.len() / 2, times.len() - 1].map(|at| times[at]);
         eprintln!("EDIT close ground, every lot: middle={middle:X?} longest={last:X?}");
+    });
+}
+
+/// Floods the cells one by one, as every lookup outside a flood does.
+struct SingleLookups<'a>(&'a LotPortalWorld<'a>);
+
+impl ConnectivityWorld for SingleLookups<'_> {
+    fn build_tunnels(&self, lot: &mut LotConnectivity) -> Result<bool, Unsupported> {
+        self.0.build_tunnels(lot)
+    }
+
+    fn reset_cell_search(&self, release: bool) {
+        self.0.reset_cell_search(release);
+    }
+
+    fn connected(
+        &self,
+        cache: &mut PortalCheckCache,
+        _: u64,
+        start: &PortalGoal,
+        goals: &[PortalGoal],
+    ) -> Result<Option<std::collections::BTreeSet<u32>>, Unsupported> {
+        let geometry = self.0.lot.geometry.as_ref().ok_or(Unsupported)?;
+        let start = CellStart {
+            point: start.point,
+            probe: start.point,
+        };
+        quadtree::flood(geometry, cache, &[start], goals)
+    }
+}
+
+/// Every area of every lot has the same links, whether its flood remembers the
+/// cells or not. Prints the time of both, which take turns.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_flood_that_remembers_its_cells_links_every_area_alike() {
+    use std::time::{Duration, Instant};
+    options::with_p01(|_| {
+        let lots: Vec<_> = {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            routing.lots.iter().map(|lot| lot.id()).collect()
+        };
+        in_world(|world| {
+            let mut times = Vec::new();
+            for id in lots {
+                let view = world.lot_portals(id, None).ok_or(Unsupported)?;
+                let mut ready = LotConnectivity::clone(&view.lot.connectivity);
+                world.connect_lot(id, &mut ready)?;
+                let connect = |single: bool| {
+                    let mut lot = ready.clone();
+                    for area in &mut lot.areas {
+                        area.connected = false;
+                    }
+                    let start = Instant::now();
+                    for area in 0..lot.areas.len() as u16 {
+                        let done = if single {
+                            refresh_area(&SingleLookups(&view), &mut lot, area)
+                        } else {
+                            refresh_area(&view, &mut lot, area)
+                        };
+                        assert_eq!(done, Ok(true));
+                    }
+                    (lot, start.elapsed())
+                };
+                let mut best = [Duration::MAX; 2];
+                for _ in 0..3 {
+                    let turns = [true, false].map(connect);
+                    assert!(turns[0].0 == turns[1].0, "lot {id:016X}");
+                    for (best, (_, time)) in best.iter_mut().zip(&turns) {
+                        *best = (*best).min(*time);
+                    }
+                }
+                times.push((best, id));
+            }
+            assert!(times.len() > 80);
+            times.sort_unstable();
+            for at in [times.len() / 2, times.len() - 1] {
+                let ([single, kept], id) = times[at];
+                eprintln!("FLOOD lot={id:016X} single={single:?} kept={kept:?}");
+            }
+            let sum = |i: usize| times.iter().map(|(best, _)| best[i]).sum::<Duration>();
+            eprintln!("FLOOD all lots single={:?} kept={:?}", sum(0), sum(1));
+            Ok(())
+        });
     });
 }
