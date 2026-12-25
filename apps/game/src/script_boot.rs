@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
+use oh_scripthost::{read_legacy_install, ManagedValue, RewriteCacheUse, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
@@ -128,6 +128,12 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
         "Loaded {} application images and resolved {imports} native imports",
         load.application_images
     );
+    stage(match load.rewrite_cache {
+        RewriteCacheUse::Hit => "took the rewritten assemblies of an earlier start",
+        RewriteCacheUse::Stored => "rewrote the assemblies and kept them for the next start",
+        RewriteCacheUse::NotStored => "rewrote the assemblies, the next start does it again",
+        RewriteCacheUse::Off => "rewrote the assemblies without a cache",
+    })?;
 
     let save = std::env::var_os("OPENHOOD_BOOT_SAVE")
         .filter(|path| !path.is_empty())
