@@ -165,6 +165,11 @@ impl AssetServer {
         &self.shared.vfs
     }
 
+    /// Hands out the package mount without a borrow of this server.
+    pub fn shared_vfs(&self) -> SharedVfs {
+        SharedVfs(Arc::clone(&self.shared))
+    }
+
     /// Starts a bounded number of decoder threads with a soft resident byte limit.
     ///
     /// Assets with live handles stay resident even when their total exceeds the limit.
@@ -345,6 +350,19 @@ struct Shared {
     watched: AtomicBool,
     strict: bool,
     cache: Mutex<Cache>,
+}
+
+/// The package mount of a server for work on other threads. It outlives the
+/// server, so such work needs no borrow of the lot it belongs to.
+#[derive(Clone)]
+pub struct SharedVfs(Arc<Shared>);
+
+impl std::ops::Deref for SharedVfs {
+    type Target = Vfs;
+
+    fn deref(&self) -> &Vfs {
+        &self.0.vfs
+    }
 }
 
 impl Shared {

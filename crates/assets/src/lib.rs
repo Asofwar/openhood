@@ -34,4 +34,4 @@ pub mod swarm;
 #[allow(unsafe_code)]
 pub mod background;
 mod server;
-pub use server::{AssetRef, AssetServer, AssetState, Handle, LoadedAsset, Metrics};
+pub use server::{AssetRef, AssetServer, AssetState, Handle, LoadedAsset, Metrics, SharedVfs};

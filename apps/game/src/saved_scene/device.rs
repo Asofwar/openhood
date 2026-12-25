@@ -173,6 +173,22 @@ fn object_budget_for(kind: wgpu::DeviceType, own_memory: Option<u64>, lost: bool
     }
 }
 
+/// GPU bytes for the composed colors of all Sims. One Sim in full quality has
+/// 19 to 36 MiB, so the base budget holds about ten of them. A sixteenth of a
+/// card's own memory leaves the rest to the world. After a loss the Sims keep
+/// to the base, like the objects.
+pub(super) fn sim_budget(adapter: &wgpu::Adapter, lost: bool) -> usize {
+    sim_budget_for(adapter.get_info().device_type, own_memory(adapter), lost)
+}
+
+fn sim_budget_for(kind: wgpu::DeviceType, own_memory: Option<u64>, lost: bool) -> usize {
+    const MOST: usize = 1 << 30;
+    let share = own_memory
+        .filter(|_| !lost && kind == wgpu::DeviceType::DiscreteGpu)
+        .map_or(0, |bytes| usize::try_from(bytes / 16).unwrap_or(MOST));
+    share.clamp(super::ASSET_BUDGET, MOST)
+}
+
 /// Memory of the card itself, without what it borrows from the system.
 fn own_memory(adapter: &wgpu::Adapter) -> Option<u64> {
     #[cfg(not(target_vendor = "apple"))]
@@ -331,6 +347,20 @@ impl<T> Patient<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_colors_of_the_sims_get_a_share_of_the_card() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let mib = |kind, own: Option<u64>, lost| {
+            sim_budget_for(kind, own.map(|gib| gib << 30), lost) >> 20
+        };
+        assert_eq!(mib(DiscreteGpu, Some(2), false), 256);
+        assert_eq!(mib(DiscreteGpu, Some(8), false), 512);
+        assert_eq!(mib(DiscreteGpu, Some(24), false), 1024);
+        assert_eq!(mib(DiscreteGpu, Some(24), true), 256);
+        assert_eq!(mib(DiscreteGpu, None, false), 256);
+        assert_eq!(mib(IntegratedGpu, Some(16), false), 256);
+    }
 
     #[test]
     fn only_a_card_with_memory_of_its_own_gets_the_larger_object_budget() {

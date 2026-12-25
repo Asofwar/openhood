@@ -91,7 +91,7 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
                         sims.len() as i32
                     },
                     |handle, _| open.contains(&handle),
-                    vfs,
+                    &server,
                     gpu,
                     &render.preview,
                 )?;
