@@ -153,7 +153,7 @@ impl Router<'_> {
             return true;
         }
         if event.kind == DOWN {
-            let Some(regions) = image_frame::scrollbar_regions(self.windows, handle) else {
+            let Some(regions) = image_frame::control_regions(self.windows, handle) else {
                 return false;
             };
             let Some(press) = Press::start(handle, &regions, local, axis) else {
@@ -210,7 +210,7 @@ impl Router<'_> {
                     sent,
                 );
             } else if matches!(press.part, 1 | 6) {
-                let over = image_frame::scrollbar_regions(self.windows, handle)
+                let over = image_frame::control_regions(self.windows, handle)
                     .and_then(|regions| part_at(&regions, local));
                 if let Some(held) = lock(self.windows)
                     .input

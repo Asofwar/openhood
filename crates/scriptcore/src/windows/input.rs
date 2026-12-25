@@ -10,12 +10,14 @@ mod grid_control;
 mod hit;
 mod pick_wait;
 mod scroll;
+mod slider;
 #[cfg(test)]
 mod tests;
 mod trigger_dispatch;
 
 pub(crate) use focus::{get_capture, get_focus, release_capture, set_capture, set_focus};
 pub(super) use hit::window_at;
+pub(super) use slider::Parts as SliderParts;
 
 pub(super) fn close_hidden_combo() {
     router().close_hidden_combo();
@@ -249,6 +251,7 @@ impl Router<'_> {
                 || self.handled(event)
                 || self.scroll_control(event)
                 || self.grid_control(event)
+                || self.slider_control(event)
                 || self.button(window, input.kind)
                 || self.combo_control(event)
             {

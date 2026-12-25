@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using Mono.Cecil;
@@ -305,6 +306,83 @@ namespace OpenHood.Compat
             callers.Clear();
             directNames.Clear();
             dispatchedNames.Clear();
+        }
+
+        // The sites are compiled into the images, so their tables are only valid with the same images.
+        internal static void WriteState(BinaryWriter output)
+        {
+            output.Write(nextSite);
+            output.Write(capturedModules.Count);
+            foreach (var module in capturedModules)
+                output.Write(module.ToString("N"));
+            WriteAll(output, sleepSites.ToArray());
+            WriteAll(output, delegateSites.ToArray());
+            WriteAll(output, ordinals.Keys.ToArray());
+            WriteAll(output, ordinals.Values.ToArray());
+            output.Write(layouts.Count);
+            foreach (var pair in layouts)
+            {
+                output.Write(pair.Key.Item1.ToString("N"));
+                output.Write(pair.Key.Item2);
+                output.Write(pair.Value.Checksum.HasValue);
+                output.Write(pair.Value.Checksum.GetValueOrDefault());
+                WriteAll(output, pair.Value.Calls);
+                WriteAll(output, pair.Value.Loaded);
+            }
+        }
+
+        // Reads everything before it changes anything.
+        internal static bool TryReadState(BinaryReader input)
+        {
+            if (nextSite != 0 || layouts.Count != 0)
+                return false;
+            int sites = input.ReadInt32();
+            var modules = new Guid[input.ReadInt32()];
+            for (int i = 0; i < modules.Length; ++i)
+                modules[i] = new Guid(input.ReadString());
+            int[] sleeps = ReadAll(input), delegates = ReadAll(input), keys = ReadAll(input), places = ReadAll(input);
+            if (keys.Length != places.Length)
+                return false;
+            var read = new KeyValuePair<Tuple<Guid, string>, Layout>[input.ReadInt32()];
+            for (int i = 0; i < read.Length; ++i)
+            {
+                var key = Tuple.Create(new Guid(input.ReadString()), input.ReadString());
+                bool known = input.ReadBoolean();
+                uint checksum = input.ReadUInt32();
+                read[i] = new KeyValuePair<Tuple<Guid, string>, Layout>(key, new Layout
+                {
+                    Checksum = known ? checksum : (uint?)null, Calls = ReadAll(input), Loaded = ReadAll(input)
+                });
+            }
+            if (input.BaseStream.Position != input.BaseStream.Length)
+                return false;
+            nextSite = sites;
+            capturedModules.UnionWith(modules);
+            sleepSites.UnionWith(sleeps);
+            delegateSites.UnionWith(delegates);
+            for (int i = 0; i < keys.Length; ++i)
+                ordinals.Add(keys[i], places[i]);
+            foreach (var pair in read)
+                layouts.Add(pair.Key, pair.Value);
+            return true;
+        }
+
+        private static void WriteAll(BinaryWriter output, int[] values)
+        {
+            var bytes = new byte[values.Length * sizeof(int)];
+            Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
+            output.Write(values.Length);
+            output.Write(bytes);
+        }
+
+        private static int[] ReadAll(BinaryReader input)
+        {
+            var values = new int[input.ReadInt32()];
+            var bytes = input.ReadBytes(values.Length * sizeof(int));
+            if (bytes.Length != values.Length * sizeof(int))
+                throw new EndOfStreamException();
+            Buffer.BlockCopy(bytes, 0, values, 0, bytes.Length);
+            return values;
         }
 
         internal static bool Rewrite(ModuleDefinition module, byte[] image, IEnumerable<ModuleDefinition> inputs)

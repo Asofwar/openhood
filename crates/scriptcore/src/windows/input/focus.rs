@@ -68,6 +68,7 @@ impl Router<'_> {
             self.combo_focus(window, gained);
             if !gained {
                 self.leave_grid(window);
+                self.slider_leave(window);
             }
         }
         if !handled && self.is_button(window) {

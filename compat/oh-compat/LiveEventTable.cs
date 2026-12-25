@@ -1,0 +1,994 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+
+namespace OpenHood.Compat
+{
+    // The names OPENHOOD_LIVE_EVENT knows. To add one, declare the members of
+    // the game it uses, write its start and add a line to Entries. Sections
+    // are those of the list of random events. Every rule stays in the game:
+    // a start only calls it, and refuses with a reason when the game does.
+    internal static class LiveEventTable
+    {
+        private const string Sim = "Actors.Sim";
+        private const string Description = "CAS.SimDescription";
+        private const string DeathType = Description + "+DeathType";
+        private const string Seasons = "Seasons.SeasonsManager";
+        private const string Holidays = "Seasons.HolidayManager";
+        private const string Moon = "Controllers.LunarCycleManager";
+        private const string Service = "Services.Service";
+        private const string Story = "StoryProgression.StoryProgressionService";
+        private const string StoryAction = "StoryProgression.StoryAction";
+        private const string Health = "ActorSystems.HealthManager";
+        private const string Buffs = "ActorSystems.BuffManager";
+        private const string BuffNames = "ActorSystems.BuffNames";
+        private const string Ufo = "Objects.Vehicles.CarUFO";
+        private const string Invasion = Ufo + "+InvadeCommunityLot";
+        private const string DateAndTime = "Utilities.DateAndTime";
+        private const string Clock = "Utilities.SimClock";
+        private const string Mermaids = "ActorSystems.NPCMermaidManager";
+        private const string Career = "Careers.Career";
+        private const string CareerEvents = "Careers.CareerEventManager";
+        private const string GameObject = "Abstracts.GameObject";
+        private const string Fire = "Objects.Fire";
+        private const string Urnstone = "Objects.Urnstone";
+
+        // Shared by several events.
+        private static readonly LiveMember Position = LiveMember.Value(GameObject, "Position");
+        private static readonly LiveMember Floor = LiveMember.Value(GameObject, "PositionOnFloor");
+        private static readonly LiveMember CreatedSim = LiveMember.Value(Description, "CreatedSim");
+        private static readonly LiveMember MailboxOf = LiveMember.Method("Core.Mailbox", "GetMailboxOnLot", "Core.Lot");
+        private static readonly LiveMember X = LiveMember.Value("Vector3", "x");
+        private static readonly LiveMember AllLots = LiveMember.Value("Core.LotManager", "AllLots");
+        private static readonly LiveMember NoAlarm = LiveMember.Value("Utilities.AlarmHandle", "kInvalidHandle");
+
+        // 1. The sky.
+        private static readonly LiveMember DropMeteor = LiveMember.Method("Objects.Miscellaneous.Meteor",
+            "TriggerMeteorEvent", "Vector3");
+        private static readonly LiveMember DropShower = LiveMember.Method("Objects.Miscellaneous.MeteorShower",
+            "TriggerMeteorShowerEvent", "Vector3");
+        private static readonly LiveMember ForcePhase = LiveMember.Method("World", "ForceLunarPhase", "Int32");
+        private static readonly LiveMember LunarEvents = LiveMember.Method(Moon, "TriggerLunarEvents");
+        private static readonly LiveMember ZombieAlarm = LiveMember.Value(Moon, "mZombieAlarm");
+        private static readonly LiveMember Zombies = LiveMember.Value(Moon, "sFullMoonZombies");
+        private static readonly LiveMember Abduction = LiveMember.Value(
+            "Core.Mailbox+Debug_TriggerAlienAbduction", "Singleton");
+        private static readonly LiveMember AlienVisit = LiveMember.Value(
+            "Core.Mailbox+Debug_TriggerAlienVisit", "Singleton");
+        private static readonly LiveMember Invade = LiveMember.Value(Invasion, "Singleton");
+        private static readonly LiveMember InvasionJig = LiveMember.Method(Ufo, "CreateInvasionJig");
+        private static readonly LiveMember PlaceInvasion = LiveMember.Method(Ufo, "TryPlaceInvasionJigAtRandomSpot",
+            "Core.Lot", "Boolean");
+        private static readonly LiveMember RemoveInvasion = LiveMember.Method(Ufo, "CleanupInvasionJig");
+        private static readonly LiveMember InvadableLot = LiveMember.Method(Invasion, "IsInvadableLotType", "Core.Lot");
+        private static readonly LiveMember ShellOn = LiveMember.Method(Invasion, "DoesLotHaveShellOnIt", "Core.Lot");
+        private static readonly LiveMember Uncharted = LiveMember.Method("Objects.Island.UnchartedIslandMarker",
+            "DoesLotHaveUnchartedIslandMarker", "Core.Lot");
+        private static readonly LiveMember CommunityLot = LiveMember.Value("Core.Lot", "IsCommunityLot");
+        private static readonly LiveMember NewInvasion = LiveMember.Method("Situations.UFOInvasionSituation",
+            "Create", "Core.Lot", Sim, Ufo, "Boolean");
+
+        // 2. Weather and seasons.
+        private static readonly LiveMember SeasonsExist = LiveMember.Value(Seasons, "DEBUG_EnabledNoInstantiate");
+        private static readonly LiveMember ForceWeather = LiveMember.Method(Seasons, "ForceRequestWeather",
+            "Weather", "Single");
+        private static readonly LiveMember ForceSeason = LiveMember.Method(Seasons, "ForceRequestSeason", "Season");
+        private static readonly LiveMember CurrentWeather = LiveMember.Value(Seasons, "CurrentWeather");
+        private static readonly LiveMember CurrentSeason = LiveMember.Value(Seasons, "CurrentSeason");
+        private static readonly LiveMember LightningAllowed = LiveMember.Method(Seasons,
+            "CanSimBeStruckByLightning", Sim);
+        private static readonly LiveMember StrikeSim = LiveMember.Method(Sim, "PushGetStruckByLightning");
+        private static readonly LiveMember StrikeGround = LiveMember.Value(
+            "Core.Terrain+DEBUG_LightningStrike", "Singleton");
+        private static readonly LiveMember TerrainOf = LiveMember.Value("Core.Terrain", "Singleton");
+        private static readonly LiveMember NewHit = LiveMember.Constructor("GameObjectHit", "GameObjectHitType");
+        private static readonly LiveMember HitPoint = LiveMember.Value("GameObjectHit", "mPoint");
+        private static readonly LiveMember HolidayManager = LiveMember.Value(Holidays, "sInstance");
+        private static readonly LiveMember Holiday = LiveMember.Value(Holidays, "mCurrentHoliday");
+        private static readonly LiveMember HolidaySeason = LiveMember.Value(Holidays, "mCurrentSeason");
+        private static readonly LiveMember HolidayDate = LiveMember.Value(Holidays, "mStartDateTimeOfHoliday");
+        private static readonly LiveMember ClearHoliday = LiveMember.Method(Holidays, "ClearCurrentHoliday");
+        private static readonly LiveMember SetHoliday = LiveMember.Method(Holidays, "SetHoliday");
+        private static readonly LiveMember HolidayStarts = LiveMember.Method(Holidays, "OnHolidayStarted");
+        private static readonly LiveMember Now = LiveMember.Method(Clock, "CurrentTime");
+        private static readonly LiveMember TrickOrTreaters = LiveMember.Method("Situations.TrickOrTreatSituation",
+            "SendNPCTrickOrTreaters");
+
+        // 3. Fire and accidents.
+        private static readonly LiveMember AddFire = LiveMember.Method("Controllers.FireManager", "AddFire",
+            "Vector3", "Boolean");
+        private static readonly LiveMember Repairable = LiveMember.Value(GameObject, "Repairable");
+        private static readonly LiveMember Broken = LiveMember.Value("ObjectComponents.RepairableComponent", "Broken");
+        private static readonly LiveMember ForceBreak = LiveMember.Value(
+            "ObjectComponents.RepairableComponent+DEBUG_ForceBreak", "Singleton");
+        private static readonly LiveMember AddBuff = LiveMember.Method(Buffs, "AddElement",
+            BuffNames, "ActorSystems.Origin");
+
+        // 4. Services.
+        private static readonly LiveMember Services = LiveMember.Value("Services.Services", "AllServices");
+        private static readonly LiveMember ServiceKind = LiveMember.Value(Service, "ServiceType");
+        private static readonly LiveMember RequestService = LiveMember.Method(Service, "MakeServiceRequest",
+            "Core.Lot", "Boolean", "ObjectGuid");
+        private static readonly LiveMember Requested = LiveMember.Method(Service, "IsServiceRequested", "Core.Lot");
+        private static readonly LiveMember Assigned = LiveMember.Method(Service, "IsAnySimAssignedToLot", "Core.Lot");
+        private static readonly LiveMember ServiceOf = LiveMember.Value("Services.ServiceSituation", "Service");
+        private static readonly LiveMember SituationLot = LiveMember.Value("Autonomy.Situation", "Lot");
+        private static readonly LiveMember Household = LiveMember.Value(Sim, "Household");
+        private static readonly LiveMember Delinquent = LiveMember.Value("CAS.Household", "DelinquentFunds");
+
+        // 5. Death and ghosts.
+        private static readonly LiveMember CanBeKilled = LiveMember.Method(Sim, "CanBeKilled");
+        private static readonly LiveMember Kill = LiveMember.Method(Sim, "Kill", DeathType);
+        private static readonly LiveMember IsDead = LiveMember.Value(Description, "IsDead");
+        private static readonly LiveMember DeathStyle = LiveMember.Value(Description, "DeathStyle");
+        private static readonly LiveMember IsHuman = LiveMember.Value(Description, "IsHuman");
+        private static readonly LiveMember IsGhost = LiveMember.Value(Description, "IsGhost");
+        private static readonly LiveMember IsVampire = LiveMember.Value(Description, "IsVampire");
+        private static readonly LiveMember IsMermaid = LiveMember.Value(Description, "IsMatureMermaid");
+        private static readonly LiveMember DeadSim = LiveMember.Value(Urnstone, "DeadSimsDescription");
+        private static readonly LiveMember Ghost = LiveMember.Value(Urnstone, "MyGhost");
+        private static readonly LiveMember SpawnGhost = LiveMember.Value(Urnstone + "+DEBUG_SpawnGhost", "Singleton");
+
+        // 6. Guests and neighbours.
+        private static readonly LiveMember WelcomeWagon = LiveMember.Value(
+            "Core.Mailbox+DEBUG_TriggerWelcomeWagon", "Singleton");
+        private static readonly LiveMember Visitor = LiveMember.Value("Core.Cheats+ForceVisitor", "Singleton");
+        private static readonly LiveMember After = LiveMember.Method(Clock, "Add",
+            DateAndTime, "Utilities.TimeUnit", "Single");
+        private static readonly LiveMember NpcParty = LiveMember.Method("Situations.NpcParty", "StartNpcParty",
+            DateAndTime, "OutfitCategories", "Situations.Party+PartyType");
+        private static readonly LiveMember RunningParty = LiveMember.Value("Situations.NpcParty", "sNpcParty");
+        private static readonly Dictionary<string, LiveMember> Parties = new Dictionary<string, LiveMember>
+        {
+            { "house", PartyOf("House") },
+            { "pool", PartyOf("Pool") },
+            { "costume", PartyOf("Costume") },
+            { "feast", PartyOf("Feast") },
+            { "juice-kegger", PartyOf("JuiceKegger", "Boolean") },
+            { "bonfire", PartyOf("Bonfire", "Boolean") },
+            { "video-game-lan", PartyOf("VideoGameLAN", "Boolean") },
+            { "masquerade-ball", PartyOf("MasqueradeBall", "Boolean") },
+            { "tailgating", PartyOf("Tailgating", "Boolean") },
+            { "victory", PartyOf("Victory", "Boolean") }
+        };
+        private static readonly LiveMember Protest = LiveMember.Value(
+            "Situations.ImprovedProtestSituation+DEBUG_TriggerImprovedProtest", "Singleton");
+        private static readonly LiveMember ParentsLeave = LiveMember.Value(
+            "Situations.ParentsLeavingTownSituation+DEBUG_HaveParentsTakeFreeVacation", "Singleton");
+        private static readonly LiveMember Brawl = LiveMember.Method("Situations.BarBrawlSituation", "Create",
+            Sim, Sim, "Interactions.InteractionPriority", "Boolean", "Boolean");
+        private static readonly LiveMember YoungAdult = LiveMember.Value(Description, "YoungAdultOrAbove");
+
+        // 7. Animals.
+        private static readonly LiveMember PetsOf = LiveMember.Method("PetSystems.PetPoolManager", "GetPetsByType",
+            "PetSystems.PetPoolType");
+        private static readonly LiveMember SendStray = LiveMember.Method("PetSystems.StrayPets", "SendStrayToLot",
+            Description, "Core.Lot", "Single");
+        private static readonly LiveMember StrayStays = LiveMember.Value("PetSystems.StrayPets", "kVisitLengthMin");
+        private static readonly LiveMember SpawnHorse = LiveMember.Method("PetSystems.WildHorses", "SpawnWildHorse",
+            Description);
+        private static readonly LiveMember SpawnUnicorn = LiveMember.Method("PetSystems.UnicornPool",
+            "SpawnNPCUnicorn", "Boolean");
+        private static readonly LiveMember NeighborLitter = LiveMember.Value(
+            "PetSystems.PetAdoption+DEBUG_AddNeighborBabyPet", "Singleton");
+        private static readonly LiveMember TrySpawn = LiveMember.Method("Abstracts.ObjectSpawner",
+            "ForceAnUnscheduledSpawnAttempt");
+        private static readonly LiveMember Spawned = LiveMember.Value("Abstracts.ObjectSpawner", "mObjectSet");
+
+        // 8. The sea.
+        private static readonly LiveMember NewAttack = LiveMember.Constructor("Controllers.KrakenAttackParams",
+            "Interfaces.IBoat");
+        private static readonly LiveMember KrakenAttack = LiveMember.Method("Controllers.KrakenManager",
+            "KrakenAttackOneShot", "Object");
+        private static readonly LiveMember AttackSucceeded = LiveMember.Value("Controllers.KrakenAttackParams",
+            "AttackSucceeded");
+        private static readonly LiveMember InWorldNow = LiveMember.Value(GameObject, "InWorld");
+        private static readonly LiveMember Closed = LiveMember.Value(GameObject, "InteractionsDisabled");
+        private static readonly LiveMember Driver = LiveMember.Value("Objects.Vehicles.Boat", "Driver");
+        private static readonly LiveMember DivingLot = LiveMember.Value("Core.Lot", "IsDivingLot");
+        private static readonly LiveMember RequestMermaid = LiveMember.Method(Mermaids, "RequestNPCMermaidToDiveLot",
+            "Core.Lot", "Single");
+        private static readonly LiveMember MermaidRequests = LiveMember.Value(Mermaids, "sNPCMermaidDiveLotRequests");
+        private static readonly LiveMember MermaidHousehold = LiveMember.Value("CAS.Household", "MermaidHousehold");
+        private static readonly LiveMember Members = LiveMember.Value("CAS.Household", "SimDescriptions");
+        private static readonly LiveMember SharkAttack = LiveMember.Value(
+            "Objects.MarineLife.Shark+DEBUG_AttackAndKillMySim", "Singleton");
+
+        // 9. Health, life and work.
+        private static readonly LiveMember HealthOf = LiveMember.Value(Description, "HealthManager");
+        private static readonly LiveMember GetSick = LiveMember.Method(Health, "GetSick");
+        private static readonly LiveMember Incubation = LiveMember.Value(Health, "mSickIncubationAlarm");
+        private static readonly LiveMember Germy = LiveMember.Value(BuffNames, "Germy");
+        private static readonly LiveMember GetPregnant = LiveMember.Value(
+            "ActorSystems.Pregnancy+DEBUG_GetPregnant", "Singleton");
+        // The game's switch does not ask, a Sim would.
+        private static readonly LiveMember Related = LiveMember.Method(Sim, "IsBloodRelated", Sim);
+        private static readonly LiveMember PregnancyOf = LiveMember.Value(Description, "Pregnancy");
+        private static readonly LiveMember PregnancyHour = LiveMember.Value("ActorSystems.Pregnancy", "mHourOfPregnancy");
+        private static readonly LiveMember PregnancyHours = LiveMember.Value("ActorSystems.Pregnancy",
+            "kHoursOfPregnancy");
+        private static readonly LiveMember PetHours = LiveMember.Value("ActorSystems.PetPregnancy",
+            "kHoursOfPetPregnancy");
+        private static readonly LiveMember NextHour = LiveMember.Method("ActorSystems.Pregnancy", "HourlyCallback");
+        private static readonly LiveMember AgeUp = LiveMember.Value("Core.Cheats+TriggerAgeTransition", "Singleton");
+        private static readonly LiveMember Age = LiveMember.Value(Description, "Age");
+        private static readonly LiveMember Occupation = LiveMember.Value(Sim, "OccupationOrSchool");
+        private static readonly LiveMember EventsOf = LiveMember.Value(Career, "CareerEventManager");
+        private static readonly LiveMember CareerEvent = LiveMember.Method(CareerEvents, "GetRandomCareerEvent");
+        private static readonly LiveMember CareerOffer = LiveMember.Method(CareerEvents, "GetRandomOpportunityEvent");
+        private static readonly LiveMember RunCareerEvent = LiveMember.Method(Career + "+EventDaily", "RunEvent", Career);
+        private static readonly LiveMember OpportunityCall = LiveMember.Value(
+            "Opportunities.DEBUG_PlaceOpportunityCallNow", "Singleton");
+        private static readonly LiveMember OpportunityOf = LiveMember.Method("Opportunities.OpportunityManager",
+            "GetStaticOpportunity", "Opportunities.OpportunityNames");
+        private static readonly LiveMember AddOpportunity = LiveMember.Method("Opportunities.DEBUG_AddOpportunity",
+            "DebugAddOpportunity", Sim, "Opportunities.Opportunity", "Boolean");
+        private static readonly LiveMember OpportunitiesOf = LiveMember.Value(Sim, "OpportunityManager");
+        private static readonly LiveMember ActiveOpportunities = LiveMember.Value("Opportunities.OpportunityManager",
+            "List");
+        private static readonly LiveMember OpportunityName = LiveMember.Value("Opportunities.Opportunity", "Guid");
+
+        // 10. Objects.
+        private static readonly LiveMember DebugInteractions = LiveMember.Method(GameObject, "AddDebugInteractions",
+            "List<Interactions.InteractionDefinition>");
+
+        // 11. The town.
+        private static readonly LiveMember StoryService = LiveMember.Value(Story, "sService");
+        private static readonly LiveMember StoryKinds = LiveMember.Value(Story, "mActionFactories");
+        private static readonly LiveMember NewStoryRequest = LiveMember.Constructor(
+            Story + "+StoryActionCreationParams", "String");
+        private static readonly LiveMember NewStory = LiveMember.Method(Story, "CreateAction",
+            Story + "+StoryActionCreationParams");
+        private static readonly LiveMember StoryValid = LiveMember.Method(StoryAction, "IsValid");
+        private static readonly LiveMember SimOfId = LiveMember.Method(Description, "Find", "UInt64");
+        private static readonly LiveMember HouseholdOfId = LiveMember.Method("CAS.Household", "Find", "UInt64");
+        private static readonly LiveMember RunStory = LiveMember.Method(StoryAction, "Execute");
+
+        // The name, the section, what the game needs, and the start.
+        internal static readonly LiveEventEntry[] Entries =
+        {
+            new LiveEventEntry("meteor", 1, "EP2 and a free place near the selected Sim", Meteor),
+            new LiveEventEntry("meteor-shower", 1, "EP11 and a free place near the selected Sim", MeteorShower),
+            new LiveEventEntry("full-moon", 1, "EP7", FullMoon),
+            new LiveEventEntry("abduction", 1, "EP8, a teen or older Sim at home and an alien in town", run =>
+                AtMailbox(run, Abduction, "Situations.AlienAbductionSituation")),
+            new LiveEventEntry("alien-visit", 1, "EP8 and an alien of the alien household who is not in the world", run =>
+                AtMailbox(run, AlienVisit, "Situations.AlienSituation")),
+            new LiveEventEntry("ufo", 1, "EP8, a UFO with laser cannons that the selected Sim may use now and a community lot with room", UfoInvasion),
+            new LiveEventEntry("weather", 2, "EP8 and a town with seasons", Weather),
+            new LiveEventEntry("season", 2, "EP8 and a town with seasons", Season),
+            new LiveEventEntry("lightning", 2, "EP8; the Sim must be outside without a roof", Lightning),
+            new LiveEventEntry("holiday", 2, "EP8 and the home town", HolidayToday),
+            new LiveEventEntry("trick-or-treat", 2, "EP8 and a child or teen of another household at home", TrickOrTreat),
+            new LiveEventEntry("fire", 3, "the selected Sim on the home lot", StartFire),
+            new LiveEventEntry("breakdown", 3, "an unbroken object on the home lot that can break", Breakdown),
+            new LiveEventEntry("electrocution", 3, "a Sim that can be killed", run => Die(run, "Electrocution")),
+            new LiveEventEntry("buff", 3, "a Sim that can have the moodlet", GiveBuff),
+            new LiveEventEntry("burglar", 4, "no burglar on the way", run => Send(run, "Burglar")),
+            new LiveEventEntry("repo-man", 4, "no repo man on the way", run => Send(run, "Repoman")),
+            new LiveEventEntry("service", 4, "a service that is not on the way", run => Send(run, null)),
+            new LiveEventEntry("death", 5, "a Sim that can be killed", run => Die(run, null)),
+            new LiveEventEntry("ghost", 5, "an urnstone or tombstone whose ghost is not out", RaiseGhost),
+            new LiveEventEntry("welcome-wagon", 6, "the option for the welcome wagon", run =>
+                AtMailbox(run, WelcomeWagon, "Situations.WelcomeWagonSituation")),
+            new LiveEventEntry("visitor", 6, "a Sim of another household in the world", run =>
+                LiveEventSteps.Interactions(run, "Core.VisitLot", () =>
+                    LiveEventSteps.Interact(run, Visitor, Mailbox(run), LiveEventSteps.Selected(run)))),
+            new LiveEventEntry("party", 6, "a host with enough guests, no other party of neighbours", Party),
+            new LiveEventEntry("protest", 6, "EP9", run => WithSelected(run, "EP9", Protest,
+                "Situations.ImprovedProtestSituation")),
+            new LiveEventEntry("bar-brawl", 6, "EP3 and two grown Sims on one lot", BarBrawl),
+            new LiveEventEntry("parents-leave", 6, "EP4, the home town, and a teen with grown Sims in the household", run =>
+                WithSelected(run, "EP4", ParentsLeave, "Situations.ParentsLeavingTownSituation")),
+            new LiveEventEntry("stray", 7, "EP5 and a stray that is not in the world", Stray),
+            new LiveEventEntry("wild-horse", 7, "EP5 and a wild horse that is not in the world", WildHorse),
+            new LiveEventEntry("unicorn", 7, "EP5, the home town and a unicorn in its pool", Unicorn),
+            new LiveEventEntry("minor-pet", 7, "EP5 and a spawner that is active at this hour", run =>
+                Spawn(run, "minorpet")),
+            new LiveEventEntry("spawn", 7, "a spawner of this kind that is active at this hour", run => Spawn(run, "")),
+            new LiveEventEntry("neighbour-litter", 7, "EP5", run =>
+            {
+                LiveEventSteps.Pack(run, "EP5");
+                object sim = LiveEventSteps.Selected(run);
+                LiveEventSteps.Interact(run, NeighborLitter, sim, sim);
+            }),
+            new LiveEventEntry("kraken", 8, "EP10 and a boat over deep water", Kraken),
+            new LiveEventEntry("mermaid", 8, "EP10 and a diving lot", Mermaid),
+            new LiveEventEntry("shark", 8, "EP10 and a shark in the world: a diving lot with a diver", Shark),
+            new LiveEventEntry("illness", 9, "EP8 and a Sim that is no toddler, immune, vaccinated or sick lately", Illness),
+            new LiveEventEntry("pregnancy", 9, "a man and a woman of the town, not in a university town", Pregnancy),
+            new LiveEventEntry("birth", 9, "a pregnant Sim in the household", Birth),
+            new LiveEventEntry("birthday", 9, "a Sim that ages, in the home town", Birthday),
+            new LiveEventEntry("career-event", 9, "a career or school with an event for today", run =>
+                AtWork(run, CareerEvent, "career event")),
+            new LiveEventEntry("career-opportunity", 9, "a career or school with an offer", run =>
+                AtWork(run, CareerOffer, "opportunity")),
+            new LiveEventEntry("opportunity", 9, "an opportunity the selected Sim may have", Opportunity),
+            new LiveEventEntry("object", 10, "an object on the home lot with this debug interaction", ObjectEvent),
+            new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory)
+        };
+
+        internal static string[] Names
+        {
+            get { return Array.ConvertAll(Entries, entry => entry.Name); }
+        }
+
+        internal static LiveEventEntry Find(string name)
+        {
+            return Array.Find(Entries, entry => entry.Name == name);
+        }
+
+        private static LiveMember PartyOf(string kind, params string[] rest)
+        {
+            var parameters = new List<string> { DateAndTime };
+            parameters.AddRange(rest);
+            return LiveMember.Method("Situations.Npc" + kind + "Party", "StartNpc" + kind + "Party",
+                parameters.ToArray());
+        }
+
+        // Most of the game's switches for a home lot are on its mailbox.
+        private static object Mailbox(LiveEvent run)
+        {
+            object mailbox = run.Game.Call(MailboxOf, null, LiveEventSteps.Home(run));
+            LiveEventSteps.Require(run, mailbox != null, "the home lot has no mailbox");
+            return mailbox;
+        }
+
+        private static void AtMailbox(LiveEvent run, LiveMember interaction, string situation)
+        {
+            LiveEventSteps.Situations(run, situation, () =>
+                LiveEventSteps.Interact(run, interaction, Mailbox(run), LiveEventSteps.Selected(run)), null);
+        }
+
+        private static void WithSelected(LiveEvent run, string pack, LiveMember interaction, string situation)
+        {
+            LiveEventSteps.Pack(run, pack);
+            object sim = LiveEventSteps.Selected(run);
+            LiveEventSteps.Situations(run, situation, () => LiveEventSteps.Interact(run, interaction, sim, sim), null);
+        }
+
+        private static void Meteor(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP2");
+            object at = run.Game.Get(Position, LiveEventSteps.Selected(run));
+            LiveEventSteps.Objects(run, "Objects.Miscellaneous.Meteor", () => run.Game.Call(DropMeteor, null, at),
+                "the game found no place for the meteor at " + at);
+        }
+
+        private static void MeteorShower(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP11");
+            object at = run.Game.Get(Position, LiveEventSteps.Selected(run));
+            LiveEventSteps.Objects(run, "Objects.Miscellaneous.MeteorShower", () => run.Game.Call(DropShower, null, at),
+                "the game found no place for the meteors at " + at);
+        }
+
+        // Phase 0 is the full moon. It stays until the next day of the cycle.
+        private static void FullMoon(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP7");
+            LiveEventSteps.Selected(run);
+            var game = run.Game;
+            game.Call(ForcePhase, null, 0);
+            game.Call(LunarEvents, null);
+            LiveEventSteps.Require(run, !game.Get(ZombieAlarm).Equals(game.Get(NoAlarm)),
+                "the game set no alarm for the zombies of a full moon");
+            run.Follow(() => LiveGame.Items(game.Get(Zombies)).ConvertAll(item => game.Get(CreatedSim, item)),
+                () => game.Get(ZombieAlarm).Equals(game.Get(NoAlarm)) ? run.End("the sun rose")
+                    : "full moon, " + LiveGame.Items(game.Get(Zombies)).Count + " Sims became zombies");
+        }
+
+        // The interaction asks the player for a lot, so only its test runs here.
+        private static void UfoInvasion(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP8");
+            var game = run.Game;
+            object pilot = LiveEventSteps.Selected(run);
+            string answer = "there is no UFO in the world";
+            object ufo = new List<object>(game.Objects(Ufo)).Find(item =>
+                LiveEventSteps.Ask(run, game.Get(Invade), item, pilot, null, out answer) != null);
+            LiveEventSteps.Require(run, ufo != null, answer);
+            LiveEventSteps.Require(run, (bool)game.Call(InvasionJig, ufo), "the UFO got no place holder to land");
+            object lot = LiveGame.Items(game.Get(AllLots)).Find(item => game.Is(CommunityLot, item)
+                && (bool)game.Call(InvadableLot, null, item) && !(bool)game.Call(ShellOn, null, item)
+                && !(bool)game.Call(Uncharted, null, item) && (bool)game.Call(PlaceInvasion, ufo, item, true));
+            if (lot == null)
+            {
+                game.Call(RemoveInvasion, ufo);
+                throw run.Refuse("no community lot has room for the UFO");
+            }
+            LiveEventSteps.Situations(run, "Situations.UFOInvasionSituation",
+                () => game.Call(NewInvasion, null, lot, pilot, ufo, false), null);
+        }
+
+        private static void HasSeasons(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP8");
+            LiveEventSteps.Require(run, run.Game.Is(SeasonsExist), "this town has no seasons");
+        }
+
+        private static void Weather(LiveEvent run)
+        {
+            HasSeasons(run);
+            var game = run.Game;
+            object wanted = LiveEventSteps.Choose(run, "Weather", "Rain");
+            game.Call(ForceWeather, null, wanted, 3f);
+            bool seen = false;
+            run.Follow(null, () =>
+            {
+                object now = game.Get(CurrentWeather);
+                seen |= now.Equals(wanted);
+                return !now.Equals(wanted) && seen ? run.End("the weather is " + now + " again")
+                    : "the weather is " + now + (seen ? "" : ", " + wanted + " is requested");
+            });
+        }
+
+        private static void Season(LiveEvent run)
+        {
+            HasSeasons(run);
+            object wanted = LiveEventSteps.Choose(run, "Season", null);
+            run.Game.Call(ForceSeason, null, wanted);
+            run.Follow(null, () =>
+            {
+                object now = run.Game.Get(CurrentSeason);
+                return now.Equals(wanted) ? run.End("the season is " + now) : "the season is " + now;
+            });
+        }
+
+        // The Sim itself, or the ground a few steps from it.
+        private static void Lightning(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP8");
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run);
+            if (LiveEventSteps.Choose(run, new[] { "sim", "ground" }, "sim") == "sim")
+            {
+                LiveEventSteps.Require(run, (bool)game.Call(LightningAllowed, null, sim),
+                    "the game keeps lightning off " + game.Name(sim));
+                LiveEventSteps.Interactions(run, Sim + "+GetStruckByLightning", () => game.Call(StrikeSim, sim));
+                return;
+            }
+            object hit = game.Call(NewHit, null, "Terrain");
+            object point = game.Get(Position, sim);
+            game.Set(X, point, (float)game.Get(X, point) + 4);
+            game.Set(HitPoint, hit, point);
+            string answer;
+            object strike = LiveEventSteps.TryInteract(run, game.Get(StrikeGround), game.Get(TerrainOf), sim, hit,
+                out answer);
+            LiveEventSteps.Require(run, strike != null, answer);
+        }
+
+        // The alarm of the holiday runs at midnight of a day late in the
+        // season. This makes today that day and does what the alarm does.
+        private static void HolidayToday(LiveEvent run)
+        {
+            HasSeasons(run);
+            LiveEventSteps.AtHome(run);
+            var game = run.Game;
+            object manager = game.Get(HolidayManager);
+            LiveEventSteps.Require(run, manager != null, "this town has no holidays");
+            object season = run.Argument == null ? game.Get(CurrentSeason)
+                : LiveEventSteps.Choose(run, "Season", null);
+            game.Call(ClearHoliday, manager);
+            game.Set(HolidaySeason, manager, season);
+            game.Set(HolidayDate, manager, game.Call(Now, null));
+            game.Call(SetHoliday, manager);
+            LiveEventSteps.Require(run, game.Get(Holiday, manager) != null, "the game knows no holiday in " + season);
+            game.Call(HolidayStarts, manager);
+            run.Follow(null, () =>
+            {
+                object holiday = game.Get(Holiday, manager);
+                return holiday == null ? run.End("the holiday is over") : holiday.GetType().Name + " is today";
+            });
+        }
+
+        private static void TrickOrTreat(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP8");
+            LiveEventSteps.Situations(run, "Situations.TrickOrTreatSituation",
+                () => run.Game.Call(TrickOrTreaters, null), null);
+        }
+
+        private static void StartFire(LiveEvent run)
+        {
+            var game = run.Game;
+            object at = game.Get(Floor, LiveEventSteps.Selected(run));
+            game.Set(X, at, (float)game.Get(X, at) + 1);
+            LiveEventSteps.Objects(run, Fire, () => game.Call(AddFire, null, at, false),
+                "the game lets nothing burn at " + at + ", off the home lot or on a tile that cannot burn");
+        }
+
+        private static void Breakdown(LiveEvent run)
+        {
+            var game = run.Game;
+            object actor = LiveEventSteps.Selected(run);
+            foreach (object item in game.Objects(GameObject, LiveEventSteps.Id(run, LiveEventSteps.Home(run))))
+            {
+                object repair = Named(item.GetType().Name, run.Argument) ? game.Get(Repairable, item) : null;
+                if (repair == null || game.Is(Broken, repair))
+                    continue;
+                LiveEventSteps.Interact(run, ForceBreak, item, actor);
+                string name = item.GetType().Name;
+                run.Follow(null, () => LiveEventSteps.IsDestroyed(run, item) ? run.End(name + " is gone")
+                    : game.Is(Broken, repair) ? name + " is broken" : run.End(name + " is repaired"));
+                return;
+            }
+            throw run.Refuse("the home lot has no unbroken object that can break"
+                + (run.Argument == null ? "" : " with " + run.Argument + " in its class name"));
+        }
+
+        // Every word of the argument is in the name of the class.
+        private static bool Named(string type, string argument)
+        {
+            type = type.ToLowerInvariant();
+            return argument == null || Array.TrueForAll(argument.ToLowerInvariant().Split('-', '_'), type.Contains);
+        }
+
+        private static void GiveBuff(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run);
+            object buff = LiveEventSteps.Choose(run, BuffNames, null);
+            LiveEventSteps.Require(run, !LiveEventSteps.Has(run, sim, buff), game.Name(sim) + " has " + buff);
+            game.Call(AddBuff, game.Get(LiveEventSteps.Buffs, sim), buff, "None");
+            LiveEventSteps.Require(run, LiveEventSteps.Has(run, sim, buff),
+                "the game did not give " + buff + " to " + game.Name(sim));
+            run.Follow(() => new[] { sim }, () => LiveEventSteps.IsDestroyed(run, sim) ? run.End("the Sim is gone")
+                : LiveEventSteps.Has(run, sim, buff) ? "has " + buff : run.End(buff + " is over"));
+        }
+
+        // As the game's own cheat on the mailbox does it.
+        private static void Send(LiveEvent run, string kind)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), lot = LiveEventSteps.Home(run);
+            var services = LiveGame.Items(game.Get(Services));
+            var names = services.ConvertAll(item => game.Get(ServiceKind, item).ToString());
+            names.RemoveAll(name => name == "FakeMetaAutonomy" || name == "Magician");
+            if (kind == null)
+                kind = LiveEventSteps.Choose(run, names, null);
+            object service = services.Find(item => game.Get(ServiceKind, item).ToString() == kind);
+            LiveEventSteps.Require(run, service != null, "this town has no service " + kind);
+            LiveEventSteps.Require(run, !(bool)game.Call(Requested, service, lot)
+                && !(bool)game.Call(Assigned, service, lot), kind + " is on the way to the lot already");
+            LiveEventSteps.Situations(run, "Services.ServiceSituation", () =>
+            {
+                if (kind == "Repoman")
+                    game.Set(Delinquent, game.Get(Household, sim), 5000);
+                game.Call(RequestService, service, lot, true, game.Guid(sim));
+            }, () => (bool)game.Call(Requested, service, lot) ? kind + " is requested for the home lot"
+                : (bool)game.Call(Assigned, service, lot) ? kind + " has a Sim for the home lot"
+                : kind + " has neither a request nor a Sim for the home lot",
+                item => ReferenceEquals(game.Get(ServiceOf, item), service)
+                    && ReferenceEquals(game.Get(SituationLot, item), lot));
+        }
+
+        // The game offers each cause only with its expansion and to its kind of Sim.
+        private static void Die(LiveEvent run, string kind)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), who = game.Description(sim);
+            string cause = kind ?? LiveEventSteps.Choose(run, DeathType, null).ToString();
+            string pack = cause == "MummyCurse" ? "EP1" : cause == "Meteor" ? "EP2" : cause == "Thirst" ? "EP3"
+                : cause == "HumanStatue" || cause == "WateryGrave" ? "EP6" : cause == "HauntingCurse" || cause == "Transmuted" || cause == "JellyBeanDeath" ? "EP7"
+                : cause == "Freeze" ? "EP8" : cause == "BluntForceTrauma" || cause == "Ranting" ? "EP9"
+                : cause == "Shark" || cause == "ScubaDrown" || cause == "MermaidDehydrated" ? "EP10"
+                : cause == "Jetpack" || cause == "Causality" ? "EP11" : null;
+            if (pack != null)
+                LiveEventSteps.Pack(run, pack);
+            LiveEventSteps.Require(run, cause != "None" && cause != "InvisibleSim" && cause != "Robot"
+                && cause != "FutureUrnstoneHologram", cause + " is the look of a ghost, nobody dies of it");
+            LiveEventSteps.Require(run, !game.Is(IsGhost, who), game.Name(sim) + " is a ghost");
+            LiveEventSteps.Require(run, cause.StartsWith("PetOldAge") != game.Is(IsHuman, who),
+                cause + " is not a death of this kind of Sim");
+            LiveEventSteps.Require(run, cause != "Thirst" || game.Is(IsVampire, who), "Thirst takes only a vampire");
+            LiveEventSteps.Require(run, cause != "MermaidDehydrated" || game.Is(IsMermaid, who),
+                "MermaidDehydrated takes only a mermaid");
+            LiveEventSteps.Require(run, (bool)game.Call(CanBeKilled, sim), game.Name(sim) + " cannot be killed: "
+                + LiveDeath.Refusal(game.Type(Sim).Assembly, sim));
+            LiveEventSteps.Require(run, (bool)game.Call(Kill, sim, cause), "Sim.Kill(" + cause + ") returned False");
+            Dying(run, sim, who);
+        }
+
+        private static void Dying(LiveEvent run, object sim, object who)
+        {
+            var game = run.Game;
+            bool died = false;
+            run.Follow(() => new[] { sim }, () =>
+            {
+                bool dead = game.Is(IsDead, who);
+                died |= dead;
+                if (LiveEventSteps.IsDestroyed(run, sim) || game.Get(CreatedSim, who) == null)
+                    return run.End((dead ? "dead of " + game.Get(DeathStyle, who) : "alive")
+                        + ", the Sim is out of the world");
+                bool queued = LiveEventSteps.Entries(game, sim).Exists(item => item.GetType().Name == "KillSim");
+                if (died && !dead)
+                    return run.End("saved from death");
+                return (dead ? "dead of " + game.Get(DeathStyle, who) : "alive")
+                    + (queued ? ", KillSim is in the queue" : ", KillSim is not in the queue");
+            });
+        }
+
+        private static void RaiseGhost(LiveEvent run)
+        {
+            var game = run.Game;
+            object grave = new List<object>(game.Objects(Urnstone)).Find(item =>
+                game.Get(DeadSim, item) != null && game.Get(Ghost, item) == null);
+            LiveEventSteps.Require(run, grave != null, "no urnstone in the world with a Sim whose ghost is not out");
+            LiveEventSteps.Interact(run, SpawnGhost, grave, LiveEventSteps.Selected(run));
+            LiveEventSteps.Require(run, game.Get(Ghost, grave) != null,
+                "the game let no ghost out: enough ghosts are in the world or there is no place at the grave");
+            run.Follow(() => new[] { game.Get(Ghost, grave) }, () => game.Get(Ghost, grave) == null
+                ? run.End("the ghost is back in its grave") : "the ghost is out");
+        }
+
+        // As the game's own cheats do it: the party is five hours away, so the
+        // invitations come first.
+        private static void Party(LiveEvent run)
+        {
+            var game = run.Game;
+            var names = new List<string>(Parties.Keys) { "neighbour" };
+            string kind = LiveEventSteps.Choose(run, names, "neighbour");
+            LiveEventSteps.Require(run, game.Get(RunningParty) == null, "neighbours have a party already");
+            object at = game.Call(After, null, game.Call(Now, null), "Hours", 5f);
+            LiveEventSteps.Situations(run, "Situations.NpcParty", () =>
+            {
+                LiveMember member;
+                bool started = Parties.TryGetValue(kind, out member)
+                    ? (bool)(((System.Reflection.MethodBase)game.Find(member)).GetParameters().Length == 1
+                        ? game.Call(member, null, at) : game.Call(member, null, at, false))
+                    : (bool)game.Call(NpcParty, null, at, "Everyday", "NpcParty");
+                LiveEventSteps.Require(run, started, "the game found no host with enough guests for " + kind);
+            }, null);
+        }
+
+        private static void BarBrawl(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP3");
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), lot = game.Get(LiveEventSteps.LotCurrent, sim);
+            Predicate<object> grown = item => game.Is(IsHuman, game.Description(item))
+                && game.Is(YoungAdult, game.Description(item));
+            object other = LiveGame.Items(game.Get(LiveEventSteps.Actors)).Find(item => !ReferenceEquals(item, sim)
+                && ReferenceEquals(game.Get(LiveEventSteps.LotCurrent, item), lot) && grown(item));
+            LiveEventSteps.Require(run, grown(sim) && other != null, "no two grown Sims on the lot of the selected Sim");
+            LiveEventSteps.Situations(run, "Situations.BarBrawlSituation", () => game.Call(Brawl, null, sim, other,
+                game.Call(LiveEventSteps.NewPriority, null, "High"), true, false), null);
+        }
+
+        // Animals wait in pools as descriptions without a Sim in the world.
+        private static object Waiting(LiveEvent run, string pool)
+        {
+            return LiveGame.Items(run.Game.Call(PetsOf, null, pool))
+                .Find(item => run.Game.Get(CreatedSim, item) == null);
+        }
+
+        private static void Stray(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP5");
+            var game = run.Game;
+            object lot = LiveEventSteps.Home(run);
+            string kind = LiveEventSteps.Choose(run, new[] { "any", "cat", "dog" }, "any");
+            object pet = (kind == "dog" ? null : Waiting(run, "StrayCat"))
+                ?? (kind == "cat" ? null : Waiting(run, "StrayDog"));
+            LiveEventSteps.Require(run, pet != null, "no stray of this kind waits in the town's pool");
+            LiveEventSteps.Interactions(run, "PetSystems.StrayGoToLot",
+                () => game.Call(SendStray, null, pet, lot, game.Get(StrayStays)));
+        }
+
+        private static void WildHorse(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP5");
+            object horse = Waiting(run, "WildHorse");
+            LiveEventSteps.Require(run, horse != null, "no wild horse waits in the town's pool");
+            run.Game.Call(SpawnHorse, null, horse);
+            InWorld(run, horse, "the horse is about to age, or no lot is good for it");
+        }
+
+        private static void InWorld(LiveEvent run, object animal, string missing)
+        {
+            var game = run.Game;
+            LiveEventSteps.Require(run, game.Get(CreatedSim, animal) != null, missing);
+            run.Follow(() => new[] { game.Get(CreatedSim, animal) }, () => game.Get(CreatedSim, animal) == null
+                ? run.End("it left the world") : "it is in the world");
+        }
+
+        private static void Unicorn(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP5");
+            LiveEventSteps.AtHome(run);
+            LiveEventSteps.Home(run);
+            var pool = LiveGame.Items(run.Game.Call(PetsOf, null, "Unicorn"));
+            LiveEventSteps.Require(run, pool.Count != 0, "the town's pool has no unicorn");
+            LiveEventSteps.Require(run, run.Game.Get(CreatedSim, pool[0]) == null, "the unicorn is in the world already");
+            run.Game.Call(SpawnUnicorn, null, true);
+            InWorld(run, pool[0], "the game brought no unicorn");
+        }
+
+        // A spawner draws lots each time, so each of them gets ten attempts.
+        private static void Spawn(LiveEvent run, string group)
+        {
+            var game = run.Game;
+            var spawners = new List<object>(game.Objects("Abstracts.ObjectSpawner")).FindAll(item =>
+                item.GetType().Name.ToLowerInvariant().StartsWith(group) && Named(item.GetType().Name, run.Argument));
+            LiveEventSteps.Require(run, spawners.Count != 0, "the world has no such spawner");
+            for (int attempt = 0; attempt < 10; attempt++)
+                foreach (object spawner in spawners)
+                {
+                    var known = Things(game, spawner);
+                    game.Call(TrySpawn, spawner);
+                    object thing = Things(game, spawner).Find(item => !known.Contains(item));
+                    if (thing == null)
+                        continue;
+                    string name = thing.GetType().Name + " from " + spawner.GetType().Name + " at "
+                        + game.Get(Position, thing);
+                    run.Follow(() => new[] { thing }, () => LiveEventSteps.IsDestroyed(run, thing)
+                        ? run.End(name + " is gone") : name);
+                    return;
+                }
+            throw run.Refuse(spawners.Count + " spawners made nothing in ten attempts each: the hour, the day, the town,"
+                + " the chance or the limit of animals in the world");
+        }
+
+        private static List<object> Things(LiveGame game, object spawner)
+        {
+            return LiveGame.Items(((IDictionary)game.Get(Spawned, spawner)).Keys);
+        }
+
+        private static void Kraken(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP10");
+            var game = run.Game;
+            var boats = new List<object>(game.Objects("Objects.Vehicles.Boat")).FindAll(item => game.Is(InWorldNow, item)
+                && !game.Is(Closed, item) && !game.Type("Objects.Vehicles.BoatTaxi").IsInstanceOfType(item));
+            LiveEventSteps.Require(run, boats.Count != 0, "no boat in the world, apart from the taxi");
+            // The game says nothing when it finds no place for the attack. A
+            // boat it takes is closed for other interactions first.
+            foreach (object boat in boats)
+            {
+                object attack = game.Call(NewAttack, null, boat);
+                game.Call(KrakenAttack, null, attack);
+                if (!game.Is(AttackSucceeded, attack) && !game.Is(Closed, boat))
+                    continue;
+                run.Follow(() => new[] { game.Get(Driver, boat) }, () =>
+                    LiveEventSteps.IsDestroyed(run, boat) ? run.End("the boat is gone")
+                    : game.Is(AttackSucceeded, attack) ? "the kraken took the boat"
+                    : game.Is(Closed, boat) ? "the driver brings the boat to the place of the attack"
+                    : run.End("the driver did not reach the place of the attack"));
+                return;
+            }
+            throw run.Refuse("none of " + boats.Count
+                + " boats lies in water deep enough or has a driver to bring it there");
+        }
+
+        private static void Mermaid(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP10");
+            var game = run.Game;
+            object lot = LiveGame.Items(game.Get(AllLots)).Find(item => game.Is(DivingLot, item));
+            LiveEventSteps.Require(run, lot != null, "this town has no diving lot");
+            object household = game.Get(MermaidHousehold);
+            LiveEventSteps.Require(run, household != null, "this town has no household of mermaids");
+            game.Call(RequestMermaid, null, lot, 100f);
+            object id = LiveEventSteps.Id(run, lot);
+            LiveEventSteps.Require(run, ((IDictionary)game.Get(MermaidRequests)).Contains(id),
+                "the game took no request for the diving lot");
+            bool came = false;
+            Func<List<object>> there = () => LiveGame.Items(game.Get(Members, household))
+                .ConvertAll(item => game.Get(CreatedSim, item))
+                .FindAll(sim => sim != null && ReferenceEquals(game.Get(LiveEventSteps.LotCurrent, sim), lot));
+            run.Follow(there, () =>
+            {
+                int count = there().Count;
+                came |= count != 0;
+                return count == 0 && came ? run.End("the mermaids left the diving lot")
+                    : count == 0 ? "a mermaid is requested for the diving lot" : count + " mermaids on the diving lot";
+            });
+        }
+
+        private static void Shark(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP10");
+            object sim = LiveEventSteps.Selected(run);
+            object shark = new List<object>(run.Game.Objects("Objects.MarineLife.Shark")).Find(item =>
+                ReferenceEquals(run.Game.Get(LiveEventSteps.LotCurrent, item),
+                    run.Game.Get(LiveEventSteps.LotCurrent, sim)));
+            LiveEventSteps.Require(run, shark != null, "no shark on the lot of the selected Sim");
+            LiveEventSteps.Interact(run, SharkAttack, shark, sim);
+            Dying(run, sim, run.Game.Description(sim));
+        }
+
+        private static void Illness(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP8");
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), health = game.Get(HealthOf, game.Description(sim));
+            LiveEventSteps.Require(run, health != null, "the Sim has no health of its own");
+            object germy = game.Get(Germy), none = game.Get(NoAlarm);
+            LiveEventSteps.Require(run, game.Get(Incubation, health).Equals(none) && !LiveEventSteps.Has(run, sim, germy),
+                game.Name(sim) + " is sick already");
+            game.Call(GetSick, health);
+            LiveEventSteps.Require(run, !game.Get(Incubation, health).Equals(none),
+                "the game did not infect " + game.Name(sim));
+            run.Follow(() => new[] { sim }, () => LiveEventSteps.IsDestroyed(run, sim) ? run.End("the Sim is gone")
+                : LiveEventSteps.Has(run, sim, germy) ? "sick (Germy)"
+                : !game.Get(Incubation, health).Equals(none) ? "infected, not sick yet" : run.End("well again"));
+        }
+
+        private static void Pregnancy(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run);
+            object interaction = game.Get(GetPregnant);
+            var partners = game.Family;
+            partners.AddRange(LiveGame.Items(game.Get(LiveEventSteps.Actors)));
+            string answer = "no unrelated grown Sim is in the world";
+            foreach (object partner in partners)
+            {
+                object self = game.Description(sim), other = game.Description(partner);
+                if (ReferenceEquals(partner, sim) || !game.Is(IsHuman, other) || !game.Is(YoungAdult, other)
+                    || !game.Is(IsHuman, self) || !game.Is(YoungAdult, self) || (bool)game.Call(Related, sim, partner))
+                    continue;
+                if (LiveEventSteps.TryInteract(run, interaction, partner, sim, null, out answer) == null)
+                    continue;
+                object mother = game.Get(PregnancyOf, self) != null ? sim : partner;
+                Expecting(run, mother, new[] { sim, partner });
+                return;
+            }
+            throw run.Refuse("no grown partner for " + game.Name(sim) + ": " + answer);
+        }
+
+        private static void Expecting(LiveEvent run, object mother, object[] parents)
+        {
+            var game = run.Game;
+            object who = game.Description(mother);
+            LiveEventSteps.Require(run, game.Get(PregnancyOf, who) != null, "the game began no pregnancy");
+            run.Follow(() => parents, () =>
+            {
+                object pregnancy = game.Get(PregnancyOf, who);
+                return pregnancy == null ? run.End(game.Name(who) + " is not pregnant any more, the household has "
+                    + game.Family.Count + " Sims in the world")
+                    : game.Name(who) + " is in hour " + game.Get(PregnancyHour, pregnancy) + " of the pregnancy";
+            });
+        }
+
+        // The game's own switch lets the remaining hours pass at once, but asks for the number first.
+        private static void Birth(LiveEvent run)
+        {
+            var game = run.Game;
+            object mother = game.Family.Find(sim => game.Get(PregnancyOf, game.Description(sim)) != null);
+            LiveEventSteps.Require(run, mother != null, "nobody in the household is pregnant");
+            object who = game.Description(mother), pregnancy = game.Get(PregnancyOf, who);
+            int hours = (int)game.Get(game.Is(IsHuman, who) ? PregnancyHours : PetHours);
+            for (int hour = (int)game.Get(PregnancyHour, pregnancy); hour < hours; hour++)
+                game.Call(NextHour, pregnancy);
+            LiveEventSteps.Require(run, game.Get(PregnancyOf, who) == null
+                || (int)game.Get(PregnancyHour, pregnancy) >= hours, "no hour of a pregnancy passes in this town");
+            Expecting(run, mother, new[] { mother });
+        }
+
+        private static void Birthday(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), who = game.Description(sim), age = game.Get(Age, who);
+            LiveEventSteps.Interact(run, AgeUp, sim, sim);
+            run.Follow(() => new[] { sim }, () => LiveEventSteps.IsDestroyed(run, sim) ? run.End("the Sim is gone")
+                : game.Get(Age, who).Equals(age) ? "is still " + age
+                : run.End("was " + age + ", is " + game.Get(Age, who)));
+        }
+
+        private static void AtWork(LiveEvent run, LiveMember choose, string what)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), career = game.Get(Occupation, sim);
+            LiveEventSteps.Require(run, game.Type(Career).IsInstanceOfType(career),
+                game.Name(sim) + " has no career or school of that kind");
+            object chosen = game.Call(choose, game.Get(EventsOf, career));
+            LiveEventSteps.Require(run, chosen != null,
+                career.GetType().Name + " has no " + what + " that is available now");
+            game.Call(RunCareerEvent, chosen, career);
+            run.Follow(() => new[] { sim }, () => run.End(career.GetType().Name + " ran " + chosen.GetType().Name));
+        }
+
+        private static List<string> Opportunities(LiveGame game, object sim)
+        {
+            return LiveGame.Items(game.Get(ActiveOpportunities, game.Get(OpportunitiesOf, sim)))
+                .ConvertAll(item => game.Get(OpportunityName, item).ToString());
+        }
+
+        // Without a name the phone rings with one of the game's choice.
+        private static void Opportunity(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run);
+            LiveEventSteps.Require(run, game.Get(OpportunitiesOf, sim) != null, game.Name(sim) + " can have none");
+            var known = Opportunities(game, sim);
+            if (run.Argument == null)
+            {
+                LiveEventSteps.Interact(run, OpportunityCall, sim, sim);
+            }
+            else
+            {
+                object name = LiveEventSteps.Choose(run, "Opportunities.OpportunityNames", null);
+                object opportunity = game.Call(OpportunityOf, null, name);
+                LiveEventSteps.Require(run, opportunity != null, "this game has no data for " + name);
+                LiveEventSteps.Require(run, (bool)game.Call(AddOpportunity, null, sim, opportunity, false),
+                    "the game did not give " + name + " to " + game.Name(sim));
+            }
+            string taken = null;
+            run.Follow(() => new[] { sim }, () =>
+            {
+                var added = Opportunities(game, sim).FindAll(item => !known.Contains(item));
+                if (added.Count == 0)
+                    return taken == null ? "the call is placed, no new opportunity yet" : run.End(taken + " is over");
+                return taken = string.Join(", ", added.ToArray());
+            });
+        }
+
+        // Any debug interaction of an object, by its name without the prefix.
+        // Some of them ask in a window of their own.
+        private static void ObjectEvent(LiveEvent run)
+        {
+            var game = run.Game;
+            object actor = LiveEventSteps.Selected(run);
+            var names = new SortedDictionary<string, bool>();
+            string answer = null;
+            foreach (object item in game.Objects(GameObject, LiveEventSteps.Id(run, LiveEventSteps.Home(run))))
+            {
+                object found = Activator.CreateInstance(game.Type("List<Interactions.InteractionDefinition>"));
+                game.Call(DebugInteractions, item, found);
+                foreach (object definition in LiveGame.Items(found))
+                {
+                    string name = LiveEventSteps.Owner(definition);
+                    name = name.StartsWith("DEBUG_", StringComparison.OrdinalIgnoreCase) ? name.Substring(6) : name;
+                    names[name] = true;
+                    if (run.Argument == null || LiveEventSteps.Plain(name) != LiveEventSteps.Plain(run.Argument))
+                        continue;
+                    if (LiveEventSteps.TryInteract(run, definition, item, actor, null, out answer) == null)
+                        continue;
+                    string text = name + " ran on " + game.Name(item);
+                    run.Follow(null, () => run.End(text));
+                    return;
+                }
+            }
+            throw run.Refuse(answer ?? "the home lot offers " + string.Join(", ", new List<string>(names.Keys).ToArray()));
+        }
+
+        // One action of the town's story, chosen by the game among all households but the player's.
+        private static void TownStory(LiveEvent run)
+        {
+            var game = run.Game;
+            object service = game.Get(StoryService);
+            LiveEventSteps.Require(run, service != null, "the town has no story service");
+            string key = LiveEventSteps.Choose(run, (IEnumerable<string>)((IDictionary)game.Get(StoryKinds, service)).Keys,
+                null);
+            object action = game.Call(NewStory, null, game.Call(NewStoryRequest, null, key));
+            LiveEventSteps.Require(run, action != null, "the town's tuning has no action " + key);
+            LiveEventSteps.Require(run, (bool)game.Call(StoryValid, action),
+                key + " found nobody in the town it fits");
+            var chosen = Chosen(game, action);
+            game.Call(RunStory, action);
+            run.Follow(() => chosen, () => run.End(action + " was carried out"));
+        }
+
+        // Every action keeps the Sims and households it chose in fields of its
+        // own class, as identifiers or as objects.
+        private static List<object> Chosen(LiveGame game, object action)
+        {
+            var found = new List<object>();
+            var fields = action.GetType().GetFields(System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            foreach (var field in fields)
+            {
+                object value = field.GetValue(action);
+                if (value is ulong && (ulong)value != 0)
+                    value = game.Call(SimOfId, null, value) ?? game.Call(HouseholdOfId, null, value);
+                if (game.Type(Description).IsInstanceOfType(value))
+                    found.Add(value);
+                else if (game.Type("CAS.Household").IsInstanceOfType(value))
+                    found.AddRange(LiveGame.Items(game.Get(Members, value)));
+            }
+            return found;
+        }
+    }
+}
