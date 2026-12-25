@@ -34,7 +34,7 @@ impl WorldSource {
     fn read(
         path: &Path,
         package: Package,
-        shared_sky: impl FnOnce() -> Result<Option<Vec<u8>>>,
+        shared_sky: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Result<Self> {
         let part = |name: Option<&std::ffi::OsStr>| name?.to_str().map(str::to_owned);
         let file_name = part(path.file_name()).context("invalid world file name")?;
@@ -122,8 +122,8 @@ mod tests {
         Ok(Package::from_bytes(writer.finish()?)?)
     }
 
-    fn no_sky() -> Result<Option<Vec<u8>>> {
-        Ok(None)
+    fn no_sky() -> Option<Vec<u8>> {
+        None
     }
 
     #[test]
@@ -160,7 +160,7 @@ mod tests {
     fn a_world_without_records_uses_its_file_name_and_the_shared_sky() -> Result<()> {
         let package = world(&[(HEADER, &[13, 0])])?;
         let source = WorldSource::read(Path::new("Sunset Valley.world"), package, || {
-            Ok(Some(b"[MiscSkyParams]\nSunsetTime=19\n".to_vec()))
+            Some(b"[MiscSkyParams]\nSunsetTime=19\n".to_vec())
         })?;
         assert_eq!(
             (source.identity.name, source.identity.world_type),
@@ -212,7 +212,7 @@ mod tests {
             {
                 continue;
             }
-            let source = WorldSource::read(path, Package::open(path)?, || Ok(sky_time::loose()))
+            let source = WorldSource::read(path, Package::open(path)?, sky_time::shared)
                 .with_context(|| path.display().to_string())?;
             assert!(source.identity.name > 0, "{}", source.file_name);
             save_objects::parse(&source.objects()?).with_context(|| path.display().to_string())?;
