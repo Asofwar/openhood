@@ -92,18 +92,18 @@ pub(crate) fn stage(
 
     let routing = SavedWorldRouting::open_without(package, package, name, &placed.objects, removed)
         .context("read the world routing")?;
-    let locations = saved_placed_locations(
+    let (locations, unplaced) = saved_placed_locations(
         package,
         &world,
         placed.global_group,
         &described.footprints,
-        |object, lot, local, level| {
-            !routing.contradicts_placement_level(lot, object, level)
-                || saved_stair_level(&routing, object, lot, local, level)
-        },
+        |saved| fits_saved_level(&routing, package, saved),
     );
 
-    let located = locations.len();
+    trace_unplaced(&world, &described.footprints, &unplaced);
+
+    // A lamp of the street has a place of its own without a lot.
+    let located = locations.values().filter(|place| place.lot != 0).count();
 
     let owners = saved_world_objects::driver_owners(&placed.objects);
     let mut payloads = Vec::new();
