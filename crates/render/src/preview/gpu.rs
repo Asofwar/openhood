@@ -28,11 +28,11 @@ pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
-    BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticleModel, ParticleModelDraw,
-    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw,
-    PlantInstances, PlantMesh, PlantPart, PlantVertex, PreparedTerrainShadow, SceneBatches,
-    SceneEffects, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
-    TerrainShadowFrame,
+    BurntFloor, BurntMaterial, BurntVertex, GhostFrame, GhostMaterial, GhostSurface, IndicatorDraw,
+    ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+    PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex,
+    PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneProbe,
+    SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
@@ -127,6 +127,7 @@ pub struct GpuMesh {
     /// The lot position, which orders characters by distance.
     place: Vec3,
     sim: Option<SimParts>,
+    ghost: Option<scene::Ghost>,
     portrait: Vec<Option<BindGroup>>,
     /// Lighting and waterline for a character already skinned into lot space.
     room_instance: Option<(InstanceTransform, Buffer)>,
@@ -349,6 +350,13 @@ impl GpuMesh {
             hair,
             two_sided,
         });
+    }
+
+    /// The parts of a Sim that the main color passes draw. Shadow maps keep
+    /// those of a ghost too.
+    fn sim_parts(&self) -> Option<&SimParts> {
+        let solid = self.ghost.as_ref().map(|ghost| &ghost.solid);
+        solid.or(self.sim.as_ref())
     }
 
     fn has_solid_part(&self, part: usize) -> bool {
@@ -1689,6 +1697,7 @@ impl PreviewRenderer {
             fade: None,
             place: Vec3::ZERO,
             sim: None,
+            ghost: None,
             room_instance: None,
             portrait: Vec::new(),
             vertex_count: mesh.vertices.len(),
