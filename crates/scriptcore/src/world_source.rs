@@ -112,7 +112,6 @@ pub(crate) fn start(path: &Path) -> Result<()> {
         staged.without_class,
         staged.unlisted
     );
-    drop(graph);
     let WorldSource {
         file_name,
         package,
