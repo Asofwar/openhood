@@ -6,11 +6,12 @@ use anyhow::{ensure, Context, Result};
 use oh_formats::{clr, s3sa, s3sa::ScriptAssembly, types};
 use oh_vfs::{GameInstall, Source, Vfs};
 
-use crate::{ManagedValue, ScriptHost};
+use crate::{rewrite_cache::RewriteCache, ManagedValue, ScriptHost};
 
 const FRAMEWORK: [&str; 3] = ["mscorlib", "System", "System.Xml"];
 const REWRITER: &str = "OpenHood.Compat.AssemblyRewriter";
 const PINVOKE_REDIRECT: &str = "OpenHood.Compat.PInvokeRedirect";
+const REWRITE_STATE: &str = "OpenHood.Compat.RewriteState";
 const REPLACEMENTS: &str = "OpenHood.Compat.MethodReplacement";
 const MARKED_METHODS: &str = "OpenHood.Compat.MarkedMethods";
 const REPLACEMENT_GATE: &str = "OpenHood.Compat.ReplacementGate";
@@ -87,6 +88,21 @@ pub struct LegacyLoadReport {
     pub replaced_methods: usize,
     /// Time spent rewriting images for method replacements, cache hits included.
     pub replacement_rewrite: Duration,
+    /// Where the rewritten images came from.
+    pub rewrite_cache: RewriteCacheUse,
+}
+
+/// How a load used the local cache of rewritten images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewriteCacheUse {
+    /// The cache is switched off or does not cover this kind of load.
+    Off,
+    /// The images of an earlier start were loaded.
+    Hit,
+    /// The images were rewritten and kept for the next start.
+    Stored,
+    /// The images were rewritten, and the next start rewrites them again.
+    NotStored,
 }
 
 /// State of one installed method replacement.
@@ -235,11 +251,20 @@ impl ScriptHost {
         method: &str,
         args: &[ManagedValue],
     ) -> Result<String> {
-        let ManagedValue::Bytes(bytes) = self.invoke_static(type_name, method, args)? else {
-            anyhow::bail!("{type_name}.{method} must return UTF-8 bytes");
-        };
-        String::from_utf8(bytes)
+        String::from_utf8(self.managed_bytes(type_name, method, args)?)
             .with_context(|| format!("{type_name}.{method} returned invalid UTF-8"))
+    }
+
+    fn managed_bytes(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        args: &[ManagedValue],
+    ) -> Result<Vec<u8>> {
+        let ManagedValue::Bytes(bytes) = self.invoke_static(type_name, method, args)? else {
+            anyhow::bail!("{type_name}.{method} must return bytes");
+        };
+        Ok(bytes)
     }
 
     fn load_legacy(
@@ -294,16 +319,6 @@ impl ScriptHost {
         );
 
         let redirect_imports = aliases.is_some();
-        if let Some(aliases) = aliases {
-            ensure!(
-                self.invoke_static(
-                    PINVOKE_REDIRECT,
-                    "Configure",
-                    &[ManagedValue::Bytes(aliases)]
-                )? == ManagedValue::Bool(true),
-                "oh-compat rejected the native alias manifest"
-            );
-        }
         // Saved task stacks continue unless OPENHOOD_RESTORE_SAVED_TASKS=0 turns them off.
         let restore_saved_tasks = redirect_imports
             && std::env::var_os("OPENHOOD_BOOT_SAVE").is_some()
@@ -331,6 +346,51 @@ impl ScriptHost {
             None => None,
         };
         let replace_methods = plan.is_some();
+        let mut rewrite_cache = RewriteCacheUse::Off;
+        let mut keep = None;
+        // Replaced methods depend on slots of the running process and have a cache of their own.
+        if let Some(aliases) = aliases.as_ref().filter(|_| !replace_methods) {
+            if let Some((cache, program)) = RewriteCache::from_env().zip(program_stamp()) {
+                let framework = self.managed_bytes(REWRITE_STATE, "Framework", &[])?;
+                let mut inputs = vec![
+                    program,
+                    framework,
+                    vec![u8::from(restore_saved_tasks)],
+                    cecil.to_vec(),
+                    compatibility.to_vec(),
+                    aliases.clone(),
+                ];
+                inputs.extend(order.iter().map(|name| images[name].bytes.clone()));
+                if let Some(output) = cache.load(&slices(&inputs)) {
+                    if let Some((assemblies, compatibility)) =
+                        self.load_rewritten(&images, &order, output)?
+                    {
+                        return Ok(LegacyLoadReport {
+                            source_images,
+                            framework_replacements: FRAMEWORK.len(),
+                            application_images: order.len(),
+                            resolved_assembly_references: assemblies,
+                            resolved_compatibility_references: compatibility,
+                            replaced_methods: 0,
+                            replacement_rewrite: Duration::ZERO,
+                            rewrite_cache: RewriteCacheUse::Hit,
+                        });
+                    }
+                }
+                rewrite_cache = RewriteCacheUse::NotStored;
+                keep = Some((cache, inputs, Vec::with_capacity(order.len())));
+            }
+        }
+        if let Some(aliases) = aliases {
+            ensure!(
+                self.invoke_static(
+                    PINVOKE_REDIRECT,
+                    "Configure",
+                    &[ManagedValue::Bytes(aliases)]
+                )? == ManagedValue::Bool(true),
+                "oh-compat rejected the native alias manifest"
+            );
+        }
         let mut replacement_rewrite = Duration::ZERO;
         let report = self.load_legacy_applications(
             images,
@@ -338,6 +398,7 @@ impl ScriptHost {
             redirect_imports,
             plan.as_ref(),
             &mut replacement_rewrite,
+            keep.as_mut().map(|(_, _, rewritten)| rewritten),
         );
         let missing_replacements =
             replace_methods.then(|| self.managed_text(REPLACEMENTS, "Clear", &[]));
@@ -367,6 +428,20 @@ impl ScriptHost {
                 "oh-compat did not release native aliases"
             );
         }
+        if let Some((cache, inputs, rewritten)) = keep {
+            let state = self.managed_bytes(REWRITE_STATE, "Export", &[])?;
+            // An unreadable mod is named at every start, so its images are rewritten at every start.
+            if !state.is_empty() {
+                let output: Vec<&[u8]> = std::iter::once(&state)
+                    .chain(&rewritten)
+                    .map(Vec::as_slice)
+                    .collect();
+                match cache.store(&slices(&inputs), &output) {
+                    Ok(()) => rewrite_cache = RewriteCacheUse::Stored,
+                    Err(error) => eprintln!("Could not keep the rewritten assemblies: {error}"),
+                }
+            }
+        }
         Ok(LegacyLoadReport {
             source_images,
             framework_replacements: FRAMEWORK.len(),
@@ -375,7 +450,53 @@ impl ScriptHost {
             resolved_compatibility_references,
             replaced_methods,
             replacement_rewrite,
+            rewrite_cache,
         })
+    }
+
+    /// Loads the output of an earlier rewrite: its state and the images in load order.
+    /// Gives nothing, with no image loaded, when oh-compat does not take the state.
+    fn load_rewritten(
+        &mut self,
+        originals: &BTreeMap<String, Image>,
+        order: &[String],
+        output: Vec<Vec<u8>>,
+    ) -> Result<Option<(usize, usize)>> {
+        let mut output = output.into_iter();
+        let Some(state) = output.next().filter(|_| output.len() == order.len()) else {
+            return Ok(None);
+        };
+        // Saved task stacks are located in the original bodies.
+        for image in originals.values() {
+            ensure!(
+                self.invoke_static(
+                    REWRITE_STATE,
+                    "RegisterOriginal",
+                    &[ManagedValue::Bytes(image.bytes.clone())]
+                )? == ManagedValue::Bool(true),
+                "oh-compat rejected an original image"
+            );
+        }
+        if self.invoke_static(REWRITE_STATE, "Import", &[ManagedValue::Bytes(state)])?
+            != ManagedValue::Bool(true)
+        {
+            return Ok(None);
+        }
+        let mut compatibility_count = 0;
+        for (name, bytes) in order.iter().zip(output) {
+            self.load_assembly_from_memory(&bytes)
+                .with_context(|| format!("load rewritten {name}"))?;
+            compatibility_count += self.compatibility_count("VerifyRewrite", bytes)?;
+        }
+        Ok(Some((self.count_dependencies(order)?, compatibility_count)))
+    }
+
+    fn count_dependencies(&mut self, order: &[String]) -> Result<usize> {
+        let mut count = 0;
+        for name in order {
+            count += self.compatibility_count("VerifyDependencies", name.as_bytes().to_vec())?;
+        }
+        Ok(count)
     }
 
     /// Configures oh-compat and returns the assemblies that declare configured targets and
@@ -415,6 +536,7 @@ impl ScriptHost {
         redirect_imports: bool,
         replacements: Option<&ReplacementPlan>,
         replacement_rewrite: &mut Duration,
+        mut rewritten: Option<&mut Vec<Vec<u8>>>,
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
@@ -462,6 +584,9 @@ impl ScriptHost {
             }
             self.load_assembly_from_memory(&bytes)
                 .with_context(|| format!("load legacy {name}"))?;
+            if let Some(rewritten) = &mut rewritten {
+                rewritten.push(bytes.clone());
+            }
             if rewrite_compatibility {
                 compatibility_count += self.compatibility_count("VerifyRewrite", bytes)?;
             }
@@ -476,12 +601,7 @@ impl ScriptHost {
                 "oh-compat rejected the marked method index"
             );
         }
-        let mut dependency_count = 0;
-        for name in order {
-            dependency_count +=
-                self.compatibility_count("VerifyDependencies", name.as_bytes().to_vec())?;
-        }
-        Ok((dependency_count, compatibility_count))
+        Ok((self.count_dependencies(order)?, compatibility_count))
     }
 
     fn rewrite_image(&mut self, rewriter: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
@@ -499,6 +619,22 @@ impl ScriptHost {
         };
         usize::try_from(count).with_context(|| format!("negative oh-compat count from {method}"))
     }
+}
+
+fn slices(blocks: &[Vec<u8>]) -> Vec<&[u8]> {
+    blocks.iter().map(Vec::as_slice).collect()
+}
+
+/// Size and time of the running program. The order of the rewriting steps is compiled into it,
+/// so another build must not take the images of this one.
+fn program_stamp() -> Option<Vec<u8>> {
+    let data = std::env::current_exe().ok()?.metadata().ok()?;
+    let modified = data
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("{} {}", data.len(), modified.as_nanos()).into_bytes())
 }
 
 /// Whether the compatibility rewriter must see an application image.

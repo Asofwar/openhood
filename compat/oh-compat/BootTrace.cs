@@ -327,6 +327,15 @@ namespace OpenHood.Compat
             SavedProfileWorkload.RequestSave(Assembly.Load("SimIFace"), minutes, Stage);
         }
 
+        /// <summary>
+        /// Starts events of the game by name, each through the game's own entry point:
+        /// name[:argument][@minute] in UTF-8, separated by commas.
+        /// </summary>
+        public static void RequestLiveEvents(byte[] requests)
+        {
+            SavedProfileWorkload.RequestEvents(System.Text.Encoding.UTF8.GetString(requests), Stage);
+        }
+
         /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
         public static long AdvanceSavedFrame(int speed)
         {

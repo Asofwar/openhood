@@ -4,6 +4,7 @@
 mod built;
 mod classify;
 mod edit;
+mod flood;
 mod overlap;
 mod shape;
 #[cfg(test)]
@@ -257,7 +258,7 @@ impl LotGeometry {
     ) -> Result<Option<BTreeSet<u32>>, Unsupported> {
         let point = start.point;
         quadtree::flood(
-            self,
+            &flood::FloodCells::new(self, cache),
             cache,
             &[CellStart {
                 point,
