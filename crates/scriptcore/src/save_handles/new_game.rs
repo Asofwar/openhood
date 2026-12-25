@@ -263,7 +263,8 @@ pub(crate) fn stage(
     })
 }
 
-fn scripts_to_create(placed: &new_world::NewWorldObjects) -> Vec<NewScript> {
+/// The scripts that the game creates, each with its place among the restored.
+pub(crate) fn scripts_to_create(placed: &new_world::NewWorldObjects) -> Vec<NewScript> {
     let (mut counted, mut bindings_before) = (0, 0);
     placed
         .scripts

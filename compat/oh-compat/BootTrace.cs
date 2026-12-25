@@ -62,9 +62,9 @@ namespace OpenHood.Compat
             internal int QueriesWaitingForCreatedProxy;
             internal int QueriesWaitingForPlacement;
             internal string FirstSavedPostLoadQuery;
-            // Objects of a new game whose script did not start, by class.
             // A new game has no stacks to continue, and its clock stands until the world is entered.
             internal bool NewGame;
+            // Objects of a new game whose script did not start, by class.
             internal readonly SortedDictionary<string, int> FailedScripts = new SortedDictionary<string, int>(StringComparer.Ordinal);
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)

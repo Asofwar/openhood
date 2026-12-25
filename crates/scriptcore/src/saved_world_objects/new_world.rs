@@ -455,6 +455,28 @@ mod tests {
         Ok(())
     }
 
+    /// The game starts both kinds in one list, in the order of the file.
+    #[test]
+    fn a_script_to_create_counts_the_restored_scripts_before_it() -> Result<()> {
+        use crate::save_handles::new_game::scripts_to_create;
+        let mut placed = read_world(
+            container(OBJECT, "Fixture.New", NO_RECORD, NO_RECORD, 0)?,
+            container(OBJECT + 1, CLASS, 5, 0, 0)?,
+        )?;
+        let rows = |placed: &NewWorldObjects| -> Vec<_> {
+            let rows = scripts_to_create(placed).into_iter();
+            rows.map(|new| (new.guid, new.class, new.bindings_before))
+                .collect()
+        };
+        assert_eq!(rows(&placed), [(OBJECT, "Fixture.New".into(), 0)]);
+        placed.objects.swap(0, 1);
+        placed.scripts[0].object = 1;
+        assert_eq!(rows(&placed), [(OBJECT, "Fixture.New".into(), 1)]);
+        placed.scripts[0].class = None;
+        assert_eq!(rows(&placed), []);
+        Ok(())
+    }
+
     #[test]
     fn a_script_without_class_and_record_creates_nothing() -> Result<()> {
         let placed = read_world(
