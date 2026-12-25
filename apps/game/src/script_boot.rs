@@ -537,6 +537,8 @@ fn configured_path(name: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod live_save;
+#[cfg(test)]
+mod new_game;
 
 #[cfg(test)]
 mod tests {

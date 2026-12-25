@@ -63,6 +63,8 @@ namespace OpenHood.Compat
             internal int QueriesWaitingForPlacement;
             internal string FirstSavedPostLoadQuery;
             // Objects of a new game whose script did not start, by class.
+            // A new game has no stacks to continue, and its clock stands until the world is entered.
+            internal bool NewGame;
             internal readonly SortedDictionary<string, int> FailedScripts = new SortedDictionary<string, int>(StringComparer.Ordinal);
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)
@@ -1194,7 +1196,8 @@ namespace OpenHood.Compat
             var target = proxyType.GetProperty("Target");
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
-            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household };
+            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household,
+                NewGame = newScripts != null };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;
@@ -1538,7 +1541,8 @@ namespace OpenHood.Compat
                 int type = Convert.ToInt32(executeType.GetValue(proxy, null));
                 if (type >= 2 && type <= 4)
                 {
-                    if (!scope.Proxies.ContainsKey(id))
+                    // The scripts of Sims wait for the first step of the clock.
+                    if (scope.NewGame || !scope.Proxies.ContainsKey(id))
                     {
                         StartCreatedWorker(scope, id, proxy, type);
                         ++parked;
