@@ -82,6 +82,7 @@ fn a_leaf_card_faces_the_camera_and_dissolves_by_its_threshold() -> Result<()> {
             mesh: &mesh,
             parts: &parts,
             opacity,
+            out_of_view: false,
         }];
         let effects = SceneEffects {
             plants: Some(PlantInstances {

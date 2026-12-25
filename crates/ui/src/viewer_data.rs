@@ -649,6 +649,80 @@ mod tests {
         assert!(part_textures(Some(rcol::FLAT_MIRROR_SHADER), &bindings, &[key(3)]).is_empty());
     }
 
+    /// An object without a picture has no model in the game, is a character or
+    /// a plant that only a lot draws, or its materials name no color map.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
+    fn catalog_objects_without_a_texture_have_none_in_the_game() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(&PathBuf::from(root))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        let items = catalog_items(&vfs, &catalog)?;
+        let exists = |key: &Tgi| vfs.find(key).is_some();
+        let reason = |key: Tgi| -> Result<Option<&'static str>> {
+            let lods = match load_geometry(&vfs, &catalog, key) {
+                Ok((_, _, lods)) => lods,
+                Err(error) => {
+                    let (_, object) = catalog.describe(key)?;
+                    let link = object.model_link;
+                    let models = link.map_or_else(Vec::new, |link| catalog.model_keys(link));
+                    if !models.iter().any(exists) {
+                        return Ok(Some("no model"));
+                    }
+                    ensure!(
+                        load_placed_geometry(&vfs, &catalog, key).is_ok(),
+                        "{key}: {error:#}"
+                    );
+                    return Ok(Some("grown plant"));
+                }
+            };
+            if lods[0].colors.iter().flatten().any(exists) {
+                return Ok(None);
+            }
+            let mut named = BTreeSet::new();
+            let mut black = true;
+            visit_model_lods(&vfs, lods[0].source, |lod| {
+                if lod.key == lods[0].key {
+                    let bindings = lod.mesh.parts.iter().flat_map(|part| &part.textures);
+                    let maps = bindings.filter(|map| map.parameter == rcol::DIFFUSE_MAP);
+                    named.extend(maps.map(|map| map.texture));
+                    black &= lod.mesh.black_parts.len() == lod.mesh.parts.len();
+                }
+            })?;
+            ensure!(named.is_empty(), "{key} lacks its textures {named:?}");
+            Ok(Some(if black { "black" } else { "plain color" }))
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || -> Result<BTreeMap<&str, usize>> {
+            let mut counts = BTreeMap::new();
+            while let Some(item) =
+                items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                if let Some(reason) = reason(item.key)? {
+                    println!("{} {}: {reason}", item.key, item.name);
+                    *counts.entry(reason).or_default() += 1;
+                }
+            }
+            Ok(counts)
+        };
+        let mut counts = BTreeMap::new();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(work)).collect();
+            for worker in workers {
+                for (reason, count) in worker.join().expect("a worker panicked")? {
+                    *counts.entry(reason).or_insert(0) += count;
+                }
+            }
+            anyhow::Ok(())
+        })?;
+        println!("{} objects, without a texture {counts:?}", items.len());
+        // The ball that marks rooms, lots and islands.
+        assert!(counts.get("black").is_some_and(|&count| count >= 10));
+        assert!(counts.values().sum::<usize>() * 100 < items.len());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with ParticleJet models"]
     fn installed_particle_jet_defaults_and_texture_bindings() -> Result<()> {

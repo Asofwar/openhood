@@ -27,6 +27,7 @@ pub use particles::{
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
 };
 mod plants;
+pub(super) use plants::PlantPass;
 pub use plants::{PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex};
 mod probe;
 mod probe_mips;
@@ -596,7 +597,7 @@ impl SceneRenderer {
                     BatchPass::Material(&self.resources.depth, None, None),
                 );
                 if let Some(plants) = plants {
-                    plants.draw(&mut pass, &self.resources.plants.shadow, true);
+                    plants.draw(&mut pass, &self.resources.plants.shadow, PlantPass::Shadow);
                 }
             }
         }
@@ -701,7 +702,7 @@ impl SceneRenderer {
                 ),
             );
             if let Some(plants) = plants {
-                plants.draw(&mut pass, &self.resources.plants.color, false);
+                plants.draw(&mut pass, &self.resources.plants.color, PlantPass::Color);
             }
             if let Some(particles) = effects.particles {
                 particles.draw_models(&mut pass, &self.resources.particle_models);

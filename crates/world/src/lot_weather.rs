@@ -41,6 +41,33 @@ impl Default for Lighting {
     }
 }
 
+/// Distance fog of the sky that hangs over the world, and of what falls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Haze {
+    /// Start, end and curve in metres. All zero while the sky is unknown.
+    pub distances: [f32; 3],
+    /// Horizon color away from the sun and towards it. May exceed one.
+    pub horizon: [[f32; 3]; 2],
+    /// How strongly rain, snow or hail dims the distance.
+    pub falling: f32,
+}
+
+impl Haze {
+    /// Whether the sky of this world is known.
+    pub fn known(&self) -> bool {
+        self.distances[1] > self.distances[0]
+    }
+
+    /// The horizon color a camera sees that looks along `forward`.
+    pub fn color(&self, forward: [f32; 3], toward_sun: [f32; 3]) -> [f32; 3] {
+        let facing: f32 = forward.iter().zip(toward_sun).map(|(a, b)| a * b).sum();
+        let t = ((facing + 1.) * 0.5).clamp(0., 1.);
+        let [dark, light] = self.horizon;
+        std::array::from_fn(|i| dark[i] + (light[i] - dark[i]) * t)
+    }
+}
+
 /// Fixed-size data for a live lot. Indoor and outdoor visibility are
 /// independent. The renderer also receives the normal active/focus gates.
 #[repr(C)]
@@ -61,6 +88,7 @@ pub struct Environment {
     pub leaf_loss: f32,
     pub foliage_color: f32,
     pub precipitation: Precipitation,
+    pub haze: Haze,
 }
 
 impl Default for Environment {
@@ -81,6 +109,7 @@ impl Default for Environment {
             leaf_loss: 0.,
             foliage_color: 0.,
             precipitation: Precipitation::default(),
+            haze: Haze::default(),
         }
     }
 }
@@ -195,6 +224,18 @@ pub struct Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_horizon_is_lighter_towards_the_sun() {
+        let haze = Haze {
+            horizon: [[0., 1., 0.5], [1., 0., 0.5]],
+            ..Default::default()
+        };
+        let sun = [0., 0.6, 0.8];
+        assert_eq!(haze.color(sun, sun), [1., 0., 0.5]);
+        assert_eq!(haze.color(sun.map(|axis| -axis), sun), [0., 1., 0.5]);
+        assert_eq!(haze.color([1., 0., 0.], sun), [0.5; 3]);
+    }
 
     #[test]
     fn area_fog_respects_time_fades_and_the_outer_radius() {

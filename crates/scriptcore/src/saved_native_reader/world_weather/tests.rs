@@ -163,6 +163,26 @@ fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
         (falling.kind, falling.strength, falling.ground),
         (5, 0.25, f32::MIN)
     );
+    // No world has told its sky yet, or the last one is still there.
+    crate::clouds::read_haze(&crate::clouds::state_files(0, ""), |_| None, |_| None);
+    assert!(!snapshot(id)?.environment.haze.known());
+    let ini = |name: &str| {
+        let far = if name.contains("Clear") { 4500 } else { 1000 };
+        let mut text = format!("[FogDistance1]\nstart=0\nend={far}\ntimeOfDay=12\n");
+        for side in ["Dark", "Light"] {
+            text += &format!("[Horizon{side}1]\nred=0\ngreen=0\nblue=255\ntimeOfDay=12\n");
+        }
+        Some(text.into_bytes())
+    };
+    crate::clouds::read_haze(&crate::clouds::state_files(0, ""), |_| None, ini);
+    crate::clouds::start([1., 0., 0., 0., 0.], 8.);
+    values[index::PRECIPITATION_FOG] = 0.4;
+    assert!(weather::with(|settings| settings.set(&values)));
+    let rainy = snapshot(id)?.environment.haze;
+    assert_eq!((rainy.distances[1], rainy.falling), (4500., 0.4));
+    values[index::FOG] = 1.;
+    assert!(weather::with(|settings| settings.set(&values)));
+    assert_eq!(snapshot(id)?.environment.haze.distances[1], 1000.);
     weather::reset(0);
     assert!(!snapshot(id)?.environment.precipitation.falls());
     Ok(())

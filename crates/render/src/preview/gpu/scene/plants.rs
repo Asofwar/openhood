@@ -102,6 +102,16 @@ pub struct PlantDraw<'a> {
     pub parts: &'a [PlantPart],
     /// One for a solid plant. At zero it only casts a shadow.
     pub opacity: f32,
+    /// Not in the view, not even with its shadow. It only keeps the rain out.
+    pub out_of_view: bool,
+}
+
+/// What a pass draws the plants for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::preview::gpu) enum PlantPass {
+    Color,
+    Shadow,
+    RainCover,
 }
 
 /// All grown plants of a frame.
@@ -133,16 +143,21 @@ impl<'a> PlantInstances<'a> {
         self.buffer.write(queue, self.transforms, &[])
     }
 
-    /// Draws the solid plants, into a shadow map also the others.
+    /// Draws the solid plants, into a shadow map also the faded ones, and into
+    /// the cover of the rain all.
     pub(in crate::preview::gpu) fn draw(
         &self,
         pass: &mut RenderPass<'_>,
         pipeline: &RenderPipeline,
-        shadow: bool,
+        target: PlantPass,
     ) {
         self.bind(pass, pipeline);
         for draw in self.draws {
-            if shadow || draw.opacity >= 1. {
+            if match target {
+                PlantPass::Color => !draw.out_of_view && draw.opacity >= 1.,
+                PlantPass::Shadow => !draw.out_of_view,
+                PlantPass::RainCover => true,
+            } {
                 encode(pass, draw);
             }
         }
@@ -153,7 +168,8 @@ impl<'a> PlantInstances<'a> {
         self.draws.iter().filter_map(|draw| {
             let part = draw.parts.first()?;
             let instance = self.transforms.get(part.instances.start as usize)?;
-            (draw.opacity > 0. && draw.opacity < 1.).then(|| (instance.position(), draw))
+            (!draw.out_of_view && draw.opacity > 0. && draw.opacity < 1.)
+                .then(|| (instance.position(), draw))
         })
     }
 
