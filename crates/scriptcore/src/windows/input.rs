@@ -50,6 +50,9 @@ pub(super) struct Input {
     trigger_capture: Option<u32>,
     scroll_press: Option<scroll::Press>,
     popup: Option<Box<combo_box::Popup>>,
+    pub(super) edits: BTreeMap<u32, text_edit::History>,
+    /// When the keyboard reached its window, which starts a caret's blinking.
+    pub(super) caret_since: Option<std::time::Instant>,
 }
 
 enum Packet {
@@ -58,10 +61,20 @@ enum Packet {
         code: i32,
         modifiers: i32,
         pressed: bool,
+        repeat: bool,
+    },
+    Text {
+        text: String,
+        paste: bool,
     },
 }
 
 impl Input {
+    #[cfg(test)]
+    pub(super) fn focus_fixture(&mut self, handle: u32) {
+        self.slots[0].focus = Some(handle);
+    }
+
     pub(super) fn focused(&self, context: usize) -> Option<u32> {
         self.slots.get(context)?.focus
     }
@@ -76,6 +89,7 @@ impl Input {
 
     pub(super) fn forget(&mut self, handle: u32) {
         self.cancel_scroll(handle);
+        self.edits.remove(&handle);
         if self.trigger_capture == Some(handle) {
             self.trigger_capture = None;
         }

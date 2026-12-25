@@ -69,6 +69,7 @@ use grid::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
+use crate::ui_frame::TEXT_EDIT_CLASS;
 use anyhow::{bail, ensure, Context, Result};
 use oh_dbpf::Tgi;
 use quick_xml::{
@@ -119,7 +120,6 @@ const BUTTON_CLASS: u32 = 0xeeef_e2c3;
 const ICON_BUTTON_CLASS: u32 = 0x0625_69a8;
 const SCENE_MANAGER_CLASS: u32 = 0x0396_1f13;
 const TEXT_CLASS: u32 = 0x6f15_f51b;
-const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
 const GRID_CLASS: u32 = 0x6f1f_1aa6;
 const SCROLLBAR_CLASS: u32 = 0x8ef3_7d6d;
 /// The `Dialog` class in layouts.

@@ -172,7 +172,32 @@ impl UiMouseV1 {
 pub type QueueUiMouseV1 = extern "C" fn(UiMouseV1) -> i32;
 pub const QUEUE_UI_MOUSE_SYMBOL_V1: &[u8] = b"oh_queue_ui_mouse_v1\0";
 
-/// Windows virtual key, modifier mask, pressed (0 or 1). Key zero on release
+/// What a text field shows besides its text, in characters of that text.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiEditV1 {
+    /// The first selected character and the one after the last.
+    pub selection: [u32; 2],
+    /// The character behind the caret. `u32::MAX` draws no caret.
+    pub caret: u32,
+    pub caret_color: u32,
+    pub selected_text_color: u32,
+    pub selection_color: u32,
+}
+/// Returns one after a write for a text field, zero for another window. The
+/// frame sink may call it for the window it receives.
+pub type GetUiEditV1 = unsafe extern "C" fn(u32, *mut UiEditV1) -> i32;
+pub const UI_EDIT_SYMBOL_V1: &[u8] = b"oh_ui_edit_v1\0";
+pub const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
+
+/// Typed characters, or with a last argument of one the pasted clipboard, in
+/// UTF-8. Returns 0 on invalid text, 1 on admission, 2 when a text field takes
+/// it.
+pub type QueueUiTextV1 = unsafe extern "C" fn(*const u8, usize, u8) -> i32;
+pub const QUEUE_UI_TEXT_SYMBOL_V1: &[u8] = b"oh_queue_ui_text_v1\0";
+
+/// Windows virtual key, modifier mask, state: 0 released, 1 pressed, 2 repeated
+/// while held, which only a text field hears. Key zero on release
 /// cancels held keyboard triggers after a focus loss. Returns 0 on invalid
 /// input, 1 on admission, 2 when the live UI owns the key press.
 pub type QueueUiKeyV1 = extern "C" fn(i32, i32, u8) -> i32;

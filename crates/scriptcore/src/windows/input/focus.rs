@@ -107,6 +107,16 @@ impl Router<'_> {
             if self.handled(notification) {
                 return;
             }
+            if context == 0 && notification.window == window {
+                if gained {
+                    lock(self.windows).input.caret_since = Some(std::time::Instant::now());
+                } else {
+                    let accept = text_edit::typing::accepted(&lock(self.windows), window);
+                    if let Some(event) = accept {
+                        self.script(event);
+                    }
+                }
+            }
             let parent = lock(self.windows)
                 .windows
                 .get(&notification.window)
