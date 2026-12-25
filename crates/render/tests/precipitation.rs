@@ -217,7 +217,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
     let atlas = preview.upload_image(&device, &queue, &leaf);
     let mesh = PlantMesh::new(&device, &corners, &[0, 1, 2, 0, 2, 3], [None, Some(atlas)])?;
     let buffer = InstanceBuffer::new_with_billboards(&device, 1)?;
-    let below_plant = |height, threshold, opacity| {
+    let below = |height, threshold, opacity, out_of_view| {
         let unit = [0., 0., 1., 1.];
         let transforms = [Instance::new([0., height, 0.], 1., 0.)
             .with_billboard_frames(unit, unit, 0., threshold)];
@@ -230,6 +230,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
             mesh: &mesh,
             parts: &parts,
             opacity,
+            out_of_view,
         }];
         let plants = PlantInstances {
             buffer: &buffer,
@@ -238,7 +239,10 @@ fn rain_falls_in_the_open_and_not_below_a_roof_or_a_plant() -> Result<()> {
         };
         shot(0.25, 1., &here, &[], &[], Some(plants))
     };
+    let below_plant = |height, threshold, opacity| below(height, threshold, opacity, false);
     assert_eq!(below_plant(5., 0.33, 1.)?, dry);
+    // One that the camera does not see does so too.
+    assert_eq!(below(5., 0.33, 1., true)?, dry);
     // One that faded near the camera still keeps the rain out.
     assert_eq!(below_plant(5., 0.33, 0.)?, dry);
     assert_eq!(below_plant(-5., 0.33, 1.)?, wet);

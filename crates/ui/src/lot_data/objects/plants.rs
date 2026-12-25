@@ -83,6 +83,8 @@ pub(super) struct PlantInstance {
     pub portions: Vec<Portion>,
     /// Below one near the camera. At zero the plant only casts a shadow.
     pub opacity: f32,
+    /// It only keeps the rain out.
+    pub out_of_view: bool,
 }
 
 /// A kind of plant that is near enough but not on the GPU yet.
@@ -113,6 +115,11 @@ impl PlantFrame {
             images: None,
         });
         wanted.distance = wanted.distance.min(distance);
+    }
+
+    /// Whether the last plant of the frame is this placement.
+    pub(super) fn shows(&self, placement_index: usize) -> bool {
+        (self.instances.last()).is_some_and(|plant| plant.placement_index == placement_index)
     }
 
     /// Whether a later frame will show more plants without any input.
@@ -238,7 +245,7 @@ pub(super) struct PlantCache {
     refused: BTreeSet<Tgi>,
     buffer: Option<(InstanceBuffer, usize)>,
     transforms: Vec<Instance>,
-    draws: Vec<(Tgi, Vec<PlantPart>, f32)>,
+    draws: Vec<(Tgi, Vec<PlantPart>, f32, bool)>,
 }
 
 impl PlantCache {
@@ -375,7 +382,7 @@ impl PlantCache {
                 let Portion { indices, bark, .. } = portion;
                 ((indices.start, indices.end, *bark), transform)
             });
-            if plant.opacity >= 1. {
+            if plant.opacity >= 1. && !plant.out_of_view {
                 let parts = solid.entry(plant.kind).or_default();
                 for (part, transform) in instances {
                     parts.entry(part).or_default().push(transform);
@@ -384,7 +391,7 @@ impl PlantCache {
                 let parts = instances
                     .map(|(part, transform)| push(&mut self.transforms, part, [transform]))
                     .collect();
-                self.draws.push((plant.kind, parts, plant.opacity));
+                (self.draws).push((plant.kind, parts, plant.opacity, plant.out_of_view));
             }
         }
         for (kind, parts) in solid {
@@ -392,7 +399,7 @@ impl PlantCache {
                 .into_iter()
                 .map(|(part, instances)| push(&mut self.transforms, part, instances))
                 .collect();
-            self.draws.push((kind, parts, 1.));
+            self.draws.push((kind, parts, 1., false));
         }
     }
 
@@ -415,10 +422,11 @@ impl PlantCache {
     pub(super) fn draws(&self) -> Vec<PlantDraw<'_>> {
         self.draws
             .iter()
-            .map(|(kind, parts, opacity)| PlantDraw {
+            .map(|(kind, parts, opacity, out_of_view)| PlantDraw {
                 mesh: &self.held.kinds[kind].mesh,
                 parts,
                 opacity: *opacity,
+                out_of_view: *out_of_view,
             })
             .collect()
     }
@@ -522,6 +530,7 @@ mod tests {
             transform: Instance::new([0.; 3], 1., 0.),
             portions: Vec::new(),
             opacity: 1.,
+            out_of_view: false,
         };
         let frame = PlantFrame {
             instances: vec![plant(1, 7), plant(2, 8)],

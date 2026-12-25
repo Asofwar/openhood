@@ -3221,6 +3221,13 @@ impl OpenLot {
         let shadow_frustum =
             world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
         self.objects.hide_unbound(cas);
+        // The view of a basement leaves out everything outdoors.
+        let precipitation = if self.weather.exterior() {
+            self.weather.state.environment.precipitation
+        } else {
+            Default::default()
+        };
+        self.objects.set_rain(live && precipitation.falls());
         let (casters, mut frame) = if options.view == BuildingView::SavedExterior {
             (
                 shadow_frustum
@@ -3278,12 +3285,6 @@ impl OpenLot {
         indicators.retain(|draw| draw.visible(camera));
         let ground_visible =
             selected.is_none_or(|levels| ground_level.is_some_and(|level| levels.contains(&level)));
-        // The view of a basement leaves out everything outdoors.
-        let precipitation = if self.weather.exterior() {
-            self.weather.state.environment.precipitation
-        } else {
-            Default::default()
-        };
         let mut burnt = if cas {
             Vec::new()
         } else {

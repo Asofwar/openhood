@@ -244,7 +244,7 @@ impl Precipitation {
         pass.set_vertex_buffer(0, self.sheets.slice(..));
         pass.draw(0..3 * rain.sheets.len() as u32, 0..1);
         if let Some((plants, pipeline)) = plants {
-            plants.draw(&mut pass, pipeline, true);
+            plants.draw(&mut pass, pipeline, super::scene::PlantPass::RainCover);
         }
     }
 

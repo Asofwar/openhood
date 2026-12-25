@@ -262,6 +262,16 @@ fn rain_falls_round_a_saved_house_and_not_in_it() -> Result<()> {
         let rain = stage.picture()?;
         save(&format!("{name}-rain"), &rain)?;
         assert_eq!(changed(&dry, &rain) > 0, wet, "{name}");
+        // The leaves themselves keep it dry, though the view does not hold them.
+        let disc = |corner: &[f32; 3]| {
+            corner[1] > tree.y + 3.
+                && Vec3::from_array(*corner).with_y(tree.y).distance(tree) < width
+        };
+        let sheets = stage.lot.rain.sheets();
+        assert!(
+            !sheets.iter().flatten().any(disc),
+            "{name}: a disc for a crown"
+        );
     }
     // From the hall below the roof, and from there into the yard. Crowns reach
     // over this part of it, so the trees have to go.

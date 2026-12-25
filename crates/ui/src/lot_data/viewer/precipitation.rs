@@ -165,6 +165,11 @@ impl Rain {
     }
 
     #[cfg(test)]
+    pub(super) fn sheets(&self) -> &[[[f32; 3]; 3]] {
+        self.0.as_ref().map_or(&[], |falling| &falling.sheets)
+    }
+
+    #[cfg(test)]
     pub(super) fn waits(&self) -> bool {
         (self.0.as_ref()).is_some_and(|falling| matches!(falling.model, Model::Pending(..)))
     }
