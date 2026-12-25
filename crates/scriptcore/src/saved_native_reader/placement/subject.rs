@@ -405,7 +405,7 @@ impl PlacementSubject {
         let ignore =
             |id| id == self.owner || self.contents.contains(&id) || test.ignored.contains(&id);
         if let Some(own) = &self.own {
-            return own.refusal(world.reader(), world, lot, test, holder, level, ignore);
+            return own.refusal(world, lot, test, holder, level, ignore);
         }
         if !self.sim_outline {
             let platform = self.off_platforms && {
