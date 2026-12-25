@@ -99,6 +99,16 @@ fn placed_areas(object: u64, areas: Vec<Area>) {
     reader.components.get_mut(&object).unwrap().script_class = None;
 }
 
+/// Turns a placed object on its lot, as its Footprint component keeps it.
+fn turn_areas(object: u64, angle: f32) {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&object) else {
+        panic!("no loaded footprint");
+    };
+    state.angle = Some(angle);
+}
+
 #[test]
 fn every_option_of_the_scripts_answers_on_a_free_spot() {
     with_lot(|_| {
@@ -596,6 +606,336 @@ fn on_ground_of(catalog: Tgi, surface: u32, half: f32) -> u64 {
     object
 }
 
+/// A pond half a metre deep over the whole lot, whose ground lies at 5.0.
+fn pond() -> Scene<'static> {
+    let depths = [1, 7, 5].map(u32::to_le_bytes).concat();
+    let depths = [depths, 0.5_f32.to_le_bytes().repeat(35)].concat();
+    Scene {
+        replaced: vec![(floors::terrain_grid_key(LOT), depths)],
+        ..Scene::default()
+    }
+}
+
+fn set_sea(level: f32) {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.routing.as_mut().unwrap().sea_level = Some(level);
+}
+
+/// Skaters spin on a pond, swimmers and divers play in the sea, a float
+/// drifts in a pool and a jetpack flies over all of them. An area that names
+/// several kinds of ground takes a mix of them. The script asks for the
+/// skaters with an error list.
+#[test]
+fn water_takes_only_the_areas_that_name_it() {
+    const WATER: [f32; 3] = [4.5, 5., 1.5];
+    let dry = Scene::default;
+    let pool = Scene {
+        basement: true,
+        physics: true,
+        ..dry()
+    };
+    // A pool and the sea are open to what flies, a pond is not.
+    for (scene, sea, spot, taken) in [
+        (dry(), None, FREE_SPOT, 0x1),
+        (pond(), None, FREE_SPOT, 0x8),
+        (dry(), Some(5.5), FREE_SPOT, 0x4000 | 0x40),
+        (dry(), Some(5.75), FREE_SPOT, 0x4000 | 0x8000 | 0x40),
+        (pool, None, WATER, 0x4 | 0x40),
+    ] {
+        with_lot_scene(FRAME, false, &scene, |_| {
+            if let Some(sea) = sea {
+                set_sea(sea);
+            }
+            for surface in [
+                0x4, 0x8, 0xc, 0x40, 0x41, 0x43, 0x4000, 0x8000, 0x4001, 0x4003, 0xc009,
+            ] {
+                let answer = if surface & taken != 0 { YES } else { NO };
+                let object = on_ground(surface, 0.4);
+                let place = format!("{surface:#x} {taken:#x}");
+                assert_eq!(pose_answer(object, 0, spot), answer, "{place}");
+            }
+            for (surface, code) in [
+                (0x1, 0x2c),
+                (0x2, 0x2e),
+                (0x3, 0x30),
+                (0x4, 0x34),
+                (0x8, 0x37),
+                (0xc, 0x3d),
+                (0x4000, 0x39),
+            ] {
+                if surface & taken == 0 {
+                    let answer = coded_answer(on_ground(surface, 0.4), spot, 0.);
+                    assert_eq!(answer, (0, Some(vec![code])), "{surface:#x} {taken:#x}");
+                }
+            }
+        });
+    }
+}
+
+/// A float stays wholly within its pool. An object for water does too, while
+/// a jetpack may hang over the rim.
+#[test]
+fn a_float_does_not_drift_over_the_rim_of_its_pool() {
+    let scene = Scene {
+        basement: true,
+        physics: true,
+        replaced: vec![(
+            JIG_MODEL,
+            catalog_definition(0x1a, &[0x8_0000, 0, 0, 0x1c, 0, 0]),
+        )],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        for (x, inside) in [(4.5, YES), (4.2, NO)] {
+            let spot = [x, 5., 1.5];
+            assert_eq!(pose_answer(on_ground(0x4, 0.4), 0, spot), inside, "{x}");
+            let floats = on_ground_of(JIG_MODEL, 0, 0.4);
+            assert_eq!(pose_answer(floats, 0, spot), inside, "{x}");
+            assert_eq!(pose_answer(on_ground(0x41, 0.4), 0, spot), YES, "{x}");
+        }
+    });
+}
+
+/// Divers meet on the bottom of a diving lot. The storey above its ground is
+/// in the sea as well.
+#[test]
+fn a_diving_lot_is_in_the_sea_on_two_levels() {
+    const ABOVE: [f32; 3] = [0.5, 8., 2.5];
+    for (class, levels) in [(1_u32, [YES, YES]), (0, [YES, NO])] {
+        let mut replaced = upper_storey();
+        let (_, description) = replaced.last_mut().unwrap();
+        description[98..102].copy_from_slice(&class.to_le_bytes());
+        description[102..106].copy_from_slice(&0x50_u32.to_le_bytes());
+        // Nothing is painted, so that no level has a floor.
+        for (key, data) in &mut replaced {
+            if *key == floors::floor_pattern_key(LOT) {
+                data[16..].fill(0);
+            }
+        }
+        let scene = Scene {
+            replaced,
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            set_sea(20.);
+            let divers = on_ground(0x4003, 0.4);
+            for (spot, answer) in [FREE_SPOT, ABOVE].into_iter().zip(levels) {
+                assert_eq!(pose_answer(divers, 0, spot), answer, "{class} {spot:?}");
+            }
+            assert_eq!(pose_answer(on_ground(0x3, 0.4), 0, FREE_SPOT), NO);
+        });
+    }
+}
+
+/// A jig with one enabled area that does not count what `exempts` names.
+fn exempting(catalog: Tgi, exempts: u32) -> u64 {
+    let object = jig(catalog);
+    let mut own = area(7, 0.4, 3);
+    own.intersection = exempts;
+    with_areas(object, vec![own]);
+    object
+}
+
+/// The meteor falls on objects and Sims, on any ground without water and
+/// outside of rooms, whatever the slope.
+#[test]
+fn a_meteor_falls_on_what_stands_there() {
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    with_lot(|_| {
+        neighbour(FREE_MODEL, 1);
+        for (exempts, answer) in [(0, NO), (0x8, NO), (0x84, YES), (0x8c, YES)] {
+            let object = exempting(FREE_MODEL, exempts);
+            let mut own = area(7, 0.4, 3);
+            (own.intersection, own.surface_attributes) = (exempts, 6);
+            with_areas(object, vec![own]);
+            let options = 0x40 | 0x80 | 0x100;
+            assert_eq!(pose_answer(object, 0, SPOT), answer, "{exempts:#x}");
+            assert_eq!(pose_answer(object, options, FREE_SPOT), YES);
+        }
+    });
+    with_lot_scene(FRAME, false, &pond(), |_| {
+        assert_eq!(pose_answer(exempting(FREE_MODEL, 0x8c), 0, FREE_SPOT), NO);
+    });
+}
+
+/// Jigs of one kind may lie on each other. Kinds are told apart by the two
+/// flag words of the catalog alone.
+#[test]
+fn objects_with_the_same_catalog_flags_do_not_count_for_an_area_that_says_so() {
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    let words = |flags, secondary| catalog_definition(0x1a, &[flags, secondary, 0, 0x1c, 0, 0]);
+    for (own, answer) in [([0x2, 0x100], YES), ([0x2, 0], NO), ([0x42, 0x100], NO)] {
+        let scene = Scene {
+            replaced: vec![
+                (JIG_MODEL, words(own[0], own[1])),
+                (MOVABLE_MODEL, words(0x2, 0x100)),
+            ],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            neighbour(MOVABLE_MODEL, 1);
+            let brawl = exempting(JIG_MODEL, 0x80);
+            assert_eq!(pose_answer(brawl, 0, SPOT), answer, "{own:x?}");
+            assert_eq!(pose_answer(exempting(JIG_MODEL, 0), 0, SPOT), NO);
+        });
+    }
+}
+
+/// The area of the placed object can name its like as well. It counts for
+/// all others, and for its like unless both stack and stand in one pose.
+#[test]
+fn an_area_that_leaves_out_its_like_counts_for_the_others() {
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    const ASIDE: [f32; 3] = [1.6, 5., 0.5];
+    const STACKS: u32 = 0x2_0000;
+    // What the unturned rotation of a pose test comes to.
+    const UNTURNED: f32 = f32::from_bits(0x3a35_04f3);
+    let words = |flags, build: u32| {
+        let mut catalog = catalog_definition(0x1a, &[flags, 0x100, 0, 0x1c, 0, 0]);
+        // The last word before the floor fields holds the build categories.
+        let end = catalog.len() - 36 - 28;
+        catalog[end - 4..end].copy_from_slice(&build.to_le_bytes());
+        catalog
+    };
+    let unread = (0, Some("area_object".to_owned()));
+    for (own, build, turn, at_one) in [
+        (0x2, STACKS, UNTURNED, YES),
+        (0x2, STACKS, UNTURNED + 0.01, NO),
+        (0x2, STACKS, UNTURNED + 1e-5, unread),
+        (0x2, 0, UNTURNED, NO),
+        (0x42, STACKS, UNTURNED, NO),
+    ] {
+        let scene = Scene {
+            replaced: vec![
+                (JIG_MODEL, words(own, 0)),
+                (MOVABLE_MODEL, words(0x2, build)),
+            ],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let placed = neighbour(MOVABLE_MODEL, 1);
+            let mut like = area(5, 0.3, 1);
+            like.intersection = 0x88;
+            placed_areas(placed, vec![like]);
+            turn_areas(placed, turn);
+            let object = exempting(JIG_MODEL, 0);
+            let about = format!("{own:#x} {build:#x} {turn}");
+            assert_eq!(pose_answer(object, 0, SPOT), at_one, "{about}");
+            assert_eq!(pose_answer(object, 0, ASIDE), NO, "{about}");
+            // The tested area leaves out its like without a look at the other.
+            if build == 0 {
+                assert_eq!(pose_answer(exempting(JIG_MODEL, 0x80), 0, SPOT), YES);
+            }
+        });
+    }
+}
+
+#[test]
+fn an_area_can_leave_out_counters_and_windows() {
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    // Object flag 20 is a counter, flag 4 names a window.
+    for (flags, exempt) in [(0x10_0000, 0x100), (0x10, 0x200), (0, 0)] {
+        let catalog = catalog_definition(0x1a, &[flags, 0, 0, 0x1c, 0, 0]);
+        let scene = Scene {
+            replaced: vec![(MOVABLE_MODEL, catalog)],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            neighbour(MOVABLE_MODEL, 1);
+            for bit in [0x100, 0x200] {
+                let answer = if bit == exempt { YES } else { NO };
+                let object = exempting(FREE_MODEL, bit);
+                assert_eq!(pose_answer(object, 0, SPOT), answer, "{flags:#x} {bit:#x}");
+            }
+        });
+    }
+}
+
+/// An area names walls and fences apart. One that names both still counts
+/// them when it lies wholly to one side of the middle of the object.
+#[test]
+fn an_area_can_leave_out_walls_and_fences() {
+    const ON_WALL: [f32; 3] = [2.5, 5., 1.5];
+    for (key, own) in [(WALL, 0x2), (FENCE, 0x20)] {
+        let mut scene = walled(key);
+        if key == WALL {
+            scene.replaced.push((WALL, wall_product(0)));
+        }
+        with_lot_scene(FRAME, false, &scene, |_| {
+            for exempts in [0, 0x2, 0x20, 0x22, 0xf6] {
+                let answer = if exempts & own != 0 { YES } else { NO };
+                let object = exempting(FREE_MODEL, exempts);
+                assert_eq!(pose_answer(object, 0, ON_WALL), answer, "{exempts:#x}");
+            }
+            for (exempts, answer) in [(own, YES), (0x22, NO)] {
+                let object = jig(FREE_MODEL);
+                let mut aside = area(7, 0.3, 3);
+                aside.intersection = exempts;
+                for [x, _] in &mut aside.points {
+                    *x += 0.5;
+                }
+                with_areas(object, vec![aside]);
+                let spot = [2., 5., 1.5];
+                assert_eq!(pose_answer(object, 0, spot), answer, "{exempts:#x} aside");
+            }
+        });
+    }
+}
+
+/// A fountain jet names a point where a fence can stand, and with it no
+/// stairs and no uneven floor count for any of its areas.
+#[test]
+fn an_area_can_leave_out_stairs_and_the_height_above() {
+    let stairs = level_flight(1.5);
+    let scene = Scene {
+        stairs: Some(&stairs),
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        assert_eq!(pose_answer(exempting(FREE_MODEL, 0), 0, FREE_SPOT), NO);
+        assert_eq!(pose_answer(exempting(FREE_MODEL, 0x40), 0, FREE_SPOT), YES);
+        assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), NO);
+        assert_eq!(pose_answer(on_ground(0x3f, 0.4), 0, FREE_SPOT), YES);
+    });
+    let slope = Scene {
+        replaced: vec![special_lot::heights(|x, _| 5. + x as f32 * 0.5)],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &slope, |_| {
+        assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), NO);
+        assert_eq!(pose_answer(on_ground(0x3f, 0.4), 0, FREE_SPOT), YES);
+    });
+    let scene = Scene {
+        replaced: basement::roof(0, 1.),
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        for (exempts, answer) in [(0, NO), (0x10, YES), (0x90, YES)] {
+            let object = exempting(FREE_MODEL, exempts);
+            set_model_box(object, [[-0.2, 0., -0.2], [0.2, 1.8, 0.2]]);
+            let under = [3.5, 5., 1.5];
+            assert_eq!(pose_answer(object, 0, under), answer, "{exempts:#x}");
+        }
+    });
+}
+
+/// What the area words of the installed game do not say stays refused.
+#[test]
+fn an_area_with_an_unknown_word_is_refused_by_name() {
+    let refused = (0, Some("subject_area".to_owned()));
+    with_lot(|_| {
+        for surface in [0x13, 0x80, 0x103, 0x10003] {
+            let answer = pose_answer(on_ground(surface, 0.4), 0, FREE_SPOT);
+            assert_eq!(answer, refused, "{surface:#x}");
+        }
+        for exempts in [0x1, 0x400] {
+            let answer = pose_answer(exempting(FREE_MODEL, exempts), 0, FREE_SPOT);
+            assert_eq!(answer, refused, "{exempts:#x}");
+        }
+    });
+}
+
 /// The scripts let Sims build a snowman and an igloo wherever it snows.
 #[test]
 fn a_snowman_stands_under_the_open_sky() {
@@ -638,11 +978,7 @@ fn a_cake_has_no_place_on_the_ground() {
 /// A laptop takes any ground, here water as well.
 #[test]
 fn a_laptop_is_put_down_on_any_ground() {
-    let mut wet = Scene::default();
-    let depths = [1, 7, 5].map(u32::to_le_bytes).concat();
-    let depths = [depths, 0.5_f32.to_le_bytes().repeat(35)].concat();
-    wet.replaced.push((floors::terrain_grid_key(LOT), depths));
-    for (scene, dry) in [(Scene::default(), YES), (wet, NO)] {
+    for (scene, dry) in [(Scene::default(), YES), (pond(), NO)] {
         with_lot_scene(FRAME, false, &scene, |_| {
             assert_eq!(pose_answer(on_ground(3, 0.4), 0, FREE_SPOT), dry);
             assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), YES);
@@ -1173,10 +1509,7 @@ fn a_disabled_own_area_leaves_the_ordinary_catalog_rule() {
 fn a_water_object_also_stands_on_the_sea() {
     for (flags, answer) in [(0, NO), (0x8_0000, YES)] {
         with_catalog([flags, 0, 0, 0, 0, 0], |jig| {
-            let mut readers = READERS.lock().unwrap();
-            let reader = readers.active.as_mut().unwrap();
-            reader.routing.as_mut().unwrap().sea_level = Some(6.);
-            drop(readers);
+            set_sea(6.);
             assert_eq!(pose_answer(jig, 0, FREE_SPOT), answer, "{flags:#x}");
         });
     }
@@ -2157,7 +2490,7 @@ fn a_wall_edited_while_a_script_answers_counts_in_the_next_run() {
                 world.share_as(learned, On);
             }
             let lot = [[0., 0.], [6., 0.], [6., 4.], [0., 4.]];
-            world.area_wall(LOT, &lot, 0).unwrap()
+            world.area_wall(LOT, &lot, 0, [false; 2]).unwrap()
         };
         let before = crossed(false);
         for (key, bytes) in walled(FENCE).replaced {

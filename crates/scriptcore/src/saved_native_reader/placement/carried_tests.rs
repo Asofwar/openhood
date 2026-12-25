@@ -3,7 +3,7 @@
 use super::*;
 use crate::saved_native_reader::{
     map_tag,
-    placement::{idle_in_slot, subject, PlacementSubject, REFUSED},
+    placement::{idle_in_slot, subject, PlacementSubject, PlacementTest, REFUSED},
     slot_links::attach_to_slot,
 };
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -140,6 +140,80 @@ fn a_wall_between_the_subject_and_a_held_object_fails() {
     });
 }
 
+/// The wall between the two does not count for a held area that leaves out
+/// both walls and fences, unless it lies to one side of its object. One of
+/// the two alone changes nothing.
+#[test]
+fn a_held_area_that_leaves_out_walls_and_fences_may_stand_behind_one() {
+    const SPOT: [f32; 3] = [1.8, 5., 2.2];
+    for (key, code) in [(WALL, 0x46), (FENCE, 0x47)] {
+        let mut scene = walled(key);
+        if key == WALL {
+            scene.replaced.push((WALL, wall_product(0)));
+        }
+        scene
+            .replaced
+            .push(slots(&[(SEAT, TESTED, [1.4, 0., -1.4])]));
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let holder = holder();
+            let held = held_jig(holder, SEAT);
+            for (exempts, aside, free) in [
+                (0, 0., false),
+                (0x2, 0., false),
+                (0x20, 0., false),
+                (0x22, 0., true),
+                (0x22, 0.3, false),
+            ] {
+                let mut own = area(7, 0.2, 3);
+                own.intersection = exempts;
+                for [x, _] in &mut own.points {
+                    *x += aside;
+                }
+                with_areas(held, vec![own]);
+                let expected = (i8::from(free), (!free).then(|| vec![code]));
+                let answer = coded_answer(holder, SPOT, 0.);
+                assert_eq!(answer, expected, "{key:?} {exempts:#x} {aside}");
+            }
+        });
+    }
+}
+
+/// The wall between the two does not count for a holder with cutouts for a
+/// wall either. The catalog rules still refuse every such object as a
+/// subject, so the test sets what the catalog would say.
+#[test]
+fn a_holder_with_wall_cutouts_reaches_through_the_wall() {
+    use crate::route_search::world::SavedSearchWorld;
+    let mut scene = walled(WALL);
+    scene.replaced.push((WALL, wall_product(0)));
+    scene
+        .replaced
+        .push(slots(&[(SEAT, TESTED, [1.4, 0., -1.4])]));
+    with_lot_scene(FRAME, false, &scene, |package| {
+        let holder = holder();
+        held_jig(holder, SEAT);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let world =
+            SavedSearchWorld::for_lot_queries(reader, package, &reader.routes.cache, &|_, _| None)
+                .unwrap();
+        let mut subject = PlacementSubject::new(reader, holder, 0).unwrap();
+        assert!(!subject.wall_cutouts);
+        for cutouts in [false, true] {
+            subject.wall_cutouts = cutouts;
+            let test = PlacementTest {
+                lot: LOT,
+                local: [1.8, 2.2],
+                angle: 0.,
+                options: 0,
+                height: 0.,
+                ignored: &[],
+            };
+            assert_eq!(subject.can_place(&world, test), Ok(cutouts));
+        }
+    });
+}
+
 /// The roof over a subject limits the box of its model together with the
 /// boxes of all it holds, whether they have a test of their own or not.
 #[test]
@@ -176,12 +250,12 @@ fn the_angle_of_a_held_object_has_no_sign() {
 
 /// The answers of the holders in both saves at the place where they stand.
 /// Before the test of held objects 312 and 242 objects and two and five
-/// vehicles with Sims were refused. Four cars of the second save have an
-/// area with an intersection bit that may still be refused by its name.
+/// vehicles with Sims were refused. The areas of four cars of the second save
+/// leave out the height above them.
 #[test]
 #[ignore = "requires OPENHOOD_BOOT_SAVE, OPENHOOD_SECOND_SAVE and OPENHOOD_GAME_DIR"]
 fn saved_holders_and_vehicles_with_sims_are_subjects() {
-    for (var, vehicles, answered) in [("OPENHOOD_BOOT_SAVE", 2, 2), ("OPENHOOD_SECOND_SAVE", 5, 1)]
+    for (var, vehicles, answered) in [("OPENHOOD_BOOT_SAVE", 2, 2), ("OPENHOOD_SECOND_SAVE", 5, 5)]
     {
         let path = std::env::var_os(var).unwrap_or_else(|| panic!("missing {var}"));
         with_save(std::path::Path::new(&path), |_| {

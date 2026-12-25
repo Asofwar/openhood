@@ -42,7 +42,7 @@ fn script(object: u64) {
 }
 
 /// The floor heights of level 0 as `height` gives them at a tile corner.
-fn heights(height: impl Fn(i32, i32) -> f32) -> (Tgi, Vec<u8>) {
+pub(super) fn heights(height: impl Fn(i32, i32) -> f32) -> (Tgi, Vec<u8>) {
     let mut grid = words(&[1, 7, 5, 1]);
     for x in 0..7 {
         for z in 0..5 {
