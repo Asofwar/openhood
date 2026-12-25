@@ -186,6 +186,7 @@ impl SavedComponents {
         use crate::saved_world_objects::AnimationComponent;
         Self {
             animation: (object.animation == AnimationComponent::Present).then(|| {
+                crate::saved_sacs::reserve_serial(object.animation_serial);
                 let samples = object.animation_samples.iter().copied();
                 AnimationTracks::restored(
                     object.animation_tracks.iter().copied().collect(),

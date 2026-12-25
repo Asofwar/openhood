@@ -113,6 +113,9 @@ pub(crate) struct SavedWorldObject {
     /// Tracks that play on from the saved instant.
     #[cfg(native_stubs)]
     pub(crate) animation_motions: Vec<lot::animation::SavedMotion>,
+    /// The highest number of a saved controller, whether it plays on or not.
+    #[cfg(native_stubs)]
+    pub(crate) animation_serial: u32,
     /// Outfit key of the Sim component; `None` without the component or for a null key.
     #[cfg(native_stubs)]
     pub(crate) sim_outfit: Option<Tgi>,
@@ -555,6 +558,8 @@ fn join_placement(
         animation_samples: placement.animation_samples,
         #[cfg(native_stubs)]
         animation_motions: placement.animation_motions,
+        #[cfg(native_stubs)]
+        animation_serial: placement.animation_serial,
         #[cfg(native_stubs)]
         sim_outfit: placement
             .sim_outfit_refs

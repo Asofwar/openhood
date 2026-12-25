@@ -528,11 +528,13 @@ fn moving_a_saved_clip_on_changes_only_its_playback_fields() {
     };
     let before = state.to_bytes();
     let root = state.tracks.as_ref().unwrap()[0].root.as_ref().unwrap();
-    assert!(root.link(6).is_none());
-    let mut link = root.link(5).unwrap().clone();
+    assert!(root.link(6, clip_key(4)).is_none());
+    // A new clip can have the number of an old one.
+    assert!(root.link(5, clip_key(3)).is_none());
+    let mut link = root.link(5, clip_key(4)).unwrap().clone();
     let controller = link.controller.as_mut().unwrap();
     controller.set_playback(playback(0.75), false);
-    assert_eq!(Some(&link), root.link(5));
+    assert_eq!(Some(&link), root.link(5, clip_key(4)));
     let controller = link.controller.as_mut().unwrap();
     controller.set_playback(playback(1.), false);
     state.tracks = Some(vec![AnimationTrack::new(10_000, 1, None, Some(link), None)]);

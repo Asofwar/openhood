@@ -191,7 +191,9 @@ fn link<'a>(
         interruptible,
         backwards: false,
     };
-    let saved = part.serial.and_then(|serial| saved?.link(serial));
+    let saved = part
+        .serial
+        .and_then(|serial| saved?.link(serial, actor.key));
     if let Some(mut link) = saved.cloned() {
         if let Some(controller) = &mut link.controller {
             if let Some(before) = controller.playback() {

@@ -211,6 +211,8 @@ pub struct Placement<'a> {
     pub animation_samples: Vec<AnimationSample>,
     /// Tracks that can play on from the saved instant.
     pub animation_motions: Vec<SavedMotion>,
+    /// The highest number of a saved controller, zero without one.
+    pub animation_serial: u32,
     /// Names of the saved controllers that were moving the object and cannot.
     pub animation_standing: Vec<&'static str>,
     /// NOBJ indices of the drivers listed by the SACS component.
@@ -457,6 +459,7 @@ impl<'a> Placements<'a> {
             let mut animation_tracks = Vec::new();
             let mut animation_samples = Vec::new();
             let mut animation_motions = Vec::new();
+            let mut animation_serial = 0;
             let mut animation_standing = Vec::new();
             let mut sacs_drivers = Vec::new();
             let mut sim_outfit_refs = None;
@@ -508,6 +511,9 @@ impl<'a> Placements<'a> {
                         animation_ref = Some(state.rig);
                         animation_samples = state.samples();
                         animation_motions = state.motions();
+                        state.visit(&mut |controller| {
+                            animation_serial = controller.serial.max(animation_serial);
+                        });
                         animation_standing = state.standing();
                         let tracks = state.tracks.unwrap_or_default();
                         animation_controller_count = tracks.len();
@@ -616,6 +622,7 @@ impl<'a> Placements<'a> {
                     animation_tracks,
                     animation_samples,
                     animation_motions,
+                    animation_serial,
                     animation_standing,
                     sacs_drivers,
                     sim_outfit_refs,
@@ -1504,6 +1511,7 @@ mod tests {
             animation_tracks: Vec::new(),
             animation_samples: Vec::new(),
             animation_motions: Vec::new(),
+            animation_serial: 0,
             animation_standing: Vec::new(),
             sacs_drivers: Vec::new(),
             sim_outfit_refs: None,

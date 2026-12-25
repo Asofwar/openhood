@@ -2791,6 +2791,57 @@ fn a_restored_role_goes_on_when_its_saved_clip_ends() {
     assert_eq!(driver.actors[&22].current, 3);
 }
 
+/// The tracks move before the drivers, so a save can come between the end of
+/// a clip and the driver that hears of it. The loaded driver does what the
+/// running one does next.
+#[cfg(native_stubs)]
+#[test]
+fn an_end_that_a_save_catches_before_its_driver_is_not_lost() {
+    let bridge = NORMAL | WAIT_BRIDGE;
+    for (flags, answered) in [(NORMAL, false), (bridge, false), (bridge, true)] {
+        let (mut driver, mut out) = playing_in_the_first_state(3);
+        step(&mut driver, &mut out);
+        assert_eq!(driver.request(22, 3, flags, &mut out), 0);
+        if answered {
+            assert!(driver.resume_bridge(22));
+        }
+        events(&mut out);
+        finish(&mut out);
+        let saved = driver.persisted(|_| None).unwrap();
+        assert_eq!(saved.actors[0].control, 2);
+        assert!(saved.actors[0].track.layers.is_empty());
+        let mut loaded = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
+        subscribe(&mut loaded);
+        loaded.resume_restored(&mut |_| None);
+        let mut other = Frame::default();
+        let expected = step(&mut driver, &mut out);
+        assert_eq!(expected[..2], [(7, 2), (5, 22)]);
+        assert_eq!(step(&mut loaded, &mut other), expected);
+        for _ in 0..3 {
+            assert_eq!(step(&mut loaded, &mut other), step(&mut driver, &mut out));
+            assert_eq!(loaded.actors[&22].current, driver.actors[&22].current);
+        }
+        assert_eq!(loaded.actors[&22].current, 3);
+    }
+}
+
+/// Only the answer ends a bridge wait whose clip was cut short.
+#[cfg(native_stubs)]
+#[test]
+fn a_save_keeps_the_bridge_wait_of_a_clip_that_was_cut_short() {
+    let (mut driver, mut out) = playing_in_the_first_state(3);
+    step(&mut driver, &mut out);
+    let flags = NORMAL | WAIT_BRIDGE;
+    assert_eq!(driver.request(22, 3, flags, &mut out), 0);
+    let word = |driver: &SavedDriver| {
+        let actor = &driver.persisted(|_| None).unwrap().actors[0];
+        (actor.control, actor.flags)
+    };
+    assert_eq!(word(&driver), (CONTROL_BRIDGE, flags));
+    out.changes.clear();
+    assert_eq!(word(&driver), (CONTROL_BRIDGE, flags));
+}
+
 /// A clip that no track plays any more holds nothing up.
 #[cfg(native_stubs)]
 #[test]

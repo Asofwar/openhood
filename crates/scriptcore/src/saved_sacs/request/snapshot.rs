@@ -100,7 +100,12 @@ impl Playback {
             self.pending,
         ];
         actor.flags = self.destination.map_or(0, |v| v.flags);
-        let waits = self.destination.is_some_and(|v| v.flags & WAIT_BRIDGE != 0);
+        // The end of a clip has already answered instead of the bridge, only
+        // the next update of the driver comes after this save.
+        if self.watches() && !self.hears_live_clip() && self.end_frees() {
+            actor.flags &= !WAIT_BRIDGE;
+        }
+        let waits = actor.flags & WAIT_BRIDGE != 0;
         actor.control = if waits && self.control != 6 {
             CONTROL_BRIDGE
         } else {
@@ -133,7 +138,10 @@ impl Playback {
         let track = &mut actor.track;
         track.layers.clear();
         track.counter = 0;
-        let mut wait = 0;
+        // Without a clip the end has come since the last update of the driver.
+        // It is still owed, and a load reports it for an actor that waits for
+        // a clip nobody plays.
+        let mut wait = CONTROL_END;
         for (&key, clip) in &self.tracks {
             let Some(clip) = clip.upgrade() else {
                 continue;
@@ -165,7 +173,8 @@ impl Playback {
             });
         }
         if matches!(actor.control, 0..=3 | 7) {
-            actor.control = if self.playing { wait } else { 0 };
+            let owed = self.watched && !self.hears_live_clip();
+            actor.control = if self.playing || owed { wait } else { 0 };
         }
         if let Some(request) = self.destination {
             track.flags[0] = u8::from(request.flags & NORMAL == 0);

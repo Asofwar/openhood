@@ -277,7 +277,19 @@ impl Sequence {
 }
 
 impl AnimationTracks {
+    /// Lets the controller with this number run out. A script may ask for it
+    /// before the saved controllers are taken up.
+    pub(super) fn stop_random(&mut self, priority: u32, id: u32) {
+        self.resume_clips();
+        let track = self.playback.tracks.get_mut(&priority);
+        let random = track.and_then(|track| track.random.as_mut());
+        if let Some(controller) = random.filter(|random| random.id == id) {
+            controller.stopping = true;
+        }
+    }
+
     fn sequence(&mut self, priority: u32, settings: Settings) -> u32 {
+        self.resume_clips();
         if !self
             .playback
             .tracks
@@ -327,13 +339,8 @@ pub(crate) fn start(
 
 pub(crate) fn stop(owner: u64, priority: u32, id: u32) {
     with_components(owner, |c| {
-        if let Some(controller) = c
-            .animation_mut()
-            .and_then(|tracks| tracks.playback.tracks.get_mut(&priority))
-            .and_then(|track| track.random.as_mut())
-            .filter(|s| s.id == id)
-        {
-            controller.stopping = true;
+        if let Some(tracks) = c.animation_mut() {
+            tracks.stop_random(priority, id);
         }
     });
 }
@@ -413,6 +420,19 @@ mod tests {
         assert_eq!(settings.choose(0.251).unwrap().0.key.instance, 9);
         settings.choices[1].clip = None;
         assert_eq!(settings.choose(0.75).unwrap().0.key.instance, 7);
+    }
+    /// A script may set a controller up again before the first frame. The game
+    /// keeps the number then, by which another script stops it.
+    #[test]
+    fn a_saved_controller_that_is_set_up_at_once_keeps_its_number() {
+        let mut state = AnimationTracks::default();
+        let motion = oh_formats::lot::animation::TrackMotion::RandomClip {
+            serial: 4322,
+            stopping: false,
+            clips: Vec::new(),
+        };
+        state.playback.saved.insert(42, Some(motion));
+        assert_eq!(state.sequence(42, Settings::default()), 4322);
     }
     #[test]
     fn stop_drains_both_choices_before_releasing_the_priority() {

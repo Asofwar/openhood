@@ -33,7 +33,8 @@ impl Actor {
             Self::load(saved.clip, saved.speed.unwrap_or(1.), wakes_script(saved)).ok()?;
         let duration = actor.duration?;
         actor.paced = saved.speed.is_some();
-        actor.seconds = at.seconds.clamp(0., duration);
+        // A clip without frames has a negative length.
+        actor.seconds = at.seconds.clamp(0., duration.max(0.));
         actor.interruptible = saved.settings.flags & LinkSettings::INTERRUPTIBLE != 0;
         actor.rounds = Rounds {
             asked: at.rounds,

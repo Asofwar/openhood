@@ -194,14 +194,17 @@ impl<'a> Controller<'a> {
         Self::new(serial, body)
     }
 
-    /// The controller with this number as the track plays it: with its pacing
-    /// wrapper, but without the one that holds a pose.
-    pub fn link(&self, serial: u32) -> Option<&Link<'a>> {
+    /// The controller with this number and clip as the track plays it: with
+    /// its pacing wrapper, but without the one that holds a pose.
+    pub fn link(&self, serial: u32, clip: Tgi) -> Option<&Link<'a>> {
         let ControllerBody::Sequence { links, queue, .. } = &self.body else {
             return None;
         };
         let mut links = links.iter().chain(queue);
-        links.find(|link| link.clip().is_some_and(|clip| clip.serial == serial))
+        links.find(|link| {
+            let found = link.clip();
+            found.is_some_and(|found| (found.serial, found.clip) == (serial, clip))
+        })
     }
 
     /// The controller that plays on this track, if no transition hides it.

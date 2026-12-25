@@ -20,7 +20,8 @@ const EMPTY: &[u8] = &[1, 0, 0];
 
 type World = (SavedWorldMount, MutexGuard<'static, ()>);
 
-/// Clips 1 to 8 of half a second with events 10, 11 and 12.
+/// Clips 1 to 8 of half a second with events 10, 11 and 12. Clip 9 has no
+/// frames.
 fn clips() -> anyhow::Result<World> {
     use oh_dbpf::{Package, PackageWriter};
     let guard = TEST_WORLD
@@ -31,6 +32,7 @@ fn clips() -> anyhow::Result<World> {
     for instance in 1..=8 {
         writer.add(clip_key(key(instance)), &bytes, true)?;
     }
+    writer.add(clip_key(key(9)), &resource(0, 0.125), true)?;
     let package = Arc::new(Package::from_bytes(writer.finish()?)?);
     Ok((mount_saved_world(package, None, None)?, guard))
 }
@@ -189,6 +191,27 @@ fn a_clip_whose_resource_is_gone_wakes_its_script_and_keeps_its_record() -> anyh
     Ok(())
 }
 
+/// A mod can put a clip without frames in place of the saved one.
+#[test]
+fn a_saved_clip_that_has_lost_its_frames_ends_at_once() -> anyhow::Result<()> {
+    let _world = clips()?;
+    let mut tracks = AnimationTracks::default();
+    tracks.play(5, actor(9, 1., true));
+    tracks.advance(0.25);
+    let (record, mut tracks) = reloaded(&tracks);
+    tracks.resume_clips();
+    assert_eq!(save(&tracks, &record).1, Lost::default());
+    tracks.advance(0.125);
+    assert_eq!(tracks.take_finished(), 1);
+    // The ended clip goes into the next save as a pose.
+    let (record, mut tracks) = reloaded(&tracks);
+    assert!(AnimationState::parse(&record)?.motions().is_empty());
+    tracks.resume_clips();
+    tracks.advance(0.125);
+    assert!(tracks.playback.tracks.is_empty());
+    Ok(())
+}
+
 /// A clip that a call replaces before the first frame ends for its script.
 #[test]
 fn a_saved_clip_replaced_at_once_wakes_its_script_once() -> anyhow::Result<()> {
@@ -318,6 +341,81 @@ fn random_clips_keep_their_number_and_their_choices() -> anyhow::Result<()> {
             ..
         }
     ));
+    Ok(())
+}
+
+/// `IdleManager` stops its controller and forgets the number. A stop that
+/// comes before the first frame must not get lost.
+#[test]
+fn a_saved_random_controller_can_be_stopped_before_the_first_frame() -> anyhow::Result<()> {
+    let _world = clips()?;
+    let mut tracks = AnimationTracks::default();
+    let track = Track {
+        random: Some(Box::new(random::Sequence::restored(
+            4323,
+            false,
+            &[(clip_key(key(1)), 1., 0.)],
+        ))),
+        ..Track::default()
+    };
+    tracks.playback.install(17_500, track);
+    tracks.occupied.insert(17_500);
+    tracks.advance(0.125);
+    let saved = reloaded(&tracks).0;
+    for (number, stops) in [(4323, true), (4324, false)] {
+        let mut tracks = load(&saved);
+        tracks.stop_random(17_500, number);
+        for _ in 0..8 {
+            tracks.advance(0.25);
+        }
+        assert_eq!(tracks.occupied.contains(&17_500), !stops);
+        assert_eq!(shown(&tracks).is_empty(), stops);
+    }
+    Ok(())
+}
+
+/// The record of the old clip says nothing about a new one that happens to
+/// have its number.
+#[test]
+fn a_new_clip_with_the_number_of_a_saved_one_gets_its_own_record() -> anyhow::Result<()> {
+    let _world = clips()?;
+    let clip = |instance| {
+        let ticket = Arc::new(ActiveClip::restored(4400, None, false, false));
+        let mut tracks = AnimationTracks::default();
+        tracks.queue_sacs(4, driven(&ticket, instance), 0, ticket);
+        tracks.advance(0.25);
+        tracks
+    };
+    let old = save(&clip(1), EMPTY).0;
+    let new = save(&clip(2), &old).0;
+    let mut loaded = load(&new);
+    loaded.resume_clips();
+    assert_eq!(shown(&loaded), [(4, 2, 0.25)]);
+    Ok(())
+}
+
+/// Drivers and scripts know a controller by its number, so a new one must not
+/// get the number of a saved one that stands still.
+#[test]
+fn the_numbers_of_saved_clips_that_stand_still_are_not_given_again() -> anyhow::Result<()> {
+    use oh_formats::lot::animation::{AnimationTrack, Link, LinkSettings};
+    let _world = clips()?;
+    let ticket = Arc::new(ActiveClip::default());
+    let mut tracks = AnimationTracks::default();
+    tracks.queue_sacs(4, driven(&ticket, 1), 0, Arc::clone(&ticket));
+    let record = save(&tracks, EMPTY).0;
+    let high = ticket.serial() + 1_000_000;
+    let mut state = AnimationState::parse(&record)?;
+    let root = state.tracks.as_ref().unwrap()[0].root.as_ref().unwrap();
+    let link = root.link(ticket.serial(), clip_key(key(1))).unwrap();
+    let mut clip = *link.controller.clone().unwrap();
+    clip.serial = high;
+    // At speed zero the clip stays in its record and is not taken up.
+    let still = Link::new(clip.scaled(1, 0., 1.), LinkSettings::default());
+    state.tracks = Some(vec![AnimationTrack::new(4, 2, None, Some(still), None)]);
+    assert!(state.motions().is_empty());
+    load(&state.to_bytes());
+    assert!(ActiveClip::default().serial() > high);
     Ok(())
 }
 

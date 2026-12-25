@@ -46,7 +46,7 @@ fn plays_on(state: &AnimationState) -> bool {
         let track = tracks.clone().find(|t| t.priority == saved.priority);
         let root = track.and_then(|track| track.root.as_ref());
         current.iter().chain(next).all(|clip| {
-            let link = root.and_then(|root| root.link(clip.serial));
+            let link = root.and_then(|root| root.link(clip.serial, clip.clip));
             link.is_some_and(|link| {
                 let mut same = link.clone();
                 if let Some(controller) = &mut same.controller {
