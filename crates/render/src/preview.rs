@@ -42,6 +42,8 @@ pub struct PreparedMesh {
     pub parts: Vec<Range<u32>>,
     /// Ordinals drawn after the opaque scene with the DropShadow blend state.
     drop_shadows: Vec<usize>,
+    /// Parts that are black where they have no image.
+    black_parts: Vec<usize>,
     /// Refractive actor indicator parts and their material parameters.
     pub indicators: Vec<(usize, oh_formats::rcol::IndicatorMaterial)>,
     pub center: [f32; 3],
@@ -156,6 +158,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
         lines,
         parts,
         drop_shadows,
+        black_parts: mesh.black_parts.clone(),
         indicators: mesh.indicators.clone(),
         center,
         radius,
