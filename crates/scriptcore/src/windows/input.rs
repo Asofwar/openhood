@@ -1,12 +1,14 @@
 //! Window-manager mouse messages. Only the simulation thread may call a script.
 use super::*;
 use crate::ui_frame::{LivePointerV1, UiMouseV1};
+use std::time::Instant;
 
 mod button;
 mod combo_box;
 mod focus;
 mod grid_control;
 mod hit;
+mod pick_wait;
 mod scroll;
 #[cfg(test)]
 mod tests;
@@ -49,6 +51,7 @@ pub(super) struct Input {
     trigger_capture: Option<u32>,
     scroll_press: Option<scroll::Press>,
     popup: Option<Box<combo_box::Popup>>,
+    pick_wait: Option<pick_wait::PickWait>,
 }
 
 enum Packet {
@@ -308,10 +311,15 @@ impl WindowRegistry {
 pub(super) fn process() {
     let queue = std::mem::take(&mut lock(&WINDOWS).input.queue);
     let router = router();
-    for input in queue {
-        router.dispatch(input);
+    let now = Instant::now();
+    let mut waiting = router.drain(queue, &crate::user_tools::has_tool, now);
+    if !waiting.is_empty() {
+        // The host may have queued more in the meantime.
+        let queue = &mut lock(&WINDOWS).input.queue;
+        waiting.append(queue);
+        *queue = waiting;
     }
-    router.held_arrow(std::time::Instant::now());
+    router.held_arrow(now);
 }
 
 /// Called after the children detach but while the parent link still exists.
