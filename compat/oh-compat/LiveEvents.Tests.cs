@@ -1,0 +1,897 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using OpenHood.Compat;
+using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.CAS;
+using Sims3.Gameplay.Core;
+using Sims3.Gameplay.Objects.Vehicles;
+using Sims3.Gameplay.Services;
+using Sims3.Gameplay.Situations;
+using Sims3.SimIFace;
+
+public static class LiveEventsTests
+{
+    private const BindingFlags Any =
+        BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+    private const string Start = "OPENHOOD_LIVE_EVENT: ";
+    private const long Minute = 10;
+    private static readonly List<string> Log = new List<string>();
+    private static Sim ada;
+    private static Household home;
+
+    // With the folder of the extracted script DLLs as its argument, the check
+    // resolves every member the events use in the game's own assemblies.
+    public static int Main(string[] arguments)
+    {
+        VerifyTable();
+        if (arguments.Length == 1)
+        {
+            VerifyInstalledMembers(arguments[0]);
+            return 0;
+        }
+        VerifyBurglar();
+        VerifyServices();
+        VerifyUfo();
+        VerifyRefusals();
+        VerifyDebugInteraction();
+        VerifyQueue();
+        VerifyDeath();
+        VerifyStory();
+        VerifyFailures();
+        VerifyOpenEvents();
+        Console.WriteLine("Live events check passed.");
+        return 0;
+    }
+
+    // The burglar comes minutes after the request and is followed to the end.
+    private static void VerifyBurglar()
+    {
+        object events = Request("burglar@3");
+        var burglar = Service.Add("Burglar");
+        Observe(events, 2);
+        Require(Simulator.Tasks.Count == 0 && Log.Count == 0, "nothing happens before the minute");
+        Observe(events, 3);
+        Require(Simulator.Tasks.Count == 1 && burglar.Calls.Count == 0, "no game call outside a script task");
+        Observe(events, 4);
+        Simulator.RunTasks();
+        Require(burglar.Calls.Count == 1 && burglar.Calls[0] == "lot 7 True 1", "ask the service as the cheat does");
+        RequireOnly("EVENT_START 1 burglar@3 in game minute 4: Burglar is requested for the home lot");
+        Observe(events, 5);
+        Require(Log.Count == 0, "an unchanged state is not logged again");
+
+        var thief = new Sim("Bo Thief", 2);
+        var visit = new BurglarSituation(burglar, ada.LotHome) { Worker = thief };
+        burglar.IsRequested = false;
+        Observe(events, 6);
+        RequireOnly("EVENT_STATE 1 burglar@3 BurglarSituation; participants Bo Thief 0x0000000000000002");
+        visit.Child = new BurglarSituation.Steal();
+        visit.Helpers.Add(ada);
+        Observe(events, 7);
+        RequireOnly("EVENT_STATE 1 burglar@3 BurglarSituation/Steal; participants Bo Thief 0x0000000000000002, "
+            + "Ada Lane 0x0000000000000001");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(visit);
+        Observe(events, 9);
+        RequireOnly("EVENT_END 1 burglar@3 after 5 game minutes: the last ServiceSituation is over; participants "
+            + "Bo Thief 0x0000000000000002, Ada Lane 0x0000000000000001");
+        Observe(events, 10);
+        Stop(events);
+        Require(Log.Count == 0, "an event ends once");
+
+        // A situation that was there before belongs to nobody's request.
+        events = Request("burglar,repo-man");
+        var repo = Service.Add("Repoman");
+        new ServiceSituation(repo, ada.LotHome) { Worker = thief };
+        Service.Add("Burglar").IsRequested = true;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Log.Count == 2 && Logged("EVENT_REFUSED 1 burglar Burglar is on the way to the lot already")
+            && Logged("EVENT_START 2 repo-man in game minute 1: Repoman is requested for the home lot"),
+            "one line for each event");
+        Require(home.DelinquentFunds == 5000 && repo.Calls.Count == 1, "the repo man comes for unpaid bills");
+    }
+
+    // Another service, and the same one on another lot, belong to other events.
+    private static void VerifyServices()
+    {
+        object events = Request("burglar@1,repo-man@2");
+        var burglar = Service.Add("Burglar");
+        var repo = Service.Add("Repoman");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Log.Clear();
+
+        var elsewhere = new BurglarSituation(burglar, new Lot(8)) { Worker = new Sim("Al Other", 4) };
+        var debt = new ServiceSituation(repo, ada.LotHome) { Worker = new Sim("Rex Repo", 3) };
+        repo.IsRequested = false;
+        Observe(events, 3);
+        RequireOnly("EVENT_STATE 2 repo-man@2 ServiceSituation; participants Rex Repo 0x0000000000000003");
+        var theft = new BurglarSituation(burglar, ada.LotHome) { Worker = new Sim("Bo Thief", 2) };
+        burglar.IsRequested = false;
+        Observe(events, 4);
+        RequireOnly("EVENT_STATE 1 burglar@1 BurglarSituation; participants Bo Thief 0x0000000000000002");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(theft);
+        Observe(events, 5);
+        RequireOnly("EVENT_END 1 burglar@1 after 4 game minutes: the last ServiceSituation is over; "
+            + "participants Bo Thief 0x0000000000000002");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(debt);
+        Observe(events, 6);
+        RequireOnly("EVENT_END 2 repo-man@2 after 4 game minutes: the last ServiceSituation is over; "
+            + "participants Rex Repo 0x0000000000000003");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(elsewhere);
+    }
+
+    // The game's own test of the invasion chooses the UFO.
+    private static void VerifyUfo()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP8);
+        LotManager.AllLots.Add(new Lot(7));
+        LotManager.AllLots.Add(new Lot(9) { IsCommunityLot = true });
+        Queries.Objects.Clear();
+        object events = Request("ufo,ufo@2,ufo@3");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 ufo there is no UFO in the world; needs EP8, a UFO with laser cannons ");
+
+        var plain = new CarUFO(20);
+        Queries.Objects.Add(plain);
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 2 ufo@2 the game's own test of InvadeCommunityLot answers Def_TestFailed "
+            + "(needs lasers); needs EP8, a UFO with laser cannons ");
+        Require(!plain.HasJig, "a refused invasion leaves nothing behind");
+
+        var armed = new CarUFO(21) { LaserCannons = true };
+        Queries.Objects.Add(armed);
+        Observe(events, 3);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 3 ufo@3 in game minute 3: UFOInvasionSituation; "
+            + "participants Ada Lane 0x0000000000000001");
+        Require(!plain.HasJig && armed.HasJig && UFOInvasionSituation.Last == "lot 9 UFO 21", "the armed UFO invades");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Clear();
+    }
+
+    private static void VerifyRefusals()
+    {
+        // Every refusal says what failed, and the other events still run.
+        object events = Request("dragon,weather,service:chef,meteor,birthday:x@2");
+        Service.Add("Maid");
+        Require(Log.Count == 1 && Logged("EVENT_REFUSED 1 dragon is no known event; known are meteor, "),
+            "an unknown name shows the known ones");
+        GameUtils.Packs.Clear();
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Logged("EVENT_REFUSED 2 weather expansion EP8 is not installed; needs EP8 and a town with seasons"),
+            "name the missing expansion");
+        Require(Logged("EVENT_REFUSED 3 service:chef 'chef' is unknown; known are Maid; needs "), "name the arguments");
+        Require(Logged("EVENT_REFUSED 4 meteor expansion EP2 is not installed; needs EP2"), "name the other expansion");
+        Require(Log.Count == 4, "one line for each refusal");
+        Stop(events);
+
+        PlumbBob.SelectedActor = null;
+        home.AllActors.Clear();
+        GameUtils.Packs.Add(ProductVersion.EP2);
+        events = Request("meteor", false);
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 meteor the household has no Sim in the world; "
+            + "needs EP2 and a free place near the selected Sim");
+    }
+
+    // The game's own test decides, and its answer is the refusal.
+    private static void VerifyDebugInteraction()
+    {
+        object events = Request("birthday");
+        Cheats.TriggerAgeTransition.Answer = Sims3.Gameplay.Interactions.InteractionTestResult.Def_TestFailed;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 birthday the game's own test of TriggerAgeTransition answers Def_TestFailed "
+            + "(does not age); needs a Sim that ages, in the home town");
+
+        events = Request("birthday");
+        Cheats.TriggerAgeTransition.Answer = Sims3.Gameplay.Interactions.InteractionTestResult.Pass;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 birthday in game minute 1: is still Teen; participants Ada Lane 0x0000000000000001");
+        ada.SimDescription.Age = CASAgeGenderFlags.Adult;
+        Observe(events, 2);
+        RequireOnly("EVENT_END 1 birthday after 1 game minutes: was Teen, is Adult; "
+            + "participants Ada Lane 0x0000000000000001");
+    }
+
+    private static void VerifyQueue()
+    {
+        object events = Request("lightning");
+        GameUtils.Packs.Add(ProductVersion.EP8);
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 lightning in game minute 1: Ada Lane 0x0000000000000001 waits for "
+            + "GetStruckByLightning; participants Ada Lane 0x0000000000000001");
+        ada.InteractionQueue.InteractionList.RemoveAt(0);
+        Observe(events, 2);
+        RequireOnly("EVENT_STATE 1 lightning Ada Lane 0x0000000000000001 runs GetStruckByLightning");
+        ada.InteractionQueue.InteractionList.Clear();
+        Observe(events, 3);
+        RequireOnly("EVENT_END 1 lightning after 2 game minutes: GetStruckByLightning left the queue; "
+            + "participants Ada Lane 0x0000000000000001");
+    }
+
+    private static void VerifyDeath()
+    {
+        object events = Request("death:old-age,death:Thirst@2");
+        GameUtils.Packs.Add(ProductVersion.EP3);
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(ada.Killed == "OldAge", "the name chooses the cause");
+        RequireOnly("EVENT_START 1 death:old-age in game minute 1: alive, KillSim is not in the queue; "
+            + "participants Ada Lane 0x0000000000000001");
+        ada.SimDescription.DeathStyle = SimDescription.DeathType.OldAge;
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Log.Count == 2 && Logged("EVENT_STATE 1 death:old-age dead of OldAge")
+            && Logged("EVENT_REFUSED 2 death:Thirst@2 Thirst takes only a vampire"), "follow one, refuse the other");
+        Log.Clear();
+        ada.HasBeenDestroyed = true;
+        Observe(events, 3);
+        RequireOnly("EVENT_END 1 death:old-age after 2 game minutes: dead of OldAge, the Sim is out of the world; "
+            + "participants Ada Lane 0x0000000000000001");
+    }
+
+    // The town's action names the Sims it chose, by identifier or household.
+    private static void VerifyStory()
+    {
+        object events = Request("story,story:kill-elder@2,story:move-out@3");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 story it takes an argument; known are Kill Elder, Move Out; needs ");
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Log.Count == 2 && Logged("EVENT_START 2 story:kill-elder@2 in game minute 2: Kill Elder was carried out; "
+            + "participants Cy Old, Di Old") && Logged("EVENT_END 2 "), "name who was chosen");
+        Log.Clear();
+        Observe(events, 3);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 3 story:move-out@3 Move Out found nobody in the town it fits; needs ");
+    }
+
+    private static void VerifyFailures()
+    {
+        // The game drops an exception of its task, the log keeps it.
+        object events = Request("burglar,service:maid,repo-man@2");
+        Service.Add("Burglar").Error = "no\r\nburglar";
+        Service.Add("Maid");
+        Service.Add("Repoman");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Simulator.Dropped == 1 && Logged("EVENT_FAILED 1 burglar System.InvalidOperationException: no | burglar")
+            && Logged("EVENT_START 2 service:maid in game minute 1: "), "one failure leaves the others alone");
+        Log.Clear();
+
+        // Without a task there is no event, but there still is a session.
+        Simulator.Refuse = true;
+        Observe(events, 2);
+        Require(Log.Count == 1 && Logged("EVENT_FAILED 3 repo-man@2 System.InvalidOperationException: no task"),
+            "a task the game refuses ends only its event");
+        Simulator.Refuse = false;
+        Log.Clear();
+
+        // The first look at the state can fail as well.
+        events = Request("burglar");
+        Service.Add("Burglar").ErrorAfterRequest = "no state";
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Simulator.Dropped == 0, "the log has the error, the task has none");
+        RequireOnly("EVENT_OPEN 1 burglar its state cannot be read: System.InvalidOperationException: no state");
+        Stop(events);
+        Require(Log.Count == 0, "the event is closed already");
+
+        events = Request("service:maid");
+        Service.Add("Maid");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Log.Clear();
+        Service.AllServices[0].Error = "the scene is gone";
+        Observe(events, 3);
+        RequireOnly("EVENT_OPEN 1 service:maid its state cannot be read: "
+            + "System.InvalidOperationException: the scene is gone");
+    }
+
+    // One final line for every event that did not end.
+    private static void VerifyOpenEvents()
+    {
+        object events = Request("burglar,service:maid@2,repo-man@60");
+        Service.Add("Burglar");
+        Service.Add("Maid");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Observe(events, 2);
+        Log.Clear();
+        Service.AllServices[0].Error = "nothing of the game may be read here";
+        Stop(events);
+        Require(Log.Count == 3 && Logged("EVENT_OPEN 1 burglar Burglar is requested for the home lot")
+            && Logged("EVENT_OPEN 2 service:maid@2 the call of the game has not returned")
+            && Logged("EVENT_OPEN 3 repo-man@60 not due before minute 60"), "name the state at the end of the run");
+        Log.Clear();
+        Simulator.RunTasks();
+        Require(Log.Count == 0, "a task that runs after the end asks for nothing");
+    }
+
+    private static void VerifyTable()
+    {
+        var table = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveEventTable", true);
+        var sections = new HashSet<int>();
+        var names = new HashSet<string>();
+        foreach (object entry in (Array)table.GetField("Entries", Any).GetValue(null))
+        {
+            Func<string, object> field = name => entry.GetType().GetField(name, Any).GetValue(entry);
+            string known = (string)field("Name");
+            Require(names.Add(known) && Regex.IsMatch(known, "^[a-z]+(-[a-z]+)*$"), "one plain name: " + known);
+            Require(!string.IsNullOrEmpty((string)field("Needs")) && field("Start") != null, known + " says what it needs");
+            sections.Add((int)field("Section"));
+        }
+        for (int section = 1; section <= 11; section++)
+            Require(sections.Contains(section), "an event of section " + section);
+        Require(sections.Count == 11, "no other section");
+    }
+
+    private static void VerifyInstalledMembers(string directory)
+    {
+        var assemblies = new List<Assembly>();
+        foreach (string name in new[] { "ScriptCore", "SimIFace", "UI", "Sims3GameplayObjects", "Sims3GameplaySystems" })
+            assemblies.Add(Assembly.LoadFrom(System.IO.Path.Combine(directory, name + ".dll")));
+        var compat = typeof(BootTrace).Assembly;
+        foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable" })
+            RuntimeHelpers.RunClassConstructor(compat.GetType("OpenHood.Compat." + name, true).TypeHandle);
+        object game = Activator.CreateInstance(compat.GetType("OpenHood.Compat.LiveGame", true), Any, null,
+            new object[] { assemblies.ToArray(), null }, null);
+        var type = compat.GetType("OpenHood.Compat.LiveMember", true);
+        var missing = new List<string>();
+        int found = 0;
+        foreach (object member in (System.Collections.IEnumerable)type.GetField("Declared", Any).GetValue(null))
+            try
+            {
+                type.GetMethod("Find", Any).Invoke(member, new[] { game });
+                found++;
+            }
+            catch (TargetInvocationException error)
+            {
+                missing.Add(member + ": " + error.InnerException.Message);
+            }
+
+        // The types and constants the events name in their code.
+        var resolve = game.GetType().GetMethod("Type", Any);
+        foreach (string name in new[]
+        {
+            "Abstracts.GameObject", "Abstracts.ObjectSpawner", "Actors.Sim+GetStruckByLightning", "Core.VisitLot",
+            "Interactions.IImmediateInteraction", "Objects.Fire", "Objects.MarineLife.Shark",
+            "Objects.Miscellaneous.Meteor", "Objects.Miscellaneous.MeteorShower", "Objects.Urnstone",
+            "Objects.Vehicles.Boat", "Objects.Vehicles.BoatTaxi", "Objects.Vehicles.CarUFO", "PetSystems.StrayGoToLot",
+            "Services.ServiceSituation",
+            "Situations.AlienAbductionSituation", "Situations.AlienSituation", "Situations.BarBrawlSituation",
+            "Situations.ImprovedProtestSituation", "Situations.NpcParty", "Situations.ParentsLeavingTownSituation",
+            "Situations.TrickOrTreatSituation", "Situations.UFOInvasionSituation", "Situations.WelcomeWagonSituation",
+            "ProductVersion/EP1 EP2 EP3 EP4 EP5 EP6 EP7 EP8 EP9 EP10 EP11", "Weather/Rain", "Season/Summer",
+            "GameObjectHitType/Terrain", "Utilities.TimeUnit/Hours", "OutfitCategories/Everyday",
+            "Situations.Party+PartyType/NpcParty", "Interactions.InteractionPriorityLevel/UserDirected High",
+            "PetSystems.PetPoolType/StrayCat StrayDog WildHorse Unicorn", "ActorSystems.Origin/None",
+            "ActorSystems.BuffNames/Germy", "Services.ServiceType/Burglar Repoman FakeMetaAutonomy Magician", "Opportunities.OpportunityNames",
+            "CAS.SimDescription+DeathType/None MummyCurse Meteor Thirst HauntingCurse Transmuted JellyBeanDeath Freeze Robot "
+                + "BluntForceTrauma Ranting Shark ScubaDrown MermaidDehydrated HumanStatue WateryGrave InvisibleSim FutureUrnstoneHologram "
+                + "Jetpack Causality Electrocution PetOldAgeGood"
+        })
+            try
+            {
+                var parts = name.Split('/');
+                var named = (Type)resolve.Invoke(game, new object[] { parts[0] });
+                if (parts.Length == 2)
+                    foreach (string value in parts[1].Split(' '))
+                        if (!Enum.IsDefined(named, value))
+                            missing.Add(parts[0] + " has no " + value);
+            }
+            catch (TargetInvocationException error)
+            {
+                missing.Add(error.InnerException.Message);
+            }
+        Require(missing.Count == 0, "in the installed assemblies:\n" + string.Join("\n", missing.ToArray()));
+        Console.WriteLine("verified " + found + " members of the events in the installed assemblies");
+    }
+
+    private static object Request(string value, bool family = true)
+    {
+        Log.Clear();
+        Simulator.Tasks.Clear();
+        Simulator.Dropped = 0;
+        Service.AllServices.Clear();
+        if (family)
+        {
+            home = new Household();
+            ada = new Sim("Ada Lane", 1) { Household = home, LotHome = new Lot(7) };
+            home.AllActors.Add(ada);
+            LotManager.Actors.Clear();
+            LotManager.Actors.Add(ada);
+            PlumbBob.SelectedActor = ada;
+        }
+        return Activator.CreateInstance(typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveEvents", true), Any, null,
+            new object[]
+            {
+                new[] { typeof(LiveEventsTests).Assembly }, home, value, Minute, new Action<string>(Log.Add)
+            }, null);
+    }
+
+    private static void Observe(object events, long minute)
+    {
+        events.GetType().GetMethod("Observe", Any).Invoke(events, new object[] { minute * Minute });
+    }
+
+    private static void Stop(object events)
+    {
+        events.GetType().GetMethod("Stop", Any).Invoke(events, null);
+    }
+
+    private static bool Logged(string text)
+    {
+        return Log.Exists(line => line.StartsWith(Start + text));
+    }
+
+    private static void RequireOnly(string text)
+    {
+        Require(Log.Count == 1 && Logged(text), "expected only: " + text);
+        Log.Clear();
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException("Live events check failed: " + message + "\n" + string.Join("\n", Log));
+    }
+}
+
+namespace Sims3.SimIFace
+{
+    public struct ObjectGuid
+    {
+        private readonly ulong mValue;
+        public ObjectGuid(ulong value) { mValue = value; }
+        public override string ToString() { return mValue.ToString(); }
+    }
+
+    public enum ProductVersion { EP2, EP3, EP8 }
+
+    public static class GameUtils
+    {
+        public static readonly HashSet<ProductVersion> Packs = new HashSet<ProductVersion>();
+        public static bool IsInstalled(ProductVersion pack) { return Packs.Contains(pack); }
+    }
+
+    public static class Queries
+    {
+        public static readonly List<object> Objects = new List<object>();
+        public static object[] GetObjects(Type type) { return Objects.FindAll(type.IsInstanceOfType).ToArray(); }
+    }
+
+    public static class Simulator
+    {
+        public static readonly List<object> Tasks = new List<object>();
+        public static bool Refuse;
+        public static int Dropped;
+
+        public static ulong AddObject(object task)
+        {
+            if (Refuse)
+                throw new InvalidOperationException("no task");
+            Tasks.Add(task);
+            return 1;
+        }
+
+        // The game's task ends an exception without a word.
+        public static void RunTasks()
+        {
+            foreach (Sims3.Gameplay.OneShotFunctionTask task in Tasks)
+                try { task.Function(); }
+                catch (Exception) { Dropped++; }
+            Tasks.Clear();
+        }
+    }
+}
+
+namespace Sims3.UI
+{
+    public delegate string GreyedOutTooltipCallback();
+}
+
+namespace Sims3.Gameplay
+{
+    public delegate void Function();
+
+    public sealed class OneShotFunctionTask
+    {
+        public OneShotFunctionTask(Function function) { Function = function; }
+        public Function Function { get; private set; }
+    }
+}
+
+namespace Sims3.Gameplay.Interfaces
+{
+    public interface IGameObject { }
+    public interface IActor { }
+}
+
+namespace Sims3.Gameplay.Abstracts
+{
+    public class ScriptObject
+    {
+        public virtual bool HasBeenDestroyed { get; set; }
+    }
+
+    public class GameObject : ScriptObject, Interfaces.IGameObject
+    {
+        public GameObject(ulong id) { ObjectId = new ObjectGuid(id); }
+        public ObjectGuid ObjectId { get; private set; }
+    }
+}
+
+namespace Sims3.Gameplay.CAS
+{
+    public enum CASAgeGenderFlags { Teen, Adult }
+
+    public sealed class SimDescription
+    {
+        public enum DeathType { None, OldAge, Thirst }
+        public string FullName { get; set; }
+        public CASAgeGenderFlags Age { get; set; }
+        public DeathType DeathStyle { get; set; }
+        public bool IsDead { get { return DeathStyle != DeathType.None; } }
+        public bool IsHuman { get { return true; } }
+        public bool IsGhost { get { return false; } }
+        public bool IsVampire { get { return false; } }
+        public Sim CreatedSim { get; set; }
+
+        public static SimDescription Find(ulong id)
+        {
+            return id == 5 ? new SimDescription { FullName = "Cy Old" } : null;
+        }
+    }
+
+    public sealed class Household
+    {
+        private readonly List<Sim> actors = new List<Sim>();
+        public List<Sim> AllActors { get { return actors; } }
+        public int DelinquentFunds { get; set; }
+        public List<SimDescription> SimDescriptions = new List<SimDescription>();
+
+        public static Household Find(ulong id)
+        {
+            var found = new Household();
+            found.SimDescriptions.Add(new SimDescription { FullName = "Di Old" });
+            return id == 6 ? found : null;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Interactions
+{
+    public enum InteractionTestResult { Pass, Def_TestFailed }
+    public enum InteractionPriorityLevel { UserDirected }
+
+    public struct InteractionPriority
+    {
+        public InteractionPriority(InteractionPriorityLevel level) { }
+    }
+
+    public interface InteractionDefinition
+    {
+        InteractionTestResult Test(ref InteractionInstanceParameters parameters, ref Sims3.UI.GreyedOutTooltipCallback tooltip);
+        InteractionInstance CreateInstanceFromParameters(ref InteractionInstanceParameters parameters);
+    }
+
+    public interface IImmediateInteraction { }
+
+    public class InteractionInstance
+    {
+        public Func<bool> Body;
+        public bool RunInteraction() { return Body(); }
+    }
+
+    public struct InteractionInstanceParameters
+    {
+        public readonly Autonomy.InteractionObjectPair Pair;
+        public InteractionInstanceParameters(Autonomy.InteractionObjectPair pair, Interfaces.IActor actor,
+            InteractionPriority priority, bool autonomous, bool cancellable) { Pair = pair; }
+    }
+}
+
+namespace Sims3.Gameplay.Autonomy
+{
+    public sealed class InteractionObjectPair
+    {
+        public InteractionObjectPair(Interactions.InteractionDefinition definition, Interfaces.IGameObject target)
+        {
+            Target = target;
+        }
+
+        public Interfaces.IGameObject Target { get; private set; }
+    }
+
+    public abstract class Situation
+    {
+        public static List<Situation> sAllSituations = new List<Situation>();
+        private readonly Dictionary<Sim, bool> sims = new Dictionary<Sim, bool>();
+        protected Situation(Lot lot) { Lot = lot; }
+        public Lot Lot { get; private set; }
+        public Situation Child { get; set; }
+        public ICollection<Sim> SimsWithInteractions { get { return sims.Keys; } }
+    }
+}
+
+namespace Sims3.Gameplay.ActorSystems
+{
+    public sealed class InteractionQueue
+    {
+        public readonly List<Interactions.InteractionInstance> InteractionList =
+            new List<Interactions.InteractionInstance>();
+    }
+}
+
+namespace Sims3.Gameplay.StoryProgression
+{
+    public abstract class StoryAction
+    {
+        public string Key;
+        public virtual bool IsValid() { return Key == "Kill Elder"; }
+        public abstract void Execute();
+        public override string ToString() { return Key; }
+    }
+
+    public sealed class KillElder : StoryAction
+    {
+        public ulong mSimDescriptionId = 5;
+        public ulong mHouseholdId = 6;
+        public ulong mLotId = 7;
+        public override void Execute() { mSimDescriptionId = 0; }
+    }
+
+    public sealed class StoryProgressionService
+    {
+        public struct StoryActionCreationParams
+        {
+            public readonly string ActionKey;
+            public StoryActionCreationParams(string key) { ActionKey = key; }
+        }
+
+        private static readonly StoryProgressionService sService = new StoryProgressionService();
+        private readonly Dictionary<string, bool> mActionFactories =
+            new Dictionary<string, bool> { { "Kill Elder", true }, { "Move Out", true } };
+
+        public static StoryAction CreateAction(StoryActionCreationParams parameters)
+        {
+            return sService.mActionFactories.ContainsKey(parameters.ActionKey)
+                ? new KillElder { Key = parameters.ActionKey } : null;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Seasons
+{
+    public static class SeasonsManager
+    {
+        public static bool CanSimBeStruckByLightning(Sim sim) { return true; }
+    }
+}
+
+namespace Sims3.Gameplay.Actors
+{
+    public sealed class Sim : Abstracts.GameObject, Interfaces.IActor
+    {
+        private sealed class GetStruckByLightning : Interactions.InteractionInstance { }
+
+        public string Killed;
+
+        public Sim(string name, ulong id) : base(id)
+        {
+            SimDescription = new SimDescription { FullName = name, CreatedSim = this };
+            InteractionQueue = new ActorSystems.InteractionQueue();
+        }
+
+        public SimDescription SimDescription { get; private set; }
+        public Household Household { get; set; }
+        public Lot LotHome { get; set; }
+        public ActorSystems.InteractionQueue InteractionQueue { get; private set; }
+        public bool CanBeKilled() { return true; }
+
+        public bool Kill(SimDescription.DeathType cause)
+        {
+            Killed = cause.ToString();
+            return true;
+        }
+
+        public void PushGetStruckByLightning()
+        {
+            InteractionQueue.InteractionList.Add(new Interactions.InteractionInstance());
+            InteractionQueue.InteractionList.Add(new GetStruckByLightning());
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Core
+{
+    public sealed class Lot
+    {
+        private readonly ulong id;
+        public Lot(ulong id) { this.id = id; }
+        public ulong LotId { get { return id; } }
+        public bool IsCommunityLot { get; set; }
+    }
+
+    public static class PlumbBob
+    {
+        public static Sim SelectedActor { get; set; }
+    }
+
+    public static class LotManager
+    {
+        private static readonly List<Sim> List = new List<Sim>();
+        public static IList<Sim> Actors { get { return List; } }
+        public static readonly List<Lot> AllLots = new List<Lot>();
+    }
+
+    public static class Cheats
+    {
+        public sealed class TriggerAgeTransition : Interactions.InteractionInstance, Interactions.IImmediateInteraction
+        {
+            public static Interactions.InteractionTestResult Answer;
+            public static readonly Interactions.InteractionDefinition Singleton = new Definition();
+
+            private sealed class Definition : Interactions.InteractionDefinition
+            {
+                public Interactions.InteractionTestResult Test(ref Interactions.InteractionInstanceParameters parameters,
+                    ref Sims3.UI.GreyedOutTooltipCallback tooltip)
+                {
+                    tooltip = () => "does not age";
+                    return Answer;
+                }
+
+                public Interactions.InteractionInstance CreateInstanceFromParameters(
+                    ref Interactions.InteractionInstanceParameters parameters)
+                {
+                    return new TriggerAgeTransition { Body = () => true };
+                }
+            }
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Services
+{
+    public static class Services
+    {
+        public static List<Service> AllServices { get { return Service.AllServices; } }
+    }
+
+    public enum ServiceType { Burglar, Repoman, Maid }
+
+    public sealed class Service
+    {
+        public static readonly List<Service> AllServices = new List<Service>();
+        public readonly List<string> Calls = new List<string>();
+        public ServiceType ServiceType { get; private set; }
+        public bool IsRequested;
+        public string Error;
+        public string ErrorAfterRequest;
+
+        public static Service Add(string kind)
+        {
+            var service = new Service { ServiceType = (ServiceType)Enum.Parse(typeof(ServiceType), kind) };
+            AllServices.Add(service);
+            return service;
+        }
+
+        public void MakeServiceRequest(Lot lot, bool active, ObjectGuid sim)
+        {
+            Calls.Add("lot " + lot.LotId + " " + active + " " + sim);
+            IsRequested = active;
+            Error = ErrorAfterRequest;
+        }
+
+        public bool IsServiceRequested(Lot lot)
+        {
+            if (Error != null)
+                throw new InvalidOperationException(Error);
+            return IsRequested;
+        }
+
+        public bool IsAnySimAssignedToLot(Lot lot) { return false; }
+    }
+
+    public class ServiceSituation : Autonomy.Situation
+    {
+        public readonly Service Service;
+        public Sim Worker;
+
+        public ServiceSituation(Service service, Lot lot) : base(lot)
+        {
+            Service = service;
+            sAllSituations.Add(this);
+        }
+    }
+
+    public sealed class BurglarSituation : ServiceSituation
+    {
+        public sealed class Steal : Autonomy.Situation
+        {
+            public Steal() : base(null) { }
+        }
+
+        public readonly List<Sim> Helpers = new List<Sim>();
+        public BurglarSituation(Service service, Lot lot) : base(service, lot) { }
+    }
+}
+
+namespace Sims3.Gameplay.Situations
+{
+    public sealed class UFOInvasionSituation : Autonomy.Situation
+    {
+        public static string Last;
+        public readonly Sim Invader;
+
+        private UFOInvasionSituation(Lot lot, Sim invader) : base(lot) { Invader = invader; }
+
+        public static UFOInvasionSituation Create(Lot lot, Sim invader, CarUFO ufo, bool fromInventory)
+        {
+            var situation = new UFOInvasionSituation(lot, invader);
+            sAllSituations.Add(situation);
+            Last = "lot " + lot.LotId + " UFO " + ufo.ObjectId;
+            return situation;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.Island
+{
+    public static class UnchartedIslandMarker
+    {
+        public static bool DoesLotHaveUnchartedIslandMarker(Lot lot) { return false; }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.Vehicles
+{
+    public sealed class CarUFO : Abstracts.GameObject
+    {
+        public bool LaserCannons;
+        public bool HasJig;
+
+        public CarUFO(ulong id) : base(id) { }
+        public bool CreateInvasionJig() { return HasJig = true; }
+        public void CleanupInvasionJig() { HasJig = false; }
+        public bool TryPlaceInvasionJigAtRandomSpot(Lot lot, bool testOnly) { return HasJig && testOnly; }
+
+        private sealed class InvadeCommunityLot
+        {
+            public static readonly Interactions.InteractionDefinition Singleton = new Definition();
+            private static bool IsInvadableLotType(Lot lot) { return true; }
+            private static bool DoesLotHaveShellOnIt(Lot lot) { return false; }
+
+            private sealed class Definition : Interactions.InteractionDefinition
+            {
+                public Interactions.InteractionTestResult Test(ref Interactions.InteractionInstanceParameters parameters,
+                    ref Sims3.UI.GreyedOutTooltipCallback tooltip)
+                {
+                    if (((CarUFO)parameters.Pair.Target).LaserCannons)
+                        return Interactions.InteractionTestResult.Pass;
+                    tooltip = () => "needs lasers";
+                    return Interactions.InteractionTestResult.Def_TestFailed;
+                }
+
+                public Interactions.InteractionInstance CreateInstanceFromParameters(
+                    ref Interactions.InteractionInstanceParameters parameters)
+                {
+                    throw new InvalidOperationException("the invasion asks the player for a lot");
+                }
+            }
+        }
+    }
+}

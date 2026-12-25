@@ -84,6 +84,48 @@ impl SavedSearchWorld<'_> {
         })
     }
 
+    /// A wall or fence of `level` between two points, for an object that a
+    /// slot of another one holds. The original asks for the kind of the first
+    /// segment it meets alone. Its order is not known, so segments of which
+    /// only some count leave the answer open.
+    #[cfg(native_stubs)]
+    pub(crate) fn line_wall(
+        &self,
+        lot: u64,
+        line: [Point; 2],
+        level: i32,
+    ) -> Result<Crossing, Unsupported> {
+        let walls = self.lot_walls(lot)?;
+        let mut met = Vec::new();
+        for edge in &walls.graph.edges {
+            let [a, b] = edge.vertices.map(|v| walls.graph.vertices.get(&v));
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(Unsupported);
+            };
+            let wall = [a.position, b.position];
+            if a.floor == level && crate::save_handles::segment_crosses_wall(line, wall) {
+                let segment = walls.segment(self.package, lot, edge.id);
+                met.push((edge.id, segment.map(|segment| segment.solid)));
+            }
+        }
+        let Some(&(first, _)) = met.first() else {
+            return Ok(Crossing::Clear);
+        };
+        if met.iter().all(|(_, solid)| *solid == Some(None)) {
+            return Ok(Crossing::Clear);
+        }
+        // A low fence has the code of any other fence here.
+        let code = |solid: Option<Option<u64>>| solid.flatten().map(|code| code.min(0x47));
+        let codes: Option<Vec<_>> = met.iter().map(|&(_, solid)| code(solid)).collect();
+        Ok(match codes {
+            Some(codes) => {
+                let same = codes.iter().all(|&code| code == codes[0]);
+                Crossing::Blocked(first, same.then_some(codes[0]))
+            }
+            None => Crossing::Unread(first),
+        })
+    }
+
     /// The wall or fence that stands on this edge between two corners of the
     /// tile grid, for objects that need the edge free.
     pub(crate) fn edge_wall(

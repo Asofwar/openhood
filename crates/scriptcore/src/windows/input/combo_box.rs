@@ -504,7 +504,7 @@ impl Router<'_> {
 
     fn combo_bar(&self, grid: u32, bar: u32, point: [f32; 2], kind: u32) {
         let regions = (kind == DOWN)
-            .then(|| image_frame::scrollbar_regions(self.windows, bar))
+            .then(|| image_frame::control_regions(self.windows, bar))
             .flatten();
         let mut registry = lock(self.windows);
         let r = &mut *registry;

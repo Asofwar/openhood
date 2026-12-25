@@ -39,6 +39,16 @@ impl NativeObjects {
         ))
     }
 
+    /// The pose of an attached object in the frame of its holder, through
+    /// the static slot frame. `None` for a root and an unread slot.
+    pub fn held_transform(&self, guid: u64) -> Option<NativeTransform> {
+        let handle = self.handle_for_guid(guid)?;
+        let local = self.get(handle)?.transform?;
+        let (_, slot) = self.binding(handle, local.parent?.guid)?;
+        let slot = self.record_frames.get(&handle).unwrap_or(&slot);
+        Some(NativeTransform::from_slot(slot).compose_child(local))
+    }
+
     /// Write the pose computed in the current reference frame. Resolve
     /// and validate the complete subtree before modifying any component.
     pub fn write_edit_pose(&mut self, guid: u64, local: NativeTransform) -> Option<()> {

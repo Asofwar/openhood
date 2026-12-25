@@ -1,18 +1,23 @@
 //! Window-manager mouse messages. Only the simulation thread may call a script.
 use super::*;
 use crate::ui_frame::{LivePointerV1, UiMouseV1};
+use std::time::Instant;
 
 mod button;
 mod combo_box;
 mod focus;
+mod grid_control;
 mod hit;
+mod pick_wait;
 mod scroll;
+mod slider;
 #[cfg(test)]
 mod tests;
 mod trigger_dispatch;
 
 pub(crate) use focus::{get_capture, get_focus, release_capture, set_capture, set_focus};
 pub(super) use hit::window_at;
+pub(super) use slider::Parts as SliderParts;
 
 pub(super) fn close_hidden_combo() {
     router().close_hidden_combo();
@@ -48,6 +53,7 @@ pub(super) struct Input {
     trigger_capture: Option<u32>,
     scroll_press: Option<scroll::Press>,
     popup: Option<Box<combo_box::Popup>>,
+    pick_wait: Option<pick_wait::PickWait>,
 }
 
 enum Packet {
@@ -244,6 +250,8 @@ impl Router<'_> {
             if self.trigger_pointer(window, event)
                 || self.handled(event)
                 || self.scroll_control(event)
+                || self.grid_control(event)
+                || self.slider_control(event)
                 || self.button(window, input.kind)
                 || self.combo_control(event)
             {
@@ -306,10 +314,15 @@ impl WindowRegistry {
 pub(super) fn process() {
     let queue = std::mem::take(&mut lock(&WINDOWS).input.queue);
     let router = router();
-    for input in queue {
-        router.dispatch(input);
+    let now = Instant::now();
+    let mut waiting = router.drain(queue, &crate::user_tools::has_tool, now);
+    if !waiting.is_empty() {
+        // The host may have queued more in the meantime.
+        let queue = &mut lock(&WINDOWS).input.queue;
+        waiting.append(queue);
+        *queue = waiting;
     }
-    router.held_arrow(std::time::Instant::now());
+    router.held_arrow(now);
 }
 
 /// Called after the children detach but while the parent link still exists.

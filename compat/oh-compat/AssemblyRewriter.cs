@@ -104,6 +104,11 @@ namespace OpenHood.Compat
                     + error.GetType().Name + ": " + error.Message.Replace("\r", "").Replace("\n", " "));
         }
 
+        internal static bool HasUnread
+        {
+            get { return unread.Count != 0; }
+        }
+
         internal static bool IsUnread(ModuleDefinition module)
         {
             return unread.Contains(module.Mvid);

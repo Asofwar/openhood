@@ -7,8 +7,8 @@ use oh_dbpf::Tgi;
 
 use crate::ui_image_frame::{UiImageKeyV1, UiImageV1};
 use crate::windows::{
-    PropertyValue, Window, COMBO_BOX_CLASS, DIALOG_CLASS, SCROLLBAR_CLASS, SCROLLBAR_MIN,
-    SCROLLBAR_ORIENTATION, SCROLLBAR_TOP, SCROLLBAR_VALUE, SCROLLBAR_VISIBLE,
+    input::SliderParts, PropertyValue, Window, COMBO_BOX_CLASS, DIALOG_CLASS, SCROLLBAR_CLASS,
+    SCROLLBAR_MIN, SCROLLBAR_ORIENTATION, SCROLLBAR_TOP, SCROLLBAR_VALUE, SCROLLBAR_VISIBLE,
 };
 
 type Size = [f32; 2];
@@ -24,7 +24,7 @@ enum Kind {
         visible: i32,
         minimum_thumb: i32,
     },
-    Slider,
+    Slider(SliderParts),
     Spinner,
     Combo {
         right: bool,
@@ -63,9 +63,12 @@ impl Control {
                 }
             }
             0x2f00_bdb3 => {
-                result.vertical = word(0xeec1_e004) == Some(2);
-                result.range = [num(0xeec1_e002), num(0xeec1_e001), num(0xeec1_e003)];
-                Kind::Slider
+                // A slider is vertical with a maximum of 256 until a layout or
+                // a script says otherwise.
+                result.vertical = word(0xeec1_e004) != Some(1);
+                let max = word(0xeec1_e003).unwrap_or(256) as i32;
+                result.range = [num(0xeec1_e002), num(0xeec1_e001), max];
+                Kind::Slider(window.slider)
             }
             0x4f06_3bb3 => {
                 result.vertical = word(0xeec1_f006) == Some(2);
@@ -100,6 +103,15 @@ impl Control {
     }
 
     pub(super) fn part_state(&self, part: usize) -> u32 {
+        if let Kind::Slider(parts) = self.kind {
+            // The high bit marks a vertical control, the low bit a disabled one.
+            return self.state
+                | if self.state & 1 == 0 {
+                    parts.state(part)
+                } else {
+                    0
+                };
+        }
         if let Kind::Combo { hot, pressed, .. } = self.kind {
             if self.state == 0 {
                 if pressed == Some(part) {
@@ -116,7 +128,7 @@ impl Control {
     pub(super) fn order(&self) -> &'static [usize] {
         match self.kind {
             Kind::Scrollbar { .. } => &[0, 4, 3, 1, 6, 2, 5],
-            Kind::Slider => &[0, 2, 1],
+            Kind::Slider(_) => &[0, 2, 1],
             Kind::Combo { .. } if self.flags & 2 != 0 => &[0, 1],
             Kind::Combo { .. } | Kind::Spinner | Kind::IconButton => &[0, 1, 2],
             Kind::Dialog if self.flags & 8 != 0 => &[0, 1],
@@ -177,7 +189,7 @@ impl Control {
                 regions[5] = along(pos + length, end, sizes[5][cross]);
                 regions[6] = along(end, span, sizes[6][cross]);
             }
-            Kind::Slider => {
+            Kind::Slider(_) => {
                 let mut thumb = sizes[1];
                 if thumb == [0.; 2] {
                     thumb[main] = breadth.min(span * 0.5);
@@ -194,7 +206,14 @@ impl Control {
                     pos = travel - pos;
                 }
                 regions[1] = along(pos, pos + thumb[main], thumb[cross]);
-                regions[2] = along(0., span, sizes[2][cross]);
+                // A slider without a track image still takes clicks on all of
+                // its breadth.
+                let track = if sizes[2] == [0.; 2] {
+                    breadth
+                } else {
+                    sizes[2][cross]
+                };
+                regions[2] = along(0., span, track);
             }
             Kind::Spinner => {
                 let (first, last) = if self.vertical { (1, 2) } else { (2, 1) };
