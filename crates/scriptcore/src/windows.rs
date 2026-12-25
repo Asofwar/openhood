@@ -298,6 +298,10 @@ struct Window {
     procedures: bool,
     /// The layout procedures in list order, as far as OpenHood knows them.
     layouts: Vec<LayoutProc>,
+    /// How many of `layouts` run before the script procedure. The list puts a
+    /// new procedure in front of those of its priority, and all have the same
+    /// one, so the script comes before every layout read from a resource.
+    before_script: usize,
     /// The area in use (`+0x40`), in the parent's coordinates. `None` when
     /// OpenHood cannot tell it.
     actual: Option<[f32; 4]>,
@@ -334,10 +338,25 @@ impl Window {
         }
     }
 
+    /// A new procedure goes first, ahead of the script's too.
+    fn insert_procedure(&mut self, procedure: LayoutProc) {
+        self.layouts.insert(0, procedure);
+        self.before_script += 1;
+        self.procedures = true;
+    }
+
+    /// Remove procedures and keep the script's place among the rest.
+    fn retain_procedures(&mut self, keep: impl Fn(&LayoutProc) -> bool) {
+        self.before_script = self.layouts[..self.before_script]
+            .iter()
+            .filter(|&layout| keep(layout))
+            .count();
+        self.layouts.retain(keep);
+    }
+
     fn remove_trigger_procedures(&mut self) -> bool {
         let count = self.layouts.len();
-        self.layouts
-            .retain(|layout| !matches!(layout, LayoutProc::Hook { .. }));
+        self.retain_procedures(|layout| !matches!(layout, LayoutProc::Hook { .. }));
         if self.layouts.len() == count {
             return false;
         }
@@ -695,6 +714,7 @@ impl Window {
             parent: None,
             procedures: false,
             layouts: Vec::new(),
+            before_script: 0,
             actual: None,
             native: false,
             loaded_state: dirty,
@@ -803,8 +823,14 @@ impl WindowRegistry {
     /// Start with the requested area. An attached window's procedures adjust
     /// it against the parent's actual area.
     fn placed(&self, handle: u32) -> Option<[f32; 4]> {
+        self.adjusted(handle, self.requested(handle)?, false)
+            .and_then(|area| self.adjusted(handle, area, true))
+    }
+
+    /// Run the procedures before the script's (`after_script` false) or those
+    /// after it over `area`.
+    fn adjusted(&self, handle: u32, mut area: [f32; 4], after_script: bool) -> Option<[f32; 4]> {
         let window = self.windows.get(&handle)?;
-        let mut area = self.requested(handle)?;
         if window.attached && window.procedures {
             if window.layouts.is_empty() {
                 return None;
@@ -812,7 +838,8 @@ impl WindowRegistry {
             // Only a positioning procedure reads the parent. The main window
             // can have a trigger hook, but never has a parent.
             let parent = window.parent.and_then(|id| self.windows.get(&id)?.actual);
-            for layout in &window.layouts {
+            let (before, after) = window.layouts.split_at(window.before_script);
+            for layout in if after_script { after } else { before } {
                 if let LayoutProc::Effect(id) = layout {
                     self.effects.grow(*id, &mut area);
                 } else {
@@ -829,25 +856,6 @@ impl WindowRegistry {
         if let Some(window) = self.windows.get_mut(&handle) {
             window.actual = actual;
         }
-    }
-
-    /// Place one window and return its previous area and pending event. An
-    /// attached window registered for `0xF` receives the adjusted area.
-    fn place_and_notify(&mut self, handle: u32) -> Option<(Option<[f32; 4]>, Option<UiEvent>)> {
-        let window = self.windows.get(&handle)?;
-        let old = window.actual;
-        let attached = window.attached;
-        self.place(handle);
-        let event = match self.windows.get(&handle) {
-            Some(window) if attached && window.events.contains(&AREA_CHANGE_MESSAGE) => {
-                window.actual.map(|area| UiEvent {
-                    area,
-                    ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
-                })
-            }
-            _ => None,
-        };
-        Some((old, event))
     }
 
     /// Bit 4 of `+0x1F9` records window flag `0x400` on an ancestor. Propagate
@@ -1276,15 +1284,52 @@ fn window_event(handle: u32, kind: u32, argument: i32) -> UiEvent {
     }
 }
 
-/// After the requested area changes, notify the script without holding the
-/// lock, before moving children.
+/// Place one window and return its previous area. The script procedure of an
+/// attached window registered for `0xF` runs in its turn, without the lock: it
+/// sees the area as the procedures before it left it, and the rest continue
+/// from whatever area the script leaves. Outer `None` means no such window,
+/// inner `None` an unknown area.
+fn place_and_notify(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    handle: u32,
+) -> Option<Option<[f32; 4]>> {
+    let mut registry = lock(windows);
+    let window = registry.windows.get(&handle)?;
+    let old = window.actual;
+    if !window.attached || !window.events.contains(&AREA_CHANGE_MESSAGE) {
+        registry.place(handle);
+        return Some(old);
+    }
+    let area = registry
+        .requested(handle)
+        .and_then(|area| registry.adjusted(handle, area, false));
+    if let Some(window) = registry.windows.get_mut(&handle) {
+        window.actual = area;
+    }
+    drop(registry);
+    let Some(area) = area else {
+        return Some(old);
+    };
+    events(UiEvent {
+        area,
+        ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
+    });
+    let mut registry = lock(windows);
+    let area = registry.windows.get(&handle)?.actual;
+    let area = area.and_then(|area| registry.adjusted(handle, area, true));
+    if let Some(window) = registry.windows.get_mut(&handle) {
+        window.actual = area;
+    }
+    Some(old)
+}
+
+/// After the requested area changes, notify the script, then move the
+/// children.
 fn move_window(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
-    let Some((old, event)) = lock(windows).place_and_notify(handle) else {
+    let Some(old) = place_and_notify(windows, events, handle) else {
         return;
     };
-    if let Some(event) = event {
-        events(event);
-    }
     let again = lock(windows).children_after_move(handle, old);
     for child in again {
         relayout(windows, events, child);
@@ -1295,12 +1340,7 @@ fn move_window(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle
 /// Reposition the window (slot `0x94`, message `0xF` to the script), then each
 /// child.
 fn relayout(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
-    let event = lock(windows)
-        .place_and_notify(handle)
-        .and_then(|(_, event)| event);
-    if let Some(event) = event {
-        events(event);
-    }
+    place_and_notify(windows, events, handle);
     grid::resized(windows, events, handle);
     let children = lock(windows)
         .windows
@@ -1340,42 +1380,27 @@ fn add_child(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), parent: 
 /// attach, with preload first on later attachments. The script procedure
 /// forwards only registered message types.
 fn attach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), handle: u32) {
-    let (children, area_change) = {
+    let (children, unknown_area) = {
         let mut registry = lock(windows);
         let Some(window) = registry.attach_instance(handle) else {
             return;
         };
-        let state = (
-            window.children.clone(),
-            window.events.contains(&AREA_CHANGE_MESSAGE),
-        );
-        registry.place(handle);
+        let children = window.children.clone();
+        let listens = window.events.contains(&AREA_CHANGE_MESSAGE);
         registry.sync_tick(handle);
-        state
+        let unknown = listens
+            && registry
+                .requested(handle)
+                .and_then(|area| registry.adjusted(handle, area, false))
+                .is_none();
+        (children, unknown)
     };
-    if area_change {
-        // The script sees the area produced by preceding procedures, or the
-        // actual area if there are none.
-        let area = {
-            let registry = lock(windows);
-            registry
-                .windows
-                .get(&handle)
-                .filter(|window| !window.procedures)
-                .and_then(|window| window.actual)
-        };
-        match area {
-            Some(area) => events(UiEvent {
-                area,
-                ..window_event(handle, AREA_CHANGE_MESSAGE, 0)
-            }),
-            None => {
-                // The script procedure's place among layouts is unknown.
-                trace_property_failure("UIManager_RegisterEventImpl", handle, AREA_CHANGE_MESSAGE);
-                crate::saved_native_reader::record_unimplemented("UIManager_RegisterEventImpl");
-            }
-        }
+    if unknown_area {
+        // The script would miss an area change it registered for.
+        trace_property_failure("UIManager_RegisterEventImpl", handle, AREA_CHANGE_MESSAGE);
+        crate::saved_native_reader::record_unimplemented("UIManager_RegisterEventImpl");
     }
+    place_and_notify(windows, events, handle);
     for child in children {
         attach(windows, events, child);
     }
@@ -2506,8 +2531,7 @@ fn setup_scrollbars_with(
         drop(registry);
         return lay_out_scroll_bars(windows, events, handle, modes);
     }
-    window.procedures = true;
-    window.layouts.insert(0, LayoutProc::Scroll(modes));
+    window.insert_procedure(LayoutProc::Scroll(modes));
     true
 }
 
@@ -2814,6 +2838,7 @@ pub(crate) unsafe fn grid_generic_from(
     };
     let (mut a, mut b, mut c) = (read(first) as i32, read(second) as i32, read(third));
     let mut f = f32::from_bits(read(fourth));
+    let arguments = (a, b, c, f);
     let result = grid_generic_events(
         &WINDOWS,
         &send_to_script,
@@ -2823,7 +2848,11 @@ pub(crate) unsafe fn grid_generic_from(
         &mut b,
         &mut c,
         &mut f,
-    )?;
+    );
+    if result.is_none() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        eprintln!("{}", grid_failure_line(handle, operation, arguments));
+    }
+    let result = result?;
     for (pointer, value) in [
         (first, a as u32),
         (second, b as u32),
@@ -2835,6 +2864,15 @@ pub(crate) unsafe fn grid_generic_from(
         }
     }
     Some(i8::from(result))
+}
+
+/// One native carries every grid operation, so its refusal names the one that
+/// failed and the arguments it was called with.
+fn grid_failure_line(handle: u32, operation: u32, (a, b, c, f): (i32, i32, u32, f32)) -> String {
+    format!(
+        "UI_FAIL entry=UIManager_GridGenericImpl window={handle} operation={operation} \
+         a={a} b={b} c={c:#010X} f={f}"
+    )
 }
 
 /// Image types with dedicated readers. The lookup ignores the two low bits.
@@ -3291,29 +3329,13 @@ fn set_uint32_with(
     )
 }
 
-/// Moving an attached window sends message 0xF and lays out children again. A
-/// script handler alongside layouts sees an area that depends on procedure
-/// order, which OpenHood cannot resolve. `ScrollWindow`, trigger procedures
-/// and all effects except `Grow` leave the area unchanged, so their order is
-/// immaterial.
+/// Moving an attached window sends message 0xF and lays out children again.
+/// Whether the move meets a procedure whose effect on the area is unknown.
 fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
     let Some(window) = registry.windows.get(&handle) else {
         return false;
     };
-    let lays_out = window.layouts.iter().any(|layout| {
-        registry.effects.is_grow(layout)
-            || matches!(
-                layout,
-                LayoutProc::Simple(_)
-                    | LayoutProc::Center(_)
-                    | LayoutProc::Hud { .. }
-                    | LayoutProc::Proportional(_)
-            )
-    });
-    (window.procedures
-        && (window.layouts.is_empty()
-            || window.has_unknown_layout()
-            || (lays_out && window.events.contains(&AREA_CHANGE_MESSAGE))))
+    (window.procedures && (window.layouts.is_empty() || window.has_unknown_layout()))
         || window
             .children
             .iter()
@@ -4499,21 +4521,73 @@ mod tests {
                 (area_change(child, [1.0, 2.0, 3.0, 4.0]), child_area),
             ]
         );
-        // Beside a layout the area the script gets depends on the
-        // procedure order, which is not modelled.
-        {
-            let mut registry = lock(&windows);
-            let window = registry.windows.get_mut(&child).unwrap();
-            window.procedures = true;
-            window.layouts = vec![LayoutProc::Simple(0)];
+    }
+
+    #[test]
+    fn the_script_runs_before_the_layouts_and_after_later_procedures() {
+        let mut registry = WindowRegistry::new();
+        let (parent, _) = registry.create(WINDOW_CLASS).unwrap();
+        let (child, _) = registry.create(WINDOW_CLASS).unwrap();
+        registry.insert_child(parent, child).unwrap();
+        for (handle, area) in [
+            (parent, [0.0, 0.0, 100.0, 50.0]),
+            (child, [-10.0, -10.0, 0.0, 0.0]),
+        ] {
+            let window = registry.windows.get_mut(&handle).unwrap();
+            window
+                .properties
+                .insert(AREA_PROPERTY, PropertyValue::Rect(area));
         }
-        assert!(!set_rect_float_with(
+        registry.set_procedures(child, &[LayoutProc::Simple(10)]);
+        registry.set_registration(child, AREA_CHANGE_MESSAGE, true);
+        let windows = Mutex::new(registry);
+        let seen = RefCell::new(Vec::new());
+        let events = |event: UiEvent| {
+            let actual = lock(&windows).windows[&event.window].actual;
+            seen.borrow_mut().push((event.kind, event.area, actual));
+        };
+        // Attaching: the script gets the area of the layout file, then the
+        // right and bottom anchors move the window.
+        add_child(&windows, &events, MAIN_WINDOW, parent);
+        let requested = [-10.0, -10.0, 0.0, 0.0];
+        let from_file = (AREA_CHANGE_MESSAGE, requested, Some(requested));
+        assert_eq!(seen.take(), [from_file]);
+        assert_eq!(
+            lock(&windows).windows[&child].actual,
+            Some([90.0, 40.0, 100.0, 50.0])
+        );
+        // The same order when the parent grows.
+        assert!(set_rect_float_with(
             &windows,
-            &|_| {},
+            &events,
             parent,
             AREA_PROPERTY,
-            [0.0; 4]
+            [0.0, 0.0, 200.0, 60.0]
         ));
+        assert_eq!(seen.take(), [from_file]);
+        assert_eq!(
+            lock(&windows).windows[&child].actual,
+            Some([190.0, 50.0, 200.0, 60.0])
+        );
+        // A procedure added later goes in front of the script's, and the
+        // script keeps its place when that one leaves.
+        let place = || lock(&windows).windows[&child].before_script;
+        assert_eq!(place(), 0);
+        let hook =
+            triggers::register(&mut lock(&windows), child, 0, 0, false, Some(Vec::new())).unwrap();
+        assert_eq!(place(), 1);
+        assert!(triggers::remove_with(&mut lock(&windows), hook));
+        assert_eq!(place(), 0);
+        assert_eq!(lock(&windows).windows[&child].layouts.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_grid_call_names_its_operation() {
+        assert_eq!(
+            grid_failure_line(7, grid::GRID_REFRESH, (1, -2, 3, 0.5)),
+            "UI_FAIL entry=UIManager_GridGenericImpl window=7 operation=33 \
+             a=1 b=-2 c=0x00000003 f=0.5"
+        );
     }
 
     #[test]
@@ -4595,6 +4669,9 @@ mod tests {
         assert!(!area_reaches_procedures(&registry, window));
         let entry = registry.windows.get_mut(&window).unwrap();
         entry.layouts.push(LayoutProc::Simple(5));
+        assert!(!area_reaches_procedures(&registry, window));
+        let entry = registry.windows.get_mut(&window).unwrap();
+        entry.layouts.push(LayoutProc::Other);
         assert!(area_reaches_procedures(&registry, window));
         // A window whose only procedure was a trigger hook has none left.
         let entry = registry.windows.get_mut(&window).unwrap();
