@@ -150,6 +150,9 @@ pub(in crate::saved_native_reader) struct PlacementSubject {
     pub(super) sim_outline: bool,
     /// The catalog keeps the subject off platforms.
     off_platforms: bool,
+    /// The catalog has cutouts for a wall. Walls between such an object and
+    /// what it holds do not count.
+    pub(super) wall_cutouts: bool,
     own: Option<OwnAreas>,
     /// The attached objects with a test of their own, each with its pose in
     /// the subject's frame.
@@ -184,10 +187,13 @@ impl PlacementSubject {
             car_build_restriction(reader, subject)?;
         }
         let mut off_platforms = false;
+        // A Sim without areas of its own is refused with any cutout.
+        let mut wall_cutouts = false;
         let own = if areas.is_empty() {
             if !subject.spatial.sim {
                 let (catalog, _) = own_catalog(subject)?;
                 off_platforms = catalog.object_flags & NO_PLATFORM != 0;
+                wall_cutouts = !catalog.wall_cutouts.is_empty();
             }
             None
         } else {
@@ -195,6 +201,7 @@ impl PlacementSubject {
             let corners = joined_corners(reader, subject)?;
             let (catalog, _) = own_catalog(subject)?;
             off_platforms = catalog.object_flags & NO_PLATFORM != 0;
+            wall_cutouts = !catalog.wall_cutouts.is_empty();
             Some(OwnAreas {
                 owner,
                 model: model_box(reader, subject),
@@ -225,6 +232,7 @@ impl PlacementSubject {
             level,
             sim_outline: subject.spatial.sim && own.is_none(),
             off_platforms,
+            wall_cutouts,
             own,
             held: Vec::new(),
             held_subjects: RefCell::default(),
@@ -338,10 +346,10 @@ impl PlacementSubject {
         let mut ignored = test.ignored.to_vec();
         ignored.push(self.owner);
         ignored.extend(&self.contents);
-        let holder = Holder {
+        let holder = (!self.wall_cutouts).then_some(Holder {
             local: test.local,
             level: self.level,
-        };
+        });
         for &(guid, pose) in &self.held {
             let pose = subject.compose_child(pose);
             let [x, y, z] = pose.position;
@@ -359,7 +367,7 @@ impl PlacementSubject {
                 height: test.height,
                 ignored: &ignored,
             };
-            let refusal = held.refusal_from(world, test, Some(holder))?;
+            let refusal = held.refusal_from(world, test, holder)?;
             if refusal.is_some() {
                 return Ok(refusal);
             }

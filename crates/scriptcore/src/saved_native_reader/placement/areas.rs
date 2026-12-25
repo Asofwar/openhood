@@ -491,7 +491,9 @@ pub(in crate::saved_native_reader) fn sectors(
 }
 
 /// Where the object stands whose slot holds the subject of a test. No wall
-/// may part the two on the holder's level.
+/// may part the two on the holder's level. A holder whose catalog has cutouts
+/// for a wall, as a door, is not given: walls do not part it from what it
+/// holds.
 #[derive(Clone, Copy)]
 pub(super) struct Holder {
     pub(super) local: [f32; 2],
@@ -840,7 +842,8 @@ impl OwnAreas {
         let shape = check.shape.as_slice();
         let detail = |what: &str| check.detail(self.owner, what);
         let hit = area.intersection;
-        match world.area_wall(test.lot, shape, at, area.wall_exemptions()) {
+        let exempt = area.wall_exemptions();
+        match world.area_wall(test.lot, shape, at, exempt) {
             Ok(Crossing::Clear) => {}
             Ok(Crossing::Blocked(edge, code)) => {
                 let code = code.map(|code| (code, 0));
@@ -851,7 +854,9 @@ impl OwnAreas {
             }
             Err(Unsupported) => verdict.unknown("area_wall", || detail("graph")),
         }
-        if let Some(holder) = check.holder.filter(|holder| holder.level == at) {
+        // One exemption alone does not reach the line to the holder.
+        let holder = check.holder.filter(|_| exempt != [true; 2]);
+        if let Some(holder) = holder.filter(|holder| holder.level == at) {
             let [left, top, right, bottom] =
                 answered("area_held", bounds(&area.points).ok_or(Unsupported), || {
                     detail("outline")
