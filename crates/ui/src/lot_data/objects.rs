@@ -1091,7 +1091,7 @@ impl LotObjects {
                 opacity: 1.,
                 out_of_view: true,
             }),
-            state => plants.want(kind, grown, distance, state),
+            state => plants.want(kind, grown, (distance, false), state),
         }
     }
 
@@ -1564,7 +1564,7 @@ impl LotObjects {
                                 if state == PlantState::Waiting {
                                     plant_status = ObjectStatus::Loading;
                                 }
-                                frame.plants.want(kind, grown, distance, state);
+                                frame.plants.want(kind, grown, (distance, true), state);
                             }
                         }
                     }

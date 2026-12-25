@@ -1,5 +1,6 @@
 //! Grown plants near the camera: which ones a frame shows and what the GPU keeps.
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -91,7 +92,15 @@ pub(super) struct PlantInstance {
 struct Wanted {
     grown: Arc<Grown>,
     distance: f32,
+    /// The camera sees a plant of it. Otherwise it only keeps the rain out.
+    in_view: bool,
     images: Option<BTreeMap<Tgi, AssetRef<PlantImage>>>,
+}
+
+/// Orders kinds by whether they are in view and how far away they are: first those
+/// in view, then the nearest.
+fn needed_first(a: (bool, f32), b: (bool, f32)) -> Ordering {
+    b.0.cmp(&a.0).then(a.1.total_cmp(&b.1))
 }
 
 /// The grown plants of a frame.
@@ -107,14 +116,41 @@ pub(super) struct PlantFrame {
 impl PlantFrame {
     /// Asks for a kind. A refused one is tried again whenever a frame is drawn, but
     /// it does not ask for more frames.
-    pub(super) fn want(&mut self, kind: Tgi, grown: &Arc<Grown>, distance: f32, state: PlantState) {
+    pub(super) fn want(
+        &mut self,
+        kind: Tgi,
+        grown: &Arc<Grown>,
+        (distance, in_view): (f32, bool),
+        state: PlantState,
+    ) {
         self.pending |= state == PlantState::Waiting;
         let wanted = self.wanted.entry(kind).or_insert_with(|| Wanted {
             grown: Arc::clone(grown),
             distance,
+            in_view,
             images: None,
         });
         wanted.distance = wanted.distance.min(distance);
+        wanted.in_view |= in_view;
+    }
+
+    /// The kinds in view with the distances of their nearest plants.
+    fn shown(&self) -> BTreeMap<Tgi, f32> {
+        let mut shown = BTreeMap::new();
+        for plant in self.instances.iter().filter(|plant| !plant.out_of_view) {
+            let distance = shown.entry(plant.kind).or_insert(plant.distance);
+            *distance = plant.distance.min(*distance);
+        }
+        shown
+    }
+
+    /// The wanted kinds in the order of their upload.
+    fn upload_order(&self) -> Vec<(Tgi, &Wanted)> {
+        let mut order: Vec<_> = self.wanted.iter().map(|(&kind, w)| (kind, w)).collect();
+        order.sort_by(|(_, a), (_, b)| {
+            needed_first((a.in_view, a.distance), (b.in_view, b.distance))
+        });
+        order
     }
 
     /// Whether the last plant of the frame is this placement.
@@ -269,13 +305,8 @@ impl PlantCache {
 
     /// Makes room for the pictures and all other objects, which come first.
     pub(super) fn shrink_to(&mut self, limit: u64, frame: &PlantFrame) {
-        let mut shown = BTreeMap::new();
-        for plant in &frame.instances {
-            let distance = shown.entry(plant.kind).or_insert(plant.distance);
-            *distance = plant.distance.min(*distance);
-        }
         let rest = limit.saturating_sub(self.buffer_bytes());
-        self.held.drop_to(rest, &shown);
+        self.held.drop_to(rest, &frame.shown());
         if self.bytes() > limit {
             self.buffer = None;
         }
@@ -292,7 +323,7 @@ impl PlantCache {
             .collect()
     }
 
-    /// Uploads the nearest wanted kinds and sorts the instances of the frame into
+    /// Uploads the first wanted kinds and sorts the instances of the frame into
     /// draws. There are at most `capacity` plants, and all of them together may take
     /// `limit` bytes. Returns how many kinds do not fit.
     pub(super) fn prepare(
@@ -318,10 +349,8 @@ impl PlantCache {
         }
         self.plan(frame);
         let mut omitted = 0;
-        let mut wanted: Vec<_> = frame.wanted.iter().collect();
-        wanted.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
         let mut uploads = 0;
-        for (&kind, wanted) in wanted {
+        for (kind, wanted) in frame.upload_order() {
             let Some(images) = &wanted.images else {
                 continue;
             };
@@ -521,9 +550,8 @@ mod tests {
         assert_eq!(left(169, &[]).0, [1, 3]);
     }
 
-    #[test]
-    fn a_plant_without_triangles_is_reported_for_its_picture() {
-        let plant = |kind, placement_index| PlantInstance {
+    fn plant(kind: u64, placement_index: usize) -> PlantInstance {
+        PlantInstance {
             kind: key(kind),
             placement_index,
             distance: 1.,
@@ -531,7 +559,39 @@ mod tests {
             portions: Vec::new(),
             opacity: 1.,
             out_of_view: false,
+        }
+    }
+
+    #[test]
+    fn a_tree_that_only_keeps_the_rain_out_gives_way_to_those_in_view() {
+        let at = |kind, distance, out_of_view| PlantInstance {
+            distance,
+            out_of_view,
+            ..plant(kind, 0)
         };
+        let frame = PlantFrame {
+            instances: vec![
+                at(1, 5., true),
+                at(2, 50., false),
+                at(3, 20., false),
+                at(3, 2., true),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            frame.shown(),
+            BTreeMap::from([(key(2), 50.), (key(3), 20.)])
+        );
+        let mut held = held();
+        held.drop_to(169, &frame.shown());
+        assert!(held.kinds.keys().eq([&key(2), &key(3)]));
+        let mut wanted = [(false, 5.), (true, 50.), (true, 20.)];
+        wanted.sort_by(|&a, &b| needed_first(a, b));
+        assert_eq!(wanted, [(true, 20.), (true, 50.), (false, 5.)]);
+    }
+
+    #[test]
+    fn a_plant_without_triangles_is_reported_for_its_picture() {
         let frame = PlantFrame {
             instances: vec![plant(1, 7), plant(2, 8)],
             ..Default::default()
