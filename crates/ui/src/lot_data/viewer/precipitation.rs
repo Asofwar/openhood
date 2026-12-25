@@ -1,4 +1,4 @@
-//! Falling rain of the open lot. The model is loaded when rain begins and
+//! Falling rain, hail and snow of the open lot. The model is loaded when rain begins and
 //! released with its cells when it ends.
 use anyhow::{Context, Result};
 use oh_assets::{AssetServer, AssetState, Handle};
@@ -150,6 +150,7 @@ impl Rain {
         Some(PrecipitationDraw {
             model,
             places: &falling.places,
+            layers: weather.layers(),
             seconds: weather.seconds,
             thinning: weather.thinning(),
             cover,
@@ -161,6 +162,11 @@ impl Rain {
     #[cfg(test)]
     pub(super) fn held(&self) -> bool {
         self.0.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn sheets(&self) -> &[[[f32; 3]; 3]] {
+        self.0.as_ref().map_or(&[], |falling| &falling.sheets)
     }
 
     #[cfg(test)]

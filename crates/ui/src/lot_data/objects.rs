@@ -546,6 +546,8 @@ pub struct LotObjects {
     /// Placement IDs out of sight with the lowered walls.
     behind_walls: BTreeSet<u32>,
     focus_visible: bool,
+    /// Whether trees out of view matter for what falls near the camera.
+    rains: bool,
     lot_visible: [bool; 2],
     exterior_lod: bool,
     /// Every placement uses its most detailed LOD.
@@ -600,6 +602,7 @@ impl LotObjects {
             stairs: BTreeSet::new(),
             behind_walls: BTreeSet::new(),
             focus_visible: true,
+            rains: false,
             lot_visible: [true; 2],
             exterior_lod: false,
             force_high_lod: false,
@@ -693,6 +696,10 @@ impl LotObjects {
 
     pub(super) fn set_focus_visibility(&mut self, visible: bool) {
         self.focus_visible = visible;
+    }
+
+    pub(super) fn set_rain(&mut self, falls: bool) {
+        self.rains = falls;
     }
 
     pub(super) fn set_lot_visibility(&mut self, inside: bool, outside: bool) {
@@ -1043,9 +1050,55 @@ impl LotObjects {
         self.stairs = ids;
     }
 
+    /// Adds a tree near the camera that the view leaves out, for its crown
+    /// keeps the rain out all the same.
+    fn cover_with_plant(
+        &self,
+        plants: &mut plants::PlantFrame,
+        placement_index: usize,
+        model: &ObjectModel,
+        eye: Vec3,
+        gpu: Option<&LotObjectGpu>,
+    ) {
+        let placement = &self.placements[placement_index];
+        let crown = match model.lods.as_slice() {
+            [lod] => lod.vertical_billboard.as_ref().zip(Some(lod.key)),
+            _ => None,
+        };
+        let Some(((atlas, kind), gpu)) = crown.zip(gpu) else {
+            return;
+        };
+        let Some(grown) = &atlas.grown else {
+            return;
+        };
+        let bounds = atlas.culling_bounds(placement.position, placement.yaw, placement.scale);
+        if self.materials.suppressed(placement.native_id)
+            || plants.shows(placement_index)
+            || !PrecipitationDraw::covers(eye.to_array(), bounds)
+        {
+            return;
+        }
+        let distance = eye.distance(placement.position);
+        let closeness = self.tree_fading.closeness(atlas.plant_type, distance);
+        match gpu.plant_state(kind) {
+            _ if closeness <= 0. => {}
+            PlantState::Ready => plants.instances.push(PlantInstance {
+                kind,
+                placement_index,
+                distance,
+                transform: placement.transform,
+                portions: grown.portions(closeness).0,
+                opacity: 1.,
+                out_of_view: true,
+            }),
+            state => plants.want(kind, grown, (distance, false), state),
+        }
+    }
+
     /// Adds a level sheet for every tree crown and stair piece near the
-    /// camera: the objects that keep rain out. A drawn tree is one upright
-    /// rectangle, which covers nothing, so its crown is a disc over its box.
+    /// camera: the objects that keep rain out. A grown tree does so with its
+    /// own leaves. The picture of another is one upright rectangle, which
+    /// covers nothing, so its crown is a disc over its box.
     pub(super) fn rain_sheets(
         &self,
         frame: &ObjectFrame,
@@ -1063,8 +1116,12 @@ impl LotObjects {
                 sheets.extend(pairs.map(|pair| [corners[0], pair[0], pair[1]]));
             }
         };
-        for placement in &self.placements {
-            if self.materials.suppressed(placement.native_id) {
+        let grown: BTreeSet<_> = (frame.plants.instances.iter())
+            .filter(|plant| !plant.portions.is_empty())
+            .map(|plant| plant.placement_index)
+            .collect();
+        for (index, placement) in self.placements.iter().enumerate() {
+            if self.materials.suppressed(placement.native_id) || grown.contains(&index) {
                 continue;
             }
             let Some(model) = frame.models.get(&placement.key) else {
@@ -1500,13 +1557,14 @@ impl LotObjects {
                                     transform: placement.transform,
                                     portions,
                                     opacity: opacity * faded,
+                                    out_of_view: false,
                                 });
                             }
                             state => {
                                 if state == PlantState::Waiting {
                                     plant_status = ObjectStatus::Loading;
                                 }
-                                frame.plants.want(kind, grown, distance, state);
+                                frame.plants.want(kind, grown, (distance, true), state);
                             }
                         }
                     }
@@ -1613,6 +1671,9 @@ impl LotObjects {
                 }
             }
             frame.objects.insert(placement.id, status);
+            if let Some(model) = model.filter(|_| self.rains && assets.fade.is_some()) {
+                self.cover_with_plant(&mut frame.plants, placement_index, model, eye, assets.gpu);
+            }
         }
         self.tree_opacity = tree_opacity;
         self.switching_lods.clear();
@@ -2305,7 +2366,10 @@ mod tests {
 
     #[test]
     fn crowns_and_stairs_cover_the_rain_but_other_objects_do_not() -> Result<()> {
-        use crate::lot_data::{demo, installed::vegetation::VerticalBillboard};
+        use crate::lot_data::{
+            demo,
+            installed::vegetation::{Portion, VerticalBillboard},
+        };
         let tree = |key: Tgi| key.instance == 0x7777;
         let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 8 * 1024 * 1024)?;
         server.register(move |_, key| {
@@ -2373,6 +2437,26 @@ mod tests {
         let mut far = Vec::new();
         objects.rain_sheets(&frame, [120., 2., 7.], &mut far);
         assert!(far.is_empty());
+        // A tree with leaves of its own needs no disc, seen or not.
+        for (portions, disc) in [(1, false), (0, true)] {
+            let leaves = Portion {
+                indices: 0..3,
+                bark: false,
+                threshold: 0.33,
+            };
+            frame.plants.instances = vec![PlantInstance {
+                kind: objects.placements[1].key,
+                placement_index: 1,
+                distance: 8.,
+                transform: objects.placements[1].transform,
+                portions: vec![leaves; portions],
+                opacity: 1.,
+                out_of_view: true,
+            }];
+            let mut sheets = Vec::new();
+            objects.rain_sheets(&frame, eye, &mut sheets);
+            assert_eq!(!sheets.is_empty(), disc);
+        }
         // The same object as a piece of stairs is a level sheet over its box.
         objects.set_stairs(BTreeSet::from([lot.objects[0].id]));
         let mut sheets = Vec::new();
