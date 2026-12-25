@@ -647,17 +647,23 @@ impl Drop for SavedSceneBinding {
     }
 }
 
+/// The attached scene. The guard is gone when this returns: a caller waits for
+/// the renderer without keeping the other script calls from it.
+fn active_requests() -> Option<SceneRequests> {
+    REQUESTS.lock().ok()?.clone()
+}
+
 extern "system" fn produce_frame(lot_id: u64, world_seconds: f32) -> u64 {
     STEP_THREAD.get_or_init(|| thread::current().id());
     catch_unwind(AssertUnwindSafe(|| {
-        let result = REQUESTS
-            .lock()
-            .map_err(|_| anyhow::anyhow!("frame lock poisoned"))
+        let result = active_requests()
+            .context("saved scene producer is unavailable")
             .and_then(|requests| {
-                requests
-                    .as_ref()
-                    .context("saved scene producer is unavailable")
-                    .and_then(|requests| request_frame(requests, lot_id, world_seconds.is_finite().then_some(world_seconds)))
+                request_frame(
+                    &requests,
+                    lot_id,
+                    world_seconds.is_finite().then_some(world_seconds),
+                )
             });
         match result {
             Ok(frame) => {
@@ -682,7 +688,7 @@ extern "system" fn produce_frame(lot_id: u64, world_seconds: f32) -> u64 {
 
 extern "system" fn lot_detail_status(lot: u64, selector: u32, after: u64) -> Poll {
     catch_unwind(|| {
-        let Some(requests) = REQUESTS.lock().ok().and_then(|active| active.clone()) else {
+        let Some(requests) = active_requests() else {
             return Poll::base(Status::Absent);
         };
         let Ok(mut details) = requests.details.lock() else {
@@ -708,7 +714,7 @@ extern "system" fn lot_detail_status(lot: u64, selector: u32, after: u64) -> Pol
 
 extern "system" fn set_lot_detail_priority(lot: u64, priority: u32) -> i32 {
     catch_unwind(|| {
-        let Some(requests) = REQUESTS.lock().ok().and_then(|active| active.clone()) else {
+        let Some(requests) = active_requests() else {
             return 0;
         };
         let Ok(mut details) = requests.details.lock() else {
@@ -1060,6 +1066,7 @@ impl SavedSceneWorker {
                                         .requested_revision(lot_id)
                                         .context("saved lot detail is not requested")?;
                                     detail_request = details.next_frame(lot_id);
+                                    details.start_scan(DetailRequest { lot: lot_id, revision });
                                     revision
                                 };
                                 let frame = draw_lot(
@@ -2704,6 +2711,34 @@ mod tests {
         frame.object_nodes_pending = true;
         assert_eq!(pending_nodes(&frame, false), OBJECT);
         assert_eq!(pending_nodes(&frame, true), SIM | OBJECT);
+    }
+
+    #[test]
+    fn scripts_reach_the_lots_while_a_frame_is_drawn() {
+        let (sender, incoming) = mpsc::channel();
+        let details = Arc::new(Mutex::new(LotDetails::new([1, 2], 1)));
+        *REQUESTS.lock().unwrap() = Some(SceneRequests { sender, details });
+        let step = thread::spawn(|| produce_frame(1, 0.0));
+        let Ok(SceneRequest::Frame(frame)) = incoming.recv() else {
+            panic!("the step asks for a frame first");
+        };
+        // The renderer is busy with that frame until the reply below.
+        let (answer, answered) = mpsc::channel();
+        let script = thread::spawn(move || {
+            let _ = answer.send((set_lot_detail_priority(2, 1), lot_detail_status(2, 0, 0)));
+        });
+        let during = answered.recv_timeout(Duration::from_secs(10));
+        frame
+            .reply
+            .send(Err(anyhow::anyhow!("no picture")))
+            .unwrap();
+        assert_eq!(step.join().unwrap(), 0);
+        script.join().unwrap();
+        REQUESTS.lock().unwrap().take();
+        assert_eq!(
+            during.expect("the calls wait for the frame"),
+            (1, Poll::base(Status::Pending))
+        );
     }
 
     #[test]
