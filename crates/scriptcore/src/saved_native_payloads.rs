@@ -40,6 +40,20 @@ pub(super) fn stage(
     })
 }
 
+/// Stages the table of one container of an installed world. The tables of the
+/// containers become one list, in which this one starts at `first`; `owners`
+/// counts in that list.
+pub(super) fn stage_container(
+    payloads: &save_native::NativePayloads<'_>,
+    first: usize,
+    world: &NativeObjects,
+    owners: &HashMap<usize, u64>,
+) -> Result<Vec<Option<SavedPayload>>> {
+    stage_table(payloads, first, world, owners, |key| {
+        define(resources::find_installed_resource(key)?.as_deref())
+    })
+}
+
 /// Restores one driver and lists what the game itself would drop from it.
 ///
 /// The next save writes what is left, so everything else that cannot be
@@ -67,9 +81,19 @@ fn stage_with(
     bytes: &[u8],
     world: &NativeObjects,
     owners: &HashMap<usize, u64>,
-    mut load_graph: impl FnMut(Tgi) -> Result<Graph>,
+    load_graph: impl FnMut(Tgi) -> Result<Graph>,
 ) -> Result<Vec<Option<SavedPayload>>> {
     let payloads = save_native::parse(bytes).context("index saved native payload table")?;
+    stage_table(&payloads, 0, world, owners, load_graph)
+}
+
+fn stage_table(
+    payloads: &save_native::NativePayloads<'_>,
+    first: usize,
+    world: &NativeObjects,
+    owners: &HashMap<usize, u64>,
+    mut load_graph: impl FnMut(Tgi) -> Result<Graph>,
+) -> Result<Vec<Option<SavedPayload>>> {
     let mut objects: Vec<_> = (0..payloads.len()).map(|_| None).collect();
     let goals = payloads
         .iter()
@@ -99,10 +123,19 @@ fn stage_with(
                 SavedPayload::Route(Box::new(SavedRoute::from_payloads(saved, goal)).into())
             }
             DRIVER_TYPE => {
-                let owner = owners.get(&ordinal).copied().unwrap_or_default();
+                let owner = owners.get(&(first + ordinal)).copied().unwrap_or_default();
                 let name = || format!("SACS driver {ordinal} of object {owner:016X}");
-                let saved =
+                let mut saved =
                     sacs::parse_driver(payload).with_context(|| format!("read {}", name()))?;
+                // The answers of its actors name drivers of the same table.
+                let operations = saved.actors.iter_mut().flat_map(|a| &mut a.operations);
+                for driver in operations.map(|operation| &mut operation.driver) {
+                    if *driver >= 0 {
+                        *driver = driver
+                            .checked_add(i32::try_from(first)?)
+                            .context("too many native objects")?;
+                    }
+                }
                 let key = saved.graph;
                 let graph = match graphs.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -112,8 +145,9 @@ fn stage_with(
                     ),
                 };
                 let (driver, damage) = restore_driver(saved, graph.clone(), |target| {
-                    payloads
-                        .get(target)
+                    target
+                        .checked_sub(first)
+                        .and_then(|target| payloads.get(target))
                         .is_some_and(|target| target.type_id == DRIVER_TYPE)
                 })
                 .with_context(|| format!("restore {}, graph {key}", name()))?;
@@ -165,7 +199,7 @@ fn stage_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::saved_sacs::tests::fixture;
+    use crate::saved_sacs::{tests::fixture, Bridge};
     use oh_formats::save_native::{sacs::DriverOperation, write, NativePayload};
 
     fn graph() -> Result<Arc<GraphDefinitions>> {
@@ -346,6 +380,32 @@ mod tests {
             .collect();
         assert_eq!(lacks, [true, false, true]);
         assert_eq!(loads, 2, "each graph is looked up once");
+        Ok(())
+    }
+
+    /// An installed world numbers the drivers of each container from 0. In the
+    /// joined list this table starts at 3.
+    #[test]
+    fn the_answers_of_a_later_table_name_the_joined_list() -> Result<()> {
+        let mut saved = saved()?;
+        saved.actors[0].operations = vec![answer(-1), answer(1)];
+        let body = write::driver(&saved)?;
+        let bytes = write::table(&[], &[], &[Some(payload(&body)), Some(payload(&body))])?;
+        let table = save_native::parse(&bytes)?;
+        let world = NativeObjects::from_saved([])?;
+        let staged = stage_table(&table, 3, &world, &HashMap::new(), |_| Ok(Some(graph()?)))?;
+        assert_eq!(staged.len(), 2);
+        for payload in staged {
+            let Some(SavedPayload::Driver(driver)) = payload else {
+                anyhow::bail!("not a driver");
+            };
+            let mut asked = Vec::new();
+            driver.persisted(|n| {
+                asked.push(n);
+                Some(0)
+            });
+            assert!(matches!(asked[..], [Bridge::Saved(4, _)]), "{asked:?}");
+        }
         Ok(())
     }
 

@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
+pub(crate) mod new_game;
 #[allow(unsafe_code)]
 mod write;
 use oh_dbpf::Tgi;
@@ -521,28 +522,25 @@ type StaticSlotMatrix = ((u64, u32, bool), [[f32; 4]; 3]);
 /// The static frames of the saved links. `resting_bone` gives the rest pose of
 /// a rig bone, for a bone that no slot of its owner follows.
 fn saved_static_slots(
-    saved: &SavedWorldObjects,
+    objects: &[SavedWorldObject],
     mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
     mut resting_bone: impl FnMut(Tgi, u32) -> Option<[[f32; 4]; 3]>,
 ) -> Vec<StaticSlotMatrix> {
-    let slot_resources: HashMap<u64, Tgi> = saved
-        .objects
+    let slot_resources: HashMap<u64, Tgi> = objects
         .iter()
         .filter_map(|object| {
             let key = object.slots?;
             (key.type_id == lot::RSLT_TYPE).then_some((object.guid, key))
         })
         .collect();
-    let attached: std::collections::BTreeSet<_> = saved
-        .objects
+    let attached: std::collections::BTreeSet<_> = objects
         .iter()
         .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
         // Slots named by hash bind whatever the holder byte says; the second
         // byte asks for a rig bone instead.
         .map(|parent| (parent.object_id, parent.slot_hash, parent.flags[1] != 0))
         .collect();
-    let rigs: HashMap<u64, Tgi> = saved
-        .objects
+    let rigs: HashMap<u64, Tgi> = objects
         .iter()
         .filter_map(|object| Some((object.guid, object.animation_rig?)))
         .collect();
@@ -2676,6 +2674,164 @@ fn world_routing(
     SavedWorldRouting::open_for_objects(slot, objects).context("read the world routing of the save")
 }
 
+/// The lots that a world describes, with the frame and size of each.
+struct DescribedLots {
+    ids: std::collections::BTreeSet<u64>,
+    /// `None` for a lot whose description cannot be read.
+    frames: HashMap<u64, Option<NativeGroupFrame>>,
+    footprints: HashMap<u64, SavedLotFootprint>,
+}
+
+impl DescribedLots {
+    fn read(world: &oh_dbpf::Package) -> Result<Self> {
+        let mut lots = Self {
+            ids: Default::default(),
+            frames: HashMap::new(),
+            footprints: HashMap::new(),
+        };
+        for entry in world
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES)
+        {
+            let id = entry.tgi.instance;
+            ensure!(
+                id != 0 && id != u64::MAX && lots.ids.insert(id),
+                "invalid or duplicate saved lot ID"
+            );
+            let bytes = world.read(entry).ok();
+            let footprint = bytes.and_then(|bytes| SavedLotFootprint::parse(&bytes).ok());
+            lots.frames.insert(id, footprint.map(|lot| lot.frame));
+            lots.footprints.extend(footprint.map(|lot| (id, lot)));
+        }
+        Ok(lots)
+    }
+}
+
+/// The registry entries of the placed objects. `groups` holds the frame of
+/// each container.
+fn native_states(
+    objects: &[SavedWorldObject],
+    groups: &HashMap<u64, ([f32; 3], f32)>,
+    lot_frames: &HashMap<u64, Option<NativeGroupFrame>>,
+) -> Result<Vec<NativeObjectState>> {
+    objects
+        .iter()
+        .map(|object| {
+            let &(group_origin, group_heading) = groups
+                .get(&object.group_id)
+                .context("saved object group frame is unavailable")?;
+            let destination_frame = match lot_frames.get(&object.group_id) {
+                Some(frame) => *frame,
+                None if group_origin == [0.0; 3] && group_heading == 0.0 => {
+                    Some(NativeGroupFrame::default())
+                }
+                None => None,
+            };
+            Ok(NativeObjectState {
+                guid: object.guid,
+                group: object.group_id,
+                group_origin,
+                group_heading,
+                destination_frame,
+                spatial: object.spatial,
+                lighting_dimmer: object.lighting_dimmer,
+                sacs: object.sacs,
+                audio: object.audio,
+                catalog: object.catalog,
+                preset: object.preset,
+                visual: object.visual,
+                slot_resource: object.slots,
+                managed_record: object.script.map(|script| script.managed_record),
+                location: object.location,
+                transform: object.transform.as_ref().map(|transform| NativeTransform {
+                    position: transform.position,
+                    rotation: transform.rotation,
+                    parent: transform.parent.as_ref().map(|parent| NativeParent {
+                        guid: parent.object_id,
+                        slot_hash: parent.slot_hash,
+                        flags: parent.flags,
+                    }),
+                }),
+            })
+        })
+        .collect()
+}
+
+/// What the saved components tell of the look of the objects.
+fn restore_components(world: &mut NativeObjects, objects: &[SavedWorldObject]) {
+    for object in objects {
+        if object.effect {
+            world.mark_saved_effect(object.guid);
+        }
+        if object.effect || object.sim_component {
+            world.exclude_snow_scene(object.guid);
+        }
+        if object.model_material.is_some() || object.visual_state.is_some() {
+            world.restore_appearance(
+                object.guid,
+                oh_world::native_objects::appearance::Appearance {
+                    model_source: object.model_source,
+                    saved_model_bounds: object.model_bounds,
+                    ..oh_world::native_objects::appearance::Appearance::from_saved(
+                        object.model_material,
+                        object.visual_state,
+                    )
+                    .with_saved_visibility(object.visual_state_flags.unwrap_or_default())
+                },
+            );
+        }
+    }
+}
+
+fn set_visual_bindings(
+    handles: &SavedNativeReader,
+    objects: &[SavedWorldObject],
+    signatures: &resource_substitutions::InstalledSignatures,
+) -> Result<()> {
+    let bindings = objects
+        .iter()
+        .map(|object| {
+            (
+                object.guid,
+                signatures.visual_binding(object.catalog, object.visual, object.signatures),
+            )
+        })
+        .collect();
+    let animation_rigs = objects
+        .iter()
+        .filter_map(|object| {
+            Some((
+                object.guid,
+                (object.animation_rig?, object.animation_has_controllers),
+            ))
+        })
+        .collect();
+    handles.set_visual_bindings(bindings, animation_rigs)?;
+    Ok(())
+}
+
+fn set_component_records(handles: &SavedNativeReader, objects: &[SavedWorldObject]) -> Result<()> {
+    handles.set_sacs_drivers(
+        objects
+            .iter()
+            .filter(|object| object.sacs)
+            .map(|object| (object.guid, object.sacs_drivers.clone()))
+            .collect(),
+    )?;
+    handles.set_components(objects)?;
+    Ok(())
+}
+
+fn saved_footprints(
+    objects: &[SavedWorldObject],
+) -> HashMap<u64, crate::footprints::SavedFootprint> {
+    objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.footprint.clone()?)))
+        .collect()
+}
+
 pub(crate) fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
@@ -2775,38 +2931,11 @@ pub(crate) fn stage_native_world(
             );
         }
     }
-    let mut lot_ids = std::collections::BTreeSet::new();
-    let mut lot_frames = HashMap::new();
-    let mut lot_footprints = HashMap::new();
-    for entry in slot
-        .active_world()
-        .entries()
-        .iter()
-        .filter(|entry| entry.tgi.type_id == types::LDES)
-    {
-        let id = entry.tgi.instance;
-        ensure!(
-            id != 0 && id != u64::MAX && lot_ids.insert(id),
-            "invalid or duplicate saved lot ID"
-        );
-        let frame = slot.active_world().read(entry).ok().and_then(|bytes| {
-            let description = lot::parse_description(&bytes).ok()?;
-            let frame = NativeGroupFrame {
-                origin: description.origin,
-                heading: description.heading,
-            };
-            lot_footprints.insert(
-                id,
-                SavedLotFootprint {
-                    frame,
-                    dimensions: description.dimensions,
-                    level_range: description.level_range,
-                },
-            );
-            Some(frame)
-        });
-        lot_frames.insert(id, frame);
-    }
+    let DescribedLots {
+        ids: lot_ids,
+        frames: lot_frames,
+        footprints: lot_footprints,
+    } = DescribedLots::read(slot.active_world())?;
     ensure!(
         saved.lot_added.len() == lot_ids.len()
             && saved.lot_added.iter().all(|id| lot_ids.contains(id)),
@@ -2835,48 +2964,7 @@ pub(crate) fn stage_native_world(
         .iter()
         .map(|group| (group.key.instance, (group.origin, group.heading)))
         .collect();
-    let mut objects = saved
-        .objects
-        .iter()
-        .map(|object| {
-            let &(group_origin, group_heading) = groups
-                .get(&object.group_id)
-                .context("saved object group frame is unavailable")?;
-            let destination_frame = match lot_frames.get(&object.group_id) {
-                Some(frame) => *frame,
-                None if group_origin == [0.0; 3] && group_heading == 0.0 => {
-                    Some(NativeGroupFrame::default())
-                }
-                None => None,
-            };
-            Ok(NativeObjectState {
-                guid: object.guid,
-                group: object.group_id,
-                group_origin,
-                group_heading,
-                destination_frame,
-                spatial: object.spatial,
-                lighting_dimmer: object.lighting_dimmer,
-                sacs: object.sacs,
-                audio: object.audio,
-                catalog: object.catalog,
-                preset: object.preset,
-                visual: object.visual,
-                slot_resource: object.slots,
-                managed_record: object.script.map(|script| script.managed_record),
-                location: object.location,
-                transform: object.transform.as_ref().map(|transform| NativeTransform {
-                    position: transform.position,
-                    rotation: transform.rotation,
-                    parent: transform.parent.as_ref().map(|parent| NativeParent {
-                        guid: parent.object_id,
-                        slot_hash: parent.slot_hash,
-                        flags: parent.flags,
-                    }),
-                }),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut objects = native_states(&saved.objects, &groups, &lot_frames)?;
     if lot_footprints.len() == saved_lots.len() {
         clear_street_places(&mut objects, global_object_group, &lot_footprints);
     }
@@ -2888,33 +2976,12 @@ pub(crate) fn stage_native_world(
         );
     }
     let slots = saved_static_slots(
-        &saved,
+        &saved.objects,
         |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
         saved_resting_bone,
     );
     let mut world = NativeObjects::from_saved_with_links(objects, slots)?;
-    for object in &saved.objects {
-        if object.effect {
-            world.mark_saved_effect(object.guid);
-        }
-        if object.effect || object.sim_component {
-            world.exclude_snow_scene(object.guid);
-        }
-        if object.model_material.is_some() || object.visual_state.is_some() {
-            world.restore_appearance(
-                object.guid,
-                oh_world::native_objects::appearance::Appearance {
-                    model_source: object.model_source,
-                    saved_model_bounds: object.model_bounds,
-                    ..oh_world::native_objects::appearance::Appearance::from_saved(
-                        object.model_material,
-                        object.visual_state,
-                    )
-                    .with_saved_visibility(object.visual_state_flags.unwrap_or_default())
-                },
-            );
-        }
-    }
+    restore_components(&mut world, &saved.objects);
     let restored_attachments = world
         .iter()
         .filter(|object| {
@@ -3042,38 +3109,10 @@ pub(crate) fn stage_native_world(
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {
-        let bindings = saved
-            .objects
-            .iter()
-            .map(|object| {
-                (
-                    object.guid,
-                    signatures.visual_binding(object.catalog, object.visual, object.signatures),
-                )
-            })
-            .collect();
-        let animation_rigs = saved
-            .objects
-            .iter()
-            .filter_map(|object| {
-                Some((
-                    object.guid,
-                    (object.animation_rig?, object.animation_has_controllers),
-                ))
-            })
-            .collect();
-        handles.set_visual_bindings(bindings, animation_rigs)?;
+        set_visual_bindings(&handles, &saved.objects, signatures)?;
     }
     handles.set_refreshed_lots(refreshed_lots)?;
-    handles.set_sacs_drivers(
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.sacs)
-            .map(|object| (object.guid, object.sacs_drivers.clone()))
-            .collect(),
-    )?;
-    handles.set_components(&saved.objects)?;
+    set_component_records(&handles, &saved.objects)?;
     // Each Sim component requests its outfit model as the world loads.
     // Staging runs before the world is mounted, so the outfits come from the
     // slot's package directly.
@@ -3106,13 +3145,7 @@ pub(crate) fn stage_native_world(
             .map(|object| (object.guid, object.steering_flags, object.animation_rig)),
     );
     crate::sim_models::start(handles.handle(), sims);
-    handles.set_footprints(
-        saved
-            .objects
-            .iter()
-            .filter_map(|object| Some((object.guid, object.footprint.clone()?)))
-            .collect(),
-    )?;
+    handles.set_footprints(saved_footprints(&saved.objects))?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tStaged saved native world ({} groups, {} objects, {} script bindings)",
@@ -4961,7 +4994,7 @@ mod tests {
             .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
             .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
         let matrices = saved_static_slots(
-            &saved,
+            &saved.objects,
             |key| {
                 load(key)
                     .ok()
@@ -5081,7 +5114,7 @@ mod tests {
         let graph = save_objects::parse(&bytes)?;
         let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
         let frames: HashMap<_, _> = saved_static_slots(
-            &saved,
+            &saved.objects,
             |key| {
                 crate::slots::find_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
                     .ok()?

@@ -12,6 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{save_native, save_objects};
 
+use crate::save_handles::new_game;
 use crate::save_slot::SAVE_OBJECTS_KEY;
 use crate::saved_world_objects::resource_substitutions;
 use crate::sky_time::{self, SkyTimes};
@@ -76,8 +77,9 @@ fn unique(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
     Ok(Some(package.read(entry)?))
 }
 
-/// Reads the source of a new game. Placing its objects comes next and does not
-/// exist yet, so this always ends in an error that names the step.
+/// Reads the source of a new game and places its objects. The events of a
+/// first start come next and do not exist yet, so this always ends in an error
+/// that names the step, and the placed world is released again.
 pub(crate) fn start(path: &Path, package: Package) -> Result<()> {
     let world = WorldSource::read(path, package, sky_time::shared)?;
     let objects = world.objects()?;
@@ -95,7 +97,19 @@ pub(crate) fn start(path: &Path, package: Package) -> Result<()> {
         world.load_version,
         graph.record_count()
     );
-    bail!("placing the objects of an installed world is not supported yet")
+    let name = path.file_stem().and_then(|name| name.to_str());
+    let staged = new_game::stage(&world.package, name, &graph).context("place the objects")?;
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tPlaced the world of a new game ({} objects, {} on lots, {} scripts to restore, {} scripts to create, {} objects without a script class, {} containers outside the manager lists)",
+        staged.reader.object_count(),
+        staged.located,
+        staged.reader.bindings().len(),
+        staged.to_create.len(),
+        staged.without_class,
+        staged.unlisted
+    );
+    bail!("starting the scripts of an installed world is not supported yet")
 }
 
 #[cfg(test)]
