@@ -74,7 +74,8 @@ pub(super) struct OwnAreas {
     pub(super) areas: Vec<OwnArea>,
     /// Whether the Model component has a box; `None` when it is unreadable.
     pub(super) model: Option<bool>,
-    /// The model box in the subject's own frame, when it is readable.
+    /// The model box in the subject's own frame, joined with the boxes of
+    /// what its slots hold, when it is readable.
     pub(super) corners: Option<Bounds>,
     /// Catalog room flag that exempts the subject from the height check.
     pub(super) clearance_exempt: bool,
@@ -422,11 +423,20 @@ pub(in crate::saved_native_reader) fn sectors(
     Some(out)
 }
 
+/// Where the object stands whose slot holds the subject of a test. No wall
+/// may part the two on the holder's level.
+#[derive(Clone, Copy)]
+pub(super) struct Holder {
+    pub(super) local: [f32; 2],
+    pub(super) level: i32,
+}
+
 /// One area at one position: the inputs shared by its checks.
 struct AreaTest<'w, 'a> {
     world: &'w SavedSearchWorld<'a>,
     lot: &'w LotView,
     test: PlacementTest<'w>,
+    holder: Option<Holder>,
     area: &'w OwnArea,
     /// The area's level.
     at: i32,
@@ -450,6 +460,7 @@ impl OwnAreas {
         world: &SavedSearchWorld<'_>,
         lot: &LotView,
         test: PlacementTest<'_>,
+        holder: Option<Holder>,
         level: i32,
         ignore: impl Fn(u64) -> bool + Copy,
     ) -> Result<Option<Refusal>, Unsupported> {
@@ -488,6 +499,7 @@ impl OwnAreas {
                 world,
                 lot,
                 test,
+                holder,
                 area,
                 at,
                 shape,
@@ -789,6 +801,26 @@ impl OwnAreas {
                 verdict.unknown("area_wall", || detail(&format!("segment={edge} unread")))
             }
             Err(Unsupported) => verdict.unknown("area_wall", || detail("graph")),
+        }
+        if let Some(holder) = check.holder.filter(|holder| holder.level == at) {
+            let [left, top, right, bottom] =
+                answered("area_held", bounds(&area.points).ok_or(Unsupported), || {
+                    detail("outline")
+                })?;
+            // The middle of the outline is not turned with the object.
+            let [x, z] = test.local;
+            let middle = [x + (left + right) * 0.5, z + (top + bottom) * 0.5];
+            match world.line_wall(test.lot, [holder.local, middle], at) {
+                Ok(Crossing::Clear) => {}
+                Ok(Crossing::Blocked(edge, code)) => {
+                    let code = code.map(|code| (code, 0));
+                    verdict.fail(code, "area_held", || detail(&format!("segment={edge}")))
+                }
+                Ok(Crossing::Unread(edge)) => {
+                    verdict.unknown("area_held", || detail(&format!("segment={edge} unread")))
+                }
+                Err(Unsupported) => verdict.unknown("area_held", || detail("graph")),
+            }
         }
         if hit & 4 == 0 {
             match (self.model, reader) {
