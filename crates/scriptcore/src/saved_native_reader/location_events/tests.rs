@@ -517,6 +517,28 @@ fn portals(id: u64) -> Vec<f32> {
     })
 }
 
+/// Listens to the tools as the scripts do, for a family with this money.
+/// `None` stands for tools that nobody pays for.
+pub(in crate::saved_native_reader) fn family(funds: Option<i32>) {
+    crate::user_tools::events::oh_user_tool_callbacks_v1(
+        Some(ignore),
+        Some(ignore_notice),
+        Some(hand_event),
+    );
+    HAND.set(Some(Vec::new()));
+    FUNDS.set(funds);
+    crate::user_tools::funds::TEST_PRICES.set(None);
+}
+
+pub(in crate::saved_native_reader) fn family_funds() -> Option<i32> {
+    FUNDS.get()
+}
+
+/// The numbers of the events since the last call.
+pub(in crate::saved_native_reader) fn told() -> Vec<u32> {
+    hand_events().into_iter().map(|event| event.0).collect()
+}
+
 fn start_hand() {
     use crate::route_search::planner::world_blockers::tests::placement_data_at;
     crate::user_tools::events::oh_user_tool_callbacks_v1(
@@ -1063,7 +1085,7 @@ fn build_room(price: f32) -> Option<f32> {
         instance: 9,
     };
     funds::TEST_PRICES.set(Some((price, price as i32)));
-    let paid = funds::room([key; 2].into_iter())?;
+    let paid = funds::charge([0.; 3], |cost| Ok([key; 2].map(cost).iter().sum()))?;
     assert!(tool_edit::record_realized(LOT, &[1], &[2, 3], paid));
     Some(paid)
 }
@@ -1090,6 +1112,22 @@ fn the_furniture_of_a_room_sells_for_no_more_than_the_room_cost() -> anyhow::Res
         ));
     }
     assert_eq!(FUNDS.get(), Some(1000));
+    Ok(())
+}
+
+/// The price belongs to the room and not to its furniture.
+#[test]
+fn a_room_without_furniture_is_paid_and_returned() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    start_hand();
+    FUNDS.set(Some(1000));
+    assert!(tool_edit::record_realized(LOT, &[1], &[], 350.));
+    for (redo, left) in [(false, 1000), (true, 650), (false, 1000)] {
+        assert_eq!(FUNDS.get(), Some(1650 - left));
+        tool_edit::change_history(redo);
+        assert_eq!(FUNDS.get(), Some(left));
+    }
     Ok(())
 }
 

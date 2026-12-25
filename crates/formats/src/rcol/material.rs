@@ -14,6 +14,9 @@ const BLOOM_FACTOR: u32 = 0x4168_508b;
 const VERTEX_COLOR_SCALE: u32 = 0xa2fd_73ca;
 const ALPHA_MASK_THRESHOLD: u32 = 0xe77a_2b60;
 const INDICATOR_SHADER: u32 = 0xdef1_6564;
+const PHONG_SHADER: u32 = 0xb910_5a6d;
+/// Factor that a surface shader applies to its diffuse map.
+const DIFFUSE: u32 = 0x637d_aa05;
 
 /// MATD parameters used by the Plumbob technique. The model supplies both
 /// its motion and its optical properties, even without texture references.
@@ -79,6 +82,8 @@ pub(super) struct Surface {
     pub(super) overlay: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
     pub(super) alpha_threshold: Option<f32>,
+    /// The Diffuse factor of a Phong material leaves nothing of any map.
+    pub(super) black: bool,
 }
 
 /// A named material for one group of an internal MLOD.
@@ -272,6 +277,11 @@ impl Material {
                 }
             } else if kind == 1 {
                 match parameter {
+                    DIFFUSE if shader == PHONG_SHADER && words >= 3 => {
+                        let mut color = [f32::NAN; 3];
+                        read_components(&mut value, &mut color)?;
+                        surface.black = color == [0.; 3];
+                    }
                     BLOOM_FACTOR if shader == FULL_BRIGHT_SHADER && words == 1 => {
                         let factor = f32::from_le_bytes(value.array()?);
                         if factor.is_finite() && factor >= 0.0 {
@@ -618,6 +628,27 @@ mod tests {
         let direct = Material::load(&graph, 4, 0).unwrap();
         assert_eq!(direct.surface.bloom_factor, Some(2.0));
         assert_eq!(direct.surface.diffuse, Some(textures[2]));
+    }
+
+    #[test]
+    fn a_phong_material_without_any_diffuse_light_is_black() {
+        let graph = Rcol {
+            version: 3,
+            public: 0,
+            external: Vec::new(),
+            chunks: Vec::new(),
+        };
+        for (shader, color, black) in [
+            (PHONG_SHADER, [0., 0., 0., 1.], true),
+            (PHONG_SHADER, [0., 0.01, 0., 1.], false),
+            (PHONG_SHADER, [0., f32::NAN, 0., 1.], false),
+            (FULL_BRIGHT_SHADER, [0., 0., 0., 1.], false),
+        ] {
+            let words = color.map(f32::to_bits);
+            let bytes = matd(shader, EMPTY_KEY, Some((DIFFUSE, 1, &words)));
+            let surface = Material::default().read_material(&graph, &bytes).unwrap();
+            assert_eq!(surface.black, black, "{shader:08X} {color:?}");
+        }
     }
 
     #[test]

@@ -3,8 +3,8 @@
 use super::{
     answered,
     areas::{
-        floor_cut, idle_in_slot, known_surface, sectors, side_box, surface_passes, Holder, OwnArea,
-        OwnAreas, FLOOR_CUT, FREE_SIDES, GROUND,
+        floor_cut, idle_in_slot, sectors, side_box, surface_passes, Holder, OwnArea, OwnAreas,
+        FLOOR_CUT, FREE_SIDES, GROUND,
     },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, trace, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
@@ -69,6 +69,7 @@ impl PlacementTest<'_> {
             doors: self.has(IN_FRONT_OF_DOORS),
             discouraged: self.has(IGNORE_DISCOURAGED),
             but_rugs: false,
+            subject: None,
         }
     }
 
@@ -149,6 +150,9 @@ pub(in crate::saved_native_reader) struct PlacementSubject {
     pub(super) sim_outline: bool,
     /// The catalog keeps the subject off platforms.
     off_platforms: bool,
+    /// The catalog has cutouts for a wall. Walls between such an object and
+    /// what it holds do not count.
+    pub(super) wall_cutouts: bool,
     own: Option<OwnAreas>,
     /// The attached objects with a test of their own, each with its pose in
     /// the subject's frame.
@@ -183,10 +187,13 @@ impl PlacementSubject {
             car_build_restriction(reader, subject)?;
         }
         let mut off_platforms = false;
+        // A Sim without areas of its own is refused with any cutout.
+        let mut wall_cutouts = false;
         let own = if areas.is_empty() {
             if !subject.spatial.sim {
                 let (catalog, _) = own_catalog(subject)?;
                 off_platforms = catalog.object_flags & NO_PLATFORM != 0;
+                wall_cutouts = !catalog.wall_cutouts.is_empty();
             }
             None
         } else {
@@ -194,6 +201,7 @@ impl PlacementSubject {
             let corners = joined_corners(reader, subject)?;
             let (catalog, _) = own_catalog(subject)?;
             off_platforms = catalog.object_flags & NO_PLATFORM != 0;
+            wall_cutouts = !catalog.wall_cutouts.is_empty();
             Some(OwnAreas {
                 owner,
                 model: model_box(reader, subject),
@@ -201,6 +209,7 @@ impl PlacementSubject {
                 clearance_exempt: catalog.room_categories & 0x800 != 0,
                 flat_exempt: catalog.object_flags & (0x2_0000 | WATER_OBJECT) != 0,
                 uneven: false,
+                flag_words: [catalog.object_flags, catalog.secondary_flags],
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
                 off_platforms,
@@ -223,6 +232,7 @@ impl PlacementSubject {
             level,
             sim_outline: subject.spatial.sim && own.is_none(),
             off_platforms,
+            wall_cutouts,
             own,
             held: Vec::new(),
             held_subjects: RefCell::default(),
@@ -336,10 +346,10 @@ impl PlacementSubject {
         let mut ignored = test.ignored.to_vec();
         ignored.push(self.owner);
         ignored.extend(&self.contents);
-        let holder = Holder {
+        let holder = (!self.wall_cutouts).then_some(Holder {
             local: test.local,
             level: self.level,
-        };
+        });
         for &(guid, pose) in &self.held {
             let pose = subject.compose_child(pose);
             let [x, y, z] = pose.position;
@@ -357,7 +367,7 @@ impl PlacementSubject {
                 height: test.height,
                 ignored: &ignored,
             };
-            let refusal = held.refusal_from(world, test, Some(holder))?;
+            let refusal = held.refusal_from(world, test, holder)?;
             if refusal.is_some() {
                 return Ok(refusal);
             }
@@ -430,10 +440,8 @@ impl PlacementSubject {
         for &(tile, side) in &touched {
             let facts = lot.area_sector(tile, level, side, sea);
             let facts = answered("subject_surface", facts, about)?;
-            // A special lot differs only above water, which is no floor.
-            let passes = surface_passes(GROUND, level, false, test.has(IN_SEA), &facts);
-            firm &= passes == Some(true);
-            wet |= facts.sea;
+            firm &= surface_passes(GROUND, level, test.has(IN_SEA), &facts);
+            wet |= level == 0 && facts.sea;
         }
         if firm && support.is_some() && wet && test.has(IN_SEA) {
             // The original does not read the floor mask. Whether a hole in
@@ -769,12 +777,7 @@ pub(super) fn own_area_subject(
             profile.first_subcategories
         ));
     }
-    if let Some(area) = areas.iter().find(|a| {
-        !known_surface(a.surface)
-            || a.intersection & !0x8 != 0
-            || a.attributes & !7 != 0
-            || a.points.is_empty()
-    }) {
+    if let Some(area) = areas.iter().find(|area| !area.known()) {
         return fail(format!("area={:08X}", area.name));
     }
     Ok(())

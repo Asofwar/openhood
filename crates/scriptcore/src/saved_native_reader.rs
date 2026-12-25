@@ -651,7 +651,7 @@ pub(crate) struct SavedPlacedLocation {
 }
 
 impl SavedPlacedLocation {
-    fn outside(level: i32) -> Self {
+    pub(crate) fn outside(level: i32) -> Self {
         Self {
             lot: 0,
             level,
@@ -1244,6 +1244,13 @@ pub(crate) fn global_object_manager_id() -> u64 {
                 .map(|reader| reader.global_object_group)
         })
         .unwrap_or(0)
+}
+
+/// The refusals since the last call, by entry point.
+#[cfg(all(test, native_stubs))]
+pub(crate) fn take_refusals() -> BTreeMap<&'static str, usize> {
+    let mut readers = READERS.lock().unwrap();
+    std::mem::take(&mut readers.active.as_mut().unwrap().unimplemented)
 }
 
 pub(crate) fn record_unimplemented(entry_point: &'static str) {
@@ -2418,6 +2425,7 @@ fn sim_nodes(
                 .unwrap_or_default(),
             state: state.clone(),
             opacity,
+            ghost: reader.world.ghost_state(guid).unwrap_or_default(),
         })
     }))
 }
@@ -5810,7 +5818,8 @@ pub(crate) fn clear_lot_place(location: &mut NativeLocation) {
     location.level = i32::MAX;
 }
 
-fn unplaced_location(location: NativeLocation) -> bool {
+/// Whether the Location is empty: its object is on no lot and says so.
+pub(crate) fn unplaced_location(location: NativeLocation) -> bool {
     // The loader may set bit 1. Setting a direction adds bit 4 without
     // assigning a lot, floor or room. Bit 2 says nothing about the place.
     matches!(location.flags & !RUNNING_LOCATION, 0 | 2 | 4 | 6)

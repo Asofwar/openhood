@@ -1,10 +1,14 @@
 //! Apply live lot state to the main and reflection passes. Neither the
 //! script callback nor a pointer into its data is retained here.
 use anyhow::Result;
-use oh_render::preview::{CameraView, GammaCurve, PartLighting};
-use oh_world::lot_weather::{AreaFog, Environment, Snapshot};
+use glam::Vec3;
+use oh_render::preview::{CameraView, GammaCurve, PartLighting, SceneLight};
+use oh_world::lot_weather::{AreaFog, Environment, Haze, Snapshot};
 
-use super::{interior_lightmaps::LightmapRooms, BuildingView, CharacterFrame, OpenLot, Structures};
+use super::{
+    interior_lightmaps::LightmapRooms, BuildingView, CharacterFrame, LotProjection, OpenLot,
+    Structures,
+};
 
 mod black_light;
 mod overlays;
@@ -128,6 +132,30 @@ impl OpenLot {
         self.weather.state = state;
     }
 
+    /// Fades the scene into the horizon the sky and the scripts ask for. The
+    /// draw distance bounds the fog as it does without weather.
+    fn haze_camera(&self, camera: CameraView, haze: &Haze) -> Result<CameraView> {
+        let [eye, target] = [camera.eye(), camera.target()].map(Vec3::from_array);
+        let distances = match self.start.projection {
+            LotProjection::Installed(Some(profile)) => {
+                profile.fog_parameters(haze.distances, eye.distance(target))
+            }
+            _ => None,
+        };
+        let toward_sun = camera.sky_gradient().map_or_else(
+            || Vec3::from_array(SceneLight::default().toward_light).normalize_or_zero(),
+            |sky| Vec3::from_array(sky.toward_sun()),
+        );
+        let forward = (target - eye).normalize_or_zero();
+        let distances = distances.unwrap_or(haze.distances);
+        let horizon = haze.color(forward.to_array(), toward_sun.to_array());
+        let camera = match self.start.clear_noon_fog {
+            Some(clear) => camera.with_terrain_fog(clear.over_water(distances, horizon)?),
+            None => camera,
+        };
+        camera.with_weather_fog(distances, horizon, haze.falling)
+    }
+
     /// Apply script lighting to a newly projected view. Fog emitters are
     /// in world coordinates while the scene camera is lot-local.
     pub fn weather_camera(&self, mut camera: CameraView) -> Result<CameraView> {
@@ -136,6 +164,10 @@ impl OpenLot {
             camera = camera.with_black_light(coefficients);
         }
         let light = state.environment.lighting;
+        let haze = state.environment.haze;
+        if haze.known() {
+            camera = self.haze_camera(camera, &haze)?;
+        }
         if let Some((planes, weight)) = self
             .camera_world_pose(&camera)
             .and_then(|(eye, _)| AreaFog::blend(&state.areas, eye, state.environment.hour))
@@ -176,7 +208,39 @@ impl OpenLot {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ClearNoonFog;
     use super::*;
+    use oh_render::preview::TerrainFog;
+
+    #[test]
+    fn a_storm_brings_the_tint_of_the_sea_closer_to_its_horizon() -> Result<()> {
+        let sea = ClearNoonFog {
+            authored: [30., 4500., 1.],
+            horizon: [0.4, 0.5, 0.7],
+            sea_surface_y: -3.,
+            water_color: Some([0., 0.1, 0.2]),
+        };
+        let tinted = |weight: f32, tint| {
+            let depth = 5. * weight;
+            move |fog: TerrainFog| fog.with_underwater(-3., depth, 0.04, tint)
+        };
+        // Beyond 2100 m the tint is the water alone.
+        let clear = [30., 4500., 1.];
+        let fog = TerrainFog::new(clear, sea.horizon)?;
+        assert_eq!(
+            sea.over_water(clear, sea.horizon)?,
+            tinted(1., [0., 0.1, 0.2])(fog)?
+        );
+        // At 1100 m it lies half way to the horizon of the storm.
+        let storm = [0., 1100., 0.75];
+        let horizon = [1.5, 0.5, 0.6];
+        let fog = TerrainFog::new(storm, [0.; 3])?.with_weather(storm, horizon, 0.)?;
+        assert_eq!(
+            sea.over_water(storm, horizon)?,
+            tinted(0.5, [0.75, 0.3, 0.4])(fog)?
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_fade_of_the_light_does_not_take_the_reflection_again() {

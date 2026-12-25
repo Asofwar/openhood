@@ -17,10 +17,15 @@ pub(crate) struct AreaSector {
     pub(crate) pool_below: bool,
     /// The same test on the sector's own level.
     pub(crate) pool_here: bool,
+    /// The whole sector lies in a pool of its own level or of the one below.
+    pub(crate) in_pool: bool,
     /// Lot water stands above the ground at an edge vertex.
     pub(crate) pond: bool,
-    /// Sea level stands above the ground at an edge vertex.
+    /// Sea level stands above the ground at an edge vertex. A diving lot has
+    /// the sea on the level above the ground too.
     pub(crate) sea: bool,
+    /// The sea is at least 0.75 m deep at an edge vertex.
+    pub(crate) deep: bool,
     /// The houseboat border ring excludes the tile from terrain.
     pub(crate) outside_ring: bool,
 }
@@ -78,6 +83,7 @@ impl LotView {
         if !(0..self.width as i32).contains(&x) || !(0..self.depth as i32).contains(&z) {
             return Err(Unsupported);
         }
+        const DEEP: f32 = 0.75;
         let mask = 1u8 << sector;
         let sea = sea - self.origin[1];
         let below = level.wrapping_sub(1);
@@ -91,9 +97,8 @@ impl LotView {
             0
         };
         let edge = outer_edge(tile, sector).map(|v| v.map(|n| n as f32));
-        let mut pond = false;
-        let mut dry = true;
-        if level == 0 {
+        let [mut pond, mut wet, mut deep] = [false; 3];
+        if level == 0 || (level == 1 && self.special) {
             for [vx, vz] in edge {
                 let point = LotPoint {
                     x: vx,
@@ -101,16 +106,15 @@ impl LotView {
                     z: vz,
                 };
                 let ground = self.floor(point, 0)? as f32;
-                if self
-                    .water_at(point)?
-                    .is_some_and(|water| ground < water as f32)
-                {
-                    pond = true;
-                }
                 // An undefined height counts as water.
-                if !(ground >= sea) {
-                    dry = false;
+                wet |= !(ground >= sea);
+                if level != 0 {
+                    continue;
                 }
+                deep |= ground <= sea - DEEP;
+                pond |= self
+                    .water_at(point)?
+                    .is_some_and(|water| ground < water as f32);
             }
         }
         let [w, d] = [self.width as i32, self.depth as i32];
@@ -120,8 +124,11 @@ impl LotView {
             sector_kind: self.deck.sector_material(tile, level, mask, false)?,
             pool_below,
             pool_here,
+            in_pool: self.pool_covers_sector(tile, level, mask)?
+                || self.pool_covers_sector(tile, level.wrapping_add(1), mask)?,
             pond,
-            sea: level == 0 && !dry,
+            sea: wet,
+            deep,
             outside_ring: self.houseboat
                 && !((1..w - 1).contains(&tile[0]) && (1..d - 1).contains(&tile[1])),
         })

@@ -101,6 +101,16 @@ fn place_on_floor(
     Ok((point, roof))
 }
 
+/// The level whose floor lies under a world position on a saved lot.
+pub(super) fn floor_level_on_lot(
+    package: &Package,
+    lot_id: u64,
+    position: [f32; 3],
+) -> Option<i32> {
+    let lot = LotView::read(package, lot_id)?;
+    lot.floor_level_checked(lot.local(position), false).ok()
+}
+
 pub(crate) fn object_location_on_lot(
     package: &Package,
     lot_id: u64,
