@@ -902,7 +902,7 @@ pub(crate) mod tests {
         use crate::sim_frame::{
             publish::{visit_nodes, Node, Sink},
             JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4, SimActorV5,
-            SimSampleV1, READY,
+            SimActorV6, SimSampleV1, READY,
         };
         use std::ffi::c_void;
         #[derive(Default)]
@@ -913,6 +913,7 @@ pub(crate) mod tests {
             rotations: Vec<JointRotationV1>,
             translations: Vec<JointTranslationV1>,
             opacities: Vec<f32>,
+            ghosts: Vec<([u32; 2], f32)>,
         }
         extern "system" fn cached(_: *mut c_void, _: u64, _: u32) -> i32 {
             0
@@ -968,6 +969,16 @@ pub(crate) mod tests {
                 (*ctx.cast::<Visits>()).opacities.push((*frame).opacity);
             }
         }
+        extern "system" fn ghostly(ctx: *mut c_void, frame: *const SimActorV6) {
+            // SAFETY: visit_nodes borrows the record and its prefix for this call.
+            unsafe {
+                let frame = &*frame;
+                faded(ctx, &frame.base);
+                (*ctx.cast::<Visits>())
+                    .ghosts
+                    .push((frame.ghost, frame.shader_seconds));
+            }
+        }
         let first = JointRotationV1 {
             index: 0,
             rotation: [0., 1., 0., 0.],
@@ -999,6 +1010,7 @@ pub(crate) mod tests {
             translations: Arc::from([start]),
             rig: Some(key(types::RIG, 23)),
             opacity: 0.5,
+            ghost: [5, 0x2010],
         }];
         let mut visits = Visits::default();
         let context = std::ptr::from_mut(&mut visits).cast();
@@ -1072,8 +1084,12 @@ pub(crate) mod tests {
         assert_eq!(visit(0., Sink::V5(faded))?, 1);
         // Earlier records cannot say that a Sim is transparent.
         assert_eq!(visit(0., Sink::V4(complete))?, 0);
-        assert_eq!(visits.opacities, [0.5, 0.]);
-        assert_eq!(visits.translations, [end; 2]);
+        assert_eq!(visit(0.5, Sink::V6(ghostly, 7.5))?, 1);
+        assert_eq!(visit(0., Sink::V6(ghostly, 8.))?, 1);
+        assert_eq!(visits.opacities, [0.5, 0., 0.5, 0.]);
+        let look = [5, 0x2010];
+        assert_eq!(visits.ghosts, [(look, 7.5), (look, 8.)]);
+        assert_eq!(visits.translations, [end; 4]);
         Ok(())
     }
 

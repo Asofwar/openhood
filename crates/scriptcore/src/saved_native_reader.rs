@@ -2418,6 +2418,7 @@ fn sim_nodes(
                 .unwrap_or_default(),
             state: state.clone(),
             opacity,
+            ghost: reader.world.ghost_state(guid).unwrap_or_default(),
         })
     }))
 }
