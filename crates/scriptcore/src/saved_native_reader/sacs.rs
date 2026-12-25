@@ -347,7 +347,7 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
         };
         if let Err(check) = applied {
             if reader.world.handle_for_guid(object).is_some() {
-                // A created object without Animation never gets here: its
+                // An object known to have no Animation never gets here: its
                 // Play node is skipped. The line names the refusing check.
                 let known = reader.components.contains_key(&object);
                 let change = trace.unwrap_or_default();
