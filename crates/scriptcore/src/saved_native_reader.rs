@@ -1246,6 +1246,13 @@ pub(crate) fn global_object_manager_id() -> u64 {
         .unwrap_or(0)
 }
 
+/// The refusals since the last call, by entry point.
+#[cfg(all(test, native_stubs))]
+pub(crate) fn take_refusals() -> BTreeMap<&'static str, usize> {
+    let mut readers = READERS.lock().unwrap();
+    std::mem::take(&mut readers.active.as_mut().unwrap().unimplemented)
+}
+
 pub(crate) fn record_unimplemented(entry_point: &'static str) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
