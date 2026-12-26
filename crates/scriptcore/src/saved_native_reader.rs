@@ -219,6 +219,8 @@ pub(super) fn can_post_load(handle: u32) -> bool {
                     reader.unimplemented
                 );
                 // A session that keeps going past a block asks every frame; name each change once.
+                #[cfg(any(native_stubs, test))]
+                scout::observe(&reader.unimplemented);
                 if let Ok(mut last) = LAST_BLOCKED.lock() {
                     if changed(&mut last, line.clone()) {
                         eprintln!("{line}");
@@ -399,6 +401,13 @@ pub(crate) struct Reader {
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
+    /// When an object last entered the tile lists of its lot, for those that
+    /// did after the save was read.
+    #[cfg(native_stubs)]
+    listed: HashMap<u64, u64>,
+    /// How often [`Self::list_again`] ran.
+    #[cfg(native_stubs)]
+    listings: u64,
     /// Each loaded world starts in Live independently of tool and view changes.
     #[cfg(native_stubs)]
     play_mode: crate::user_tools::PlayMode,
@@ -628,6 +637,8 @@ pub(crate) mod scene_entry;
 #[cfg(native_stubs)]
 pub(crate) mod scene_media;
 #[cfg(any(native_stubs, test))]
+pub(crate) mod scout;
+#[cfg(any(native_stubs, test))]
 pub(crate) mod shape_rays;
 #[cfg(native_stubs)]
 pub(crate) mod shore_places;
@@ -649,6 +660,17 @@ pub(crate) mod terrain;
 pub(crate) mod wall_placement;
 #[cfg(native_stubs)]
 pub(crate) mod world_weather;
+
+#[cfg(native_stubs)]
+impl Reader {
+    /// The object left the tile lists of its lot and entered them again at
+    /// their end. Joining a lot does that, and so does every call that sets
+    /// the position or the rotation, even to the same one.
+    fn list_again(&mut self, guid: u64) {
+        self.listings += 1;
+        self.listed.insert(guid, self.listings);
+    }
+}
 
 /// Resolved position, with lot zero for a known point outside all lots.
 #[derive(Debug, PartialEq)]
@@ -1001,6 +1023,10 @@ impl SavedNativeReader {
             absent_props: BTreeSet::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
+            #[cfg(native_stubs)]
+            listed: HashMap::new(),
+            #[cfg(native_stubs)]
+            listings: 0,
             #[cfg(native_stubs)]
             play_mode: crate::user_tools::PlayMode::default(),
             #[cfg(native_stubs)]
@@ -3276,6 +3302,7 @@ fn register_created_object(
     dynamic.manager = Some(manager);
     reader.manager_adds += 1;
     dynamic.manager_order = reader.manager_adds;
+    reader.list_again(guid);
     index_managed_body(reader, handle, guid);
     Some(())
 }
@@ -4105,29 +4132,10 @@ pub(crate) fn visible_for_los(guid: u64, set: Option<bool>) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    if reader.dynamic.contains_key(&guid) {
-        // Dynamic catalog prototypes do not yet expose their native Physics component.
-        let name = if set.is_some() {
-            "Objects_SetVisibleForLOS"
-        } else {
-            "Objects_IsVisibleForLOS"
-        };
-        *reader.unimplemented.entry(name).or_default() += 1;
-        return 0;
-    }
+    // The sight index builds each body from the component, so the changed
+    // object needs no separate update of its ray mask.
     i8::from(match set {
-        Some(visible) => {
-            let before = reader.world.visible_for_los(guid);
-            let success = reader.world.set_visible_for_los(guid, visible);
-            if success && before != visible {
-                // The component changed. Body binding and its ray mask are not restored yet.
-                *reader
-                    .unimplemented
-                    .entry("Objects_SetVisibleForLOS")
-                    .or_default() += 1;
-            }
-            success
-        }
+        Some(visible) => reader.world.set_visible_for_los(guid, visible),
         None => reader.world.visible_for_los(guid),
     })
 }
@@ -5841,6 +5849,14 @@ pub(crate) use sacs::release::stop_all_animation;
 /// for a new angle. A record leaves them out, and a loader ignores them.
 pub(crate) const RUNNING_LOCATION: u32 = 0x419;
 
+/// Whether an object stands with the angle its Footprint component holds.
+/// `0x80` says that the component keeps one; after a turn in place `0x10`
+/// asks for a new one, which the game then works out from the pose.
+#[cfg(native_stubs)]
+pub(crate) fn keeps_angle(location: NativeLocation) -> bool {
+    location.flags & 0x90 == 0x80
+}
+
 /// What a Location keeps when it leaves its lot for the world outside.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn clear_lot_place(location: &mut NativeLocation) {
@@ -5893,7 +5909,7 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
 }
 
 #[cfg(native_stubs)]
-pub(crate) type PlacementState = ([u64; 4], Option<([u64; 4], u64)>);
+pub(crate) type PlacementState = ([u64; 4], Option<([u64; 5], u64)>);
 
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 impl Reader {
@@ -9333,10 +9349,7 @@ mod tests {
         assert!(can_post_load(next.handle()));
         assert_eq!(visible_for_los(guid, Some(true)), 1);
         assert_eq!(visible_for_los(guid, None), 1);
-        assert_eq!(
-            next.unsupported_calls()?.get("Objects_SetVisibleForLOS"),
-            Some(&1)
-        );
+        assert!(next.unsupported_calls()?.is_empty());
         record_initialization_stub("unimplemented test import");
         assert_eq!(
             next.unsupported_calls()?.get("unimplemented test import"),

@@ -5,6 +5,8 @@ use crate::route_plan::Unsupported;
 
 mod ray;
 pub(super) use ray::placement::PlacementBodies;
+#[cfg(test)]
+pub(crate) use ray::sweep;
 pub(super) use ray::visibility::refused as refused_sight;
 #[cfg(test)]
 pub(super) use ray::visibility::{

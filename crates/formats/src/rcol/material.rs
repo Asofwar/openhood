@@ -1,8 +1,9 @@
 use oh_dbpf::Tgi;
 
 use super::{
-    mesh::TextureBinding, reader::Reader, Chunk, Error, Rcol, Target, DIFFUSE_MAP,
-    FULL_BRIGHT_SHADER,
+    mesh::{Blend, TextureBinding},
+    reader::Reader,
+    Chunk, Error, Rcol, Target, DIFFUSE_MAP, FULL_BRIGHT_SHADER,
 };
 
 const UV_SCALES: u32 = 0x4205_20e9;
@@ -17,6 +18,10 @@ const INDICATOR_SHADER: u32 = 0xdef1_6564;
 const PHONG_SHADER: u32 = 0xb910_5a6d;
 /// Factor that a surface shader applies to its diffuse map.
 const DIFFUSE: u32 = 0x637d_aa05;
+/// Exponent of the cosine between a glow and the view.
+const CONTOUR_SMOOTHING: u32 = 0x1e27_dccd;
+/// Distance in metres up to which a glow keeps its strength.
+const FADE_DISTANCE: u32 = 0x9572_10ea;
 
 /// MATD parameters used by the Plumbob technique. The model supplies both
 /// its motion and its optical properties, even without texture references.
@@ -84,6 +89,7 @@ pub(super) struct Surface {
     pub(super) alpha_threshold: Option<f32>,
     /// The Diffuse factor of a Phong material leaves nothing of any map.
     pub(super) black: bool,
+    pub(super) blend: Option<Blend>,
 }
 
 /// A named material for one group of an internal MLOD.
@@ -251,6 +257,7 @@ impl Material {
             } else {
                 None
             },
+            blend: Blend::of(shader),
             ..Surface::default()
         };
         for parameter in parameters(header.remaining())? {
@@ -276,6 +283,20 @@ impl Material {
                     self.textures.push(TextureBinding { parameter, texture });
                 }
             } else if kind == 1 {
+                match (&mut surface.blend, parameter) {
+                    (Some(Blend::Glass { diffuse } | Blend::Glow { diffuse, .. }), DIFFUSE)
+                        if words >= 3 =>
+                    {
+                        read_components(&mut value, &mut diffuse[..words.min(4)])?
+                    }
+                    (Some(Blend::Glow { contour, .. }), CONTOUR_SMOOTHING) if words == 1 => {
+                        read_components(&mut value, std::slice::from_mut(contour))?;
+                    }
+                    (Some(Blend::Glow { fade, .. }), FADE_DISTANCE) if words == 1 => {
+                        read_components(&mut value, std::slice::from_mut(fade))?;
+                    }
+                    _ => {}
+                }
                 match parameter {
                     DIFFUSE if shader == PHONG_SHADER && words >= 3 => {
                         let mut color = [f32::NAN; 3];

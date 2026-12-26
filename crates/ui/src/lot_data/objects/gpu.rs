@@ -718,6 +718,9 @@ impl LotObjectGpu {
                     self.mirror_mode,
                 )?;
             }
+            if !key.meteor && !lod.blends.is_empty() {
+                renderer.set_mesh_blends(device, &mut mesh, &lod.blends)?;
+            }
             let bytes = mesh_bytes(lod, &key);
             self.meshes.insert(key, (mesh, (bytes, self.draws), skin));
             main.stats.mesh_uploads += 1;

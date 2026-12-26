@@ -1,6 +1,8 @@
 //! Physical records queried by route goals while the reader is already borrowed.
 
 pub(super) mod placement;
+#[cfg(test)]
+pub(crate) mod sweep;
 pub(super) mod visibility;
 mod window;
 
@@ -12,7 +14,11 @@ use std::{
 };
 
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot::PlantGroup, speedtree, types};
+use oh_formats::{
+    lot::PlantGroup,
+    objd::{self, Routing},
+    speedtree, types,
+};
 use oh_world::native_objects::{rotate_vector, NativeObjectState};
 
 use super::super::{
@@ -33,6 +39,10 @@ use super::super::{
 };
 use crate::{
     route_plan::Unsupported,
+    route_search::{
+        world_candidate::{lot_angle, wall_pivot},
+        world_lot::{LotPoint, LotView},
+    },
     save_handles::PuddleLot,
     scene_ray::{self, FloorLot, WallBox, WallLot},
 };
@@ -128,17 +138,54 @@ struct Record {
 }
 
 struct Building {
+    /// The lot's frame and level search.
+    view: LotView,
     floors: PuddleLot,
     walls: Vec<WallBox>,
     /// Every edge of the lot's two wall maps TS3W searches at a sight
     /// hit, each end with its level; the walls the scene leaves out
     /// included.
-    graph: Vec<[window::Vertex; 2]>,
+    graph: window::Walls,
     roofs: Vec<scene_ray::roofs::Roof>,
 }
 
 /// Build category of a window in the catalog product.
 const WINDOW_CATEGORY: u32 = 0x4;
+/// Object flag of a product whose level count tells how many further levels
+/// above its lowest one TS3W lists it on.
+const STRETCHED: u32 = 0x400_0000;
+
+/// What the window test and the tile lists read from a catalog product.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Product {
+    routing: Routing,
+    /// Rows of its wall cutout.
+    cutouts: usize,
+    levels: u32,
+}
+
+impl Product {
+    fn new(object: &objd::Object) -> Self {
+        Self {
+            routing: object.routing(),
+            cutouts: object.wall_cutouts.len(),
+            levels: object.levels,
+        }
+    }
+
+    fn is_window(&self) -> bool {
+        self.routing.build_categories & WINDOW_CATEGORY != 0
+    }
+
+    /// The further levels above its lowest one that it is listed on.
+    fn raised(&self) -> i32 {
+        if self.routing.object_flags & STRETCHED != 0 {
+            i32::try_from(self.levels).unwrap_or(i32::MAX)
+        } else {
+            0
+        }
+    }
+}
 
 /// Lot buildings and catalog facts read from one saved package. They do
 /// not change when objects move, so they outlive the object records.
@@ -147,7 +194,8 @@ pub(crate) struct Buildings {
     source: Option<(Arc<Package>, Option<u32>)>,
     lots: HashMap<u64, Option<Building>>,
     modes: HashMap<Tgi, Option<u32>>,
-    windows: HashMap<Tgi, bool>,
+    /// The products known to be windows, `None` for any other one.
+    windows: HashMap<Tgi, Option<Product>>,
     /// Unplaced objects already traced as unreadable.
     unreadable: HashSet<u64>,
     /// Bodies OpenHood cannot shape already traced as refusing a cast.
@@ -295,14 +343,14 @@ impl<F: FnMut(Point, Point) -> Hit> SightWorld for RouteLine<F> {
         Ok(false)
     }
 }
-/// Build categories of a catalog product by its OBJD or OBJK key; `None`
-/// when the catalog has no such product.
-fn catalog_categories(key: Tgi) -> anyhow::Result<Option<u32>> {
-    Ok(crate::catalog_products::try_object_entry(key)?.map(|product| product.build_categories))
+/// A catalog product by its OBJD or OBJK key; `None` when the catalog has
+/// no such product.
+fn catalog_product(key: Tgi) -> anyhow::Result<Option<Product>> {
+    Ok(crate::catalog_products::try_object_entry(key)?.map(|object| Product::new(&object)))
 }
 
-/// `World_CanSeeObjectImpl` may pass windows. `catalog` reads the build
-/// categories of a product, as [`catalog_categories`] does.
+/// `World_CanSeeObjectImpl` may pass windows. `catalog` reads a
+/// product, as [`catalog_product`] does.
 struct SceneSight<'a, C> {
     scene: &'a RouteScene,
     reader: &'a Reader,
@@ -313,8 +361,13 @@ struct SceneSight<'a, C> {
     catalog: C,
 }
 
-impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_, C> {
+impl<C: FnMut(Tgi) -> anyhow::Result<Option<Product>>> SightWorld for SceneSight<'_, C> {
     fn cast(&mut self, start: Point, end: Point) -> Result<Option<SightHit>, los::Unsupported> {
+        // A line that ran along a window's wall goes on from nowhere: every
+        // distance along it is no number, and TS3W takes none of them.
+        if start.iter().all(|v| v.is_nan()) {
+            return Ok(None);
+        }
         let hit = self
             .scene
             .cast(self.reader, start, end, self.raised)
@@ -341,28 +394,18 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
     ) -> Result<Option<Point>, los::Unsupported> {
         let scene = self.scene;
         let fail = |_| los::Unsupported;
-        let spots = scene.wall_spot(self.reader, hit.point).map_err(fail)?;
-        if spots.is_empty() {
+        let Some(spot) = scene.wall_spot(self.reader, hit.point).map_err(fail)? else {
+            return Ok(None);
+        };
+        if scene
+            .window_over(self.reader, &spot, &mut self.catalog)
+            .map_err(fail)?
+            .is_none()
+        {
             return Ok(None);
         }
-        let mut answers = Vec::with_capacity(spots.len());
-        for spot in &spots {
-            let answer = match scene
-                .window_over(self.reader, spot, &mut self.catalog)
-                .map_err(fail)?
-            {
-                None => None,
-                Some(window) => {
-                    let wall = scene.wall_direction(self.reader, spot).map_err(fail)?;
-                    window::eye_past(wall, eye, self.goal, hit.point).map_err(|reason| {
-                        scene.refuse(reason, window);
-                        los::Unsupported
-                    })?
-                }
-            };
-            answers.push(answer);
-        }
-        scene.agreed(&spots, answers).map_err(fail)
+        let wall = scene.wall_direction(self.reader, &spot).map_err(fail)?;
+        Ok(window::eye_past(wall, eye, self.goal, hit.point))
     }
     /// A catalog window body standing on a lot by a wall moves the eye past
     /// that wall; every other body ends the line.
@@ -381,24 +424,11 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
         {
             return Ok(None);
         }
-        let spots = scene.wall_spot(reader, hit.point).map_err(fail)?;
-        if spots.is_empty() {
-            // Without a wall the original would turn the eye along an empty
-            // wall; how it handles that is not analysed.
-            scene.refuse("window without wall", hit.guid);
-            return Err(los::Unsupported);
-        }
-        let mut answers = Vec::with_capacity(spots.len());
-        for spot in &spots {
-            let wall = scene.wall_direction(reader, spot).map_err(fail)?;
-            answers.push(
-                window::eye_past(wall, eye, self.goal, hit.point).map_err(|reason| {
-                    scene.refuse(reason, hit.guid);
-                    los::Unsupported
-                })?,
-            );
-        }
-        scene.agreed(&spots, answers).map_err(fail)
+        let Some(spot) = scene.wall_spot(reader, hit.point).map_err(fail)? else {
+            return Ok(None);
+        };
+        let wall = scene.wall_direction(reader, &spot).map_err(fail)?;
+        Ok(window::eye_past(wall, eye, self.goal, hit.point))
     }
     fn open_floor(&mut self, _: Point) -> Result<bool, los::Unsupported> {
         Ok(false)
@@ -419,6 +449,14 @@ struct WallSpot {
 
 /// Footprint area flags of the areas TS3W lists an object's tiles by.
 const LISTING_AREAS: u32 = 0x11;
+/// No diagonal object is measured further from its Location than this.
+const WIDEST_PIVOT: f32 = 0.55;
+
+/// The lot-local X, up and Z axes of an object that stands with `angle`.
+fn turned_axes(angle: f32) -> [Point; 3] {
+    let (sin, cos) = angle.sin_cos();
+    [[cos, 0., -sin], [0., 1., 0.], [sin, 0., cos]]
+}
 
 fn to_object(
     cast: impl FnMut(Point, Point) -> Hit,
@@ -739,11 +777,11 @@ impl RouteScene {
         ray.length = distance2(eye, best.as_ref().map_or(end, |hit| hit.point)).sqrt();
         let mut limit = ray.length;
         let mut uncertain = (f32::INFINITY, 0);
-        let mut consider = |distance: f32, flags: u32, guid: u64| {
+        let mut consider = |distance: f32, flags: u32, guid: u64, point: Option<Point>| {
             if distance > 0. && distance < limit {
                 best = Some(SightHit {
                     guid,
-                    point: ray.at(distance),
+                    point: point.unwrap_or_else(|| ray.at(distance)),
                     flags,
                     floor_shape: false,
                 });
@@ -752,7 +790,7 @@ impl RouteScene {
         };
         if self.mask & 1 != 0 {
             if let Some(t) = scene_ray::terrain_hit(ray, &routing.heightmap) {
-                consider(t, 1, 0);
+                consider(t, 1, 0, None);
             }
         }
         let mut buildings = self.buildings.borrow_mut();
@@ -771,6 +809,7 @@ impl RouteScene {
             let entry = match lots.entry(id) {
                 std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                 std::collections::hash_map::Entry::Vacant(slot) => {
+                    let view = LotView::read(&package, id);
                     let building = crate::save_handles::puddle_lot(package, id, routing.sea_level)
                         .map_err(|_| self.refuse("lot floors", id))?;
                     slot.insert(match building {
@@ -782,7 +821,9 @@ impl RouteScene {
                             let graph = floors
                                 .wall_graph_edges()
                                 .map_err(|_| self.refuse("lot walls and roofs", id))?;
+                            let view = view.ok_or_else(|| self.refuse("lot floors", id))?;
                             Some(Building {
+                                view,
                                 floors,
                                 walls,
                                 graph,
@@ -802,7 +843,7 @@ impl RouteScene {
             if reach == LotReach::Structure {
                 if self.mask & 2 != 0 {
                     if let Some(t) = scene_ray::lot_hit_ahead(ray, &shown) {
-                        consider(t, 2, 0);
+                        consider(t, 2, 0, None);
                     }
                 }
                 let walls = WallLot {
@@ -812,7 +853,9 @@ impl RouteScene {
                 };
                 // A wall the line starts in is not met, as by TS3W's index.
                 match scene_ray::index_wall_hit(eye, end, [&walls]) {
-                    Ok(Some(t)) => consider(t * distance2(eye, end).sqrt(), 4, 0),
+                    Ok(Some((t, point))) => {
+                        consider(t * distance2(eye, end).sqrt(), 4, 0, Some(point));
+                    }
                     Ok(None) => {}
                     Err(scene_ray::WallDoubt) => return Err(self.refuse("wall at eye", id)),
                 }
@@ -829,7 +872,7 @@ impl RouteScene {
                 uncertain = (roofs.uncertain, id);
             }
             if let Some((distance, id)) = roofs.hit {
-                consider(distance, 0x9_0008, id);
+                consider(distance, 0x9_0008, id, None);
             }
         }
         // The unknown bodies may trace, which borrows the buildings again.
@@ -858,36 +901,30 @@ impl RouteScene {
         &self,
         reader: &Reader,
         owner: u64,
-        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
+        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<Product>>,
     ) -> Result<bool, Unsupported> {
         self.window_product(reader, owner, catalog)
+            .map(|window| window.is_some())
             .map_err(|_| self.refuse("window catalog", owner))
     }
 
-    /// [`Self::is_window`] without refusing; only readable answers are kept.
+    /// The object's product if it is a window, without refusing as
+    /// [`Self::is_window`] does; only readable answers are kept.
     fn window_product(
         &self,
         reader: &Reader,
         owner: u64,
-        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
-    ) -> anyhow::Result<bool> {
+        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<Product>>,
+    ) -> anyhow::Result<Option<Product>> {
         let Some(key) = catalog_key(reader, owner) else {
-            return Ok(false);
+            return Ok(None);
         };
         if let Some(&window) = self.buildings.borrow().windows.get(&key) {
             return Ok(window);
         }
-        let window = catalog(key)?.is_some_and(|categories| categories & WINDOW_CATEGORY != 0);
+        let window = catalog(key)?.filter(Product::is_window);
         self.buildings.borrow_mut().windows.insert(key, window);
         Ok(window)
-    }
-
-    /// Whether the object's catalog product is already known to be no
-    /// window.
-    fn known_no_window(&self, reader: &Reader, owner: u64) -> bool {
-        catalog_key(reader, owner).map_or(true, |key| {
-            self.buildings.borrow().windows.get(&key) == Some(&false)
-        })
     }
 
     /// Traces, once per object, an unplaced product whose catalog cannot be
@@ -942,7 +979,11 @@ impl RouteScene {
 
     /// The lot whose tiles hold a world point, with the point in its frame.
     /// Only lots with a building can hold walls or windows.
-    fn lot_at(&self, reader: &Reader, point: Point) -> Result<Option<(usize, Point)>, Unsupported> {
+    fn lot_at(
+        &self,
+        reader: &Reader,
+        point: Point,
+    ) -> Result<Option<(usize, LotPoint)>, Unsupported> {
         let routing = reader
             .routing
             .as_ref()
@@ -953,81 +994,49 @@ impl RouteScene {
             let Some(Some(building)) = buildings.lots.get(&lot.id()) else {
                 continue;
             };
-            let local = lot.world_to_local(point);
-            let [width, depth] = building.floors.dimensions().map(|n| n as f32);
-            if (0. ..=width).contains(&local[0])
-                && (0. ..=depth).contains(&local[2])
-                && found.replace((index, local)).is_some()
-            {
+            let local = building.view.local(point);
+            if building.view.contains(local) && found.replace((index, local)).is_some() {
                 return Err(self.refuse("lot overlap", lot.id()));
             }
         }
         Ok(found)
     }
 
-    /// The walls TS3W may test for a window at a sight hit, as
-    /// [`window::nearest_walls`] finds them on the level the hit stands
-    /// on or the nearest level below with one. Empty off every lot and on a
-    /// lot without walls at that level or below.
-    fn wall_spot(&self, reader: &Reader, point: Point) -> Result<Vec<WallSpot>, Unsupported> {
+    /// The wall TS3W tests for a window at a sight hit, as
+    /// [`window::nearest_wall`] finds it on the level the hit stands on or
+    /// the nearest level below with one. `None` off every lot and on a lot
+    /// without a wall around the point at that level or below.
+    fn wall_spot(&self, reader: &Reader, point: Point) -> Result<Option<WallSpot>, Unsupported> {
         let Some((index, hit)) = self.lot_at(reader, point)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let routing = reader
             .routing
             .as_ref()
             .ok_or_else(|| self.refuse("no routing", 0))?;
-        let lot = &routing.lots[index];
-        let id = lot.id();
+        let lot = routing.lots[index].id();
         let buildings = self.buildings.borrow();
-        let Some(Some(building)) = buildings.lots.get(&id) else {
-            return Ok(Vec::new());
+        let Some(Some(building)) = buildings.lots.get(&lot) else {
+            return Ok(None);
         };
-        let floors = &building.floors;
-        let terrain = routing
-            .heightmap
-            .sample_height(point[0], point[2])
-            .map(|height| lot.world_to_local([point[0], height, point[2]])[1]);
-        let level = window::point_level(
-            floors.levels(),
-            hit[1],
-            |level| floors.floor(level, [hit[0], hit[2]]).map(|h| h as f32),
-            terrain,
-        )
-        .map_err(|reason| self.refuse(reason, id))?;
+        let level = building
+            .view
+            .floor_level(hit)
+            .map_err(|_| self.refuse("wall level", lot))?;
+        let hit = [hit.x, hit.y, hit.z];
         // Without a wall around the point TS3W searches the level below,
         // down to the lowest one.
-        for level in (floors.levels()[0]..=level).rev() {
-            let walls = window::nearest_walls([hit[0], hit[2]], level, &building.graph)
-                .map_err(|reason| self.refuse(reason, id))?;
-            if !walls.is_empty() {
-                return Ok(walls
-                    .into_iter()
-                    .map(|ends| WallSpot {
-                        index,
-                        lot: id,
-                        level,
-                        ends,
-                        hit,
-                    })
-                    .collect());
-            }
-        }
-        Ok(Vec::new())
-    }
-
-    /// The one answer every wall TS3W may have found gives; a refusal of
-    /// the wall search when they differ.
-    fn agreed<T: PartialEq + Copy>(
-        &self,
-        spots: &[WallSpot],
-        answers: Vec<T>,
-    ) -> Result<T, Unsupported> {
-        let lot = spots.first().map_or(0, |spot| spot.lot);
-        match answers.split_first() {
-            Some((&first, rest)) if rest.iter().all(|&answer| answer == first) => Ok(first),
-            _ => Err(self.refuse("wall search", lot)),
-        }
+        let levels = building.view.level_range()[0]..=level;
+        Ok(levels.rev().find_map(|level| {
+            let ends = window::nearest_wall([hit[0], hit[2]], level, &building.graph)?;
+            Some(WallSpot {
+                index,
+                lot,
+                level,
+                ends,
+                hit,
+            })
+        }))
     }
 
     /// The world direction from the first end of the spot's wall to the
@@ -1042,30 +1051,48 @@ impl RouteScene {
         Ok(std::array::from_fn(|i| b[i] - a[i]))
     }
 
+    /// The angle of the Location on the lot: the one its component keeps,
+    /// or else that of the pose, also after a turn in place.
+    fn location_angle(
+        &self,
+        reader: &Reader,
+        lot: usize,
+        object: &NativeObjectState,
+    ) -> Result<f32, &'static str> {
+        use crate::saved_native_reader::{footprints::ObjectFootprint, keeps_angle};
+        let location = object.location.ok_or("window location")?;
+        if keeps_angle(location) {
+            let kept = match reader.footprints.get(&object.guid) {
+                Some(ObjectFootprint::Saved(state)) => state.angle,
+                Some(ObjectFootprint::Loaded(state)) => state.angle,
+                _ => None,
+            };
+            return Ok(kept.unwrap_or(0.));
+        }
+        let routing = reader.routing.as_ref().ok_or("no routing")?;
+        let lot = &routing.lots[lot];
+        let pose = reader
+            .world
+            .current_rigid_transform(object.guid)
+            .ok_or("window pose")?;
+        // How TS3W takes the angle of a tilted object is not established.
+        if (rotate_vector(pose.rotation, [0., 1., 0.])[1] - 1.).abs() > 1e-3 {
+            return Err("window pose");
+        }
+        let [from, to] = [[0.; 3], [1., 0., 0.]].map(|at| lot.local_to_world(at));
+        let heading = (from[2] - to[2]).atan2(to[0] - from[0]);
+        Ok(lot_angle(pose.rotation, heading))
+    }
+
     /// The lot-local box TS3W tests a window by: the bounds of its model
-    /// turned like the object and placed on the floor of its Location.
+    /// turned by the angle of its Location and placed there on the floor of
+    /// its level.
     fn window_box(
         &self,
         reader: &Reader,
         spot: &WallSpot,
         guid: u64,
-        position: Point,
     ) -> Result<[Point; 2], &'static str> {
-        let (bounds, axes, origin) = self.window_frame(reader, spot, guid, position)?;
-        Ok(window::placed_box(bounds, axes, origin))
-    }
-
-    /// The model bounds of a window, its lot-local axes and the point its
-    /// box stands on: its Location on the floor of its level.
-    fn window_frame(
-        &self,
-        reader: &Reader,
-        spot: &WallSpot,
-        guid: u64,
-        position: Point,
-    ) -> Result<([Point; 2], [Point; 3], Point), &'static str> {
-        let routing = reader.routing.as_ref().ok_or("no routing")?;
-        let lot = &routing.lots[spot.index];
         let object = reader
             .world
             .handle_for_guid(guid)
@@ -1079,19 +1106,7 @@ impl RouteScene {
             .flatten()
             .ok_or("window bounds")?;
         let location = object.location.ok_or("window location")?;
-        let pose = reader.world.transform_pose(guid).ok_or("window pose")?;
-        let origin = lot.world_to_local(position);
-        let axis = |v: Point| {
-            let end = lot.world_to_local(std::array::from_fn(|i| position[i] + v[i]));
-            std::array::from_fn::<f32, 3, _>(|i| end[i] - origin[i])
-        };
-        let axes = [axis(pose.x_axis()), axis(pose.up), axis(pose.z_axis())];
-        // The box turns by the Location's angle alone: a tilted or scaled
-        // pose may not match it.
-        let unit = |v: Point| ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() - 1.).abs() < 1e-3;
-        if !axes.iter().all(|&v| unit(v)) || (axes[1][1] - 1.).abs() > 1e-3 {
-            return Err("window pose");
-        }
+        let angle = self.location_angle(reader, spot.index, object)?;
         let buildings = self.buildings.borrow();
         let Some(Some(building)) = buildings.lots.get(&spot.lot) else {
             return Err("window floor");
@@ -1100,22 +1115,25 @@ impl RouteScene {
             .floors
             .floor(location.level, [location.x, location.z])
             .ok_or("window floor")?;
-        Ok((bounds, axes, [location.x, floor as f32, location.z]))
+        let origin = [location.x, floor as f32, location.z];
+        Ok(window::placed_box(bounds, turned_axes(angle), origin))
     }
 
     /// Whether TS3W lists an object of the spot's lot on `tile` at the
-    /// spot's level, as [`window::listing`] decides from its box and the
-    /// outlines of its footprint. An object without a Footprint component
-    /// or with its footprint switched off is in no list.
+    /// spot's level, as [`window::Extent`] decides from its model box and
+    /// the outlines of its footprint. An object without a Location or a
+    /// Footprint component, or with its footprint switched off, is in no
+    /// list. `product` is `None` when the catalog cannot be read.
     fn listing(
         &self,
         reader: &Reader,
         spot: &WallSpot,
         guid: u64,
-        position: Point,
+        product: Option<Product>,
         tile: [i32; 2],
     ) -> window::Listing {
         use crate::saved_native_reader::footprints::{pair, ObjectFootprint};
+        use oh_world::native_objects::DynamicFootprintKind::Discourage;
         let Some(object) = reader
             .world
             .handle_for_guid(guid)
@@ -1124,7 +1142,7 @@ impl RouteScene {
             return window::Listing::Doubtful;
         };
         let Some(location) = object.location else {
-            return window::Listing::Doubtful;
+            return window::Listing::Absent;
         };
         let state = match pair::state(reader, guid) {
             Ok(Some(state)) => state,
@@ -1138,32 +1156,90 @@ impl RouteScene {
         if !registered {
             return window::Listing::Absent;
         }
-        let Ok((bounds, axes, origin)) = self.window_frame(reader, spot, guid, position) else {
+        let bounds = match object_bounds(reader, object) {
+            _ if !object.spatial.model => None,
+            Ok(Some(bounds)) => Some(bounds),
+            Ok(None) | Err(_) => return window::Listing::Doubtful,
+        };
+        let Ok(angle) = self.location_angle(reader, spot.index, object) else {
             return window::Listing::Doubtful;
         };
-        let placed = window::placed_box(bounds, axes, origin);
-        let model = [[placed[0][0], placed[0][2]], [placed[1][0], placed[1][2]]];
-        let areas = state
-            .outlines_with_any(LISTING_AREAS)
-            .map(|(points, offset)| {
-                let local = points
-                    .iter()
-                    .map(|&[x, z]| {
-                        [
-                            origin[0] + axes[0][0] * x + axes[2][0] * z,
-                            origin[2] + axes[0][2] * x + axes[2][2] * z,
-                        ]
-                    })
-                    .collect();
-                (local, offset)
-            });
-        window::listing(
-            tile,
-            spot.level,
-            ([location.x, location.z], location.level),
-            Some(model),
-            areas,
-        )
+        let (pivot, doubt) = match product {
+            Some(product) => {
+                let width = bounds.map_or(0., |[low, high]| high[0] - low[0]);
+                let Product {
+                    routing, cutouts, ..
+                } = product;
+                let pivot = wall_pivot(routing, location.flags, cutouts, width, angle);
+                (pivot, window::TILE_DOUBT)
+            }
+            None => ([0.; 2], WIDEST_PIVOT),
+        };
+        let axes = turned_axes(angle);
+        let place = |[x, z]: [f32; 2]| {
+            let [x, z] = [x + pivot[0], z + pivot[1]];
+            [
+                location.x + axes[0][0] * x + axes[2][0] * z,
+                location.z + axes[0][2] * x + axes[2][2] * z,
+            ]
+        };
+        let outline = |points: &[[f32; 2]]| points.iter().map(|&point| place(point)).collect();
+        let model = bounds.map(|[low, high]| {
+            if low[0] > high[0] || low[2] > high[2] {
+                return [[f32::MAX; 2], [f32::MIN; 2]];
+            }
+            let corners = [
+                [low[0], low[2]],
+                [high[0], low[2]],
+                [high[0], high[2]],
+                [low[0], high[2]],
+            ];
+            corners.map(place).iter().fold(
+                [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]],
+                |[low, high], p| {
+                    [
+                        [low[0].min(p[0]), low[1].min(p[1])],
+                        [high[0].max(p[0]), high[1].max(p[1])],
+                    ]
+                },
+            )
+        });
+        let contour = match reader.world.dynamic_footprint(guid, false) {
+            Some(contour)
+                if matches!(
+                    contour.kind,
+                    Discourage {
+                        placement: true,
+                        ..
+                    }
+                ) =>
+            {
+                let Some(offset) = contour.level_offset else {
+                    return window::Listing::Doubtful;
+                };
+                Some((outline(&contour.points), offset))
+            }
+            _ => None,
+        };
+        window::Extent {
+            home: (
+                [location.x, location.z],
+                if location.level == i32::MAX {
+                    0
+                } else {
+                    location.level
+                },
+            ),
+            model,
+            areas: state
+                .outlines_with_any(LISTING_AREAS)
+                .map(|(points, offset)| (outline(points), offset))
+                .collect(),
+            contour,
+            raised: product.map(|product| product.raised()),
+            doubt,
+        }
+        .listing(tile, spot.level)
     }
 
     /// The window TS3W tests at the spot, as [`window::tile_window`]
@@ -1175,32 +1251,45 @@ impl RouteScene {
         &self,
         reader: &Reader,
         spot: &WallSpot,
-        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
+        catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<Product>>,
     ) -> Result<Option<u64>, Unsupported> {
         let point = window::wall_point(spot.ends, [spot.hit[0], spot.hit[2]]);
         let tile = window::wall_tile(spot.ends);
         let mut objects = Vec::new();
         for &(guid, position, lot) in self.catalogued(reader) {
-            let Some(position) = position else {
-                objects.push((guid, window::Placement::Unplaced, window::Listing::Doubtful));
-                continue;
-            };
-            if lot != Some(spot.lot) || self.known_no_window(reader, guid) {
+            if position.is_none() {
+                objects.push(window::Candidate {
+                    guid,
+                    placement: window::Placement::Unplaced,
+                    listing: window::Listing::Doubtful,
+                });
                 continue;
             }
-            // Only an object the tile may list has its catalog read, and an
-            // unreadable one refuses only then, in `tile_window`.
-            let listing = self.listing(reader, spot, guid, position, tile);
-            if listing == window::Listing::Absent
-                || matches!(self.window_product(reader, guid, catalog), Ok(false))
-            {
+            if lot != Some(spot.lot) {
+                continue;
+            }
+            // An unreadable product refuses only when the tile may list the
+            // object, in `tile_window`.
+            let product = match self.window_product(reader, guid, catalog) {
+                Ok(None) => continue,
+                Ok(window) => window,
+                Err(_) => None,
+            };
+            let listing = self.listing(reader, spot, guid, product, tile);
+            if listing == window::Listing::Absent {
                 continue;
             }
             let placement = self
-                .window_box(reader, spot, guid, position)
+                .window_box(reader, spot, guid)
                 .map_or_else(window::Placement::Unbuildable, window::Placement::Box);
-            objects.push((guid, placement, listing));
+            objects.push(window::Candidate {
+                guid,
+                placement,
+                listing,
+            });
         }
+        // The objects of the save entered in its order, before all others.
+        objects.sort_by_key(|object| reader.listed.get(&object.guid));
         let is_window = |guid, placed| {
             if placed {
                 return self.is_window(reader, guid, catalog);
@@ -1210,16 +1299,18 @@ impl RouteScene {
             // Risk: if it is an unplaced window, the wall reads as closed.
             Ok(self
                 .window_product(reader, guid, catalog)
+                .map(|window| window.is_some())
                 .unwrap_or_else(|error| {
                     self.trace_unreadable(guid, &error);
                     false
                 }))
         };
-        window::tile_window(point, spot.hit[1], objects, is_window).map_err(|refusal| match refusal
-        {
-            Some((reason, guid)) => self.refuse(reason, guid),
-            None => Unsupported,
-        })
+        window::tile_window(point, spot.hit[1], &objects, is_window).map_err(
+            |refusal| match refusal {
+                Some((reason, guid)) => self.refuse(reason, guid),
+                None => Unsupported,
+            },
+        )
     }
 
     pub(crate) fn first_hit(
@@ -1293,7 +1384,7 @@ impl RouteScene {
             raised,
             target,
             goal: center,
-            catalog: catalog_categories,
+            catalog: catalog_product,
         };
         los::can_see(&mut world, eye, target, center, &[], pass_through).map_err(|_| {
             if self.refusal.get().is_none() {
@@ -1402,25 +1493,6 @@ mod tests {
         assert!(buildings.lots.is_empty());
     }
 
-    #[test]
-    fn every_wall_the_search_may_find_must_give_the_same_answer() {
-        let scene = RouteScene::default();
-        let spot = |x| WallSpot {
-            index: 0,
-            lot: 9,
-            level: 0,
-            ends: [[x, 0.], [x, 1.]],
-            hit: [0.; 3],
-        };
-        let spots = [spot(1.), spot(2.)];
-        assert_eq!(scene.agreed(&spots, vec![None::<Point>, None]), Ok(None));
-        assert_eq!(scene.refusal(), None);
-        let past = Some([1., 2., 3.]);
-        assert_eq!(scene.agreed(&spots, vec![past, past]), Ok(past));
-        assert!(scene.agreed(&spots, vec![past, None]).is_err());
-        assert_eq!(scene.refusal(), Some(("wall search", 9)));
-    }
-
     /// Objects carry catalog keys by instance: 1 a window, 2 a chair, 3 a
     /// product whose catalog read fails.
     fn catalogued(guid: u64, position: Option<Point>, instance: u64) -> NativeObjectState {
@@ -1436,10 +1508,18 @@ mod tests {
         object
     }
 
-    fn categories(key: Tgi) -> anyhow::Result<Option<u32>> {
+    fn product(key: Tgi) -> anyhow::Result<Option<Product>> {
+        let of = |build_categories| Product {
+            routing: Routing {
+                build_categories,
+                ..Routing::default()
+            },
+            cutouts: 0,
+            levels: 1,
+        };
         match key.instance {
-            1 => Ok(Some(WINDOW_CATEGORY)),
-            2 => Ok(Some(0x800)),
+            1 => Ok(Some(of(WINDOW_CATEGORY))),
+            2 => Ok(Some(of(0x800))),
             _ => Err(anyhow::anyhow!("unreadable product")),
         }
     }
@@ -1461,7 +1541,7 @@ mod tests {
                 raised: None,
                 target: 0,
                 goal: [0.; 3],
-                catalog: categories,
+                catalog: product,
             };
             hits.iter()
                 .map(|&(point, owner)| {

@@ -871,6 +871,24 @@ fn an_area_that_leaves_out_its_like_counts_for_the_others() {
     }
 }
 
+/// The component of a placed object keeps the angle of its last placement. A
+/// turn in place asks for a new one, so the areas turn along.
+#[test]
+fn the_areas_of_an_object_turned_in_place_turn_along() {
+    const BESIDE: [f32; 3] = [1.5, 5., 1.5];
+    with_lot(|_| {
+        let placed = neighbour(MOVABLE_MODEL, 1);
+        let mut long = area(5, 0.9, 1);
+        long.bounds = [-0.9, -0.05, 0.9, 0.05];
+        long.points = vec![[-0.9, -0.05], [0.9, -0.05], [0.9, 0.05], [-0.9, 0.05]];
+        placed_areas(placed, vec![long]);
+        let jig = jig(FREE_MODEL);
+        assert_eq!(pose_answer(jig, 0, BESIDE), YES);
+        crate::saved_native_reader::set_object_rotation(placed, std::f32::consts::FRAC_PI_2);
+        assert_eq!(pose_answer(jig, 0, BESIDE), NO);
+    });
+}
+
 #[test]
 fn an_area_can_leave_out_counters_and_windows() {
     const SPOT: [f32; 3] = [1.5, 5., 0.5];

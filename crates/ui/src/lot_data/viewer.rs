@@ -469,6 +469,8 @@ pub struct OpenLot {
     exterior_terrain: Vec<ExteriorTerrainChunk>,
     distant_terrain: Vec<WorldContextMesh>,
     sea: Option<SeaSurface>,
+    /// The pond of the lot itself.
+    lot_water: Option<WorldContextMesh>,
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
@@ -811,6 +813,7 @@ fn prepare_open_lot(
     let mut world_origin = None;
     let mut world_color = None;
     let mut world_ground = None;
+    let mut water_mesh = None;
     let mut installed_lot_instance = None;
     let installed_settings = installed_parts
         .as_ref()
@@ -836,6 +839,7 @@ fn prepare_open_lot(
         world_heading = Some(parts.heading);
         houseboat = parts.houseboat;
         world_origin = Some(parts.origin);
+        water_mesh = parts.water.take();
         let ground = parts.world_ground.take();
         furnished = Furnished::new(parts, &mut lot, &vfs, &mut structure_issues);
         if let Some(ground) = ground {
@@ -1201,6 +1205,7 @@ fn prepare_open_lot(
     let mut exterior_terrain = Vec::new();
     let mut distant_terrain = Vec::new();
     let mut sea = None;
+    let mut lot_water = None;
     let mut streets = None;
     let mut neighborhood_lods = Vec::new();
     // Terrain may come from the installed world while the save replaces individual lots.
@@ -1279,9 +1284,25 @@ fn prepare_open_lot(
                         Err(error) => structure_issues.push(format!("World streets: {error:#}")),
                     }
                     match prepare_sea(gpu, preview, assets.vfs(), source, remaining) {
-                        Ok(mesh) => sea = Some(mesh),
+                        Ok((mesh, bytes)) => {
+                            sea = Some(mesh);
+                            remaining -= bytes;
+                        }
                         Err(error) => {
                             structure_issues.push(format!("World sea surface: {error:#}"))
+                        }
+                    }
+                    if let Some(mesh) = &water_mesh {
+                        match upload_water(
+                            gpu,
+                            preview,
+                            assets.vfs(),
+                            source,
+                            (mesh, true),
+                            remaining,
+                        ) {
+                            Ok((mesh, _)) => lot_water = Some(mesh),
+                            Err(error) => structure_issues.push(format!("Lot water: {error:#}")),
                         }
                     }
                 }
@@ -1448,6 +1469,7 @@ fn prepare_open_lot(
         exterior_terrain,
         distant_terrain,
         sea,
+        lot_water,
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
@@ -1650,12 +1672,27 @@ fn prepare_sea(
     vfs: &Vfs,
     source: NeighborhoodSource<'_>,
     budget: usize,
-) -> Result<SeaSurface> {
-    let (root, _) = installed::clear_noon_world(source.world)?;
+) -> Result<(SeaSurface, usize)> {
+    installed::clear_noon_world(source.world)?;
     let sea = installed::sea_mesh::load(source.world, source.origin, source.heading)?;
+    let (surface, bytes) = upload_water(gpu, preview, vfs, source, (&sea.mesh, false), budget)?;
+    let surface_y = sea.surface_y;
+    Ok((SeaSurface { surface, surface_y }, bytes))
+}
+
+/// Uploads the sea or, for `lot`, the lot's own water, returning the bytes used.
+fn upload_water(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    vfs: &Vfs,
+    source: NeighborhoodSource<'_>,
+    (prepared, lot): (&PreparedMesh, bool),
+    budget: usize,
+) -> Result<(WorldContextMesh, usize)> {
+    let (root, _) = installed::clear_noon_world(source.world)?;
     let material_budget = budget
-        .checked_sub(sea.mesh.buffer_bytes())
-        .context("sea geometry exceeds the remaining world context budget")?;
+        .checked_sub(prepared.buffer_bytes())
+        .context("water geometry exceeds the remaining world context budget")?;
     let limits = gpu.0.limits();
     let material = installed::sea_material::load(
         &root,
@@ -1681,20 +1718,22 @@ fn prepare_sea(
     debug_assert!(resident as u64 >= material.bytes);
     ensure!(
         resident <= material_budget,
-        "sea material exceeds the remaining world context budget"
+        "water material exceeds the remaining world context budget"
     );
     let materials = preview.bind_images(std::iter::empty());
     let mut mesh = preview.upload(
         gpu.0,
-        &sea.mesh,
+        prepared,
         &materials,
-        &vec![None; sea.mesh.parts.len()],
+        &vec![None; prepared.parts.len()],
     )?;
-    preview.set_sea_surface(gpu, &mut mesh, &source, material_budget)?;
-    Ok(SeaSurface {
-        surface: WorldContextMesh::new(mesh, &sea.mesh),
-        surface_y: sea.surface_y,
-    })
+    if lot {
+        preview.set_lot_water_surface(gpu, &mut mesh, &source, material_budget)?;
+    } else {
+        preview.set_sea_surface(gpu, &mut mesh, &source, material_budget)?;
+    }
+    let bytes = prepared.buffer_bytes() + resident;
+    Ok((WorldContextMesh::new(mesh, prepared), bytes))
 }
 
 /// Uploads the streets near the selected lot with their textures, returning the bytes used.
@@ -3287,6 +3326,13 @@ impl OpenLot {
             self.picking.surface(Surface::Sea);
         }
         surfaces.extend(sea);
+        let lot_water = (self.lot_water.as_ref())
+            .filter(|_| !cas && self.clear_noon_lighting)
+            .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
+        if lot_water.is_some() {
+            self.picking.surface(Surface::Sea);
+        }
+        surfaces.extend(lot_water);
         let instances =
             prepared.scene_instances_with_individual_draws(self.individual_object_draws);
         let object_draw_calls = instances.draw_calls();
@@ -3300,13 +3346,7 @@ impl OpenLot {
             ground: precipitation.ground - self.world_origin.map_or(0., |[_, y, _]| y),
             sea: self.sea.as_ref().map(|sea| sea.surface_y),
         };
-        let mut falls = false;
-        if live {
-            match (self.rain).update(gpu, preview, &self.assets, &precipitation, &around) {
-                Ok(ready) => falls = ready,
-                Err(error) => self.structure_issues.push(format!("Rain: {error:#}")),
-            }
-        }
+        let falls = live && (self.rain).update(gpu, preview, &self.assets, &precipitation, &around);
         let mut rain_cover = Vec::new();
         if falls {
             let building = self.rain.cover(camera.eye(), self.structures.as_ref())?;
@@ -3396,6 +3436,7 @@ impl OpenLot {
             issues: self.structure_issues.clone(),
             ..Default::default()
         };
+        status.issues.extend(self.rain.issue());
         if live && exterior {
             self.indicators
                 .report(&mut status.issues, has_reflection_probe);

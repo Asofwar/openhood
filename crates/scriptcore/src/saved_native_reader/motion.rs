@@ -16,7 +16,7 @@ mod edit;
 #[cfg(native_stubs)]
 pub(crate) use edit::set_object_transform;
 #[cfg(native_stubs)]
-pub(super) use edit::{level_pose, matrix, place_pose, relative_change, set_height};
+pub(super) use edit::{carry, level_pose, matrix, place_pose, relative_change, set_height};
 
 fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
     use crate::route_search::radial::normalize;
@@ -1200,6 +1200,7 @@ pub(super) fn set_position(
     } else {
         reader.world.set_saved_position(guid, requested)?;
     }
+    reader.list_again(guid);
     if moved {
         reindex_moved(reader, before);
     }

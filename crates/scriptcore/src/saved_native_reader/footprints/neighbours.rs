@@ -72,7 +72,7 @@ fn gather(id: u64) -> Option<Snapshot> {
         let (frame, _) = crate::save_handles::lot_frame(&package, group).ok()?;
         lot_queries::with_world(r, Some(&package), |world| {
             let lot = world.lot(group).ok_or(Unsupported)?;
-            let angle = if loc.flags & 0x80 != 0 {
+            let angle = if crate::saved_native_reader::keeps_angle(loc) {
                 state.angle.unwrap_or_default()
             } else {
                 world.placement_angle(id, group, frame.heading)?

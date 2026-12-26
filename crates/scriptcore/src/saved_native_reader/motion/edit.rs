@@ -154,6 +154,9 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     if let Some(at) = location {
         world.set_placement(guid, group, at)?
     }
+    if !matches!(edit, Edit::Height(_) | Edit::Level(_)) {
+        reader.list_again(guid);
+    }
     if changed {
         let position = reader.world.world_pose(guid)?.position;
         if moved && location.is_some() {
@@ -224,6 +227,31 @@ pub(in crate::saved_native_reader) fn place_pose(
     pose: NativeTransform,
 ) -> Option<()> {
     apply(reader, guid, Edit::Matrix(pose))
+}
+
+/// Takes an object along a step seen from where it stands. One that has no
+/// place stays without it.
+pub(in crate::saved_native_reader) fn carry(
+    reader: &mut Reader,
+    guid: u64,
+    step: NativeTransform,
+) -> Option<()> {
+    let Some((old, reference)) = reader.world.edit_frame(guid) else {
+        return Some(());
+    };
+    let current = reference.map_or(old, |frame| frame.compose_child(old));
+    let mut pose = current.compose_child(step);
+    // The turn comes on top of the present one, not under it.
+    pose.rotation = NativeTransform {
+        position: [0.; 3],
+        ..step
+    }
+    .compose_child(current)
+    .rotation;
+    let square: f32 = pose.rotation.iter().map(|v| v * v).sum();
+    let scale = crate::estimates::inverse_sqrt(square, 2);
+    pose.rotation = pose.rotation.map(|v| v * scale);
+    place_pose(reader, guid, pose)
 }
 
 /// Lifts or lowers an object that hangs on nothing.

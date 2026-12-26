@@ -374,8 +374,8 @@ impl WallPose {
     }
 }
 
-/// Where the segment first enters a wall of any lot, as a fraction of it,
-/// among the walls TS3W's spatial index keeps. Unlike [`wall_hit`], a box
+/// Where the segment first enters a wall of any lot, as a fraction of it
+/// and in the world, among the walls TS3W's spatial index keeps. Unlike [`wall_hit`], a box
 /// the segment starts in or on has its entry at or behind the start and is
 /// not met. The exception is a segment without a run along the wall
 /// (vertical, or straight across): the slab along the wall then leaves the
@@ -387,7 +387,7 @@ pub(crate) fn index_wall_hit<'a>(
     start: [f32; 3],
     end: [f32; 3],
     lots: impl IntoIterator<Item = &'a WallLot<'a>>,
-) -> Result<Option<f32>, WallDoubt> {
+) -> Result<Option<(f32, [f32; 3])>, WallDoubt> {
     let run: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
     let length = (run[0] * run[0] + run[2] * run[2] + run[1] * run[1]).sqrt();
     if !(length > 0. && length.is_finite()) {
@@ -396,6 +396,7 @@ pub(crate) fn index_wall_hit<'a>(
     let inverse = 1. / length;
     let direction = run.map(|step| step * inverse);
     let mut nearest: Option<f32> = None;
+    let mut entry = 0.;
     for lot in lots {
         for wall in lot.walls {
             if lot.top.is_some_and(|top| wall.level > top) {
@@ -453,14 +454,16 @@ pub(crate) fn index_wall_hit<'a>(
                     }
                 }
             }
-            if let Some(t) = cast(origin, half).map(|distance| distance * inverse) {
-                if nearest.is_none_or_greater(t) {
-                    nearest = Some(t);
+            if let Some(distance) = cast(origin, half) {
+                if nearest.is_none_or_greater(distance * inverse) {
+                    nearest = Some(distance * inverse);
+                    entry = distance;
                 }
             }
         }
     }
-    Ok(nearest)
+    let point = std::array::from_fn(|i| entry * direction[i] + start[i]);
+    Ok(nearest.map(|t| (t, point)))
 }
 
 /// The segment's start relative to the wall box's centre and its run, both
@@ -795,6 +798,15 @@ mod tests {
         // Starting inside the box hits at once.
         let inside = wall_hit([0., 1., 0.], [1., 1., 0.], [&lot]).unwrap();
         assert!(inside < 1e-6);
+    }
+
+    /// The fraction alone.
+    fn index_wall_hit(
+        start: [f32; 3],
+        end: [f32; 3],
+        lots: [&WallLot; 1],
+    ) -> Result<Option<f32>, WallDoubt> {
+        super::index_wall_hit(start, end, lots).map(|hit| hit.map(|(t, _)| t))
     }
 
     #[test]

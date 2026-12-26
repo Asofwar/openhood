@@ -239,7 +239,7 @@ fn yaw([_, axis, _, w]: [f32; 4]) -> f32 {
 
 /// The component keeps whole thousandths of a turn. The scale and its
 /// inverse are stored independently, both as single-precision values.
-fn lot_angle(rotation: [f32; 4], heading: f32) -> f32 {
+pub(crate) fn lot_angle(rotation: [f32; 4], heading: f32) -> f32 {
     ((yaw(rotation) - heading) * f32::from_bits(0x431f_27aa)).round_ties_even()
         * f32::from_bits(0x3bcd_e32f)
 }
@@ -255,6 +255,24 @@ fn diagonal_angle(angle: f32) -> bool {
     };
     let quarters = (positive / f32::from_bits(0x3fc9_0fda)).round_ties_even() as i32;
     eighths & 7 != quarters.wrapping_mul(2) & 7
+}
+
+/// How far from its Location the game measures an object that stands with
+/// `angle` on its lot, in the object's own X and Z. Only diagonal objects on
+/// a wall are moved.
+#[cfg(native_stubs)]
+pub(crate) fn wall_pivot(
+    catalog: Routing,
+    location_flags: u32,
+    cutouts: usize,
+    model_width: f32,
+    angle: f32,
+) -> Point {
+    if diagonal_angle(angle) {
+        pivot(catalog, location_flags, cutouts, model_width)
+    } else {
+        [0.; 2]
+    }
 }
 
 fn pivot(catalog: Routing, location_flags: u32, cutouts: usize, model_width: f32) -> Point {
@@ -650,7 +668,7 @@ impl SavedSearchWorld<'_> {
         location: oh_world::native_objects::NativeLocation,
         kept: Option<f32>,
     ) -> Result<(f32, Point), Unsupported> {
-        let angle = if location.flags & 0x80 != 0 {
+        let angle = if crate::saved_native_reader::keeps_angle(location) {
             kept.unwrap_or(0.)
         } else {
             let transform = self

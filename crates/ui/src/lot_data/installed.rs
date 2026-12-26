@@ -30,6 +30,7 @@ pub(super) mod roofs;
 pub(super) mod room_lights;
 pub use room_lights::{custom_head_lights, pie_menu_lights, portrait_lights};
 pub(super) use wall_lighting::classes as wall_classes;
+mod lot_water;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
@@ -122,6 +123,8 @@ pub(super) struct CatalogParts {
     pub wall_heights: BTreeMap<u32, WallHeights>,
     pub wall_geometry: Status,
     pub world_ground: Option<world_ground::WorldGround>,
+    /// The pond of the lot, laid out like the sea surface.
+    pub water: Option<oh_render::preview::PreparedMesh>,
     pub object_appearance: ObjectAppearance,
     pub stairs: stairs::Stairs,
     pub finishes: finishes::Bindings,
@@ -254,6 +257,11 @@ pub(super) fn read_lot_edit(
                 None
             }
         };
+    let water =
+        lot_water::load(&package, &descriptor, &heights, key.instance).unwrap_or_else(|error| {
+            issues.push(format!("Lot water: {error:#}"));
+            None
+        });
     let mut other_floor_heights = BTreeMap::new();
     let terrain_openings = match read_other_floors(
         &package,
@@ -440,6 +448,7 @@ pub(super) fn read_lot_edit(
             wall_heights,
             wall_geometry,
             world_ground,
+            water,
             object_appearance: object_recipes,
             stairs,
             finishes,

@@ -81,6 +81,8 @@ pub(crate) struct SavedWorldRouting {
     /// Shapes on another lot or level than their saved ones, which are not
     /// registered meanwhile. Kept while the footprint is hidden.
     settled: Tracked<HashMap<u64, Settled>>,
+    /// The ground of lots saved without its materials, once it is asked for.
+    grounds: Tracked<HashMap<u64, std::sync::Arc<LotGround>>>,
     footings: HashMap<u64, settled::Footing>,
     /// Sims whose contour the running scripts have set or removed.
     #[cfg(native_stubs)]
@@ -130,6 +132,24 @@ enum Registration {
     /// On its saved lot and level.
     Saved((u64, u32), Outline),
     Settled(Settled),
+}
+
+/// The materials of a lot's ground, with their route costs.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct LotGround {
+    /// Of the commonest material, which has no patches.
+    pub(crate) cost: f32,
+    pub(crate) patches: Vec<GroundPatch>,
+}
+
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub(crate) struct GroundPatch {
+    pub(crate) material: u8,
+    pub(crate) cost: f32,
+    /// In lot XZ coordinates.
+    pub(crate) contour: Vec<[f32; 2]>,
 }
 
 /// Closed polygons in lot XZ coordinates.
@@ -185,6 +205,7 @@ impl SavedWorldRouting {
             portals.retain(|p| !owners.contains(&p.owner));
         }
         self.outlines.retain(|&(lot, _), _| lot != id);
+        self.grounds.take(&id);
         self.base_outlines.retain(|&(lot, _), _| lot != id);
         for &owner in owners {
             self.remove_owner_shapes(owner);
@@ -227,6 +248,7 @@ impl SavedWorldRouting {
     #[cfg(native_stubs)]
     pub(crate) fn forget_lot(&mut self, id: u64) {
         self.lots.retain(|p| p.id() != id);
+        self.grounds.take(&id);
         self.portal_locks.remove(&id);
         self.portals.remove(&id);
         self.shape_spaces.remove(&id);
@@ -258,15 +280,26 @@ impl SavedWorldRouting {
         &self.outlines
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn grounds(&self) -> &HashMap<u64, std::sync::Arc<LotGround>> {
+        &self.grounds
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn draw_ground(&mut self, lot: u64, ground: LotGround) {
+        self.grounds.insert(lot, ground.into());
+    }
+
     /// Changes whenever [`Self::removed_owners`], [`Self::stale_shapes`],
-    /// [`Self::outlines`], [`Self::settled`] or the set of
+    /// [`Self::outlines`], [`Self::settled`], [`Self::grounds`] or the set of
     /// [`Self::misplaced`] owners may have changed.
-    pub(crate) fn shape_revisions(&self) -> [u64; 4] {
+    pub(crate) fn shape_revisions(&self) -> [u64; 5] {
         [
             self.removed_owners.revision(),
             self.stale_shapes.revision(),
             self.outlines.revision(),
             self.settled.revision(),
+            self.grounds.revision(),
         ]
     }
 
@@ -1146,6 +1179,7 @@ impl SavedWorldRouting {
             stale_shapes: Tracked::default(),
             misplaced: Tracked::default(),
             settled: Tracked::default(),
+            grounds: Tracked::default(),
             footings,
             removed_owners: Tracked::default(),
             refused: HashSet::new(),

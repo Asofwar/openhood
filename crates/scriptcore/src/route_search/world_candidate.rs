@@ -22,7 +22,7 @@ mod placement;
 #[cfg(native_stubs)]
 pub(crate) use area_queries::{Crossing, EdgeProduct};
 #[cfg(native_stubs)]
-pub(crate) use placement::{Learned, OtherAreas, Skip, Stance};
+pub(crate) use placement::{lot_angle, wall_pivot, Learned, OtherAreas, Skip, Stance};
 mod probe;
 mod water;
 
