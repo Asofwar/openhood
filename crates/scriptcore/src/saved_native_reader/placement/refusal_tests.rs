@@ -5,7 +5,7 @@
 use super::options::{installed, with_p01};
 use super::*;
 use crate::saved_native_reader::{
-    placement::REFUSED, route_candidates::sweep, sight, update_appearance,
+    placement::{REFUSED, REFUSED_DETAIL}, route_candidates::sweep, sight, update_appearance,
 };
 use std::collections::BTreeMap;
 
@@ -198,6 +198,64 @@ fn every_sim_wall_and_model_of_a_save_is_answered() {
             refusals.retain(|rule, _| !rule.contains("subject_"));
             assert!(refusals.is_empty(), "{entry}");
         }
+    });
+}
+
+/// Prints what one object of every product of the save is told when it looks
+/// for a place around its own, as a table of tabs: product, name, options,
+/// answer. Two runs of it, before and after a change, show whether an answer
+/// changed; `OPENHOOD_BOOT_RANDOM_SEED` keeps the first turns the same.
+#[test]
+#[ignore = "requires a save slot in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn every_product_of_a_save_is_told_a_place() {
+    with_p01(|package| {
+        let mut products = BTreeMap::new();
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            for object in reader.world.iter().filter(|object| !object.spatial.sim) {
+                let pose = reader.world.transform_pose(object.guid);
+                let key = object.catalog.filter(|key| key.type_id == types::OBJD);
+                if let (Some(key), Some(pose)) = (key, pose) {
+                    products.insert(key, (object.guid, pose.position));
+                }
+            }
+        }
+        let (mut searches, mut refusals) = (0, Refusals::new());
+        for (key, (object, position)) in products {
+            let name = crate::object_factory::saved_or_catalog(key).ok().flatten();
+            let name = name.and_then(|data| oh_formats::objd::parse(&data).ok());
+            let name = name.map_or_else(String::new, |product| {
+                if product.instance_name.is_empty() {
+                    product.internal_name
+                } else {
+                    product.instance_name
+                }
+            });
+            for flags in [0, 0x5c0] {
+                let mut query = request();
+                (query.object, query.start, query.flags) = (object, position, flags);
+                (query.lot.facings, query.radius) = (0xff, 5.);
+                REFUSED.with(|refused| refused.borrow_mut().take());
+                searches += 1;
+                let answer = match mounted::find(query, Some(package), |_, _| Ok(true)) {
+                    Ok(None) => "none".to_owned(),
+                    Ok(Some(place)) => format!("{place:?}"),
+                    Err(step) => {
+                        let rule = REFUSED.with(|refused| refused.borrow_mut().take());
+                        let why = REFUSED_DETAIL.with(|why| why.borrow().clone());
+                        refuse(&mut refusals, format!("{step:?} {rule:?}"), || name.clone());
+                        format!("refused {} {why}", rule.unwrap_or_default())
+                    }
+                };
+                println!(
+                    "PLACE\t{:08X}:{:016X}\t{name}\t{object:016X}\t{flags:#x}\t{answer}",
+                    key.group, key.instance
+                );
+            }
+        }
+        println!("PLACES searches={searches} refused={refusals:#?}");
+        assert!(searches > 0);
     });
 }
 
