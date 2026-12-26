@@ -1,7 +1,9 @@
 //! Falling rain, hail and snow of the open lot. The model is loaded when rain begins and
 //! released with its cells when it ends.
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result};
-use oh_assets::{AssetServer, AssetState, Handle};
+use oh_assets::{AssetRef, AssetServer, AssetState, Handle};
 use oh_dbpf::Tgi;
 use oh_render::preview::{
     wgpu, CameraView, GpuMesh, PrecipitationDraw, PreviewRenderer, StaticBatch,
@@ -15,6 +17,9 @@ use super::{
 
 /// Half the width of the sea in the cover, more than the map of it holds.
 const SEA_REACH: f32 = 64.;
+/// The files of a lot that is just opened can leave no memory for the model.
+/// They go once their objects are drawn, so a failed load is asked for again.
+const RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(super) struct Rain(Option<Falling>);
@@ -29,10 +34,22 @@ struct Falling {
 }
 
 enum Model {
-    /// The model, then the color image and the optional ramp of each jet.
-    Pending(Handle<ObjectModel>, Vec<(usize, Handle<ObjectImage>)>),
+    Pending(Files),
     Ready(Box<GpuMesh>),
-    Failed,
+    /// The reason, and when to try again.
+    Failed(String, Instant),
+}
+
+/// The requested model, then the color image and the optional ramp of each jet.
+struct Files(Handle<ObjectModel>, Vec<(usize, Handle<ObjectImage>)>);
+
+/// The files of a model that has arrived as a whole.
+struct Loaded {
+    object: AssetRef<ObjectModel>,
+    images: Vec<AssetRef<ObjectImage>>,
+    /// The image of each mesh part and the ramp of each jet.
+    parts: Vec<Option<usize>>,
+    ramps: Vec<Option<usize>>,
 }
 
 /// Where the camera is, with heights in the frame of the scene.
@@ -51,43 +68,53 @@ impl Rain {
         assets: &AssetServer,
         weather: &Precipitation,
         around: &Surroundings<'_>,
-    ) -> Result<bool> {
+    ) -> bool {
         let Some(instance) = weather.model() else {
             self.0 = None;
-            return Ok(false);
+            return false;
         };
         let falling = match self.0.take().filter(|held| held.instance == instance) {
             Some(held) => self.0.insert(held),
             None => self.0.insert(Falling {
                 instance,
-                model: Model::Pending(
-                    assets.load(Tgi {
-                        type_id: oh_formats::types::MODL,
-                        group: 1,
-                        instance,
-                    }),
-                    Vec::new(),
-                ),
+                model: Model::Pending(Files::request(assets, instance)),
                 cells: Cells::default(),
                 places: Vec::new(),
                 parts: Vec::new(),
                 sheets: Vec::new(),
             }),
         };
-        if let Err(error) = falling.model.poll((device, queue), preview, assets) {
-            falling.model = Model::Failed;
-            return Err(error.context(format!("precipitation model {instance:016X}")));
+        let now = Instant::now();
+        if let Some(loaded) = falling.model.arrive(assets, instance, now) {
+            falling.model = match loaded.upload((device, queue), preview) {
+                Ok(mesh) => Model::Ready(Box::new(mesh)),
+                Err(error) => Model::failed(&error, now),
+            };
         }
         let eye = around.camera.eye();
         if !matches!(falling.model, Model::Ready(_)) || around.sea.is_some_and(|sea| eye[1] < sea) {
-            return Ok(false);
+            return false;
         }
         let places = falling.cells.update(eye, around.ground, |bounds| {
             around.camera.aabb_visible(bounds)
         });
         falling.places.clear();
         falling.places.extend(places);
-        Ok(true)
+        true
+    }
+
+    /// Why nothing falls although the weather asks for it.
+    pub(super) fn issue(&self) -> Option<String> {
+        match self.0.as_ref()? {
+            Falling {
+                model: Model::Failed(error, _),
+                instance,
+                ..
+            } => Some(format!(
+                "Rain: precipitation model {instance:016X}: {error}"
+            )),
+            _ => None,
+        }
     }
 
     /// Finds what keeps the rain out of the lot: the whole building with its
@@ -176,19 +203,44 @@ impl Rain {
 }
 
 impl Model {
-    /// Turns a loaded model into GPU buffers. It stays pending until every
-    /// image has arrived.
-    fn poll(
-        &mut self,
-        (device, queue): (&wgpu::Device, &wgpu::Queue),
-        preview: &PreviewRenderer,
-        assets: &AssetServer,
-    ) -> Result<()> {
-        let Self::Pending(handle, images) = self else {
-            return Ok(());
+    fn failed(error: &anyhow::Error, now: Instant) -> Self {
+        Self::Failed(format!("{error:#}"), now + RETRY)
+    }
+
+    /// Gives the files once, when the last of them has arrived. A failure lets
+    /// go of all of them, for only then the server loads them again.
+    fn arrive(&mut self, assets: &AssetServer, instance: u64, now: Instant) -> Option<Loaded> {
+        if matches!(self, Self::Failed(_, again) if *again <= now) {
+            *self = Self::Pending(Files::request(assets, instance));
+        }
+        let Self::Pending(files) = self else {
+            return None;
         };
+        match files.poll(assets) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                *self = Self::failed(&error, now);
+                None
+            }
+        }
+    }
+}
+
+impl Files {
+    fn request(assets: &AssetServer, instance: u64) -> Self {
+        let model = Tgi {
+            type_id: oh_formats::types::MODL,
+            group: 1,
+            instance,
+        };
+        Self(assets.load(model), Vec::new())
+    }
+
+    /// Returns nothing until every image has arrived.
+    fn poll(&mut self, assets: &AssetServer) -> Result<Option<Loaded>> {
+        let Self(handle, images) = self;
         let object = match handle.state() {
-            AssetState::Loading => return Ok(()),
+            AssetState::Loading => return Ok(None),
             AssetState::Failed(error) => anyhow::bail!("{error}"),
             AssetState::Ready(object) => object,
         };
@@ -211,7 +263,7 @@ impl Model {
         let mut uploads = Vec::with_capacity(images.len());
         for (slot, image) in images.iter() {
             let image = match image.state() {
-                AssetState::Loading => return Ok(()),
+                AssetState::Loading => return Ok(None),
                 AssetState::Failed(error) => anyhow::bail!("{error}"),
                 AssetState::Ready(image) => image,
             };
@@ -222,7 +274,24 @@ impl Model {
             }
             uploads.push(image);
         }
-        let images: Vec<_> = uploads
+        Ok(Some(Loaded {
+            object,
+            images: uploads,
+            parts,
+            ramps,
+        }))
+    }
+}
+
+impl Loaded {
+    fn upload(
+        self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+    ) -> Result<GpuMesh> {
+        let lod = &self.object.lods[0];
+        let images: Vec<_> = self
+            .images
             .iter()
             .map(|image| {
                 let (data, levels) = image.frame(0);
@@ -232,10 +301,10 @@ impl Model {
                 }
             })
             .collect();
-        let mut mesh = preview.upload(device, &lod.mesh, &preview.bind_images(&images), &parts)?;
-        preview.set_mesh_particle_jets(device, &mut mesh, &lod.particle_jets, &ramps)?;
-        *self = Self::Ready(Box::new(mesh));
-        Ok(())
+        let images = preview.bind_images(&images);
+        let mut mesh = preview.upload(device, &lod.mesh, &images, &self.parts)?;
+        preview.set_mesh_particle_jets(device, &mut mesh, &lod.particle_jets, &self.ramps)?;
+        Ok(mesh)
     }
 }
 

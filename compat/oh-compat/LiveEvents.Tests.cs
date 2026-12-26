@@ -40,6 +40,7 @@ public static class LiveEventsTests
         VerifyServices();
         VerifyUfo();
         VerifyRefusals();
+        VerifyMeteors();
         VerifyDebugInteraction();
         VerifyQueue();
         VerifyDeath();
@@ -186,6 +187,46 @@ public static class LiveEventsTests
         Simulator.RunTasks();
         RequireOnly("EVENT_REFUSED 1 meteor the household has no Sim in the world; "
             + "needs EP2 and a free place near the selected Sim");
+    }
+
+    // The game finds no place for a meteor in a house, so the event looks for
+    // open ground of the home lot when the selected Sim is indoors.
+    private static void VerifyMeteors()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP2);
+        GameUtils.Packs.Add(ProductVersion.EP11);
+        const string aim = ", aimed at the mailbox of the home lot because the selected Sim is indoors";
+        foreach (string name in new[] { "Meteor", "MeteorShower" })
+        {
+            string request = name == "Meteor" ? "meteor" : "meteor-shower";
+            Require(Drop(request, true, true) == 1, "a Sim outside is the target");
+            Require(Log.Count == 1 && Log[0] == Start + "EVENT_START 1 " + request + " in game minute 1: 1 new "
+                + name + " in the world", "nothing else to say about a Sim outside");
+
+            Require(Drop(request, false, true) == 9, "the mailbox replaces a Sim indoors");
+            RequireOnly("EVENT_START 1 " + request + " in game minute 1: 1 new " + name + " in the world" + aim);
+
+            // Without a mailbox the game still decides about the Sim's own place.
+            Require(Drop(request, false, false) == 1, "a lot without a mailbox keeps the Sim");
+            Log.Clear();
+            Drop(request, false, true, true);
+            Require(Log.Count == 1 && Logged("EVENT_REFUSED 1 " + request + " the game found no place for the meteor")
+                && Log[0].Contains(" at 9" + aim + "; needs "), "the refusal names the point");
+        }
+        Queries.Objects.Clear();
+    }
+
+    private static float Drop(string request, bool outside, bool mailbox, bool refuse = false)
+    {
+        Queries.Objects.Clear();
+        object events = Request(request);
+        ada.IsOutside = outside;
+        ada.Position = new Vector3 { x = 1 };
+        ada.LotHome.Mailbox = mailbox ? new Mailbox(90) { IsOutside = true, Position = new Vector3 { x = 9 } } : null;
+        Sims3.Gameplay.Objects.Miscellaneous.Meteor.Refuse = refuse;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        return Sims3.Gameplay.Objects.Miscellaneous.Meteor.Last;
     }
 
     // The game's own test decides, and its answer is the refusal.
@@ -571,7 +612,13 @@ namespace Sims3.SimIFace
         public override string ToString() { return mValue.ToString(); }
     }
 
-    public enum ProductVersion { EP2, EP3, EP8 }
+    public struct Vector3
+    {
+        public float x;
+        public override string ToString() { return x.ToString(); }
+    }
+
+    public enum ProductVersion { EP2, EP3, EP8, EP11 }
 
     public static class GameUtils
     {
@@ -731,6 +778,37 @@ namespace Sims3.Gameplay.Abstracts
     {
         public GameObject(ulong id) { ObjectId = new ObjectGuid(id); }
         public ObjectGuid ObjectId { get; private set; }
+        public Vector3 Position { get; set; }
+        public bool IsOutside { get; set; }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.Miscellaneous
+{
+    public sealed class Meteor : Abstracts.GameObject
+    {
+        public static float Last;
+        public static bool Refuse;
+        private Meteor() : base(30) { }
+
+        public static void TriggerMeteorEvent(Vector3 pos)
+        {
+            Last = pos.x;
+            if (!Refuse)
+                Queries.Objects.Add(new Meteor());
+        }
+    }
+
+    public sealed class MeteorShower : Abstracts.GameObject
+    {
+        private MeteorShower() : base(31) { }
+
+        public static void TriggerMeteorShowerEvent(Vector3 pos)
+        {
+            Meteor.Last = pos.x;
+            if (!Meteor.Refuse)
+                Queries.Objects.Add(new MeteorShower());
+        }
     }
 }
 
@@ -946,6 +1024,13 @@ namespace Sims3.Gameplay.Core
         public Lot(ulong id) { this.id = id; }
         public ulong LotId { get { return id; } }
         public bool IsCommunityLot { get; set; }
+        public Mailbox Mailbox { get; set; }
+    }
+
+    public sealed class Mailbox : Abstracts.GameObject
+    {
+        public Mailbox(ulong id) : base(id) { }
+        public static Mailbox GetMailboxOnLot(Lot lot) { return lot.Mailbox; }
     }
 
     public static class PlumbBob
