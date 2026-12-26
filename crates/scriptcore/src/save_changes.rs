@@ -21,6 +21,15 @@ struct Entry {
     revision: Option<u64>,
 }
 
+/// What a new save starts from.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin<'a> {
+    /// A copy of this one.
+    Slot(&'a Path),
+    /// Nothing. A killed process leaves no other files than these.
+    New(&'a [&'a str]),
+}
+
 struct Slots {
     installed: Option<PathBuf>,
     root: PathBuf,
@@ -533,15 +542,27 @@ impl Slots {
 
     /// A finished copy.
     fn snapshot_from(&self, source: &Path) -> Result<u64> {
-        let revision = self.stage(source)?;
+        let revision = self.stage(Origin::Slot(source))?;
         self.claim(&self.root.join(format!("version-{revision}/data.sims3")));
         Ok(revision)
     }
 
     /// Records a copy before it is made, so that a later process can tell
     /// what this one left.
-    fn begin(&self, source: &Path, save: &Path) -> Result<()> {
-        let mut written = Written::of(source, self.place(save)?)?;
+    fn begin(&self, source: Origin<'_>, save: &Path) -> Result<()> {
+        let place = self.place(save)?;
+        let mut written = match source {
+            Origin::Slot(source) => Written::of(source, place)?,
+            Origin::New(files) => Written {
+                place,
+                created: 0,
+                files: std::iter::once("/".to_owned())
+                    .chain(files.iter().map(|name| format!("/{name}")))
+                    .map(|name| (name, (0, 0)))
+                    .collect(),
+                unfinished: true,
+            },
+        };
         let dir = save.parent().context("save without a directory")?;
         written.created = fs::symlink_metadata(dir)?.creation_time();
         written.unfinished = true;
@@ -550,15 +571,17 @@ impl Slots {
     }
 
     /// A copy that the caller still changes.
-    fn stage(&self, source: &Path) -> Result<u64> {
+    fn stage(&self, source: Origin<'_>) -> Result<u64> {
         fs::create_dir_all(&self.root)?;
-        ensure!(
-            !self
-                .root
-                .canonicalize()?
-                .starts_with(source.canonicalize()?),
-            "scratch inside source"
-        );
+        if let Origin::Slot(source) = source {
+            ensure!(
+                !self
+                    .root
+                    .canonicalize()?
+                    .starts_with(source.canonicalize()?),
+                "scratch inside source"
+            );
+        }
         let mut revision = self
             .entries
             .values()
@@ -573,9 +596,10 @@ impl Slots {
                 result => result?,
             }
             let data = dir.join("data.sims3");
-            let copied = self
-                .begin(source, &data)
-                .and_then(|()| duplicate(source, &data, 0));
+            let copied = self.begin(source, &data).and_then(|()| match source {
+                Origin::Slot(source) => duplicate(source, &data, 0),
+                Origin::New(_) => Ok(fs::create_dir(&data)?),
+            });
             if let Err(e) = copied {
                 let _ = fs::remove_dir_all(dir);
                 return Err(e);
@@ -591,8 +615,24 @@ impl Slots {
         backup: bool,
         change: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
+        self.publish_from(Origin::Slot(source), name, backup, change)
+    }
+
+    fn publish_from(
+        &mut self,
+        source: Origin<'_>,
+        name: &str,
+        backup: bool,
+        change: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
         ensure!(component(name) && is_slot(name), "invalid save destination");
-        ensure!(kind(source)? == Some(true), "missing input world directory");
+        let copied = match source {
+            Origin::Slot(source) => {
+                ensure!(kind(source)? == Some(true), "missing input world directory");
+                Some(source)
+            }
+            Origin::New(_) => None,
+        };
         let revision = self.stage(source)?;
         let dir = self.root.join(format!("version-{revision}"));
         let staged = dir.join("data.sims3");
@@ -622,11 +662,13 @@ impl Slots {
             let previous_entries = self.entries.clone();
             if backup {
                 // The explicitly opened slot can live outside UserDir/Saves.
-                let previous = if !self.entries.contains_key(&name.to_lowercase())
-                    && source
-                        .file_name()
-                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
-                {
+                let opened = copied.filter(|source| {
+                    !self.entries.contains_key(&name.to_lowercase())
+                        && source
+                            .file_name()
+                            .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+                });
+                let previous = if let Some(source) = opened {
                     Some(self.snapshot_from(source)?)
                 } else if self.lookup(name)?.is_some() {
                     Some(self.revision(name)?)
@@ -680,6 +722,18 @@ impl Slots {
         } else {
             self.map(from, None);
         }
+        self.publish()
+    }
+
+    /// Undoes [`Self::change`] of a deleted slot. No save has succeeded since,
+    /// so its files are still there.
+    fn undelete(&mut self, key: String, entry: Option<Entry>) -> Result<()> {
+        let taken = self.entries.get(&key).is_some_and(|e| e.revision.is_some());
+        ensure!(!taken, "the slot exists again");
+        match entry {
+            Some(entry) => self.entries.insert(key, entry),
+            None => self.entries.remove(&key),
+        };
         self.publish()
     }
 
@@ -766,11 +820,39 @@ pub(crate) fn change(from: Option<OsString>, to: Option<OsString>, copy: bool) -
     run(|s| s.change(from, Some(to), copy).map(|()| true))
 }
 
+/// The last deleted slot and what the index had for it.
+static DELETED: Mutex<Option<(String, Option<Entry>)>> = Mutex::new(None);
+
 pub(crate) fn delete(name: Option<OsString>) -> i8 {
     let Some(name) = name.as_deref().and_then(OsStr::to_str) else {
         return 0;
     };
-    run(|s| s.change(name, None, false).map(|()| true))
+    run(|slots| {
+        let key = name.to_lowercase();
+        let entry = slots.entries.get(&key).cloned();
+        slots.change(name, None, false)?;
+        *DELETED.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, entry));
+        Ok(true)
+    })
+}
+
+/// Ends a named save. The game deletes the slot that the player lets it
+/// replace before it writes the new one, so a failed save brings it back.
+pub(crate) fn finish_replacement(name: &OsStr, saved: bool) {
+    let deleted = DELETED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let (Some((key, entry)), Some(name)) = (deleted, slot_name(name)) else {
+        return;
+    };
+    if saved || key != name.to_lowercase() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Err(error) = Slots::load().and_then(|mut slots| slots.undelete(key, entry)) {
+        eprintln!("Cannot bring back the slot that the save should replace: {error:#}");
+    }
 }
 
 pub(crate) fn ep1(name: Option<OsString>, repair: bool) -> i8 {
@@ -955,13 +1037,13 @@ pub(crate) fn old_revision(path: &Path) -> bool {
 }
 
 pub(crate) fn save_game(
-    source: &Path,
+    source: Origin<'_>,
     name: &OsStr,
     write: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let name = slot_name(name).context("invalid destination slot")?;
-    Slots::load()?.publish_slot(source, &name, true, write)
+    Slots::load()?.publish_from(source, &name, true, write)
 }
 
 /// The saves that this process opened. The lots of the scene are read from
@@ -1241,6 +1323,76 @@ mod tests {
     }
 
     #[test]
+    fn a_new_slot_appears_whole_or_not_at_all() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("private");
+        let files = ["marker.dat", "world.nhd"];
+        let new = Origin::New(&files);
+        let mut slots = Slots::open(None, root.clone())?;
+        let failed = slots.publish_from(new, "Town.sims3", true, |dir| {
+            fs::write(dir.join("world.nhd"), b"half")?;
+            anyhow::bail!("no space")
+        });
+        assert!(failed.is_err());
+        assert_eq!(slots.versions()?.len(), 0);
+        assert_eq!(slots.lookup("Town.sims3")?, None);
+
+        let write = |world: &'static [u8]| {
+            move |dir: &Path| -> Result<()> {
+                assert_eq!(fs::read_dir(dir)?.count(), 0, "a new slot starts empty");
+                fs::write(dir.join("marker.dat"), b"world")?;
+                Ok(fs::write(dir.join("world.nhd"), world)?)
+            }
+        };
+        slots.publish_from(new, "Town.sims3", true, write(b"first"))?;
+        slots.publish_from(new, "Town.sims3", true, write(b"other game"))?;
+        assert_eq!(world_of(&slots, "Town.sims3")?, b"other game");
+        assert_eq!(world_of(&slots, "Town.sims3.backup")?, b"first");
+
+        // A killed process cleans nothing up, the next save does.
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slots.publish_from(new, "Town.sims3", true, |dir| {
+                fs::write(dir.join("world.nhd"), b"ha")?;
+                panic!("killed")
+            })
+        }));
+        assert!(killed.is_err());
+        let slots = Slots::open(None, root)?;
+        assert_eq!(slots.versions()?.len(), 3);
+        slots.discard_unused(&[])?;
+        assert_eq!(slots.versions()?.len(), 2);
+        assert_eq!(world_of(&slots, "Town.sims3")?, b"other game");
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_deleted_for_a_failed_save_comes_back() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let real = tmp.path().join("Saves");
+        let source = real.join("Town.sims3");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("world.nhd"), b"original")?;
+        let mut slots = Slots::open(Some(real), tmp.path().join("private"))?;
+        let files = ["world.nhd"];
+        slots.publish_from(Origin::New(&files), "Mine.sims3", true, |dir| {
+            Ok(fs::write(dir.join("world.nhd"), b"mine")?)
+        })?;
+        for (name, world) in [("Town.sims3", &b"original"[..]), ("Mine.sims3", b"mine")] {
+            let key = name.to_lowercase();
+            let entry = slots.entries.get(&key).cloned();
+            slots.change(name, None, false)?;
+            assert_eq!(slots.lookup(name)?, None);
+            slots.undelete(key.clone(), entry.clone())?;
+            assert_eq!(world_of(&slots, name)?, world);
+            // A slot that was written since stays.
+            if entry.is_some() {
+                assert!(slots.undelete(key, None).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_save_of_the_original_survives_its_own_slot_in_the_store() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let real = tmp.path().join("Saves");
@@ -1379,7 +1531,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let (slots, _) = store_with_an_old_version(tmp.path())?;
         let latest = slots.lookup("Live.sims3")?.context("a save")?;
-        let revision = slots.stage(&latest)?;
+        let revision = slots.stage(Origin::Slot(&latest))?;
         let dir = slots.root.join(format!("version-{revision}"));
         let mine = dir.join("data.sims3/mine.txt");
         fs::write(&mine, b"mine")?;

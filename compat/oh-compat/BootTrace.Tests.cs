@@ -148,6 +148,7 @@ public static class BootTraceTests
         VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
+        VerifyCreatedScriptLogic();
         VerifyCreationReports();
         VerifyCatalogTaskPublication();
         VerifyNewGameScriptOrder();
@@ -1070,6 +1071,90 @@ public static class BootTraceTests
         }
     }
 
+    public interface ICreatedLogic
+    {
+        CreatedLogicProxy Proxy { get; set; }
+    }
+
+    // The least a script needs. It is no game object, like the Sim of Create a Sim.
+    private sealed class PlainLogic : ICreatedLogic
+    {
+        public CreatedLogicProxy Proxy { get; set; }
+    }
+
+    public sealed class CreatedLogicProxy : IDisposable
+    {
+        internal static Action During;
+        public Sims3.SimIFace.ObjectGuid ObjectId { get; set; }
+        public ICreatedLogic Target { get; private set; }
+        public int ExecuteType { get { return 1; } }
+
+        public bool CreateLogic(string name)
+        {
+            if (name == "Refuses") return false;
+            if (name == "Throws") throw new FormatException("constructor");
+            Target = name == "Empty" ? null : new PlainLogic { Proxy = name == "Foreign" ? null : this };
+            if (name == "Moves") ObjectId = new Sims3.SimIFace.ObjectGuid(1);
+            if (name == "Leaves") During();
+            return true;
+        }
+
+        public void Dispose() { Target = null; }
+    }
+
+    // The original keeps every script whose CreateLogic answers true.
+    private static void VerifyCreatedScriptLogic()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var boot = typeof(BootTrace);
+        var scopeField = boot.GetField("postLoadProxyScope", statics);
+        var create = boot.GetMethod("CreateSavedObjectProxy", statics);
+        var remove = boot.GetMethod("RemoveSavedObjectProxy", statics);
+        const ulong guid = 0xCA50000000000001;
+        Func<string, KeyValuePair<int, string>> run = name =>
+        {
+            var scope = Activator.CreateInstance(scopeField.FieldType, instance, null,
+                new object[] { new Dictionary<ulong, object>(), typeof(CreatedLogicProxy).GetProperty("Target") }, null);
+            scopeField.SetValue(null, scope);
+            byte[] text = System.Text.Encoding.UTF8.GetBytes(name);
+            IntPtr bytes = Marshal.AllocHGlobal(text.Length);
+            try
+            {
+                Marshal.Copy(text, 0, bytes, text.Length);
+                int answer = (int)create.Invoke(null, new object[] { guid, bytes, new UIntPtr((uint)text.Length) });
+                var error = (Exception)scope.GetType().GetField("LookupFailure", instance).GetValue(scope);
+                var created = (IDictionary)scope.GetType().GetField("Created", instance).GetValue(scope);
+                Require(created.Contains(guid) == (answer == 1), "only a created object stays registered: " + name);
+                return new KeyValuePair<int, string>(answer, error == null ? null : error.Message);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(bytes);
+                scopeField.SetValue(null, null);
+            }
+        };
+        var plain = run("Plain");
+        Require(plain.Key == 1 && plain.Value == null, "a script that is no game object is created: " + plain.Value);
+        var refused = run("Refuses");
+        Require(refused.Key == 0 && refused.Value == null, "a refused script leaves no object and no failure");
+        CreatedLogicProxy.During = () => remove.Invoke(null, new object[] { guid });
+        var left = run("Leaves");
+        Require(left.Key == 0 && left.Value == null, "a script can destroy its own object: " + left.Value);
+        var thrown = run("Throws");
+        Require(thrown.Key == 0 && thrown.Value == null, "a failed script does not end the session: " + thrown.Value);
+        string failures = System.Text.Encoding.UTF8.GetString(BootTrace.ScriptFailureReport());
+        Require(failures.Contains("creation of Throws System.FormatException 1"), "it is named and counted: " + failures);
+        foreach (var check in new[] { "Empty:no script", "Foreign:another proxy", "Moves:another object" })
+        {
+            string name = check.Split(':')[0];
+            var broken = run(name);
+            Require(broken.Key == 0 && broken.Value != null && broken.Value.Contains(check.Split(':')[1])
+                && broken.Value.Contains(name) && broken.Value.Contains("CA50000000000001"),
+                "the failure names class, object and check: " + broken.Value);
+        }
+    }
+
     // Restored and new scripts share one list in file order, whatever table they came from.
     private static void VerifyNewGameScriptOrder()
     {
@@ -1128,14 +1213,15 @@ public static class BootTraceTests
     private static void VerifyNewGameGroups()
     {
         var create = typeof(BootTrace).GetMethod("CreateObjectGroups", BindingFlags.Static | BindingFlags.NonPublic);
-        IntPtr lots = Marshal.AllocHGlobal(32);
+        IntPtr lots = Marshal.AllocHGlobal(40);
         try
         {
             WriteRow(lots, 0, 11, 1, 0);
             WriteRow(lots, 16, 12, 1, 0);
-            create.Invoke(null, new object[] { typeof(GroupManager), 5ul, lots, 2 });
-            Require(string.Join(",", Array.ConvertAll(GroupManager.Groups.ToArray(), id => id.ToString())) == "5,11,12",
-                "the global layer comes first, and a failed handler does not stop the next lot");
+            Marshal.WriteInt64(lots, 32, 13);
+            create.Invoke(null, new object[] { typeof(GroupManager), 5ul, lots, 2, IntPtr.Add(lots, 32), 1 });
+            Require(string.Join(",", Array.ConvertAll(GroupManager.Groups.ToArray(), id => id.ToString())) == "5,11,12,13",
+                "the global layer comes first, a failed handler does not stop the next lot, and a layer has a group too");
         }
         finally { Marshal.FreeHGlobal(lots); }
     }

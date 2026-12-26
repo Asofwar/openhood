@@ -358,8 +358,12 @@ fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
     let light = textureSampleLevel(
         material_aux, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
     );
-    if color.a < 0.3 { discard; }
     let ambient = authored_material.bloom_and_tint.yzw;
+    // CASRoom has no alpha test, no fog and no bloom of its own.
+    if authored_material.alpha_test.z == 0.0 {
+        return encode_scene_lighting(color.rgb * (0.25 + light.rgb * ambient), 0.0);
+    }
+    if color.a < 0.3 { discard; }
     var incident = light.rgb + light.a * ambient;
     let flash = authored_material.alpha_test.y;
     var bloom = 0.5 * flash;

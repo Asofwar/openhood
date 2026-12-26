@@ -26,9 +26,10 @@ pub mod world_ground;
 pub mod world_mesh;
 pub mod world_roads;
 pub use placements::{
-    animation, parse_placement_prefix, parse_placements, AnimationSample, ModelBounds, ParentSlot,
-    Placement, PlacementFootprint, PlacementLocation, PlacementPrefix, PlacementScript,
-    PlacementTransform, Placements, PlantGroup, PlantInstance, ANIMATION_COMPONENT, SACS_COMPONENT,
+    animation, parse_placement_prefix, parse_placements, without_trailer, AnimationSample,
+    ModelBounds, ParentSlot, Placement, PlacementFootprint, PlacementLocation, PlacementPrefix,
+    PlacementScript, PlacementTransform, Placements, PlantGroup, PlantInstance,
+    ANIMATION_COMPONENT, SACS_COMPONENT,
 };
 pub use stairs::{
     move_modular_stairs, parse_modular_stair_groups, parse_modular_stairs, ModularRailing,

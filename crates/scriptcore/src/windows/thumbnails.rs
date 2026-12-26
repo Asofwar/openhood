@@ -117,7 +117,7 @@ pub(super) struct Request {
     pub(super) template: u64,
     pub(super) index: i32,
     pub(super) age_gender: u32,
-    size: u32,
+    pub(super) size: u32,
     pub(super) live_update: bool,
     pub(super) camera: i32,
     pub(super) technique: i32,
@@ -223,6 +223,26 @@ pub(crate) fn packed_image(key: Tgi) -> Option<Vec<u8>> {
 }
 
 impl Request {
+    #[cfg(test)]
+    pub(super) fn outfit(source: Tgi, index: i32) -> Self {
+        Self {
+            source,
+            template: 0,
+            index,
+            age_gender: 0x2020,
+            size: 2,
+            live_update: false,
+            camera: 0,
+            technique: 0,
+            // Every ThumbnailKey of an outfit carries this state.
+            geometry: 3_787_619_543,
+            material: 0,
+            placeholder: 0,
+            do_not_cache: false,
+            additional_sizes: 0,
+        }
+    }
+
     fn resolve(&mut self, template: ThumbnailTemplate) -> bool {
         let source = match template {
             ThumbnailTemplate::Direct => return true,
@@ -409,8 +429,21 @@ impl Thumbnail {
 }
 
 /// Read from the mounted world first (including its retained Sim outfits),
-/// then from the same installation archive view used by the UI.
+/// then from the same installation archive view used by the UI. The library
+/// comes last: an export gives its content a new number, and only the new
+/// package holds the picture under it.
 pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+    if let Some(value) = mounted_bytes(key, &read)? {
+        return Ok(Some(value));
+    }
+    #[cfg(native_stubs)]
+    if let Some(bytes) = crate::download_content::export_bin::picture(key) {
+        return read(&bytes).map(Some);
+    }
+    Ok(None)
+}
+
+fn mounted_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
     if save_resource_scope::household_image_evicted(key) {
         return Ok(None);
     }
@@ -625,12 +658,19 @@ impl WindowRegistry {
     }
 }
 
+/// Hands over a picture that was taken after its read had completed.
+pub(super) fn finish(targets: Vec<(u32, usize)>, state: State) {
+    lock(&WINDOWS).publish_thumbnails(vec![(targets, state)]);
+}
+
 pub(crate) fn process_thumbnails() {
     let mut completed = queue().drain();
     for (targets, state) in &mut completed {
         if matches!(state, State::NeedsRender) {
             if let Some(rendered) = super::image_services::complete_cas(targets) {
                 *state = rendered;
+            } else {
+                super::image_services::request_outfit(targets);
             }
         }
     }

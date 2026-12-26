@@ -299,7 +299,7 @@ fn model(
             data.extend(
                 extra
                     .and_then(|x| x.inline.get(&key))
-                    .context("unavailable model recipe")?,
+                    .with_context(|| format!("unavailable model recipe {key}"))?,
             );
         }
     }
@@ -308,7 +308,7 @@ fn model(
     if let Some(key) = design {
         let bytes = extra
             .and_then(|x| x.inline.get(&key))
-            .context("unavailable model design")?;
+            .with_context(|| format!("unavailable model design {key}"))?;
         let (body, references) = crate::design::inline_design(bytes)?;
         ensure!(
             body.len() == 12 + word(&body, 8)?,
@@ -351,6 +351,7 @@ pub(super) fn encode(
     let look = reader.world.inventory_appearance(id);
     let dynamic = reader.dynamic.get(&id);
     let original = original.unwrap_or_else(|| SourceRow {
+        alternate: None,
         keys: keys.input.clone(),
         parts: Vec::new(),
         script: None,
@@ -365,9 +366,10 @@ pub(super) fn encode(
                 .map(|s| (s.class_name.as_ref(), s.allow_catalog_class_update))
         })
         .or_else(|| {
-            original
-                .script
-                .as_ref()
+            // An installed world can name a script that the game does not create.
+            let script = original.script.as_ref();
+            script
+                .filter(|_| obj.managed_record.is_some())
                 .map(|(name, update)| (name.as_str(), *update))
         })
         .filter(|_| !reader.disabled_scripts.contains(&id));
@@ -544,7 +546,16 @@ pub(super) fn encode(
                 let extra = live
                     .and_then(|p| p.transfer.as_deref())
                     .context("tree data not mounted")?;
-                bytes.extend(keys.index(look.and_then(|a| a.model_source))?.to_le_bytes());
+                let tree = live.and_then(|p| p.tree.as_deref());
+                let model = tree.map(|tree| Tgi {
+                    type_id: oh_formats::speedtree::SPT,
+                    ..tree.key
+                });
+                ensure!(
+                    model.is_some() || extra.plants.is_empty(),
+                    "unavailable tree model"
+                );
+                bytes.extend(keys.index(model)?.to_le_bytes());
                 bytes.extend((id as u32).to_le_bytes());
                 bytes.extend(u32::try_from(extra.plants.len())?.to_le_bytes());
                 for (columns, scale) in &extra.plants {
@@ -569,6 +580,7 @@ pub(super) fn encode(
 mod tests {
     use crate::resources::SteeringRefusal;
     use crate::saved_native_reader as reader;
+    use oh_world::native_objects::NativeObjectState;
 
     #[test]
     fn a_created_boat_is_written_with_the_row_its_rig_found() {
@@ -811,6 +823,7 @@ mod tests {
             );
             // Three keys, no presets, no design and no flags before the tail.
             let original = matches!(guid, KEPT | CHANGED).then(|| super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(
                     super::MODEL,
@@ -855,6 +868,7 @@ mod tests {
                 },
             );
             let row = super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(kind, vec![0; 47])],
                 script: None,
@@ -875,12 +889,112 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_created_tree_is_written_with_the_key_of_its_model() -> anyhow::Result<()> {
+        use oh_formats::lot::{self, PlantGroup, PlantInstance};
+        use oh_world::native_objects::{NativeObjects, NativeSpatialComponents};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let model = oh_dbpf::Tgi {
+            type_id: oh_formats::speedtree::SPT,
+            group: 2,
+            instance: 5,
+        };
+        let columns = [[1., 0., 0., 0.]; 4];
+        let group = PlantGroup {
+            model,
+            object_id_low: 9,
+            instances: vec![PlantInstance {
+                columns,
+                instance_factor: 0.5,
+            }],
+        };
+        let mut readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let live = reader.components.entry(9).or_default();
+        live.tree = Some(Box::new(reader::route_candidates::Tree::from_group(&group)));
+        live.transfer = Some(Box::new(reader::inventory::Extras {
+            plants: vec![(columns, 0.5)],
+            ..Default::default()
+        }));
+        let object = NativeObjectState {
+            guid: 9,
+            spatial: NativeSpatialComponents {
+                tree: true,
+                ..Default::default()
+            },
+            ..empty_object()
+        };
+        let mut keys = super::super::Keys::new(
+            &[],
+            lot::KeyTable {
+                keys: Default::default(),
+                tail: &[],
+            },
+        );
+        let parts = super::encode(
+            reader,
+            &mut super::Writer::default(),
+            &object,
+            None,
+            &mut keys,
+            &[(super::TREE, 0)].into(),
+        )?;
+        let (_, tree) = parts.iter().find(|(kind, _)| *kind == super::TREE).unwrap();
+        assert_eq!(tree[..2], keys.index(Some(model))?.to_le_bytes());
+        assert_ne!(keys.index(Some(model))?, keys.index(None)?);
+
+        // Plants without a model would be lost with the save.
+        reader.components.get_mut(&9).unwrap().tree = None;
+        let lost = super::encode(
+            reader,
+            &mut super::Writer::default(),
+            &object,
+            None,
+            &mut keys,
+            &[(super::TREE, 0)].into(),
+        );
+        assert_eq!(lost.unwrap_err().to_string(), "unavailable tree model");
+        Ok(())
+    }
+
+    fn empty_object() -> NativeObjectState {
+        NativeObjectState {
+            guid: 1,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        }
+    }
+
     /// Saving carries a component over, whatever its controllers are. Only the
     /// key of the rig follows the table of the lot.
     #[test]
     fn a_saved_animation_is_written_back_as_it_was() -> anyhow::Result<()> {
         use oh_formats::lot::{self, animation::AnimationState};
-        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeSpatialComponents};
+        use oh_world::native_objects::NativeObjects;
         let _guard = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -895,24 +1009,7 @@ mod tests {
         )?;
         let readers = reader::READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
-        let object = NativeObjectState {
-            guid: 1,
-            group: 1,
-            group_origin: [0.; 3],
-            group_heading: 0.,
-            destination_frame: None,
-            spatial: NativeSpatialComponents::default(),
-            lighting_dimmer: None,
-            sacs: false,
-            audio: false,
-            catalog: None,
-            preset: None,
-            visual: None,
-            slot_resource: None,
-            managed_record: None,
-            transform: None,
-            location: None,
-        };
+        let object = empty_object();
         let rig = oh_dbpf::Tgi {
             type_id: oh_formats::types::RIG,
             group: 0,
@@ -947,6 +1044,7 @@ mod tests {
                 &mut super::Writer::default(),
                 &object,
                 Some(super::SourceRow {
+                    alternate: None,
                     keys: source,
                     parts: vec![(super::ANIMATION, saved.clone())],
                     script: None,
@@ -1026,6 +1124,7 @@ mod tests {
             };
             let mut keys = super::Keys::new(&[], table);
             let source = super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: record
                     .map(|bytes| (super::ANIMATION, bytes.to_vec()))
@@ -1117,6 +1216,7 @@ mod tests {
             };
             let mut keys = super::Keys::new(&[], table);
             let source = super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(super::ANIMATION, record.to_vec())],
                 script: None,

@@ -18,7 +18,7 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ReadNewGameObjects(uint streamHandle, uint nativeReaderHandle,
             IntPtr scriptBindings, int bindingCount, ulong globalGroup, IntPtr lots, int lotCount,
-            IntPtr newScripts, int newScriptCount);
+            IntPtr layers, int layerCount, IntPtr newScripts, int newScriptCount);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_enable_new_game_reader", ExactSpelling = true)]
         private static extern int EnableNewGameReader(IntPtr callback);
@@ -63,7 +63,8 @@ namespace OpenHood.Compat
         }
 
         private static int ReadNewGame(uint streamHandle, uint nativeReaderHandle, IntPtr scriptBindings,
-            int bindingCount, ulong globalGroup, IntPtr lots, int lotCount, IntPtr newScripts, int newScriptCount)
+            int bindingCount, ulong globalGroup, IntPtr lots, int lotCount, IntPtr layers, int layerCount,
+            IntPtr newScripts, int newScriptCount)
         {
             if (nativeReaderHandle == 0 || Interlocked.CompareExchange(ref readingSavedWorld, 1, 0) != 0)
                 return 0;
@@ -94,7 +95,7 @@ namespace OpenHood.Compat
                     readiness.AddCreated(id, true);
                 Stage("bound the scripts of the global layer (" + proxies.Count + "), " + classes.Count
                     + " scripts to create");
-                CreateObjectGroups(beginLoadObjects.DeclaringType, globalGroup, lots, lotCount);
+                CreateObjectGroups(beginLoadObjects.DeclaringType, globalGroup, lots, lotCount, layers, layerCount);
                 bool prepared = RunSavedObjectsPostLoad(proxies, taskStacks, order, GetSavedInitializationOrder(order),
                     nativeReaderHandle, null, gameplay, null, readiness, classes);
                 return prepared ? SavedWorldPrepared : 0;
@@ -147,16 +148,23 @@ namespace OpenHood.Compat
 
         // The file has a managed group only for the global layer. The original asks
         // for the group of every manager once its contents are read, global first.
-        private static void CreateObjectGroups(Type manager, ulong globalGroup, IntPtr lots, int lotCount)
+        private static void CreateObjectGroups(Type manager, ulong globalGroup, IntPtr lots, int lotCount,
+            IntPtr layers, int layerCount)
         {
             const int lotRowSize = sizeof(ulong) + 2 * sizeof(int);
             MethodInfo create = manager.GetMethod("StaticCreateObjectGroup", BindingFlags.Static | BindingFlags.NonPublic
                 | BindingFlags.Public, null, new[] { typeof(ulong) }, null);
             if (create == null)
                 throw new MissingMethodException(manager.FullName, "StaticCreateObjectGroup(ulong)");
-            for (int index = -1; index < lotCount; ++index)
+            if (layerCount < 0 || (layerCount != 0 && layers == IntPtr.Zero))
+                throw new InvalidOperationException("Invalid table of layers.");
+            var groups = new List<ulong> { globalGroup };
+            for (int index = 0; index < lotCount; ++index)
+                groups.Add(unchecked((ulong)Marshal.ReadInt64(lots, index * lotRowSize)));
+            for (int index = 0; index < layerCount; ++index)
+                groups.Add(unchecked((ulong)Marshal.ReadInt64(layers, index * sizeof(ulong))));
+            foreach (ulong group in groups)
             {
-                ulong group = index < 0 ? globalGroup : unchecked((ulong)Marshal.ReadInt64(lots, index * lotRowSize));
                 try { create.Invoke(null, new object[] { group }); }
                 catch (TargetInvocationException error)
                 {
@@ -165,7 +173,7 @@ namespace OpenHood.Compat
             }
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
-            Stage("created the object groups of the lots (" + lotCount + ")");
+            Stage("created the object groups of the lots (" + lotCount + ") and of the layers (" + layerCount + ")");
         }
 
         /// Event 9. The scripts of a world file ask whether the game came from one.
@@ -336,8 +344,33 @@ namespace OpenHood.Compat
                 Stage("entered original InWorld state of a new game (household choice " + states[0]() + ", town editor "
                     + states[1]() + ", live " + states[2]() + ")");
                 StageHouseholds();
+                DescribeTown(world, gameStates);
                 return true;
             });
+        }
+
+        // The game's menu hands these details over with the world it starts. The save
+        // dialog offers the name of the town out of them.
+        private static void DescribeTown(Type world, Type gameStates)
+        {
+            const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                FieldInfo field = gameStates.GetField("sWorldFileMetadata", any);
+                object town = Activator.CreateInstance(field.FieldType);
+                field.FieldType.GetField("mWorldFile", any).SetValue(town,
+                    world.GetMethod("GetWorldFileName", any, null, Type.EmptyTypes, null).Invoke(null, null));
+                object responder = gameStates.Assembly.GetType("Sims3.Gameplay.UI.Responder", true)
+                    .GetProperty("Instance", any).GetValue(null, null);
+                object menu = responder.GetType().GetProperty("MainMenuModel", any).GetValue(responder, null);
+                var arguments = new[] { town };
+                menu.GetType().GetMethod("GetWorldFileDetails", any).Invoke(menu, arguments);
+                field.SetValue(null, arguments[0]);
+            }
+            catch (Exception error)
+            {
+                Stage("TOWN_DETAILS_FAIL the save dialog offers no name: " + error.GetBaseException().Message);
+            }
         }
 
         /// How many households of the town have a house and live in it.

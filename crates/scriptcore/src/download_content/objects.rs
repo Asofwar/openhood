@@ -114,6 +114,22 @@ pub(super) fn states(data: &[u8], transfer: &Transfer, local: &[Tgi]) -> Vec<nat
         .collect()
 }
 
+/// The world holds the design and the texture programs of a model inside the
+/// object, content packages keep them beside it. Without this the object cannot
+/// be written with its world.
+fn embed(extra: &mut native::Extras, resource: impl Fn(&Tgi) -> Option<Vec<u8>>) {
+    let programs = extra.compositors.iter();
+    let programs = programs.filter(|key| matches!(key.type_id, TXTC | TXTF));
+    for key in extra.design.iter().chain(programs) {
+        if extra.inline.contains_key(key) {
+            continue;
+        }
+        if let Some(bytes) = resource(key) {
+            extra.inline.insert(*key, bytes);
+        }
+    }
+}
+
 pub(super) fn restore(
     owner: &Arc<Package>,
     data: &[u8],
@@ -171,6 +187,7 @@ pub(super) fn restore_at(
             replaced = true;
         }
         place(&mut item);
+        embed(&mut item.extra, sim_storage::resource);
         let pose = item.pose;
         if native::install(guid, item, replaced).is_none() {
             object_factory::destroy(guid);
@@ -189,4 +206,30 @@ pub(super) fn restore_at(
         native::attach(id, pose)
     }
     Some(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_placed_object_holds_its_design_and_programs() {
+        let key = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: 1,
+        };
+        let design = key(0x044a_e110);
+        let mut extra = native::Extras {
+            design: Some(design),
+            compositors: vec![key(TXTC), key(TXTF), key(0x00b2_d882)],
+            inline: [(key(TXTF), vec![7])].into(),
+            ..Default::default()
+        };
+        embed(&mut extra, |key| Some(key.type_id.to_le_bytes().to_vec()));
+        assert_eq!(extra.inline.len(), 3);
+        assert_eq!(extra.inline[&design], 0x044a_e110u32.to_le_bytes());
+        assert_eq!(extra.inline[&key(TXTC)], TXTC.to_le_bytes());
+        assert_eq!(extra.inline[&key(TXTF)], [7]);
+    }
 }

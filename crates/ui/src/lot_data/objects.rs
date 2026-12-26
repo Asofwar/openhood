@@ -175,6 +175,10 @@ fn register_decoders(
                         .map(|jet| std::mem::size_of_val(jet.vertices.as_slice()))
                         .sum::<usize>()
                     + std::mem::size_of_val(lod.vertex_colors.as_ref())
+                    + lod
+                        .lit_room
+                        .as_ref()
+                        .map_or(0, |room| std::mem::size_of_val(room.uvs.as_slice()))
                     + std::mem::size_of_val(lod.placement_diffuse.as_slice())
                     + std::mem::size_of_val(lod.mirror_parts.as_slice())
                     + lod.vertical_billboard.as_ref().map_or(0, |atlas| {
@@ -342,6 +346,8 @@ pub struct ObjectGroup {
 struct TextureFrame {
     key: Tgi,
     index: usize,
+    /// The values are light, not an sRGB colour.
+    linear: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -356,6 +362,8 @@ struct BatchKey {
     colors: Vec<Option<TextureFrame>>,
     overlays: Vec<Option<TextureFrame>>,
     fullbright_placement: Option<Tgi>,
+    /// The selected geometry state, if this LOD has it.
+    geometry: Option<u32>,
 }
 
 impl BatchKey {
@@ -412,6 +420,10 @@ impl ObjectGroup {
             colors: self.colors.clone(),
             overlays: self.overlays.clone(),
             fullbright_placement,
+            geometry: self
+                .surface
+                .geometry
+                .filter(|name| lod.geometry_states.iter().any(|state| state.0 == *name)),
         }
     }
 }
@@ -1909,6 +1921,10 @@ fn resolve_colors(
         .particle_jets
         .iter()
         .map(|jet| (jet.material.ramp.as_slice(), false));
+    let light = |part| {
+        let room = lod.lit_room.as_ref()?;
+        Some(room.parts.iter().find(|lit| lit.part == part)?.map)
+    };
     // The overlay uses a second sampler. It must not replace the saved preset
     // or be treated as one of the jet's optional ramps.
     let overlays: Vec<_> = (0..lod.mesh.parts.len())
@@ -1918,7 +1934,7 @@ fn resolve_colors(
                     return group.surface.normal;
                 }
             }
-            group.surface.overlay(lod, part)
+            light(part).or_else(|| group.surface.overlay(lod, part))
         })
         .collect();
     let base_count = lod.colors.len() + lod.particle_jets.len();
@@ -1942,6 +1958,7 @@ fn resolve_colors(
                 continue;
             }
         }
+        let linear = index >= base_count && light(index - base_count).is_some();
         let replacement = media.replacement(group.surface.media, lod, index);
         let authored = group
             .surface
@@ -1950,7 +1967,11 @@ fn resolve_colors(
         let mut color = None;
         for key in sources {
             active.insert(key);
-            let texture = TextureFrame { key, index: 0 };
+            let texture = TextureFrame {
+                key,
+                index: 0,
+                linear,
+            };
             if let Some(bytes) = assets
                 .gpu
                 .and_then(|gpu| gpu.resident_static_image(texture))
@@ -2006,6 +2027,7 @@ fn resolve_colors(
             color = Some(TextureFrame {
                 key,
                 index: frame.images[&key].index,
+                linear,
             });
             break;
         }
@@ -2277,7 +2299,11 @@ mod tests {
             next_frame,
         };
         frame.images.insert(key, scene);
-        let (bytes, upload) = frame.planned_image(TextureFrame { key, index });
+        let (bytes, upload) = frame.planned_image(TextureFrame {
+            key,
+            index,
+            linear: false,
+        });
         let (base, levels) = upload.context("nothing to upload")?;
         assert_eq!(bytes, expected.srgb_upload_bytes());
         assert_eq!(base.data, expected.data);
