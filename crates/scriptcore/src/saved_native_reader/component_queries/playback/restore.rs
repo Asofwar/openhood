@@ -4,6 +4,7 @@ use super::{Actor, Rounds, Track};
 use super::{AnimationTracks, Listener, SimSampleV1};
 use crate::saved_native_reader::Reader;
 use crate::saved_sacs::{reserve_serial, ActiveClip, RestoredClip};
+use oh_dbpf::Tgi;
 use oh_formats::lot::animation::{BoneMove, LinkSettings, MovingClip, SavedMotion, TrackMotion};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -138,6 +139,26 @@ impl AnimationTracks {
         }
     }
 
+    /// Takes away the saved poses whose clips `absent` finds in no package.
+    /// Their records stay for the next save. A track that plays on has loaded
+    /// its clip already.
+    pub(super) fn drop_absent_poses(&mut self, absent: impl Fn(Tgi) -> bool) {
+        let gone = |sample: &SimSampleV1| {
+            let clip = Tgi {
+                type_id: oh_formats::types::CLIP,
+                group: sample.clip_group,
+                instance: sample.clip_instance,
+            };
+            self.playback.saved.contains_key(&sample.priority)
+                && !self.playback.tracks.contains_key(&sample.priority)
+                && absent(clip)
+        };
+        let kept: Vec<_> = self.samples.iter().filter(|s| !gone(s)).copied().collect();
+        if kept.len() != self.samples.len() {
+            self.samples = kept.into();
+        }
+    }
+
     /// A transition the save caught is not played to its end: the clip that
     /// takes over shows at once.
     fn resume_track(
@@ -249,6 +270,7 @@ pub(in crate::saved_native_reader) fn resume(reader: &mut Reader) {
             continue;
         };
         tracks.resume_clips();
+        tracks.drop_absent_poses(super::clip_absent);
         let rig = animation_rigs.get(owner).map(|&(rig, _)| rig);
         tracks.resume_transform(rig);
     }
