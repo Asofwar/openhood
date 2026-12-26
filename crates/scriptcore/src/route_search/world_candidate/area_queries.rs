@@ -290,11 +290,8 @@ pub(crate) enum Crossing {
 }
 
 fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported> {
-    let Some(entry) = package.entries().iter().find(|e| e.tgi == key) else {
-        return Ok(None);
-    };
-    let bytes = package.read(entry).map_err(|_| Unsupported)?;
-    Ok(Some(bytes.to_vec()))
+    let bytes = package.stream(key).map_err(|_| Unsupported)?;
+    Ok(bytes.map(|bytes| bytes.into_owned()))
 }
 
 /// Error code of a solid wall. The other codes are those of fences, and of the

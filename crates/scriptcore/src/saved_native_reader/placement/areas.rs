@@ -2426,10 +2426,9 @@ fn stair_flights(package: &Package, lot: u64) -> Result<Vec<Flight>, Unsupported
         group: 0,
         instance: lot,
     };
-    let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
+    let Some(bytes) = package.stream(key).map_err(|_| Unsupported)? else {
         return Ok(Vec::new());
     };
-    let bytes = package.read(entry).map_err(|_| Unsupported)?;
     let flights = lot::parse_modular_stairs(&bytes).map_err(|_| Unsupported)?;
     Ok(flights
         .iter()

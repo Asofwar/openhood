@@ -315,13 +315,7 @@ impl<'a> Lot<'a> {
 }
 
 fn resource(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
-    package
-        .entries()
-        .iter()
-        .find(|e| e.tgi == key)
-        .map(|e| package.read(e))
-        .transpose()
-        .map_err(Into::into)
+    Ok(package.stream(key)?)
 }
 
 #[derive(Clone, Copy, Debug)]

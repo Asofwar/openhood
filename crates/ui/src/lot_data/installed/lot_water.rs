@@ -17,10 +17,9 @@ pub(in crate::lot_data) fn load(
     instance: u64,
 ) -> Result<Option<PreparedMesh>> {
     let key: Tgi = floors::terrain_grid_key(instance);
-    if !package.entries().iter().any(|entry| entry.tgi == key) {
+    let Some(bytes) = package.stream(key)? else {
         return Ok(None);
-    }
-    let bytes = super::resource(package, key)?;
+    };
     let grid = floors::TerrainGrid::parse(&bytes)?;
     ensure!(
         grid.dimensions() == heights.size,

@@ -283,10 +283,15 @@ mod tests {
                 }
                 let src = saved[&key(HEADER, id)].clone();
                 let from = parse_description(&src)?;
-                let target = lots.iter().find_map(|&lot| {
+                // The fullest lot loses the most layers to the new building.
+                let fitting = lots.iter().filter_map(|&lot| {
                     let dst = read(&package, key(HEADER, lot))?;
                     let fits = parse_description(&dst).ok()?.dimensions == from.dimensions;
                     fits.then_some((lot, dst))
+                });
+                let target = fitting.max_by_key(|(lot, _)| {
+                    let entries = package.entries().iter();
+                    entries.filter(|e| e.tgi.instance == *lot).count()
                 });
                 let Some((lot, dst)) = target else { continue };
                 let name = format!("{} v{} on {lot:016X}", path.display(), from.version);
@@ -338,7 +343,7 @@ mod tests {
                 let mut point = view.local(parse_description(&dst)?.origin);
                 (point.x, point.z) = (2.5, 2.5);
                 point.y = 1000.;
-                if view.floor_level_checked(point, false).is_err() {
+                if view.floor_level_checked(point, true).is_err() {
                     let size = view.floor_grid().map(|g| g.dimensions());
                     broken.push(format!(
                         "{name}: {:?} {:?} grid {size:?} water {:?}",
@@ -346,6 +351,20 @@ mod tests {
                         view.level_range(),
                         view.water_at(point),
                     ));
+                }
+                // What the sight, the rain and the map ask of a building.
+                let next = std::sync::Arc::new(next);
+                let building = || -> Result<()> {
+                    let read = crate::save_handles::puddle_lot(next.clone(), lot, None)?;
+                    let floors = read.context("a houseboat")?;
+                    floors.building_surfaces(&mut Default::default(), true)?;
+                    floors.wall_graph_edges()?;
+                    let [x, _, z] = parse_description(&dst)?.origin;
+                    crate::save_handles::lot_surface(&next, lot, [x, z], &mut |_| Ok(None))?;
+                    Ok(())
+                };
+                if let Err(error) = building() {
+                    broken.push(format!("{name}: {error:#}"));
                 }
             }
         }

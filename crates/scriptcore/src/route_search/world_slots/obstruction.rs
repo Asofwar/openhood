@@ -236,10 +236,9 @@ impl SavedSearchWorld<'_> {
             group: 0,
             instance: lot,
         };
-        let Some(entry) = self.package.entries().iter().find(|entry| entry.tgi == key) else {
+        let Some(bytes) = self.package.stream(key).map_err(|_| Unsupported)? else {
             return Ok(false);
         };
-        let bytes = self.package.read(entry).map_err(|_| Unsupported)?;
         let owners = managers::pool_owners(&bytes).map_err(|_| Unsupported)?;
         Ok(owners.contains(&object))
     }
@@ -467,13 +466,10 @@ impl SavedSearchWorld<'_> {
                     group: 0,
                     instance: lot,
                 };
-                let ids =
-                    if let Some(resource) = self.package.entries().iter().find(|e| e.tgi == key) {
-                        let data = self.package.read(resource).map_err(|_| Unsupported)?;
-                        managers::platform_owners(&data).map_err(|_| Unsupported)?
-                    } else {
-                        Vec::new()
-                    };
+                let ids = match self.package.stream(key).map_err(|_| Unsupported)? {
+                    Some(data) => managers::platform_owners(&data).map_err(|_| Unsupported)?,
+                    None => Vec::new(),
+                };
                 entry.insert(ids)
             }
         };

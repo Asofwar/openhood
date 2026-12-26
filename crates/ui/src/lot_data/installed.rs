@@ -599,11 +599,10 @@ fn read_walls(
         group: PLATFORM_WALL_GROUP,
         instance: key.instance,
     };
-    let platform = if package.entries().iter().any(|entry| entry.tgi == platform) {
-        Some(lot::parse_walls(&resource(package, platform)?)?)
-    } else {
-        None
-    };
+    let platform = package
+        .stream(platform)?
+        .map(|bytes| lot::parse_walls(&bytes))
+        .transpose()?;
     let rooms = Tgi {
         type_id: types::LOT_WALL,
         group: ROOM_WALL_GROUP,

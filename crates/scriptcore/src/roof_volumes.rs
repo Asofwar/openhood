@@ -17,7 +17,10 @@ use {
 
 #[cfg(native_stubs)]
 pub(crate) fn saved_resource(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
-    let mut entries = package.entries().iter().filter(|entry| entry.tgi == key);
+    let mut entries = package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi == key && entry.has_stream());
     let Some(entry) = entries.next() else {
         return Ok(None);
     };
