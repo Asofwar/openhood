@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -479,6 +482,9 @@ pub struct OpenLot {
     structures: Option<(Structures, GpuMesh)>,
     build: Option<build_update::Building>,
     finishes_live: Option<finishes_live::Building>,
+    recipes: objects::Recipes,
+    /// Where the streams of an installed lot come from.
+    origin: Option<rebuild::Origin>,
     wall_geometry: LotDetailStatus,
     lot_lighting: Option<room_light::RoomLight>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
@@ -615,6 +621,7 @@ pub fn open_lot_until(
     let mut world_source = None;
     let mut base_world_index = None;
     let mut fading = Ok(objects::TreeFading::default());
+    let mut origin = None;
     let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
@@ -641,6 +648,11 @@ pub fn open_lot_until(
         let (base_world, explicit_index) = select_base_world(world, sources, &installed_paths);
         base_world_index = explicit_index;
         let imported = installed::read_lot_edit(world, key.parse()?, base_world, edits)?;
+        origin = Some(rebuild::Origin {
+            world: world.to_path_buf(),
+            key: key.parse()?,
+            base_world: base_world.map(Path::to_path_buf),
+        });
         scene.replace(imported.spec)?;
         issues.extend(imported.issues);
         installed_parts = Some(imported.catalog);
@@ -698,6 +710,7 @@ pub fn open_lot_until(
         }
         Err(error) => issues.push(format!("Tree fading near the camera: {error:#}")),
     }
+    lot.origin = origin;
     lot.structure_issues.extend(issues);
     Ok(lot)
 }
@@ -793,25 +806,12 @@ fn prepare_open_lot(
     let vfs = Vfs::new(sources)?;
     let dimensions = lot.size.map(|side| (side * 8).clamp(64, 1024).min(limit));
     let mut structure_issues = Vec::new();
-    let mut roof_details = RoofDetails::default();
     let mut world_heading = None;
     let mut houseboat = false;
     let mut world_origin = None;
     let mut world_color = None;
     let mut world_ground = None;
     let mut installed_lot_instance = None;
-    let mut object_appearance = installed::ObjectAppearance::default();
-    let mut finishes = installed::SurfaceAppearance::default();
-    let mut room_surfaces = structures::RoomSurfaces::default();
-    let mut wall_heights = BTreeMap::new();
-    let mut wall_geometry = LotDetailStatus::Unknown;
-    let mut lot_lighting = None;
-    let mut lot_lighting_lowest_level = 0;
-    let mut terrain_openings = Vec::new();
-    let mut lot_lighting_display_level = 0;
-    let mut on_wall = objects::WallObjects::default();
-    let mut saved_openings = installed::openings::Saved::default();
-    let mut geometry = installed::openings::Geometry::default();
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -830,25 +830,15 @@ fn prepare_open_lot(
     let base_world = installed_parts
         .as_ref()
         .and_then(|parts| parts.base_world.clone());
-    if let Some(parts) = installed_parts {
+    let mut furnished = Furnished::default();
+    if let Some(mut parts) = installed_parts {
         installed_lot_instance = Some(parts.instance);
         world_heading = Some(parts.heading);
         houseboat = parts.houseboat;
         world_origin = Some(parts.origin);
-        object_appearance = parts.object_appearance;
-        let mut bindings = parts.finishes;
-        let stilts = std::mem::take(&mut bindings.stilts);
-        let fences = std::mem::take(&mut bindings.fences);
-        finishes = installed::apply_surface_finishes(&mut lot, bindings, parts.ground_floors);
-        wall_heights = parts.wall_heights;
-        wall_geometry = parts.wall_geometry;
-        let (fences, fence_issues) =
-            fences.apply(&mut lot, &mut wall_heights, &vfs, &mut object_appearance);
-        if !fence_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
-        structure_issues.extend(fence_issues);
-        if let Some(ground) = parts.world_ground {
+        let ground = parts.world_ground.take();
+        furnished = Furnished::new(parts, &mut lot, &vfs, &mut structure_issues);
+        if let Some(ground) = ground {
             let ground_color = installed::world_ground::close_color(
                 &vfs, &ground, lot.size, dimensions,
             )
@@ -862,102 +852,11 @@ fn prepare_open_lot(
             }
             world_ground = Some(ground);
         }
-        structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
-        structure_issues.extend(parts.stairs.apply(&mut lot, &vfs, &mut object_appearance));
-        structure_issues.extend(stilts.apply(&mut lot, &vfs, &mut object_appearance));
-        lot_lighting_lowest_level = parts.lowest_level;
-        terrain_openings = parts.terrain_openings;
-        lot_lighting_display_level = parts.display_level;
-        if let Some(rooms) = parts.rooms {
-            rooms.assign(&mut lot);
-            let roofs = parts.roof.as_ref().map(|roof| roof.lighting_roofs(&vfs));
-            let (levels, sunny, issues) = rooms.lighting.finish(Some(&vfs), roofs.as_deref());
-            structure_issues.extend(issues);
-            // The renderer starts at the lot's saved display level; the
-            // viewed lot is the active one, so its solvers are active.
-            let mut job = oh_world::lot_lighting_job::LotLightingJob::new(
-                levels,
-                &sunny,
-                parts.display_level,
-                true,
-                oh_world::lot_lighting::GLOBAL_DETAIL,
-            );
-            match installed::room_lights::installed_no_light_rig(&vfs) {
-                Ok(rig) => job = job.with_no_light_rig(rig),
-                Err(error) => structure_issues
-                    .push(format!("Room lighting: NoLight rig unavailable: {error:#}")),
-            }
-            lot_lighting = Some(room_light::RoomLight::new(job));
-            room_surfaces = rooms.surfaces;
-            room_surfaces.wall_classes =
-                installed::wall_classes(&vfs, &lot, parts.lowest_level, &parts.wall_products);
-        } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
-        if let Some(roof) = parts.roof {
-            let (issues, details) = roof.apply(&mut lot, &vfs);
-            structure_issues.extend(issues);
-            roof_details = details;
-            match roof.active_gables(
-                &mut lot,
-                &parts.upper_edges,
-                &finishes.walls,
-                &roof_details,
-                &vfs,
-            ) {
-                Ok(gables) => {
-                    roof_details.walls = gables.walls;
-                    roof_details.near = gables.near;
-                    roof_details.gable_atlas = gables.atlas;
-                    for (reason, count) in gables.skipped {
-                        if wall_geometry == LotDetailStatus::Complete {
-                            wall_geometry = LotDetailStatus::Unknown;
-                        }
-                        structure_issues
-                            .push(format!("Built {count} walls under a roof uncut: {reason}"));
-                    }
-                }
-                Err(error) => {
-                    wall_geometry = LotDetailStatus::Failed;
-                    structure_issues.push(format!("World lot gable walls: {error:#}"));
-                }
-            }
-        } else if !parts.upper_edges.is_empty() {
-            if wall_geometry == LotDetailStatus::Complete {
-                wall_geometry = LotDetailStatus::Unknown;
-            }
-            structure_issues.push("Built walls under a roof uncut: no roof definition".into());
-        }
-        let (saved, mut hanging, mut opening_issues) = installed::openings::collect(
-            (&lot, &roof_details.near),
-            &vfs,
-            parts.lowest_level,
-            &object_appearance.wall_locations,
-            &object_appearance.native_ids,
-        );
-        // The caps of low walls go with their walls, which only walls down lowers.
-        for &id in &fences.low_parts {
-            let part = objects::Behind {
-                low_wall: true,
-                ..Default::default()
-            };
-            hanging.insert_saved(id, part);
-        }
-        saved_openings = saved.with_fences(fences);
-        geometry = saved_openings.apply(
-            &mut lot,
-            &mut roof_details.near,
-            &vfs,
-            parts.lowest_level,
-            &[],
-        );
-        opening_issues.append(&mut geometry.issues);
-        if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
-        structure_issues.extend(opening_issues);
-        on_wall = hanging;
         scene.replace(lot.clone())?;
+    }
+    let recipes = objects::Recipes::default();
+    if let Ok(mut recipes) = recipes.write() {
+        *recipes = std::mem::take(&mut furnished.appearance.recipes);
     }
     let assets = if is_demo {
         demo::open_assets(vfs, texture_threads(), budget, locale, textures)?
@@ -969,23 +868,16 @@ fn prepare_open_lot(
             locale,
             textures,
             false,
-            object_appearance.recipes,
+            Arc::clone(&recipes),
         )?
     };
     let load_texture = |key, options: TextureOptions| {
-        build_update::material(&roof_details, &finishes, assets.vfs(), key, options)
+        let (roof, finishes) = (&furnished.roof_details, &furnished.finishes);
+        build_update::material(roof, finishes, assets.vfs(), key, options)
     };
     ensure_wanted(stop)?;
     let mut paint_blends = BTreeMap::new();
-    // Ground under coplanar floors would share their depth; the floors replace it.
-    let mut floor_holes = structures::floor_covered_terrain_cells(
-        &lot,
-        &finishes.floors,
-        lot_lighting_lowest_level.unsigned_abs(),
-    );
-    for (hole, opening) in floor_holes.iter_mut().zip(terrain_openings) {
-        *hole |= opening;
-    }
+    let floor_holes = furnished.floor_holes(&lot);
     let terrain = prepare_terrain_with_holes(&lot, 16, &floor_holes, |key| {
         if world_color.is_some() {
             let source = installed::paint_mip::read(
@@ -1431,26 +1323,29 @@ fn prepare_open_lot(
             }
         }
     }
+    let mut images = build_update::SurfaceImages::default();
+    images.changing = build_update::changing_images(&furnished.roof_details);
     let structures = prepare_with_openings(
         &lot,
-        &roof_details,
-        &finishes.walls,
-        &finishes.floors,
-        &room_surfaces,
-        &wall_heights,
-        &geometry,
+        &furnished.roof_details,
+        &furnished.finishes.walls,
+        &furnished.finishes.floors,
+        &furnished.room_surfaces,
+        &furnished.wall_heights,
+        &furnished.cuts,
     )?
     .map(|structures| -> Result<_> {
         // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
         let mut prepared =
             structures.prepare_textures(texture_threads(), stop, |key| load_texture(key, textures));
         ensure_wanted(stop)?;
-        let (mesh, issues) = structures.upload(device, queue, preview, |key| {
-            // Two materials can share a texture; the second prepares its own.
-            prepared
-                .remove(&key)
-                .unwrap_or_else(|| load_texture(key, textures))
-        })?;
+        let (mesh, issues) =
+            structures.upload_keeping(device, queue, preview, &mut images, |key| {
+                // Two materials can share a texture; the second prepares its own.
+                prepared
+                    .remove(&key)
+                    .unwrap_or_else(|| load_texture(key, textures))
+            })?;
         structure_issues.extend(
             issues
                 .into_iter()
@@ -1459,30 +1354,12 @@ fn prepare_open_lot(
         Ok((structures, mesh))
     })
     .transpose()?;
-    if wall_geometry == LotDetailStatus::Complete {
-        let installed_walls: BTreeSet<_> = structures
-            .iter()
-            .flat_map(|(geometry, _)| geometry.parts())
-            .filter(|part| part.kind == StructureKind::Wall)
-            .map(|part| (part.level, part.id))
-            .collect();
-        if lot
-            .walls
-            .iter()
-            .any(|wall| !installed_walls.contains(&(wall.level, wall.id)))
-        {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
-    }
-    let mut objects = LotObjects::new(&lot, 32.)?;
-    objects.set_world_heading(world_heading.unwrap_or_default());
-    objects.bind_native_ids(&object_appearance.native_ids, &object_appearance.hideable);
-    objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
-    objects.scale_stilts(&object_appearance.stilt_scale);
-    objects.set_wall_objects(on_wall);
-    objects.set_saved_parents(object_appearance.parents.clone());
-    objects.set_gates(geometry.gates.clone());
-    objects.set_stairs(object_appearance.stair_parts.keys().copied().collect());
+    furnish::check_walls(
+        &mut furnished.wall_geometry,
+        &lot,
+        structures.as_ref().map(|(structures, _)| structures),
+    );
+    let objects = furnished.viewed_placements(&lot, world_heading.unwrap_or_default())?;
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
         MirrorMode::Exterior
@@ -1503,14 +1380,7 @@ fn prepare_open_lot(
             structure_issues.push(format!("DefaultSpecProbe: {error:#}"));
         }
         let result = (|| -> Result<ExteriorProbe> {
-            let mut objects = LotObjects::new(&lot, 32.)?;
-            objects.bind_native_ids(&object_appearance.native_ids, &object_appearance.hideable);
-            objects.apply_placement_appearance(
-                &object_appearance.diffuse,
-                &object_appearance.plant_models,
-            );
-            objects.scale_stilts(&object_appearance.stilt_scale);
-            objects.set_gates(geometry.gates.clone());
+            let objects = furnished.placements(&lot)?;
             let target = SceneProbe::new(device, preview, 64)?;
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {
@@ -1546,8 +1416,7 @@ fn prepare_open_lot(
         start.projection = LotProjection::Installed(installed_camera);
     }
     let terrain_update = terrain_update::TerrainUpdate::new(lot.size, lot.cell_size, floor_holes);
-    let mut levels = lot.levels;
-    levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation).then(a.id.cmp(&b.id)));
+    let levels = rebuild::sorted_levels(&lot);
     let expected_missing = if is_demo {
         lot.objects
             .iter()
@@ -1562,6 +1431,14 @@ fn prepare_open_lot(
             camera: TerrainShadowCamera::default(),
             resolution: settings.shadow_map_resolution(),
         });
+    let interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
+        interior_lightmaps::LightmapRooms::new(&furnished.room_surfaces),
+    );
+    let (wall_geometry, lighting) = (furnished.wall_geometry, furnished.lighting.take());
+    let (lowest_level, display_level) = (furnished.lowest_level, furnished.display_level);
+    let (build, finishes_live) = installed_lot_instance
+        .map(|_| furnished.buildings(textures, images))
+        .unzip();
     Ok(OpenLot {
         context_world,
         world_origin,
@@ -1591,30 +1468,14 @@ fn prepare_open_lot(
         world_terrain_shadow,
         structures,
         wall_geometry,
-        lot_lighting,
-        lot_lighting_lowest_level,
-        lot_lighting_display_level,
-        interior_lightmaps: interior_lightmaps::UploadedLightmaps::new(
-            interior_lightmaps::LightmapRooms::new(&room_surfaces),
-        ),
-        build: installed_lot_instance.map(|_| build_update::Building {
-            roof_details,
-            finishes,
-            room_surfaces,
-            wall_heights,
-            textures,
-            saved: saved_openings,
-            revision: 0,
-            overrides: Vec::new(),
-            cleared: false,
-        }),
-        finishes_live: installed_lot_instance.map(|_| finishes_live::Building {
-            revision: 0,
-            active: Vec::new(),
-            built: 0,
-            stairs: object_appearance.stair_parts,
-            stilts: object_appearance.stilt_parts,
-        }),
+        lot_lighting: lighting.map(room_light::RoomLight::new),
+        lot_lighting_lowest_level: lowest_level,
+        lot_lighting_display_level: display_level,
+        interior_lightmaps,
+        build,
+        finishes_live,
+        recipes,
+        origin: None,
         objects,
         assets,
         object_gpu,
@@ -2116,7 +1977,11 @@ fn read_live_paint(
 mod build_update;
 mod created_models;
 mod finishes_live;
+mod furnish;
+mod rebuild;
 pub use finishes_live::SurfaceMaterial;
+use furnish::Furnished;
+pub use rebuild::{LiveSurfaces, LotRebuild, Rebuilt, RebuiltBuilding};
 mod floor_marks;
 mod indicators;
 mod photo;

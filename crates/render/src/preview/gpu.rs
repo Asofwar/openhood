@@ -220,6 +220,19 @@ impl GpuMesh {
     /// Restore the terrain cells exposed by demolition while preserving
     /// the lot's material and terrain paint bindings.
     pub fn restore_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        self.replace_ground_cells(device, mesh)?;
+        // The base texture already carries world ground. Keep live world
+        // sampling when available, but drop every authored local layer.
+        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
+            paint.binding = paint.world_only()?.binding;
+            Some(paint)
+        });
+        Ok(())
+    }
+
+    /// Cut and close cells of the terrain under a changed building. All of
+    /// its paint stays.
+    pub fn replace_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
         ensure!(
             mesh.parts.len() == self.draws.len(),
             "mismatched terrain materials"
@@ -233,12 +246,6 @@ impl GpuMesh {
         };
         self.triangles = buffer("Restored ground triangles", &mesh.triangles);
         self.lines = buffer("Restored ground lines", &mesh.lines);
-        // The base texture already carries world ground. Keep live world
-        // sampling when available, but drop every authored local layer.
-        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
-            paint.binding = paint.world_only()?.binding;
-            Some(paint)
-        });
         self.draws.clone_from(&mesh.parts);
         self.vertex_count = mesh.vertices.len();
         self.update_terrain_vertices(device, mesh)

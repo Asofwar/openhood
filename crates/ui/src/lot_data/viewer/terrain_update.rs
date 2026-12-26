@@ -11,6 +11,31 @@ pub(super) struct TerrainUpdate {
 }
 
 impl TerrainUpdate {
+    /// The ground under a rebuilt building, if its holes changed. `heights`
+    /// are those of the building's streams, older than any live height.
+    pub(super) fn cover(
+        &mut self,
+        holes: Vec<bool>,
+        heights: &mut [f32],
+    ) -> Result<Option<PreparedMesh>> {
+        ensure!(
+            heights.len() == self.vertices.len() && holes.len() == self.holes.len(),
+            "the rebuilt lot has another size"
+        );
+        if self.revision == 0 {
+            self.vertices.copy_from_slice(heights);
+        } else {
+            heights.copy_from_slice(&self.vertices);
+        }
+        if self.holes == holes {
+            return Ok(None);
+        }
+        let mesh = terrain::TerrainGrid::new(self.size, self.cell_size, &self.vertices)?
+            .mesh_with_holes(16, &holes)?;
+        self.holes = holes;
+        Ok(Some(mesh))
+    }
+
     /// A cleared lot has no floor cells hiding portions of the ground.
     pub(super) fn clear_holes(&mut self, initial: &[f32]) -> Result<PreparedMesh> {
         self.holes.fill(false);

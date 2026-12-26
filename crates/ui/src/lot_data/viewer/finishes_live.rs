@@ -136,6 +136,97 @@ fn update_wall(
     }
 }
 
+impl Building {
+    /// The designs of the stairs and stilts, by placement.
+    pub(super) fn stairs(&self, rows: &[SurfaceMaterial]) -> BTreeMap<u32, Tgi> {
+        let of = |kinds: [u32; 2]| rows.iter().filter(move |row| kinds.contains(&row.kind));
+        let styles: BTreeMap<_, _> = of([5, 6])
+            .map(|row| {
+                let part = (row.owner, (row.kind == 6).then_some(row.side));
+                (part, row.diffuse)
+            })
+            .collect();
+        let stilts: BTreeMap<_, _> = of([9, 9]).map(|row| (row.edge, row.diffuse)).collect();
+        let steps = (self.stairs.iter()).filter_map(|(&id, part)| Some((id, *styles.get(part)?)));
+        let stilts =
+            (self.stilts.iter()).filter_map(|(&id, group)| Some((id, *stilts.get(group)?)));
+        steps.chain(stilts).collect()
+    }
+}
+
+/// Leaves the rows that change the mesh of the building.
+pub(super) fn keep_surfaces(rows: &mut Vec<SurfaceMaterial>) {
+    rows.retain(|row| match row.kind {
+        2 | 8 => row.side < 4,
+        3 => row.side < 2,
+        4 | 7 => true,
+        _ => false,
+    });
+}
+
+pub(super) struct Painted {
+    pub(super) structures: Option<Structures>,
+    /// The designs that the live finishes bring.
+    pub(super) designs: BTreeSet<Tgi>,
+    pub(super) cuts: installed::openings::Geometry,
+}
+
+/// The mesh of the building with its live openings and `rows`.
+pub(super) fn paint(
+    base: &mut build_update::Building,
+    lot: &mut LotSpec,
+    vfs: &Vfs,
+    lowest_level: i32,
+    rows: &[SurfaceMaterial],
+) -> Result<Painted> {
+    let near = &mut base.roof_details.near;
+    let cuts = (base.saved).apply(lot, near, vfs, lowest_level, &base.overrides);
+    let mut walls = base.finishes.walls.clone();
+    let mut floors = base.finishes.floors.clone();
+    let ground = lowest_level.unsigned_abs();
+    let mut ids = BTreeMap::new();
+    let mut highest = lot.materials.iter().map(|m| m.id).max().unwrap_or(0);
+    for &row in rows {
+        let material = if row.diffuse.type_id == 0 {
+            0
+        } else {
+            match ids.entry(row.diffuse) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    highest = highest
+                        .checked_add(1)
+                        .context("building material ID overflow")?;
+                    lot.materials.push(MaterialSpec {
+                        id: highest,
+                        color: [128, 128, 128, 255],
+                        texture: Some(AssetKey(row.diffuse)),
+                    });
+                    *entry.insert(highest)
+                }
+            }
+        };
+        match row.kind {
+            2 | 8 => update_tile(lot, &mut floors, row, material, ground),
+            3 | 4 | 7 => update_wall((lot, &base.roof_details.near), &mut walls, row, material),
+            _ => (),
+        }
+    }
+    let structures = prepare_with_openings(
+        lot,
+        &base.roof_details,
+        &walls,
+        &floors,
+        &base.room_surfaces,
+        &base.wall_heights,
+        &cuts,
+    )?;
+    Ok(Painted {
+        structures,
+        designs: ids.into_keys().collect(),
+        cuts,
+    })
+}
+
 impl OpenLot {
     /// A single revision is published for a whole flood, drag, undo or redo.
     pub fn refresh_finishes(
@@ -157,45 +248,13 @@ impl OpenLot {
         if !rebuilt && building.revision == revision {
             return Ok(());
         }
-        let styles: BTreeMap<_, _> = rows
-            .iter()
-            .filter(|row| matches!(row.kind, 5 | 6))
-            .map(|row| {
-                (
-                    (row.owner, (row.kind == 6).then_some(row.side)),
-                    row.diffuse,
-                )
-            })
-            .collect();
-        let stilts: BTreeMap<_, _> = rows
-            .iter()
-            .filter(|row| row.kind == 9)
-            .map(|row| (row.edge, row.diffuse))
-            .collect();
         let stairs = self.objects.design_stairs();
-        stairs.clear();
-        stairs.extend(
-            building
-                .stairs
-                .iter()
-                .filter_map(|(&id, part)| Some((id, *styles.get(part)?))),
-        );
-        stairs.extend(
-            building
-                .stilts
-                .iter()
-                .filter_map(|(&id, group)| Some((id, *stilts.get(group)?))),
-        );
+        *stairs = building.stairs(&rows);
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.design_stairs().clone_from(stairs);
             probe.requested_at = None;
         }
-        rows.retain(|row| match row.kind {
-            2 | 8 => row.side < 4,
-            3 => row.side < 2,
-            4 | 7 => true,
-            _ => false,
-        });
+        keep_surfaces(&mut rows);
         if building.active == rows && (!rebuilt || rows.is_empty()) {
             building.built = base.revision;
             building.revision = revision;
@@ -205,67 +264,18 @@ impl OpenLot {
             .scene
             .snapshot()
             .context("lot has no construction snapshot")?;
-        let cuts = base.saved.apply(
-            &mut lot,
-            &mut base.roof_details.near,
-            self.assets.vfs(),
-            self.lot_lighting_lowest_level,
-            &base.overrides,
-        );
-        let mut walls = base.finishes.walls.clone();
-        let mut floors = base.finishes.floors.clone();
-        let ground = self.lot_lighting_lowest_level.unsigned_abs();
-        let mut ids = BTreeMap::new();
-        let mut highest = lot.materials.iter().map(|m| m.id).max().unwrap_or(0);
-        for &row in &rows {
-            let material = if row.diffuse.type_id == 0 {
-                0
-            } else {
-                match ids.entry(row.diffuse) {
-                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        highest = highest
-                            .checked_add(1)
-                            .context("building material ID overflow")?;
-                        lot.materials.push(MaterialSpec {
-                            id: highest,
-                            color: [128, 128, 128, 255],
-                            texture: Some(AssetKey(row.diffuse)),
-                        });
-                        *entry.insert(highest)
-                    }
-                }
-            };
-            match row.kind {
-                2 | 8 => update_tile(&mut lot, &mut floors, row, material, ground),
-                3 | 4 | 7 => {
-                    update_wall((&lot, &base.roof_details.near), &mut walls, row, material)
-                }
-                _ => (),
-            }
-        }
-        let rebuilt = prepare_with_openings(
-            &lot,
-            &base.roof_details,
-            &walls,
-            &floors,
-            &base.room_surfaces,
-            &base.wall_heights,
-            &cuts,
-        )?;
-        self.structures = if let Some(structures) = rebuilt {
-            let (mesh, issues) = structures.upload(device, queue, preview, |key| {
-                if ids.contains_key(&key) {
+        let lowest = self.lot_lighting_lowest_level;
+        let painted = paint(base, &mut lot, self.assets.vfs(), lowest, &rows)?;
+        self.structures = if let Some(structures) = painted.structures {
+            let load = |key| {
+                if painted.designs.contains(&key) {
                     return image(key)?.context("missing composed finish");
                 }
-                build_update::material(
-                    &base.roof_details,
-                    &base.finishes,
-                    self.assets.vfs(),
-                    key,
-                    base.textures,
-                )
-            })?;
+                let (roof, finishes) = (&base.roof_details, &base.finishes);
+                build_update::material(roof, finishes, self.assets.vfs(), key, base.textures)
+            };
+            let (mesh, issues) =
+                structures.upload_keeping(device, queue, preview, &mut base.images, load)?;
             self.structure_issues.extend(
                 issues
                     .into_iter()
