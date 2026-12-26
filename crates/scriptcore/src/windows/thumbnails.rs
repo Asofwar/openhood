@@ -430,8 +430,8 @@ impl Thumbnail {
 
 /// Read from the mounted world first (including its retained Sim outfits),
 /// then from the same installation archive view used by the UI. The library
-/// comes last: an export drops the picture of its content from the world and
-/// leaves it only in the new package.
+/// comes last: an export gives its content a new number, and only the new
+/// package holds the picture under it.
 pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
     if let Some(value) = mounted_bytes(key, &read)? {
         return Ok(Some(value));
