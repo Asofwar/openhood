@@ -170,3 +170,61 @@ fn camera_ray_respects_cutouts_ranges_depth_and_current_instance_stream() -> any
     }
     Ok(())
 }
+
+/// The window polls the device of the render worker. A poll takes the map callbacks of all
+/// finished work and runs them one by one, so the worker's own wait can end before them.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_pick_waits_for_a_callback_that_another_thread_has_taken() -> anyhow::Result<()> {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let preview = PreviewRenderer::new(&device, &queue);
+    let view = CameraView::look_at([0., 0., 2.], [0.; 3], 1., [0.1, 10.])?;
+    let scene = SceneBatches {
+        surfaces: &[],
+        objects: None,
+    };
+    let slow = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Slow map"),
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut cursor = ScenePicker::new(&device, &preview);
+    let mut coverage = ScenePicker::for_coverage(&device, &preview);
+    let worker = thread::current().id();
+    for round in 0..3 {
+        let (entered, taken) = mpsc::channel();
+        for picker in [&mut coverage, &mut cursor] {
+            let view = (&view, [64; 2], None);
+            picker.submit((&device, &queue), &preview, view, &scene, [0.5; 2])?;
+        }
+        // An unused buffer is ready at once: its callback runs before those of the picks.
+        slow.map_async(wgpu::MapMode::Read, .., move |_| {
+            let _ = entered.send(thread::current().id());
+            thread::sleep(Duration::from_millis(200));
+        });
+        thread::scope(|scope| -> anyhow::Result<()> {
+            let other = scope.spawn(|| device.poll(wgpu::PollType::wait_indefinitely()));
+            assert_ne!(taken.recv()?, worker);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            if round < 2 {
+                assert_eq!(cursor.sample()?, None);
+                coverage.visit_coverage(|geometry, _| panic!("{geometry:?} in an empty scene"))?;
+            } else {
+                // A view nobody asked about leaves its answer unread. The next one waits too.
+                let view = (&view, [64; 2], None);
+                cursor.submit((&device, &queue), &preview, view, &scene, [0.5; 2])?;
+            }
+            other.join().expect("poll of the other thread")?;
+            Ok(())
+        })?;
+        slow.unmap();
+    }
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    assert_eq!(cursor.sample()?, None);
+    Ok(())
+}

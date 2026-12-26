@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{cell::OnceCell, sync::mpsc, time::Duration};
 
 use super::*;
 use crate::preview::ViewFrustum;
@@ -31,7 +31,36 @@ enum Hits {
     Coverage(std::collections::BTreeMap<u32, [u8; 4]>),
 }
 
-type Readback = Arc<OnceLock<Result<Hits>>>;
+/// How long an answer may stay out after the device wait is over.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The answer that the map callback of one submission sends.
+///
+/// The window shares the device with the render worker, and wgpu runs a callback on the
+/// thread whose poll or submission collected it, after releasing its locks. A device wait
+/// on this thread can therefore end while the other one still has to run the callback.
+struct Readback {
+    answer: mpsc::Receiver<Result<Hits>>,
+    hits: OnceCell<Result<Hits>>,
+}
+
+impl Readback {
+    fn channel() -> (mpsc::Sender<Result<Hits>>, Self) {
+        let (send, answer) = mpsc::channel();
+        let hits = OnceCell::new();
+        (send, Self { answer, hits })
+    }
+
+    /// Wait for the callback. A dropped callback is an error at once, a stuck one after
+    /// `patience`. The inner result is that of the map.
+    fn wait(&self, patience: Duration) -> Result<&Result<Hits>> {
+        if let Some(hits) = self.hits.get() {
+            return Ok(hits);
+        }
+        let answer = self.answer.recv_timeout(patience)?;
+        Ok(self.hits.get_or_init(|| answer))
+    }
+}
 
 /// Bounds of fragments passing both alpha and depth tests, in screen bytes.
 fn coverage_bounds(bytes: &[u8]) -> Hits {
@@ -140,7 +169,8 @@ impl ScenePicker {
 
     /// Call immediately after drawing these batches, before any other view rewrites
     /// the shared camera or instance buffers. The caller's normal device poll completes
-    /// the readback. The pointer uses normalized coordinates from the upper left.
+    /// the readback, and must come before the answer is read or the next view is submitted.
+    /// The pointer uses normalized coordinates from the upper left.
     pub fn submit(
         &mut self,
         gpu: (&Device, &Queue),
@@ -162,12 +192,12 @@ impl ScenePicker {
         [u, v]: [f32; 2],
         particles: Option<&ParticlePass>,
     ) -> Result<()> {
-        ensure!(
-            self.pending
-                .as_ref()
-                .is_none_or(|value| value.get().is_some()),
-            "previous pick still pending"
-        );
+        if let Some(previous) = &self.pending {
+            // Its callback also unmaps the buffer that this view is copied to.
+            let _ = previous
+                .wait(PATIENCE)
+                .context("previous pick still pending")?;
+        }
         ensure!(
             (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) && !size.contains(&0),
             "invalid pick viewport"
@@ -245,8 +275,8 @@ impl ScenePicker {
             },
             color.size(),
         );
-        let pending = Readback::default();
-        self.pending = Some(pending.clone());
+        let (send, pending) = Readback::channel();
+        self.pending = Some(pending);
         let pixel = self.readback.clone();
         encoder.map_buffer_on_submit(&self.readback, MapMode::Read, .., move |status| {
             let result = status.map_err(anyhow::Error::from).and_then(|()| {
@@ -260,19 +290,19 @@ impl ScenePicker {
                 pixel.unmap();
                 Ok(words?)
             });
-            let _ = pending.set(result);
+            let _ = send.send(result);
         });
         queue.submit([encoder.finish()]);
         Ok(())
     }
 
-    /// Decode a completed readback. An empty sample is distinct from a failed map.
+    /// Decode the readback of a completed device wait. An empty sample is distinct from a failed map.
     pub fn sample(&self) -> Result<Option<PickSample>> {
         let Some(pending) = &self.pending else {
             return Ok(None);
         };
         let Hits::Pixel(words) = pending
-            .get()
+            .wait(PATIENCE)
             .context("pick is still pending")?
             .as_ref()
             .map_err(|error| anyhow::anyhow!("read scene pick: {error}"))?
@@ -288,7 +318,7 @@ impl ScenePicker {
             return Ok(());
         };
         let Hits::Coverage(rows) = pending
-            .get()
+            .wait(PATIENCE)
             .context("coverage is still pending")?
             .as_ref()
             .map_err(|e| anyhow::anyhow!("read scene coverage: {e}"))?
@@ -632,6 +662,44 @@ impl Pipelines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_waited_for_and_kept() -> Result<()> {
+        let (send, readback) = Readback::channel();
+        let callback = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            send.send(Ok(Hits::Pixel([7; 4])))
+        });
+        for _ in 0..2 {
+            let hits = readback.wait(PATIENCE)?;
+            assert!(matches!(hits, Ok(Hits::Pixel([7, 7, 7, 7]))));
+        }
+        callback.join().expect("callback thread")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_callback_that_never_answers_is_an_error_and_not_an_endless_wait() {
+        let cause = |readback: &Readback, patience| {
+            let error = readback.wait(patience).err().expect("no answer was sent");
+            error.downcast_ref::<mpsc::RecvTimeoutError>().copied()
+        };
+        let (send, readback) = Readback::channel();
+        let stuck = cause(&readback, Duration::from_millis(1));
+        assert_eq!(stuck, Some(mpsc::RecvTimeoutError::Timeout));
+        drop(send);
+        let dropped = cause(&readback, Duration::MAX);
+        assert_eq!(dropped, Some(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn a_failed_map_keeps_its_own_error() -> Result<()> {
+        let (send, readback) = Readback::channel();
+        send.send(Err(anyhow::anyhow!("map failed")))?;
+        let error = readback.wait(PATIENCE)?.as_ref().err().context("a hit")?;
+        assert_eq!(error.to_string(), "map failed");
+        Ok(())
+    }
 
     #[test]
     fn surface_slots_do_not_alias_instances_or_the_clear_value() -> Result<()> {
