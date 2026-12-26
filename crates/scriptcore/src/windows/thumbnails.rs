@@ -429,8 +429,21 @@ impl Thumbnail {
 }
 
 /// Read from the mounted world first (including its retained Sim outfits),
-/// then from the same installation archive view used by the UI.
+/// then from the same installation archive view used by the UI. The library
+/// comes last: an export drops the picture of its content from the world and
+/// leaves it only in the new package.
 pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+    if let Some(value) = mounted_bytes(key, &read)? {
+        return Ok(Some(value));
+    }
+    #[cfg(native_stubs)]
+    if let Some(bytes) = crate::download_content::export_bin::picture(key) {
+        return read(&bytes).map(Some);
+    }
+    Ok(None)
+}
+
+fn mounted_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
     if save_resource_scope::household_image_evicted(key) {
         return Ok(None);
     }
