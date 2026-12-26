@@ -1708,7 +1708,7 @@ pub(crate) fn object_set_model(guid: u64, hash: u32, group: u32) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if reader.world.model_draw_state(guid).is_none() {
+    if !reader.world.has_model_node(guid) {
         return;
     }
     let key = model_key(hash, group, |key| {
@@ -1726,7 +1726,7 @@ pub(crate) fn object_set_model_key(guid: u64, key: Tgi) {
         return;
     };
     if let Some(reader) = readers.active.as_mut() {
-        if reader.world.model_draw_state(guid).is_some() {
+        if reader.world.has_model_node(guid) {
             replace_model(reader, guid, key, "World_ObjectSetModelKey");
         }
     }

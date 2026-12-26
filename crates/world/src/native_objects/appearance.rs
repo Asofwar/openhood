@@ -891,6 +891,14 @@ impl NativeObjects {
             .get(self.entity_for_handle(self.handle_for_guid(owner)?)?)
     }
 
+    /// Whether the scene node of the object is one of a Model. A Tree has a
+    /// node too, but no model that a script could replace.
+    pub fn has_model_node(&self, owner: u64) -> bool {
+        let object = self.handle_for_guid(owner).and_then(|h| self.get(h));
+        self.model_draw_state(owner).is_some()
+            && !object.is_some_and(|object| object.spatial.tree && !object.spatial.model)
+    }
+
     /// Current packed modulation color of the object's VisualState.
     pub fn visual_argb(&self, owner: u64) -> Option<u32> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;

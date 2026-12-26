@@ -157,9 +157,7 @@ fn with_target(guid: u64, apply: impl FnOnce(&mut Reader)) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if reader.world.model_draw_state(guid).is_some()
-        || reader.world.saved_model_source(guid).is_some()
-    {
+    if reader.world.has_model_node(guid) || reader.world.saved_model_source(guid).is_some() {
         apply(reader);
     }
 }
