@@ -33,6 +33,7 @@ const SLOT_COMPONENT: u32 = 0x2EF1_E401;
 const STEERING_COMPONENT: u32 = 0x61BD_317C;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const SIM_COMPONENT: u32 = 0x2270_6EFA;
+const ANIMATION_COMPONENT: u32 = 0xEE17_C6AD;
 /// FNV-1 of `footprint`.
 const FOOTPRINT_COMPONENT: u32 = 0xC807_312A;
 /// FNV-1 of `lighting`. No other component requires it at creation.
@@ -611,8 +612,9 @@ fn prepare_from_objk(
                     .map_err(|e| at("components")(e.into()))?,
                 outfit => outfit,
             },
-            animation: objd::objk_has_component(object_key, 0xEE17_C6AD)
-                .map_err(|e| at("components")(e.into()))?,
+            animation: overrides.rig.is_some()
+                || objd::objk_has_component(object_key, ANIMATION_COMPONENT)
+                    .map_err(|e| at("components")(e.into()))?,
             steering: model.steering,
             model: model.appearance.material.is_some(),
             sacs: components.sacs,
@@ -740,7 +742,6 @@ pub(super) fn catalog_parts(
         None => None,
     };
     let has_model = objd::objk_has_component(object_key, 0x2954_E734)?;
-    let animation = objd::objk_has_component(object_key, 0xEE17_C6AD)?;
     let steering = objd::objk_has_component(object_key, STEERING_COMPONENT)?
         .then(|| steering_kind(objd::parse_objk_steering_instance(object_key)?))
         .transpose()?;
@@ -778,15 +779,24 @@ pub(super) fn catalog_parts(
         None => None,
     };
     let footprint = catalog_footprint(object_key, vpxy.as_deref())?;
-    let animation_rig = if animation && !sim {
-        // An explicit rig wins. A null key leaves Animation present without
-        // a rig. A Sim resolves its rig separately against the active outfit.
-        Some(match rig {
-            Some(key) => (key.type_id == types::RIG).then_some(key),
-            None => catalog_visual_resource(visual, types::RIG)?,
-        })
-    } else {
+    // The OBJK list requests Animation, and so does a rig, from the creation
+    // data or from the model: most catalog entries, books and newspapers among
+    // them, leave the component out of the list. An explicit rig wins. A null
+    // key leaves Animation present without a rig. A Sim resolves its rig
+    // separately against the active outfit.
+    let animation_rig = if sim {
         None
+    } else {
+        match (rig, vpxy.as_deref()) {
+            (Some(key), _) => Some((key.type_id == types::RIG).then_some(key)),
+            (None, Some(vpxy)) => objd::parse_vpxy_references(vpxy)?
+                .into_iter()
+                .map(|reference| reference.key)
+                .find(|key| key.type_id == types::RIG)
+                .map(Some),
+            (None, None) => None,
+        }
+        .or(objd::objk_has_component(object_key, ANIMATION_COMPONENT)?.then_some(None))
     };
     Ok((
         reader::CatalogModel {
@@ -1797,6 +1807,56 @@ pub(crate) mod tests {
             let offset = data.len() as u32 - 8;
             data[4..8].copy_from_slice(&offset.to_le_bytes());
             assert_eq!(catalog_parts(&data, false, false, None)?.0.slots, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_animation_comes_from_the_objk_list_or_a_rig() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let [rigged, plain] = [5, 6].map(|id| key(types::VPXY, id));
+        let [bones, other] = [7, 8].map(|id| key(types::RIG, id));
+        let null = key(0, 0);
+        // One reference, then the bounds and no slot area resource.
+        let vpxy = |reference: Tgi| {
+            let mut body = vec![1, 1, 0, 0, 0, 0, 2];
+            body.resize(body.len() + 29, 0);
+            let mut data = b"VPXY".to_vec();
+            for word in [4, 4 + body.len() as u32, 20] {
+                data.extend(word.to_le_bytes());
+            }
+            data.extend(body);
+            for word in [1, reference.type_id, 0, reference.instance as u32, 0] {
+                data.extend(word.to_le_bytes());
+            }
+            data
+        };
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(rigged, &vpxy(bones), false)?;
+        writer.add(plain, &vpxy(key(types::MODL, 7)), false)?;
+        let package = oh_dbpf::Package::from_bytes(writer.finish()?)?;
+        let _mount = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+
+        let listed: &[u32] = &[ANIMATION_COMPONENT];
+        for (components, model, given, expected) in [
+            (&[][..], plain, None, None),
+            (&[], rigged, None, Some(Some(bones))),
+            (listed, plain, None, Some(None)),
+            (listed, rigged, None, Some(Some(bones))),
+            (&[], plain, Some(other), Some(Some(other))),
+            (&[], rigged, Some(other), Some(Some(other))),
+            (&[], rigged, Some(null), Some(None)),
+        ] {
+            let objk = objk_naming(components, "modelKey", model);
+            let found = catalog_parts(&objk, false, false, given)?.2.animation_rig;
+            assert_eq!(found, expected, "{components:X?} {model} {given:?}");
         }
         Ok(())
     }
