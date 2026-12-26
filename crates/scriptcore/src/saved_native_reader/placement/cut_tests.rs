@@ -17,7 +17,7 @@ const MASK: Tgi = Tgi {
 };
 
 /// A door one tile wide on the back edge of its tile, cut from both sides.
-fn door_definition() -> Vec<u8> {
+pub(super) fn door_definition() -> Vec<u8> {
     let plain = catalog_definition(0x15, &[0, 2, 0, 1, 1]);
     // The cutout count, the script flag and nine words end the record.
     let count = plain.len() - 38;

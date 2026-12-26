@@ -538,9 +538,8 @@ impl Placement {
                 }
                 // The validator gets the unadjusted floor. The returned
                 // position includes the platform offset.
-                let platform = lot.deck.fountain(centre, level);
-                let platform = Step::LotFountain.named(platform, about)?;
-                let lift = if platform { 0.1875 } else { 0. };
+                let lift = self.subject.lift(&world, lot, &test);
+                let lift = Step::LotFountain.named(lift, about)?;
                 return Ok(Some(Probe {
                     position,
                     angle,

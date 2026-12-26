@@ -29,6 +29,8 @@ mod cuts;
 mod doors;
 #[path = "edited_lot_tests.rs"]
 mod edited_lots;
+#[path = "kind_tests.rs"]
+mod kinds;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "lot_edit_tests.rs"]
@@ -1145,7 +1147,8 @@ fn a_catalog_model_without_placement_areas_still_tests_the_tile_and_route_centre
         // has a diagonal wall, and the third has no supporting Sim floor.
         assert_eq!(place(MOVABLE_MODEL, 0x14), Ok(Some([2.5, 5., 0.5])));
         assert_eq!(place(MOVABLE_MODEL, 4), Ok(Some([1.5, 5., 1.5])));
-        assert_eq!(place(WALL_MODEL, 0x14), Err(Unsupported));
+        // Without an area of its own no wall is asked for.
+        assert_eq!(place(WALL_MODEL, 0x14), Ok(Some([2.5, 5., 0.5])));
     });
 }
 
@@ -1168,7 +1171,7 @@ fn catalog_rules_without_a_footprint_hold_on_upper_storeys() {
             assert!(accepts(model, level), "{level}");
             assert!(accepts(plain, level), "{level}");
             assert!(accepts(scrap, level), "{level}");
-            assert!(!accepts(wall, level), "{level}");
+            assert!(accepts(wall, level), "{level}");
         }
         // The storey below is checked above the ground floor.
         assert!(accepts(storey, 0) && accepts(storey, -1));
@@ -1214,8 +1217,8 @@ fn a_steered_model_follows_the_ordinary_model_rules() {
         assert_eq!(check(MOVABLE_MODEL, steered, 0), Ok(()));
         assert_eq!(check(MOVABLE_MODEL, steered, 1), Ok(()));
         assert_eq!(check(WALL_MODEL, steered, 1), Err(Unsupported));
-        // A subject without a model, or an effect, stays an exact refusal.
-        let unanalysed = [
+        // Neither a missing model nor an effect changes that.
+        let bare = [
             NativeSpatialComponents {
                 model: false,
                 ..steered
@@ -1225,8 +1228,8 @@ fn a_steered_model_follows_the_ordinary_model_rules() {
                 ..steered
             },
         ];
-        for spatial in unanalysed {
-            assert_eq!(check(FREE_MODEL, spatial, 0), Err(Unsupported));
+        for spatial in bare {
+            assert_eq!(check(FREE_MODEL, spatial, 0), Ok(()));
         }
     });
 }

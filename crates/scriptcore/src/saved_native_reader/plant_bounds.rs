@@ -11,6 +11,8 @@ pub(super) struct GroupBounds {
     pub(super) reach: Option<f32>,
     cluster: Option<Cluster>,
     drops_leaves: bool,
+    /// How deep the first plant stands in the ground.
+    depth: Option<f32>,
 }
 
 #[cfg(native_stubs)]
@@ -72,6 +74,7 @@ pub(super) fn from_saved(
                     reach,
                     cluster,
                     drops_leaves,
+                    depth: depth(&plants.instances, collision),
                 },
             ))
         })
@@ -91,9 +94,8 @@ pub(super) fn imported(
     };
     let vfs = crate::resources::player_vfs().ok()?;
     let bytes = vfs.read(&vfs.find(&key)?).ok()?;
-    let reach = speedtree::collision(&bytes, key)
-        .ok()
-        .and_then(|shape| bound(&plants.instances, shape));
+    let collision = speedtree::collision(&bytes, key).ok();
+    let reach = collision.and_then(|shape| bound(&plants.instances, shape));
     let cluster = pose.and_then(|pose| {
         Cluster::new(
             &plants.instances,
@@ -110,6 +112,7 @@ pub(super) fn imported(
         reach,
         cluster,
         drops_leaves: speedtree::drops_leaves(&bytes, key).unwrap_or(false),
+        depth: depth(&plants.instances, collision),
     })
 }
 
@@ -117,6 +120,11 @@ pub(super) fn imported(
 impl GroupBounds {
     pub(super) fn local_bounds(&self) -> Option<map_tag::Bounds> {
         self.cluster.as_ref().map(|cluster| cluster.bounds)
+    }
+
+    /// How far under the ground a search puts the origin of the group.
+    pub(super) fn depth(&self) -> Option<f32> {
+        self.depth
     }
 
     /// Use the authored translation until an edit moves the group, just
@@ -279,6 +287,13 @@ pub(crate) fn trees_in_radius(owner: u64, point: [f32; 3], radius: f32) -> u32 {
         .saved_world_transform(owner)
         .is_some_and(|pose| pose.position == cluster.position && pose.rotation == cluster.rotation);
     cluster.count(transform_rows(pose), unchanged, point, radius)
+}
+
+/// The first plant's scale applies to the depth of its model.
+#[cfg(native_stubs)]
+fn depth(plants: &[PlantInstance], shape: Option<Collision>) -> Option<f32> {
+    let depth = plants.first()?.instance_factor * shape?.depth;
+    depth.is_finite().then_some(depth)
 }
 
 fn bound(plants: &[PlantInstance], shape: Collision) -> Option<f32> {
@@ -472,6 +487,7 @@ mod tests {
     #[test]
     fn bound_includes_each_scaled_capsule_at_its_relative_height() {
         let shape = Collision {
+            depth: 0.,
             half_height: 2.,
             radius: 0.5,
             kind: 2,
@@ -486,6 +502,7 @@ mod tests {
     #[test]
     fn box_uses_the_half_diagonal_instead_of_a_capsule() {
         let shape = Collision {
+            depth: 0.,
             half_height: 1.,
             radius: 2.,
             kind: 3,

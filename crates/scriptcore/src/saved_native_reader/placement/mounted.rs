@@ -71,10 +71,19 @@ fn new_random() -> Mutex<JobRandom> {
     Mutex::new(JobRandom(seed))
 }
 
+static WORLD: LazyLock<Mutex<JobRandom>> = LazyLock::new(new_random);
+static LOT: LazyLock<Mutex<JobRandom>> = LazyLock::new(new_random);
+
+/// Starts the draws of the lot search again, so that one search does not
+/// change the answer of the next.
+#[cfg(test)]
+pub(super) fn draw_again() {
+    let mut random = LOT.lock().unwrap();
+    *random = JobRandom(1337);
+}
+
 /// World and lot probes keep independent sequences between requests.
 pub(super) fn draw_facing(on_lot: bool) -> u32 {
-    static WORLD: LazyLock<Mutex<JobRandom>> = LazyLock::new(new_random);
-    static LOT: LazyLock<Mutex<JobRandom>> = LazyLock::new(new_random);
     let mut random = if on_lot { &LOT } else { &WORLD }
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

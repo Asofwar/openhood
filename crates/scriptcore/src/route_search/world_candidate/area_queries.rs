@@ -149,6 +149,17 @@ impl SavedSearchWorld<'_> {
         })
     }
 
+    /// Whether a world box `[left, near, right, far]` meets the box around a
+    /// lot other than `lot`.
+    #[cfg(native_stubs)]
+    pub(crate) fn meets_other_lot(&self, lot: u64, [x0, z0, x1, z1]: [f32; 4]) -> bool {
+        self.lots.iter().filter(|other| other.id != lot).any(|lot| {
+            bounds(&lot.corners()).is_some_and(|[left, near, right, far]| {
+                left < x1 && x0 < right && near < z1 && z0 < far
+            })
+        })
+    }
+
     /// The product that stands on this edge.
     pub(crate) fn edge_product(
         &self,

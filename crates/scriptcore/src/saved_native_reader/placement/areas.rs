@@ -10,9 +10,13 @@
 use super::{
     allowance, answered,
     options::{IN_SEA, PLATFORM_WALLS, STAIR_LANDINGS},
+    product::{meeting, Meeting, Placed, Product},
     refuse,
     subject::{inside, model_box},
-    trace_rejected, PlacementTest, Refusal, Unsupported,
+    trace_rejected,
+    wall_fit::{octant, WallObject, Walls},
+    wall_kinds::Standing,
+    PlacementTest, Refusal, Unsupported,
 };
 use crate::{
     route_search::{
@@ -33,10 +37,12 @@ use crate::{
         rooms::changes::{placed, Placement},
         sight, sim_shape, Reader,
     },
-    special_lot_placement::CatalogPlacement,
 };
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, objd, types};
+use oh_formats::{
+    lot::{self, fence_posts, rooms::ExteriorRooms},
+    objd, types,
+};
 use oh_world::native_objects::NativeObjectState;
 use std::{cell::RefCell, rc::Rc};
 
@@ -47,10 +53,14 @@ pub(super) const GROUND: u32 = TERRAIN | FLOOR;
 /// The whole sector lies in a pool.
 const POOL: u32 = 0x4;
 const POND: u32 = 0x8;
-/// A point where a fence can stand. Its rule is not established.
+/// A post of a fence at the point itself.
 const FENCE_POINT: u32 = 0x10;
 const ANYWHERE: u32 = 0x20;
 const AIR: u32 = 0x40;
+/// Read only for an object that is on a roof.
+const ROOF: u32 = 0x80;
+/// What an object under a ceiling takes besides, when its area takes the air.
+const UNDER_CEILING: u32 = GROUND | POND | FENCE_POINT | AIR | ROOF;
 const SEA: u32 = 0x4000;
 const DEEP_SEA: u32 = 0x8000;
 /// Surface bits of conditions that a sector meets besides its ground: no roof
@@ -88,6 +98,10 @@ const INSIDE: u32 = 1;
 const OUTSIDE: u32 = 2;
 /// The area takes an uneven floor.
 const UNEVEN: u32 = 4;
+/// Secondary object flag of an object that no diagonal turn suits.
+const SQUARE_ONLY: u32 = 0x20;
+/// Build category of an object that takes the whole height of a storey.
+const STOREY_HIGH: u32 = 1 << 28;
 
 /// One enabled placement area in the subject's own frame.
 pub(super) struct OwnArea {
@@ -101,8 +115,8 @@ pub(super) struct OwnArea {
 
 impl OwnArea {
     /// Whether every word of the area has established rules.
-    pub(super) fn known(&self) -> bool {
-        known_surface(self.surface)
+    pub(super) fn known(&self, on_roof: bool) -> bool {
+        known_surface(self.surface, on_roof)
             && self.intersection & !INTERSECTIONS == 0
             && self.attributes & !(INSIDE | OUTSIDE | UNEVEN) == 0
             && !self.points.is_empty()
@@ -110,9 +124,13 @@ impl OwnArea {
 
     /// Whether walls and fences are exempt. An area that exempts both but
     /// lies wholly to one side of the middle of the object exempts neither.
-    fn wall_exemptions(&self) -> [bool; 2] {
+    /// The kind of the object can exempt it from either as well.
+    fn wall_exemptions(&self, product: &Product) -> [bool; 2] {
         const MIDDLE: f32 = 0.001;
-        let exempt = [NO_WALLS, NO_FENCES].map(|bit| self.intersection & bit != 0);
+        let exempt = [
+            self.intersection & NO_WALLS != 0 || product.opening() || product.chimney(),
+            self.intersection & NO_FENCES != 0 || product.window() || product.gate(),
+        ];
         let mut sides = self.points.iter().map(|[x, _]| *x);
         let over = exempt != [true; 2]
             || (sides.clone().any(|x| x >= MIDDLE) && sides.any(|x| x <= MIDDLE));
@@ -131,12 +149,24 @@ pub(super) struct OwnAreas {
     pub(super) corners: Option<Bounds>,
     /// Catalog room flag that exempts the subject from the height check.
     pub(super) clearance_exempt: bool,
+    /// What kind of object it is.
+    pub(super) product: Product,
+    /// The walls that it asks for, unless it is tested off the wall.
+    pub(super) wall: Option<WallObject>,
+    /// It hangs on a wall at a height of its own.
+    pub(super) hung: bool,
+    /// It stands in a slot of another object only.
+    pub(super) held_only: bool,
+    /// It lies on a floor that nothing else may cut.
+    pub(super) covers_floor: bool,
+    /// Its box comes from a plant and is not cut to the areas.
+    pub(super) plant: bool,
+    /// Its turn now, in eighths.
+    pub(super) stood: Option<i32>,
     /// The catalog takes an uneven floor (object flag 17 or 19).
     pub(super) flat_exempt: bool,
     /// The search takes an uneven floor.
     pub(super) uneven: bool,
-    /// Both flag words of the catalog.
-    pub(super) flag_words: [u32; 2],
     /// The catalog also stands on water (object flag 19).
     pub(super) water: bool,
     /// The Location flag of a subject that stands on a roof. It lifts the
@@ -162,6 +192,8 @@ pub(super) struct OwnAreas {
     pub(super) roofs: RefCell<Option<(u64, Pieces)>>,
     /// Stair flights of the lot that was tested last.
     pub(super) stairs: RefCell<Option<(u64, Rc<[Flight]>)>>,
+    /// The rooms of the lot tested last that count as outside.
+    pub(super) exterior: RefCell<Option<(u64, ExteriorRooms)>>,
 }
 
 /// A rectangle cut out of one floor of a lot.
@@ -302,11 +334,10 @@ fn surface_code(mask: u32) -> Option<u64> {
 }
 
 /// Whether the ground bits of an area's surface have established rules.
-fn known_surface(mask: u32) -> bool {
-    const KINDS: u32 = GROUND | POOL | POND | ANYWHERE | AIR | SEA | DEEP_SEA;
+fn known_surface(mask: u32, on_roof: bool) -> bool {
+    const KINDS: u32 = GROUND | POOL | POND | FENCE_POINT | ANYWHERE | AIR | SEA | DEEP_SEA;
     let rest = mask & !(KINDS | OPEN_SKY | CLEAR_TILE);
-    // Beside the bit for any ground a fence point says nothing.
-    rest == 0 || (rest == FENCE_POINT && mask & ANYWHERE != 0)
+    rest == 0 || (rest == ROOF && !on_roof)
 }
 
 /// Whether a shown door, gate or entered object other than `owner` has an
@@ -334,9 +365,114 @@ fn doors_on(
     Ok(false)
 }
 
-/// Room rule of the area attributes for the room of definition 0. A room
-/// sector can still admit an outside area, but only for catalogs that the
-/// subject gate excludes.
+/// Whether the outline keeps a tile from the edge of the lot.
+fn inside_ring(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
+    const RING: f32 = 0.999;
+    let [left, near, right, far] = bounds(shape).ok_or(Unsupported)?;
+    let [width, depth] = lot.dimensions();
+    let within = |low: f32, high: f32, size: f32| low >= RING && high <= size - RING;
+    Ok(within(left, right, width) && within(near, far, depth))
+}
+
+/// Whether one of the outlines enters the rectangle of tiles around `own`.
+/// `None` when it only touches it or `own` ends right at a tile.
+fn on_tiles(own: &[[f32; 2]], outlines: &[Vec<[f32; 2]>]) -> Option<bool> {
+    const NEAR: f32 = 0.01;
+    let [left, near, right, far] = bounds(own)?;
+    let enters = |by: f32| {
+        let low = [left - by, near - by].map(f32::floor).map(|v| v - by);
+        let high = [right + by, far + by].map(f32::ceil).map(|v| v + by);
+        let tiles = [low, [low[0], high[1]], high, [high[0], low[1]]];
+        let limits = [low[0], low[1], high[0], high[1]];
+        outlines.iter().any(|outline| {
+            bounds(outline).is_some_and(|around| overlap(&tiles, limits, outline, around))
+        })
+    };
+    let answer = enters(NEAR);
+    (answer == enters(-NEAR)).then_some(answer)
+}
+
+/// Whether an object on a wall may be at this point: in the middle of a tile
+/// or on the grid of half tiles.
+fn on_grid(at: [f32; 2], whole_tiles: bool) -> bool {
+    const NEAR: f32 = 0.001;
+    at.into_iter().all(|v| {
+        let step = if whole_tiles {
+            v.floor() + 0.5
+        } else {
+            (v * 2.).round() * 0.5
+        };
+        (v - step).abs() <= NEAR
+    })
+}
+
+/// Whether the point is where a fence post can be, for an area that asks.
+fn near_corner(at: [f32; 2]) -> bool {
+    at.into_iter().all(|v| (v - v.round()).abs() <= 0.1)
+}
+
+/// What kind of thing has a post at this corner of the lot: a fence or a wall.
+/// `None` without a post there.
+fn post_at(
+    package: &Package,
+    lot: u64,
+    level: i32,
+    at: [f32; 2],
+) -> Result<Option<Tgi>, Unsupported> {
+    let key = |type_id| Tgi {
+        type_id,
+        group: 0,
+        instance: lot,
+    };
+    let Some(posts) = resource(package, key(fence_posts::TYPE))? else {
+        return Ok(None);
+    };
+    let posts = fence_posts::parse(&posts).map_err(|_| Unsupported)?;
+    let mut posts = posts.iter();
+    let Some(post) = posts.find(|post| post.floor == level && post.position == at) else {
+        return Ok(None);
+    };
+    let keys = resource(package, key(types::LOT_KEYS))?.ok_or(Unsupported)?;
+    let keys = lot::parse_key_table(&keys).map_err(|_| Unsupported)?.keys;
+    keys.get(&post.preset).copied().map(Some).ok_or(Unsupported)
+}
+
+/// Whether a product of this key counts as a fence.
+fn is_fence(key: Tgi) -> Result<bool, Unsupported> {
+    if key.type_id == objd::build::FENCE {
+        return Ok(true);
+    }
+    let data = crate::object_factory::saved_or_catalog(key).map_err(|_| Unsupported)?;
+    let wall = data.and_then(|data| Standing::read(key, &data));
+    Ok(matches!(wall, Some(Standing::Wall { fence: true, .. })))
+}
+
+/// Whether a building shell stands on the lot. Its rooms have ceilings of
+/// their own.
+fn has_shell(world: &SavedSearchWorld<'_>, lot: u64) -> Result<bool, Unsupported> {
+    const SHELL: u32 = 1 << 26;
+    let reader = world.reader().ok_or(Unsupported)?;
+    for object in reader.world.iter() {
+        if manager_of_object(reader, object.guid) != Some(lot) {
+            continue;
+        }
+        if let Some(catalog) = world.catalog(object.guid)? {
+            if catalog.object_flags & SHELL != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported> {
+    let entry = package.entries().iter().find(|entry| entry.tgi == key);
+    let bytes = entry.map(|entry| package.read(entry).map(|bytes| bytes.into_owned()));
+    bytes.transpose().map_err(|_| Unsupported)
+}
+
+/// Room rule of the area attributes for the room of definition 0. An area
+/// for the open can still take a room that counts as outside.
 pub(super) fn room_passes(attributes: u32, room: i16) -> bool {
     attributes & (INSIDE | OUTSIDE) == INSIDE | OUTSIDE
         || (room != 0 && attributes & INSIDE != 0)
@@ -535,6 +671,7 @@ impl OwnAreas {
         let reader = world.reader();
         let mut verdict = Verdict::default();
         let owner = self.owner;
+        self.pose(&mut verdict, world, &test, level)?;
         let [lowest, highest] = lot.level_range();
         let sea = world.sea_height();
         for area in &self.areas {
@@ -574,9 +711,16 @@ impl OwnAreas {
                 shape,
                 sectors,
             };
-            // AllowOffLot skips the bounds test for catalogs without the
-            // counter rule (object flag 20, build bits 1, 3, 8 and 30).
-            if !test.off_lot() && !answered("area_bounds", inside(lot, &check.shape), about)? {
+            // Above the ground a door keeps a tile from the edge of the lot,
+            // whatever AllowOffLot says.
+            let within = if level > 0 && self.product.passage() {
+                inside_ring(lot, &check.shape)
+            } else if test.off_lot() {
+                Ok(true)
+            } else {
+                inside(lot, &check.shape)
+            };
+            if !answered("area_bounds", within, about)? {
                 verdict.fail(Some((2, 0)), "area_outside", || check.detail(owner, ""));
                 continue;
             }
@@ -589,22 +733,432 @@ impl OwnAreas {
             self.free_edges(&mut verdict, world, &test, level)?;
         }
         if verdict.fail.is_none() {
-            self.floor(&mut verdict, reader, world, lot, &test, level)?;
+            self.floor(&mut verdict, world, lot, &test, level)?;
+        }
+        if verdict.fail.is_none() {
+            self.place(&mut verdict, world, lot, &test, level)?;
+        }
+        if verdict.fail.is_none() {
+            self.shared_walls(&mut verdict, world, lot, &test, level, ignore)?;
         }
         if self.restricted_editor {
             verdict.unknown("whole_build_restriction", || {
                 format!("object={owner:016X} lot={:016X}", test.lot)
             });
         }
-        if self.off_platforms && verdict.fail.is_none() {
+        let product = &self.product;
+        let off = self.off_platforms || product.passage() || product.finish();
+        let low = product.on_wall() && !product.window();
+        if (off || low) && verdict.fail.is_none() {
+            /// The rim of a platform hides a lower wall object.
+            const RIM: f32 = 0.1875;
             let about = || format!("object={owner:016X} lot={:016X}", test.lot);
+            let bottom = self.corners.map(|[low, _]| low[1] + test.height);
             match lot.deck.fountain(test.local, level) {
                 Ok(false) => {}
-                Ok(true) => verdict.fail(Some((0xf2, 0)), "whole_platform", about),
+                Ok(true) if off => verdict.fail(Some((0xf2, 0)), "whole_platform", about),
+                Ok(true) => match bottom {
+                    Some(bottom) if bottom < RIM => {
+                        verdict.fail(Some((0xf9, 0)), "whole_platform", about)
+                    }
+                    Some(_) => {}
+                    None => verdict.unknown("whole_platform", about),
+                },
                 Err(Unsupported) => verdict.unknown("whole_platform", about),
             }
         }
         verdict.finish(owner)
+    }
+
+    fn flag_words(&self) -> [u32; 2] {
+        [self.product.object, self.product.secondary]
+    }
+
+    /// Whether its box is compared with others in full: on a roof and under a
+    /// ceiling. No Sim is in its way then.
+    fn raised(&self) -> bool {
+        self.on_roof || self.product.under_ceiling()
+    }
+
+    /// The kinds of ground that an area takes.
+    fn ground(&self, area: &OwnArea) -> u32 {
+        area.surface
+            | match area.surface & AIR != 0 {
+                true if self.product.under_ceiling() => UNDER_CEILING,
+                true if self.product.hangs() => ANYWHERE,
+                _ => 0,
+            }
+    }
+
+    /// The checks that precede the areas: the pose itself and the walls.
+    fn pose(
+        &self,
+        verdict: &mut Verdict,
+        world: &SavedSearchWorld<'_>,
+        test: &PlacementTest<'_>,
+        level: i32,
+    ) -> Result<(), Unsupported> {
+        let product = &self.product;
+        let about = |what: &str| {
+            format!(
+                "object={:016X} lot={:016X} level={level} local={:?} angle={} {what}",
+                self.owner, test.lot, test.local, test.angle
+            )
+        };
+        if self.held_only {
+            verdict.fail(Some((0x2f, 0)), "whole_slot", || about(""));
+        }
+        let diagonal = octant(test.angle) & 1 != 0;
+        if diagonal && product.secondary & SQUARE_ONLY != 0 {
+            let plain = !product.on_wall() && !product.cuts;
+            let code = if plain { 0x1b } else { 0x65 };
+            verdict.fail(Some((code, 0)), "whole_diagonal", || about(""));
+        }
+        if diagonal && product.gate() {
+            verdict.fail(Some((0x66, 0)), "whole_diagonal", || about(""));
+        }
+        let has = |bit| self.areas.iter().any(|area| area.surface & bit != 0);
+        if has(FENCE_POINT) && !has(ANYWHERE) {
+            // The original looks for a post at this very point.
+            let post = post_at(world.package(), test.lot, level, test.local);
+            if answered("whole_post", post, || about(""))?.is_none() {
+                verdict.fail(Some((0xbe, 0)), "whole_post", || about(""));
+            }
+        }
+        if product.either() || verdict.fail.is_some() {
+            return Ok(());
+        }
+        if product.hangs() && !on_grid(test.local, product.whole_tiles()) {
+            verdict.fail(Some((9, 0)), "whole_grid", || about(""));
+            return Ok(());
+        }
+        let Some(wall) = &self.wall else {
+            return Ok(());
+        };
+        let walls = wall.tested(world, test.lot, level, test.local, test.angle, product);
+        match walls {
+            Ok(Walls::Fit) => {}
+            Ok(Walls::Refuse(why)) => verdict.fail(None, "whole_wall", || about(why)),
+            Ok(Walls::Unknown(rule)) => verdict.unknown("whole_wall", || about(rule)),
+            Err(Unsupported) => verdict.unknown("whole_wall", || about("graph")),
+        }
+        Ok(())
+    }
+
+    /// What the original asks of the place besides the areas: a ceiling to
+    /// hang from, a floor for a rug and a lot of its own for a building.
+    fn place(
+        &self,
+        verdict: &mut Verdict,
+        world: &SavedSearchWorld<'_>,
+        lot: &LotView,
+        test: &PlacementTest<'_>,
+        level: i32,
+    ) -> Result<(), Unsupported> {
+        const BUILDING: u32 = 0x4020;
+        let about = || {
+            format!(
+                "object={:016X} lot={:016X} level={level} local={:?} angle={}",
+                self.owner, test.lot, test.local, test.angle
+            )
+        };
+        if self.product.under_ceiling() {
+            let turn = octant(test.angle);
+            let point = if turn & 1 == 0 {
+                Ok(test.local)
+            } else {
+                let turn = turn as f32 * std::f32::consts::FRAC_PI_4;
+                let origin = [[0.; 2]];
+                let outline = world.hypothetical_outline(self.owner, &origin, test.local, turn, 0);
+                outline.map(|points| points[0])
+            };
+            let [x, z] = answered("whole_ceiling", point, about)?;
+            let tile = [x, z].map(|v| v.floor() as i32);
+            let sector = sector_mask([x, z].map(|v| v - v.floor()));
+            let side = sector.trailing_zeros() as usize;
+            let room = world.sector_room(test.lot, tile, level, side, 0);
+            if answered("whole_ceiling", room, about)? == 0 {
+                let floor = lot.floor_in_sectors(tile, level + 1, sector);
+                if !answered("whole_ceiling", floor, about)? {
+                    verdict.fail(Some((0x32, 0)), "whole_ceiling", about);
+                }
+            }
+        }
+        if self.covers_floor {
+            // The original turns the upright box of the outline once more.
+            let shape = self.areas.last().map(|area| {
+                world.hypothetical_outline(self.owner, &area.points, test.local, test.angle, 0)
+            });
+            if let Some(shape) = shape {
+                let shape = answered("whole_floor", shape, about)?;
+                let limits = answered("whole_floor", bounds(&shape).ok_or(Unsupported), about)?;
+                let [x, z] = [limits[2] - limits[0], limits[3] - limits[1]].map(|v| v * 0.5);
+                let corners = [[-x, -z], [x, -z], [x, z], [-x, z]];
+                let corners = corners.map(|v| placed(test.local, test.angle, v));
+                if !self.whole_floor(world, lot, test.lot, &corners, level, &about)? {
+                    verdict.fail(Some((0x11, 0)), "whole_floor", about);
+                }
+            }
+        }
+        if self.product.categories & BUILDING != 0 {
+            let box_of = |[low, high]: Bounds| {
+                let plan = [
+                    [low[0], low[2]],
+                    [low[0], high[2]],
+                    [high[0], high[2]],
+                    [high[0], low[2]],
+                ];
+                bounds(&plan.map(|v| lot.world_xz(placed(test.local, test.angle, v))))
+            };
+            match self.corners.and_then(box_of) {
+                Some(limits) if world.meets_other_lot(test.lot, limits) => {
+                    verdict.fail(Some((2, 0)), "whole_lots", about)
+                }
+                Some(_) => {}
+                None if self.model == Some(false) => {}
+                None => verdict.unknown("whole_lots", about),
+            }
+        }
+        Ok(())
+    }
+
+    /// An opening and what hangs beside it meet when they need one edge of a
+    /// wall, even where their areas do not.
+    fn shared_walls(
+        &self,
+        verdict: &mut Verdict,
+        world: &SavedSearchWorld<'_>,
+        lot: &LotView,
+        test: &PlacementTest<'_>,
+        level: i32,
+        ignore: impl Fn(u64) -> bool,
+    ) -> Result<(), Unsupported> {
+        let product = &self.product;
+        let (Some(wall), Some(reader)) = (&self.wall, world.reader()) else {
+            return Ok(());
+        };
+        if !(product.on_wall() || product.opening() || product.gate()) {
+            return Ok(());
+        }
+        let about = |id: u64| {
+            format!(
+                "object={:016X} lot={:016X} level={level} local={:?} angle={} other={id:016X}",
+                self.owner, test.lot, test.local, test.angle
+            )
+        };
+        let own = wall.held_by(world, test.local, octant(test.angle))?;
+        let Some(own) = own.filter(|sides| !sides.needed.is_empty()) else {
+            return Ok(());
+        };
+        let same = |a: [[i32; 2]; 2], b: [[i32; 2]; 2]| a == b || a == [b[1], b[0]];
+        for state in reader.world.iter() {
+            let id = state.guid;
+            if ignore(id) || state.location.map_or(true, |at| at.level != level) {
+                continue;
+            }
+            if manager_of_object(reader, id) != Some(test.lot) {
+                continue;
+            }
+            let Ok(Some(catalog)) = world.catalog(id) else {
+                continue;
+            };
+            if catalog.wall_placement == 0 {
+                continue;
+            }
+            let Some(at) = Placement::read(reader, id) else {
+                continue;
+            };
+            let areas = pair::state(reader, id).map_err(|_| Unsupported)?;
+            let Some(other) = WallObject::read(reader, areas.as_deref(), id)? else {
+                continue;
+            };
+            let Some(sides) = other.held_by(world, at.xz, at.octant())? else {
+                continue;
+            };
+            let shares = |edge| own.needed.iter().any(|side| same(side.edge, edge));
+            if !sides.needed.iter().any(|side| shares(side.edge)) {
+                continue;
+            }
+            // The original looks for others on the tiles under each area.
+            let outlines: Vec<_> = areas
+                .iter()
+                .flat_map(|areas| areas.placement_outlines(0, 4))
+                .map(|(points, ..)| world.hypothetical_outline(id, points, at.xz, at.yaw, 0))
+                .collect::<Result<_, _>>()?;
+            let place = self.world_box(lot, test, level)?;
+            for area in &self.areas {
+                if area.offset != 0 || area.intersection & NO_OBJECTS != 0 {
+                    continue;
+                }
+                let own = world.hypothetical_outline(
+                    self.owner,
+                    &area.points,
+                    test.local,
+                    test.angle,
+                    0,
+                )?;
+                let listed = on_tiles(&own, &outlines);
+                if listed == Some(false) {
+                    continue;
+                }
+                match other_object(world, reader, id, self, area, test, (level, place), false)? {
+                    Other::Overlap { sides: true } if listed.is_some() => {
+                        verdict.fail(Some((0x11, 0)), "whole_shared_wall", || about(id));
+                        return Ok(());
+                    }
+                    Other::Overlap { sides: true } | Other::Unknown(_) => {
+                        verdict.unknown("whole_shared_wall", || about(id))
+                    }
+                    Other::Skip | Other::Overlap { .. } => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The height of the found place over the floor of its level, when the
+    /// object goes there from a search.
+    pub(super) fn lift(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        lot: &LotView,
+        test: &PlacementTest<'_>,
+        level: i32,
+    ) -> Result<f32, Unsupported> {
+        const CEILING: f64 = 0.15 + 2.85;
+        let product = &self.product;
+        let [x, z] = test.local;
+        let about = || {
+            format!(
+                "object={:016X} lot={:016X} level={level} local={:?} angle={}",
+                self.owner, test.lot, test.local, test.angle
+            )
+        };
+        let height = |[x, z]: [f32; 2], level| {
+            let floor = lot.floor(LotPoint { x, y: 0., z }, level);
+            answered("place_height", floor, about)
+        };
+        let turn = octant(test.angle);
+        let mut lift = 0.;
+        if product.cuts {
+            let sides = self.wall.as_ref();
+            let sides = sides.map(|wall| wall.held_by(world, test.local, turn));
+            let sides = answered("place_height", sides.transpose(), about)?;
+            let first = sides
+                .flatten()
+                .and_then(|sides| sides.needed.first().copied());
+            if let Some(first) = first {
+                let start = first.edge[0].map(|v| v as f32);
+                lift = (height(start, level)? - height([x, z], level)?) as f32;
+            }
+        } else if product.hangs() {
+            if turn & 1 == 0 {
+                let behind = placed(
+                    [x, z],
+                    turn as f32 * std::f32::consts::FRAC_PI_4,
+                    [0., -0.5],
+                );
+                lift = (height(behind, level)? - height([x, z], level)?) as f32;
+            }
+            if self.hung {
+                let own = world.reader().and_then(|r| r.components.get(&self.owner));
+                lift += own.map_or(0., |own| own.elevation);
+            }
+        } else if product.under_ceiling() {
+            // In a basement every storey has the same height.
+            if level >= 0 {
+                if level == 0 && has_shell(world, test.lot)? {
+                    return refuse("place_height", || format!("{} shell", about()));
+                }
+                let over = height([x, z], level + 1)? - height([x, z], level)?;
+                lift = (over - CEILING) as f32;
+            }
+        } else if product.chimney() && level == 0 {
+            // A part of a chimney can stand under the next one.
+            return refuse("place_height", || format!("{} chimney", about()));
+        }
+        if self.product.stands(self.hung) {
+            let platform = lot.deck.fountain(test.local, level);
+            if answered("place_height", platform, about)? {
+                lift += 0.1875;
+            }
+        }
+        if self.plant {
+            let plants = world
+                .reader()
+                .and_then(|reader| reader.tree_bounds.get(&self.owner));
+            let depth = plants.and_then(|plants| plants.depth()).ok_or(Unsupported);
+            lift -= answered("place_height", depth, || format!("{} plant", about()))?;
+        }
+        Ok(lift)
+    }
+
+    /// The model box at the tested place, in the world.
+    fn world_box(
+        &self,
+        lot: &LotView,
+        test: &PlacementTest<'_>,
+        level: i32,
+    ) -> Result<Option<Bounds>, Unsupported> {
+        let matrix = lot.pose_matrix(test.local, test.angle, level)?;
+        Ok(self
+            .corners
+            .map(|corners| box_in(matrix, test.height, corners)))
+    }
+
+    /// Whether the floor is whole under a rectangle: no hole in the floor
+    /// mask and no cut of another object in any sector.
+    fn whole_floor(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        lot: &LotView,
+        id: u64,
+        corners: &[[f32; 2]; 4],
+        level: i32,
+        about: &impl Fn() -> String,
+    ) -> Result<bool, Unsupported> {
+        let read = |corners: &[[f32; 2]]| {
+            let sectors = sectors(lot, level, corners).ok_or(Unsupported);
+            answered("whole_floor", sectors, about)
+        };
+        let own = read(corners)?;
+        let mut whole = true;
+        for &(tile, side) in &own {
+            whole &= answered("whole_floor", lot.uncut(tile, level, side), about)?;
+        }
+        let mut cache = self.cuts.borrow_mut();
+        if cache.as_ref().map(|(lot, _)| *lot) != Some(id) {
+            let found = world
+                .reader()
+                .ok_or(Unsupported)
+                .and_then(|reader| cuts(reader, world, id, self.owner));
+            *cache = Some((id, answered("whole_floor", found, about)?));
+        }
+        for other in cache.iter().flat_map(|(_, cuts)| cuts) {
+            whole &= other.level != level || !read(&other.corners)?.iter().any(|s| own.contains(s));
+        }
+        Ok(whole)
+    }
+
+    /// Whether the room counts as outside for an object that may stand there.
+    fn exterior(
+        &self,
+        package: &Package,
+        lot: u64,
+        room: i16,
+        about: impl FnOnce() -> String,
+    ) -> Result<bool, Unsupported> {
+        let mut cache = self.exterior.borrow_mut();
+        if cache.as_ref().map(|(id, _)| *id) != Some(lot) {
+            let key = lot::rooms::classification_key(lot);
+            let rooms = resource(package, key)
+                .and_then(|bytes| bytes.ok_or(Unsupported))
+                .and_then(|bytes| ExteriorRooms::parse(&bytes).map_err(|_| Unsupported));
+            *cache = Some((lot, answered("area_exterior", rooms, about)?));
+        }
+        Ok(cache
+            .as_ref()
+            .is_some_and(|(_, rooms)| rooms.contains(room)))
     }
 
     /// No wall or fence may stand on the tile edges along the free sides of
@@ -618,7 +1172,8 @@ impl OwnAreas {
         level: i32,
     ) -> Result<(), Unsupported> {
         const EIGHTH: f32 = std::f32::consts::FRAC_PI_4;
-        if self.free_sides == 0 {
+        // An object that goes on a wall has had its free sides tested there.
+        if self.free_sides == 0 || self.wall.is_some() || self.product.either() {
             return Ok(());
         }
         let Some(corners) = self.side_box else {
@@ -666,7 +1221,6 @@ impl OwnAreas {
     fn floor(
         &self,
         verdict: &mut Verdict,
-        reader: Option<&Reader>,
         world: &SavedSearchWorld<'_>,
         lot: &LotView,
         test: &PlacementTest<'_>,
@@ -681,26 +1235,8 @@ impl OwnAreas {
                 self.owner, test.lot, test.local, test.angle
             )
         };
-        let read = |corners: &[[f32; 2]]| {
-            let sectors = sectors(lot, level, corners).ok_or(Unsupported);
-            answered("whole_floor", sectors, about)
-        };
-        let own = read(&cut.corners().map(|v| placed(test.local, test.angle, v)))?;
-        let mut whole = true;
-        for &(tile, side) in &own {
-            whole &= answered("whole_floor", lot.uncut(tile, level, side), about)?;
-        }
-        let mut cache = self.cuts.borrow_mut();
-        if cache.as_ref().map(|(lot, _)| *lot) != Some(test.lot) {
-            let found = reader
-                .ok_or(Unsupported)
-                .and_then(|reader| cuts(reader, world, test.lot, self.owner));
-            *cache = Some((test.lot, answered("whole_floor", found, about)?));
-        }
-        for other in cache.iter().flat_map(|(_, cuts)| cuts) {
-            whole &= other.level != level || !read(&other.corners)?.iter().any(|s| own.contains(s));
-        }
-        if !whole {
+        let corners = cut.corners().map(|v| placed(test.local, test.angle, v));
+        if !self.whole_floor(world, lot, test.lot, &corners, level, &about)? {
             verdict.fail(Some((0x11, 0)), "whole_floor", about);
         }
         Ok(())
@@ -732,10 +1268,25 @@ impl OwnAreas {
         }
         let reader = reader.ok_or(Unsupported);
         let mut cleared = None;
+        let ground = self.ground(area);
+        let on_post = ground & FENCE_POINT != 0
+            && near_corner(test.local)
+            && answered(
+                "area_surface",
+                post_at(world.package(), test.lot, at, test.local.map(f32::round))
+                    .and_then(|post| post.map_or(Ok(false), is_fence)),
+                || detail("fence"),
+            )?;
         for (&(tile, side), sector) in check.sectors.iter().zip(&facts) {
             let water = self.water && (sector.in_pool || sector.pond || sector.sea);
-            if !water && !surface_passes(area.surface, at, test.has(IN_SEA), sector) {
-                let code = surface_code(area.surface).map(|code| (code, 0));
+            if !(water || on_post || surface_passes(ground, at, test.has(IN_SEA), sector)) {
+                if ground & ROOF != 0 && self.on_roof {
+                    verdict.unknown("area_surface", || {
+                        detail(&format!("tile={tile:?} sector={side} roof"))
+                    });
+                    break;
+                }
+                let code = surface_code(ground).map(|code| (code, 0));
                 verdict.fail(code, "area_surface", || {
                     detail(&format!("tile={tile:?} sector={side} {sector:?}"))
                 });
@@ -776,7 +1327,13 @@ impl OwnAreas {
             let room = answered("area_sector_room", room, || {
                 detail(&format!("tile={tile:?} sector={side}"))
             })?;
-            if !room_passes(area.attributes, room) {
+            let outside = !room_passes(area.attributes, room)
+                && area.attributes & OUTSIDE != 0
+                && self.product.outdoor()
+                && self.exterior(world.package(), test.lot, room, || {
+                    detail(&format!("room={room}"))
+                })?;
+            if !outside && !room_passes(area.attributes, room) {
                 verdict.fail(None, "area_room", || {
                     detail(&format!("tile={tile:?} sector={side} room={room}"))
                 });
@@ -795,7 +1352,12 @@ impl OwnAreas {
                 });
             }
         }
-        if !(self.flat_exempt || self.uneven || self.on_fence()) && area.attributes & UNEVEN == 0 {
+        // Above the ground the floor under a door is not looked at.
+        let level = at.wrapping_sub(area.offset);
+        let raised = level > 0 && self.product.passage();
+        if !(self.flat_exempt || self.uneven || raised || self.on_fence())
+            && area.attributes & UNEVEN == 0
+        {
             for &(tile, side) in &check.sectors {
                 let flat = answered("area_flat", lot.flat_sector(tile, at, side), || {
                     detail(&format!("tile={tile:?} sector={side}"))
@@ -809,10 +1371,20 @@ impl OwnAreas {
             }
         }
         // Platform sectors must match the platform under the centre.
-        let level = at.wrapping_sub(area.offset);
-        let platform = test.on_one_platform(lot, level, &check.sectors);
-        if !answered("area_platform", platform, || detail(""))? {
-            verdict.fail(None, "area_platform", || detail(""));
+        // A lamp on the post of a fence is not on the floor.
+        let product = &self.product;
+        let on_post = self.on_fence()
+            && answered(
+                "area_platform",
+                post_at(world.package(), test.lot, level, test.local),
+                || detail("fence"),
+            )?
+            .is_some();
+        if (product.stands(self.hung) || product.passage()) && !product.chimney() && !on_post {
+            let platform = test.on_one_platform(lot, level, &check.sectors);
+            if !answered("area_platform", platform, || detail(""))? {
+                verdict.fail(None, "area_platform", || detail(""));
+            }
         }
         Ok(())
     }
@@ -842,7 +1414,7 @@ impl OwnAreas {
         let shape = check.shape.as_slice();
         let detail = |what: &str| check.detail(self.owner, what);
         let hit = area.intersection;
-        let exempt = area.wall_exemptions();
+        let exempt = area.wall_exemptions(&self.product);
         match world.area_wall(test.lot, shape, at, exempt) {
             Ok(Crossing::Clear) => {}
             Ok(Crossing::Blocked(edge, code)) => {
@@ -899,12 +1471,17 @@ impl OwnAreas {
                 Some(true) => {
                     let flights = self.stair_flights(world.package(), test.lot);
                     let flights = answered("area_stairs_resource", flights, || detail(""))?;
-                    match self.corners {
+                    let corners = if self.plant {
+                        self.plant_box()
+                    } else {
+                        self.corners
+                    };
+                    match corners {
                         // Without flights there is nothing to meet.
                         _ if flights.is_empty() => {}
                         // On a roof the original takes an empty box as all of
                         // space, which is not followed here.
-                        Some([low, high]) if !(self.on_roof && low[0] > high[0]) => {
+                        Some([low, high]) if !(self.raised() && low[0] > high[0]) => {
                             self.flights(verdict, check, &flights, [low, high])?
                         }
                         _ => verdict.unknown("area_stairs", || detail("model bounds")),
@@ -927,7 +1504,7 @@ impl OwnAreas {
                 }
             }
         }
-        if area.surface & (POOL | ANYWHERE) == 0 {
+        if area.surface & (POOL | ANYWHERE) == 0 && !self.product.under_ceiling() {
             for &(tile, _) in &check.sectors {
                 let below = at.wrapping_sub(1);
                 let kind = answered("area_deck", lot.foundation_kind(tile, below), || {
@@ -970,7 +1547,9 @@ impl OwnAreas {
         let level = check.at.wrapping_sub(check.area.offset);
         let area = bounds(&check.shape).ok_or(Unsupported);
         let area = answered("area_stairs_outline", area, || check.detail(self.owner, ""))?;
-        let flat = !self.on_roof && heights[1] - heights[0] < 0.1 && !keeps(plan, area);
+        let raised = self.raised();
+        let low = heights[1] - heights[0] < 0.1;
+        let flat = !raised && !self.plant && low && !keeps(plan, area);
         let subject = turned(plan, test.local, test.angle);
         // The original takes the bounds of the turned box, so a box upside
         // down in height is tested the right way up.
@@ -993,13 +1572,7 @@ impl OwnAreas {
                 let [bottom, top] = flight.levels;
                 let upper = answered("area_stairs_floor", floor(flight.ends[0], top), about)?;
                 let lower = answered("area_stairs_floor", floor(flight.ends[1], bottom), about)?;
-                hit = flight.meets(
-                    subject,
-                    heights.map(|y| base + y),
-                    upper,
-                    lower[1],
-                    self.on_roof,
-                );
+                hit = flight.meets(subject, heights.map(|y| base + y), upper, lower[1], raised);
             }
             if hit {
                 verdict.fail(Some((0xe8, 0)), "area_stairs", about);
@@ -1010,10 +1583,19 @@ impl OwnAreas {
 
     /// The empty box of a model without geometry adds nothing to the areas.
     fn boxless(&self) -> bool {
-        !self.on_roof
+        !self.raised()
             && self
                 .corners
                 .is_some_and(|[low, high]| (0..3).all(|i| low[i] > high[i]))
+    }
+
+    /// The box of a plant against stairs: as wide as its areas.
+    fn plant_box(&self) -> Option<Bounds> {
+        let [mut low, mut high] = self.corners?;
+        let areas = self.areas.iter().flat_map(|area| area.points.iter());
+        let points: Vec<_> = areas.copied().collect();
+        [low[0], low[2], high[0], high[2]] = bounds(&points)?;
+        Some([low, high])
     }
 
     fn stair_flights(&self, package: &Package, lot: u64) -> Result<Rc<[Flight]>, Unsupported> {
@@ -1054,7 +1636,10 @@ impl OwnAreas {
             verdict.unknown("area_clearance", || detail("model bounds"));
             return Ok(());
         };
-        let [low, high] = [bottom, top].map(|y| check.test.height + y);
+        let [low, mut high] = [bottom, top].map(|y| check.test.height + y);
+        if self.product.categories & STOREY_HIGH != 0 {
+            high = 3.;
+        }
         // A model lower than 0.2 m passes under any roof. Rounding of the
         // floor sum is kept off the boundary.
         let below_roofs = high - low >= 0.2 - 1e-4;
@@ -1130,23 +1715,16 @@ impl OwnAreas {
         answered("area_object_floor", floor, || detail(""))?;
         let matrix = lot.pose_matrix(test.local, test.angle, level);
         let matrix = answered("area_object_pose", matrix, || detail(""))?;
-        let place = self.corners.map(|[low, high]| {
-            let [x, y, z, at] = matrix.map(|[x, y, z, _]| [x, y, z]);
-            // The original takes the bounds of the eight turned corners, so
-            // the sides of a turned over box do not matter.
-            let sorted = [
-                std::array::from_fn(|i| low[i].min(high[i])),
-                std::array::from_fn(|i| low[i].max(high[i])),
-            ];
-            world_box([x, y, z], [at[0], at[1] + test.height, at[2]], sorted)
-        });
+        let place = self
+            .corners
+            .map(|corners| box_in(matrix, test.height, corners));
         let ask = |id| -> Result<Option<bool>, Unsupported> {
             Ok(allowance::answer(self.owner, id, matrix))
         };
         let skip = Skip {
             but_rugs: self.floor_cut.is_some() && level == at,
             subject: Some(Stance {
-                flag_words: self.flag_words,
+                flag_words: self.flag_words(),
                 at: test.local,
                 angle: test.angle,
             }),
@@ -1157,8 +1735,16 @@ impl OwnAreas {
             Ok(hits) => {
                 for id in hits {
                     let helper = test.has(PLATFORM_WALLS);
-                    let other =
-                        other_object(world, reader, id, self, check.area, (at, place), helper);
+                    let other = other_object(
+                        world,
+                        reader,
+                        id,
+                        self,
+                        check.area,
+                        &test,
+                        (at, place),
+                        helper,
+                    );
                     let other = answered("area_object_state", other, || {
                         detail(&format!("other={id:016X}"))
                     })?;
@@ -1167,24 +1753,26 @@ impl OwnAreas {
                         Other::Unknown(why) => verdict
                             .unknown("area_object", || detail(&format!("other={id:016X} {why}"))),
                         // A decided answer needs no exception.
-                        Other::Overlap if verdict.fail.is_some() => {}
-                        Other::Overlap if self.scripted && scripted(reader, id) => match ask(id)? {
-                            Some(true) => {}
-                            Some(false) => verdict.fail(None, "area_object", || {
-                                detail(&format!("other={id:016X} script"))
-                            }),
-                            None => verdict.unknown("area_object", || {
-                                detail(&format!("other={id:016X} script"))
-                            }),
-                        },
-                        Other::Overlap => verdict
+                        Other::Overlap { .. } if verdict.fail.is_some() => {}
+                        Other::Overlap { .. } if self.scripted && scripted(reader, id) => {
+                            match ask(id)? {
+                                Some(true) => {}
+                                Some(false) => verdict.fail(None, "area_object", || {
+                                    detail(&format!("other={id:016X} script"))
+                                }),
+                                None => verdict.unknown("area_object", || {
+                                    detail(&format!("other={id:016X} script"))
+                                }),
+                            }
+                        }
+                        Other::Overlap { .. } => verdict
                             .fail(None, "area_object", || detail(&format!("other={id:016X}"))),
                     }
                 }
             }
             Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
         }
-        if self.on_roof {
+        if self.raised() {
             return Ok(());
         }
         // Sims come from the tiles under the area and from the world index
@@ -1367,7 +1955,10 @@ fn sim_disc(shape: &[[f32; 2]], [width, depth]: [f32; 2]) -> Option<[f32; 3]> {
 enum Other {
     Skip,
     Unknown(&'static str),
-    Overlap,
+    /// They also meet when they need one side of a wall.
+    Overlap {
+        sides: bool,
+    },
 }
 
 /// Whether an OBJD is the one named `PlatformHelper`, the object that stands
@@ -1378,14 +1969,15 @@ fn is_platform_helper(key: Tgi) -> bool {
     key.group == 0 && key.instance != 0 && key.instance == instance
 }
 
-/// The per-object filters of the original for a subject without object flags
-/// other than 17, build categories or wall placement.
+/// The per-object filters of the original.
+#[allow(clippy::too_many_arguments)]
 fn other_object(
     world: &SavedSearchWorld<'_>,
     reader: &Reader,
     id: u64,
     subject: &OwnAreas,
     area: &OwnArea,
+    test: &PlacementTest<'_>,
     (level, place): (i32, Option<Bounds>),
     skip_helper: bool,
 ) -> Result<Other, Unsupported> {
@@ -1407,15 +1999,12 @@ fn other_object(
     let Ok(Some(catalog)) = world.catalog(id) else {
         return Ok(Other::Unknown("catalog"));
     };
-    let categories = CatalogPlacement {
-        object_flags: catalog.object_flags,
-        build_categories: catalog.build_categories,
-        ..Default::default()
-    }
-    .categories();
-    let counter = catalog.object_flags & 0x10_0000 != 0 || categories & 0x4000_010a != 0;
+    let product = Product::words(&catalog);
+    let categories = product.categories;
+    let counter = product.passage();
     let hit = area.intersection;
-    if hit & NO_LIKES != 0 && subject.flag_words == [catalog.object_flags, catalog.secondary_flags]
+    if hit & NO_LIKES != 0
+        && subject.flag_words() == [catalog.object_flags, catalog.secondary_flags]
     {
         // Objects that stack on their like also have to stand in one pose.
         return Ok(if categories & 0x6_0000 != 0 {
@@ -1435,16 +2024,28 @@ fn other_object(
             None => return Ok(Other::Unknown("slot")),
         }
     }
-    if !counter && categories & 0x1_0000 == 0 {
-        // A wall-mounted object that is not lifted never meets a floor jig.
-        if categories & 8 == 0 && catalog.wall_placement & 0xc000 == 0xc000 {
-            return Ok(if catalog.object_flags & 0x100_0000 != 0 {
-                Other::Unknown("lifted")
-            } else {
-                Other::Skip
-            });
-        }
-    }
+    // An object that can stand on the floor does so when it is not lifted.
+    let either = product.object & 0x100_0000 != 0;
+    let elevation = reader.components.get(&id).map(|own| own.elevation);
+    let off_wall = either && elevation.is_some_and(|height| height != 0.);
+    let own = Placed {
+        product: subject.product,
+        off_wall: subject.product.either(),
+        octant: Some(octant(test.angle)),
+    };
+    let other = Placed {
+        product,
+        off_wall,
+        octant: Placement::read(reader, id).map(Placement::octant),
+    };
+    let (boxes, mounted, sides) = match meeting(&own, &other, subject.stood) {
+        Meeting::Never => return Ok(Other::Skip),
+        Meeting::Counts {
+            boxes,
+            heights,
+            sides,
+        } => (boxes, heights, sides),
+    };
     match model_box(reader, state) {
         Some(false) => return Ok(Other::Skip),
         None => return Ok(Other::Unknown("model bounds")),
@@ -1453,14 +2054,14 @@ fn other_object(
     // A pair of which one object stands on a roof or has object flag 10 may
     // be apart in height, as may any pair with such a wall object. An empty
     // model box never is.
-    let raised = catalog.object_flags & 0x400 != 0 || on_roof(state.location);
-    let raised = raised != subject.on_roof;
-    let mounted = catalog.wall_placement & 0x403f != 0;
-    if !subject.boxless() && (raised || mounted) {
-        // A lifted wall object is exempt, but its lift is not read.
-        if !raised && catalog.object_flags & 0x100_0000 != 0 {
-            return Ok(Other::Unknown("lifted"));
-        }
+    let raised = product.under_ceiling() || on_roof(state.location);
+    let raised = raised != subject.raised();
+    let flue = |own: &Product, other: &Product| own.hearth() && other.chimney();
+    if flue(&subject.product, &product) || flue(&product, &subject.product) {
+        // The original takes some of these pairs for parts of one chimney.
+        return Ok(Other::Unknown("chimney"));
+    }
+    if !subject.boxless() && boxes && (raised || mounted) {
         let Some(location) = state.location else {
             return Ok(Other::Unknown("vertical"));
         };
@@ -1474,14 +2075,14 @@ fn other_object(
                 return Ok(Other::Unknown("vertical"));
             };
             // Object flag 20 takes a garage door out of this rule.
-            let door = catalog.object_flags & 0x10_0000 == 0
-                && catalog.build_categories & 0x4000_010a != 0;
+            let door =
+                product.object & 0x10_0000 == 0 && catalog.build_categories & 0x4000_010a != 0;
             if apart(subject, other, raised, door) {
                 return Ok(Other::Skip);
             }
         }
     }
-    Ok(Other::Overlap)
+    Ok(Other::Overlap { sides })
 }
 
 /// The world box around an object's model box in its pose.
@@ -1496,6 +2097,18 @@ pub(in crate::saved_native_reader) fn placed_box(
     let pose = reader.world.transform_pose(object.guid)?;
     let axes = [pose.x_axis(), pose.up, pose.z_axis()];
     Some(world_box(axes, pose.position, corners))
+}
+
+/// The world box of a model box at a tested place. The original takes the
+/// bounds of the eight turned corners, so the sides of a turned over box do
+/// not matter.
+fn box_in(matrix: [[f32; 4]; 4], height: f32, [low, high]: Bounds) -> Bounds {
+    let [x, y, z, at] = matrix.map(|[x, y, z, _]| [x, y, z]);
+    let sorted = [
+        std::array::from_fn(|i| low[i].min(high[i])),
+        std::array::from_fn(|i| low[i].max(high[i])),
+    ];
+    world_box([x, y, z], [at[0], at[1] + height, at[2]], sorted)
 }
 
 /// The world box around a box given in the frame of these axes.
@@ -1925,12 +2538,14 @@ mod tests {
         }
         // Fireplaces take any ground with 0x23, fountain jets with 0x3f.
         for mask in [0x20, 0x23, 0x3f] {
-            assert!(known_surface(mask));
+            assert!(known_surface(mask, false));
             assert!(surface_passes(mask, 1, false, &pond));
         }
-        for mask in [0x1f, 0x13, 0x80, 0x100, 0x10003] {
-            assert!(!known_surface(mask));
+        for mask in [0x100, 0x10003] {
+            assert!(!known_surface(mask, false));
         }
+        // The bit for a roof is read of an object on one only.
+        assert!(known_surface(0x80, false) && !known_surface(0x80, true));
     }
 
     #[test]
@@ -2067,6 +2682,30 @@ mod tests {
             sim_disc(&[[33., 1.], [35., 1.], [35., 2.], [33., 2.]], [32., 40.]),
             Some([32., 1.5, 0.5])
         );
+    }
+
+    #[test]
+    fn an_object_is_listed_on_the_tiles_that_it_enters() {
+        let square = |[x, z]: [f32; 2], half: f32| {
+            let [left, right] = [x - half, x + half];
+            vec![
+                [left, z - half],
+                [left, z + half],
+                [right, z + half],
+                [right, z - half],
+            ]
+        };
+        let own = square([1.5, 1.5], 0.3);
+        for (other, answer) in [
+            ([1.1, 1.1], Some(true)),
+            // On the next tile, but over the edge of this one.
+            ([2.1, 1.5], Some(true)),
+            ([2.5, 1.5], Some(false)),
+            // Up to the edge.
+            ([2.2, 1.5], None),
+        ] {
+            assert_eq!(on_tiles(&own, &[square(other, 0.2)]), answer, "{other:?}");
+        }
     }
 
     #[test]

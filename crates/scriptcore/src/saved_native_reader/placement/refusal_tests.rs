@@ -5,7 +5,9 @@
 use super::options::{installed, with_p01};
 use super::*;
 use crate::saved_native_reader::{
-    placement::{REFUSED, REFUSED_DETAIL}, route_candidates::sweep, sight, update_appearance,
+    placement::{REFUSED, REFUSED_DETAIL},
+    route_candidates::sweep,
+    sight, update_appearance,
 };
 use std::collections::BTreeMap;
 
@@ -237,6 +239,7 @@ fn every_product_of_a_save_is_told_a_place() {
                 (query.object, query.start, query.flags) = (object, position, flags);
                 (query.lot.facings, query.radius) = (0xff, 5.);
                 REFUSED.with(|refused| refused.borrow_mut().take());
+                mounted::draw_again();
                 searches += 1;
                 let answer = match mounted::find(query, Some(package), |_, _| Ok(true)) {
                     Ok(None) => "none".to_owned(),
@@ -256,6 +259,108 @@ fn every_product_of_a_save_is_told_a_place() {
         }
         println!("PLACES searches={searches} refused={refusals:#?}");
         assert!(searches > 0);
+    });
+}
+
+/// The original let every object of its save stand where it stands, except for
+/// what a cheat or a later edit of the lot left there.
+#[test]
+#[ignore = "requires a save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_objects_of_a_save_stand_in_places_that_they_could_be_given() {
+    use crate::saved_native_reader::{
+        lot_queries, manager_of_object,
+        placement::{PlacementSubject, PlacementTest, Rejected},
+        rooms::changes::Placement,
+    };
+    with_p01(|package| {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let mut counts = BTreeMap::<String, [usize; 3]>::new();
+        let mut why = BTreeMap::<String, usize>::new();
+        for object in reader.world.iter().filter(|object| !object.spatial.sim) {
+            let id = object.guid;
+            let held = object.transform.map_or(true, |at| at.parent.is_some());
+            let key = object.catalog.filter(|key| key.type_id == types::OBJD);
+            let (Some(key), Some(at)) = (key, Placement::read(reader, id)) else {
+                continue;
+            };
+            let Some(lot) = manager_of_object(reader, id).filter(|_| !held) else {
+                continue;
+            };
+            let data = crate::object_factory::saved_or_catalog(key).ok().flatten();
+            let Some(product) = data.and_then(|data| oh_formats::objd::parse(&data).ok()) else {
+                continue;
+            };
+            let mut rejected = Rejected::default();
+            REFUSED.with(|refused| refused.borrow_mut().take());
+            let pose = reader.world.transform_pose(id);
+            let point = |[x, z]: [f32; 2]| crate::route_search::world_lot::LotPoint { x, y: 0., z };
+            let mut heights = Vec::new();
+            let answer = rejected.during(|| {
+                lot_queries::with_world(reader, Some(package), |world| {
+                    let subject = PlacementSubject::new(reader, id, at.level)?;
+                    let test = PlacementTest {
+                        lot,
+                        local: at.xz,
+                        angle: at.yaw,
+                        options: 0,
+                        height: 0.,
+                        ignored: &[],
+                    };
+                    if let (Some(view), Some(pose)) = (world.lot(lot), &pose) {
+                        let ground = view.floor(point(at.xz), at.level).map(|y| y as f32);
+                        let given = subject
+                            .lift(world, view, &test)
+                            .and_then(|lift| Ok(ground? + view.origin[1] + lift));
+                        heights.push(given.map(|given| given - pose.position[1]).ok());
+                    }
+                    subject.refusal(world, test)
+                })
+            });
+            let kind = format!(
+                "wall={:#x} cuts={} build={:#x} flags={:#x} tree={}",
+                product.wall_placement,
+                product.wall_cutouts.len(),
+                product.build_categories,
+                product.object_flags & 0x3f00_0400,
+                object.spatial.tree
+            );
+            for off in heights {
+                if off.map_or(true, |off| off.abs() > 0.02) {
+                    println!(
+                        "HEIGHT\t{off:?}\t{}\t{id:016X}\t{kind}",
+                        product.instance_name
+                    );
+                }
+            }
+            let count = counts.entry(kind.clone()).or_default();
+            let stage = match answer {
+                Ok(None) => {
+                    count[0] += 1;
+                    continue;
+                }
+                Ok(Some(refusal)) => {
+                    count[1] += 1;
+                    let stage = rejected.counts.keys().next().copied();
+                    stage.map_or_else(|| format!("{refusal:?}"), str::to_owned)
+                }
+                Err(_) => {
+                    count[2] += 1;
+                    let rule = REFUSED.with(|refused| refused.borrow_mut().take());
+                    let detail = REFUSED_DETAIL.with(|why| why.borrow().clone());
+                    println!("OPEN\t{}\t{detail}", product.instance_name);
+                    format!("? {}", rule.unwrap_or_default())
+                }
+            };
+            println!(
+                "STANDS\t{stage}\t{}\t{id:016X}\t{kind}\t{:?}\t{:?}",
+                product.instance_name,
+                at.xz,
+                at.octant()
+            );
+            *why.entry(stage).or_default() += 1;
+        }
+        println!("stand [fit, refused, unknown] {counts:#?} {why:#?}");
     });
 }
 

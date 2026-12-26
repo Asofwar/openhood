@@ -18,6 +18,8 @@ pub(super) mod lot_mounted;
 pub(super) mod mounted;
 mod platform;
 #[cfg(native_stubs)]
+mod product;
+#[cfg(native_stubs)]
 mod subject;
 #[cfg(native_stubs)]
 pub(super) mod wall_fit;

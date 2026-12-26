@@ -1,7 +1,8 @@
-//! What the hand asks of the walls around an object, and where it puts one
+//! What the walls around an object must be for it, and where it puts one
 //! that goes on a wall. See docs/scriptcore/WorldPlacement.md.
 
 use super::{
+    product::Product,
     wall_kinds::{Fit, Standing},
     wall_sides::{around, opened, WallSides},
 };
@@ -15,7 +16,9 @@ use crate::{
     },
     saved_native_reader::Reader,
 };
+use oh_dbpf::Tgi;
 use oh_formats::{
+    catalog_wall,
     objd::{self, DirectedWallCutout},
     types,
 };
@@ -48,11 +51,47 @@ pub(in crate::saved_native_reader) struct WallObject {
     shifts: bool,
 }
 
+/// What the walls say to a tested pose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Walls {
+    Fit,
+    /// The text says why.
+    Refuse(&'static str),
+    /// Nothing refuses, but this rule or product is not known.
+    Unknown(&'static str),
+}
+
+/// The steps from a corner of the tile grid to the eight around it.
+const AROUND: [[i32; 2]; 8] = [
+    [-1, -1],
+    [-1, 0],
+    [-1, 1],
+    [0, -1],
+    [0, 1],
+    [1, -1],
+    [1, 0],
+    [1, 1],
+];
+
 impl WallObject {
     /// `None` for an object that no wall concerns.
     pub(in crate::saved_native_reader) fn read(
         reader: &Reader,
         areas: Option<&FootprintState>,
+        id: u64,
+    ) -> Result<Option<Self>, Unsupported> {
+        let points: Vec<[f32; 2]> = areas
+            .into_iter()
+            .flat_map(|areas| areas.placement_outlines(0, 5))
+            .flat_map(|(points, ..)| points.iter().copied())
+            .collect();
+        Self::within(reader, bounds(&points), id)
+    }
+
+    /// The same for known `bounds` of the areas on its own level.
+    pub(super) fn within(
+        reader: &Reader,
+        bounds: Option<[f32; 4]>,
         id: u64,
     ) -> Result<Option<Self>, Unsupported> {
         let object = reader.world.handle_for_guid(id);
@@ -78,11 +117,6 @@ impl WallObject {
         if word & (AT_WALL | 0xfc0) == 0 && product.wall_cutouts.is_empty() {
             return Ok(None);
         }
-        let points: Vec<[f32; 2]> = areas
-            .into_iter()
-            .flat_map(|areas| areas.placement_outlines(0, 5))
-            .flat_map(|(points, ..)| points.iter().copied())
-            .collect();
         let whole_tiles = product.object_flags & 1 << 9 != 0;
         let wide = match product.wall_cutouts.len() {
             0 => word & 0x1_0000 != 0 && reader.route_model_width(id)?.ceil() == 2.,
@@ -92,7 +126,7 @@ impl WallObject {
             id,
             word,
             width: product.passage_width,
-            bounds: bounds(&points),
+            bounds,
             either: word & 1 << 14 != 0 && product.object_flags & 1 << 24 != 0,
             twin: product.diagonal_product.is_some(),
             wide,
@@ -186,6 +220,98 @@ impl WallObject {
         Ok(None)
     }
 
+    /// The edges that hold the object at a pose. None without areas on its
+    /// own level: the original asks no wall for such an object.
+    pub(super) fn held_by(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        at: [f32; 2],
+        octant: i32,
+    ) -> Result<Option<WallSides>, Unsupported> {
+        if self.cuts.is_empty() && self.bounds.is_none() {
+            return Ok(Some(WallSides::default()));
+        }
+        let turn = octant as f32 * EIGHTH;
+        let pivot = world.hypothetical_outline(self.id, &[[0.; 2]], at, turn, 0)?[0];
+        Ok(self.sides(at, octant, pivot))
+    }
+
+    /// The whole answer of the walls to a tested pose. A known refusal comes
+    /// before a rule that is not known.
+    pub(super) fn tested(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        lot: u64,
+        level: i32,
+        at: [f32; 2],
+        angle: f32,
+        product: &Product,
+    ) -> Result<Walls, Unsupported> {
+        let Some(sides) = self.held_by(world, at, octant(angle))? else {
+            return Ok(Walls::Unknown("wall_sides"));
+        };
+        let mut open = None;
+        for side in &sides.needed {
+            let [from, to] = side.edge;
+            if from[0] != to[0] && from[1] != to[1] && product.needs_twin() {
+                return Ok(Walls::Refuse("a diagonal wall takes another product"));
+            }
+            if side.distance > REACH {
+                return Ok(Walls::Refuse("the wall is out of the object's reach"));
+            }
+            let (key, wall) = match world.edge_product(lot, side.edge, level)? {
+                EdgeProduct::Bare => return Ok(Walls::Refuse("no wall holds the object there")),
+                EdgeProduct::Unread => {
+                    open = open.or(Some("wall_product"));
+                    continue;
+                }
+                EdgeProduct::Known(key, data) => (key, Standing::read(key, &data)),
+            };
+            let taken = wall.is_some_and(|wall| self.closed_to_openings(key, wall, level, product));
+            match wall.map_or(Fit::Fails, |wall| wall.fits(self.word)) {
+                Fit::Fails => {
+                    return Ok(Walls::Refuse("the wall there holds no such object"));
+                }
+                _ if taken => return Ok(Walls::Refuse("the wall there takes no opening")),
+                Fit::Holds => {}
+                Fit::IfWholeStorey => open = open.or(Some("wall_of_gable")),
+                Fit::Unknown(name) => open = open.or(Some(name)),
+            }
+        }
+        for &edge in &sides.free {
+            match world.edge_wall(lot, edge, level)? {
+                Crossing::Clear => {}
+                Crossing::Blocked(..) => return Ok(Walls::Refuse("a wall is in the way")),
+                Crossing::Unread(_) => open = open.or(Some("free_side")),
+            }
+        }
+        if product.opening() {
+            for tile in sides.needed.iter().skip(1) {
+                match joint(world, lot, level, tile.edge)? {
+                    Walls::Fit => {}
+                    Walls::Unknown(name) => open = open.or(Some(name)),
+                    refusal => return Ok(refusal),
+                }
+            }
+        }
+        Ok(open.map_or(Walls::Fit, Walls::Unknown))
+    }
+
+    /// Whether this wall takes no openings of the product.
+    fn closed_to_openings(&self, key: Tgi, wall: Standing, level: i32, product: &Product) -> bool {
+        /// Wall kind that no product of several storeys opens.
+        const ONE_STOREY: u32 = 10;
+        if self.cuts.is_empty() {
+            return false;
+        }
+        let kind = |wanted| matches!(wall, Standing::Wall { kind, .. } if kind == wanted);
+        let wall = |instance| key.type_id == catalog_wall::TYPE && key.instance == instance;
+        (wall(catalog_wall::POOL) && !product.window())
+            || wall(catalog_wall::FOUNTAIN)
+            || (level < 0 && wall(catalog_wall::BASEMENT))
+            || (product.levels > 1 && kind(ONE_STOREY))
+    }
+
     fn unknown(&self, rule: &str, level: i32, at: [f32; 2]) {
         unknown(self.id, rule, level, at);
     }
@@ -264,6 +390,39 @@ impl WallObject {
         }
         tries
     }
+}
+
+/// Whether a wall runs into an opening of several tiles where the tile with
+/// this edge starts. A corner with no more than two edges is a plain one.
+fn joint(
+    world: &SavedSearchWorld<'_>,
+    lot: u64,
+    level: i32,
+    [node, end]: [[i32; 2]; 2],
+) -> Result<Walls, Unsupported> {
+    let along = [end[0] - node[0], end[1] - node[1]];
+    let (mut edges, mut found) = (0, Walls::Fit);
+    for step in AROUND {
+        let far = [node[0] + step[0], node[1] + step[1]];
+        let wall = match world.edge_product(lot, [node, far], level)? {
+            EdgeProduct::Bare => continue,
+            EdgeProduct::Known(key, data) => Standing::read(key, &data),
+            EdgeProduct::Unread => None,
+        };
+        edges += 1;
+        if step[0] * along[1] == step[1] * along[0] || matches!(found, Walls::Refuse(_)) {
+            continue;
+        }
+        found = match wall {
+            Some(Standing::Wall { fence: false, .. }) => {
+                Walls::Refuse("a wall runs into the opening")
+            }
+            // A fence does so when it is higher than the model.
+            Some(_) => Walls::Unknown("joint_fence"),
+            None => Walls::Unknown("joint_wall"),
+        };
+    }
+    Ok(if edges > 2 { found } else { Walls::Fit })
 }
 
 /// Added to the half tiles for the four diagonal turns, for an object of one
