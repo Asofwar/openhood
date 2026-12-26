@@ -1720,7 +1720,7 @@ mod tests {
         assert!(frame(29).unwrap().is_empty());
         pump();
         assert_eq!(before, frame(29).unwrap());
-        reader::set_object_hidden(guid, 1);
+        reader::set_object_hidden(guid, 2);
         pump();
         assert_eq!(before, frame(29).unwrap());
         reader::set_object_hidden(guid, 4);

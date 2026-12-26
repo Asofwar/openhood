@@ -665,7 +665,8 @@ impl LotObjects {
         for (index, placement) in self.placements.iter_mut().enumerate() {
             placement.native_id = ids.get(&placement.id).copied();
             if let Some(guid) = placement.native_id {
-                self.authored_indices.insert(guid, index);
+                // The first of a group of plants stands where its object does.
+                self.authored_indices.entry(guid).or_insert(index);
             }
             placement.allow_hiding = hideable.contains(&placement.id);
         }
