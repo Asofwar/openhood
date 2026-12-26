@@ -273,14 +273,19 @@ const DIAGONAL: [[[f32; 2]; 4]; 2] = [
     [[-0.5, 0.], [0., 0.5], [0.5, 0.], [0., -0.5]],
 ];
 
-/// The point on the floor under an object that is moved up or down its wall.
-/// Its storey is the one of this point.
+/// The point that gives an object its storey: the one on the floor under an
+/// object that is moved up or down its wall, and otherwise its own point. A Sim
+/// or a chair can still have the height that it had at an earlier place.
 pub(in crate::saved_native_reader) fn foot(
     reader: &Reader,
     id: u64,
     [x, y, z]: [f32; 3],
 ) -> [f32; 3] {
     let raised = reader.components.get(&id).map_or(0., |c| c.elevation);
+    let hangs = || matches!(WallObject::read(reader, None, id), Ok(Some(own)) if own.hangs());
+    if raised == 0. || !hangs() {
+        return [x, y, z];
+    }
     [x, y - raised, z]
 }
 
