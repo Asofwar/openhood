@@ -844,9 +844,6 @@ fn prepare_open_lot(
         wall_geometry = parts.wall_geometry;
         let (fences, fence_issues) =
             fences.apply(&mut lot, &mut wall_heights, &vfs, &mut object_appearance);
-        if !fence_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
         structure_issues.extend(fence_issues);
         if let Some(ground) = parts.world_ground {
             let ground_color = installed::world_ground::close_color(
@@ -891,8 +888,6 @@ fn prepare_open_lot(
             room_surfaces = rooms.surfaces;
             room_surfaces.wall_classes =
                 installed::wall_classes(&vfs, &lot, parts.lowest_level, &parts.wall_products);
-        } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
         }
         if let Some(roof) = parts.roof {
             let (issues, details) = roof.apply(&mut lot, &vfs);
@@ -910,9 +905,6 @@ fn prepare_open_lot(
                     roof_details.near = gables.near;
                     roof_details.gable_atlas = gables.atlas;
                     for (reason, count) in gables.skipped {
-                        if wall_geometry == LotDetailStatus::Complete {
-                            wall_geometry = LotDetailStatus::Unknown;
-                        }
                         structure_issues
                             .push(format!("Built {count} walls under a roof uncut: {reason}"));
                     }
@@ -923,9 +915,6 @@ fn prepare_open_lot(
                 }
             }
         } else if !parts.upper_edges.is_empty() {
-            if wall_geometry == LotDetailStatus::Complete {
-                wall_geometry = LotDetailStatus::Unknown;
-            }
             structure_issues.push("Built walls under a roof uncut: no roof definition".into());
         }
         let (saved, mut hanging, mut opening_issues) = installed::openings::collect(
@@ -952,9 +941,6 @@ fn prepare_open_lot(
             &[],
         );
         opening_issues.append(&mut geometry.issues);
-        if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
         structure_issues.extend(opening_issues);
         on_wall = hanging;
         scene.replace(lot.clone())?;
@@ -1466,12 +1452,13 @@ fn prepare_open_lot(
             .filter(|part| part.kind == StructureKind::Wall)
             .map(|part| (part.level, part.id))
             .collect();
-        if lot
+        let missing = lot
             .walls
             .iter()
-            .any(|wall| !installed_walls.contains(&(wall.level, wall.id)))
-        {
-            wall_geometry = LotDetailStatus::Unknown;
+            .filter(|wall| !installed_walls.contains(&(wall.level, wall.id)))
+            .count();
+        if missing > 0 {
+            structure_issues.push(format!("Built {missing} walls without geometry"));
         }
     }
     let mut objects = LotObjects::new(&lot, 32.)?;
@@ -2391,8 +2378,18 @@ impl OpenLot {
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
+    ///
+    /// A wall that is left out or not cut to shape is among
+    /// [`Self::structure_issues`]. It does not change any more, so that nobody
+    /// has to wait for it.
     pub fn wall_geometry_readiness(&self) -> LotDetailStatus {
         self.wall_geometry
+    }
+
+    /// What the lot leaves out or draws otherwise than the original, found when
+    /// it was opened and edited.
+    pub fn structure_issues(&self) -> &[String] {
+        &self.structure_issues
     }
 
     /// Submits instances separately for comparison with the viewer's batched draws.

@@ -1339,6 +1339,15 @@ fn complete_detail_frame(
                     frame.lot_id,
                 );
             }
+            let walls = frame.status.issues.iter();
+            let walls = walls.filter(|text| text.contains(" wall") && !text.contains("identified"));
+            let walls: Vec<_> = walls.collect();
+            if !walls.is_empty() {
+                oh_vfs::log_once(format!(
+                    "Saved lot {:016X} walls that differ from the original: {walls:?}",
+                    frame.lot_id
+                ));
+            }
             outcome
         }
         Err(error) => {
