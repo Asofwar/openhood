@@ -295,10 +295,6 @@ fn launch(
             path.length, path.nodes.len(), path.rotation
         );
     }
-    if body == Body::Paddleboat {
-        // This controller follows a separate predicted trajectory.
-        return Err(Unsupported);
-    }
     let built = match build(reader, guid, spec, flags, body, options, &group) {
         Err(Unsupported) if body == Body::Animated => {
             advance::fallback(reader, guid, "begin-animated", "fallback=Simple");
