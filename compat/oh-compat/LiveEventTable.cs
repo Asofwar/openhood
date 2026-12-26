@@ -344,7 +344,9 @@ namespace OpenHood.Compat
             new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory),
             new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim),
             new LiveEventEntry("household", 13, "the choice of a household and a household of the town",
-                LiveEventHousehold.PlayExisting, LiveEventHousehold.IsMenuOpen)
+                LiveEventHousehold.PlayExisting, LiveEventHousehold.IsMenuOpen),
+            new LiveEventEntry("move-in", 13, "the choice of a household, a family of the library and an empty house",
+                LiveEventHousehold.MoveIn, LiveEventHousehold.IsMenuOpen)
         };
 
         internal static string[] Names

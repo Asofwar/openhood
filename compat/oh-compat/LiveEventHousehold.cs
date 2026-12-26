@@ -12,6 +12,7 @@ namespace OpenHood.Compat
         private const string Choice = "GameEntry.PlayFlowController";
         private const string InTown = "GameEntry.PlayFlowInWorldFlow";
         private const string Map = "PlayFlowModel";
+        private const string Saved = "GameEntry.IExportBinContents";
 
         private static readonly LiveMember Controller = LiveMember.Value(Choice, "Singleton");
         private static readonly LiveMember CurrentFlow = LiveMember.Value(Choice, "mCurrentFlow");
@@ -31,6 +32,19 @@ namespace OpenHood.Compat
         private static readonly LiveMember Validity = LiveMember.Method(Map, "GetLotValidity", "UInt64");
         private static readonly LiveMember Bin = LiveMember.Value("BinModel", "Singleton");
         private static readonly LiveMember LotCard = LiveMember.Method("BinModel", "GetLotInfo", "UInt64");
+        private static readonly LiveMember LibraryFlow = LiveMember.Value(Choice, "ImportFlow");
+        private static readonly LiveMember AcceptSaved = LiveMember.Method("GameEntry.PlayFlowImportFlow",
+            "HouseholdSelectApproved", Saved);
+        private static readonly LiveMember Library = LiveMember.Value("BinModel", "ExportBinContents");
+        private static readonly LiveMember SavedLot = LiveMember.Value(Saved, "LotId");
+        private static readonly LiveMember SavedName = LiveMember.Value(Saved, "HouseholdName");
+        private static readonly LiveMember Funds = LiveMember.Value(Saved, "HouseholdFunds");
+        private static readonly LiveMember HasPeople = LiveMember.Method(Saved, "HasHumanSims");
+        private static readonly LiveMember BuyHouse = LiveMember.Method(Map, "PlayBinHousehold", Saved, "UInt64", "Boolean");
+        private static readonly LiveMember IsHome = LiveMember.Value("Core.Lot", "IsResidentialLot");
+        private static readonly LiveMember IsWorld = LiveMember.Value("Core.Lot", "IsWorldLot");
+        private static readonly LiveMember Price = LiveMember.Method("Core.Lot", "GetUnfurnishedCost");
+        private static readonly LiveMember IsEmpty = LiveMember.Method("World", "LotIsEmpty", "UInt64");
         private static readonly LiveMember Lots = LiveMember.Value("Core.LotManager", "AllLots");
         private static readonly LiveMember Resident = LiveMember.Value("Core.Lot", "Household");
         private static readonly LiveMember FamilyName = LiveMember.Value("CAS.Household", "Name");
@@ -85,6 +99,41 @@ namespace OpenHood.Compat
                     run.InTask(() => game.Call(Navigate, controller, "Play"));
                 }
                 return title + (step == 3 ? " is asked to play" : " is selected");
+            });
+        }
+
+        // A family of the library buys the first empty house it can pay for,
+        // unfurnished. The editor hands a new family over in the same way.
+        internal static void MoveIn(LiveEvent run)
+        {
+            var game = run.Game;
+            object controller = game.Get(Controller), map = game.Get(MapModel), flow = game.Get(LibraryFlow, controller);
+            game.Call(OpenFlow, controller, flow);
+            var families = LiveGame.Items(game.Get(Library, game.Get(Bin)))
+                .Where(item => (ulong)game.Get(SavedLot, item) == ulong.MaxValue && (bool)game.Call(HasPeople, item)).ToList();
+            object family = families.FirstOrDefault(item => run.Argument == null || string.Equals(run.Argument,
+                Convert.ToString(game.Get(SavedName, item)).Replace(' ', '-'), StringComparison.OrdinalIgnoreCase));
+            LiveEventSteps.Require(run, family != null, "the library has " + families.Count + " families, none of them fits");
+            int funds = (int)game.Get(Funds, family);
+            object house = GameLots(game).FirstOrDefault(lot => game.Is(IsHome, lot) && !game.Is(IsWorld, lot)
+                && game.Get(Resident, lot) == null
+                && !(bool)game.Call(IsEmpty, null, game.Get(LiveEventSteps.LotId, lot)) && (int)game.Call(Price, lot) <= funds);
+            LiveEventSteps.Require(run, house != null, "no empty house costs " + funds + " or less");
+            game.Call(AcceptSaved, flow, family);
+            ulong id = (ulong)game.Get(LiveEventSteps.LotId, house);
+            string title = "library household " + game.Get(SavedName, family) + " on lot " + id.ToString("X16");
+            int step = 0;
+            run.FollowFrames(() =>
+            {
+                string now = LiveEventTable.StateName(game);
+                object played = game.Get(Active);
+                if (now == "LiveMode" && played != null && ReferenceEquals(game.Get(Resident, house), played))
+                    return run.End(title + " is played");
+                if (now != "PlayFlow")
+                    return title + ": the game is in " + (now ?? "no state");
+                if (step++ == 0)
+                    run.InTask(() => game.Call(BuyHouse, map, family, id, false));
+                return title + " is asked to play";
             });
         }
 
