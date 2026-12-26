@@ -108,6 +108,9 @@ pub fn drops_leaves(spt2: &[u8], key: Tgi) -> Result<bool, Error> {
 /// Dimensions used to insert a group of plants into the spatial index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Collision {
+    /// How deep the plant is set into the ground, before per-instance
+    /// scaling.
+    pub depth: f32,
     /// Half of the vertical extent, before per-instance scaling.
     pub half_height: f32,
     /// Horizontal extent of the physical shape, independent of the foliage.
@@ -120,7 +123,8 @@ pub struct Collision {
 pub fn collision(spt2: &[u8], key: Tgi) -> Result<Collision, Error> {
     let (mut reader, version) = tree(spt2, key)?;
     let [min, max] = read_bounds(&mut reader)?;
-    reader.skip(3 * 4)?;
+    reader.skip(2 * 4)?;
+    let depth = f32::from_bits(reader.word()?);
     let radius = f32::from_bits(reader.word()?);
     if !radius.is_finite() || radius < 0. {
         return Err(Error::Invalid("SPT2 TREE radius"));
@@ -131,6 +135,7 @@ pub fn collision(spt2: &[u8], key: Tgi) -> Result<Collision, Error> {
         reader.word()?
     };
     Ok(Collision {
+        depth,
         half_height: (max[1] - min[1]) * 0.5,
         radius,
         kind,
@@ -470,6 +475,7 @@ mod tests {
             let (bytes, key) = tree_sample(version, 2, 0.25);
             let shape = collision(&bytes, key).unwrap();
             assert_eq!((shape.half_height, shape.radius, shape.kind), (2., 0.25, 2));
+            assert_eq!(shape.depth, 1.);
             for end in 0..bytes.len() {
                 assert!(collision(&bytes[..end], key).is_err());
             }
