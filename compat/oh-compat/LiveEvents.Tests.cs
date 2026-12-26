@@ -46,6 +46,7 @@ public static class LiveEventsTests
         VerifyUfo();
         VerifyRefusals();
         VerifyMeteors();
+        VerifyBreakdown();
         VerifyDebugInteraction();
         VerifyQueue();
         VerifyDeath();
@@ -239,6 +240,36 @@ public static class LiveEventsTests
         Observe(events, 1);
         Simulator.RunTasks();
         return Sims3.Gameplay.Objects.Miscellaneous.Meteor.Last;
+    }
+
+    // A scratch on a chair counts as a fault as well, but no repairman mends it.
+    private static void VerifyBreakdown()
+    {
+        var chair = new Chair();
+        var shower = new Shower();
+        object events = Request("breakdown,breakdown:chair@2");
+        Queries.Objects.Clear();
+        Queries.Objects.AddRange(new object[] { chair, shower });
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 breakdown in game minute 1: Shower is broken");
+        Require(shower.Repairable.Broken && !chair.Repairable.Broken, "the first fault a repairman mends");
+        shower.Repairable.Broken = false;
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Logged("EVENT_END 1 breakdown after 1 game minutes: Shower is repaired")
+            && Logged("EVENT_START 2 breakdown:chair@2 in game minute 2: Chair is broken"), "a named chair is broken");
+        Queries.Objects.Clear();
+    }
+
+    private sealed class Chair : Sims3.Gameplay.Abstracts.GameObject
+    {
+        public Chair() : base(41) { Repairable.Scratch = true; }
+    }
+
+    private sealed class Shower : Sims3.Gameplay.Abstracts.GameObject
+    {
+        public Shower() : base(42) { }
     }
 
     // The game's own test decides, and its answer is the refusal.
@@ -1127,6 +1158,37 @@ namespace Sims3.Gameplay.Abstracts
         public bool StaysAfterEvict() { return Stays; }
         public Vector3 Position { get; set; }
         public bool IsOutside { get; set; }
+        public readonly ObjectComponents.RepairableComponent Repairable = new ObjectComponents.RepairableComponent();
+    }
+}
+
+namespace Sims3.Gameplay.ObjectComponents
+{
+    public sealed class RepairableComponent
+    {
+        public bool Broken, Scratch;
+        public bool CanBeRepairedByHandyman() { return !Scratch; }
+
+        public sealed class DEBUG_ForceBreak : Interactions.InteractionInstance, Interactions.IImmediateInteraction
+        {
+            public static readonly Interactions.InteractionDefinition Singleton = new Definition();
+
+            private sealed class Definition : Interactions.InteractionDefinition
+            {
+                public Interactions.InteractionTestResult Test(ref Interactions.InteractionInstanceParameters parameters,
+                    ref Sims3.UI.GreyedOutTooltipCallback tooltip)
+                {
+                    return Interactions.InteractionTestResult.Pass;
+                }
+
+                public Interactions.InteractionInstance CreateInstanceFromParameters(
+                    ref Interactions.InteractionInstanceParameters parameters)
+                {
+                    var target = (Abstracts.GameObject)parameters.Pair.Target;
+                    return new DEBUG_ForceBreak { Body = () => target.Repairable.Broken = true };
+                }
+            }
+        }
     }
 }
 

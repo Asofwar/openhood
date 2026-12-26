@@ -105,6 +105,8 @@ namespace OpenHood.Compat
             "Vector3", "Boolean");
         private static readonly LiveMember Repairable = LiveMember.Value(GameObject, "Repairable");
         private static readonly LiveMember Broken = LiveMember.Value("ObjectComponents.RepairableComponent", "Broken");
+        private static readonly LiveMember ByHandyman = LiveMember.Method("ObjectComponents.RepairableComponent",
+            "CanBeRepairedByHandyman");
         private static readonly LiveMember ForceBreak = LiveMember.Value(
             "ObjectComponents.RepairableComponent+DEBUG_ForceBreak", "Singleton");
         private static readonly LiveMember AddBuff = LiveMember.Method(Buffs, "AddElement",
@@ -584,7 +586,8 @@ namespace OpenHood.Compat
             foreach (object item in game.Objects(GameObject, LiveEventSteps.Id(run, LiveEventSteps.Home(run))))
             {
                 object repair = Named(item.GetType().Name, run.Argument) ? game.Get(Repairable, item) : null;
-                if (repair == null || game.Is(Broken, repair))
+                if (repair == null || game.Is(Broken, repair)
+                    || run.Argument == null && !(bool)game.Call(ByHandyman, repair))
                     continue;
                 LiveEventSteps.Interact(run, ForceBreak, item, actor);
                 string name = item.GetType().Name;
