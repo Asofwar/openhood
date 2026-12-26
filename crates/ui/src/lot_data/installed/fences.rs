@@ -138,13 +138,13 @@ fn around_point([x, z]: [u32; 2]) -> Vec<([u32; 2], usize)> {
         .collect()
 }
 
-/// Foundation products are saved as the low half of a catalog instance. Kind 5 is
-/// the stock product `Platform`, although the constant calls it a fountain.
-fn platform_products(vfs: &Vfs) -> BTreeSet<i32> {
+/// The products of one kind. Foundations are saved as the low half of a catalog
+/// instance.
+pub(super) fn foundation_products(vfs: &Vfs, kind: u32) -> BTreeSet<i32> {
     let keys = vfs.iter_type(catalog_foundation::TYPE);
     keys.filter(|entry| {
         let data = vfs.read(entry);
-        data.is_ok_and(|data| catalog_foundation::kind(&data) == Ok(catalog_foundation::FOUNTAIN))
+        data.is_ok_and(|data| catalog_foundation::kind(&data) == Ok(kind))
     })
     .map(|entry| entry.tgi().instance as u32 as i32)
     .collect()
@@ -280,7 +280,9 @@ impl Set {
         let platforms = if self.foundations.is_empty() {
             BTreeSet::new()
         } else {
-            platform_products(vfs)
+            // Kind 5 is the stock product `Platform`, although the constant calls
+            // it a fountain.
+            foundation_products(vfs, catalog_foundation::FOUNTAIN)
         };
         self.build(spec, heights, appearance, &platforms, |key| {
             installed_preset(vfs, key)

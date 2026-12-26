@@ -10,7 +10,7 @@ use oh_tools::{
         demo, installed,
         objects::{LotObjects, ObjectStatus},
         structures::{prepare_structures, BuildingView, RoofVisibility, StructureKind},
-        viewer::{open_lot, LotFrameOptions},
+        viewer::{open_lot, LotFrameOptions, LotFrameStatus},
     },
     viewer_data::TextureOptions,
 };
@@ -802,7 +802,6 @@ fn draws_full_installed_world_at_the_default_context_budget() -> anyhow::Result<
     }
 
     assert!(lot.has_sea_surface(), "missing authored ocean surface");
-    // Disable the exterior diffuse probe so configuring noon changes only the water here.
     let water_options = LotFrameOptions {
         view: BuildingView::Cutaway(1),
         ..options
@@ -810,34 +809,24 @@ fn draws_full_installed_world_at_the_default_context_budget() -> anyhow::Result<
     let dx = 100. - description.origin[0];
     let dz = 100. - description.origin[2];
     let [x, z] = [dx * cos - dz * sin, dx * sin + dz * cos];
-    let water_view = CameraView::look_at(
-        [x, 30., z],
-        [x, -50., z],
-        target.size[0] as f32 / target.size[1] as f32,
-        [0.1, 100.],
-    )?;
-    let (before, _) = lot.draw(
-        (&device, &queue),
-        &preview,
-        &renderer,
-        &target,
-        &water_view,
-        &water_options,
-    )?;
-    let without_water = support::read_texture(&device, &queue, target.color.texture())?;
-    assert!(!before.sea_surface_drawn);
+    // As in the running game, which does not turn on the light of the lot tools.
+    let mut look = |from: f32, toward: f32| -> anyhow::Result<LotFrameStatus> {
+        let view = CameraView::look_at(
+            [x, from, z],
+            [x, toward, z],
+            target.size[0] as f32 / target.size[1] as f32,
+            [0.1, 100.],
+        )?;
+        let gpu = (&device, &queue);
+        Ok(lot
+            .draw(gpu, &preview, &renderer, &target, &view, &water_options)?
+            .0)
+    };
+    let above = look(30., -50.)?;
+    assert!(above.sea_surface_drawn, "{:?}", above.issues);
+    let below = look(-50., 30.)?;
+    assert!(!below.sea_surface_drawn, "the sea hides what is below it");
     lot.configure_clear_noon_lighting()?;
-    let (after, _) = lot.draw(
-        (&device, &queue),
-        &preview,
-        &renderer,
-        &target,
-        &water_view,
-        &water_options,
-    )?;
-    let with_water = support::read_texture(&device, &queue, target.color.texture())?;
-    assert!(after.sea_surface_drawn, "{:?}", after.issues);
-    assert_ne!(with_water[center], without_water[center]);
 
     // The narrow top view excludes the sparse tile at world origin [768, 1024].
     // The fitted light volume includes it and other meshes outside the color view.

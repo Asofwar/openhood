@@ -334,6 +334,7 @@ mod tests {
             plot: plot.placement(),
             size: [12; 2],
             levels: [0, 2],
+            version: 69,
             heights: Vec::new(),
             keys: Default::default(),
             key_data,

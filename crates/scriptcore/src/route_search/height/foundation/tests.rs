@@ -227,4 +227,11 @@ fn modern_and_inconsistent_decks_do_not_request_a_legacy_pool() {
     assert!(align([1, 1], [i32::MIN, 0], 39).is_err());
     assert_eq!(align([1, 1], [0, 0], 40).unwrap(), raw);
     assert_eq!(align([1, 1], [0, 0], 39).unwrap(), raw);
+    // An edited lot keeps its old description and has all its layers.
+    let edited = [&[1_i32, 1, 1, 2][..], &[17; 4], &[17; 4]].concat();
+    let edited: Vec<_> = edited.into_iter().flat_map(i32::to_le_bytes).collect();
+    let kept = super::align((&edited[..]).into(), [1, 1], [-1, 0], 39, || {
+        panic!("unexpected catalog lookup")
+    });
+    assert_eq!(kept.unwrap(), edited);
 }

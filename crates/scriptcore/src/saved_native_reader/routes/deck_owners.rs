@@ -43,7 +43,10 @@ use crate::{
     footprints::{FootprintState, SavedFootprint},
     object_factory,
     route_plan::Unsupported,
-    route_search::{height::foundation::sector_mask, world::RouteFilter},
+    route_search::{
+        height::foundation::{deck_bytes, sector_mask},
+        world::RouteFilter,
+    },
     save_resource_scope::{active_package, install_lot},
 };
 
@@ -167,8 +170,15 @@ fn decks(package: &Package, lot: u64, list: List) -> Result<Vec<Deck>> {
         return Ok(Vec::new());
     };
     let description = resource(package, key(types::LDES, lot))?.context("no lot descriptor")?;
-    let lowest = lot::parse_description(&description)?.level_range[0];
+    let description = lot::parse_description(&description)?;
+    let lowest = description.level_range[0];
     let [width, depth, layers] = lot::rooms::parse(&raw)?.dimensions();
+    let deck = deck_bytes(
+        deck.into(),
+        description.dimensions,
+        description.level_range,
+        description.version,
+    )?;
     let deck = floors::DeckFoundationLayer::parse(&deck)?;
 
     let mut rooms = BTreeMap::<i16, (u32, BTreeSet<Sector>)>::new();

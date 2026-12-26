@@ -1,8 +1,13 @@
 struct SeaParameters {
     // The color vectors also carry sin/cos of the mesh's authored lot heading.
     water_tint: vec4<f32>,
-    horizon: vec4<f32>,
+    // Away from the sun and towards it.
+    horizon_dark: vec4<f32>,
+    horizon_light: vec4<f32>,
     wave_and_depth: vec4<f32>,
+    // Repeats per metre and steepness of the two wave layers of a pond.
+    lot_wave_scales: vec4<f32>,
+    lot_wave_slopes: vec4<f32>,
 }
 
 @group(1) @binding(7) var<uniform> sea: SeaParameters;
@@ -15,16 +20,23 @@ struct SeaVertex {
     @location(3) alpha_fog: vec2<f32>,
 }
 
+fn sea_horizon(ray: vec3<f32>) -> vec3<f32> {
+    let toward_sun = clamp(dot(sunlight.toward_light.xyz, ray), 0.0, 1.0);
+    return mix(sea.horizon_dark.rgb, sea.horizon_light.rgb, toward_sun);
+}
+
 @vertex
 fn sea_vertex(
     @location(0) position: vec3<f32>, @location(1) depth: vec3<f32>, @location(2) world_xz: vec2<f32>,
 ) -> SeaVertex {
     let eye_delta = sunlight.camera_eye.xyz - position;
     let eye_distance = length(eye_delta);
-    let lot_sin_cos = vec2(sea.water_tint.w, sea.horizon.w);
-    let toward_eye = rotate_y(normalize(eye_delta), lot_sin_cos);
+    let lot_sin_cos = vec2(sea.water_tint.w, sea.horizon_dark.w);
+    let view = normalize(eye_delta);
+    let toward_eye = rotate_y(view, lot_sin_cos);
+    let horizon = sea_horizon(vec3(-view.x, 1.0, -view.z));
     let grazing = 1.0 - toward_eye.y;
-    let reflection_tint = 0.625 * mix(sea.water_tint.rgb, sea.horizon.rgb, min(grazing * grazing, 1.0));
+    let reflection_tint = 0.625 * mix(sea.water_tint.rgb, horizon, min(grazing * grazing, 1.0));
     let alpha = (depth.x - sea.wave_and_depth.w) / sea.wave_and_depth.z;
     return SeaVertex(
         view_projection * vec4(position, 1.0),
@@ -41,12 +53,12 @@ fn lot_water_vertex(
     @location(0) position: vec3<f32>, @location(1) depth: vec3<f32>, @location(2) world_xz: vec2<f32>,
 ) -> SeaVertex {
     let eye_delta = sunlight.camera_eye.xyz - position;
-    let lot_sin_cos = vec2(sea.water_tint.w, sea.horizon.w);
+    let lot_sin_cos = vec2(sea.water_tint.w, sea.horizon_dark.w);
     return SeaVertex(
         view_projection * vec4(position, 1.0),
         world_xz + sea.wave_and_depth.xy,
         rotate_y(eye_delta, lot_sin_cos),
-        1.5625 * sea.horizon.rgb,
+        1.5625 * sea_horizon(normalize(eye_delta) * vec3(-1.0, 1.0, -1.0)),
         vec2(2.0 * depth.x, terrain_fog_weight(length(eye_delta))),
     );
 }
@@ -55,9 +67,10 @@ fn lot_water_vertex(
 // so the share of the reflection is the opacity.
 @fragment
 fn shaded_lot_water(input: SeaVertex) -> @location(0) vec4<f32> {
-    let broad = textureSample(diffuse, diffuse_sampler, input.wave_uv * vec2(0.1, 0.2)).xyz;
-    let fine = textureSample(diffuse, diffuse_sampler, input.wave_uv * vec2(0.3, 0.4)).xyz;
-    let normal = normalize(broad.xzy * vec3(1.5, 1.0, 1.5) + fine.xzy * vec3(0.15, 1.0, 0.15));
+    let slopes = vec3(sea.lot_wave_slopes.x, 1.0, sea.lot_wave_slopes.y);
+    let broad = textureSample(diffuse, diffuse_sampler, input.wave_uv * sea.lot_wave_scales.xy).xyz;
+    let fine = textureSample(diffuse, diffuse_sampler, input.wave_uv * sea.lot_wave_scales.zw).xyz;
+    let normal = normalize(broad.xzy * slopes.xyx + fine.xzy * slopes.zyz);
     let eye = normalize(input.toward_eye);
     let facing = dot(normal, eye);
     let sky = textureSample(mirror_probe, mirror_sampler, 2.0 * facing * normal - eye).rgb;

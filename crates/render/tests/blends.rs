@@ -259,11 +259,13 @@ fn pond(depth: Option<f32>, eye: [f32; 3]) -> Result<[f32; 3]> {
             reflection: &reflection,
             profile: SeaProfile {
                 water_tint: [0.; 3],
-                horizon: [0.4; 3],
+                horizon: [[0.4; 3]; 2],
                 wave_offset: [0.; 2],
                 lot_heading: 0.,
                 transparency_range: 1.,
                 transparency_min: 0.,
+                lot_wave_scales: [0.1; 4],
+                lot_wave_slopes: [0.1; 2],
             },
         };
         preview.set_lot_water_surface((device, queue), &mut mesh, &source, 1 << 20)?;

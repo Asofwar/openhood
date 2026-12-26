@@ -1,5 +1,6 @@
 use std::{cell::OnceCell, sync::mpsc, time::Duration};
 
+use super::sea::WaterKind;
 use super::*;
 use crate::preview::ViewFrustum;
 
@@ -436,7 +437,12 @@ impl PickDraw<'_, '_> {
         for (index, batch) in scene.surfaces.iter().enumerate() {
             // The kind of hit of a lot's own water is not established, so the
             // ground below it still answers.
-            if let Some(sea) = batch.mesh.sea_surface.as_ref().filter(|sea| !sea.lot) {
+            if let Some(sea) = batch
+                .mesh
+                .sea_surface
+                .as_ref()
+                .filter(|sea| matches!(sea.kind, WaterKind::Sea))
+            {
                 self.pass.set_pipeline(&self.pipelines.water);
                 self.pass.set_bind_group(1, &sea.binding, &[]);
                 self.bind(batch.mesh);

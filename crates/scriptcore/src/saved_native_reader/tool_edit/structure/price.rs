@@ -6,7 +6,8 @@
 
 use super::{bytes, lot, types, BTreeMap, Change, Context, Result, Tgi};
 use crate::{
-    catalog_products::lists, save_handles::WALL_QUERY_GRAPH_GROUP, save_resource_scope,
+    catalog_products::lists, route_search::height::foundation::deck_bytes,
+    save_handles::WALL_QUERY_GRAPH_GROUP, save_resource_scope,
     saved_native_reader::lot_state::worth::structure::stair_steps, user_tools::funds,
 };
 use oh_formats::{catalog_foundation, catalog_wall, lot::floors};
@@ -197,7 +198,18 @@ impl Change {
                 instance: u64::from(ordinal as u32),
             })),
         };
-        let sectors = differing::<4>(&self.versions(key)?).into_iter();
+        let mut versions = self.versions(key)?;
+        // The first edit of an old lot adds the layers of its basements.
+        if let [Some(old), Some(new)] = &mut versions {
+            if old.len() != new.len() {
+                let [description, _] = self.pair(types::LDES, 0)?;
+                let description = description.context("missing lot descriptor")?;
+                let lot = lot::parse_description(&description)?;
+                let raw = std::mem::take(old).into();
+                *old = deck_bytes(raw, lot.dimensions, lot.level_range, lot.version)?.into_owned();
+            }
+        }
+        let sectors = differing::<4>(&versions).into_iter();
         let sum: f32 = sectors
             .map(|pair| pair.map(i32::from_le_bytes))
             .map(|[old, new]| match new {

@@ -119,8 +119,16 @@ fn noon_probe_dome(source: &str) -> Result<[[f32; 3]; 2]> {
     Ok([rgb("AmbientSkyTop")?, rgb("AmbientSkyBottom")?])
 }
 
-fn noon_water_color(source: &str) -> Result<[f32; 3]> {
+pub(super) fn noon_water_color(source: &str) -> Result<[f32; 3]> {
     noon_rgb(source, "WaterColor")
+}
+
+/// The horizon away from the sun and towards it.
+pub(super) fn noon_horizon_sides(source: &str) -> Result<[[f32; 3]; 2]> {
+    Ok([
+        noon_rgb(source, "HorizonDark")?,
+        noon_rgb(source, "HorizonLight")?,
+    ])
 }
 
 fn noon_sky(source: &str) -> Result<[[f32; 3]; 4]> {

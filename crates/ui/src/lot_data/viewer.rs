@@ -473,8 +473,8 @@ pub struct OpenLot {
     lot_water: Option<WorldContextMesh>,
     /// Lets an edit replace the pond, unless the lot has no surroundings.
     pond: Option<pond::Pond>,
+    pools: pools::PoolWater,
     streets: Option<WorldContextMesh>,
-    clear_noon_lighting: bool,
     minspec_shaders: bool,
     /// The lot is on screen, not one beside it.
     watched: bool,
@@ -816,6 +816,7 @@ fn prepare_open_lot(
     let mut world_color = None;
     let mut world_ground = None;
     let mut water_mesh = None;
+    let mut pools = pools::PoolWater::default();
     let mut installed_lot_instance = None;
     let installed_settings = installed_parts
         .as_ref()
@@ -842,6 +843,11 @@ fn prepare_open_lot(
         houseboat = parts.houseboat;
         world_origin = Some(parts.origin);
         water_mesh = parts.water.take();
+        match pools::Shown::default().follow(&parts.pools, gpu, preview, &vfs) {
+            Ok(Some(new)) => pools.replace(new),
+            Ok(None) => {}
+            Err(error) => structure_issues.push(format!("Pool water: {error:#}")),
+        }
         let ground = parts.world_ground.take();
         furnished = Furnished::new(parts, &mut lot, &vfs, &mut structure_issues);
         if let Some(ground) = ground {
@@ -1472,8 +1478,8 @@ fn prepare_open_lot(
         sea,
         lot_water,
         pond,
+        pools,
         streets,
-        clear_noon_lighting: false,
         minspec_shaders,
         watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
@@ -1675,7 +1681,6 @@ fn prepare_sea(
     source: NeighborhoodSource<'_>,
     budget: usize,
 ) -> Result<(SeaSurface, usize)> {
-    installed::clear_noon_world(source.world)?;
     let sea = installed::sea_mesh::load(source.world, source.origin, source.heading)?;
     let place = (source.world, source.heading);
     let (surface, bytes) = upload_water(gpu, preview, vfs, place, (&sea.mesh, false), budget)?;
@@ -1693,28 +1698,29 @@ fn upload_water(
     (prepared, lot): (&PreparedMesh, bool),
     budget: usize,
 ) -> Result<(WorldContextMesh, usize)> {
-    let (root, _) = installed::clear_noon_world(world)?;
+    let root = installed::game_root()?;
     let material_budget = budget
         .checked_sub(prepared.buffer_bytes())
         .context("water geometry exceeds the remaining world context budget")?;
     let limits = gpu.0.limits();
     let material = installed::sea_material::load(
-        &root,
+        (&root, world),
         vfs,
         limits.max_texture_dimension_2d,
         material_budget as u64,
     )?;
-    let (_, horizon) = installed::daylight::clear_noon_fog(&root)?;
     let source = SeaMaterialSource {
         waves: &material.waves,
         reflection: &material.reflection,
         profile: SeaProfile {
             water_tint: material.water_color,
-            horizon,
+            horizon: material.horizon,
             // The fixed reference frame uses GameTimeData.x = 0.
             wave_offset: [0.; 2],
             transparency_range: material.shore_depth_start,
             transparency_min: material.shore_depth_end,
+            lot_wave_scales: material.pond_scales,
+            lot_wave_slopes: material.pond_slopes,
             lot_heading: heading,
         },
     };
@@ -2035,6 +2041,7 @@ mod indicators;
 mod photo;
 mod picking;
 mod pond;
+mod pools;
 mod precipitation;
 mod room_light;
 mod terrain_update;
@@ -2552,7 +2559,6 @@ impl OpenLot {
                 None
             }
         };
-        self.clear_noon_lighting = true;
         Ok(direction)
     }
     /// Whether the selected save includes a drawable, textured exterior model.
@@ -3350,7 +3356,7 @@ impl OpenLot {
             .sea
             .as_ref()
             .filter(|_| !cas)
-            .filter(|sea| self.clear_noon_lighting && camera.eye()[1] > sea.surface_y)
+            .filter(|sea| camera.eye()[1] > sea.surface_y)
             .and_then(|sea| {
                 sea.surface
                     .batch_if_visible(|bounds| camera.aabb_visible(bounds))
@@ -3367,6 +3373,15 @@ impl OpenLot {
             self.picking.surface(Surface::Sea);
         }
         surfaces.extend(lot_water);
+        let water_seconds = self.pools.run(Instant::now());
+        let mut pools_drawn = false;
+        if exterior && has_reflection_probe {
+            for batch in self.pools.batches(selected, camera) {
+                self.picking.surface(Surface::Sea);
+                surfaces.push(batch);
+                pools_drawn = true;
+            }
+        }
         let instances =
             prepared.scene_instances_with_individual_draws(self.individual_object_draws);
         let object_draw_calls = instances.draw_calls();
@@ -3417,6 +3432,7 @@ impl OpenLot {
                         .then(|| self.rain.draw(&precipitation, &rain_cover))
                         .flatten(),
                     fallback: fallback.as_deref(),
+                    water_seconds,
                     plants: prepared.plants(),
                 },
             ),
@@ -3465,6 +3481,7 @@ impl OpenLot {
                 .chain(probe_redraw)
                 .chain(lighting_redraw)
                 .chain(shadow_redraw)
+                .chain(pools_drawn.then_some(Duration::from_millis(16)))
                 .min(),
             used_exterior_probe: captured_probe.is_some(),
             issues: self.structure_issues.clone(),
@@ -3476,6 +3493,9 @@ impl OpenLot {
                 .report(&mut status.issues, has_reflection_probe);
         }
         if !has_reflection_probe {
+            if exterior && !self.pools.is_empty() {
+                (status.issues).push("Pool water: no reflection probe is available".into());
+            }
             status.issues.extend(
                 frame
                     .omitted_reflections()
