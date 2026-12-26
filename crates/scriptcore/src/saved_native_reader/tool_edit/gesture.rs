@@ -337,19 +337,15 @@ pub(crate) fn roof_selection(tool: u32, product: Tgi) {
     }
 }
 
-pub(crate) fn build(gesture: Gesture) -> bool {
-    built(gesture.tool, gesture.edit())
+/// The script hears nothing of a gesture that failed. The error tells the
+/// caller what stopped it.
+pub(crate) fn build(gesture: Gesture) -> Result<()> {
+    changed(gesture.edit()?)
 }
 
-/// The script hears nothing of a gesture that failed. The trace names what
-/// stopped it.
-fn built(tool: u32, result: Result<bool>) -> bool {
-    result.unwrap_or_else(|error| {
-        if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-            eprintln!("BUILD_FAIL tool={tool} error={error:#}");
-        }
-        false
-    })
+fn changed(changed: bool) -> Result<()> {
+    ensure!(changed, "nothing to change there");
+    Ok(())
 }
 
 /// [`build`] with the reason of a refusal.
@@ -357,8 +353,9 @@ fn built(tool: u32, result: Result<bool>) -> bool {
 pub(in crate::saved_native_reader) fn try_build(gesture: &Gesture) -> Result<bool> {
     gesture.edit()
 }
-pub(crate) fn finish_area(gesture: Gesture) -> bool {
-    built(gesture.tool, gesture.floor_area())
+
+pub(crate) fn finish_area(gesture: Gesture) -> Result<()> {
+    changed(gesture.floor_area()?)
 }
 
 #[cfg(test)]

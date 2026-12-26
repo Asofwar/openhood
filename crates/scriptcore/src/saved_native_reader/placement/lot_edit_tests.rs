@@ -126,7 +126,7 @@ impl Use {
                 let object = all.iter().find(|(_, lot)| *lot == place.lot).unwrap().0;
                 tool_edit::move_by_hand(place.lot, object, end)
             }
-            2 => tool_edit::finish_area(gesture),
+            2 => tool_edit::finish_area(gesture).is_ok(),
             13 => {
                 // Levels the ground to the height of the first point.
                 let start = [start[0], start[1] + 0.5, start[2]];
@@ -144,7 +144,7 @@ impl Use {
                 };
                 tool_edit::terrain(place.lot, stroke)
             }
-            _ => tool_edit::build(gesture),
+            _ => tool_edit::build(gesture).is_ok(),
         }
     }
 }

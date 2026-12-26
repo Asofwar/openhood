@@ -4,8 +4,8 @@ use crate::{
     save_resource_scope::mount_saved_world,
     saved_native_reader::{
         can_get_proxy, lot_roster, lot_state, manager_of_object, motion, rooms,
-        route_candidates::Tree, tool_edit, Reader, SavedLotBinding, SavedNativeReader,
-        SavedPlacedLocation, READERS, TEST_WORLD,
+        route_candidates::Tree, tool_edit, CreatedScript, Reader, SavedLotBinding,
+        SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
     },
     script_events::take_lot_events,
 };
@@ -1193,7 +1193,77 @@ fn the_funds_are_checked_before_an_object_may_refuse_its_place() -> anyhow::Resu
     use tool_edit::Placing::{CannotAfford, Invalid};
     let asked = vec![(51, 0, 0), (49, 0, 0)];
     let refused = [asked.clone(), vec![(26, id, 0)]].concat();
-    assert_eq!(results, [(CannotAfford, asked), (Invalid, refused)]);
+    let no = "the object's script refused its place";
+    assert_eq!(results, [(CannotAfford, asked), (Invalid(no), refused)]);
+    Ok(())
+}
+
+/// The script of a purchase refuses every place outside the edited lot, and it
+/// knows its lot from this event alone.
+#[test]
+fn a_carried_purchase_tells_its_script_the_lot_under_the_pointer() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    start_hand();
+    let id = held_object()?;
+    with(|reader| {
+        reader.dynamic.get_mut(&id).unwrap().script = Some(CreatedScript {
+            class_name: "Test.Chair".into(),
+            allow_catalog_class_update: false,
+        });
+    });
+    updates();
+    let carry = |x| {
+        tool_edit::carry(id, [x, 0., 0.25], 0);
+        updates()
+    };
+    assert_eq!(carry(0.5), [update(id, LOT, 0, 3)]);
+    assert_eq!(carry(0.5), []);
+    assert_eq!(carry(-40.), [update(id, 0, i32::MAX, -1)]);
+    assert_eq!(with(|r| manager_of_object(r, id)), Some(0));
+    // What a lot holds stays there until it is put down.
+    tool_edit::carry(1, [1.5, 0., 0.25], 0);
+    assert_eq!(updates(), []);
+    Ok(())
+}
+
+/// One press and release write one line, whichever of them found the reason.
+#[test]
+fn a_press_that_does_nothing_names_its_tool_and_reason_once() -> anyhow::Result<()> {
+    use crate::{display_levels, scene_pick::kind, user_tools, windows::pick};
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    start_hand();
+    let click = |surface, id, x| {
+        let [x, y] = pick::point_at(surface, id, [x, 0., 0.25]);
+        user_tools::IDLE.take();
+        for event in [0, 1] {
+            user_tools::input::mouse(event, x, y, 1000, 0);
+        }
+        user_tools::IDLE.take()
+    };
+    let take = |tool| user_tools::generic_with_product(tool, 0, 0, 0, 0);
+    user_tools::init_manager();
+    display_levels::set_active(LOT);
+    let idle = click(kind::FLOOR, 0, 0.5);
+    take(1);
+    let behind = click(kind::OBJECT, 1, 0.5);
+    let outside = click(kind::WALL, 0, 60.);
+    take(4);
+    let empty = click(kind::FLOOR, 0, 0.5);
+    pick::leave_scene();
+    display_levels::reset();
+    user_tools::shutdown_manager();
+    let line = |tool: &str, reason: &str| vec![format!("BUILD_FAIL tool={tool} reason={reason}")];
+    assert_eq!(idle, line("4294967295 name=Unknown", "no tool is taken"));
+    let reason = "no wall under the pointer, but the object 0000000000000001";
+    assert_eq!(behind, line("1 name=Wallpaper", reason));
+    let reason = "the press is outside the lot";
+    assert_eq!(outside, line("1 name=Wallpaper", reason));
+    let reason = "no object under the pointer";
+    assert_eq!(empty, line("4 name=Object", reason));
     Ok(())
 }
 

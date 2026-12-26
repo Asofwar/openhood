@@ -12,8 +12,9 @@ use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 use crate::saved_scene::{
-    requested_death, requested_events, requested_follow, requested_save, requested_speed,
-    requested_weather, LiveDeath, LiveFollow, LiveWeather, SavedSceneBinding, WindowDriver,
+    requested_death, requested_events, requested_follow, requested_input, requested_save,
+    requested_speed, requested_weather, LiveDeath, LiveFollow, LiveInput, LiveWeather,
+    SavedSceneBinding, WindowDriver,
 };
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
@@ -75,8 +76,8 @@ type Play = fn(&mut ScriptHost, &Path) -> Result<i64>;
 enum Player {
     /// The 50-hour measurement on the managed side.
     Measurement,
-    /// The live window, which may keep a requested speed.
-    Window(Option<i32>),
+    /// The live window, which may keep a requested speed and play an input script.
+    Window(Option<i32>, Option<LiveInput>),
     /// A test without a window.
     Script(Play),
 }
@@ -180,6 +181,9 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
         let requested = std::env::var_os("OPENHOOD_LIVE_EVENT");
         let (events, events_warning) =
             requested_events(requested.as_deref(), saved_profile.is_some())?;
+        let requested = std::env::var_os("OPENHOOD_LIVE_INPUT");
+        let (input, input_warning) =
+            requested_input(requested.as_deref(), saved_profile.is_some())?;
         for warning in [
             warning,
             death_warning,
@@ -187,6 +191,7 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
             follow_warning,
             save_warning,
             events_warning,
+            input_warning,
         ]
         .into_iter()
         .flatten()
@@ -200,7 +205,7 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
             scene,
             match headless {
                 Some(play) => Player::Script(play),
-                None if live => Player::Window(keep_speed),
+                None if live => Player::Window(keep_speed, input),
                 None => Player::Measurement,
             },
             Requests {
@@ -266,7 +271,7 @@ fn run_saved_session(
     host: &mut ScriptHost,
     library: &Path,
     scene: &SavedSceneBinding,
-    player: Player,
+    mut player: Player,
     Requests {
         weather,
         death,
@@ -326,9 +331,10 @@ fn run_saved_session(
         host.invoke_static(BOOT_TRACE, "RequestLiveEvents", &[events])
             .context("request events in the live session")?;
     }
-    let window = if let Player::Window(keep_speed) = player {
+    let window = if let Player::Window(keep_speed, input) = &mut player {
         let mut window = scene.live_window()?;
-        window.keep_speed = keep_speed;
+        window.keep_speed = *keep_speed;
+        window.input = input.take();
         Some(window)
     } else {
         None
