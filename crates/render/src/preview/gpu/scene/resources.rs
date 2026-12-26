@@ -11,7 +11,7 @@ use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts,
     PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT,
 };
-use crate::preview::gpu::cube_texture_view;
+use crate::preview::gpu::{cube_texture_view, OverlayPipelines};
 use wgpu::*;
 
 #[repr(C)]
@@ -100,6 +100,16 @@ const COVERED: BlendState = BlendState {
     color: BlendComponent {
         src_factor: BlendFactor::SrcAlpha,
         dst_factor: BlendFactor::OneMinusSrcAlpha,
+        operation: BlendOperation::Add,
+    },
+    alpha: FADED.alpha,
+};
+
+/// Adds a glow to the scene.
+const ADDED: BlendState = BlendState {
+    color: BlendComponent {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::One,
         operation: BlendOperation::Add,
     },
     alpha: FADED.alpha,
@@ -194,6 +204,7 @@ pub(super) struct Resources {
     pub plants: PlantPipelines,
     pub faded_sim: FadedSim,
     pub hair_edges: RenderPipeline,
+    pub overlays: OverlayPipelines,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -333,6 +344,12 @@ impl Resources {
             color: sims(Some(FADED), once_per_pixel()),
         };
         let hair_edges = sim_pipeline("shaded_hair_edge", back, Some(COVERED), no_stencil(), false);
+        let overlay = |entry, blend| sim_pipeline(entry, None, Some(blend), no_stencil(), false);
+        let overlays = OverlayPipelines {
+            alpha: overlay("shaded_overlay", COVERED),
+            glass: overlay("shaded_glass", COVERED),
+            glow: overlay("shaded_glow", ADDED),
+        };
         let color = MaterialPipelines {
             sims: Some(sims(None, no_stencil())),
             baked_lot: Some(baked_lot.clone()),
@@ -500,6 +517,7 @@ impl Resources {
             ),
             faded_sim,
             hair_edges,
+            overlays,
             terrain_bloom,
             probe_color,
             depth,

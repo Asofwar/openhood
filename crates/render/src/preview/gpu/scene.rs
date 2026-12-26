@@ -88,7 +88,8 @@ impl SceneInstances<'_> {
             .map(|batch| {
                 let parts = (0..batch.mesh.draws.len())
                     .filter(|&part| batch.mesh.has_solid_part(part))
-                    .count();
+                    .count()
+                    + batch.mesh.visible_overlays().count();
                 let submissions = if self.individual_draws {
                     batch.instances.len()
                 } else {
@@ -878,12 +879,29 @@ impl SceneRenderer {
                     (eye.distance(object.position()), faded)
                 })
         });
+        let overlays = scene.objects.iter().flat_map(|objects| {
+            objects
+                .batches
+                .iter()
+                .filter(|batch| {
+                    batch.opacity >= 1. && batch.mesh.visible_overlays().next().is_some()
+                })
+                .map(move |batch| {
+                    let object = &objects.transforms[batch.instances.start as usize];
+                    let faded = Faded::Overlays(objects, batch);
+                    (eye.distance(object.position()), faded)
+                })
+        });
         let plants = plants.into_iter().flat_map(|plants| {
             plants
                 .fading()
                 .map(move |(position, draw)| (eye.distance(position), Faded::Plant(plants, draw)))
         });
-        let mut faded: Vec<_> = characters.chain(objects).chain(plants).collect();
+        let mut faded: Vec<_> = characters
+            .chain(objects)
+            .chain(overlays)
+            .chain(plants)
+            .collect();
         if faded.is_empty() {
             return;
         }
@@ -915,6 +933,11 @@ impl SceneRenderer {
                 }
                 Faded::Plant(plants, draw) => {
                     plants.draw_fading(pass, &self.resources.plants, draw);
+                }
+                Faded::Overlays(objects, batch) => {
+                    pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
+                    let pipelines = &self.resources.overlays;
+                    preview.draw_overlays(pass, batch.mesh, &batch.instances, pipelines);
                 }
                 Faded::Object(objects, batch) => {
                     pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
@@ -1083,6 +1106,8 @@ fn scene_pass<'a>(
 enum Faded<'a> {
     HairEdges(&'a GpuMesh, &'a [usize]),
     Object(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
+    /// The parts of a solid model that mix with the scene.
+    Overlays(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
     Plant(&'a PlantInstances<'a>, &'a PlantDraw<'a>),
     Character(&'a StaticBatch<'a>, f32),
 }
@@ -1271,6 +1296,9 @@ fn draw_batches_with_casters(
                     }
                 }
                 continue;
+            }
+            if depth_only && !batch.mesh.overlays.is_empty() && casts_shadow(batch.mesh) {
+                preview.draw_overlay_shadows(pass, batch.mesh, &instances);
             }
             draw(pass, batch.mesh, None, instances, regular);
         }

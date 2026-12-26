@@ -484,7 +484,8 @@ impl PickDraw<'_, '_> {
             && !(surface && (mesh.is_terrain || mesh.terrain_paint.is_some() || mesh.is_baked_lot));
         let mut part = |part: usize| -> Result<()> {
             let range = mesh.draws.get(part).context("unknown pick part")?;
-            if !mesh.has_solid_part(part) {
+            // Glass takes the pointer like a solid part, even where it is clear.
+            if !mesh.has_solid_part(part) && !mesh.is_overlay(part) {
                 return Ok(());
             }
             let fullbright = mesh
