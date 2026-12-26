@@ -29,6 +29,7 @@ use super::{
         },
         Reader, READERS,
     },
+    built_lots,
     obstruction::query_world,
     slot_portals::{self, Generated, Kind},
 };
@@ -315,7 +316,8 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
     // The scripts may have changed the lot meanwhile.
     let package = active_package()?.context("no mounted world")?;
     let after = encode(list, &rows)?;
-    if before.as_ref() != Some(&after) {
+    let listed_anew = before.as_ref() != Some(&after);
+    if listed_anew {
         let next = package.with_overlay(vec![(owners, Some(after))])?;
         install_lot(&package, next, &BTreeSet::from([owners]), || Some(()))
             .context("concurrent lot edit")?;
@@ -324,7 +326,10 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
     {
         let mut readers = READERS.lock().map_err(|_| anyhow!("no reader"))?;
         let reader = readers.active.as_mut().context("no reader")?;
-        reader.routes.cache = Default::default();
+        if listed_anew {
+            // Without a new row the lot is as the edit left it.
+            built_lots::mark(reader, lot);
+        }
         reader.query_revision = reader.query_revision.wrapping_add(1);
         for &owner in &gone {
             let routing = reader.routing.as_mut().context("no routing")?;

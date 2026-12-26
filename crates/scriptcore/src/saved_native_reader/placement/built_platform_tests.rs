@@ -11,7 +11,7 @@ use super::*;
 use crate::user_tools::PlayMode;
 use crate::{
     object_factory::test_proxies,
-    route_search::world_candidate::OtherAreas,
+    route_search::{world::FULL_READS, world_candidate::OtherAreas},
     save_resource_scope::active_package,
     saved_native_reader::{
         finish_editor_routing,
@@ -233,12 +233,15 @@ fn a_wall_elsewhere_keeps_the_saved_owners() {
             };
             mode(true, lot);
             let [x, z] = [x as i32, z as i32];
+            let reads = FULL_READS.get();
             let wall = structure::wall_side(lot, [x, z], [x + 1, z], 0);
             settle(lot, true);
             assert_eq!(lists(lot), before, "{lot:016X}");
             wall(false);
             settle(lot, true);
             assert_eq!(lists(lot), before, "{lot:016X}");
+            // The other lots of the world are not read again for it.
+            assert_eq!(FULL_READS.get(), reads, "{lot:016X}");
             finish_editor_routing();
             mode(false, lot);
             walled.insert(lot);

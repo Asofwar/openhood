@@ -31,6 +31,14 @@ const EMPTY: Tgi = Tgi {
 const STEP: f32 = 0.1875;
 type Face = (u32, [f32; 3], [Tgi; 3], Option<Vec<u16>>);
 
+/// What a gesture did to the flights.
+#[derive(Default)]
+struct Rows {
+    face: Option<Face>,
+    owner: Option<u64>,
+    created: bool,
+}
+
 pub(super) struct Path {
     stair: Flight,
     /// A hidden flight has no passages and comes back without them.
@@ -381,13 +389,25 @@ impl Workspace {
         Ok(path)
     }
 
-    pub(in crate::saved_native_reader::tool_edit) fn stair(
+    /// The lot after the gesture, without an object for a new flight.
+    pub(in crate::saved_native_reader::tool_edit) fn staged_stair(
         mut self,
         gesture: &Gesture,
         points: [[f32; 2]; 2],
         level: i32,
-    ) -> Result<bool> {
-        let lot_id = self.lot;
+    ) -> Result<Option<super::Change>> {
+        self.stair_rows(gesture, points, level, |_, _| Ok(0))?;
+        self.finish()
+    }
+
+    /// Stages the table of the flights. `owner` makes the object of a new one.
+    fn stair_rows(
+        &mut self,
+        gesture: &Gesture,
+        points: [[f32; 2]; 2],
+        level: i32,
+        owner: impl FnOnce(&Self, &Flight) -> Result<u64>,
+    ) -> Result<Rows> {
         let key = self.key(lot::MODULAR_STAIRS_TYPE, 0);
         let original = bytes(&self.package, key)?.unwrap_or_else(|| {
             [6u32, 0, 0]
@@ -398,13 +418,9 @@ impl Workspace {
         let mut groups = lot::parse_modular_stair_groups(&original)?;
         let count = tail_offset(&groups, &original)?;
         let mut removed = None;
-        let mut owner = None;
-        let mut created = false;
-        let mut face = None;
-        // Hold a cleanup guard until the helper is referenced by an undoable command.
-        let mut helper = PendingHelper(None);
+        let mut edit = Rows::default();
         if gesture.tool == 17 {
-            face = self.rail_edit(&mut groups, gesture, points[1], level)?;
+            edit.face = self.rail_edit(&mut groups, gesture, points[1], level)?;
         } else if gesture.modifiers & 1 != 0 || matches!(gesture.tool, 12 | 50) {
             let index = groups
                 .iter()
@@ -412,7 +428,7 @@ impl Workspace {
                 .context("no flight to remove")?;
             let path = self.remove_stair(&mut groups, index)?;
             removed = Some(path.id);
-            owner = Some(path.owner);
+            edit.owner = Some(path.owner);
         } else {
             let path = self.layout(gesture, points, level)?;
             ensure!(
@@ -429,23 +445,43 @@ impl Workspace {
                 }),
                 "stair intersects another flight"
             );
+            let id = owner(self, &path)?;
+            edit.face = Some(self.register_stair(&mut groups, gesture, path, id)?);
+            edit.created = true;
+            edit.owner = Some(id);
+        }
+        let empty = self.ordinal(EMPTY)?;
+        self.streams
+            .insert(key, encode(&groups, &original, count, removed, empty)?);
+        Ok(edit)
+    }
+
+    pub(in crate::saved_native_reader::tool_edit) fn stair(
+        mut self,
+        gesture: &Gesture,
+        points: [[f32; 2]; 2],
+        level: i32,
+    ) -> Result<bool> {
+        let lot_id = self.lot;
+        // Hold a cleanup guard until the helper is referenced by an undoable command.
+        let mut helper = PendingHelper(None);
+        let Rows {
+            face,
+            owner,
+            created,
+        } = self.stair_rows(gesture, points, level, |work, path| {
             let product =
                 lists::stair_owner().context("no staircase helper in the installed catalog")?;
             let id = object_factory::create_pinned(product, &[]);
             ensure!(id != 0, "failed to create stair owner");
             helper.0 = Some(id);
-            let (position, facing) = self.stair_pose(&path)?;
+            let (position, facing) = work.stair_pose(path)?;
             ensure!(
                 add_object_to_managers(id, lot_id, position, facing) != 0,
                 "stair helper placement failed"
             );
-            face = Some(self.register_stair(&mut groups, gesture, path, id)?);
-            created = true;
-            owner = Some(id);
-        }
-        let empty = self.ordinal(EMPTY)?;
-        self.streams
-            .insert(key, encode(&groups, &original, count, removed, empty)?);
+            Ok(id)
+        })?;
         let mut change = self.finish()?;
         let face = face
             .filter(|face| face.3.as_ref().is_some_and(|s| !s.is_empty()) || face.2[1] != EMPTY);

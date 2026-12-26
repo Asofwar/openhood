@@ -1169,9 +1169,9 @@ fn an_ordinary_object_costs_money_in_the_blueprint_mode() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The object may refuse its place only once the family can pay for it.
+/// The original asks the object about its place before it looks at the money.
 #[test]
-fn the_funds_are_checked_before_an_object_may_refuse_its_place() -> anyhow::Result<()> {
+fn an_object_may_refuse_its_place_before_the_funds_are_checked() -> anyhow::Result<()> {
     use crate::{display_levels, user_tools::funds};
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let _mounted = mount([object(1, None)])?;
@@ -1190,11 +1190,11 @@ fn the_funds_are_checked_before_an_object_may_refuse_its_place() -> anyhow::Resu
     };
     let results = [put_down(99), put_down(100)];
     display_levels::reset();
-    use tool_edit::Placing::{CannotAfford, Invalid};
-    let asked = vec![(51, 0, 0), (49, 0, 0)];
-    let refused = [asked.clone(), vec![(26, id, 0)]].concat();
+    use tool_edit::Placing::Invalid;
+    let asked = vec![(26, id, 0)];
     let no = "the object's script refused its place";
-    assert_eq!(results, [(CannotAfford, asked), (Invalid(no), refused)]);
+    let refused = (Invalid(no), asked.clone());
+    assert_eq!(results, [refused.clone(), refused]);
     Ok(())
 }
 

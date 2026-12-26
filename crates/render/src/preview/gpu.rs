@@ -38,7 +38,7 @@ pub use scene::{
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
-pub use terrain_paint::TerrainPaintLayer;
+pub use terrain_paint::{TerrainPaintGpu, TerrainPaintLayer};
 pub use world_terrain::{
     GpuFarTerrainAtlas, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
     WorldTerrainNormalMaps, WorldTerrainPaint,
@@ -239,6 +239,19 @@ impl GpuMesh {
     /// Restore the terrain cells exposed by demolition while preserving
     /// the lot's material and terrain paint bindings.
     pub fn restore_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        self.replace_ground_cells(device, mesh)?;
+        // The base texture already carries world ground. Keep live world
+        // sampling when available, but drop every authored local layer.
+        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
+            paint.binding = paint.world_only()?.binding;
+            Some(paint)
+        });
+        Ok(())
+    }
+
+    /// Cut and close cells of the terrain under a changed building. All of
+    /// its paint stays.
+    pub fn replace_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
         ensure!(
             mesh.parts.len() == self.draws.len(),
             "mismatched terrain materials"
@@ -252,12 +265,6 @@ impl GpuMesh {
         };
         self.triangles = buffer("Restored ground triangles", &mesh.triangles);
         self.lines = buffer("Restored ground lines", &mesh.lines);
-        // The base texture already carries world ground. Keep live world
-        // sampling when available, but drop every authored local layer.
-        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
-            paint.binding = paint.world_only()?.binding;
-            Some(paint)
-        });
         self.draws.clone_from(&mesh.parts);
         self.vertex_count = mesh.vertices.len();
         self.update_terrain_vertices(device, mesh)
@@ -472,6 +479,16 @@ impl GpuMesh {
         self.terrain_paint = Some(paint);
         self.mark_as_terrain();
         true
+    }
+
+    /// The live paint of this terrain, to be repainted away from the frames.
+    pub fn terrain_paint(&self) -> Option<TerrainPaintGpu> {
+        self.terrain_paint.clone()
+    }
+
+    /// Shows a repainted copy of this mesh's [`GpuMesh::terrain_paint`].
+    pub fn replace_terrain_paint(&mut self, paint: TerrainPaintGpu) {
+        self.terrain_paint = Some(paint);
     }
 
     /// Returns whether scene draws use a live terrain paint material on this mesh.
@@ -1712,6 +1729,17 @@ impl PreviewRenderer {
         )?;
         mesh.terrain_paint = Some(paint);
         Ok(())
+    }
+
+    /// The paint with other local layers over the same world ground.
+    pub fn repaint_terrain(
+        &self,
+        gpu: (&Device, &Queue),
+        paint: &TerrainPaintGpu,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+    ) -> Result<TerrainPaintGpu> {
+        paint.repaint(gpu, &self.terrain_paint_layout, layers, mask_size)
     }
 
     /// Attaches source world ground mips and their signed masks beneath any local paint.
