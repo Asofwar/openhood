@@ -8,6 +8,8 @@ use super::{
     view::{BillboardInstance, CameraView, Instance, InstanceTransform, FOV_Y},
     PixelLayout, PreparedCube, PreparedMesh, PreparedTexture, Vertex,
 };
+use oh_formats::rcol::Blend;
+
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload, upload_levels};
 
@@ -151,6 +153,8 @@ pub struct GpuMesh {
     baked_lot_parts: Vec<Option<BindGroup>>,
     lighting_parts: Vec<Option<BindGroup>>,
     interior_lightmaps: Option<InteriorLightmapMesh>,
+    /// Parts that mix with the solid scene, from [`PreviewRenderer::set_mesh_blends`].
+    overlays: Vec<Overlay>,
     center: Vec3,
     radius: f32,
 }
@@ -179,6 +183,21 @@ pub struct InteriorLightmapPart {
     /// Factor that turns the stored second UV set into light-map coordinates:
     /// 1/32768 for floors and 1/4096 for walls, as in the original vertex shaders.
     pub uv_scale: f32,
+}
+
+/// A part that mixes with the solid scene.
+struct Overlay {
+    part: usize,
+    blend: Blend,
+    /// The factors of an unlit material.
+    binding: Option<BindGroup>,
+}
+
+/// Pipelines of the parts that mix with the solid scene.
+struct OverlayPipelines {
+    alpha: RenderPipeline,
+    glass: RenderPipeline,
+    glow: RenderPipeline,
 }
 
 /// Pipelines that replace the regular material pipeline for selected draw ranges.
@@ -389,10 +408,22 @@ impl GpuMesh {
                 .drop_shadows
                 .binary_search_by_key(&part, |shadow| shadow.ordinal)
                 .is_err()
+            && !self.is_overlay(part)
             && self
                 .mirrors
                 .as_ref()
                 .is_none_or(|mirrors| mirrors.ordinals.binary_search(&part).is_err())
+    }
+
+    fn is_overlay(&self, part: usize) -> bool {
+        self.overlays.iter().any(|overlay| overlay.part == part)
+    }
+
+    /// The overlays that change the scene.
+    fn visible_overlays(&self) -> impl Iterator<Item = &Overlay> {
+        self.overlays
+            .iter()
+            .filter(|overlay| !overlay.blend.is_empty())
     }
 
     /// Select the depth-only technique on this batch's copy of the model.
@@ -792,6 +823,8 @@ pub struct PreviewRenderer {
     /// For a part whose material lets no diffuse light through.
     black: BindGroup,
     neutral_view: TextureView,
+    /// Diffuse map of an unlit material without one.
+    white_view: TextureView,
     identity: Buffer,
 }
 
@@ -928,6 +961,7 @@ impl PreviewRenderer {
         };
         let (neutral_view, neutral) = plain([185, 193, 204, 255]);
         let (_, black) = plain([0, 0, 0, 255]);
+        let (white_view, _) = plain([255; 4]);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Preview shader"),
             source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
@@ -1014,6 +1048,7 @@ impl PreviewRenderer {
             neutral,
             black,
             neutral_view,
+            white_view,
             portrait: Default::default(),
             identity,
         }
@@ -1413,6 +1448,100 @@ impl PreviewRenderer {
         Ok(())
     }
 
+    /// Mixes parts with the solid scene as their materials say, instead of
+    /// drawing them like the rest of the mesh.
+    pub fn set_mesh_blends(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        parts: &[(usize, Blend)],
+    ) -> Result<()> {
+        ensure!(
+            parts.iter().all(|(part, _)| *part < mesh.draws.len()),
+            "invalid blended part"
+        );
+        mesh.overlays = parts
+            .iter()
+            .map(|&(part, blend)| {
+                let factors = match blend {
+                    Blend::Alpha => None,
+                    Blend::Glass { diffuse } => Some([diffuse, [0.; 4]]),
+                    Blend::Glow {
+                        diffuse,
+                        contour,
+                        fade,
+                    } => Some([diffuse, [contour, fade, 0., 0.]]),
+                };
+                let binding = factors.map(|factors| {
+                    let params = device.create_buffer_init(&util::BufferInitDescriptor {
+                        label: Some("Blended material"),
+                        contents: bytemuck::bytes_of(&factors),
+                        usage: BufferUsages::UNIFORM,
+                    });
+                    let view = mesh.part_images[part].map_or(&self.white_view, |index| {
+                        &mesh.materials.bindings[index].view
+                    });
+                    material_binding(
+                        device,
+                        &self.material_layout,
+                        (&self.sampler, &self.bloom_sampler),
+                        (view, &self.neutral_view),
+                        &params,
+                    )
+                });
+                Overlay {
+                    part,
+                    blend,
+                    binding,
+                }
+            })
+            .collect();
+        Ok(())
+    }
+
+    fn draw_overlays(
+        &self,
+        pass: &mut RenderPass<'_>,
+        mesh: &GpuMesh,
+        instances: &Range<u32>,
+        pipelines: &OverlayPipelines,
+    ) {
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        for overlay in mesh.visible_overlays() {
+            let part = overlay.part;
+            pass.set_pipeline(match overlay.blend {
+                Blend::Alpha => &pipelines.alpha,
+                Blend::Glass { .. } => &pipelines.glass,
+                Blend::Glow { .. } => &pipelines.glow,
+            });
+            let binding = overlay
+                .binding
+                .as_ref()
+                .unwrap_or_else(|| self.solid_binding(mesh, part, false));
+            pass.set_bind_group(1, binding, &[]);
+            InstanceDraw::Batched(instances.clone()).encode(pass, &mesh.draws[part]);
+        }
+    }
+
+    /// Glass throws a shadow like any solid part, a glow throws none.
+    fn draw_overlay_shadows(
+        &self,
+        pass: &mut RenderPass<'_>,
+        mesh: &GpuMesh,
+        instances: &InstanceDraw,
+    ) {
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        for overlay in &mesh.overlays {
+            if !matches!(overlay.blend, Blend::Glow { .. }) {
+                let part = overlay.part;
+                pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
+                instances.encode(pass, &mesh.draws[part]);
+            }
+        }
+    }
+
     /// Update only the two per-room material channels that changed. The
     /// atlas, draw ranges and all the ordinary light values stay resident.
     pub fn set_mesh_room_effects(
@@ -1543,7 +1672,20 @@ impl PreviewRenderer {
         source: &SeaMaterialSource<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget)?);
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, false)?);
+        Ok(())
+    }
+
+    /// Attaches the water of a lot, its pond, to a mesh laid out like the sea's.
+    /// It shows the sky and lets the ground through; no pick stops at it.
+    pub fn set_lot_water_surface(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        source: &SeaMaterialSource<'_>,
+        budget: usize,
+    ) -> Result<()> {
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, true)?);
         Ok(())
     }
 
@@ -1745,6 +1887,7 @@ impl PreviewRenderer {
             baked_lot_parts: Vec::new(),
             lighting_parts: Vec::new(),
             interior_lightmaps: None,
+            overlays: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
         })

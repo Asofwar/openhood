@@ -167,10 +167,15 @@ fn only_a_clip_that_plays_to_its_end_is_marked_as_ended() {
     assert!(end.reached());
 }
 
+pub(super) fn fixture_actor(id: u64, speed: f32) -> Actor {
+    actor(id, speed, false)
+}
+
 fn actor(id: u64, speed: f32, notify: bool) -> Actor {
     Actor {
         key: clip_key(key(id)),
         procedural: None,
+        root: None,
         duration: Some(duration(&resource(5, 0.125)).unwrap()),
         speed,
         notify,
