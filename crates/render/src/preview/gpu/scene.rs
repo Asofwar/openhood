@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::*;
 
+use super::sea::WaterKind;
 use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts, CameraView,
     GpuCube, GpuMesh, Instance, InstanceBatch, InstanceBuffer, InstanceDraw, PreviewRenderer,
@@ -29,6 +30,9 @@ pub use particles::{
 mod plants;
 pub(super) use plants::PlantPass;
 pub use plants::{PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex};
+mod pools;
+pub(super) use pools::layout as pool_layout;
+pub use pools::{PoolMaterial, PoolMaterialSource};
 mod probe;
 mod probe_mips;
 mod resources;
@@ -165,6 +169,8 @@ pub struct SceneEffects<'a> {
     pub indicators: &'a [IndicatorDraw<'a>],
     pub precipitation: Option<super::PrecipitationDraw<'a>>,
     pub fallback: Option<&'a GpuCube>,
+    /// How long the ripples of the pools have run.
+    pub water_seconds: f32,
     /// Grown plants, also drawn into the shadow cascades.
     pub plants: Option<PlantInstances<'a>>,
 }
@@ -182,6 +188,7 @@ pub struct SceneRenderer {
 /// The passes over a snapshot of the scene. Each is made on its first use.
 struct Refraction {
     snapshot: snapshot::Snapshot,
+    pools: Option<pools::PoolPass>,
     ghosts: Option<ghosts::GhostPass>,
     indicators: Option<indicator::IndicatorPass>,
 }
@@ -660,7 +667,15 @@ impl SceneRenderer {
             .iter()
             .filter_map(|batch| Some((batch.mesh, batch.mesh.visible_ghost(camera)?)))
             .collect();
-        let refract = !(effects.indicators.is_empty() && ghosts.is_empty());
+        let (pools, seas): (Vec<_>, Vec<_>) = scene
+            .surfaces
+            .iter()
+            .filter_map(|batch| Some((batch, batch.mesh.sea_surface.as_ref()?)))
+            .partition(|(_, water)| matches!(water.kind, WaterKind::Pool(_)));
+        let pools: Vec<_> = (pools.into_iter())
+            .map(|(batch, water)| (batch.mesh, water))
+            .collect();
+        let refract = !(effects.indicators.is_empty() && ghosts.is_empty() && pools.is_empty());
         {
             let mut pass = scene_pass(
                 &mut encoder,
@@ -726,25 +741,13 @@ impl SceneRenderer {
                 }
             }
             draw_batches(preview, &mut pass, scene, BatchPass::DropShadow);
-            let mut sea = scene
-                .surfaces
-                .iter()
-                .filter_map(|batch| {
-                    batch
-                        .mesh
-                        .sea_surface
-                        .as_ref()
-                        .map(|surface| (batch, surface))
-                })
-                .peekable();
-            if sea.peek().is_some() {
+            if !seas.is_empty() {
                 pass.set_bind_group(0, &preview.view, &[]);
                 pass.set_bind_group(2, lighting.as_ref(), &[]);
-                for (batch, surface) in sea {
-                    pass.set_pipeline(if surface.lot {
-                        &self.resources.lot_water
-                    } else {
-                        &self.resources.sea
+                for (batch, surface) in seas {
+                    pass.set_pipeline(match surface.kind {
+                        WaterKind::Sea => &self.resources.sea,
+                        _ => &self.resources.lot_water,
                     });
                     surface.draw(&mut pass, batch.mesh, batch.parts);
                 }
@@ -781,10 +784,12 @@ impl SceneRenderer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Refraction {
                 snapshot,
+                pools: pool_pass,
                 ghosts: ghost_pass,
                 indicators: indicator_pass,
             } = cache.get_or_insert_with(|| Refraction {
                 snapshot: snapshot::Snapshot::new(device),
+                pools: None,
                 ghosts: None,
                 indicators: None,
             });
@@ -801,14 +806,32 @@ impl SceneRenderer {
                 pass.prepare((device, queue), &ghosts, view);
                 pass
             });
+            let cube = probe
+                .and_then(SceneProbe::captured_cube)
+                .or(effects.fallback);
+            let pool_pass = if pools.is_empty() {
+                None
+            } else {
+                let cube = cube.context("missing pool reflection probe")?;
+                let pass = pool_pass.get_or_insert_with(|| {
+                    pools::PoolPass::new(device, preview, &snapshot.layout)
+                });
+                let view = pools::View {
+                    camera,
+                    toward_sun: direction,
+                    yaw,
+                    seconds: effects.water_seconds,
+                    linear: gamma.is_some(),
+                    bloom: bloom.is_some(),
+                };
+                pass.prepare(queue, &pools, &view);
+                Some((pass, cube))
+            };
             let draws = effects.indicators;
             let indicator_pass = if draws.is_empty() {
                 None
             } else {
-                let cube = probe
-                    .and_then(SceneProbe::captured_cube)
-                    .or(effects.fallback)
-                    .context("missing indicator reflection probe")?;
+                let cube = cube.context("missing indicator reflection probe")?;
                 let pass = indicator_pass.get_or_insert_with(|| {
                     indicator::IndicatorPass::new(device, preview, &snapshot.layout, draws.len())
                 });
@@ -827,6 +850,9 @@ impl SceneRenderer {
             );
             if self.no_fill {
                 pass.set_scissor_rect(0, 0, 0, 0);
+            }
+            if let Some((pool_pass, cube)) = pool_pass {
+                pool_pass.draw(&mut pass, preview, (cube, background), &pools);
             }
             if let Some(ghost_pass) = ghost_pass {
                 ghost_pass.draw(&mut pass, preview, background, &ghosts);

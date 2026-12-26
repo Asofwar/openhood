@@ -1,0 +1,266 @@
+//! The water of a pool over a floor that is red on one side and green on the other.
+use anyhow::Result;
+use oh_formats::rcol::Mesh;
+use oh_render::preview::{
+    prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, PixelLayout,
+    PoolMaterialSource, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
+    SceneEffects, SceneLight, SceneRenderer, StaticBatch,
+};
+
+const SIDE: u32 = 64;
+
+fn image(size: [u32; 2], data: Vec<u8>) -> PreparedTexture {
+    PreparedTexture {
+        size,
+        row_pitch: size[0] * 4,
+        layout: PixelLayout::Rgba8,
+        data,
+    }
+}
+
+fn texel(rgba: [u8; 4]) -> PreparedTexture {
+    image([1; 2], rgba.to_vec())
+}
+
+fn cube(rgba: [u8; 4]) -> PreparedCube {
+    PreparedCube {
+        faces: std::array::from_fn(|_| vec![texel(rgba)]),
+    }
+}
+
+/// Ripples without a slope, and ripples that lean to one side or the other.
+fn ripples(steep: bool) -> [Vec<PreparedTexture>; 2] {
+    let flat = [128, 128, 255, 255];
+    let leaning = [[255, 128, 128, 255], [0, 128, 128, 255]].concat();
+    [(); 2].map(|_| {
+        if steep {
+            vec![
+                image([2; 2], [leaning.clone(), leaning.clone()].concat()),
+                texel(flat),
+            ]
+        } else {
+            vec![texel(flat)]
+        }
+    })
+}
+
+struct Stage {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    preview: PreviewRenderer,
+    renderer: SceneRenderer,
+}
+
+/// One view of the pool.
+#[derive(Clone, Copy)]
+struct Look {
+    eye: [f32; 3],
+    water: bool,
+    indoors: bool,
+    steep: bool,
+    seconds: f32,
+    /// The height of a grey ceiling, if any.
+    lid: Option<f32>,
+}
+
+const ABOVE: Look = Look {
+    eye: [0., 5., 0.01],
+    water: true,
+    indoors: false,
+    steep: false,
+    seconds: 0.,
+    lid: None,
+};
+
+impl Stage {
+    fn new() -> Result<Self> {
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let settings = CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        };
+        let renderer = SceneRenderer::new(&device, &preview, settings)?;
+        Ok(Self {
+            device,
+            queue,
+            preview,
+            renderer,
+        })
+    }
+
+    fn level(&self, y: f32, [x0, x1]: [f32; 2], normal: [f32; 3], rgba: [u8; 4]) -> Result<GpuMesh> {
+        let corners = [[x0, 9.], [x1, 9.], [x1, -9.], [x0, -9.]];
+        let mesh = prepare_mesh(&Mesh {
+            positions: corners.map(|[x, z]| [x, y, z]).to_vec(),
+            normals: vec![normal; 4],
+            uvs: corners.to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        })?;
+        let images = (self.preview).upload_images(&self.device, &self.queue, &[texel(rgba)]);
+        self.preview.upload(&self.device, &mesh, &images, &[Some(0)])
+    }
+
+    fn shot(&self, look: Look) -> Result<Vec<[u8; 4]>> {
+        let (device, queue) = (&self.device, &self.queue);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let up = [0., 1., 0.];
+        let mut meshes = vec![
+            self.level(-1., [-9., 0.], up, [255, 0, 0, 255])?,
+            self.level(-1., [0., 9.], up, [0, 255, 0, 255])?,
+        ];
+        if look.water {
+            let room = [f32::from(u8::from(look.indoors)), 0., 0.];
+            let mut water = self.level(0., [-9., 9.], room, [0; 4])?;
+            let ripples = ripples(look.steep);
+            let material = self.preview.upload_pool_material(
+                device,
+                queue,
+                &PoolMaterialSource {
+                    ripples: ripples.each_ref().map(Vec::as_slice),
+                    sky: &cube([255; 4]),
+                },
+            )?;
+            water.set_pool_water(&material);
+            meshes.push(water);
+        }
+        if let Some(y) = look.lid {
+            meshes.push(self.level(y, [-9., 9.], up, [128, 128, 128, 255])?);
+        }
+        let surfaces: Vec<_> = meshes
+            .iter()
+            .map(|mesh| StaticBatch { mesh, parts: None })
+            .collect();
+        // So large a coefficient leaves the values as they are.
+        let view = CameraView::look_at(look.eye, [0.; 3], 1., [0.1, 50.])?
+            .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        let target = RenderTarget::new(device, [SIDE; 2]);
+        let sky = self.preview.upload_cube(device, queue, &cube([0, 0, 255, 255]))?;
+        self.renderer.draw_with_effects(
+            (device, queue),
+            &self.preview,
+            &target,
+            (&view, 0., None, None),
+            &SceneBatches {
+                surfaces: &surfaces,
+                objects: None,
+            },
+            (
+                SceneLight {
+                    shadows: false,
+                    toward_light: [0., 1., 0.],
+                    ..Default::default()
+                },
+                SceneEffects {
+                    fallback: Some(&sky),
+                    water_seconds: look.seconds,
+                    ..Default::default()
+                },
+            ),
+        )?;
+        let pitch = 256;
+        let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(pitch * SIDE),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.color.texture().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixels,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            target.color.texture().size(),
+        );
+        encoder.map_buffer_on_submit(&pixels, wgpu::MapMode::Read, .., |result| result.unwrap());
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        assert_eq!(
+            pollster::block_on(scope.pop()).map(|error| error.to_string()),
+            None
+        );
+        let bytes = pixels.slice(..).get_mapped_range()?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|texel| texel.try_into().unwrap())
+            .collect())
+    }
+}
+
+fn differing(a: &[[u8; 4]], b: &[[u8; 4]]) -> usize {
+    let far = |(a, b): (&[u8; 4], &[u8; 4])| (0..3).any(|i| a[i].abs_diff(b[i]) > 8);
+    a.iter().zip(b).filter(|&pair| far(pair)).count()
+}
+
+fn blue(pixels: &[[u8; 4]]) -> u32 {
+    pixels.iter().map(|rgba| u32::from(rgba[2])).sum::<u32>() / (SIDE * SIDE)
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_pool_shows_what_is_in_it_through_moving_ripples() -> Result<()> {
+    let stage = Stage::new()?;
+    let dry = stage.shot(Look {
+        water: false,
+        ..ABOVE
+    })?;
+    let middle = |pixels: &[[u8; 4]], x: u32| pixels[(SIDE / 2 * SIDE + x) as usize];
+    let sides = [20, 44].map(|x| middle(&dry, x));
+    assert!(sides[0][1] > 40 && sides[1][0] > 40, "{sides:?}");
+    // Away from the glint of the sun, still water outdoors changes nothing.
+    let still = stage.shot(ABOVE)?;
+    for x in [8, 20, 44, 56] {
+        let [a, b] = [&dry, &still].map(|shot| middle(shot, x));
+        assert!((0..3).all(|i| a[i].abs_diff(b[i]) <= 8), "{a:?} {b:?}");
+    }
+    // Indoors the ripples bend what lies below them, and they move.
+    let indoors = Look {
+        indoors: true,
+        steep: true,
+        ..ABOVE
+    };
+    let bent = stage.shot(indoors)?;
+    let red = |pixels: &[[u8; 4]]| pixels.iter().filter(|p| p[0] > p[1]).count();
+    assert!(differing(&dry, &bent) > 20, "{} of {}", red(&bent), red(&dry));
+    let later = stage.shot(Look {
+        seconds: 12.,
+        ..indoors
+    })?;
+    assert!(differing(&bent, &later) > 20);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_pool_mirrors_the_sky_at_a_low_angle_below_what_covers_it() -> Result<()> {
+    let stage = Stage::new()?;
+    let low = Look {
+        eye: [0., 1., 6.],
+        ..ABOVE
+    };
+    let dry = stage.shot(Look {
+        water: false,
+        ..low
+    })?;
+    let wet = stage.shot(low)?;
+    assert!(blue(&wet) > blue(&dry) + 40, "{} {}", blue(&wet), blue(&dry));
+    let covered = Look {
+        lid: Some(0.5),
+        ..low
+    };
+    let bare = Look {
+        water: false,
+        ..covered
+    };
+    assert_eq!(differing(&stage.shot(covered)?, &stage.shot(bare)?), 0);
+    Ok(())
+}

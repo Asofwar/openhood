@@ -78,8 +78,15 @@ impl SeaMaterialSource<'_> {
 
 pub(super) struct SeaSurface {
     pub(super) binding: BindGroup,
-    /// Water of a lot instead of the sea.
-    pub(super) lot: bool,
+    pub(super) kind: WaterKind,
+}
+
+pub(super) enum WaterKind {
+    Sea,
+    /// The pond of a lot.
+    Lot,
+    /// Drawn over a snapshot of the scene, with the view in this buffer.
+    Pool(Buffer),
 }
 
 pub(super) fn layout(device: &Device) -> BindGroupLayout {
@@ -124,7 +131,7 @@ pub(super) fn upload(
     layout: &BindGroupLayout,
     source: &SeaMaterialSource<'_>,
     budget: usize,
-    lot: bool,
+    kind: WaterKind,
 ) -> Result<SeaSurface> {
     let (plan, bytes) = source.plan(&device.limits())?;
     ensure!(bytes <= budget, "sea material exceeds the GPU budget");
@@ -183,7 +190,7 @@ pub(super) fn upload(
             entry(7, parameters.as_entire_binding()),
         ],
     });
-    Ok(SeaSurface { binding, lot })
+    Ok(SeaSurface { binding, kind })
 }
 
 pub(super) fn pipeline(

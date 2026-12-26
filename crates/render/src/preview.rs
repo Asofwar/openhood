@@ -13,7 +13,7 @@ pub use gpu::{
     HeadLights, HeadPipeline, IndicatorDraw, Influence, InstanceBatch, InstanceBuffer,
     InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting, ParticleModel, ParticleModelDraw,
     ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PickSample,
-    PickedGeometry, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PortraitProgram,
+    PickedGeometry, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource, PortraitProgram,
     PortraitSurface, PrecipitationDraw, PreparedTerrainShadow, PreviewRenderer, RenderTarget,
     SceneBatches, SceneEffects, SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer,
     SceneSurface, SceneTimes, SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline,

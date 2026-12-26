@@ -32,7 +32,7 @@ pub use precipitation::PrecipitationDraw;
 pub use scene::{
     BurntFloor, BurntMaterial, BurntVertex, GhostFrame, GhostMaterial, GhostSurface, IndicatorDraw,
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
-    PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex,
+    PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
     PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneProbe,
     SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
@@ -855,6 +855,7 @@ pub struct PreviewRenderer {
     material_layout: BindGroupLayout,
     terrain_paint_layout: BindGroupLayout,
     sea_layout: BindGroupLayout,
+    pool_layout: BindGroupLayout,
     world_only_parameters: Buffer,
     far_tile_parameters: Buffer,
     sampler: Sampler,
@@ -1067,6 +1068,7 @@ impl PreviewRenderer {
             material_layout,
             terrain_paint_layout: terrain_paint::layout(device),
             sea_layout: sea::layout(device),
+            pool_layout: scene::pool_layout(device),
             world_only_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("World-only terrain paint parameters"),
                 contents: bytemuck::bytes_of(&[0.0f32; 4]),
@@ -1714,7 +1716,7 @@ impl PreviewRenderer {
         source: &SeaMaterialSource<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, false)?);
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, sea::WaterKind::Sea)?);
         Ok(())
     }
 
@@ -1727,7 +1729,7 @@ impl PreviewRenderer {
         source: &SeaMaterialSource<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, true)?);
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, sea::WaterKind::Lot)?);
         Ok(())
     }
 
