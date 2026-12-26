@@ -217,6 +217,23 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
     Some((at.level, i32::from(at.room.unwrap_or(-1))))
 }
 
+/// Whether the object of a saved placement was destroyed or sold. The files of
+/// the lot list it for as long as the lot is open.
+fn is_gone(reader: &Reader, guid: u64) -> bool {
+    reader.world.handle_for_guid(guid).is_none() || reader.tool_history.removed.contains(&guid)
+}
+
+/// The placements whose object is gone. The rooms lose the light of those,
+/// but not of a lamp whose model is only hidden from the view.
+pub(crate) fn gone_objects(owners: &[u64]) -> Option<Vec<u64>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    let owners = owners.iter().copied();
+    Some(owners.filter(|&guid| is_gone(reader, guid)).collect())
+}
+
 /// The saved models a view of the lot leaves out: hidden ones and those whose
 /// object is gone.
 pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
@@ -228,11 +245,7 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
         owners
             .iter()
             .copied()
-            .filter(|&guid| {
-                reader.world.handle_for_guid(guid).is_none()
-                    || reader.tool_history.removed.contains(&guid)
-                    || !model_visible(reader, guid)
-            })
+            .filter(|&guid| is_gone(reader, guid) || !model_visible(reader, guid))
             .collect(),
     )
 }
@@ -1373,8 +1386,10 @@ mod tests {
         )?;
         assert!(reader::begin_initialization(mounted.handle()));
         assert!(suppressed_models(&[guid]).unwrap().is_empty());
+        assert!(gone_objects(&[guid]).unwrap().is_empty());
         assert!(reader::destroy_saved(guid)?.is_some());
         assert_eq!(suppressed_models(&[guid]).unwrap(), [guid]);
+        assert_eq!(gone_objects(&[guid]).unwrap(), [guid]);
         Ok(())
     }
 

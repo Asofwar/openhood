@@ -2248,6 +2248,18 @@ impl OpenLot {
         }
     }
 
+    /// The objects that light the rooms or stand in their light.
+    pub fn light_owners(&self) -> &[u64] {
+        (self.lot_lighting.as_ref()).map_or(&[], |job| job.owners())
+    }
+
+    /// Lights the rooms without the owners whose object has left the lot.
+    pub fn set_gone_lights(&mut self, owners: &[u64]) {
+        if let Some(job) = &mut self.lot_lighting {
+            job.set_gone(owners);
+        }
+    }
+
     /// Reports whether the selected lot's room lighting has been built.
     pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
         self.lot_lighting

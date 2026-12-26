@@ -2132,6 +2132,9 @@ impl SavedSceneRenderer {
             .unwrap_or_default();
         lot.set_suppressed_models(&suppressed);
         lot.set_faded_models(&faded);
+        if let Some((sources, _)) = live {
+            lot.set_gone_lights(&sources.materials.gone(lot.light_owners())?);
+        }
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)
