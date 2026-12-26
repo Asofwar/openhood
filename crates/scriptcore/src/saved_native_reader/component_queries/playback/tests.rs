@@ -77,8 +77,6 @@ pub(in crate::saved_native_reader) fn resource_with_table(
     bytes
 }
 
-/// The side belongs to the clip: a queued one brings its own, and the last
-/// pose of a clip stays on it.
 /// A small puppy asks for such a pose after a reset. A sample of it would
 /// fail every reader of the pose, and the first look-at would end the session.
 #[test]
@@ -103,6 +101,8 @@ fn a_pose_without_a_clip_ends_the_old_one_and_contributes_nothing() {
     assert_eq!(shown(&tracks), [1, 4]);
 }
 
+/// The side belongs to the clip: a queued one brings its own, and the last
+/// pose of a clip stays on it.
 #[test]
 fn a_clip_plays_on_the_side_its_driver_chose() {
     let ticket = |mirrored| {
