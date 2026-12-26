@@ -35,19 +35,10 @@ pub(crate) fn for_save(slot: &crate::save_slot::IndexedSaveSlot) -> Result<SkyTi
             .any(|entry| entry.tgi == KEY),
         "active save overrides the installed SkyCommon.ini"
     );
-    let installed = slot.installed_base()?;
-    let mut entries = installed.entries().iter().filter(|entry| entry.tgi == KEY);
-    let entry = entries
-        .next()
-        .context("installed world lacks SkyCommon.ini")?;
-    ensure!(
-        entries.next().is_none(),
-        "multiple SkyCommon.ini resources in the installed world"
-    );
-    parse(&installed.read(entry)?)
+    for_world(slot.installed_base()?, shared)
 }
 
-/// The sky of an installed world without a save. Some worlds have no
+/// The sky of an installed world, played from a save or new. Some worlds have no
 /// `SkyCommon.ini` of their own and use the one all worlds share.
 #[cfg(native_stubs)]
 pub(crate) fn for_world(
@@ -174,6 +165,18 @@ mod tests {
                 sunset: 18.1
             }
         );
+        Ok(())
+    }
+
+    /// Sunset Valley has no sky of its own, so a save of it takes the shared one.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_world_without_its_own_sky_takes_the_shared_one() -> Result<()> {
+        let empty = oh_dbpf::Package::from_bytes(oh_dbpf::PackageWriter::new().finish()?)?;
+        let shared = || Some(b"[MiscSkyParams]\nSunriseTime=6.0\nSunsetTime=18.0\n".to_vec());
+        let times = for_world(&empty, shared)?;
+        assert_eq!((times.sunrise, times.sunset), (6.0, 18.0));
+        assert!(for_world(&empty, || None).is_err());
         Ok(())
     }
 

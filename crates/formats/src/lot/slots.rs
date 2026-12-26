@@ -84,29 +84,16 @@ impl SlotTable {
         (slot.offset.is_none() && slot.flags.unwrap_or(0) & 0x0080_0000 == 0).then_some(slot.matrix)
     }
 
-    /// Searches the decoded attachment slot categories in native lookup order.
-    ///
-    /// Names found only in the last two tables lack an attachment frame.
+    /// The slot an attachment by name uses: the first row with the name in
+    /// any of the five tables, each of which gives its static frame.
     pub fn attachment_slot(&self, name: u32) -> Result<Option<&StaticSlot>, Error> {
-        if name == 0 {
-            return Ok(None);
-        }
-        let slot = self
-            .routing
-            .iter()
-            .chain(&self.containment)
-            .chain(&self.effects)
-            .find(|slot| slot.name_hash == name);
-        match slot {
+        match self.named_slot(name) {
             // Bit 30 of a containment row only selects the link kind the
             // native world receives; the attached pose does not read it.
             Some(slot) if slot.offset.is_some() || slot.flags.unwrap_or(0) & 0x0080_0000 != 0 => {
                 Err(Error::Invalid("unsupported attachment slot adjustment"))
             }
-            None if self.other.iter().any(|slot| slot.name_hash == name) => {
-                Err(Error::Invalid("unsupported attachment slot category"))
-            }
-            _ => Ok(slot),
+            slot => Ok(slot),
         }
     }
 }
@@ -385,7 +372,9 @@ mod tests {
         chunk.extend_from_slice(&(FX_SLOT + 1).to_le_bytes());
         chunk.extend_from_slice(&[0; 4 + 48 + 4]);
         let slots = parse_slot_table(&rcol(&chunk)).unwrap();
-        assert!(slots.attachment_slot(FX_SLOT + 1).is_err());
+        // The last two tables attach like the others.
+        let last = slots.attachment_slot(FX_SLOT + 1).unwrap().unwrap();
+        assert_eq!(slots.named_slot(FX_SLOT + 1), Some(last));
         assert_eq!(slots.named_slot(FX_SLOT + 1).unwrap().matrix, [[0.; 4]; 3]);
         assert_eq!(slots.named_slot(FX_SLOT + 2), None);
         assert_eq!(slots.attachment_slot(FX_SLOT + 2).unwrap(), None);
