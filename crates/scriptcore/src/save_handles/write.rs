@@ -20,6 +20,7 @@ use std::{
     ffi::{c_void, OsStr, OsString},
     fs::File,
     io::Write,
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, TryLockError},
     time::Instant,
@@ -414,12 +415,22 @@ fn write_game(handle: u32, travel: bool, traveling: bool) -> u32 {
         };
         target.clone()
     };
+    // The slot that was deleted for a save still in progress is its own.
     let Some(_guard) = reserve() else { return 16 };
+    run_save(&name, travel, |phase| {
+        Active::capture()?.save_slot(Arc::clone(&name), travel, traveling, phase)
+    })
+}
+
+/// Runs the work of one save and returns its code for the scripts. They tell
+/// the player about any but zero and go on, also when they save to quit, so
+/// neither an error nor a panic may end the process here.
+fn run_save(name: &OsStr, travel: bool, work: impl FnOnce(&mut u32) -> Result<()>) -> u32 {
     let mut phase = 2;
-    let result = Active::capture()
-        .and_then(|active| active.save_slot(Arc::clone(&name), travel, traveling, &mut phase));
+    let result = catch_unwind(AssertUnwindSafe(|| work(&mut phase)))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the save panicked")));
     if !travel {
-        save_changes::finish_replacement(&name, result.is_ok());
+        save_changes::finish_replacement(name, result.is_ok());
     }
     if let Err(error) = result {
         let _ = writeln!(
@@ -569,6 +580,19 @@ mod tests {
         let marker = world_marker("Sunset Valley_0x0859db3c.nhd")?;
         assert_eq!(marker, b"Sunset Valley_0x0859db3c\0\n");
         Ok(())
+    }
+
+    #[test]
+    fn a_save_that_fails_in_any_way_answers_the_scripts() {
+        let name = OsStr::new("Quit.sims3");
+        // As a travel save, which leaves the slots of the other tests alone.
+        assert_eq!(run_save(name, true, |_| Ok(())), 0);
+        let full = run_save(name, true, |phase| {
+            *phase = 15;
+            Err(std::io::Error::from_raw_os_error(112).into())
+        });
+        assert_eq!(full, 15);
+        assert_eq!(run_save(name, true, |_| panic!("a broken object")), 2);
     }
 
     #[test]

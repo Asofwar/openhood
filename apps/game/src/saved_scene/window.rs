@@ -596,6 +596,11 @@ pub(crate) trait WindowDriver {
     /// The game's current speed: 0 is a pause, 1 to 4 are Normal to Skip.
     fn current_speed(&mut self) -> Result<i32>;
     fn selected_actor(&mut self) -> Result<Option<u64>>;
+    /// Tells the game that the player closes the window. The game asks about
+    /// the unsaved progress and leaves the scene, or it stays.
+    fn ask_to_quit(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Whether the last step found that the game has left the live scene.
     fn ended(&mut self) -> Result<bool> {
         Ok(false)
@@ -634,6 +639,9 @@ pub(crate) struct LiveWindow {
     pub(crate) keep_speed: Option<i32>,
     /// The input an unattended session gets, from `OPENHOOD_LIVE_INPUT`.
     pub(crate) input: Option<LiveInput>,
+    /// Somebody can answer the game when the window is closed. Otherwise the
+    /// session ends at once, as every measured one does.
+    pub(crate) attended: bool,
     /// Where the window opens, or the default place.
     placement: Option<egui::ViewportInfo>,
 }
@@ -733,6 +741,7 @@ impl LiveWindow {
             worker: None,
             keep_speed: None,
             input: None,
+            attended: false,
             placement: None,
         }
     }
@@ -754,6 +763,7 @@ impl LiveWindow {
         let session = Session {
             recording,
             input: self.input.map(input::Player::new),
+            attended: self.attended && target.is_none(),
             worker: self.worker,
             placement: self.placement,
             ..Session::new(self.surface, link, target)
@@ -886,6 +896,11 @@ struct Session {
     samples: Option<std::io::BufWriter<std::fs::File>>,
     /// The window closes in order, not because of its device.
     closing: bool,
+    /// The game decides whether a window that the player closes may go.
+    attended: bool,
+    /// The window heard of a close request in its last pass. An unseen window
+    /// hears of the same one again until it is drawn.
+    close_heard: bool,
     /// Where the window last was, for the one that follows it.
     placement: Option<egui::ViewportInfo>,
     /// How many windows ended in a panic of egui's renderer.
@@ -911,6 +926,8 @@ impl Session {
             clock: std::time::Instant::now(),
             samples: None,
             closing: false,
+            attended: false,
+            close_heard: false,
             placement: None,
             panics: 0,
             returning: false,
@@ -1086,7 +1103,6 @@ impl Session {
     /// Learns what the next window must take over. A minimised window has no
     /// place of its own, so the last visible one is kept.
     fn note_window(&mut self, window: &egui::ViewportInfo) {
-        self.closing |= window.close_requested();
         if window.minimized == Some(true) {
             self.placement
                 .get_or_insert_with(Default::default)
@@ -1094,6 +1110,24 @@ impl Session {
         } else {
             self.placement = Some(window.clone());
         }
+    }
+
+    /// Takes a request to close the window. Returns whether the window stays,
+    /// because the game has to ask its player first.
+    fn hear_close(&mut self, requested: bool) -> bool {
+        let known = std::mem::replace(&mut self.close_heard, requested);
+        if !requested || self.closing {
+            return false;
+        }
+        if !self.attended {
+            self.closing = true;
+            return false;
+        }
+        if !known {
+            println!("BOOT_STAGE\tthe window was closed, the game asks its player");
+            self.steps.link.ask_game_to_quit();
+        }
+        true
     }
 
     fn reached_target(&self) -> bool {
@@ -1450,6 +1484,9 @@ impl LiveApp<'_> {
     /// minimised window, and when a requested redraw is overdue. eframe then
     /// calls it only on request, ten times a second at most.
     fn logic_pass(&mut self, ctx: &egui::Context) {
+        // Also before a pass that is not drawn: eframe closes the window after
+        // any call that does not refuse the request.
+        self.hear_close(ctx);
         if !std::mem::replace(&mut self.undrawn, true) {
             // Only the next call can tell whether this pass was drawn.
             self.request_frame(ctx);
@@ -1471,6 +1508,17 @@ impl LiveApp<'_> {
             }
         }
         self.request_frame(ctx);
+    }
+
+    /// Keeps a window open that the player closes until the game has asked.
+    fn hear_close(&mut self, ctx: &egui::Context) {
+        if self.ends() {
+            return;
+        }
+        let requested = ctx.input(|input| input.viewport().close_requested());
+        if self.session.hear_close(requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
     }
 
     /// Asks eframe for the next frame.
@@ -1506,6 +1554,12 @@ impl LiveApp<'_> {
         for order in player.feed(now, ctx.pixels_per_point(), raw) {
             match order {
                 input::Order::Picture(path) => input::save_picture(ctx, path),
+                input::Order::CloseButton => {
+                    // The script answers the game from here on.
+                    self.session.attended = true;
+                    let window = raw.viewports.entry(raw.viewport_id).or_default();
+                    window.events.push(egui::ViewportEvent::Close);
+                }
                 input::Order::Close => {
                     self.session.closing = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1520,10 +1574,11 @@ impl LiveApp<'_> {
     }
 
     /// Closes a window that cannot go on. If the player had asked for it
-    /// before, no other window follows.
+    /// before, no other window follows, or the game asks in the next one.
     fn leave(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.leaving, true) {
-            self.session.closing |= ctx.input(|input| input.viewport().close_requested());
+            let requested = ctx.input(|input| input.viewport().close_requested());
+            self.session.hear_close(requested);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         self.request_frame(ctx);
@@ -1533,6 +1588,7 @@ impl LiveApp<'_> {
     fn pass(&mut self, ui: &mut egui::Ui) {
         self.undrawn = false;
         self.session.steps.link.set_unseen(false);
+        self.hear_close(ui.ctx());
         // After a device loss this pass adds no shape, so egui's renderer has
         // nothing to upload, and the window closes. `Session::present` decides
         // whether the session goes on in a new window or without one.
@@ -1699,6 +1755,56 @@ pub(super) mod tests {
         assert!(!session.minimized());
         assert_eq!(session.viewport().position, Some(egui::pos2(60., 5.)));
         assert!(!session.closing);
+    }
+
+    /// The game of an attended session is told of each press of the close
+    /// button, and the window stays. Nobody could answer in another session.
+    #[test]
+    fn a_closed_window_stays_only_while_a_player_can_answer_the_game() {
+        for attended in [false, true] {
+            let (link, _server) = step::pair();
+            let mut session = Session::new(Surface::new(7, no_display), link, None);
+            session.attended = attended;
+            assert!(!session.hear_close(false) && !session.closing);
+            assert_eq!(session.hear_close(true), attended);
+            assert_eq!(session.closing, !attended);
+            assert_eq!(session.steps.link.game_is_asked(), attended);
+            // An unseen window hears of the same press again.
+            session.steps.link.forget_question();
+            assert_eq!(session.hear_close(true), attended);
+            assert!(!session.steps.link.game_is_asked());
+            session.hear_close(false);
+            session.hear_close(true);
+            assert_eq!(session.steps.link.game_is_asked(), attended);
+            // The game left: its own request to close is not a new question.
+            session.closing = true;
+            assert!(!session.hear_close(true));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, draws no scene"]
+    fn eframe_keeps_an_attended_window_open_seen_or_not() -> Result<()> {
+        let source = hud::Source::empty_fixture();
+        let (window, _) = unseen_session(source, None, [0, 0], |rig| {
+            rig.app.session.attended = true;
+            rig.drawn();
+            let mut asked = egui::RawInput::default();
+            let root = asked.viewports.entry(egui::ViewportId::ROOT).or_default();
+            root.events.push(egui::ViewportEvent::Close);
+            let stays = egui::ViewportCommand::CancelClose;
+            // Also the first call after a drawn pass, which may be a hidden one.
+            for _ in 0..3 {
+                let output = rig.ctx.run_logic(&asked, |ctx| rig.app.logic_pass(ctx));
+                let commands: Vec<_> = output.viewport_commands.into_values().flatten().collect();
+                assert!(commands.contains(&stays), "{commands:?}");
+                assert!(!commands.contains(&egui::ViewportCommand::Close));
+            }
+            assert!(!rig.app.session.closing);
+            rig.hide(3);
+            assert_eq!(rig.game.lock().unwrap().quits, 1);
+        })?;
+        window.map(drop)
     }
 
     #[test]
@@ -1936,6 +2042,7 @@ pub(super) mod tests {
             native_profile: None,
             worker: Some(sender.clone()),
             keep_speed: None,
+            attended: false,
             input: None,
             placement: Some(egui::ViewportInfo {
                 outer_rect: Some(outside),
@@ -2588,6 +2695,10 @@ pub(super) mod tests {
 
         fn selected_actor(&mut self) -> Result<Option<u64>> {
             Ok(None)
+        }
+
+        fn ask_to_quit(&mut self) -> Result<()> {
+            self.game.ask_to_quit()
         }
 
         fn ended(&mut self) -> Result<bool> {

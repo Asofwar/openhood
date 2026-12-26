@@ -1366,6 +1366,55 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_or_a_locked_slot_leaves_the_old_save_whole() -> Result<()> {
+        const DISK_FULL: i32 = 112;
+        const READ_ONLY_SHARE: u32 = 1;
+        let tmp = tempfile::tempdir()?;
+        let (mut slots, _) = store_with_an_old_version(tmp.path())?;
+        let source = slots.lookup("Live.sims3")?.context("a save")?;
+        let before = slots.versions()?.len();
+        let root = slots.root.clone();
+        let assert_kept = |slots: &Slots| -> Result<()> {
+            assert_eq!(slots.versions()?.len(), before, "a half save stays");
+            assert_slots_whole(slots)?;
+            // What the next start of the game finds.
+            assert_slots_whole(&Slots::open(None, root.clone())?)
+        };
+
+        let full = slots.publish_slot(&source, "Live.sims3", true, |dir| {
+            fs::write(dir.join("world.nhd"), b"ha")?;
+            Err(io::Error::from_raw_os_error(DISK_FULL).into())
+        });
+        assert!(full.is_err());
+        assert_kept(&slots)?;
+
+        let next = |dir: &Path| Ok(fs::write(dir.join("world.nhd"), b"next")?);
+        let index = slots.root.join("slots.json");
+        for held in [index, source.join("world.nhd")] {
+            // Another program reads the file and lets nobody else open it, or
+            // for the index nobody replace it.
+            let share = if held.ends_with("slots.json") {
+                READ_ONLY_SHARE
+            } else {
+                0
+            };
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(&held)?;
+            let locked = slots.publish_slot(&source, "Live.sims3", true, next);
+            assert!(locked.is_err(), "{}", held.display());
+            drop(lock);
+            assert_kept(&slots)?;
+        }
+
+        slots.publish_slot(&source, "Live.sims3", true, next)?;
+        assert_eq!(world_of(&slots, "Live.sims3")?, b"next");
+        assert_eq!(world_of(&slots, "Live.sims3.backup")?, b"latest");
+        Ok(())
+    }
+
+    #[test]
     fn a_slot_deleted_for_a_failed_save_comes_back() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let real = tmp.path().join("Saves");

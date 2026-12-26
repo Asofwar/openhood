@@ -360,6 +360,9 @@ fn run_saved_session(
     let window = if let Player::Window(keep_speed, input) = &mut player {
         let mut window = scene.live_window()?;
         window.keep_speed = *keep_speed;
+        // Nobody answers a dialog of an unattended session.
+        let dialogs_off = dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()).0;
+        window.attended = input.is_none() && !dialogs_off;
         window.input = input.take();
         Some(window)
     } else {
@@ -441,6 +444,12 @@ impl WindowDriver for ScriptHost {
             anyhow::bail!("expected a 64-bit object GUID for the selected Sim");
         };
         Ok((bits != 0).then_some(u64::from_ne_bytes(bits.to_ne_bytes())))
+    }
+
+    fn ask_to_quit(&mut self) -> Result<()> {
+        self.invoke_static(BOOT_TRACE, "AskToQuit", &[])
+            .context("tell the game that its window is closed")?;
+        Ok(())
     }
 
     fn ended(&mut self) -> Result<bool> {
