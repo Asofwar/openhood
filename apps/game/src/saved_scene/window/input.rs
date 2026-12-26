@@ -45,6 +45,9 @@ enum Action {
     Key(Key, bool),
     Modifier(Modifiers, bool),
     Picture(String),
+    /// What the close button of the window and Alt+F4 do for a player.
+    CloseButton,
+    /// Ends the session at once.
     Close,
 }
 
@@ -131,6 +134,7 @@ fn parse_step(line: &str) -> Result<Step> {
             );
             Action::Picture(name.to_owned())
         }
+        ["close-button"] => Action::CloseButton,
         ["close"] => Action::Close,
         _ => bail!("unknown action {:?}", words.join(" ")),
     };
@@ -176,6 +180,7 @@ fn parse_key(name: &str, pressed: bool) -> Result<Action> {
 #[derive(Debug, PartialEq)]
 pub(super) enum Order {
     Picture(PathBuf),
+    CloseButton,
     Close,
 }
 
@@ -259,6 +264,7 @@ impl Player {
                 Action::Picture(name) => {
                     orders.push(Order::Picture(self.folder.join(name + ".png")));
                 }
+                Action::CloseButton => orders.push(Order::CloseButton),
                 Action::Close => orders.push(Order::Close),
             }
         }
@@ -374,6 +380,8 @@ mod tests {
         let picture = Order::Picture(Path::new("out").join("c-01.png"));
         assert_eq!(feed(&mut player, 0, vec![]).1, [picture]);
         assert_eq!(feed(&mut player, 10, vec![]).1, [Order::Close]);
+        let mut player = Player::new(script("0 close-button"));
+        assert_eq!(feed(&mut player, 0, vec![]).1, [Order::CloseButton]);
     }
 
     #[test]

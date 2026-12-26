@@ -69,6 +69,8 @@ struct Shared {
     unseen: AtomicBool,
     /// No step starts without the window at or after this tick.
     limit: AtomicI64,
+    /// The player closes the window and the game has not heard of it yet.
+    closes: AtomicBool,
 }
 
 impl Shared {
@@ -106,6 +108,7 @@ pub(super) fn pair() -> (Link, Server) {
         speeds: Mutex::default(),
         unseen: AtomicBool::new(false),
         limit: AtomicI64::new(i64::MAX),
+        closes: AtomicBool::new(false),
     });
     let (requests, incoming) = mpsc::channel();
     let (finished, completed) = mpsc::channel();
@@ -141,6 +144,21 @@ impl Link {
 
     pub(super) fn set_limit(&self, limit: i64) {
         self.shared.limit.store(limit, Ordering::Release);
+    }
+
+    /// Has the next step tell the game that the player closes the window.
+    pub(super) fn ask_game_to_quit(&self) {
+        self.shared.closes.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn game_is_asked(&self) -> bool {
+        self.shared.closes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_question(&self) {
+        self.shared.closes.store(false, Ordering::Release);
     }
 
     /// Never waits. A failed step is returned as an error, so a render failure
@@ -207,7 +225,14 @@ impl Server {
                     follow,
                     read_speed,
                 } => loop {
-                    let mut done = match step(driver, surface, speed, follow, read_speed, profile) {
+                    let told = if self.shared.closes.swap(false, Ordering::AcqRel) {
+                        driver.ask_to_quit()
+                    } else {
+                        Ok(())
+                    };
+                    let mut done = match told
+                        .and_then(|()| step(driver, surface, speed, follow, read_speed, profile))
+                    {
                         Ok(done) => done,
                         Err(error) => {
                             let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
@@ -651,6 +676,44 @@ mod tests {
         })?;
         assert_eq!(ticks, 50);
         Ok(())
+    }
+
+    #[test]
+    fn a_closed_window_is_told_to_the_game_once_and_before_the_next_step() {
+        #[derive(Default)]
+        struct Asked(Vec<&'static str>);
+        impl WindowDriver for Asked {
+            fn advance(&mut self, _: i32) -> Result<i64> {
+                self.0.push("advance");
+                Ok(1)
+            }
+            fn current_speed(&mut self) -> Result<i32> {
+                Ok(0)
+            }
+            fn selected_actor(&mut self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+            fn ask_to_quit(&mut self) -> Result<()> {
+                self.0.push("quit?");
+                Ok(())
+            }
+        }
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let mut game = Asked::default();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for closes in [false, true, false] {
+                    if closes {
+                        link.ask_game_to_quit();
+                    }
+                    link.launch(-1, false, false).unwrap();
+                    settle(&mut link);
+                }
+            });
+            server.serve(&mut game, &surface, None).unwrap();
+        });
+        assert_eq!(game.0, ["advance", "quit?", "advance", "advance"]);
     }
 
     /// Reads results until the server waits for the window again.

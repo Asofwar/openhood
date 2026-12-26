@@ -359,6 +359,21 @@ namespace OpenHood.Compat
             return SavedProfileWorkload.Ended ? 1 : 0;
         }
 
+        /// <summary>
+        /// Tells the game that the player closes its window. Its scripts ask about the unsaved
+        /// progress and leave the world, or they stay in it.
+        /// </summary>
+        public static void AskToQuit()
+        {
+            NotifyQuit(Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true));
+        }
+
+        private static void NotifyQuit(Type world)
+        {
+            MethodInfo handler = SavedWorldNotification(world, "OnQuitApp", Type.EmptyTypes);
+            WorldEventBridge.Notify(4, () => handler.Invoke(null, null));
+        }
+
         /// <summary>Measures ordinary live frames and returns the observed game tick delta.</summary>
         public static long RunSavedProfile()
         {

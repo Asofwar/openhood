@@ -165,6 +165,8 @@ pub(super) mod tests {
         pub(in super::super) leaves: bool,
         /// Commands received, `-1` included.
         pub(in super::super) commands: Vec<i32>,
+        /// How often the game heard that its window is closed.
+        pub(in super::super) quits: u32,
     }
 
     impl Game {
@@ -176,6 +178,7 @@ pub(super) mod tests {
                 locked: false,
                 leaves: false,
                 commands: Vec::new(),
+                quits: 0,
             }
         }
 
@@ -207,6 +210,11 @@ pub(super) mod tests {
             Ok(None)
         }
 
+        fn ask_to_quit(&mut self) -> Result<()> {
+            self.quits += 1;
+            Ok(())
+        }
+
         fn ended(&mut self) -> Result<bool> {
             Ok(self.leaves)
         }
@@ -223,6 +231,10 @@ pub(super) mod tests {
 
         fn selected_actor(&mut self) -> Result<Option<u64>> {
             Ok(None)
+        }
+
+        fn ask_to_quit(&mut self) -> Result<()> {
+            self.lock().unwrap().ask_to_quit()
         }
 
         fn ended(&mut self) -> Result<bool> {
