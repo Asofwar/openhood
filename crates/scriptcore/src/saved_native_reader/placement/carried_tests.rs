@@ -322,3 +322,43 @@ fn saved_holders_and_vehicles_with_sims_are_subjects() {
         });
     }
 }
+
+/// A door in the slot of another object leads where it stands in the world.
+#[test]
+fn a_door_in_a_slot_answers_the_rooms_of_its_own_place() {
+    use super::super::cuts::{carry, door_definition, put, DOOR};
+    use crate::saved_native_reader::{door_sides, motion::set_object_rotation};
+    const HOME: [f32; 2] = [4.5, 2.5];
+
+    // Another room in every sector of every tile.
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend((1..=6 * 4 * 4_i16).flat_map(i16::to_le_bytes));
+    let scene = Scene {
+        replaced: vec![
+            (DOOR, door_definition()),
+            (lot::rooms::definition_key(LOT, 1), rooms),
+            slots(&[(SEAT, 0, [1., 0., 0.])]),
+        ],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let mut readers = READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().lot_ids.insert(LOT);
+        drop(readers);
+        // The holder stands on tile (2, 1), its slot a metre to its side.
+        for (angle, at) in [(0., [3.5, 1.5]), (PI, [1.5, 1.5])] {
+            let holder = slot_holder(None);
+            let free = put(HOME);
+            set_object_rotation(free, angle);
+            carry(free, HOME, at);
+            let expected = door_sides(free, 1).unwrap().unwrap();
+            assert_ne!(expected[0], expected[1]);
+
+            let held = put(HOME);
+            assert_eq!(attach_to_slot(held, holder, SEAT, 0, 0), 0);
+            crate::saved_native_reader::set_object_position(holder, [2.5, 5., 1.5]);
+            set_object_rotation(holder, angle);
+            assert_eq!(door_sides(held, 1).unwrap(), Some(expected), "{angle}");
+        }
+    });
+}

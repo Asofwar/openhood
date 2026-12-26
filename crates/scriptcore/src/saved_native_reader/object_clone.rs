@@ -226,12 +226,7 @@ fn publish(object: StagedObject, manager: u64, bound: bool) -> bool {
     }
     super::motion::place_created(reader, guid);
     super::routes::door_portals::follow(reader, guid, false);
-    if bound
-        && reader.pending_adds_started
-        && !reader.disabled_scripts.contains(&guid)
-        && crate::simulator_table::with(reader.handle, |tables| tables.add_created(guid))
-            .is_some_and(|index| index.is_none())
-    {
+    if bound && !super::add_to_pending_table(reader, guid) {
         super::record_unimplemented_in(reader, "Objects_Clone");
     }
     reader.touch(guid);

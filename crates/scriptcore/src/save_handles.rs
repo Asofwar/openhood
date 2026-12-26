@@ -2627,8 +2627,9 @@ enum SavedPlace {
 /// others, such as the disabled floor cutout `0x800`, say nothing about it.
 ///
 /// Without both flags TS3W computes the level again from the floors under the
-/// object and stores it when it differs. It corrects the height or the point
-/// of some objects first, by rules that are not all known. So the saved level
+/// object and stores it when it differs. First it raises a plant by the depth
+/// at which it stands in the ground, and it corrects the point of what hangs
+/// on a wall by rules that are not all known. So the saved level
 /// is the answer here in that case too, and [`trace_levels`] names the objects
 /// where the floors under the plain Transform give another one.
 fn saved_place<'a>(
@@ -2798,11 +2799,24 @@ fn saved_placed_locations(
     (placed, refused)
 }
 
+/// The depth in metres at which each plant among the objects stands in the
+/// ground.
+fn planted_depths(
+    objects: &[saved_world_objects::SavedWorldObject],
+) -> impl Fn(u64) -> Option<f32> + '_ {
+    let plants: HashMap<_, _> = objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.plants.as_ref()?)))
+        .collect();
+    move |guid| crate::saved_native_reader::plant_bounds::planted_depth(plants.get(&guid)?)
+}
+
 /// Whether nothing in the lot routing or under the object speaks against the
 /// level it was saved with.
 fn fits_saved_level(
     routing: &SavedWorldRouting,
     package: &oh_dbpf::Package,
+    planted: impl Fn(u64) -> Option<f32>,
     saved: &SavedLevel,
 ) -> bool {
     let &SavedLevel {
@@ -2814,8 +2828,11 @@ fn fits_saved_level(
     } = saved;
     !routing.contradicts_placement_level(lot, object, level)
         || saved_stair_level(routing, object, lot, point, level)
-        // The floors under the object decide against its shapes.
-        || floor_level_on_lot(package, lot, position) == Some(level)
+        // The floors under the object decide against its shapes: those under
+        // its own height, or for a plant those under the ground it stands in.
+        || [None, planted(object)]
+            .into_iter()
+            .any(|depth| floor_level_on_lot(package, lot, position, depth) == Some(level))
 }
 
 /// Names under the query trace the objects without a place or a room.
@@ -2846,7 +2863,7 @@ fn trace_unplaced(
 fn levels_off_the_floor(
     world: &NativeObjects,
     locations: &HashMap<u64, SavedPlacedLocation>,
-    floor_level: impl Fn(u64, [f32; 3]) -> Option<i32>,
+    floor_level: impl Fn(u64, u64, [f32; 3]) -> Option<i32>,
 ) -> Vec<(u64, i32)> {
     let computed = |object: &NativeObjectState| {
         let kept = object.location?.flags & (0x80 | 0x20) != 0;
@@ -2854,24 +2871,25 @@ fn levels_off_the_floor(
             return None;
         }
         let place = locations.get(&object.guid).filter(|place| place.lot != 0)?;
-        let level = floor_level(place.lot, object.world_position()?)?;
+        let level = floor_level(object.guid, place.lot, object.world_position()?)?;
         (level != place.level).then_some((object.guid, level))
     };
     world.iter().filter_map(computed).collect()
 }
 
 /// Names under the query trace the objects that keep their saved level here,
-/// while the floors under them give another one. This is no refusal: most are
-/// plants that stand a little below the ground.
+/// while the floors under them give another one. This is no refusal.
 fn trace_levels(
     package: &oh_dbpf::Package,
     world: &NativeObjects,
     locations: &HashMap<u64, SavedPlacedLocation>,
+    planted: impl Fn(u64) -> Option<f32>,
 ) {
     if !crate::saved_native_reader::sacs::query_trace() {
         return;
     }
-    let floor_level = |lot, position| floor_level_on_lot(package, lot, position);
+    let floor_level =
+        |object, lot, position| floor_level_on_lot(package, lot, position, planted(object));
     for (guid, floor) in levels_off_the_floor(world, locations, floor_level) {
         let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
         let Some(object) = object else { continue };
@@ -3357,6 +3375,7 @@ pub(crate) fn stage_native_world(
             "BOOT_STAGE\tNo world routing: the save has no native payload table"
         );
     }
+    let planted = planted_depths(&saved.objects);
     let (locations, unplaced) = if lot_footprints.len() == saved_lots.len() {
         saved_placed_locations(
             slot.active_world(),
@@ -3364,16 +3383,16 @@ pub(crate) fn stage_native_world(
             global_object_group,
             &lot_footprints,
             |saved| {
-                routing
-                    .as_ref()
-                    .is_some_and(|routing| fits_saved_level(routing, slot.active_world(), saved))
+                routing.as_ref().is_some_and(|routing| {
+                    fits_saved_level(routing, slot.active_world(), &planted, saved)
+                })
             },
         )
     } else {
         (HashMap::new(), Vec::new())
     };
     trace_unplaced(&world, &lot_footprints, &unplaced);
-    trace_levels(slot.active_world(), &world, &locations);
+    trace_levels(slot.active_world(), &world, &locations, planted);
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))
@@ -6319,14 +6338,14 @@ mod tests {
         assert_eq!(locations.len() + refused.len() + 2, world.len());
 
         // Neither 0x80 nor 0x20, on a lot and attached to nothing.
-        let mut off = levels_off_the_floor(&world, &locations, |id, _| {
+        let mut off = levels_off_the_floor(&world, &locations, |_, id, _| {
             assert_eq!(id, lot_id);
             Some(1)
         });
         off.sort_unstable();
         assert_eq!(off, [1, 2, 5, 10, 11, 12, 14, 16, 22].map(|guid| (guid, 1)));
         for floor in [Some(0), None] {
-            let off = levels_off_the_floor(&world, &locations, |_, _| floor);
+            let off = levels_off_the_floor(&world, &locations, |_, _, _| floor);
             assert_eq!(off, []);
         }
         Ok(())

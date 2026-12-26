@@ -72,6 +72,17 @@ impl SimulatorTables {
         })
     }
 
+    /// The tables before the loading `PendingAdds`: no object is published,
+    /// and `created` entered the pending table in that order. Saved objects
+    /// wait in a separate list and are in neither table.
+    pub(crate) fn while_loading(created: &[u64]) -> Option<Self> {
+        let mut tables = Self::default();
+        for &guid in created {
+            tables.add_created(guid)?;
+        }
+        Some(tables)
+    }
+
     /// Immediate creation with flag 1 adds the script object only to the pending table.
     pub(crate) fn add_created(&mut self, guid: u64) -> Option<()> {
         if self.standalone.contains(&guid) {

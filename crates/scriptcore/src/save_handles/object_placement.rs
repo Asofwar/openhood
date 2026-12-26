@@ -101,14 +101,26 @@ fn place_on_floor(
     Ok((point, roof))
 }
 
-/// The level whose floor lies under a world position on a saved lot.
+/// The level whose floor lies under a world position on a saved lot. A plant
+/// stands `planted` metres in the ground, so outside a pool the search starts
+/// that much higher.
 pub(super) fn floor_level_on_lot(
     package: &Package,
     lot_id: u64,
     position: [f32; 3],
+    planted: Option<f32>,
 ) -> Option<i32> {
     let lot = LotView::read(package, lot_id)?;
-    lot.floor_level_checked(lot.local(position), false).ok()
+    let mut point = lot.local(position);
+    let level = lot.floor_level_checked(point, false).ok()?;
+    let Some(planted) = planted else {
+        return Some(level);
+    };
+    if lot.in_pool(point, level).ok()? {
+        return Some(level);
+    }
+    point.y += planted;
+    lot.floor_level_checked(point, false).ok()
 }
 
 pub(crate) fn object_location_on_lot(
@@ -162,6 +174,17 @@ fn enclosure_bits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lot has its upper floor three metres above the ground at 5.
+    #[test]
+    fn a_plant_is_on_the_floor_that_it_stands_in() {
+        let package = crate::route_search::world_lot::tests::lot_package(0., [0; 2]);
+        let level = |y, planted| floor_level_on_lot(&package, 0x77, [0.5, y, 0.5], planted);
+        assert_eq!(level(8., None), Some(1));
+        assert_eq!(level(7.81, None), Some(0));
+        assert_eq!(level(7.81, Some(0.19)), Some(1));
+        assert_eq!(level(7.81, Some(0.1)), Some(0));
+    }
 
     #[test]
     fn room_enclosure_uses_the_surface_above_and_limits_basement_search() -> Result<()> {

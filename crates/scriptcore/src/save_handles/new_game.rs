@@ -228,12 +228,13 @@ pub(crate) fn stage(
 
     let routing = SavedWorldRouting::open_without(package, package, name, &placed.objects, removed)
         .context("read the world routing")?;
+    let planted = planted_depths(&placed.objects);
     let (locations, unplaced) = saved_placed_locations(
         package,
         &world,
         placed.global_group,
         &described.footprints,
-        |saved| fits_saved_level(&routing, package, saved),
+        |saved| fits_saved_level(&routing, package, &planted, saved),
     );
     trace_unplaced(&world, &described.footprints, &unplaced);
     let mut checks = std::collections::BTreeMap::new();
@@ -245,7 +246,7 @@ pub(crate) fn stage(
         "BOOT_STAGE\tObjects of a new game without a place, by check {checks:?}"
     );
 
-    trace_levels(package, &world, &locations);
+    trace_levels(package, &world, &locations, planted);
 
     // A lamp of the street has a place of its own without a lot.
     let located = locations.values().filter(|place| place.lot != 0).count();
@@ -413,6 +414,12 @@ mod tests {
                 "AppaloosaPlains" => Some((69, 9589)),
                 _ => None,
             };
+            // A plant that the file keeps on the ground, with a shape in the
+            // basement. It stands 0.19 metres deep.
+            if name == "AppaloosaPlains" {
+                let level = crate::saved_native_reader::object_level(0x08F3_0042_C86D_7480);
+                assert_eq!(level, 0);
+            }
             if let Some(known) = known {
                 let counts = (world.reader.lots().len(), world.reader.object_count());
                 assert_eq!(counts, known, "{name}");

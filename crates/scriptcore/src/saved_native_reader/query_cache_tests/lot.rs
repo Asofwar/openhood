@@ -2476,6 +2476,53 @@ fn created_objects_follow_manager_join_order_and_current_room() {
     check(LOTS[0], 16, &[3, 2], &[]);
 }
 
+/// A Sim of a new town asks for all objects of a type while it loads. The
+/// original then finds only the objects created so far, in its pending table.
+#[test]
+fn a_loading_world_lists_the_objects_created_so_far() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reader = mount(
+        NativeObjects::from_saved([member(1, None)]).unwrap(),
+        HashMap::from([(1, at(Some(15)))]),
+    );
+    let created: Vec<u64> = (0..6)
+        .map(|_| {
+            let object = stage_object(
+                STAGE_SLOTS,
+                None,
+                None,
+                None,
+                true,
+                native_objects::appearance::Appearance::from_catalog(false, true),
+            )
+            .unwrap();
+            let guid = object.guid;
+            assert!(publish_object(object));
+            guid
+        })
+        .collect();
+    let answers = |walk| {
+        let found = table_query_candidates(walk).unwrap();
+        (found.confirmed, found.uncertain)
+    };
+    let order = crate::simulator_table::iteration_order(&created).unwrap();
+    assert_ne!(order, created, "the table orders by bucket");
+    // A saved object is in neither table. The managed side knows its stage.
+    assert_eq!(answers(SimulatorTables::all_objects), (order, vec![1]));
+    assert_eq!(
+        answers(SimulatorTables::published_objects),
+        (vec![], vec![1])
+    );
+    // Between the start of `PendingAdds` and its result nothing is known.
+    assert!(begin_initialization(reader.handle()));
+    assert!(begin_pending_adds(reader.handle()));
+    let (known, open) = answers(SimulatorTables::all_objects);
+    assert!(known.is_empty());
+    assert_eq!(open.len(), 7);
+}
+
 #[test]
 fn a_detached_root_gives_its_slot_children_a_known_out_of_world_location() {
     let _fixture = TEST_WORLD

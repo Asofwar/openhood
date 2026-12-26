@@ -300,6 +300,20 @@ pub(crate) fn trees_in_radius(owner: u64, point: [f32; 3], radius: f32) -> u32 {
     cluster.count(transform_rows(pose), unchanged, point, radius)
 }
 
+/// How deep the plants of a record stand in the ground, `None` when their
+/// model cannot be read.
+#[cfg(native_stubs)]
+pub(crate) fn planted_depth(plants: &oh_formats::lot::PlantGroup) -> Option<f32> {
+    let key = oh_dbpf::Tgi {
+        type_id: oh_formats::types::SPT2,
+        ..plants.model
+    };
+    let vfs = crate::resources::player_vfs().ok()?;
+    let bytes = vfs.read(&vfs.find(&key)?).ok()?;
+    let shape = oh_formats::speedtree::collision(&bytes, key).ok();
+    depth(&plants.instances, shape)
+}
+
 /// The first plant's scale applies to the depth of its model.
 #[cfg(native_stubs)]
 fn depth(plants: &[PlantInstance], shape: Option<Collision>) -> Option<f32> {

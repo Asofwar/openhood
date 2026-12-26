@@ -242,6 +242,11 @@ pub(crate) struct Reader {
     handle: u32,
     #[cfg(native_stubs)]
     pending_adds_started: bool,
+    /// Script objects created before the loading `PendingAdds`, in the order
+    /// they entered the pending table. A removed object stays listed: the
+    /// table drops it only in `PendingAdds`.
+    #[cfg(native_stubs)]
+    created_while_loading: Vec<u64>,
     #[cfg(native_stubs)]
     look_at: look_at::Queue,
     #[cfg(native_stubs)]
@@ -889,6 +894,8 @@ impl SavedNativeReader {
             handle,
             #[cfg(native_stubs)]
             pending_adds_started: false,
+            #[cfg(native_stubs)]
+            created_while_loading: Vec::new(),
             #[cfg(native_stubs)]
             look_at: look_at::Queue::default(),
             #[cfg(native_stubs)]
@@ -2893,6 +2900,22 @@ pub(crate) fn initialization_complete(guid: u64) -> i8 {
     i8::from(!pending)
 }
 
+/// A new script object waits in the pending table until the next simulator
+/// step; during loading, until the first `PendingAdds`. Returns `false` when
+/// the table cannot take it.
+#[cfg(native_stubs)]
+fn add_to_pending_table(reader: &mut Reader, guid: u64) -> bool {
+    if reader.disabled_scripts.contains(&guid) {
+        return true;
+    }
+    if !reader.pending_adds_started {
+        reader.created_while_loading.push(guid);
+        return true;
+    }
+    crate::simulator_table::with(reader.handle, |tables| tables.add_created(guid))
+        .map_or(true, |added| added.is_some())
+}
+
 #[cfg(any(native_stubs, test))]
 pub(super) fn publish_object(object: StagedObject) -> bool {
     let Ok(mut readers) = READERS.lock() else {
@@ -2912,14 +2935,8 @@ pub(super) fn publish_object(object: StagedObject) -> bool {
         return false;
     }
     dynamic.published = true;
-    // After the loading `PendingAdds`, a new script object waits in the
-    // pending table until the next simulator step.
     #[cfg(native_stubs)]
-    if reader.pending_adds_started
-        && !reader.disabled_scripts.contains(&object.guid)
-        && crate::simulator_table::with(reader.handle, |tables| tables.add_created(object.guid))
-            .is_some_and(|added| added.is_none())
-    {
+    if !add_to_pending_table(reader, object.guid) {
         *reader
             .unimplemented
             .entry("Simulator_CreateObjectImpl")
@@ -3712,10 +3729,8 @@ fn terrain_type_at(
 
 /// `World_GetTerrainHeightImpl` for level 0 with lots: the floor of the lot
 /// under the point, else the world heightmap, and -100 outside the world.
-/// With objects included, a point without a lot floor may take the deck
-/// height of a road bridge. OpenHood does not model the decks, so it answers
-/// only where no bridge can hold the point, whether or not the bridges have
-/// been set up yet; there the answer is the plain ground height.
+/// With objects included, a point without a lot floor takes the deck of the
+/// road bridge that holds it, unless the ground there is higher.
 #[cfg(native_stubs)]
 pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
     // The ordered map bounds reject an unordered coordinate before any floor or bridge lookup.
@@ -3731,8 +3746,16 @@ pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
             if let Some(floor) = lot_floor_height(reader, package, x, z)? {
                 return Some(floor);
             }
-            if bridge_deck::may_hold(reader, [x, z]) {
-                return None;
+            let ground = || ground_height(reader, package, x, z);
+            match bridge_deck::height(reader, [x, z], ground) {
+                Ok(Some(height)) => return Some(height),
+                Ok(None) => {}
+                Err(_) => {
+                    if sacs::query_trace() {
+                        eprintln!("HEIGHT_FAIL x={x} z={z} check=bridge");
+                    }
+                    return None;
+                }
             }
         }
         ground_height(reader, package, x, z)
@@ -3994,9 +4017,6 @@ fn door_sides(guid: u64, definition: i32) -> Result<Option<Vec<u32>>> {
         };
         let object = reader.world.get(handle).context("missing door object")?;
         let catalog = object.catalog.context("missing door catalog key")?;
-        let transform = object
-            .world_transform()
-            .context("missing root door transform")?;
         let location = object.location.context("missing door Location")?;
         let placed = reader
             .locations
@@ -4011,13 +4031,22 @@ fn door_sides(guid: u64, definition: i32) -> Result<Option<Vec<u32>>> {
             object.group == placed.lot && location.level == placed.level,
             "unsupported non-wall door placement"
         );
-        let [qx, qy, qz, qw] = transform.rotation;
-        ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
+        let turn = if let Some(transform) = object.world_transform() {
+            let [qx, qy, qz, qw] = transform.rotation;
+            ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
+            (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy)
+        } else {
+            // A door in the slot of another object turns with it.
+            let pose = reader.world.world_pose(guid).context("missing door pose")?;
+            ensure!(pose.up[1] > 0.999_99, "unsupported tilted door");
+            let [x, _, z] = pose.z_axis();
+            x.atan2(z)
+        };
         let heading = object
             .destination_frame
             .context("missing door lot frame")?
             .heading;
-        let yaw = (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy) - heading;
+        let yaw = turn - heading;
         ensure!(yaw.is_finite(), "invalid door yaw");
         let octant = ((yaw / f32::from_bits(0x3f49_0fda)).round_ties_even() as i32).rem_euclid(8);
         (
@@ -7290,8 +7319,9 @@ pub(crate) fn query_on_lot(type_token: *mut c_void, lot: u64, room: i32) -> *mut
 /// without a candidate list. It walks its table of published objects
 /// (`+0x1660`) and then its table of objects created since the last
 /// `PendingAdds` (`+0x1680`), each in bucket order, skipping the objects
-/// queued for removal. Before the loading `PendingAdds`, or for an object
-/// the tables do not hold, the order is unknown.
+/// queued for removal. Before the loading `PendingAdds` the first table is
+/// empty and the second holds the objects created so far. The order of an
+/// object that the tables do not hold is unknown.
 #[cfg(native_stubs)]
 pub(crate) fn query_all(type_token: *mut c_void) -> *mut c_void {
     if type_token.is_null() {
@@ -7332,14 +7362,23 @@ fn table_query_candidates(walk: fn(&SimulatorTables) -> Vec<u64>) -> Option<Quer
             .chain(added)
             .filter(|guid| !reader.disabled_scripts.contains(guid))
             .collect();
-        let Some((listed, held)) = crate::simulator_table::with(reader.handle, |tables| {
+        let read = |tables: &SimulatorTables| {
             let held: HashSet<u64> = expected
                 .iter()
                 .copied()
                 .filter(|&guid| tables.contains(guid))
                 .collect();
             (walk(tables), held)
-        }) else {
+        };
+        let loading = || {
+            (!reader.pending_adds_started)
+                .then(|| SimulatorTables::while_loading(&reader.created_while_loading))
+                .flatten()
+        };
+        let Some((listed, held)) =
+            crate::simulator_table::with(reader.handle, |tables| read(tables))
+                .or_else(|| loading().map(|tables| read(&tables)))
+        else {
             candidates.uncertain = expected.into_iter().collect();
             candidates.uncertain.sort_unstable();
             return;
