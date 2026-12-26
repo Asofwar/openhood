@@ -4,6 +4,7 @@
 //! A world with an environment map keeps its colors in that picture and only
 //! the distances in the settings file. All others share the loose files.
 
+use oh_formats::environment_map::{EnvironmentMap, Row};
 use oh_world::lot_weather::Haze;
 
 use super::StateFiles;
@@ -12,16 +13,6 @@ const NOON: f32 = 12.;
 /// The sky reads no more keys than this from one track.
 const KEYS: u32 = 24;
 
-/// Environment map: 64 rows of 128 BGRA pixels behind a DDS header. A row
-/// holds one color of the sky every 0.2 hours from midnight.
-const HEADER: usize = 128;
-const ROW: usize = 128 * 4;
-const MAP: usize = HEADER + 64 * ROW;
-const NOON_COLUMN: usize = 60;
-const HORIZON_LIGHT_ROW: usize = 19;
-const HORIZON_DARK_ROW: usize = 23;
-/// The brightest color of a map.
-const MAP_SCALE: f32 = 1.5;
 /// The brightest horizon the scene takes.
 const BRIGHTEST: f32 = 8.;
 
@@ -125,25 +116,8 @@ pub(crate) fn haze(
 }
 
 fn map_horizon(map: &[u8]) -> Option<[[f32; 3]; 2]> {
-    let word = |at: usize| Some(u32::from_le_bytes(map.get(at..at + 4)?.try_into().ok()?));
-    let expected = [
-        (0, 0x2053_4444),
-        (12, 64),
-        (16, 128),
-        (84, 0),
-        (88, 32),
-        (92, 0x00FF_0000),
-        (96, 0x0000_FF00),
-        (100, 0x0000_00FF),
-    ];
-    if map.len() < MAP || expected.iter().any(|&(at, value)| word(at) != Some(value)) {
-        return None;
-    }
-    let color = |row: usize| {
-        let at = HEADER + row * ROW + NOON_COLUMN * 4;
-        [2, 1, 0].map(|channel| f32::from(map[at + channel]) / 255. * MAP_SCALE)
-    };
-    Some([color(HORIZON_DARK_ROW), color(HORIZON_LIGHT_ROW)])
+    let map = EnvironmentMap::parse(map)?;
+    Some([Row::HorizonDark, Row::HorizonLight].map(|row| map.noon(row)))
 }
 
 /// The value of a track at noon: straight between two keys, and the nearest
@@ -306,7 +280,7 @@ mod tests {
 
     #[test]
     fn a_world_with_a_map_takes_its_colors_from_the_picture() {
-        let mut map = vec![0; MAP];
+        let mut map = vec![0; 128 + 64 * 512];
         map[..4].copy_from_slice(b"DDS ");
         for (at, value) in [
             (12, 64_u32),
@@ -336,7 +310,7 @@ mod tests {
             [60., 700., 0.75],
             [[0., 0.6, 0.], [0.3, 0., 1.5]],
         );
-        map.truncate(MAP - 1);
+        map.pop();
         assert_eq!(
             with(map)[0],
             Err("WorldEnvt_Clear is not an environment map".into())

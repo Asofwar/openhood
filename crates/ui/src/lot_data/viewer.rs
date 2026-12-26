@@ -475,7 +475,6 @@ pub struct OpenLot {
     pond: Option<pond::Pond>,
     pools: pools::PoolWater,
     streets: Option<WorldContextMesh>,
-    clear_noon_lighting: bool,
     minspec_shaders: bool,
     /// The lot is on screen, not one beside it.
     watched: bool,
@@ -1481,7 +1480,6 @@ fn prepare_open_lot(
         pond,
         pools,
         streets,
-        clear_noon_lighting: false,
         minspec_shaders,
         watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
@@ -1683,7 +1681,6 @@ fn prepare_sea(
     source: NeighborhoodSource<'_>,
     budget: usize,
 ) -> Result<(SeaSurface, usize)> {
-    installed::clear_noon_world(source.world)?;
     let sea = installed::sea_mesh::load(source.world, source.origin, source.heading)?;
     let place = (source.world, source.heading);
     let (surface, bytes) = upload_water(gpu, preview, vfs, place, (&sea.mesh, false), budget)?;
@@ -1701,28 +1698,29 @@ fn upload_water(
     (prepared, lot): (&PreparedMesh, bool),
     budget: usize,
 ) -> Result<(WorldContextMesh, usize)> {
-    let (root, _) = installed::clear_noon_world(world)?;
+    let root = installed::game_root()?;
     let material_budget = budget
         .checked_sub(prepared.buffer_bytes())
         .context("water geometry exceeds the remaining world context budget")?;
     let limits = gpu.0.limits();
     let material = installed::sea_material::load(
-        &root,
+        (&root, world),
         vfs,
         limits.max_texture_dimension_2d,
         material_budget as u64,
     )?;
-    let (_, horizon) = installed::daylight::clear_noon_fog(&root)?;
     let source = SeaMaterialSource {
         waves: &material.waves,
         reflection: &material.reflection,
         profile: SeaProfile {
             water_tint: material.water_color,
-            horizon,
+            horizon: material.horizon,
             // The fixed reference frame uses GameTimeData.x = 0.
             wave_offset: [0.; 2],
             transparency_range: material.shore_depth_start,
             transparency_min: material.shore_depth_end,
+            lot_wave_scales: material.pond_scales,
+            lot_wave_slopes: material.pond_slopes,
             lot_heading: heading,
         },
     };
@@ -2553,7 +2551,6 @@ impl OpenLot {
                 None
             }
         };
-        self.clear_noon_lighting = true;
         Ok(direction)
     }
     /// Whether the selected save includes a drawable, textured exterior model.
@@ -3351,7 +3348,7 @@ impl OpenLot {
             .sea
             .as_ref()
             .filter(|_| !cas)
-            .filter(|sea| self.clear_noon_lighting && camera.eye()[1] > sea.surface_y)
+            .filter(|sea| camera.eye()[1] > sea.surface_y)
             .and_then(|sea| {
                 sea.surface
                     .batch_if_visible(|bounds| camera.aabb_visible(bounds))

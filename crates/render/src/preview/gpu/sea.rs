@@ -5,15 +5,18 @@ use super::world_terrain::{plan_colors, upload_rgba_texture, ColorArrayPlan};
 use super::{cube_texture_view, upload_srgb_cube_texture, vertex_layouts, GpuMesh, COLOR, DEPTH};
 use crate::preview::{PreparedCube, PreparedTexture};
 
-const PARAMETER_BYTES: usize = std::mem::size_of::<[[f32; 4]; 3]>();
+const PARAMETER_BYTES: usize = std::mem::size_of::<[[f32; 4]; 6]>();
+
+/// The environment maps of the worlds hold colors up to 1.5.
+const BRIGHTEST: f32 = 1.5;
 
 /// Parameters for the ordinary clear-day reflective water pass.
 #[derive(Clone, Copy, Debug)]
 pub struct SeaProfile {
     /// Authored WaterColorTint in RGB.
     pub water_tint: [f32; 3],
-    /// Authored common horizon color for the clear-noon profile.
-    pub horizon: [f32; 3],
+    /// Authored horizon away from the sun and towards it.
+    pub horizon: [[f32; 3]; 2],
     /// World XZ displacement of the wave sample before applying its texture scale.
     pub wave_offset: [f32; 2],
     /// The installed lot's local-to-world Y rotation in radians.
@@ -22,6 +25,10 @@ pub struct SeaProfile {
     pub transparency_range: f32,
     /// Authored ShoreDepthEnd, subtracted from the depth in metres.
     pub transparency_min: f32,
+    /// Repeats per metre of the two wave layers of a pond along world X and Z.
+    pub lot_wave_scales: [f32; 4],
+    /// Authored steepness of each of these layers.
+    pub lot_wave_slopes: [f32; 2],
 }
 
 /// Authored textures and parameters for an installed sea surface.
@@ -45,8 +52,11 @@ impl SeaMaterialSource<'_> {
             self.profile
                 .water_tint
                 .into_iter()
-                .chain(self.profile.horizon)
-                .all(|channel| (0.0..=1.0).contains(&channel))
+                .chain(self.profile.horizon.into_iter().flatten())
+                .all(|channel| (0.0..=BRIGHTEST).contains(&channel))
+                && (self.profile.lot_wave_scales.into_iter())
+                    .chain(self.profile.lot_wave_slopes)
+                    .all(f32::is_finite)
                 && self.profile.wave_offset.into_iter().all(f32::is_finite)
                 && self.profile.lot_heading.is_finite()
                 && self.profile.transparency_range.is_finite()
@@ -115,7 +125,7 @@ pub(super) fn layout(device: &Device) -> BindGroupLayout {
             entry(3, ShaderStages::FRAGMENT, sampler),
             entry(
                 7,
-                ShaderStages::VERTEX,
+                ShaderStages::VERTEX_FRAGMENT,
                 BindingType::Buffer {
                     ty: BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -147,20 +157,24 @@ pub(super) fn upload(
     let reflection =
         cube_texture_view(&upload_srgb_cube_texture(device, queue, source.reflection)?);
     let [wr, wg, wb] = source.profile.water_tint;
-    let [hr, hg, hb] = source.profile.horizon;
+    let [[dr, dg, db], [lr, lg, lb]] = source.profile.horizon;
+    let [slope, fine_slope] = source.profile.lot_wave_slopes;
     let [u, v] = source.profile.wave_offset;
     let (sin, cos) = f64::from(source.profile.lot_heading).sin_cos();
     let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("Clear-day sea material"),
         contents: bytemuck::bytes_of(&[
             [wr, wg, wb, sin as f32],
-            [hr, hg, hb, cos as f32],
+            [dr, dg, db, cos as f32],
+            [lr, lg, lb, 0.],
             [
                 u,
                 v,
                 source.profile.transparency_range,
                 source.profile.transparency_min,
             ],
+            source.profile.lot_wave_scales,
+            [slope, fine_slope, 0., 0.],
         ]),
         usage: BufferUsages::UNIFORM,
     });
@@ -275,11 +289,13 @@ mod tests {
             reflection: &reflection,
             profile: SeaProfile {
                 water_tint: [0.2; 3],
-                horizon: [0.4; 3],
+                horizon: [[0.4; 3]; 2],
                 wave_offset: [0.; 2],
                 lot_heading: 0.,
                 transparency_range: 2.,
                 transparency_min: 0.,
+                lot_wave_scales: [0.1; 4],
+                lot_wave_slopes: [0.1; 2],
             },
         };
         let limits = Limits::default();
