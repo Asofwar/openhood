@@ -82,6 +82,8 @@ pub(crate) fn at_position(id: u64, position: [f32; 3], definition: i32) -> i16 {
         let lot = LotView::read(package, id).context("missing room lot")?;
         let dimensions = lot.grid_dimensions().ok().context("invalid lot size")?;
         let Ok(bytes) = room_grid(package, id, definition, dimensions) else {
+            // Only a lot without the grid has no rooms.
+            resource(package, lot::rooms::definition_key(id, definition))?;
             return Ok(None);
         };
         let grid = lot::rooms::parse(&bytes)?;

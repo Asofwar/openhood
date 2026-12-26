@@ -1,7 +1,9 @@
 //! Create and retire live lot managers together with their resource overlays.
 //! A houseboat has a stationary simulation lot beyond the main world; its hull
 //! only changes the transform shown to the player.
-use super::super::{lot_roster, Reader, SavedPlacedLocation, READERS};
+use super::super::{
+    inventory::lists_without_owners, lot_roster, Reader, SavedPlacedLocation, READERS,
+};
 use crate::{
     save_resource_scope as scope, saved_world_objects::edit_lot_manager, script_events::lot_event,
 };
@@ -173,7 +175,11 @@ pub(crate) fn create(width: u32, depth: u32, class: u32, subtype: u32) -> u64 {
 }
 
 fn owned(key: Tgi) -> bool {
+    // The library leaves the owners of platforms and pools behind, but a
+    // deleted lot takes them along.
+    let owners = lists_without_owners(key.instance);
     crate::download_content::lot_bin::lot_layer(key)
+        || owners.iter().any(|(list, _)| *list == key)
         || matches!(
             key.type_id,
             types::LDES | types::LOT_LOCATION | types::LOT_OBJECTS | types::LOT_KEYS | 0xd84e_7fc4
@@ -317,6 +323,14 @@ pub(crate) fn remove(id: u64, require_boat: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deleted_lot_takes_its_lists_of_owners_along() {
+        for (list, _) in lists_without_owners(12) {
+            assert!(owned(list));
+            assert!(!owned(Tgi { group: 1, ..list }));
+        }
+    }
 
     #[test]
     fn live_lots_replace_the_cached_search_without_losing_existing_managers() -> anyhow::Result<()>

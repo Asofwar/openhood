@@ -654,8 +654,10 @@ pub(super) fn room_grid(
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
     use lot::rooms;
 
-    let saved = read_lot_resource(package, rooms::definition_key(lot_id, definition));
-    if saved.is_ok() || definition != rooms::PLATFORM {
+    let key = rooms::definition_key(lot_id, definition);
+    let saved = read_lot_resource(package, key);
+    // A grid that is there and cannot be read stays an error.
+    if definition != rooms::PLATFORM || package.entries().iter().any(|entry| entry.tgi == key) {
         return saved;
     }
     let made = read_lot_resource(package, rooms::classification_key(lot_id))

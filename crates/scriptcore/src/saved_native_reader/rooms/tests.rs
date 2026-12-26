@@ -307,6 +307,33 @@ fn a_lot_of_an_earlier_version_has_no_platform_rooms() {
     assert_eq!(room(&lot(13), [1, 1], 3), None);
 }
 
+/// Room 0 stands only for a grid that is not there.
+#[test]
+fn a_damaged_platform_grid_of_an_old_lot_stays_an_error() -> Result<()> {
+    let id = 0x77;
+    let key = lot::rooms::definition_key(id, lot::rooms::PLATFORM);
+    let mut writer = oh_dbpf::PackageWriter::new();
+    writer.add(
+        lot::rooms::classification_key(id),
+        &[9, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        false,
+    )?;
+    writer.add(key, &[0; 512], true)?;
+    let mut bytes = writer.finish()?;
+    let whole = Package::from_bytes(bytes.clone())?;
+    let read = |package: &Package| {
+        crate::save_handles::room_grid(package, id, lot::rooms::PLATFORM, [2, 2, 2])
+            .map(|grid| grid.len())
+            .ok()
+    };
+    assert_eq!(read(&whole), Some(512));
+    let entry = whole.entries().iter().find(|entry| entry.tgi == key);
+    let start = entry.context("missing grid")?.offset as usize;
+    bytes[start..start + 8].fill(0xff);
+    assert_eq!(read(&Package::from_bytes(bytes)?), None);
+    Ok(())
+}
+
 /// Exercise construction data without mounting scripts or starting a world.
 #[test]
 #[ignore = "requires an installed game and OPENHOOD_TEST_ROUTE_WORLD"]
