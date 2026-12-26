@@ -18,6 +18,7 @@ public static class LiveSaveTests
         Hook(live, "Slot", new Func<string>(() => @"C:\scratch\version-2\data.sims3"));
         Hook(live, "NotKept", new Func<int>(() => notKept));
         VerifySave();
+        VerifyOpenedSlot();
         VerifyNewGame();
         VerifyDescription();
         VerifyFailures();
@@ -51,6 +52,26 @@ public static class LiveSaveTests
         Options.Name = "Mine.sims3";
         Observe(save, 300);
         Require(Options.Name == "Mine.sims3", "a name of the player stays");
+    }
+
+    // Every interactive session does this before the player can reach the menu.
+    private static void VerifyOpenedSlot()
+    {
+        var fixture = typeof(LiveSaveTests).Assembly;
+        var name = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveSave", true)
+            .GetMethod("NameOpenedSlot", BindingFlags.Static | BindingFlags.NonPublic);
+        Func<bool> run = () => (bool)name.Invoke(null, new object[] { fixture, fixture });
+        Options.Reset();
+        Require(run() && Options.Name == "One.sims3" && Options.Saves == 0, "the opened slot has its name before a save");
+        Options.Name = "Mine.sims3";
+        Require(run() && Options.Name == "Mine.sims3", "a name that the game has set stays");
+        Sims3.SimIFace.LoadSaveFileInfo.Slot = null;
+        try
+        {
+            Options.Reset();
+            Require(!run() && Options.Name == null, "a new game asks the player for a name");
+        }
+        finally { Sims3.SimIFace.LoadSaveFileInfo.Slot = @"D:\Saves\One.sims3"; }
     }
 
     // A new game has no slot. It takes the name that the dialog of the game would offer.

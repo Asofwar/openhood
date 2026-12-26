@@ -94,8 +94,8 @@ namespace OpenHood.Compat
                 waiting = true;
                 return;
             }
-            if (string.IsNullOrEmpty((string)Get(options, "SaveName")))
-                NameOpenedSlot();
+            if (string.IsNullOrEmpty((string)Get(options, "SaveName")) && !NameOpenedSlot(gameplay, simInterface))
+                NameNewGame();
             Describe("the save starts with");
             before = Outcome();
             notKept = NotKept();
@@ -106,18 +106,32 @@ namespace OpenHood.Compat
 
         // The game's load menu keeps the name of the slot it opens, and its Save
         // command asks for a name only when there is none. This host opens the
-        // slot without that menu. A new game has no slot, and nobody answers here:
-        // it takes the name that the game would offer, unless a save has it.
-        private void NameOpenedSlot()
+        // slot without that menu. Without a name the command deletes the slot that
+        // the player types and agrees to replace, and then writes the opened one.
+        internal static bool NameOpenedSlot(Assembly gameplay, Assembly simInterface)
         {
             using (var info = (IDisposable)Method(simInterface.GetType("Sims3.SimIFace.LoadSaveManager", true),
                 "GetCurrentSaveGameInfo").Invoke(null, null))
             {
                 string id = info == null ? null : (string)Get(info, "ID");
-                string name = string.IsNullOrEmpty(id) ? TownName() : Path.GetFileName(id);
-                if (name != null)
-                    options.GetType().GetProperty("SaveName").SetValue(options, name, null);
+                if (string.IsNullOrEmpty(id))
+                    return false;
+                object responder = gameplay.GetType("Sims3.Gameplay.UI.Responder", true)
+                    .GetProperty("Instance", Static).GetValue(null, null);
+                object options = Get(responder, "OptionsModel");
+                if (string.IsNullOrEmpty((string)Get(options, "SaveName")))
+                    options.GetType().GetProperty("SaveName").SetValue(options, Path.GetFileName(id), null);
+                return true;
             }
+        }
+
+        // A new game has no slot, and nobody answers here: it takes the name that
+        // the game would offer, unless a save has it.
+        private void NameNewGame()
+        {
+            string name = TownName();
+            if (name != null)
+                options.GetType().GetProperty("SaveName").SetValue(options, name, null);
         }
 
         private string TownName()
