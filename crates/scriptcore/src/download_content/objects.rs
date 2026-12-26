@@ -104,6 +104,30 @@ pub(super) fn cancel(created: Vec<u64>) {
     }
 }
 
+/// Puts the objects into their slots, then starts the scripts in the order of
+/// the stream. The original starts none before: a script asks for what its
+/// object holds and makes its own if there is nothing, as planted soil does.
+/// A script can also remove an object of the list, started or not.
+fn finish<L, T>(
+    links: Vec<L>,
+    attach: impl Fn(L),
+    created: Vec<T>,
+    id: impl Fn(&T) -> u64,
+    exists: impl Fn(u64) -> bool,
+    run: impl Fn(T) -> bool,
+) -> Vec<u64> {
+    links.into_iter().for_each(attach);
+    let mut started = Vec::with_capacity(created.len());
+    for object in created {
+        let id = id(&object);
+        if exists(id) && run(object) {
+            started.push(id);
+        }
+    }
+    started.retain(|&id| exists(id));
+    started
+}
+
 /// The objects of a content package as its stream has them.
 #[cfg(test)]
 pub(super) fn states(data: &[u8], transfer: &Transfer, local: &[Tgi]) -> Vec<native::State> {
@@ -166,51 +190,95 @@ pub(super) fn restore_at(
         };
         let original = item.catalog;
         let mut replaced = false;
-        if !object_factory::import_object(
+        let imported = object_factory::import_object(
             guid,
             original,
             item.class.as_deref(),
             item.outfit.flatten(),
-        ) {
-            let Some(key) = fallback
+        );
+        let prepared = if let Some(prepared) = imported {
+            prepared
+        } else {
+            let Some((key, prepared)) = fallback
                 .into_iter()
                 .chain([Tgi {
                     group: 0,
                     ..original
                 }])
                 .filter(|k| k.type_id != 0 && *k != original)
-                .find(|&k| object_factory::import_object(guid, k, None, item.outfit.flatten()))
+                .find_map(|k| {
+                    let outfit = item.outfit.flatten();
+                    Some((k, object_factory::import_object(guid, k, None, outfit)?))
+                })
             else {
                 continue;
             };
             item.catalog = key;
             replaced = true;
-        }
+            prepared
+        };
         place(&mut item);
         embed(&mut item.extra, sim_storage::resource);
         let pose = item.pose;
         if native::install(guid, item, replaced).is_none() {
-            object_factory::destroy(guid);
+            object_factory::discard(prepared);
             continue;
         }
         if !replaced {
             crate::design::reset_object_texture(guid);
         }
-        created.push(guid);
+        created.push(prepared);
         if let Some(pose) = pose.filter(|p| p.parent.is_some()) {
             links.push((guid, pose))
         }
     }
-    // Native placement handles cycles, disabled slots and occupied holders.
-    for (id, pose) in links {
-        native::attach(id, pose)
-    }
-    Some(created)
+    Some(finish(
+        links,
+        // Native placement handles cycles, disabled slots and occupied holders.
+        |(id, pose)| native::attach(id, pose),
+        created,
+        object_factory::Prepared::id,
+        native::contains,
+        object_factory::start_imported,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn scripts_start_when_all_objects_stand_in_their_slots() {
+        let log = RefCell::new(Vec::new());
+        let gone = RefCell::new(Vec::new());
+        let kept = finish(
+            vec![12_u64],
+            |id| log.borrow_mut().push(("attach", id)),
+            vec![10, 11, 12, 13, 14],
+            |&id| id,
+            |id| !gone.borrow().contains(&id),
+            |id| {
+                log.borrow_mut().push(("start", id));
+                // The script of 12 removes an object that runs and one that waits.
+                if id == 12 {
+                    gone.borrow_mut().extend([10, 13]);
+                }
+                id != 11
+            },
+        );
+        assert_eq!(kept, [12, 14]);
+        assert_eq!(
+            log.into_inner(),
+            [
+                ("attach", 12),
+                ("start", 10),
+                ("start", 11),
+                ("start", 12),
+                ("start", 14)
+            ]
+        );
+    }
 
     #[test]
     fn a_placed_object_holds_its_design_and_programs() {

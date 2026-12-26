@@ -385,18 +385,59 @@ fn create_object(key: Tgi, bytes: &[u8]) -> std::result::Result<Option<u64>, Cre
     create_catalog(key, overrides, None)
 }
 
+/// Makes the native part of an object of a content package.
+/// [`start_imported`] or [`discard`] ends the import.
 pub(crate) fn import_object(
     id: u64,
     key: Tgi,
     script_class: Option<&str>,
     outfit: Option<Tgi>,
-) -> bool {
+) -> Option<Prepared> {
     let overrides = CatalogOverrides {
         script_class,
         outfit,
         ..Default::default()
     };
-    create_catalog(key, overrides, Some(id)).is_ok_and(|result| result == Some(id))
+    prepare_staged(key, overrides, Some(id)).ok().flatten()
+}
+
+/// Starts the script of an imported object. An object whose script does not
+/// start leaves the world.
+pub(crate) fn start_imported(prepared: Prepared) -> bool {
+    let object = prepared.object;
+    if prepared
+        .script
+        .as_ref()
+        .is_some_and(|script| !create_clone_proxy(object.guid, script))
+    {
+        discard(prepared);
+        return false;
+    }
+    let published = reader::publish_object(object);
+    if !published && prepared.script.is_some() {
+        remove_managed_proxy(object.guid, "Simulator_CreateObjectImpl");
+    }
+    published
+}
+
+/// Takes an object whose script did not start out of the world. It has no
+/// proxy to retire, but it can already hold other objects.
+pub(crate) fn discard(prepared: Prepared) {
+    if reader::stage_without_script(prepared.object).is_ok() {
+        destroy(prepared.object.guid);
+    }
+}
+
+/// An object whose native part is complete. Its script has not started.
+pub(crate) struct Prepared {
+    object: reader::StagedObject,
+    script: Option<reader::CreatedScript>,
+}
+
+impl Prepared {
+    pub(crate) fn id(&self) -> u64 {
+        self.object.guid
+    }
 }
 
 /// A refused creation: the check that refused it and the cause.
@@ -452,6 +493,17 @@ fn create_staged(
     overrides: CatalogOverrides<'_>,
     reserved: Option<u64>,
 ) -> std::result::Result<Option<u64>, (&'static str, anyhow::Error)> {
+    match prepare_staged(key, overrides, reserved)? {
+        Some(prepared) => start(key, prepared),
+        None => Ok(None),
+    }
+}
+
+fn prepare_staged(
+    key: Tgi,
+    overrides: CatalogOverrides<'_>,
+    reserved: Option<u64>,
+) -> std::result::Result<Option<Prepared>, (&'static str, anyhow::Error)> {
     if key.type_id != types::OBJD {
         return Err(at("catalog_key")(anyhow::anyhow!(
             "unsupported object catalog key {key}"
@@ -472,16 +524,16 @@ fn create_staged(
     let Some(object_key) = catalog_resource(objk).map_err(at("objk"))? else {
         return Ok(None);
     };
-    create_from_objk(key, &object_key, overrides, reserved)
+    prepare_from_objk(key, &object_key, overrides, reserved)
 }
 
 /// Builds the object `key` from its OBJK, which lists the components.
-fn create_from_objk(
+fn prepare_from_objk(
     key: Tgi,
     object_key: &[u8],
     overrides: CatalogOverrides<'_>,
     reserved: Option<u64>,
-) -> std::result::Result<Option<u64>, (&'static str, anyhow::Error)> {
+) -> std::result::Result<Option<Prepared>, (&'static str, anyhow::Error)> {
     let class = objd::parse_objk_script_class(object_key)
         .map_err(anyhow::Error::from)
         .map_err(at("objk"))?;
@@ -602,6 +654,14 @@ fn create_from_objk(
     if let Some(materials) = materials {
         reader::bind_catalog_materials(object, materials);
     }
+    Ok(Some(Prepared { object, script }))
+}
+
+/// Runs the script of a new object and shows the object to the world.
+fn start(
+    key: Tgi,
+    Prepared { object, script }: Prepared,
+) -> std::result::Result<Option<u64>, (&'static str, anyhow::Error)> {
     if script
         .as_ref()
         .is_some_and(|s| !create_clone_proxy(object.guid, s))
@@ -1068,6 +1128,18 @@ pub(crate) mod tests {
             entry(&mut bytes, name.as_bytes(), key);
         }
         bytes
+    }
+
+    fn create_from_objk(
+        key: Tgi,
+        objk: &[u8],
+        overrides: CatalogOverrides<'_>,
+        reserved: Option<u64>,
+    ) -> std::result::Result<Option<u64>, (&'static str, anyhow::Error)> {
+        match prepare_from_objk(key, objk, overrides, reserved)? {
+            Some(prepared) => start(key, prepared),
+            None => Ok(None),
+        }
     }
 
     /// Creates the object of a catalog entry with this OBJK.
