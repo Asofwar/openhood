@@ -213,12 +213,26 @@ pub(in crate::saved_native_reader) fn follow_saved_bones(reader: &mut Reader) {
     }
 }
 
-/// The animated joint of a bone row, or `None` when the parent has no rig
-/// and the row's static record frame is the whole pose. A Sim or an object
-/// with an Animation component is expected to have a rig, so that fallback
-/// is traced once per parent and slot under `OPENHOOD_QUERY_TRACE`.
-pub(super) fn joint_or_record(reader: &Reader, link: NativeParent, bone: u32) -> Option<Joint> {
-    let joint = Joint::new(reader, link, bone);
+/// The animated joint of a bone row and its present frame, or `None` when the
+/// parent has no rig or its rig lacks the bone: a newborn Sim keeps the slot
+/// table of a grown one. The row's static record frame is then the whole pose.
+/// A Sim or an object with an Animation component is expected to have the bone,
+/// so that fallback is traced once per parent and slot under
+/// `OPENHOOD_QUERY_TRACE`.
+fn joint_or_record(
+    reader: &Reader,
+    link: NativeParent,
+    bone: u32,
+) -> Result<Option<(Joint, [[f32; 4]; 3])>> {
+    let joint = match Joint::new(reader, link, bone) {
+        Some(joint) => {
+            let frame = joint
+                .resolve(reader)
+                .with_context(|| format!("bone {bone:08X} of rig {}", joint.rig))?;
+            frame.map(|frame| (joint, frame))
+        }
+        None => None,
+    };
     if joint.is_none() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
         let parent = link.guid;
         let sim = reader
@@ -247,7 +261,7 @@ pub(super) fn joint_or_record(reader: &Reader, link: NativeParent, bone: u32) ->
             );
         }
     }
-    joint
+    Ok(joint)
 }
 
 pub(in crate::saved_native_reader) fn advance(reader: &mut Reader) {
@@ -686,21 +700,17 @@ pub(in crate::saved_native_reader) fn attach(
         })?;
     let routing = table.routing.iter().any(|row| row.name_hash == name);
     // The native attachment never reads the rig: the record always takes
-    // the static row frame. Only a parent with a rig also gets an animated
-    // visible frame; without one the record frame is the whole pose.
-    let joint = if routing || slot.bone_hash == 0 {
+    // the static row frame. Only a parent whose rig has the bone also gets an
+    // animated visible frame; without one the record frame is the whole pose.
+    let animated = if routing || slot.bone_hash == 0 {
         None
     } else {
         joint_or_record(reader, link, slot.bone_hash)
+            .with_context(|| format!("slot table {key}"))?
     };
-    let frame = match &joint {
-        Some(joint) => joint.frame(reader).with_context(|| {
-            format!(
-                "bone {:08X} of rig {} in slot table {key}",
-                slot.bone_hash, joint.rig
-            )
-        })?,
-        None => slot.matrix,
+    let (joint, frame) = match animated {
+        Some((joint, frame)) => (Some(joint), frame),
+        None => (None, slot.matrix),
     };
     ensure!(
         frame.iter().flatten().all(|v| v.is_finite()),

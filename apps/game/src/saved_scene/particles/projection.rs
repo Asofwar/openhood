@@ -28,11 +28,11 @@ impl Projection<'_> {
         if p.texture_type != oh_formats::types::DDS
             || p.texture_group != 0
             || p.format != 0
-            || !matches!((p.mode, p.layer), (0xc0, 0..=3) | (0xc4, 0))
+            || !matches!(p.mode, 0xc0 | 0xc4)
             || p.buffer != 0
             || p.mode_word != 0
             || p.mode_byte != 0
-            || p.sort_offset != 0.
+            || !p.sort_offset.is_finite()
             || p.secondary != u64::MAX
         {
             return Ok(None);
@@ -50,7 +50,7 @@ impl Projection<'_> {
         };
         // PickParticle samples the texture alpha without applying a light rig.
         let light = match p.flags {
-            0x80 if p.mode == 0xc0 => None,
+            0x80 | 0x81 => None,
             1 | 0x21 => None,
             0 => match (self.light_at)(position, parent) {
                 Some(rgb) => Some(rgb),

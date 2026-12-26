@@ -210,6 +210,7 @@ impl PlacementSubject {
                 flat_exempt: catalog.object_flags & (0x2_0000 | WATER_OBJECT) != 0,
                 uneven: false,
                 flag_words: [catalog.object_flags, catalog.secondary_flags],
+                overlap_code: (catalog.placement_masks & OWN_CODES == 0).then_some(0x11),
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
                 off_platforms,
@@ -680,6 +681,9 @@ pub(super) fn car_build_restriction(
     }
     Ok(())
 }
+
+/// Subcategories in whose way some objects are reported with another code.
+const OWN_CODES: u64 = 1 << 1 | 1 << 4 | 1 << 25;
 
 fn catalog_placement(profile: &objd::Object) -> CatalogPlacement {
     CatalogPlacement {

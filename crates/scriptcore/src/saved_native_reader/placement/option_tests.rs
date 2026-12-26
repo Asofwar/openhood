@@ -396,8 +396,18 @@ fn free_side_scene(product: Option<(Tgi, u32)>, sides: u32, straight: bool) -> S
 }
 
 /// The answer and the code of the error list for the object at this pose.
-#[allow(unsafe_code)]
 fn coded_answer(object: u64, point: [f32; 3], angle: f32) -> (i8, Option<Vec<u64>>) {
+    let (answer, codes, _) = reported_answer(object, point, angle);
+    (answer, codes)
+}
+
+/// The answer with the codes and the objects of the error list.
+#[allow(unsafe_code)]
+fn reported_answer(
+    object: u64,
+    point: [f32; 3],
+    angle: f32,
+) -> (i8, Option<Vec<u64>>, Option<Vec<u64>>) {
     use crate::{native::safearray, saved_native_reader::placement_pqi};
     use std::ptr::{addr_of_mut, null_mut};
     let (sin, cos) = (angle * 0.5).sin_cos();
@@ -423,12 +433,13 @@ fn coded_answer(object: u64, point: [f32; 3], angle: f32) -> (i8, Option<Vec<u64
             outputs,
         );
         let codes = safearray::read::<u64>(kinds).flatten();
+        let blockers = safearray::read::<u64>(owners).flatten();
         for descriptor in [kinds, owners] {
             if !descriptor.is_null() {
                 safearray::destroy(descriptor);
             }
         }
-        (answer, codes)
+        (answer, codes, blockers)
     }
 }
 
@@ -1205,6 +1216,54 @@ fn a_sim_on_the_area_is_left_to_managed_code() {
                     .all(|&(a, b, _)| a == jig && [7, 9].contains(&b)));
             });
         }
+    }
+}
+
+/// The report names a Sim or an object in the way of an own area. A unicorn
+/// beside the turning place of a horse once ended a live session. Which of
+/// several bodies comes first is not known, and nor is the code of some
+/// pairs of catalogs.
+#[test]
+fn the_report_names_the_only_body_on_the_area() {
+    use crate::saved_native_reader::set_object_position;
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    const FAR: [f32; 3] = [9., 5., 6.];
+    const MASKS: u64 = 1 << 4;
+    let none = (0, None, None);
+    let named = |code, id| (0, Some(vec![code]), Some(vec![id]));
+    for (sims, object, masks) in [
+        (&[7][..], false, 0),
+        (&[7], false, MASKS),
+        (&[7, 9], false, 0),
+        (&[], true, 0),
+        (&[], true, 1),
+        (&[], true, MASKS),
+        (&[7], true, 0),
+    ] {
+        let mut catalog = catalog_definition(0x1a, &[0, 0, 0, 0x1c, 0, 0]);
+        // Before the build categories, seven words and two keys.
+        let at = catalog.len() - 36 - 28 - 4 - 8;
+        catalog[at..at + 8].copy_from_slice(&masks.to_le_bytes());
+        let scene = Scene {
+            sim: [0.9, 5., 2.5],
+            replaced: vec![(JIG_MODEL, catalog)],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
+            let jig = jig(JIG_MODEL);
+            for sim in [7, 9].into_iter().filter(|sim| !sims.contains(sim)) {
+                set_object_position(sim, FAR);
+            }
+            let other = object.then(|| scripted_neighbour(FREE_MODEL, [0., 2.], 0.3));
+            let answer = reported_answer(jig, FREE_SPOT, 0.);
+            let wanted = match (sims, other) {
+                (&[sim], None) => named(0x10, sim),
+                (&[], Some(other)) if masks != MASKS => named(0x11, other),
+                _ => none.clone(),
+            };
+            assert_eq!(answer, wanted, "{sims:?} {object} {masks:#x}");
+        });
     }
 }
 

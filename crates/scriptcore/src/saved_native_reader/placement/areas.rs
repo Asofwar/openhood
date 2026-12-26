@@ -137,6 +137,9 @@ pub(super) struct OwnAreas {
     pub(super) uneven: bool,
     /// Both flag words of the catalog.
     pub(super) flag_words: [u32; 2],
+    /// The error code of an object in the way. `None` for a catalog in whose
+    /// way some objects have codes of their own.
+    pub(super) overlap_code: Option<u64>,
     /// The catalog also stands on water (object flag 19).
     pub(super) water: bool,
     /// The Location flag of a subject that stands on a roof. It lifts the
@@ -236,6 +239,13 @@ impl Verdict {
         if self.fail.is_none() {
             trace_rejected(stage, detail);
             self.fail = Some((code, self.unknown.is_none()));
+        }
+    }
+
+    /// Takes the code from the failure: something else may come before it.
+    fn unnamed(&mut self) {
+        if let Some((code, _)) = &mut self.fail {
+            *code = None;
         }
     }
 
@@ -1152,6 +1162,9 @@ impl OwnAreas {
             }),
             ..test.skip()
         };
+        // The report names the first body of the lists of the tiles, whose
+        // order is not known here, so only a lone one has a name.
+        let mut named = false;
         let hits = world.area_placement_hits(test.lot, shape, at, test.others(), skip, ignore);
         match hits {
             Ok(hits) => {
@@ -1164,21 +1177,33 @@ impl OwnAreas {
                     })?;
                     match other {
                         Other::Skip => {}
+                        _ if named => {
+                            verdict.unnamed();
+                            break;
+                        }
                         Other::Unknown(why) => verdict
                             .unknown("area_object", || detail(&format!("other={id:016X} {why}"))),
                         // A decided answer needs no exception.
                         Other::Overlap if verdict.fail.is_some() => {}
                         Other::Overlap if self.scripted && scripted(reader, id) => match ask(id)? {
                             Some(true) => {}
-                            Some(false) => verdict.fail(None, "area_object", || {
-                                detail(&format!("other={id:016X} script"))
-                            }),
+                            Some(false) => {
+                                named = true;
+                                let code = self.overlap_code.map(|code| (code, id));
+                                verdict.fail(code, "area_object", || {
+                                    detail(&format!("other={id:016X} script"))
+                                })
+                            }
                             None => verdict.unknown("area_object", || {
                                 detail(&format!("other={id:016X} script"))
                             }),
                         },
-                        Other::Overlap => verdict
-                            .fail(None, "area_object", || detail(&format!("other={id:016X}"))),
+                        Other::Overlap => {
+                            named = true;
+                            let code = self.overlap_code.map(|code| (code, id));
+                            verdict
+                                .fail(code, "area_object", || detail(&format!("other={id:016X}")))
+                        }
                     }
                 }
             }
@@ -1199,6 +1224,10 @@ impl OwnAreas {
             }
             match sim_overlap(reader, world, lot, id, &query, at, shape) {
                 Ok(false) => {}
+                _ if named => {
+                    verdict.unnamed();
+                    break;
+                }
                 // A decided answer needs no exception.
                 _ if verdict.fail.is_some() => break,
                 Err(why) => verdict.unknown("area_sim", || {
@@ -1209,7 +1238,10 @@ impl OwnAreas {
                 Ok(true) => match ask(id)? {
                     Some(true) => {}
                     Some(false) => {
-                        verdict.fail(None, "area_sim", || detail(&format!("sim={id:016X}")))
+                        named = true;
+                        verdict.fail(Some((0x10, id)), "area_sim", || {
+                            detail(&format!("sim={id:016X}"))
+                        })
                     }
                     None => {
                         verdict.unknown("area_sim", || detail(&format!("sim={id:016X} script")))
