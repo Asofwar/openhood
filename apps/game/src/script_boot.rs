@@ -7,13 +7,15 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
+use oh_scriptcore::SavedLotSelection;
 use oh_scripthost::{read_legacy_install, ManagedValue, RewriteCacheUse, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 use crate::saved_scene::{
-    requested_death, requested_events, requested_follow, requested_save, requested_speed,
-    requested_weather, LiveDeath, LiveFollow, LiveWeather, SavedSceneBinding, WindowDriver,
+    new_game_lot, requested_death, requested_events, requested_follow, requested_save,
+    requested_speed, requested_weather, LiveDeath, LiveFollow, LiveWeather, SavedSceneBinding,
+    WindowDriver,
 };
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
@@ -138,9 +140,21 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
     let save = std::env::var_os("OPENHOOD_BOOT_SAVE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let saved_scene = save
-        .as_deref()
-        .map(|save| SavedSceneBinding::attach(&library, &root, save))
+    let live = std::env::var_os("OPENHOOD_BOOT_LIVE").is_some_and(|value| value == "1");
+    let world = std::env::var_os("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty());
+    let start = match (&save, &world) {
+        (Some(save), _) => {
+            Some(SavedLotSelection::open(save).context("select the saved household lot")?)
+        }
+        // Without a window the scripts of a world start without its scene.
+        (None, Some(world)) if live => {
+            let name = world.to_str().context("the world name is not Unicode")?;
+            Some(new_game_lot(&library, name).context("select a lot of the new game")?)
+        }
+        _ => None,
+    };
+    let saved_scene = start
+        .map(|start| SavedSceneBinding::attach(&library, &root, start))
         .transpose()
         .context("attach the saved-lot frame producer")?;
     let _catalog =
@@ -151,7 +165,6 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
         };
 
     stage("enter managed boot")?;
-    let live = std::env::var_os("OPENHOOD_BOOT_LIVE").is_some_and(|value| value == "1");
     let saved_profile = std::env::var_os("OPENHOOD_BOOT_SAVED_PROFILE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -160,9 +173,14 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
             saved_profile.is_none() || profile_path.is_some(),
             "saved profiling requires a Mono profile destination"
         );
+        ensure!(
+            saved_profile.is_none() || save.is_some(),
+            "saved profiling requires OPENHOOD_BOOT_SAVE"
+        );
         let scene = saved_scene
             .as_ref()
-            .context("live simulation requires OPENHOOD_BOOT_SAVE")?;
+            .context("live simulation requires OPENHOOD_BOOT_SAVE or OPENHOOD_BOOT_WORLD")?;
+        let new_game = save.is_none();
         // Checked before the long load, not after it.
         let requested = std::env::var_os("OPENHOOD_LIVE_SPEED");
         let (keep_speed, warning) = requested_speed(requested.as_deref(), saved_profile.is_some())?;
@@ -198,6 +216,7 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
             &mut host,
             &library,
             scene,
+            new_game,
             match headless {
                 Some(play) => Player::Script(play),
                 None if live => Player::Window(keep_speed),
@@ -266,6 +285,7 @@ fn run_saved_session(
     host: &mut ScriptHost,
     library: &Path,
     scene: &SavedSceneBinding,
+    new_game: bool,
     player: Player,
     Requests {
         weather,
@@ -277,7 +297,12 @@ fn run_saved_session(
     output: Option<&Path>,
     mono: Option<&Path>,
 ) -> Result<()> {
-    stage("verify the selected save is active and ready for live simulation")?;
+    stage(if new_game {
+        "verify the new game is ready for live simulation"
+    } else {
+        "verify the selected save is active and ready for live simulation"
+    })?;
+
     let ManagedValue::I64(target_ticks) = host
         .invoke_static(BOOT_TRACE, "PrepareSavedProfile", &[])
         .context("prepare the live saved-world profiling window")?
@@ -341,7 +366,11 @@ fn run_saved_session(
     if output.is_some() {
         stage("measure 50 game hours after save activation")?;
     } else {
-        stage("open the live window for the restored household")?;
+        stage(if new_game {
+            "open the live window for the new game"
+        } else {
+            "open the live window for the restored household"
+        })?;
     }
     if mono.is_some() {
         host.start_profile()?;

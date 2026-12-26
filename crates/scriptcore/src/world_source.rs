@@ -246,6 +246,11 @@ mod tests {
             let source = WorldSource::read(path, Package::open(path)?, sky_time::shared)
                 .with_context(|| path.display().to_string())?;
             assert!(source.identity.name > 0, "{}", source.file_name);
+            // The live window needs a complete list of the lots.
+            let lots = crate::SavedLotSelection::first_lot(path.to_path_buf())
+                .and_then(|first| first.world_lots())
+                .with_context(|| path.display().to_string())?;
+            assert!(!lots.is_empty(), "{}", source.file_name);
             save_objects::parse(&source.objects()?).with_context(|| path.display().to_string())?;
             worlds += 1;
         }

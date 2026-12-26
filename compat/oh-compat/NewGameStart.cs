@@ -26,6 +26,9 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_start_new_game", ExactSpelling = true)]
         private static extern int StartNewGame();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_start_lot", ExactSpelling = true)]
+        private static extern ulong StartLot();
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_script_failed", ExactSpelling = true)]
         private static extern int DropFailedScript(ulong guid);
 
@@ -49,9 +52,14 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The start of the new game stopped.", savedObjectReadFailure);
             if (status != 1 || !HasPreparedSave())
                 return Encoding.UTF8.GetBytes("The installed world did not start a new game.");
-            return TryEnterNewGame(Volatile.Read(ref postLoadProxyScope))
-                ? new byte[0]
-                : Encoding.UTF8.GetBytes("The new game did not reach the choice of a household.");
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            // The scripts can wait for a frame before the world is entered.
+            if (LiveWindowRequested())
+                scope.StartLot = StartLot();
+            if (!TryEnterNewGame(scope))
+                return Encoding.UTF8.GetBytes("The new game did not reach the choice of a household.");
+            RegisterLiveSavedProfile();
+            return new byte[0];
         }
 
         private static int ReadNewGame(uint streamHandle, uint nativeReaderHandle, IntPtr scriptBindings,
@@ -327,8 +335,27 @@ namespace OpenHood.Compat
                 Volatile.Write(ref scope.Prepared, false);
                 Stage("entered original InWorld state of a new game (household choice " + states[0]() + ", town editor "
                     + states[1]() + ", live " + states[2]() + ")");
+                StageHouseholds();
                 return true;
             });
+        }
+
+        /// How many households of the town have a house and live in it.
+        private static void StageHouseholds()
+        {
+            const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            Type type = Assembly.Load("Sims3GameplaySystems").GetType("Sims3.Gameplay.CAS.Household", true);
+            var list = (System.Collections.IEnumerable)type.GetField("sHouseholdList", any).GetValue(null);
+            int all = 0, homes = 0, living = 0;
+            foreach (object family in list)
+            {
+                ++all;
+                object home = type.GetProperty("LotHome", any).GetValue(family, null);
+                object lives = home == null ? null : home.GetType().GetProperty("Household", any).GetValue(home, null);
+                if (home != null) ++homes;
+                if (home != null && ReferenceEquals(lives, family)) ++living;
+            }
+            Stage("households of the town (" + all + ", " + homes + " with a house, " + living + " living in it)");
         }
 
         private static Func<bool> StateCheck(Type gameStates, string name)

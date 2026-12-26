@@ -52,13 +52,19 @@ struct Args {
     #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=(i32::MAX as u64 / 1000)))]
     script_boot_seconds: Option<u64>,
     /// Pass an installed world name to the original startup sequence.
-    #[arg(long, requires = "script_boot_trace", value_name = "WORLD")]
+    #[arg(
+        long,
+        requires = "script_boot_trace",
+        group = "live_source",
+        value_name = "WORLD"
+    )]
     script_boot_world: Option<PathBuf>,
     /// Open a local .sims3 slot at the managed save-loading boundary.
     #[arg(
         long,
         requires = "script_boot_trace",
         conflicts_with = "script_boot_world",
+        group = "live_source",
         value_name = "DIRECTORY"
     )]
     script_boot_save: Option<PathBuf>,
@@ -74,8 +80,8 @@ struct Args {
     /// Profile 50 game hours after the selected save reaches live simulation.
     #[arg(long, requires = "script_boot_save")]
     script_boot_saved_profile: bool,
-    /// Show the active household lot after the selected save reaches live simulation.
-    #[arg(long, requires = "script_boot_save")]
+    /// Show the household of the selected save, or the town of a new game, in a live window.
+    #[arg(long, requires = "live_source")]
     script_boot_live: bool,
     /// Run local tracy-capture and tracy-csvexport for the entire saved profile.
     #[arg(long, requires = "script_boot_saved_profile", value_name = "DIRECTORY")]
@@ -250,6 +256,22 @@ mod tests {
         assert_eq!(parse(&args), 3600);
         args.extend(["--script-boot-seconds", "7200"]);
         assert_eq!(parse(&args), 7200);
+    }
+
+    #[test]
+    fn live_window_shows_a_new_game_but_cannot_measure_it() {
+        let mut args = vec!["openhood", "--script-boot-trace", "--script-boot-live"];
+        args.extend(["--script-boot-world", "Town.world"]);
+        let live = Args::try_parse_from(&args).unwrap();
+        assert!(live.script_boot_live && live.script_boot_save.is_none());
+        assert_eq!(live.boot_timeout().as_secs(), 3600);
+        for refused in [
+            &["--script-boot-saved-profile"][..],
+            &["--script-boot-save", "Aurora.sims3"],
+        ] {
+            let args = args.iter().chain(refused);
+            assert!(Args::try_parse_from(args).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

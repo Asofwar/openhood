@@ -54,7 +54,7 @@ fn completed_gpu_frame_reaches_installed_scriptcore_callback() -> Result<()> {
         for (index, assembly) in images.into_iter().enumerate() {
             fs::write(assemblies.join(format!("{index}.dll")), assembly.image)?;
         }
-        let binding = SavedSceneBinding::attach(&bridge, &game, &save)?;
+        let binding = SavedSceneBinding::attach(&bridge, &game, SavedLotSelection::open(&save)?)?;
         let arguments = [
             mono.join("bin/mono.exe").display().to_string(),
             "--interp".to_owned(),
@@ -82,7 +82,7 @@ fn completed_gpu_frame_reaches_installed_scriptcore_callback() -> Result<()> {
         scratch.close()?;
         return Ok(());
     }
-    let _binding = SavedSceneBinding::attach(&dll, &game, &save)?;
+    let _binding = SavedSceneBinding::attach(&dll, &game, SavedLotSelection::open(&save)?)?;
     let mut host = ScriptHost::new()?;
     for name in [
         "Sims3Common",

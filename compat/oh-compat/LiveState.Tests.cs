@@ -25,6 +25,7 @@ public static class LiveStateTests
         VerifyTraceSurvivesFailures();
         VerifyMeasurement();
         VerifyLiveSession();
+        VerifyNewGame();
         VerifyFrameDriver();
         VerifyBuildAndBuy();
         VerifyStandingPause();
@@ -172,6 +173,51 @@ public static class LiveStateTests
         nextFrame = () => { SimClock.Counter = -5; };
         Require(Failure(() => BootTrace.AdvanceSavedFrame(-1)).Contains("clock changed"), "keep the clock check");
         Finish();
+    }
+
+    // A new game starts paused in the choice of a household and plays on with the chosen one.
+    private static void VerifyNewGame()
+    {
+        Require(Refused(() => RegisterDriver(true, null)), "nothing to measure without a household");
+        RegisterDriver(false, null);
+        PlumbBob.SelectedActor = null;
+        GameStates.Sub = InWorldState.SubState.PlayFlow;
+        Prepare();
+        Require(Gameflow.CurrentGameSpeed == Sims3.SimIFace.Gameflow.GameSpeed.Pause, "the choice stays paused");
+        Finish();
+
+        Register(false, null);
+        PlumbBob.SelectedActor = null;
+        GameStates.Sub = InWorldState.SubState.PlayFlow;
+        Prepare();
+        Require(BootTrace.AdvanceSavedFrame(-1) == 10 && BootTrace.LiveSessionEnded() == 0, "the choice is played");
+        nextFrame = () =>
+        {
+            PlumbBob.SelectedActor = Dog;
+            GameStates.Sub = InWorldState.SubState.LiveMode;
+        };
+        Require(BootTrace.AdvanceSavedFrame(-1) == 20 && BootTrace.LiveSessionEnded() == 0, "and the chosen household too");
+        Finish();
+
+        var log = new List<string>();
+        object state = NewState(log, null);
+        PlumbBob.SelectedActor = null;
+        GameStates.Sub = InWorldState.SubState.PlayFlow;
+        Observe(state, 0);
+        PlumbBob.SelectedActor = Dog;
+        GameStates.Sub = InWorldState.SubState.LiveMode;
+        Observe(state, 5);
+        Require(log.Count == 2 && log[0].Contains("household none, state InWorld/PlayFlow")
+            && log[1].Contains("household Saved (2 members), state InWorld/LiveMode") && !log[1].Contains("unreadable"),
+            "no saved household is named: " + string.Join("; ", log.ToArray()));
+        Reset();
+    }
+
+    private static bool Refused(Action operation)
+    {
+        try { operation(); }
+        catch (TargetInvocationException) { return true; }
+        return false;
     }
 
     // The frame driver itself, with only its native scheduler step replaced.
@@ -356,10 +402,15 @@ public static class LiveStateTests
 
     private static object RegisterDriver(bool profile)
     {
+        return RegisterDriver(profile, Saved);
+    }
+
+    private static object RegisterDriver(bool profile, Household household)
+    {
         Reset();
         return Workload.GetMethod("RegisterLive", Static).Invoke(null, new object[]
         {
-            Fixture, Fixture, Saved, 7UL, new Func<bool>(() => true), new Action(() => { }), profile
+            Fixture, Fixture, household, 7UL, new Func<bool>(() => true), new Action(() => { }), profile
         });
     }
 
@@ -381,13 +432,18 @@ public static class LiveStateTests
     // The scheduler and the renderer are native, so a fixture frame replaces both.
     private static void Register(bool profile)
     {
+        Register(profile, Saved);
+    }
+
+    private static void Register(bool profile, Household household)
+    {
         Reset();
         ready = true;
         frames = 0;
         nextFrame = null;
         Workload.GetMethod("Register", Static).Invoke(null, new object[]
         {
-            Fixture, Saved, new Func<bool>(() => ready), new Action(() => { }), new Action(() =>
+            Fixture, household, new Func<bool>(() => ready), new Action(() => { }), new Action(() =>
             {
                 ++frames;
                 SimClock.Counter += 10;
@@ -423,8 +479,13 @@ public static class LiveStateTests
 
     private static object NewState(List<string> log)
     {
+        return NewState(log, Saved);
+    }
+
+    private static object NewState(List<string> log, Household household)
+    {
         return Activator.CreateInstance(typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveState", true),
-            Instance, null, new object[] { Fixture, Saved, new Func<long>(() => speed), new Action<string>(log.Add) }, null);
+            Instance, null, new object[] { Fixture, household, new Func<long>(() => speed), new Action<string>(log.Add) }, null);
     }
 
     private static void Observe(object state, long ticks)

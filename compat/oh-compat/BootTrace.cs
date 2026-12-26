@@ -64,6 +64,8 @@ namespace OpenHood.Compat
             internal string FirstSavedPostLoadQuery;
             // A new game has no stacks to continue, and its clock stands until the world is entered.
             internal bool NewGame;
+            // The lot of the first frames of a new game, which has no household yet.
+            internal ulong StartLot;
             // Objects of a new game whose script did not start, by class.
             internal readonly SortedDictionary<string, int> FailedScripts = new SortedDictionary<string, int>(StringComparer.Ordinal);
 
@@ -445,7 +447,7 @@ namespace OpenHood.Compat
         private static bool LiveContinueRequested()
         {
             // A measurement or a check without a window stays strict even when the variable is left set.
-            // A new game has no window yet, and only a scouting test sets the variable for it.
+            // A new game without a window is a scouting test, which sets the variable itself.
             return (LiveWindowRequested() || NewGameRequested()) && !SavedProfileRequested() && LiveContinue() == 1;
         }
 
@@ -736,10 +738,12 @@ namespace OpenHood.Compat
             if (!profile && !LiveWindowRequested())
                 return;
             var scope = Volatile.Read(ref postLoadProxyScope);
-            if (scope == null || Volatile.Read(ref scope.Prepared) || scope.Household == null)
+            if (scope == null || Volatile.Read(ref scope.Prepared) || (scope.Household == null && !scope.NewGame))
                 throw new InvalidOperationException("The selected save has no active restored household.");
-            var gameplay = scope.Household.GetType().Assembly;
-            var lotId = (ulong)ReadField(scope.Household, "mLotId");
+            var gameplay = Assembly.Load("Sims3GameplaySystems");
+            var lotId = SavedHouseholdLot();
+            if (lotId == 0 && scope.NewGame)
+                throw new InvalidOperationException("The world of the new game has no lot to show.");
             liveDriver = SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
                 lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
                     && !Volatile.Read(ref scope.Prepared),
@@ -1270,7 +1274,8 @@ namespace OpenHood.Compat
         internal static ulong SavedHouseholdLot()
         {
             var scope = Volatile.Read(ref postLoadProxyScope);
-            return scope == null || scope.Household == null ? 0 : (ulong)ReadField(scope.Household, "mLotId");
+            return scope == null ? 0
+                : scope.Household == null ? scope.StartLot : (ulong)ReadField(scope.Household, "mLotId");
         }
 
         internal static bool HasPreparedSave()
