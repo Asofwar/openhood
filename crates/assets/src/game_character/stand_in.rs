@@ -85,7 +85,7 @@ fn first_preset(vfs: &Vfs, key: Tgi) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use oh_dbpf::PackageWriter;
     use oh_formats::{
@@ -94,13 +94,13 @@ mod tests {
     };
     use oh_vfs::Source;
 
-    const NONE: Tgi = Tgi {
+    pub const NONE: Tgi = Tgi {
         type_id: 0,
         group: 0,
         instance: 0,
     };
 
-    fn part(instance: u64) -> Tgi {
+    pub fn part(instance: u64) -> Tgi {
         Tgi {
             type_id: types::CASP,
             group: 0,
@@ -120,7 +120,7 @@ mod tests {
         casp_with(category, preset, &[])
     }
 
-    fn casp_with(category: u32, preset: &str, keys: &[Tgi]) -> Vec<u8> {
+    pub fn casp_with(category: u32, preset: &str, keys: &[Tgi]) -> Vec<u8> {
         let preset = utf16(preset);
         let mut body = Vec::new();
         words(&mut body, &[1, preset.len() as u32 / 2]);
@@ -140,6 +140,27 @@ mod tests {
             words(&mut record, &[key.group, key.type_id]);
         }
         record
+    }
+
+    /// An outfit with these slots, read from its encoded form.
+    pub fn outfit(ages: u32, parts: &[BuilderPart]) -> Outfit {
+        let bytes = BuilderOutfit {
+            uniform_components: 0,
+            age_gender_species: ages,
+            skin_tone: NONE,
+            skin_tone_index: 0.,
+            morph_weights: [0.; 4],
+            secondary_normal_map_weights: [0.; 2],
+            hair_colors: [0; 3],
+            num_curls: 0.,
+            curl_pixel_radius: 0.,
+            fur_map: NONE,
+            parts,
+            face_blends: &[],
+        }
+        .encode()
+        .unwrap();
+        parse_simo(&bytes).unwrap()
     }
 
     /// One row for an adult male per kind of table.
@@ -205,24 +226,8 @@ mod tests {
             .map(|(key, category)| slot(key, category));
         parts[5].key.group = 0x00ab_cdef;
         parts[6].key = patched;
-        let outfit = |ages| {
-            let bytes = BuilderOutfit {
-                uniform_components: 0,
-                age_gender_species: ages,
-                skin_tone: NONE,
-                skin_tone_index: 0.,
-                morph_weights: [0.; 4],
-                secondary_normal_map_weights: [0.; 2],
-                hair_colors: [0; 3],
-                num_curls: 0.,
-                curl_pixel_radius: 0.,
-                fur_map: NONE,
-                parts: &parts,
-                face_blends: &[],
-            }
-            .encode()
-            .unwrap();
-            let mut outfit = parse_simo(&bytes).unwrap();
+        let dressed = |ages| {
+            let mut outfit = outfit(ages, &parts);
             replace_missing_parts(&vfs, &mut outfit);
             let keys = outfit.parts.iter().map(|p| p.key.unwrap().instance);
             let texts = outfit.xml.iter().map(|p| p.xml_utf16le.clone());
@@ -230,7 +235,7 @@ mod tests {
         };
         let own = |key: u64| utf16(&format!("own {key}"));
         assert_eq!(
-            outfit(0x1120),
+            dressed(0x1120),
             (
                 vec![5, 50, 91, 92, 50, 5, 50],
                 vec![
@@ -245,6 +250,6 @@ mod tests {
             )
         );
         // Nothing is made for a woman.
-        assert_eq!(outfit(0x2120).0, [5, 90, 91, 92, 93, 5, 5]);
+        assert_eq!(dressed(0x2120).0, [5, 90, 91, 92, 93, 5, 5]);
     }
 }
