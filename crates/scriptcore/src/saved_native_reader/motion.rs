@@ -1296,9 +1296,13 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
         return;
     };
     let group = object.group;
-    let Some((mut location, Some(placed))) =
-        location_at(location, manager, global, position, false)
-    else {
+    let Some((mut location, Some(placed))) = location_at(
+        location,
+        manager,
+        global,
+        wall_fit::foot(reader, guid, position),
+        false,
+    ) else {
         let check = created_place_error(manager, position, location);
         super::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
         return;
@@ -1333,7 +1337,8 @@ fn place_at(
         location.level = placed.level;
     }
     let global = reader.global_object_group;
-    let (mut location, placed) = location_at(location, lot, global, position, on_lot)?;
+    let point = wall_fit::foot(reader, guid, position);
+    let (mut location, placed) = location_at(location, lot, global, point, on_lot)?;
     if lot != global {
         wall_fit::locate(reader, guid, lot, position, &mut location);
     }

@@ -56,6 +56,8 @@ enum Command {
         to: NativeTransform,
         /// The placement mode before and after, for a product that has one.
         modes: Option<[u32; 2]>,
+        /// Its height on the wall before and after.
+        raised: [f32; 2],
     },
     Finish(Box<FinishChange>),
     Terrain(Box<TerrainChange>),
@@ -377,9 +379,14 @@ impl Command {
                 from,
                 to,
                 modes,
+                raised,
             } => {
                 if manager_of_object(reader, *id) != Some(*lot) {
                     return false;
+                }
+                if raised[0] != raised[1] {
+                    let elevation = raised[usize::from(redo)];
+                    reader.components.entry(*id).or_default().elevation = elevation;
                 }
                 let local = *lot != reader.global_object_group;
                 if apply_pose(reader, *id, if redo { *to } else { *from }).is_none() {
@@ -1015,6 +1022,8 @@ pub(in crate::saved_native_reader) fn placed(
         if let Some(mode) = mode {
             wall_placement::store(reader, id, mode);
         }
+        let elevation = reader.components.get(&id).map_or(0., |c| c.elevation);
+        let raised = [reader.hand.settled(id).unwrap_or(elevation), elevation];
         if created || from != to || modes.is_some_and(|[before, after]| before != after) {
             rooms::changes::follow(reader, id);
             effects.pay(paid);
@@ -1050,6 +1059,7 @@ pub(in crate::saved_native_reader) fn placed(
                     from,
                     to,
                     modes,
+                    raised,
                 }
             };
             reader.tool_history.push(command, effects);
@@ -1288,6 +1298,7 @@ mod tests {
                 ..pose
             },
             modes: None,
+            raised: [0.; 2],
         };
         command.replace_object(4, 77);
         let Command::Move { id, from, to, .. } = command else {

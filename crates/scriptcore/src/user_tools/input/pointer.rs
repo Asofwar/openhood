@@ -4,7 +4,7 @@
 use super::{
     brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Tool, EMPTY, MANAGER,
 };
-use crate::scene_pick::kind;
+use crate::{saved_native_reader::wall_placement, scene_pick::kind};
 use anyhow::{bail, ensure, Context, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,6 +104,7 @@ impl Tool {
         capture.modifiers = modifier_bits(mask);
         capture.last = hit;
         capture.snap = None;
+        capture.slot = capture.slot.filter(|(at, _)| Some(*at) == hit);
         if (capture.active || event == 1) && matches!(self.choice.id, 15 | 18 | 23) {
             if let Some(point) = hit.map(|hit| hit.point) {
                 if capture.path.last() != Some(&point) {
@@ -288,6 +289,7 @@ fn release(choice: &Arc<Choice>, id: u64) {
         tool.inventory = 0;
         tool.capture.validity = None;
         tool.capture.snap = None;
+        tool.capture.slot = None;
         tool.capture.aim = None;
     });
     if active.is_some() && choice.id == 4 && hand::hand_object() == id {
@@ -340,6 +342,38 @@ pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
     {
         events::world(39, id, 0);
     }
+}
+
+/// Moves the held object to the next free slot of the object that it is on.
+pub(super) fn next_slot(choice: &Arc<Choice>) -> Result<()> {
+    let id = held(choice).context("the tool holds nothing")?;
+    let now =
+        same(choice, |tool| (tool.capture.last, tool.capture.snap)).context("another tool")?;
+    let (Some(hit), Some((_, pose))) = now else {
+        bail!("the held object is in no slot");
+    };
+    let slot = pose.parent.context("the held object is in no slot")?;
+    let next = tool_edit::find_slot(id, slot.guid, hit.point, Some(slot.slot_hash));
+    let next = next.context("the object has no other free slot")?;
+    same(choice, |tool| {
+        tool.capture.snap = Some((id, next));
+        tool.capture.slot = Some((hit, next));
+    });
+    events::world(37, id, 0);
+    Ok(())
+}
+
+/// Moves the held object up or down its wall.
+pub(super) fn raise(choice: &Arc<Choice>, up: bool) -> Result<()> {
+    let id = held(choice).context("the tool holds nothing")?;
+    let by = wall_placement::raise(id, up).map_err(anyhow::Error::msg)?;
+    // The object stays at its place on the wall until the pointer moves.
+    same(choice, |tool| {
+        if let Some((_, aim)) = tool.capture.aim.as_mut().filter(|(held, _)| *held == id) {
+            aim.point[1] += by;
+        }
+    });
+    Ok(())
 }
 
 impl Action {
@@ -432,9 +466,14 @@ impl Action {
         let hit = self
             .hit
             .filter(|h| h.kind == kind::OBJECT && h.id != 0 && h.id != id)?;
-        (self.choice.id == 4 && self.modifiers != PASS_SLOTS)
-            .then(|| tool_edit::find_slot(id, hit.id, hit.point))
-            .flatten()
+        if self.choice.id != 4 || self.modifiers == PASS_SLOTS {
+            return None;
+        }
+        let chosen = same(&self.choice, |tool| tool.capture.slot).flatten();
+        chosen
+            .filter(|(at, _)| *at == hit)
+            .map(|(_, pose)| pose)
+            .or_else(|| tool_edit::find_slot(id, hit.id, hit.point, None))
     }
 
     /// Moves a new object to where it goes.

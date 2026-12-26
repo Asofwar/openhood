@@ -158,6 +158,8 @@ struct Capture {
     began: Option<Instant>,
     validity: Option<(u64, bool, bool)>,
     snap: Option<(u64, oh_world::native_objects::NativeTransform)>,
+    /// The slot that a key chose, while the pointer stays at this hit.
+    slot: Option<(pointer::Hit, oh_world::native_objects::NativeTransform)>,
     /// Where the held object goes, once the pointer has moved with it.
     aim: Option<(u64, tool_edit::Aim)>,
     active: bool,
@@ -567,10 +569,15 @@ pub(crate) fn trigger(action: u32, code: u32) {
             pointer::delete_held(&choice);
         }
         0x0255_2003 | 0x0255_2004 => pointer::turn(&choice, if code & 1 == 0 { 1 } else { -1 }),
-        0x0255_2005..=0x0255_2007 => super::trace_idle(
-            choice.id,
-            &anyhow::anyhow!("the key command {code:08X} is not supported"),
-        ),
+        0x0255_2005..=0x0255_2007 => {
+            let done = match code & 0xf {
+                5 => pointer::next_slot(&choice),
+                key => pointer::raise(&choice, key == 6),
+            };
+            if let Err(reason) = done {
+                super::trace_idle(choice.id, &reason);
+            }
+        }
         _ => {}
     }
 }

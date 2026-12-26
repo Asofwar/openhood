@@ -254,4 +254,70 @@ mod tests {
             assert!(home >= 78 && across >= 70 && away >= 78, "{counts}");
         });
     }
+
+    /// A key moves a held picture up. It stays there once it hangs again, an
+    /// undo brings it down, and one that the hand lets go returns as it was.
+    #[test]
+    #[ignore = "requires OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_picture_raised_in_the_hand_keeps_its_height_where_it_hangs() {
+        use crate::saved_native_reader::{lot_state::hand, tool_edit, wall_placement};
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").unwrap();
+        options::with_save(save.as_ref(), |_| {
+            let hanging: Vec<_> = {
+                let readers = READERS.lock().unwrap();
+                let reader = readers.active.as_ref().unwrap();
+                let objects = reader.world.iter().filter_map(|object| {
+                    let own = WallObject::read(reader, None, object.guid).ok()??;
+                    let loose = object.transform?.parent.is_none();
+                    let lot = manager_of_object(reader, object.guid)?;
+                    let at = Placement::read(reader, object.guid)?;
+                    (loose && own.hangs() && !own.opens() && at.level == 1)
+                        .then_some((object.guid, lot))
+                });
+                objects.collect()
+            };
+            let state = |id: u64| {
+                let readers = READERS.lock().unwrap();
+                let reader = readers.active.as_ref().unwrap();
+                let at = Placement::read(reader, id).unwrap();
+                let y = reader.world.transform_pose(id).unwrap().position[1];
+                let raised = reader.components.get(&id).map_or(0., |c| c.elevation);
+                (y, raised, at.level)
+            };
+            let hold = |id| hand::hold(READERS.lock().unwrap().active.as_mut().unwrap(), id);
+            let mut seen = 0;
+            for (id, lot) in hanging {
+                display_levels::set_active(lot);
+                let before = state(id);
+                hold(id);
+                let Ok(by) = wall_placement::raise(id, false) else {
+                    hold(0);
+                    assert_eq!(state(id), before);
+                    continue;
+                };
+                assert!((by + 0.2).abs() < 1e-4);
+                hold(0);
+                assert_eq!(state(id), before, "{id:016X} let go");
+
+                hold(id);
+                wall_placement::raise(id, false).unwrap();
+                let [x, y, z] = crate::saved_native_reader::object_position(id);
+                assert!(tool_edit::move_by_hand(lot, id, [x, y - 0.2, z]));
+                hold(0);
+                let after = state(id);
+                // The storey is still the one that it hangs on.
+                assert_eq!(after.2, before.2, "{id:016X}");
+                assert!((after.0 - before.0 + 0.2).abs() < 1e-3, "{id:016X}");
+                assert!((after.1 - before.1 + 0.2).abs() < 1e-3, "{id:016X}");
+                tool_edit::change_history(false);
+                assert_eq!(state(id), before, "{id:016X} undone");
+                seen += 1;
+                if seen == 20 {
+                    break;
+                }
+            }
+            display_levels::reset();
+            assert_eq!(seen, 20);
+        });
+    }
 }

@@ -307,7 +307,14 @@ pub(crate) fn delete(id: u64, held: bool, stowed: bool) -> bool {
     history::delete(lot, vec![id], false, true, paid, stowed)
 }
 
-pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTransform> {
+/// The slot of `owner` that the held object takes: the nearest one, or the
+/// next one after a slot that it has.
+pub(crate) fn find_slot(
+    id: u64,
+    owner: u64,
+    point: [f32; 3],
+    after: Option<u32>,
+) -> Option<NativeTransform> {
     let lot = lot()?;
     let (handle, slots) = {
         let readers = READERS.lock().ok()?;
@@ -317,7 +324,7 @@ pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTr
         }
         (
             reader.handle,
-            slot_links::tool_slots(reader, owner, id, point)?,
+            slot_links::tool_slots(reader, owner, id, point, after)?,
         )
     };
     for candidate in slots {

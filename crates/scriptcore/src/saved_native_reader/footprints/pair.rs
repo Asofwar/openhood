@@ -350,8 +350,9 @@ pub(in crate::saved_native_reader) fn clear_at(
         }
         let own = wall_fit::WallObject::read(r, state(r, first)?.as_deref(), first)?;
         let on_wall = own.as_ref().is_some_and(|own| own.hangs());
+        let foot = lot.local(wall_fit::foot(r, first, pose.position));
         // The tile in front of a wall does not need a floor.
-        let base = lot.nearest_level(point, !on_wall)?;
+        let base = lot.nearest_level(foot, !on_wall)?;
         if lot.layer(base).is_none() {
             return Ok(Err(TAKEN));
         }

@@ -268,6 +268,17 @@ const DIAGONAL: [[[f32; 2]; 4]; 2] = [
     [[-0.5, 0.], [0., 0.5], [0.5, 0.], [0., -0.5]],
 ];
 
+/// The point on the floor under an object that is moved up or down its wall.
+/// Its storey is the one of this point.
+pub(in crate::saved_native_reader) fn foot(
+    reader: &Reader,
+    id: u64,
+    [x, y, z]: [f32; 3],
+) -> [f32; 3] {
+    let raised = reader.components.get(&id).map_or(0., |c| c.elevation);
+    [x, y - raised, z]
+}
+
 /// Nothing is refused for a rule or a product that is not known.
 fn unknown(id: u64, rule: &str, level: i32, at: [f32; 2]) {
     if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {

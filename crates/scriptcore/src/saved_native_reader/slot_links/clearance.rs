@@ -62,13 +62,15 @@ impl Candidate {
     }
 }
 
-/// Sort free containment slots by the distance of their static anchor to
-/// the hit.
+/// The free containment slots by the distance of their static anchor to the
+/// hit, or in the order of their table when `after` names one: from the next
+/// row around to the one before it.
 pub(in crate::saved_native_reader) fn tool_slots(
     reader: &Reader,
     owner: u64,
     child: u64,
     point: Point,
+    after: Option<u32>,
 ) -> Option<Vec<NativeTransform>> {
     let world = &reader.world;
     let object = world.get(world.handle_for_guid(owner)?)?;
@@ -80,7 +82,11 @@ pub(in crate::saved_native_reader) fn tool_slots(
     })
     .ok()??;
     let mut slots = Vec::new();
-    for row in &table.containment {
+    let rows = &table.containment;
+    let from = after.and_then(|hash| rows.iter().position(|row| row.name_hash == hash));
+    let (before, next) = rows.split_at(from.unwrap_or(0));
+    let next = next.get(usize::from(from.is_some())..).unwrap_or(&[]);
+    for row in next.iter().chain(before) {
         let hash = row.name_hash;
         if !world.slot_enabled(owner, hash)
             || world
@@ -112,7 +118,9 @@ pub(in crate::saved_native_reader) fn tool_slots(
             },
         ));
     }
-    slots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if from.is_none() {
+        slots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
     Some(slots.into_iter().map(|(_, pose)| pose).collect())
 }
 
