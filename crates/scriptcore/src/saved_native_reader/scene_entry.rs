@@ -221,6 +221,7 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
                 !reader.cas_scene.world(guid)
                     || reader.hand.hides(guid)
                     || reader.tool_history.removed.contains(&guid)
+                    || reader.world.saved_is_gone(guid)
                     || reader
                         .world
                         .model_draw_state(guid)
