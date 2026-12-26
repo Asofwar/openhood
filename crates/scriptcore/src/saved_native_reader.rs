@@ -5866,7 +5866,7 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
 }
 
 #[cfg(native_stubs)]
-pub(crate) type PlacementState = ([u64; 4], Option<([u64; 4], u64)>);
+pub(crate) type PlacementState = ([u64; 4], Option<([u64; 5], u64)>);
 
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 impl Reader {

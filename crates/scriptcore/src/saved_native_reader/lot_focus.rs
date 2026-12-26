@@ -1,5 +1,7 @@
 //! Focus changes notify the scene and the lot routing manager independently.
 
+use anyhow::Context;
+
 use super::{Reader, READERS};
 use crate::lot_focus::LotFocusV1;
 
@@ -71,14 +73,32 @@ fn notify_routing(reader: &mut Reader, lot: u64) {
     else {
         return;
     };
-    if !placement.terrain_footprints_ready(0) && excluded_from_terrain(lot) != Some(true) {
-        // The route costs of the ground need the category 22 polygons. Their
-        // materials are known, but the polygons and costs are not built yet.
-        // Do not claim routing is ready without them.
-        if super::sacs::query_trace() {
-            eprintln!("FOCUS_FAIL lot={lot:016X} check=no_ground_contours");
+    if placement.terrain_footprints_ready(0)
+        || excluded_from_terrain(lot) == Some(true)
+        || reader
+            .routing
+            .as_ref()
+            .is_some_and(|r| r.grounds().contains_key(&lot))
+    {
+        return;
+    }
+    // The game draws the ground of a lot by material when it first needs it,
+    // and a record saved before that lacks it.
+    let ground = crate::save_resource_scope::active_package()
+        .and_then(|package| package.context("no saved world"))
+        .and_then(|package| super::rooms::terrain_surface::field::draw(reader, &package, lot));
+    match ground {
+        Ok(ground) => {
+            if let Some(routing) = &mut reader.routing {
+                routing.draw_ground(lot, ground);
+            }
         }
-        super::record_unimplemented_in(reader, "World_SetFocusLotImpl");
+        Err(error) => {
+            if super::sacs::query_trace() {
+                eprintln!("FOCUS_FAIL lot={lot:016X} check=ground_contours error={error:#}");
+            }
+            super::record_unimplemented_in(reader, "World_SetFocusLotImpl");
+        }
     }
 }
 
@@ -93,6 +113,24 @@ pub(crate) fn set_focus_lot(lot: u64) {
     if reader.lot_focus.change(lot) {
         notify_routing(reader, lot);
     }
+}
+
+/// Moves the focus over every lot. Returns them, and those whose ground was
+/// drawn for it.
+#[cfg(test)]
+pub(crate) fn visit_all() -> anyhow::Result<(usize, usize)> {
+    let lots = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().context("no reader")?;
+        reader.lot_ids.iter().copied().collect::<Vec<_>>()
+    };
+    for &lot in &lots {
+        set_focus_lot(lot);
+    }
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().context("no reader")?;
+    let routing = reader.routing.as_ref().context("no routing")?;
+    Ok((lots.len(), routing.grounds().len()))
 }
 
 /// # Safety

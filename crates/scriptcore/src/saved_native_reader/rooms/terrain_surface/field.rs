@@ -9,16 +9,17 @@
 use anyhow::{Context, Result};
 use oh_dbpf::Package;
 
-use super::{finish, has_puddle, painted, resolve, Layers, Reader, PUDDLE};
+use super::{finish, has_puddle, outline::Field, painted, resolve, Layers, Reader, PUDDLE};
 use crate::{
     rain_puddles::{part_centre, Part},
     route_plan::Unsupported,
     route_search::world_lot::LotPoint,
-    saved_native_reader::lot_queries::with_world,
+    saved_native_reader::{lot_queries::with_world, rooms::surface::terrain_costs},
+    saved_world_routing::{GroundPatch, LotGround},
 };
 
 /// Materials the count knows.
-const MATERIALS: usize = 41;
+const MATERIALS: u8 = 41;
 
 /// What the contours of the part's level would say at its centre.
 pub(in crate::saved_native_reader::rooms) fn material(
@@ -92,40 +93,54 @@ fn own(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<Op
     Ok(Some(0))
 }
 
-/// The material that most parts of the ground have, with the parts of one
-/// tile counted for the first of them. The lowest material wins a tie.
-fn commonest(reader: &mut Reader, package: &Package, id: u64) -> Result<u32> {
+/// The quarters of the ground, with the row around the lot.
+fn field(reader: &mut Reader, package: &Package, id: u64) -> Result<Field> {
     let [width, depth, _] = with_world(reader, Some(package), |world| {
         world.lot(id).ok_or(Unsupported)?.grid_dimensions()
     })
     .ok()
     .context("invalid lot size")?;
-    let mut counts = [0u32; MATERIALS];
-    for x in -1..=width as i32 {
-        for z in -1..=depth as i32 {
-            let mut first = None;
-            for sector in [1, 2, 4, 8] {
-                let part = Part {
-                    level: 0,
-                    tile: [x, z],
-                    sector,
-                };
-                if let Some(material) = own(reader, package, id, part)? {
-                    let first = *first.get_or_insert(material);
-                    *counts
-                        .get_mut(first as usize)
-                        .context("unknown ground material")? += 1;
-                }
-            }
-        }
-    }
-    let mut best = 0;
-    for (material, &count) in counts.iter().enumerate() {
-        if count > counts[best] {
-            best = material;
-        }
-    }
-    Ok(best as u32)
+    Field::read([width as i32, depth as i32], |tile, sector| {
+        let part = Part {
+            level: 0,
+            tile,
+            sector,
+        };
+        let material = own(reader, package, id, part)?;
+        material
+            .map(|material| {
+                let known = u8::try_from(material).ok().filter(|&m| m < MATERIALS);
+                known.context("unknown ground material")
+            })
+            .transpose()
+    })
+}
+
+fn commonest(reader: &mut Reader, package: &Package, id: u64) -> Result<u32> {
+    Ok(field(reader, package, id)?.commonest().into())
+}
+
+/// The ground of a lot by material, as a record saved without it lacks it.
+pub(in crate::saved_native_reader) fn draw(
+    reader: &mut Reader,
+    package: &Package,
+    id: u64,
+) -> Result<LotGround> {
+    let costs = terrain_costs(package)?;
+    let cost = |material: u8| costs.get(usize::from(material)).copied().unwrap_or(1.);
+    let field = field(reader, package, id)?;
+    let ground = field.commonest();
+    let patches = field.outlines(ground).into_iter();
+    Ok(LotGround {
+        cost: cost(ground),
+        patches: patches
+            .map(|(material, contour)| GroundPatch {
+                material,
+                cost: cost(material),
+                contour,
+            })
+            .collect(),
+    })
 }
 
 /// Compares the saved contours of every lot with the ones its ground would
@@ -192,4 +207,79 @@ pub(crate) fn compare() -> Result<(usize, usize, std::collections::BTreeMap<Stri
     }
     eprintln!("{} lots, {outlined} parts within contours", lots.len());
     Ok((lots.len(), alike, others))
+}
+
+/// Compares the saved outlines with the ones the ground gives. Returns the
+/// lots, those alike, and a word on every other.
+#[cfg(test)]
+pub(crate) fn compare_outlines() -> Result<(usize, usize, Vec<String>)> {
+    let package = crate::save_resource_scope::active_package()?.context("no world")?;
+    let mut readers = super::READERS.lock().unwrap();
+    let reader = readers.active.as_mut().context("no reader")?;
+    let ids: Vec<_> = reader.lot_ids.iter().copied().collect();
+    let (mut lots, mut alike, mut others) = (0, 0, Vec::new());
+    for id in ids {
+        let saved = with_world(reader, Some(&package), |world| {
+            let lot = world.lot(id).ok_or(Unsupported)?;
+            let portals = world.lot_portals(id, None).ok_or(Unsupported)?;
+            let geometry = portals.lot.geometry.as_ref().ok_or(Unsupported)?;
+            if !geometry.placement.terrain_footprints_ready(0) || lot.houseboat {
+                return Err(Unsupported);
+            }
+            let level = geometry.levels().find(|level| level.floor == 0);
+            let level = level.ok_or(Unsupported)?;
+            let mut outlines = Vec::new();
+            for entry in &level.entries {
+                let record = geometry.register.record(entry.geometry_id);
+                let shape = geometry.register.shape(entry.geometry_id);
+                if let Some(shape) = shape.filter(|shape| shape.selector() == 22) {
+                    outlines.push((shape.clone(), *record.ok_or(Unsupported)?, entry.metadata));
+                } else if shape.is_some_and(|shape| shape.owner == id) {
+                    eprintln!(
+                        "GROUND lot={id:016X} material={} {:?} {:X} {:?}",
+                        geometry.placement.ground_material(),
+                        record,
+                        entry.metadata,
+                        shape
+                    );
+                }
+            }
+            Ok(outlines)
+        });
+        let Ok(mut saved) = saved else { continue };
+        lots += 1;
+        saved.sort_by_key(|(shape, ..)| shape.owner >> 16 & 0xffff_ffff);
+        let field = field(reader, &package, id)?;
+        let ground = field.commonest();
+        let now = field.outlines(ground);
+        if let Some((shape, record, metadata)) = saved.first() {
+            eprintln!("FIRST lot={id:016X} {record:?} {metadata:X} {shape:X?}");
+        }
+        let near = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+            a.len() == b.len()
+                && a.iter()
+                    .flatten()
+                    .zip(b.iter().flatten())
+                    .all(|(a, b)| (a - b).abs() < 0.001)
+        };
+        let same = saved
+            .iter()
+            .zip(&now)
+            .take_while(|((shape, ..), (material, contour))| {
+                shape.options == *material && near(&shape.groups[0].contours[0], contour)
+            })
+            .count();
+        if same == saved.len() && same == now.len() {
+            alike += 1;
+        } else {
+            let saved = saved
+                .get(same)
+                .map(|(s, ..)| (s.owner, s.options, &s.groups));
+            others.push(format!(
+                "{id:016X}: {same} alike, then {saved:?} and {:?}",
+                now.get(same)
+            ));
+        }
+    }
+    Ok((lots, alike, others))
 }

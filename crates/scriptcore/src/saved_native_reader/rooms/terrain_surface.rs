@@ -14,6 +14,7 @@ use crate::{
 };
 
 pub(crate) mod field;
+mod outline;
 mod paint;
 #[cfg(test)]
 mod tests;
