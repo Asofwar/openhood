@@ -11,7 +11,7 @@ use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts,
     PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT,
 };
-use crate::preview::gpu::cube_texture_view;
+use crate::preview::gpu::{cube_texture_view, OverlayPipelines};
 use wgpu::*;
 
 #[repr(C)]
@@ -105,6 +105,16 @@ const COVERED: BlendState = BlendState {
     alpha: FADED.alpha,
 };
 
+/// Adds a glow to the scene.
+const ADDED: BlendState = BlendState {
+    color: BlendComponent {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Add,
+    },
+    alpha: FADED.alpha,
+};
+
 /// How a pipeline treats what is already in the target.
 pub(super) struct Mixing {
     blend: Option<BlendState>,
@@ -185,6 +195,7 @@ pub(super) struct Resources {
     pub color: MaterialPipelines,
     pub burnt: RenderPipeline,
     pub sea: RenderPipeline,
+    pub lot_water: RenderPipeline,
     pub jets: [RenderPipeline; 2],
     pub particle_models: RenderPipeline,
     pub fullbright: RenderPipeline,
@@ -194,6 +205,7 @@ pub(super) struct Resources {
     pub plants: PlantPipelines,
     pub faded_sim: FadedSim,
     pub hair_edges: RenderPipeline,
+    pub overlays: OverlayPipelines,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -288,13 +300,20 @@ impl Resources {
             immediate_size: 0,
         });
         let jets = particle_jet::pipelines(device, &shader, preview, &lighting_bindings.layout);
-        let sea = sea::pipeline(
-            device,
-            &shader,
-            &view_layout,
-            &preview.sea_layout,
-            &lighting_bindings.layout,
-        );
+        let [sea, lot_water] = [
+            ["sea_vertex", "shaded_sea"],
+            ["lot_water_vertex", "shaded_lot_water"],
+        ]
+        .map(|entries| {
+            sea::pipeline(
+                device,
+                &shader,
+                &view_layout,
+                &preview.sea_layout,
+                &lighting_bindings.layout,
+                entries,
+            )
+        });
         let baked_lot = scene_pipeline(
             device,
             &color_layout,
@@ -333,6 +352,12 @@ impl Resources {
             color: sims(Some(FADED), once_per_pixel()),
         };
         let hair_edges = sim_pipeline("shaded_hair_edge", back, Some(COVERED), no_stencil(), false);
+        let overlay = |entry, blend| sim_pipeline(entry, None, Some(blend), no_stencil(), false);
+        let overlays = OverlayPipelines {
+            alpha: overlay("shaded_overlay", COVERED),
+            glass: overlay("shaded_glass", COVERED),
+            glow: overlay("shaded_glow", ADDED),
+        };
         let color = MaterialPipelines {
             sims: Some(sims(None, no_stencil())),
             baked_lot: Some(baked_lot.clone()),
@@ -478,6 +503,7 @@ impl Resources {
             color,
             burnt: super::burnt::pipeline(device, &shader, &view_layout, &lighting_bindings.layout),
             sea,
+            lot_water,
             jets,
             particle_models: scene_pipeline(
                 device,
@@ -500,6 +526,7 @@ impl Resources {
             ),
             faded_sim,
             hair_edges,
+            overlays,
             terrain_bloom,
             probe_color,
             depth,

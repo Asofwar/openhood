@@ -39,6 +39,12 @@ pub(crate) type GroundHeight<'a> = &'a dyn Fn(f32, f32) -> Option<f32>;
 /// World rotation quaternion and position of a Transform.
 type Pose = ([f32; 4], [f32; 4]);
 
+#[cfg(all(test, native_stubs))]
+thread_local! {
+    /// How often this thread read every lot of a mounted world.
+    pub(crate) static FULL_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The immutable part of one mounted package. Never retain object or filter
 /// state here; both change during managed post-load.
 #[derive(Default)]
@@ -211,8 +217,10 @@ impl SearchCache {
     /// The Location of a moved object. Like the lot query, take the first
     /// lot in cell order whose closed rectangle in its own LDES frame holds
     /// the point; `None` outside every lot. Then select the level without the
-    /// floor test, and read the room from the definition every Location uses. `extents` are the world extents whose
-    /// X/Z minimum anchors the lot cells.
+    /// floor test, and read the room from the definition every Location uses.
+    /// The room grid does not hold the far edges of the lot: a point there is
+    /// in room 0. `extents` are the world extents whose X/Z minimum anchors
+    /// the lot cells.
     pub(crate) fn movement_location(
         &self,
         extents: Option<[f32; 4]>,
@@ -257,7 +265,11 @@ impl SearchCache {
         let room = grids
             .room_grid(oh_formats::lot::rooms::LOCATION as u32)
             .ok()
-            .and_then(|rooms| rooms.room(point, view.layer(level)?));
+            .map(|rooms| {
+                view.layer(level)
+                    .and_then(|layer| rooms.room(point, layer))
+                    .unwrap_or(0)
+            });
         Ok(Some(LotLocation {
             lot: view.id,
             point,
@@ -328,7 +340,7 @@ pub(crate) struct LotLocation {
     /// Lot-local X and Z.
     pub(crate) point: [f32; 2],
     pub(crate) level: i32,
-    /// `None` when the room grid cannot answer.
+    /// `None` without a readable room grid.
     pub(crate) room: Option<i16>,
 }
 
@@ -386,7 +398,7 @@ struct MovedGround {
 #[cfg(native_stubs)]
 struct EditedPortals {
     /// `None` once a lot below the edits changed.
-    revisions: Option<[u64; 4]>,
+    revisions: Option<[u64; 5]>,
     portals: PortalTables,
     /// The edits that made them, to keep the lots that a change leaves alone.
     edits: super::geometry::AppliedEdits,
@@ -479,6 +491,8 @@ impl SavedLots {
         lot_ids: impl IntoIterator<Item = u64>,
         routing: &crate::saved_world_routing::SavedWorldRouting,
     ) -> Option<Self> {
+        #[cfg(test)]
+        FULL_READS.with(|reads| reads.set(reads.get() + 1));
         let mut data = Self::read(package, lot_ids)?;
         if let Some(tables) = Arc::get_mut(&mut data.portals) {
             complete(tables, &data.lots, package, routing);
@@ -1440,6 +1454,29 @@ pub(super) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((found.level, found.room), (0, Some(9)));
+    }
+
+    /// A lot holds its edges, but its room grid ends before the far ones.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_moved_object_on_the_far_edge_of_a_lot_is_in_room_0() {
+        use crate::route_search::world_lot::tests::lot_package_at;
+        let package = lot_package_at(0x77, [0., 5., 0.], 0., [5, 0], &[2]);
+        let cache = SearchCache::of_lots(&package, [0x77]);
+        for (point, level, room) in [
+            ([0.5, 5., 0.25], 0, 5),
+            ([2., 5., 0.25], 0, 0),
+            ([0.25, 5., 2.], 0, 0),
+            ([2., 5., 2.], 0, 0),
+            ([2., 9., 2.], 1, 0),
+        ] {
+            let found = cache.movement_location(None, point).unwrap().unwrap();
+            assert_eq!((found.level, found.room), (level, Some(room)), "{point:?}");
+        }
+        // Without the grid of the definition the room stays unknown.
+        let bare = SearchCache::of_lots(&lot_package(0., [5, 0]), [0x77]);
+        let found = bare.movement_location(None, [2., 5., 2.]).unwrap().unwrap();
+        assert_eq!(found.room, None);
     }
 
     #[cfg(native_stubs)]

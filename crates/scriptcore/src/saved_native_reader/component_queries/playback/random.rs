@@ -6,6 +6,7 @@ use super::{
     Tgi,
 };
 use crate::{saved_sacs::next_serial, sim_frame::SimKeyV1};
+use oh_world::native_objects::NativeTransform;
 use std::{
     collections::VecDeque,
     sync::{
@@ -237,7 +238,8 @@ impl Sequence {
     pub(super) fn drained(&self) -> bool {
         self.stopping && self.queue.is_empty()
     }
-    pub(super) fn advance(&mut self, dt: f32) {
+    /// Tells `carry` how far each clip took its owner, with its weight.
+    pub(super) fn advance(&mut self, dt: f32, mut carry: impl FnMut(f32, NativeTransform)) {
         self.fill();
         let blend = self.blend();
         let Some(slot) = self.queue.front_mut() else {
@@ -245,10 +247,24 @@ impl Sequence {
         };
         let end = slot.actor.duration.unwrap_or_default();
         let before = slot.actor.seconds;
+        let step = slot.actor.travel(dt, end, false);
         slot.actor.seconds += dt;
         let left = end - before;
+        let weight = if blend > 0. {
+            ((left - dt) / blend).clamp(0., 1.)
+        } else {
+            1.
+        };
+        if let Some(step) = step {
+            carry(weight, step);
+        }
         if let Some(back) = self.queue.get_mut(1) {
-            back.actor.seconds += (dt - (left - blend).max(0.)).max(0.);
+            let dt = (dt - (left - blend).max(0.)).max(0.);
+            let end = back.actor.duration.unwrap_or_default();
+            if let Some(step) = back.actor.travel(dt, end, false) {
+                carry(1. - weight, step);
+            }
+            back.actor.seconds += dt;
         }
         if dt >= left {
             self.queue.pop_front();
@@ -406,6 +422,7 @@ mod tests {
                 interruptible: true,
                 sent: -1,
                 procedural: None,
+                root: None,
                 events: None,
             }),
         }

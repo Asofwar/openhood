@@ -305,3 +305,48 @@ fn a_rejected_view_request_leaves_the_previous_interpolation_intact() {
         );
     });
 }
+
+/// The choice of a household ends so: the camera goes from the map to the
+/// Sim, and the scripts give the zoom no time of its own.
+#[test]
+fn a_zoom_requested_during_a_move_takes_the_time_left_of_the_move() {
+    mounted(|| {
+        scene(16.);
+        enable(1.);
+        tick();
+        tick();
+        camera::travel::request(None, [30., 0., 0.], 6., true);
+        tick();
+        disable(-100., -100., 1.);
+        lerp(6., -30., -100., 0.);
+        tick();
+        assert!(camera::zoom() > 6., "the move is not over");
+        tick();
+        let ([x, y, z], zoom) = (camera::target(), camera::zoom());
+        assert!((x - 30.).abs() < 0.01 && y.abs() < 0.01 && z.abs() < 0.01);
+        assert!((zoom - 6.).abs() < 0.01, "{zoom}");
+        assert_eq!(camera::is_map_view_mode_enabled(), 0);
+    });
+}
+
+#[test]
+fn a_zoom_requested_during_a_move_of_the_eye_changes_where_the_move_ends() {
+    mounted(|| {
+        scene(16.);
+        let mut values = profile();
+        values[78] = 1000.;
+        camera::load_tuning(0, Some(Some(values)), 1);
+        camera::travel::request(Some([30., 0., 12.]), [30., 0., 0.], 4., true);
+        tick();
+        lerp(6., -100., -100., 0.);
+        assert!(!reader(|r| r.camera_transition.active()));
+        tick();
+        tick();
+        let (eye, target) = (camera::position(), camera::target());
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        assert!(
+            near(target, [30., 0., 0.]) && near(eye, [30., 0., 6.]),
+            "{eye:?}"
+        );
+    });
+}

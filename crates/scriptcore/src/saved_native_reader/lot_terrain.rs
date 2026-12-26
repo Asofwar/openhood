@@ -107,6 +107,23 @@ fn bytes(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
         .map_err(Into::into)
 }
 
+/// Whether water stands at the vertex or next to it, so that the surface of a
+/// pond has a corner there.
+fn touches_water(
+    water: &TerrainGrid<'_>,
+    ground: &HeightGrid<'_>,
+    layer: u32,
+    [x, z]: [u32; 2],
+) -> bool {
+    let near = |n: u32| n.saturating_sub(1)..=n + 1;
+    near(x).any(|x| {
+        near(z).any(|z| {
+            let levels = (water.vertex([x, z])).zip(ground.vertex([x, z], layer));
+            levels.is_some_and(|(water, ground)| water > ground)
+        })
+    })
+}
+
 /// Whether the lot admits the edit, even one that changes nothing.
 fn edit(
     reader: &mut Reader,
@@ -160,9 +177,11 @@ fn edit(
     let mut water = bytes(package, water_key)?;
     let row = point[0] as usize * nz as usize + point[1] as usize;
     let mut changed = old != target;
+    let mut at_pond = false;
     if let Some(water) = &mut water {
         let surface = TerrainGrid::parse(water)?;
         ensure!(surface.dimensions() == [nx, nz], "invalid water dimensions");
+        at_pond = touches_water(&surface, &grid, layer, point);
         if [x as u32, z as u32] == point && surface.vertex(point) != Some(target - 1.) {
             let offset = 12 + row * 4;
             water[offset..offset + 4].copy_from_slice(&(target - 1.).to_le_bytes());
@@ -195,6 +214,10 @@ fn edit(
     }
     if let Some(surface) = reader.terrain_edits.get_mut(&id) {
         surface.update(point, target);
+    }
+    if at_pond {
+        // Only a lot that is read again shows another pond.
+        reader.scene_media.show_anew(id);
     }
     objects::settle(reader, &followers)?;
     Ok(true)

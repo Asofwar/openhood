@@ -219,6 +219,8 @@ pub(super) fn can_post_load(handle: u32) -> bool {
                     reader.unimplemented
                 );
                 // A session that keeps going past a block asks every frame; name each change once.
+                #[cfg(any(native_stubs, test))]
+                scout::observe(&reader.unimplemented);
                 if let Ok(mut last) = LAST_BLOCKED.lock() {
                     if changed(&mut last, line.clone()) {
                         eprintln!("{line}");
@@ -634,6 +636,8 @@ pub(crate) mod route_candidates;
 pub(crate) mod scene_entry;
 #[cfg(native_stubs)]
 pub(crate) mod scene_media;
+#[cfg(any(native_stubs, test))]
+pub(crate) mod scout;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod shape_rays;
 #[cfg(native_stubs)]
@@ -4193,29 +4197,10 @@ pub(crate) fn visible_for_los(guid: u64, set: Option<bool>) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    if reader.dynamic.contains_key(&guid) {
-        // Dynamic catalog prototypes do not yet expose their native Physics component.
-        let name = if set.is_some() {
-            "Objects_SetVisibleForLOS"
-        } else {
-            "Objects_IsVisibleForLOS"
-        };
-        *reader.unimplemented.entry(name).or_default() += 1;
-        return 0;
-    }
+    // The sight index builds each body from the component, so the changed
+    // object needs no separate update of its ray mask.
     i8::from(match set {
-        Some(visible) => {
-            let before = reader.world.visible_for_los(guid);
-            let success = reader.world.set_visible_for_los(guid, visible);
-            if success && before != visible {
-                // The component changed. Body binding and its ray mask are not restored yet.
-                *reader
-                    .unimplemented
-                    .entry("Objects_SetVisibleForLOS")
-                    .or_default() += 1;
-            }
-            success
-        }
+        Some(visible) => reader.world.set_visible_for_los(guid, visible),
         None => reader.world.visible_for_los(guid),
     })
 }
@@ -4536,7 +4521,15 @@ fn report_unmanaged(reader: &mut Reader) {
             *reported = true;
             let prop = reader.prop_origins.remove(&guid);
             if sacs::query_trace() {
-                eprintln!("{}", sacs::scene_entry_line(native, guid, prop.as_ref()));
+                let object = reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|handle| reader.world.get(handle));
+                let parts = object.map(|o| (o.catalog, o.spatial.effect, o.spatial.tree));
+                eprintln!(
+                    "{} catalog/effect/tree={parts:?}",
+                    sacs::scene_entry_line(native, guid, prop.as_ref())
+                );
             }
             let count = reader.unimplemented.entry(native).or_default();
             *count = count.saturating_add(1);
@@ -5989,7 +5982,7 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
 }
 
 #[cfg(native_stubs)]
-pub(crate) type PlacementState = ([u64; 4], Option<([u64; 4], u64)>);
+pub(crate) type PlacementState = ([u64; 4], Option<([u64; 5], u64)>);
 
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 impl Reader {
@@ -9427,10 +9420,7 @@ mod tests {
         assert!(can_post_load(next.handle()));
         assert_eq!(visible_for_los(guid, Some(true)), 1);
         assert_eq!(visible_for_los(guid, None), 1);
-        assert_eq!(
-            next.unsupported_calls()?.get("Objects_SetVisibleForLOS"),
-            Some(&1)
-        );
+        assert!(next.unsupported_calls()?.is_empty());
         record_initialization_stub("unimplemented test import");
         assert_eq!(
             next.unsupported_calls()?.get("unimplemented test import"),

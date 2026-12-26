@@ -463,6 +463,46 @@ fn a_side_that_must_stay_free_takes_no_wall() {
     assert_eq!(answers(Some((FENCE, 0)), 0x80, before), NO);
 }
 
+/// The content that a wall of the save is from can be gone. The wall stands
+/// all the same, and nothing is known against a picture on it.
+#[test]
+fn a_wall_without_its_product_holds_a_picture() {
+    use crate::saved_native_reader::{lot_queries, placement::wall_fit::WallObject};
+    const BEHIND: u32 = 2;
+    let refusal = |product: Option<(Tgi, u32)>, gone: bool, octant: u8| {
+        let mut scene = free_side_scene(product, BEHIND, true);
+        scene.replaced.retain(|(key, _)| !gone || *key != WALL);
+        for (_, data) in scene.replaced.iter_mut().filter(|(key, _)| *key == WALL) {
+            // A wall that does not count as a fence.
+            let at = data.len() - 32 + 4;
+            data[at..at + 4].fill(0);
+        }
+        let mut found = None;
+        with_lot_scene(FRAME, false, &scene, |package| {
+            let jig = jig(JIG_MODEL);
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let areas = crate::saved_native_reader::footprints::pair::state(reader, jig).unwrap();
+            let own = WallObject::read(reader, areas.as_deref(), jig);
+            let own = own.unwrap().unwrap();
+            let angle = f32::from(octant) * std::f32::consts::FRAC_PI_4;
+            found = Some(lot_queries::with_world(reader, Some(package), |world| {
+                own.unmet(world, LOT, 0, [1.5, 2.5], angle)
+            }));
+        });
+        found.unwrap()
+    };
+    let none = Ok(Some("no wall holds the object there"));
+    assert_eq!(refusal(Some((WALL, 0x102)), false, 0), Ok(None));
+    assert_eq!(refusal(Some((WALL, 0x102)), false, 2), none);
+    let unfit = Ok(Some("the wall there holds no such object"));
+    assert_eq!(refusal(Some((WALL, 0x100)), false, 0), unfit);
+    assert_eq!(refusal(Some((WALL, 0x102)), true, 0), Ok(None));
+    // The save can lack the row of the wall too.
+    assert_eq!(refusal(None, true, 0), Ok(None));
+    assert_eq!(refusal(None, true, 2), none);
+}
+
 /// Each side turns with the object, in steps of an eighth, and the error
 /// list names the wall.
 #[test]
@@ -1962,6 +2002,80 @@ fn upper_storey() -> Vec<(Tgi, Vec<u8>)> {
     };
     resources.push((key, description));
     resources
+}
+
+fn level_after_move(guid: u64, elevation: f32, position: [f32; 3]) -> i32 {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.components.entry(guid).or_default().elevation = elevation;
+    drop(readers);
+    crate::saved_native_reader::set_object_position(guid, position);
+    let readers = READERS.lock().unwrap();
+    readers.active.as_ref().unwrap().locations[&guid].level
+}
+
+/// A Sim or a chair that was saved on a platform keeps the height that it had
+/// over the ground there. Its storey is still the one under its own point.
+/// Only what hangs on a wall is measured from the floor under it.
+#[test]
+fn a_height_from_another_place_does_not_change_the_storey() {
+    use oh_formats::lot::rooms;
+    const PLATFORM: f32 = 0.1875;
+    const CHAIR: Tgi = Tgi {
+        instance: 141,
+        ..DEFINITION
+    };
+    const PICTURE: Tgi = Tgi {
+        instance: 142,
+        ..DEFINITION
+    };
+    let definition = |wall| catalog_definition(0x15, &[0, wall, 0, 1, 1]);
+    let mut replaced = upper_storey();
+    let rooms = replaced
+        .iter()
+        .find(|(key, _)| *key == rooms::location_key(LOT));
+    let enclosure = rooms.unwrap().1.clone();
+    replaced.push((rooms::definition_key(LOT, 1), enclosure));
+    replaced.extend([(CHAIR, definition(0)), (PICTURE, definition(0xc002))]);
+    let scene = Scene {
+        replaced,
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let mut readers = READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().lot_ids.insert(LOT);
+        drop(readers);
+        let [chair, picture] = [CHAIR, PICTURE].map(|key| model_request(key).object);
+        const UPSTAIRS: [f32; 3] = [0.5, 8., 2.5];
+        for object in [7, chair] {
+            assert_eq!(level_after_move(object, PLATFORM, UPSTAIRS), 1);
+            assert_eq!(level_after_move(object, PLATFORM, FREE_SPOT), 0);
+        }
+        // Lowered on its wall, it is under the floor of its storey.
+        assert_eq!(level_after_move(picture, -0.2, [0.5, 7.8, 2.5]), 1);
+    });
+}
+
+/// The two Sims of the save that stood on a platform. The seat in the park
+/// that the first one got up from is on level 0, and the way out of the office
+/// that the second one left is on level 1.
+#[test]
+#[ignore = "requires OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_sim_saved_on_a_platform_stands_on_the_floor_where_it_goes() {
+    let save = std::env::var_os("OPENHOOD_BOOT_SAVE").unwrap();
+    with_save(save.as_ref(), |_| {
+        for (guid, position, level) in [
+            (0x8B09_0051_4BB8_3C10, [1386.5068, 11.02, 1548.6924], 0),
+            (0x8B09_0051_4BB8_3C30, [1639.0057, 11.723, 1490.5106], 1),
+        ] {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let elevation = reader.components[&guid].elevation;
+            drop(readers);
+            assert!((elevation - 0.1875).abs() < 1e-3, "{guid:016X} {elevation}");
+            assert_eq!(level_after_move(guid, elevation, position), level);
+        }
+    });
 }
 
 /// A roof two storeys up leaves the storey between to stop the model.

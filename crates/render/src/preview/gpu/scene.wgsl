@@ -301,6 +301,41 @@ fn shaded_hair_edge(
     return vec4(color.rgb, coverage);
 }
 
+// A part that blends by the alpha of its material.
+@fragment
+fn shaded_overlay(
+    input: VertexOutput, @builtin(front_facing) front: bool,
+) -> @location(0) vec4<f32> {
+    let coverage = sample_object_color(input).a * input.opacity;
+    if coverage < 0.002 { discard; }
+    cutout = 0.0;
+    let color = scene_color(input, front);
+    return vec4(color.rgb, coverage);
+}
+
+// GlassForObjects takes no light: its Diffuse colour lies over the scene by its alpha.
+// The reflection that the original adds to it is not drawn.
+@fragment
+fn shaded_glass(input: VertexOutput) -> @location(0) vec4<f32> {
+    let color = sample_diffuse(input) * authored_material.bloom_and_tint;
+    let coverage = color.a * input.opacity;
+    if coverage < 0.002 || input.world.y < input.waterline { discard; }
+    return vec4(encode_scene_lighting(color.rgb, 0.0).rgb, coverage);
+}
+
+// Additive: strongest where the surface faces the camera, weaker beyond a distance.
+@fragment
+fn shaded_glow(input: VertexOutput) -> @location(0) vec4<f32> {
+    if input.world.y < input.waterline { discard; }
+    let to_eye = sunlight.camera_eye.xyz - input.world;
+    let facing = clamp(dot(normalize(input.normal), normalize(to_eye)), 0.0, 1.0);
+    let strength = pow(facing, authored_material.alpha_test.x)
+        * min(authored_material.alpha_test.y / max(length(to_eye), 0.0001), 1.0)
+        * input.opacity;
+    let color = sample_diffuse(input).rgb * authored_material.bloom_and_tint.rgb * strength;
+    return vec4(encode_scene_lighting(color, 0.0).rgb, 0.0);
+}
+
 @vertex
 fn interior_vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,

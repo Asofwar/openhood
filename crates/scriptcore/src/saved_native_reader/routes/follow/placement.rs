@@ -539,6 +539,67 @@ mod tests {
         Ok(())
     }
 
+    /// The point at which a walking Sim ended a game: X is exactly the far
+    /// edge of the lot, which holds it, while the room grid ends before it.
+    #[test]
+    fn a_step_onto_the_far_edge_of_a_lot_enters_room_0() -> anyhow::Result<()> {
+        const WALKER: u64 = 0x8B09_0051_4BB8_3FF0;
+        const EDGE: [f32; 3] = [722.000_06, 11.434_686, 1_576.266_8];
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let origin = [720.000_06, 11.462_402, 1576.];
+        assert_eq!(EDGE[0] - origin[0], 2.);
+        let package = crate::route_search::world_lot::tests::lot_package_at(
+            5,
+            origin,
+            0.,
+            [7, 0],
+            &[0, 1, 2],
+        );
+        let _resources = mount_saved_world(package.into(), None, None)?;
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        routing.lots.clear();
+        routing.add_fixture_lot((5, 18), [origin[0], origin[2]])?;
+        let lot = routing.lots[0].id();
+        assert_eq!(lot, 5);
+        let mut sim = walker(WALKER);
+        sim.group = GLOBAL;
+        let mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved([sim])?,
+            [],
+            Vec::new(),
+            GLOBAL,
+            vec![SavedLotBinding {
+                id: lot,
+                editable: 1,
+                reserved: 0,
+            }],
+            HashMap::new(),
+            Some(routing),
+        )?;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let rotation = [0., 0., 0., 1.];
+        let [x, y, z] = EDGE;
+        assert!(super::apply(reader, WALKER, [x - 1.5, y, z], rotation).is_ok());
+        location_events::start(reader);
+        let mut step = |x| {
+            assert!(super::apply(reader, WALKER, [x, y, z], rotation).is_ok());
+            let updates = std::iter::from_fn(|| location_events::next(reader));
+            let places = updates.map(|update| (update.lot, update.level, update.room));
+            places.collect::<Vec<_>>()
+        };
+        assert_eq!(step(x - 1.4), []);
+        assert_eq!(step(x), [(lot, 0, 0)]);
+        assert_eq!(step(x + 0.1), [(0, i32::MAX, -1)]);
+        assert_eq!(step(x), [(lot, 0, 0)]);
+        assert_eq!(step(x - 1.5), [(lot, 0, 7)]);
+        drop(readers);
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     /// The routing frame of lot `0x77` sits 2 mm further along Z than its
     /// LDES frame, so a point just past the LDES edge still falls inside the
     /// routing bounds. The Location takes the lot from the LDES frame.

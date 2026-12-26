@@ -40,6 +40,7 @@ namespace OpenHood.Compat
         // Shared by several events.
         private static readonly LiveMember Position = LiveMember.Value(GameObject, "Position");
         private static readonly LiveMember Floor = LiveMember.Value(GameObject, "PositionOnFloor");
+        private static readonly LiveMember Outside = LiveMember.Value(GameObject, "IsOutside");
         private static readonly LiveMember CreatedSim = LiveMember.Value(Description, "CreatedSim");
         private static readonly LiveMember MailboxOf = LiveMember.Method("Core.Mailbox", "GetMailboxOnLot", "Core.Lot");
         private static readonly LiveMember X = LiveMember.Value("Vector3", "x");
@@ -283,8 +284,8 @@ namespace OpenHood.Compat
         // The name, the section, what the game needs, and the start.
         internal static readonly LiveEventEntry[] Entries =
         {
-            new LiveEventEntry("meteor", 1, "EP2 and a free place near the selected Sim", Meteor),
-            new LiveEventEntry("meteor-shower", 1, "EP11 and a free place near the selected Sim", MeteorShower),
+            new LiveEventEntry("meteor", 1, "EP2 and a free place near the selected Sim or the mailbox", Meteor),
+            new LiveEventEntry("meteor-shower", 1, "EP11 and a free place near the selected Sim or the mailbox", MeteorShower),
             new LiveEventEntry("full-moon", 1, "EP7", FullMoon),
             new LiveEventEntry("abduction", 1, "EP8, a teen or older Sim at home and an alien in town", run =>
                 AtMailbox(run, Abduction, "Situations.AlienAbductionSituation")),
@@ -342,7 +343,11 @@ namespace OpenHood.Compat
             new LiveEventEntry("opportunity", 9, "an opportunity the selected Sim may have", Opportunity),
             new LiveEventEntry("object", 10, "an object on the home lot with this debug interaction", ObjectEvent),
             new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory),
-            new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim)
+            new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim),
+            new LiveEventEntry("household", 13, "the choice of a household and a household of the town",
+                LiveEventHousehold.PlayExisting, LiveEventHousehold.IsMenuOpen),
+            new LiveEventEntry("move-in", 13, "the choice of a household, a family of the library and an empty house",
+                LiveEventHousehold.MoveIn, LiveEventHousehold.IsMenuOpen)
         };
 
         internal static string[] Names
@@ -387,17 +392,32 @@ namespace OpenHood.Compat
         private static void Meteor(LiveEvent run)
         {
             LiveEventSteps.Pack(run, "EP2");
-            object at = run.Game.Get(Position, LiveEventSteps.Selected(run));
-            LiveEventSteps.Objects(run, "Objects.Miscellaneous.Meteor", () => run.Game.Call(DropMeteor, null, at),
-                "the game found no place for the meteor at " + at);
+            Strike(run, "Objects.Miscellaneous.Meteor", DropMeteor, "the meteor");
         }
 
         private static void MeteorShower(LiveEvent run)
         {
             LiveEventSteps.Pack(run, "EP11");
-            object at = run.Game.Get(Position, LiveEventSteps.Selected(run));
-            LiveEventSteps.Objects(run, "Objects.Miscellaneous.MeteorShower", () => run.Game.Call(DropShower, null, at),
-                "the game found no place for the meteors at " + at);
+            Strike(run, "Objects.Miscellaneous.MeteorShower", DropShower, "the meteors");
+        }
+
+        // The game looks for open ground around the point and finds none in a
+        // house. For a Sim indoors the point is the mailbox of its home lot.
+        private static void Strike(LiveEvent run, string type, LiveMember drop, string what)
+        {
+            var game = run.Game;
+            object target = LiveEventSteps.Selected(run);
+            string aim = "";
+            object lot = game.Is(Outside, target) ? null : game.Get(LiveEventSteps.LotHome, target);
+            object mailbox = lot == null ? null : game.Call(MailboxOf, null, lot);
+            if (mailbox != null)
+            {
+                target = mailbox;
+                aim = ", aimed at the mailbox of the home lot because the selected Sim is indoors";
+            }
+            object at = game.Get(Position, target);
+            LiveEventSteps.Objects(run, type, () => game.Call(drop, null, at),
+                "the game found no place for " + what + " at " + at + aim, aim);
         }
 
         // Phase 0 is the full moon. It stays until the next day of the cycle.
@@ -1116,7 +1136,7 @@ namespace OpenHood.Compat
         }
 
         // Null while the game stands between two states.
-        private static string StateName(LiveGame game)
+        internal static string StateName(LiveGame game)
         {
             object state = game.Call(SubState, null);
             return state == null ? null

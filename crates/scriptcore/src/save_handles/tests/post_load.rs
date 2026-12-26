@@ -224,3 +224,28 @@ fn saved_ground_contours_follow_from_the_lot() -> Result<()> {
     assert!(different * 1000 < alike, "{different} of {alike}");
     Ok(())
 }
+
+/// So are their outlines, one by one and in the same order.
+#[test]
+#[ignore = "requires a saved town in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn saved_ground_outlines_follow_from_the_lot() -> Result<()> {
+    let _mounted = mount_p01()?;
+    let (lots, alike, others) = reader::rooms::terrain_surface::field::compare_outlines()?;
+    eprintln!("{lots} lots, {alike} alike: {others:#?}");
+    assert!(lots > 10);
+    assert!(others.len() * 4 < lots, "{} of {lots}", others.len());
+    Ok(())
+}
+
+/// The camera may bring any lot into focus.
+#[test]
+#[ignore = "requires a saved town in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn every_saved_lot_takes_the_focus() -> Result<()> {
+    let _mounted = mount_p01()?;
+    let (lots, drawn) = reader::lot_focus::visit_all()?;
+    eprintln!("{lots} lots, {drawn} drawn");
+    assert!(lots > 10);
+    let refused = reader::take_refusals();
+    assert!(refused.is_empty(), "{refused:?}");
+    Ok(())
+}

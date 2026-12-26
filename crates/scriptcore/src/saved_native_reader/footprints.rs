@@ -433,7 +433,21 @@ pub(super) fn forget_saved_shapes(reader: &mut super::Reader, guid: u64) -> bool
 }
 
 /// Reads the areas of a created object that no query needed so far.
+///
+/// An object that came with a lot from the library has flags stored there. If
+/// they belong to other areas than its resource has, the engine takes the
+/// flags of the resource. The stairs of such a lot get their areas from the
+/// engine, which is not modelled here either for stairs built in play.
 pub(super) fn load_created(reader: &mut super::Reader, guid: u64) {
+    #[cfg(native_stubs)]
+    if reader.dynamic.contains_key(&guid) {
+        load_saved(reader, guid);
+        if let Some(footprint) = reader.footprints.get_mut(&guid) {
+            if let ObjectFootprint::Saved(saved) = footprint {
+                *footprint = ObjectFootprint::Created(saved.resources, saved.registered);
+            }
+        }
+    }
     if let Some(ObjectFootprint::Created(keys, active)) = reader.footprints.get(&guid) {
         if let Ok(Some(mut state)) = footprints::load_created(*keys) {
             state.registered = *active;

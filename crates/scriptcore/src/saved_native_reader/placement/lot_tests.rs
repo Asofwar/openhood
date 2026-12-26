@@ -35,6 +35,8 @@ mod lanes;
 mod lot_edits;
 #[path = "option_tests.rs"]
 pub(in crate::saved_native_reader) mod options;
+#[path = "place_sweep_tests.rs"]
+mod place_sweep;
 #[path = "refusal_tests.rs"]
 mod refusals;
 #[path = "sight_tests.rs"]

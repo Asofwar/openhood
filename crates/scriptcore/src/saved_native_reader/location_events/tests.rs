@@ -4,7 +4,7 @@ use crate::{
     save_resource_scope::mount_saved_world,
     saved_native_reader::{
         can_get_proxy, lot_roster, lot_state, manager_of_object, motion, rooms,
-        route_candidates::Tree, tool_edit, CreatedScript, Reader, SavedLotBinding,
+        route_candidates::Tree, scene_entry, tool_edit, CreatedScript, Reader, SavedLotBinding,
         SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
     },
     script_events::take_lot_events,
@@ -623,7 +623,10 @@ fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
         false
     ));
     assert_eq!(hand_events(), [(32, 1, 0), (35, 1, 2), (40, 1, 0)]);
+    // The streams of the lot still list it, with its light.
+    assert_eq!(scene_entry::gone_objects(&[1]), Some(vec![1]));
     tool_edit::change_history(false);
+    assert_eq!(scene_entry::gone_objects(&[1]), Some(vec![]));
     let returned = [
         (32, 1, 1),
         (39, 1, 0),
@@ -1169,9 +1172,9 @@ fn an_ordinary_object_costs_money_in_the_blueprint_mode() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The object may refuse its place only once the family can pay for it.
+/// The original asks the object about its place before it looks at the money.
 #[test]
-fn the_funds_are_checked_before_an_object_may_refuse_its_place() -> anyhow::Result<()> {
+fn an_object_may_refuse_its_place_before_the_funds_are_checked() -> anyhow::Result<()> {
     use crate::{display_levels, user_tools::funds};
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let _mounted = mount([object(1, None)])?;
@@ -1190,11 +1193,11 @@ fn the_funds_are_checked_before_an_object_may_refuse_its_place() -> anyhow::Resu
     };
     let results = [put_down(99), put_down(100)];
     display_levels::reset();
-    use tool_edit::Placing::{CannotAfford, Invalid};
-    let asked = vec![(51, 0, 0), (49, 0, 0)];
-    let refused = [asked.clone(), vec![(26, id, 0)]].concat();
+    use tool_edit::Placing::Invalid;
+    let asked = vec![(26, id, 0)];
     let no = "the object's script refused its place";
-    assert_eq!(results, [(CannotAfford, asked), (Invalid(no), refused)]);
+    let refused = (Invalid(no), asked.clone());
+    assert_eq!(results, [refused.clone(), refused]);
     Ok(())
 }
 

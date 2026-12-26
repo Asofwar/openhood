@@ -69,9 +69,17 @@ pub(in crate::saved_native_reader) struct Travel {
     elapsed: f32,
     duration: f32,
     lift: Option<Lift>,
+    /// The request placed the eye too, or the move goes over the terrain.
+    /// Otherwise the eye only keeps its offset from the target.
+    carries_eye: bool,
 }
 
 impl Travel {
+    /// A request for the orbit during a move ends together with the move.
+    pub(super) fn remaining(&self) -> f32 {
+        self.duration - self.elapsed
+    }
+
     fn sample(&mut self, seconds: f32) -> SavedCameraView {
         self.elapsed += seconds;
         if self.elapsed >= self.duration || self.duration <= 0. {
@@ -176,8 +184,38 @@ pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedC
         duration,
         elapsed: 0.,
         lift: None,
+        carries_eye: false,
     });
     true
+}
+
+/// Changes where a move of the eye ends instead of starting an orbit curve.
+/// `None` when the running move does not carry the eye.
+pub(super) fn redirect(
+    reader: &mut Reader,
+    package: Option<&oh_dbpf::Package>,
+    [zoom, pitch, yaw]: [f32; 3],
+) -> Option<bool> {
+    let mut travel = reader.camera_travel.filter(|t| t.carries_eye)?;
+    let tuning = reader
+        .camera_tuning
+        .get(&0)
+        .filter(|t| t.values.len() == 95)?;
+    let mut end = transition::Transition::default();
+    let to = &mut travel.to;
+    if !end.lerp(*to, tuning, reader.camera_map, [zoom, pitch, yaw, 0.]) {
+        return None;
+    }
+    to.eye = end.take_end(to.target)?;
+    let t = tuning.values.as_slice();
+    let map = clamp_view(reader, package, t, !reader.camera_controls.locked, to)?;
+    if travel.lift.is_some() {
+        let extra = horizontal(travel.from.eye, to.eye) - t[78];
+        travel.duration = t[79] + extra * t[80];
+        travel.lift = Lift::new(travel.from.eye[1], to.eye[1], extra, travel.duration, t);
+    }
+    reader.camera_travel = Some(travel);
+    Some(map)
 }
 
 pub(crate) fn request(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool) {
@@ -196,6 +234,7 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
     {
         return;
     }
+    let places_eye = eye.is_some();
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let (handle, from, to) = {
         let Ok(readers) = READERS.lock() else {
@@ -258,10 +297,11 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             return;
         };
         let mut duration = duration;
-        let mut lift = None;
+        let (mut lift, mut carries_eye) = (None, places_eye);
         if !reader.camera_map && horizontal(from.target, to.target) > t[78] {
             let extra = horizontal(from.eye, to.eye) - t[78];
             duration = t[79] + extra * t[80];
+            carries_eye = true;
             if duration > 0. {
                 lift = Lift::new(from.eye[1], to.eye[1], extra, duration, t);
             }
@@ -275,6 +315,7 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             elapsed: 0.,
             duration,
             lift,
+            carries_eye,
         });
         reader.camera_transition.clear_sky();
         let changed = reader.camera_map != mode;
@@ -335,6 +376,7 @@ mod tests {
             elapsed: 0.,
             duration: 2.,
             lift: None,
+            carries_eye: true,
         };
         let sample = path.sample(1.);
         assert_eq!(sample.eye, [7., 2., 0.]);
@@ -364,6 +406,7 @@ mod tests {
             duration: 4.,
             elapsed: 0.,
             lift: Some(lift),
+            carries_eye: true,
         };
         assert_eq!(travel.sample(0.5).eye[1], 8.);
         assert_eq!(travel.sample(1.5).target, [70., 0., 0.]);

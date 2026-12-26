@@ -62,7 +62,10 @@ fn query<T: Default>(
         };
         f(reader, package.as_ref().context("missing lot resources")?)
     };
-    run().unwrap_or_else(|_| {
+    run().unwrap_or_else(|error| {
+        if super::sacs::query_trace() {
+            eprintln!("LOT_FAIL entry={name} lot={lot:016X} error=\"{error:#}\"");
+        }
         record_unimplemented(name);
         T::default()
     })

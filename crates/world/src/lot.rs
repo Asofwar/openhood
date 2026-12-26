@@ -53,6 +53,28 @@ impl LotScene {
         Ok(())
     }
 
+    /// Replaces the lot under its characters, which keep their last frames.
+    /// Their levels move by `lift`, the storeys added below the lowest one.
+    pub fn replace_building(&mut self, mut spec: LotSpec, lift: i32) -> Result<()> {
+        spec.validate()?;
+        spec.sort_by_id();
+        let levels: Vec<_> = spec.levels.iter().map(|level| level.id).collect();
+        let mut old = std::mem::replace(self, Self::build(spec));
+        for (id, entity) in std::mem::take(&mut old.characters) {
+            let Some(mut frame) = old.world.entity_mut(entity).take::<CharacterFrame>() else {
+                continue;
+            };
+            let Some(level) = frame.level.checked_add_signed(lift) else {
+                continue;
+            };
+            if levels.contains(&level) || (levels.is_empty() && level == 0) {
+                frame.level = level;
+                self.characters.insert(id, self.world.spawn(frame).id());
+            }
+        }
+        Ok(())
+    }
+
     /// Borrows the ECS state for read-only inspection.
     pub fn world(&self) -> &World {
         &self.world

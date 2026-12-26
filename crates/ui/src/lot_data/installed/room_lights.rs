@@ -624,16 +624,13 @@ impl RoomLights {
                 color: object.color,
                 visible: object.visible,
             };
-            let mut lights = object_lights(
+            let lights = object_lights(
                 &lite.lights,
                 &light_object,
                 self.to_solver,
                 &sun,
                 &mut report.build,
             );
-            for source in &mut lights {
-                source.light.state.owner = Some(object.native_id);
-            }
             let occluders = object_occluders(&lite.occluders(), pose, self.to_solver);
             let p = self.to_solver;
             let [x, _, z] = position;
@@ -643,6 +640,7 @@ impl RoomLights {
             ];
             report.objects += 1;
             placed.push(PlacedLights {
+                owner: Some(object.native_id),
                 level,
                 origin,
                 visible: object.visible,

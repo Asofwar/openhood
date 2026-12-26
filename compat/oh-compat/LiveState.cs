@@ -43,6 +43,7 @@ namespace OpenHood.Compat
         private int pausedSteps;
         private bool failed;
 
+        // A new game has no saved household. Its first one is chosen in the session.
         internal LiveState(Assembly gameplay, object savedHousehold, Func<long> speed, Action<string> log)
         {
             this.gameplay = gameplay;
@@ -52,7 +53,7 @@ namespace OpenHood.Compat
             selectedActor = Getter(gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true), "get_SelectedActor");
             activeHousehold = Getter(gameplay.GetType("Sims3.Gameplay.CAS.Household", true), "get_ActiveHousehold");
             subState = Getter(gameplay.GetType("Sims3.Gameplay.GameStates", true), "GetInWorldSubState");
-            isFollowed = BindFollowed(gameplay);
+            isFollowed = BindFollowed(gameplay, savedHousehold == null);
         }
 
         // False once the game has left for a main or sub state that an
@@ -74,7 +75,9 @@ namespace OpenHood.Compat
 
         // The state machine can stand between two sub states for some frames.
         // The session then goes on when the next one is followed too.
-        internal static Func<bool> BindFollowed(Assembly gameplay)
+        // Only a new game waits in the choice of a household. After a save the
+        // game goes there when it gives the household up, and the session ends.
+        internal static Func<bool> BindFollowed(Assembly gameplay, bool newGame)
         {
             var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
             var subState = Getter(gameplay.GetType("Sims3.Gameplay.GameStates", true), "GetInWorldSubState");
@@ -85,7 +88,7 @@ namespace OpenHood.Compat
                 object sub = subState();
                 string name = sub != null ? SubStateName(gameplay, sub)
                     : MainState(gameplay) == "InWorld" ? NextSubState(gameplay) : null;
-                return Array.IndexOf(Followed, name) >= 0;
+                return Array.IndexOf(Followed, name) >= 0 || newGame && name == "PlayFlow";
             };
         }
 
@@ -187,7 +190,7 @@ namespace OpenHood.Compat
                 + ", state " + newMode;
             if (first)
             {
-                home = Value(savedHousehold, "LotHome");
+                home = savedHousehold == null ? null : Value(savedHousehold, "LotHome");
                 log(Prefix + "tick=" + ticks + " starts with " + label + ", speed " + lastSpeed);
             }
             else
@@ -247,7 +250,7 @@ namespace OpenHood.Compat
             if (value == null)
                 return "none";
             return Fact(() => (string)Value(value, "Name")) + " ("
-                + (ReferenceEquals(value, savedHousehold) ? "saved" : "not the saved one") + ", "
+                + (savedHousehold == null ? "" : ReferenceEquals(value, savedHousehold) ? "saved, " : "not the saved one, ")
                 + Fact(() => Value(value, "NumMembers").ToString()) + " members)";
         }
 
@@ -276,7 +279,7 @@ namespace OpenHood.Compat
                         : death == "None" ? null : "the previous actor has death style " + death);
                 });
             }
-            add(() => ReferenceEquals(Value(savedHousehold, "LotHome"), home)
+            add(() => savedHousehold == null || ReferenceEquals(Value(savedHousehold, "LotHome"), home)
                 ? null : "the saved household left its home lot");
             add(() =>
             {

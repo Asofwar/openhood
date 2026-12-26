@@ -120,7 +120,7 @@ pub struct LotRouting<'a> {
     geometry_section: &'a [u8],
 }
 
-impl LotRouting<'_> {
+impl<'a> LotRouting<'a> {
     /// Decodes the saved spatial geometry register.
     pub fn geometry(&self) -> Result<Geometry, Error> {
         geometry::parse(self.geometry_section)
@@ -131,47 +131,61 @@ impl LotRouting<'_> {
         levels::parse(self.level_section, |id| geometry.record(id).is_some())
     }
 
-    /// Reads portal owners and costs, skipping each record's location variations.
-    pub fn portal_costs(&self) -> Result<Vec<PortalCost>, Error> {
+    /// The version of the portal section and its records, each with its location
+    /// variations.
+    pub fn portal_records(&self) -> Result<(u32, Vec<&'a [u8]>), Error> {
         let (header, mut remaining) = self
             .portal_section
             .split_at_checked(PORTAL_HEADER_SIZE)
             .ok_or(Error::PortalSection)?;
         let count = word(header, 4).ok_or(Error::PortalSection)?;
+        let version = u32::from_le_bytes(field(header, 0).ok_or(Error::PortalSection)?);
         // The size of a record, and whether its last word counts variations.
-        let (size, varies) = match word(header, 0) {
-            Some(5) => (90, false),
-            Some(6..=9) => (98, true),
-            Some(10) => (BOUNDARY_PORTAL_SIZE, true),
+        let (size, varies) = match version {
+            5 => (90, false),
+            6..=9 => (98, true),
+            10 => (BOUNDARY_PORTAL_SIZE, true),
             _ => return Err(Error::PortalSection),
         };
         if count > remaining.len() / size {
             return Err(Error::PortalSection);
         }
-        let mut portals = Vec::with_capacity(count);
+        let mut records = Vec::with_capacity(count);
         for _ in 0..count {
-            let (record, tail) = remaining
-                .split_at_checked(size)
-                .ok_or(Error::PortalSection)?;
             let variants_size = if varies {
-                word(record, size - 4)
+                word(remaining, size - 4)
                     .and_then(|count| count.checked_mul(56))
                     .ok_or(Error::PortalSection)?
             } else {
                 0
             };
-            remaining = tail.get(variants_size..).ok_or(Error::PortalSection)?;
-            portals.push(PortalCost {
-                owner: u64::from_le_bytes(field(record, 4).ok_or(Error::PortalSection)?),
-                cost: f32::from_le_bytes(field(record, 40).ok_or(Error::PortalSection)?),
-                start: portal_endpoint(record, 16)?,
-                end: portal_endpoint(record, 28)?,
-            });
+            let (record, tail) = size
+                .checked_add(variants_size)
+                .and_then(|size| remaining.split_at_checked(size))
+                .ok_or(Error::PortalSection)?;
+            remaining = tail;
+            records.push(record);
         }
         if !remaining.is_empty() {
             return Err(Error::PortalSection);
         }
-        Ok(portals)
+        Ok((version, records))
+    }
+
+    /// Reads portal owners and costs, skipping each record's location variations.
+    pub fn portal_costs(&self) -> Result<Vec<PortalCost>, Error> {
+        let (_, records) = self.portal_records()?;
+        records
+            .into_iter()
+            .map(|record| {
+                Ok(PortalCost {
+                    owner: u64::from_le_bytes(field(record, 4).ok_or(Error::PortalSection)?),
+                    cost: f32::from_le_bytes(field(record, 40).ok_or(Error::PortalSection)?),
+                    start: portal_endpoint(record, 16)?,
+                    end: portal_endpoint(record, 28)?,
+                })
+            })
+            .collect()
     }
 
     /// Returns the lot's placement independently of the resource bytes.

@@ -5,7 +5,7 @@ use super::{CameraTuning, SavedCameraView};
 mod tests;
 
 /// Each missing component is independent in the script ABI.
-const UNSET: f32 = -100.;
+pub(super) const UNSET: f32 = -100.;
 
 #[derive(Clone, Copy, Debug)]
 struct Angles {
@@ -407,6 +407,10 @@ impl Transition {
         true
     }
 
+    pub(super) fn cancel(&mut self) {
+        self.curve = None;
+    }
+
     pub(super) fn active(&self) -> bool {
         self.curve.is_some()
     }
@@ -414,6 +418,19 @@ impl Transition {
     /// Effective mode during the pending transition, after the zoom limiter.
     pub(super) fn effective_map(&self) -> bool {
         self.curve.is_some_and(|curve| curve.mode.map())
+    }
+
+    /// Eye of the view the pending request leads to, without its curve.
+    pub(super) fn take_end(&mut self, centre: [f32; 3]) -> Option<[f32; 3]> {
+        let end = self.curve.take()?.end;
+        let offset = end.offset(end.pitch);
+        Some(std::array::from_fn(|i| centre[i] - offset[i]))
+    }
+
+    /// Distance and pitch in degrees at the end of the pending request.
+    pub(super) fn end(&self) -> Option<[f32; 2]> {
+        self.curve
+            .map(|c| [c.end.distance, c.end.pitch.to_degrees()])
     }
 
     /// Sample the moving orbit centre from the current frame so that object

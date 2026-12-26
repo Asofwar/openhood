@@ -20,7 +20,7 @@ pub(crate) mod reader;
 mod skin;
 
 pub use material::{IndicatorMaterial, MaterialVariant};
-pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
+pub use mesh::{Blend, FullBrightMaterial, Mesh, MeshPart, TextureBinding};
 pub use particle_anim::{AnimMaterial, AnimVertex, ParticleAnimation, PARTICLE_ANIM_SHADER};
 pub use particle_jet::{
     JetMaterial, JetVertex, ParticleJet, PARTICLE_JET_SHADER, PRECIPITATION_SHADER,
@@ -45,6 +45,15 @@ pub const FLAT_MIRROR_SHADER: u32 = 0xA68D_9E29;
 
 /// MATD shader hash for the FullBright material.
 pub const FULL_BRIGHT_SHADER: u32 = 0x14FA_335E;
+
+/// GlassForObjects, which blends its unlit Diffuse colour over the scene.
+pub const GLASS_FOR_OBJECTS_SHADER: u32 = 0x492E_CA7C;
+
+/// Additive, a glow that adds its colour to the scene.
+pub const ADDITIVE_SHADER: u32 = 0x5AF1_6731;
+
+/// The Phong technique that blends by the alpha of its diffuse map.
+pub const PHONG_ALPHA_SHADER: u32 = 0xFC5F_C212;
 
 /// Failure to parse a scenegraph or resolve a mesh.
 #[derive(Debug, Error)]

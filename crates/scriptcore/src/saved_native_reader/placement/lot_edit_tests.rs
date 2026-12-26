@@ -104,9 +104,9 @@ impl Use {
         }
     }
 
-    fn run(self, place: Place) -> bool {
+    fn gesture(self, place: Place) -> Gesture {
         let [start, end] = [self.from, self.to].map(|at| stand_on(place, at, self.level).unwrap());
-        let gesture = Gesture {
+        Gesture {
             tool: self.tool,
             keys: [self.key, NO_KEY, NO_KEY],
             xml: None,
@@ -114,12 +114,19 @@ impl Use {
             modifiers: self.modifiers,
             start,
             end,
+            from: kind::FLOOR,
             target: self.target,
+            eye: [0.; 3],
             turn: 0,
             dimensions: None,
             stairs: (1, false),
             single_sector: false,
-        };
+        }
+    }
+
+    fn run(self, place: Place) -> bool {
+        let gesture = self.gesture(place);
+        let Gesture { start, end, .. } = gesture;
         match self.tool {
             HAND => {
                 let all = created_shapes::loose(false);

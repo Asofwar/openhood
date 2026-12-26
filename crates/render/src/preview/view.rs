@@ -651,6 +651,9 @@ pub(super) struct InstanceTransform {
     /// Unit quaternion (x, y, z, w) applied before the yaw. The identity
     /// keeps an upright model's vertices exactly as without it.
     tilt: [f32; 4],
+    /// Scales the share of the parts that mix with the scene. The solid
+    /// parts take it from the blend state.
+    pub(super) opacity: f32,
 }
 
 #[repr(C)]
@@ -676,6 +679,7 @@ impl Instance {
             interior_direction: [0.; 3],
             waterline: f32::MIN,
             tilt: [0., 0., 0., 1.],
+            opacity: 1.,
         },
         billboard: BillboardInstance {
             primary_uv: [0., 0., 1., 1.],

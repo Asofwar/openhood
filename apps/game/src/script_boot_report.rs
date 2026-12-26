@@ -162,6 +162,8 @@ pub(crate) fn run(
     };
     let title = if capture.saved {
         "Saved game profile"
+    } else if capture.live && world.is_some() {
+        "Live new game"
     } else if capture.live {
         "Live saved game"
     } else {

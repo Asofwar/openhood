@@ -80,6 +80,13 @@ impl WallObjects {
         }
     }
 
+    /// Takes over the contacts that the walls of the lot learned before a rebuild.
+    pub fn remember(&mut self, old: &mut Self) {
+        for (product, contact) in std::mem::take(&mut old.contacts) {
+            self.contacts.entry(product).or_insert(contact);
+        }
+    }
+
     /// Reads the contact of a product the first time it is seen.
     pub fn learn(&mut self, product: Tgi, read: impl FnOnce() -> Option<Contact>) {
         self.contacts.entry(product).or_insert_with(read);

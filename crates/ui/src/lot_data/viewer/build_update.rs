@@ -15,9 +15,19 @@ pub(super) struct Building {
     pub(super) room_surfaces: structures::RoomSurfaces,
     pub(super) wall_heights: BTreeMap<u32, structures::WallHeights>,
     pub(super) textures: TextureOptions,
+    pub(super) images: SurfaceImages,
     pub(super) overrides: Vec<Opening>,
     pub(super) revision: u64,
     pub(super) cleared: bool,
+}
+
+pub(super) use structures::SurfaceImages;
+
+/// The atlases that a change of the building redraws under the same key.
+pub(super) fn changing_images(roof: &RoofDetails) -> std::collections::BTreeSet<Tgi> {
+    let saved = roof.atlas.as_ref().map(|(key, _)| *key);
+    let gables = roof.gable_atlas.as_ref().map(|(key, _)| *key);
+    saved.into_iter().chain(gables).collect()
 }
 
 pub(super) fn material(
@@ -111,15 +121,12 @@ impl OpenLot {
                 &cuts,
             )?;
             let uploaded = if let Some(s) = structures {
-                let (mesh, issues) = s.upload(device, queue, preview, |key| {
-                    material(
-                        &build.roof_details,
-                        &build.finishes,
-                        vfs,
-                        key,
-                        build.textures,
-                    )
-                })?;
+                let load = |key| {
+                    let (roof, finishes) = (&build.roof_details, &build.finishes);
+                    material(roof, finishes, vfs, key, build.textures)
+                };
+                let (mesh, issues) =
+                    s.upload_keeping(device, queue, preview, &mut build.images, load)?;
                 self.structure_issues.extend(
                     issues
                         .into_iter()
