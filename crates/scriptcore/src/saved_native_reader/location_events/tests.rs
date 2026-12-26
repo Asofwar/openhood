@@ -296,6 +296,54 @@ fn a_bulldozed_lot_shows_only_its_ground_to_the_handlers() -> anyhow::Result<()>
     Ok(())
 }
 
+/// The game bulldozes a lot before it places a house of the library there.
+#[test]
+fn a_library_house_is_shown_on_a_bulldozed_lot() -> anyhow::Result<()> {
+    use crate::{
+        save_resource_scope as scope,
+        saved_native_reader::{display_level, inventory, rooms::changes, scene_media},
+    };
+    use std::collections::BTreeSet;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sim = object(1, None);
+    sim.spatial.sim = true;
+    let _mounted = mount([sim])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    rooms::demolition::bulldoze(LOT, false, false);
+    assert!(with(|reader| reader.unimplemented.is_empty()));
+    let bare = changes::frame(LOT, 0).unwrap();
+    assert!(bare.cleared);
+    let shown = scene_media::compositor_revision(LOT);
+
+    let key = Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: LOT,
+    };
+    let package = scope::active_package()?.unwrap();
+    let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
+    let mut header = package.read(entry)?.into_owned();
+    // The version, the text numbers, the name and the date come first.
+    let name = u32::from_le_bytes(header[26..30].try_into()?) as usize;
+    let dated = u16::from_le_bytes(header[..2].try_into()?) >= 32;
+    let frame = 30 + 2 * name + if dated { 8 } else { 0 };
+    for (at, level) in [(24, -1), (28, 2), (40, 1)] {
+        header[frame + at..][..4].copy_from_slice(&i32::to_le_bytes(level));
+    }
+    let next = package.with_overlay([(key, Some(header))])?;
+    scope::install_lot(&package, next, &BTreeSet::from([key]), || Some(())).unwrap();
+    inventory::finish_lot(LOT, &[]);
+
+    let built = changes::frame(LOT, bare.revision).expect("the scene hears of the house");
+    assert!(!built.cleared);
+    let levels = display_level::display_level_info(LOT);
+    let level = |at: usize| i32::from_le_bytes(levels[at..at + 4].try_into().unwrap());
+    assert_eq!([level(0), level(4), level(8)], [1, -1, 2]);
+    // An open scene has let go of the building and reads the lot again.
+    assert_ne!(scene_media::compositor_revision(LOT), shown);
+    Ok(())
+}
+
 #[test]
 fn a_destroyed_object_names_the_lot_it_leaves() -> anyhow::Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);

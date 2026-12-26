@@ -14,6 +14,17 @@ fn with_lot<T>(lot: u64, query: impl FnOnce(&mut DisplayLevels) -> T) -> Option<
     display_levels::with_lot(lot, || load(&package, lot), query)
 }
 
+/// Takes the levels of the building that has replaced the one of the lot.
+#[cfg(native_stubs)]
+pub(super) fn renew(lot: u64) {
+    let Ok(Some(package)) = crate::save_resource_scope::active_package() else {
+        return;
+    };
+    if let Some(new) = load(&package, lot) {
+        display_levels::with_lot(lot, || Some(new), |levels| *levels = new);
+    }
+}
+
 /// World event `OnLotLevelInfoChange`. Its handlers read the lot's levels, so
 /// it follows a finished query. The HUD floor buttons refresh on it.
 fn level_changed(lot: u64) {

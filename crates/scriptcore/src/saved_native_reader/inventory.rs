@@ -228,6 +228,8 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
     reader.map_tag_lots.remove(&lot);
     reader.terrain_surfaces = Default::default();
     reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.build_changes.built(lot);
+    reader.scene_media.show_anew(lot);
     // The old lot left its stairs, its ground and the shapes that routes go around.
     if let (Some(routing), Ok(Some(package))) = (
         reader.routing.as_mut(),
@@ -260,6 +262,7 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
         })
         .collect::<Vec<_>>();
     drop(readers);
+    super::display_level::renew(lot);
     for (guid, sounds) in pending {
         super::resume_object_sounds(world, guid, sounds);
     }
