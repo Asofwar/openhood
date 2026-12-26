@@ -16,6 +16,7 @@ use oh_vfs::Vfs;
 
 use crate::{
     animation::name_instance,
+    cas_catalog,
     character::{CharacterSpec, PartSelection},
     character_assembly::CharacterScene,
     morphs::{self, Binding, BoneMorphs, DeformedCharacter},
@@ -316,7 +317,7 @@ fn matches_casp(vfs: &Vfs, part: Tgi, material: &Complate) -> bool {
     let Ok(bytes) = read(vfs, part) else {
         return false;
     };
-    let Ok(part) = casp::parse(&bytes) else {
+    let Ok(part) = cas_catalog::load(vfs, part, &bytes) else {
         return false;
     };
     let name = part
@@ -338,7 +339,7 @@ fn matches_material_inputs(vfs: &Vfs, key: Tgi, input: &Complate) -> bool {
     let Ok(bytes) = read(vfs, key) else {
         return false;
     };
-    let Ok(part) = casp::parse(&bytes) else {
+    let Ok(part) = cas_catalog::load(vfs, key, &bytes) else {
         return false;
     };
     part.presets.iter().any(|preset| {

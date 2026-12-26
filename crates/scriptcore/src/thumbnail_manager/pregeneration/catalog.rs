@@ -2,8 +2,9 @@
 //! the same conversion as GetThumbnailImage.
 use std::collections::VecDeque;
 
+use oh_assets::cas_catalog;
 use oh_dbpf::Tgi;
-use oh_formats::{casp, compound_blend, morphs, sim_presets, types};
+use oh_formats::{compound_blend, morphs, sim_presets, types};
 use oh_vfs::Vfs;
 
 use super::{Job, Target};
@@ -103,7 +104,7 @@ impl Description {
     }
 }
 
-fn cas(key: Tgi, data: &[u8], jobs: &mut VecDeque<Job>) {
+fn cas(vfs: &Vfs, key: Tgi, data: &[u8], jobs: &mut VecDeque<Job>) {
     let mut add = |index, age_gender| {
         Description {
             index,
@@ -115,7 +116,10 @@ fn cas(key: Tgi, data: &[u8], jobs: &mut VecDeque<Job>) {
     };
     match key.type_id {
         types::CASP => {
-            let Ok(part) = casp::parse(data) else { return };
+            // The game pictures only the parts that it loads.
+            let Ok(part) = cas_catalog::load(vfs, key, data) else {
+                return;
+            };
             let mut ages = part.applicability;
             if part.category.0 == 53 {
                 if part.clothing_flags & 0x1e00_0000 == 0 {
@@ -223,7 +227,7 @@ pub(super) fn jobs(vfs: &Vfs, flags: u32) -> VecDeque<Job> {
                 continue;
             }
             let Ok(data) = vfs.read(&row) else { continue };
-            cas(key, &data, &mut jobs);
+            cas(vfs, key, &data, &mut jobs);
         }
     }
     jobs
@@ -256,5 +260,32 @@ mod tests {
         };
         assert!(selected(selection("objects.ep05"), key));
         assert!(!selected(selection("objects.base"), key));
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn installed_parts_that_do_not_load_get_no_pictures() -> anyhow::Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        // The table of picture sizes is read from the mounted packages.
+        resources::oh_xml_enable(Some(no_xml));
+        let vfs = resources::player_vfs()?;
+        // The parts of every product.
+        let sources: std::collections::BTreeSet<_> = jobs(vfs, CAS | !15)
+            .into_iter()
+            .flatten()
+            .map(|target| target.source)
+            .filter(|key| key.type_id == types::CASP)
+            .collect();
+        let mut refused = 0;
+        for &key in &sources {
+            let row = vfs.get(&key).expect("a listed part");
+            refused += usize::from(cas_catalog::load(vfs, key, &vfs.read(&row)?).is_err());
+        }
+        eprintln!("PICTURES parts={} refused={refused}", sources.len());
+        assert!(!sources.is_empty());
+        assert_eq!(refused, 0);
+        Ok(())
     }
 }

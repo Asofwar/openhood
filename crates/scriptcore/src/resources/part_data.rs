@@ -3,6 +3,7 @@
 
 use std::{ffi::c_void, ptr::null_mut};
 
+use oh_assets::cas_catalog;
 use oh_formats::{casp, types};
 
 use super::{managed_key, player_vfs, preset_xml::material_xml, task_string, user_presets};
@@ -51,7 +52,7 @@ fn with_presets<R>(bytes: [u8; 16], read: impl FnOnce(Presets<'_>) -> R) -> Opti
     // catalog metadata would incorrectly expose other parts' designs.
     let vfs = player_vfs().ok()?;
     let bytes = vfs.read(&vfs.get(&key)?).ok()?;
-    let part = casp::parse(&bytes).ok()?;
+    let part = cas_catalog::load(vfs, key, &bytes).ok()?;
     Some(read(Presets {
         embedded: &part.presets,
         user: &user_presets::for_part(key),
@@ -180,7 +181,11 @@ mod tests {
             }
             let key = row.tgi();
             let bytes = vfs.read(&row)?;
-            let part = casp::parse(&bytes)?;
+            // The game does not load a patched part whose model is absent.
+            let Ok(part) = cas_catalog::load(vfs, key, &bytes) else {
+                assert_eq!(count(managed_key_bytes(Some(key))), 0, "{key}");
+                continue;
+            };
             let input = managed_key_bytes(Some(key));
             let expected = part.presets.len() + user_presets::for_part(key).len();
             assert_eq!(count(input) as usize, expected, "{key}");

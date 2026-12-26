@@ -167,6 +167,8 @@ pub struct CasPart<'a> {
     pub presets: Vec<Preset<'a>>,
     pub lods: Vec<Lod>,
     pub links: Vec<Link>,
+    /// The whole key table, with the keys no slot of this reader points to.
+    pub keys: Vec<Tgi>,
 }
 
 /// Reads a PC CASP resource and validates all its key indices.
@@ -271,6 +273,7 @@ pub fn parse(data: &[u8]) -> Result<CasPart<'_>, Error> {
         presets,
         lods,
         links,
+        keys,
     })
 }
 

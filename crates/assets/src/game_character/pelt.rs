@@ -7,6 +7,8 @@ use oh_formats::{
 };
 use oh_vfs::Vfs;
 
+use crate::cas_catalog;
+
 use super::{matches_casp, read, GameCharacter};
 
 const COAT_LAYER: u32 = 53;
@@ -46,7 +48,11 @@ impl GameCharacter {
             };
             let key = self.geometry_aliases.get(&key).copied().unwrap_or(key);
             let bytes = read(vfs, key)?;
-            let part = casp::parse(&bytes)?;
+            // One layer that the game does not load leaves the others.
+            let Ok(part) = cas_catalog::load(vfs, key, &bytes) else {
+                unavailable.push(key);
+                continue;
+            };
             if part.category.0 != category {
                 unavailable.push(key);
                 continue;
@@ -102,7 +108,7 @@ impl GameCharacter {
                     return Ok(None);
                 }
                 let bytes = read(vfs, key)?;
-                default = default_preset(&casp::parse(&bytes)?)?;
+                default = default_preset(&cas_catalog::load(vfs, key, &bytes)?)?;
                 let Some(material) = &default else {
                     return Ok(None);
                 };
@@ -227,4 +233,72 @@ fn default_preset(part: &casp::CasPart<'_>) -> Result<Option<Complate>> {
 
 fn available(vfs: &Vfs, key: Tgi) -> bool {
     key.type_id == types::DDS && vfs.find(&key).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        from_outfit,
+        stand_in::tests::{casp_with, outfit, part, NONE},
+    };
+    use super::*;
+    use oh_dbpf::PackageWriter;
+    use oh_formats::sim_presets::BuilderPart;
+    use oh_vfs::Source;
+
+    #[test]
+    fn a_coat_layer_the_game_refuses_leaves_the_other_layers() {
+        let image = |instance| Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance,
+        };
+        let layer = |category, mask: u64, keys: &[Tgi]| {
+            let off: String = (1..=4)
+                .map(|n| format!(r#"<value key="Color{n} Enabled" value="false"/>"#))
+                .collect();
+            let preset = format!(
+                r#"<preset><complate name="PeltRegion" reskey="key:0333406C:00000000:0000000000000001"><value key="Mask" value="key:{}"/><value key="Opacity" value="1"/>{off}</complate></preset>"#,
+                image(mask)
+            );
+            casp_with(category, &preset, keys)
+        };
+        // The mask of the refused layer is there, another texture is not.
+        let refused = Tgi {
+            group: 0x0100_0000,
+            ..part(2)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coat.package");
+        let mut package = PackageWriter::new();
+        for mask in 1..=3 {
+            package.add(image(mask), b"image", false).unwrap();
+        }
+        for (key, bytes) in [
+            (part(1), layer(BASE_COAT, 1, &[image(1)])),
+            (refused, layer(COAT_LAYER, 2, &[image(2), image(9)])),
+            (part(3), layer(COAT_LAYER, 3, &[image(3)])),
+        ] {
+            package.add(key, &bytes, false).unwrap();
+        }
+        std::fs::write(&path, package.finish().unwrap()).unwrap();
+        let vfs = Vfs::with_cache(vec![Source::new(path, 0)], &dir.path().join("index")).unwrap();
+
+        let slots = [
+            (part(1), BASE_COAT),
+            (refused, COAT_LAYER),
+            (part(3), COAT_LAYER),
+        ]
+        .map(|(key, category)| BuilderPart {
+            key,
+            category,
+            preset: Vec::new(),
+            materials: [[NONE; 2]; 5],
+        });
+        let dog = from_outfit(&vfs, part(0), outfit(0x1420, &slots)).unwrap();
+        let coat = dog.pet_coat(&vfs).unwrap();
+        let masks: Vec<_> = coat.layers.iter().map(|layer| layer.mask).collect();
+        assert_eq!(masks, [image(1), image(3)]);
+        assert_eq!(coat.unavailable, [refused]);
+    }
 }
