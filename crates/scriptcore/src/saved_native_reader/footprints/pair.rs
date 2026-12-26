@@ -316,49 +316,62 @@ impl Pair<'_> {
 
 /// Compare every active footprint of a proposed placement in the same lot
 /// view. The live transform and the spatial indices remain untouched until
-/// all native and scripted constraints accept the pose.
+/// all native and scripted constraints accept the pose. The error names why
+/// the walls refuse it.
 pub(in crate::saved_native_reader) fn clear_at(
     id: u64,
     first: u64,
     pose: oh_world::native_objects::NativeTransform,
-) -> bool {
-    use super::super::placement::support_failure;
+) -> Result<bool, &'static str> {
+    use super::super::placement::{support_failure, wall_fit};
+    const TAKEN: &str = "the place is not free";
     let Some(package) = crate::save_resource_scope::active_package().ok().flatten() else {
-        return false;
+        return Ok(false);
     };
     let Ok((frame, _)) = crate::save_handles::lot_frame(&package, id) else {
-        return false;
+        return Ok(false);
     };
     let Ok(readers) = READERS.lock() else {
-        return false;
+        return Ok(false);
     };
     let Some(r) = readers.active.as_ref() else {
-        return false;
+        return Ok(false);
     };
     let Some(a) = r.world.handle_for_guid(first).and_then(|h| r.world.get(h)) else {
-        return false;
+        return Ok(false);
     };
     let handle = r.handle;
     let revision = r.query_revision;
-    let Ok(Some(callbacks)) = lot_queries::with_world(r, Some(&package), |world| {
+    let Ok(callbacks) = lot_queries::with_world(r, Some(&package), |world| {
         let lot = world.lot(id).ok_or(Unsupported)?;
         let point = lot.local(pose.position);
         if !lot.contains(point) {
-            return Ok(None);
+            return Ok(Err(TAKEN));
         }
-        let base = lot.nearest_level(point, true)?;
+        let own = wall_fit::WallObject::read(r, state(r, first)?.as_deref(), first)?;
+        let on_wall = own.as_ref().is_some_and(|own| own.hangs());
+        // The tile in front of a wall does not need a floor.
+        let base = lot.nearest_level(point, !on_wall)?;
         if lot.layer(base).is_none() {
-            return Ok(None);
+            return Ok(Err(TAKEN));
+        }
+        let [x, _, z] = rotate_vector(pose.rotation, [0., 0., 1.]);
+        let angle = x.atan2(z) - frame.heading;
+        let mut local = [point.x, point.z];
+        if let Some(own) = &own {
+            local = own.located(local, wall_fit::octant(angle));
+            if let Some(why) = own.refusal(world, id, base, local, angle)? {
+                return Ok(Err(why));
+            }
         }
         let Some(areas) = state(r, first)? else {
-            return Ok(Some(Vec::new()));
+            return Ok(Ok(Vec::new()));
         };
         let source = world.catalog(first)?.unwrap_or_default();
-        let [x, _, z] = rotate_vector(pose.rotation, [0., 0., 1.]);
         let test = PlacementTest {
             lot: id,
-            local: [point.x, point.z],
-            angle: x.atan2(z) - frame.heading,
+            local,
+            angle,
             options: 0,
             height: 0.,
             ignored: &[],
@@ -380,7 +393,7 @@ pub(in crate::saved_native_reader) fn clear_at(
                         && !wall_only(&source)
                         && support_failure(lot, level, &polygon, first)?.is_some()
                     {
-                        return Ok(None);
+                        return Ok(Err(TAKEN));
                     }
                     if mask & 4 != 0 || lot.layer(level).is_none() {
                         continue;
@@ -423,16 +436,17 @@ pub(in crate::saved_native_reader) fn clear_at(
             };
             match pair.query(world)? {
                 Decision::Clear => {}
-                Decision::Block => return Ok(None),
+                Decision::Block => return Ok(Err(TAKEN)),
                 Decision::Script(matrix) => callbacks.push((second, matrix)),
             }
         }
-        Ok(Some(callbacks))
+        Ok(Ok(callbacks))
     }) else {
-        return false;
+        return Ok(false);
     };
+    let callbacks = callbacks?;
     if callbacks.is_empty() {
-        return true;
+        return Ok(true);
     }
     drop(readers);
     for (second, matrix) in callbacks {
@@ -443,10 +457,10 @@ pub(in crate::saved_native_reader) fn clear_at(
                     .is_some_and(|r| r.handle == handle && r.query_revision == revision)
             })
         {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 fn inspect(first: u64, second: u64, m: [f32; 16]) -> Option<Decision> {

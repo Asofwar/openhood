@@ -159,7 +159,7 @@ struct Capture {
     validity: Option<(u64, bool, bool)>,
     snap: Option<(u64, oh_world::native_objects::NativeTransform)>,
     /// Where the held object goes, once the pointer has moved with it.
-    aim: Option<(u64, [f32; 3])>,
+    aim: Option<(u64, tool_edit::Aim)>,
     active: bool,
     modifiers: u32,
 }

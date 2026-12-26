@@ -135,30 +135,36 @@ impl SavedSearchWorld<'_> {
         level: i32,
     ) -> Result<Crossing, Unsupported> {
         let walls = self.lot_walls(lot)?;
-        let corners = corners.map(|corner| corner.map(|v| v as f32));
-        let [a, b] = corners;
-        for edge in &walls.graph.edges {
-            let mut ends = [[0.; 2]; 2];
-            let mut here = true;
-            for (end, vertex) in ends.iter_mut().zip(edge.vertices) {
-                let vertex = walls.graph.vertices.get(&vertex).ok_or(Unsupported)?;
-                *end = vertex.position;
-                here &= vertex.floor == level;
+        let Some(edge) = walls.edge(corners, level)? else {
+            return Ok(Crossing::Clear);
+        };
+        Ok(match walls.segment(self.package, lot, edge) {
+            // Other kinds than the two solid ones may fail on the roof
+            // above them first, with another code.
+            Some(segment) if segment.stands => {
+                Crossing::Blocked(edge, segment.solid.map(|_| WALL_CODE))
             }
-            if !here || (ends != [a, b] && ends != [b, a]) {
-                continue;
-            }
-            return Ok(match walls.segment(self.package, lot, edge.id) {
-                // Other kinds than the two solid ones may fail on the roof
-                // above them first, with another code.
-                Some(segment) if segment.stands => {
-                    Crossing::Blocked(edge.id, segment.solid.map(|_| WALL_CODE))
-                }
-                Some(_) => Crossing::Clear,
-                None => Crossing::Unread(edge.id),
-            });
-        }
-        Ok(Crossing::Clear)
+            Some(_) => Crossing::Clear,
+            None => Crossing::Unread(edge),
+        })
+    }
+
+    /// The product that stands on this edge, with its own record.
+    pub(crate) fn edge_product(
+        &self,
+        lot: u64,
+        corners: [[i32; 2]; 2],
+        level: i32,
+    ) -> Result<Option<(Tgi, Vec<u8>)>, Unsupported> {
+        let walls = self.lot_walls(lot)?;
+        let Some(edge) = walls.edge(corners, level)? else {
+            return Ok(None);
+        };
+        let key = walls.product(self.package, lot, edge).ok_or(Unsupported)?;
+        let data = crate::object_factory::saved_or_catalog(key)
+            .map_err(|_| Unsupported)?
+            .ok_or(Unsupported)?;
+        Ok(Some((key, data.to_vec())))
     }
 
     /// The walls of a lot, read once for the whole search.
@@ -197,11 +203,33 @@ impl LotWalls {
         })
     }
 
-    fn segment(&self, package: &Package, lot: u64, edge: u32) -> Option<Segment> {
+    /// The edge of a level between two corners.
+    fn edge(&self, corners: [[i32; 2]; 2], level: i32) -> Result<Option<u32>, Unsupported> {
+        let [a, b] = corners.map(|corner| corner.map(|v| v as f32));
+        for edge in &self.graph.edges {
+            let mut ends = [[0.; 2]; 2];
+            let mut here = true;
+            for (end, vertex) in ends.iter_mut().zip(edge.vertices) {
+                let vertex = self.graph.vertices.get(&vertex).ok_or(Unsupported)?;
+                *end = vertex.position;
+                here &= vertex.floor == level;
+            }
+            if here && (ends == [a, b] || ends == [b, a]) {
+                return Ok(Some(edge.id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn product(&self, package: &Package, lot: u64, edge: u32) -> Option<Tgi> {
         let products = self
             .products
             .get_or_init(|| products(package, lot).unwrap_or_default());
-        let key = *products.get(&edge)?;
+        products.get(&edge).copied()
+    }
+
+    fn segment(&self, package: &Package, lot: u64, edge: u32) -> Option<Segment> {
+        let key = self.product(package, lot, edge)?;
         *self
             .known
             .borrow_mut()

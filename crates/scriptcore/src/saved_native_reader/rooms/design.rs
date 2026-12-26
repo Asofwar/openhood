@@ -207,9 +207,10 @@ pub(crate) fn locate_in(
         // the next floor `floor_level` names that one already, which is right
         // only for what has nothing here.
         let next = view.floor_level(point).ok()?;
-        let own = (view.level_range()[0]..=next)
-            .rev()
-            .find(|&level| view.floor(point, level).is_ok_and(|y| f64::from(point.y) >= y));
+        let own = (view.level_range()[0]..=next).rev().find(|&level| {
+            view.floor(point, level)
+                .is_ok_and(|y| f64::from(point.y) >= y)
+        });
         let mut levels = vec![own.unwrap_or(next), next];
         levels.dedup();
         return levels.into_iter().find_map(|level| match kind {

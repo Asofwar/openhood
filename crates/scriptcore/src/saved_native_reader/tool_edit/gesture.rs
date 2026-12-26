@@ -482,4 +482,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_ray_goes_on_to_the_floor_behind_a_wall() {
+        let eye = [0., 10., 0.];
+        let on_wall = [4., 2., 0.];
+        assert_eq!(along_ray(on_wall, eye, 0.), Some([5., 0., 0.]));
+        // On the floor already, and a floor that is behind the eye.
+        assert_eq!(along_ray([4., 0., 1.], eye, 0.005), Some([4., 0., 1.]));
+        assert_eq!(along_ray(on_wall, eye, 12.), None);
+    }
 }

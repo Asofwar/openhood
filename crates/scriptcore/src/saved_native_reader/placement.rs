@@ -19,12 +19,12 @@ pub(super) mod mounted;
 mod platform;
 #[cfg(native_stubs)]
 mod subject;
-// The hand tool and the place search take their wall rules from these two.
 #[cfg(native_stubs)]
-#[allow(dead_code)]
+pub(super) mod wall_fit;
+// The hand takes its wall rules from these two. The place search does not yet.
+#[cfg(native_stubs)]
 mod wall_kinds;
 #[cfg(native_stubs)]
-#[allow(dead_code)]
 mod wall_sides;
 #[cfg(native_stubs)]
 pub(crate) use areas::idle_in_slot;

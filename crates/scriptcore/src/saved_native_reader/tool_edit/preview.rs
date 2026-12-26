@@ -1,7 +1,7 @@
 //! The edit under the pointer before it is made. The original builds the real
 //! wall, floor or foundation at every step of the pointer and takes it back at
-//! the next one. Here only the scene gets the changed lot: the scripts hear
-//! nothing of an edit that has yet to be made. See
+//! the next one. Here only the scene gets the changed lot: the scripts are
+//! asked for the price and hear nothing of an edit that has yet to be made. See
 //! docs/scriptcore/UserToolCommands.md.
 
 use super::Gesture;
@@ -23,7 +23,7 @@ struct Preview {
 static SHOWN: Mutex<Option<Preview>> = Mutex::new(None);
 
 /// The lot that the scene draws in place of `base`, its current state.
-pub(super) fn package(lot: u64, base: &Arc<Package>) -> Option<Arc<Package>> {
+pub(crate) fn package(lot: u64, base: &Arc<Package>) -> Option<Arc<Package>> {
     let shown = SHOWN.lock().ok()?;
     let shown = shown.as_ref()?;
     (shown.lot == lot && Arc::ptr_eq(&shown.base, base))
@@ -64,11 +64,9 @@ pub(crate) fn show(gesture: &Gesture) -> Result<()> {
         Ok(Some((_, price))) => Some(*price),
         _ => None,
     };
-    let (edited, result) = match staged.and_then(|staged| {
-        staged
-            .map(|(change, _)| change.staged(&base))
-            .transpose()
-    }) {
+    let (edited, result) = match staged
+        .and_then(|staged| staged.map(|(change, _)| change.staged(&base)).transpose())
+    {
         Ok(edited) => (edited, Ok(())),
         Err(error) => (None, Err(error)),
     };

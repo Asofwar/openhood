@@ -269,8 +269,9 @@ pub(crate) fn preview_target() -> Option<(u64, u64, oh_world::native_objects::Na
         pose
     } else {
         // The next move of the pointer sets the aim of a new object.
-        let point = aim.filter(|(held, _)| *held == id).map_or(point, |a| a.1);
-        tool_edit::preview_pose(id, point, turn, created == Some(id))?
+        let aim = aim.filter(|(held, _)| *held == id);
+        let (point, turn) = aim.map_or((point, turn), |(_, aim)| (aim.point, turn));
+        tool_edit::preview_pose(id, point, turn, created == Some(id), choice.id == 28)?
     };
     same(&choice, |_| (owner, id, pose))
 }
@@ -437,21 +438,33 @@ impl Action {
     }
 
     /// Moves a new object to where it goes.
-    fn carry(&self, id: u64) -> Option<[f32; 3]> {
+    fn carry(&self, id: u64) -> Option<tool_edit::Aim> {
         let aim = self.aim(id)?;
+        // The object keeps the turn that a wall gave it.
+        same(&self.choice, |tool| tool.turn = aim.turn);
         if self.created == Some(id) {
-            tool_edit::carry(id, aim, self.turn);
+            tool_edit::carry(id, aim.point, aim.turn);
         }
         Some(aim)
     }
 
     /// Where the held object goes. World editor objects follow the pointer.
-    fn aim(&self, id: u64) -> Option<[f32; 3]> {
-        let point = self.hit?.point;
+    fn aim(&self, id: u64) -> Option<tool_edit::Aim> {
+        let hit = self.hit?;
+        let pointer = tool_edit::Pointer {
+            point: hit.point,
+            wall: hit.kind == kind::WALL,
+            free: self.modifiers & FREE != 0,
+        };
         if self.choice.id == 28 {
-            return Some(point);
+            return Some(tool_edit::Aim {
+                point: hit.point,
+                turn: self.turn,
+                wall: pointer.wall,
+            });
         }
-        Some(tool_edit::aim(id, point, self.modifiers & FREE != 0))
+        let created = self.created == Some(id);
+        Some(tool_edit::aim(id, pointer, self.turn, created))
     }
 
     fn preview(&self) {
@@ -464,19 +477,19 @@ impl Action {
         let aim = self.carry(id);
         let snap = self.snap(id);
         let valid = snap.is_some()
-            || aim.is_some_and(|point| {
+            || aim.is_some_and(|aim| {
                 tool_edit::can_place(
                     id,
-                    point,
+                    aim.point,
                     self.created == Some(id),
-                    self.turn,
+                    aim.turn,
                     self.choice.id == 28,
                 )
             });
-        let wall = self.hit.is_some_and(|h| h.kind == kind::WALL);
+        let wall = aim.is_some_and(|aim| aim.wall);
         let Some(previous) = same(&self.choice, |tool| {
             tool.capture.snap = snap.map(|pose| (id, pose));
-            tool.capture.aim = aim.map(|point| (id, point));
+            tool.capture.aim = aim.map(|aim| (id, aim));
             tool.capture.validity.replace((id, valid, wall))
         }) else {
             return;
@@ -537,7 +550,7 @@ impl Action {
         }
         let created = self.created == Some(id);
         let mut reason = "no surface under the pointer";
-        if let Some(point) = self.carry(id) {
+        if let Some(aim) = self.carry(id) {
             let snap = self.snap(id);
             if same(&self.choice, |_| ()).is_none() {
                 return Ok(());
@@ -546,11 +559,11 @@ impl Action {
                 Some(pose) => tool_edit::place_in_slot(id, pose, created),
                 None => tool_edit::place(
                     id,
-                    point,
+                    aim.point,
                     created,
-                    self.turn,
+                    aim.turn,
                     self.choice.id == 28,
-                    self.hit.is_some_and(|h| h.kind == kind::WALL),
+                    aim.wall,
                 ),
             };
             match placed {
@@ -559,7 +572,7 @@ impl Action {
                     if drop && hand::hand_object() == id {
                         hand::hand_attach(id, false);
                     }
-                    events::cannot_afford(point);
+                    events::cannot_afford(aim.point);
                     bail!("the family cannot pay for the object");
                 }
                 tool_edit::Placing::Done => {
@@ -646,9 +659,10 @@ impl Action {
             (1, kind::WALL) => 3,
             (2, kind::FLOOR | kind::TERRAIN) => 2,
             // A wall in front of the floor does not stop a stroke over it.
-            (2, _) if self.start.is_some_and(|start| {
-                matches!(start.kind, kind::FLOOR | kind::TERRAIN)
-            }) =>
+            (2, _)
+                if self
+                    .start
+                    .is_some_and(|start| matches!(start.kind, kind::FLOOR | kind::TERRAIN)) =>
             {
                 2
             }

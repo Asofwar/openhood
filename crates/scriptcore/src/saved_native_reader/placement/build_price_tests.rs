@@ -281,3 +281,77 @@ fn a_room_plan_waits_until_the_family_can_pay_for_its_walls_too() {
         }
     });
 }
+
+/// The streams of a lot that an edit has changed.
+fn edited(package: &oh_dbpf::Package, lot: u64) -> Vec<(Tgi, Option<Vec<u8>>)> {
+    let entries = package.entries().iter();
+    let own = entries.filter(|e| e.tgi.instance == lot && package.is_edited(e));
+    own.map(|e| {
+        (
+            e.tgi,
+            e.has_stream()
+                .then(|| package.read(e).unwrap().into_owned()),
+        )
+    })
+    .collect()
+}
+
+/// While the button is down the scene has the very wall, floor or foundation
+/// that the release builds, and nothing else knows of it.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_drag_shows_the_edit_and_makes_none() {
+    use tool_edit::preview;
+    on_places(|places| {
+        let key = |tool| lists::tool_default(tool).unwrap();
+        let base = lists::foundation_product(FOUNDATION).unwrap();
+        let world = || {
+            let package = crate::save_resource_scope::active_package();
+            package.unwrap().unwrap()
+        };
+        for (name, case) in [
+            ("wall", Use::new(0, key(0), [1., 3.], [6., 3.])),
+            ("room", Use::new(0, key(0), [1., 1.], [5., 5.]).mode(2)),
+            ("floor", Use::new(2, key(2), [1.5, 1.5], [4.5, 4.5])),
+            ("foundation", Use::new(3, base, [1.5, 1.5], [4.5, 4.5])),
+        ] {
+            scripts::family(None);
+            let place = places.find(|&place| {
+                editing(place.lot, true);
+                let done = case.run(place);
+                if !done {
+                    editing(place.lot, false);
+                }
+                done
+            });
+            let place = place.unwrap_or_else(|| panic!("no place takes the edit: {name}"));
+            let built = edited(&world(), place.lot);
+            tool_edit::change_history(false);
+            let before = world();
+            scripts::family(Some(RICH));
+            scripts::told();
+            preview::show(&case.gesture(place)).unwrap();
+            let shown = preview::package(place.lot, &before).unwrap();
+            assert!(edited(&shown, place.lot) == built, "{name}");
+            // The pointer has not left its place on the grid.
+            preview::show(&case.gesture(place)).unwrap();
+            let same = preview::package(place.lot, &before).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&shown, &same), "{name}");
+            let nearer = Use {
+                to: case.from,
+                ..case
+            };
+            let _ = preview::show(&nearer.gesture(place));
+            let other = preview::package(place.lot, &before);
+            let still = other.is_some_and(|other| std::sync::Arc::ptr_eq(&shown, &other));
+            assert!(!still, "{name}");
+            preview::clear();
+            assert!(preview::package(place.lot, &before).is_none());
+            assert!(std::sync::Arc::ptr_eq(&before, &world()), "{name}");
+            // The price depends on a question to the scripts.
+            assert!(scripts::told().iter().all(|&event| event == 51), "{name}");
+            assert_eq!(scripts::family_funds(), Some(RICH));
+            editing(place.lot, false);
+        }
+    });
+}
