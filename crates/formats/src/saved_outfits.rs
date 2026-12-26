@@ -106,6 +106,11 @@ pub fn parse_outfit_chunk(data: &[u8], ids: &KeyIds) -> Result<Vec<(Tgi, Vec<u8>
 /// Reads the outfits of a [`WHOLE_STREAM`]. The compiled presets and the parts
 /// before them only fill caches of the original.
 pub fn parse_whole_stream(data: &[u8], ids: &KeyIds) -> Result<Vec<(Tgi, Vec<u8>)>, Error> {
+    outfits(whole_outfits(data)?, ids)
+}
+
+/// The end of a [`WHOLE_STREAM`] that holds the outfits.
+fn whole_outfits(data: &[u8]) -> Result<Reader<'_>, Error> {
     let mut reader = Reader(data, "Sim service stream");
     let version = reader.word()?;
     if version != WHOLE_VERSION {
@@ -125,7 +130,7 @@ pub fn parse_whole_stream(data: &[u8], ids: &KeyIds) -> Result<Vec<(Tgi, Vec<u8>
     }
     let presets = reader.word()? as usize;
     reader.skip(presets)?;
-    outfits(reader, ids)
+    Ok(reader)
 }
 
 /// Reads the counted outfits that end a stream.
@@ -390,6 +395,22 @@ mod tests {
         assert_eq!(outfits.len(), 1);
         assert_eq!(outfits[0].0, OUTFIT);
         assert!(parse_whole_stream(&data[..data.len() - 1], &ids).is_err());
+
+        // New outfits take the place of the old ones, the rest stays.
+        let table = key_table(true, &[(OUTFIT, 1), (PART, 2)]);
+        let mut writer = OutfitWriter::new(Some(&table))?;
+        let added = Tgi {
+            instance: 9,
+            ..OUTFIT
+        };
+        let kept = outfits[0].1.clone();
+        let written = writer.whole_stream(&data, [(OUTFIT, &kept[..]), (added, &kept)])?;
+        let ids = parse_key_ids(&writer.finish())?;
+        assert_eq!(written[..24], data[..24]);
+        assert_eq!(
+            parse_whole_stream(&written, &ids)?,
+            [(OUTFIT, kept.clone()), (added, kept)]
+        );
         data[0] = 6;
         assert!(parse_whole_stream(&data, &ids).is_err());
         Ok(())

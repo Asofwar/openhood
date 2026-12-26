@@ -1083,3 +1083,11 @@ namespace Sims3.Gameplay
         public static object GetInWorldSubState() { return null; }
     }
 }
+
+namespace Sims3.SimIFace
+{
+    public static class LoadSaveManager
+    {
+        public static System.IDisposable GetCurrentSaveGameInfo() { return null; }
+    }
+}

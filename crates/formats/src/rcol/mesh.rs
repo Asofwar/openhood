@@ -112,6 +112,11 @@ pub struct Mesh {
     pub part_groups: Vec<usize>,
     /// Default shader hashes by decoded part ordinal. May be empty for generated geometry.
     pub part_shaders: Vec<Option<u32>>,
+    /// Triangles of the named geometry states. A part without the current name
+    /// draws its own indices.
+    pub geometry_states: Vec<GeometryState>,
+    /// Materials of a room with baked light, only for such a model.
+    pub lit_room: Option<Box<LitRoom>>,
     /// Parts that the Diffuse factor of their material makes black, whatever
     /// map they have.
     pub black_parts: Vec<usize>,
@@ -132,6 +137,34 @@ pub struct Mesh {
     pub particle_animations: Vec<super::ParticleAnimation>,
     /// LOD metadata when decoded via a MODL link.
     pub lods: Vec<Lod>,
+}
+
+/// What one part draws while its model is in a named geometry state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeometryState {
+    /// Hash that `World_ObjectSetGeometryVisibilityState` selects.
+    pub name: u32,
+    /// Ordinal of the part in its mesh.
+    pub part: usize,
+    /// Triangle-list indices into all vertex arrays. Empty for a hidden part.
+    pub indices: Vec<u32>,
+}
+
+/// The parts of a model with a CASRoom material that need more than a diffuse map.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct LitRoom {
+    /// Parts lit by a map alone.
+    pub parts: Vec<LitRoomPart>,
+    /// Second UV set per vertex of the mesh, zero for the other parts.
+    pub uvs: Vec<[f32; 2]>,
+}
+
+/// Diffuse times (0.25 + light map times strength).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LitRoomPart {
+    pub part: usize,
+    pub map: Tgi,
+    pub strength: [f32; 3],
 }
 
 impl Mesh {
@@ -183,6 +216,7 @@ impl Mesh {
 
 pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
     let mut mesh = Mesh::default();
+    let mut room = LitRoom::default();
     for (ordinal, group) in mlod::parse(data)?.into_iter().enumerate() {
         if group.vertex_count == 0 && group.primitive_count == 0 {
             continue;
@@ -236,6 +270,21 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
                 color,
                 group.vertex_count,
             )?;
+        }
+
+        if let Some(light) = material.surface.room {
+            if let (Some(map), Some(uv)) = (light.map, format.element(2, 1)) {
+                room.uvs.resize(base as usize, [0.; 2]);
+                for vertex in stream.chunks_exact(format.stride) {
+                    let [u, v, ..] = uv.decode(vertex, light.uv_scale)?;
+                    room.uvs.push([u, v]);
+                }
+                room.parts.push(LitRoomPart {
+                    part: mesh.parts.len(),
+                    map,
+                    strength: light.strength,
+                });
+            }
         }
 
         let start = mesh.indices.len();
@@ -312,6 +361,20 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
                 alpha_threshold: material.surface.alpha_threshold,
             }));
         }
+        // A damaged state leaves the model with its default triangles.
+        for &(name, range) in group
+            .geometry_states
+            .iter()
+            .filter(|_| group.primitive == 3)
+        {
+            if let Ok(indices) = mlod::state_indices(&index, &group, range) {
+                mesh.geometry_states.push(GeometryState {
+                    name,
+                    part: mesh.parts.len(),
+                    indices: indices.into_iter().map(|index| base + index).collect(),
+                });
+            }
+        }
         mesh.parts.push(MeshPart {
             name: group.name,
             flags: group.flags,
@@ -319,6 +382,10 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             materials: material.materials,
             textures: material.textures,
         });
+    }
+    if !room.parts.is_empty() {
+        room.uvs.resize(mesh.positions.len(), [0.; 2]);
+        mesh.lit_room = Some(Box::new(room));
     }
     mesh.material_refs.sort_unstable();
     mesh.material_refs.dedup();

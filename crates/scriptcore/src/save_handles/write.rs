@@ -1,11 +1,13 @@
 //! Synchronous saved-world serialization. A managed save can call back into
 //! the native writer and query or even release the active save selection.
-use super::{Name, PREPARED_SAVE, SAVES};
+use super::{new_game::FirstSave, Name, PREPARED_SAVE, SAVES};
 use crate::{
+    lunar_cycle,
     native_writer::{self, Session},
-    save_changes,
+    save_changes::{self, Origin},
     save_resource_scope::{self, Changes},
-    save_slot::{IndexedSaveSlot, SAVE_OBJECTS_KEY},
+    save_slot::{IndexedSaveSlot, SAVE_OBJECTS_KEY, WORLD_MARKER},
+    saved_world_objects::{first_save, resource_substitutions::player_signatures},
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, PackageWriter, Tgi};
@@ -68,21 +70,54 @@ struct Active {
     source: PathBuf,
     file: String,
     package: Arc<Package>,
+    /// Set for a game that started in an installed world, which `package` is.
+    started: Option<StartedWorld>,
+}
+
+/// An installed world as [`Active::serialize`] needs it.
+struct StartedWorld {
+    header: Vec<u8>,
+    natives: Vec<u8>,
+}
+
+impl StartedWorld {
+    fn new(first: &FirstSave, installed_file: &str, guid: u64) -> Result<Self> {
+        let natives = match &first.natives {
+            Ok(natives) => natives.clone(),
+            Err(error) => anyhow::bail!("{error:#}"),
+        };
+        let [code, content, ..] = crate::save_metadata_update::installed_versions();
+        Ok(Self {
+            header: save_metadata::new_world_header([&code, &content], installed_file, guid)?,
+            natives,
+        })
+    }
 }
 
 impl Active {
     fn capture() -> Result<Self> {
         let (generation, guid, name) = {
-            let saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+            if saves.guid == 0 {
+                // No script has named this new game yet.
+                saves.guid = crate::download_content::generate_guid();
+            }
             (saves.generation, saves.guid, saves.current.clone())
         };
-        let (reader, source) = {
+        let mut file = save_resource_scope::file_name().context("missing world package name")?;
+        let (reader, source, started) = {
             let prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
             let world = prepared.as_ref().context("no active save")?;
-            (world.reader.handle(), world.source.clone())
+            let first = world.first_save.as_ref();
+            let started = first
+                .map(|first| StartedWorld::new(first, &file, guid))
+                .transpose()?;
+            if let Some(first) = first {
+                file.clone_from(&first.file);
+            }
+            (world.reader.handle(), world.source.clone(), started)
         };
         let package = save_resource_scope::active_package()?.context("no mounted world")?;
-        let file = save_resource_scope::file_name().context("missing world package name")?;
         ensure!(
             save_changes::component(&file)
                 && Path::new(&file)
@@ -98,7 +133,18 @@ impl Active {
             source,
             file,
             package,
+            started,
         })
+    }
+
+    /// The package that the written one takes its other records from.
+    fn base(&self) -> Result<Arc<Package>> {
+        match &self.started {
+            Some(world) => {
+                first_save::as_save(&self.package, &world.header, &world.natives).map(Arc::new)
+            }
+            None => Ok(Arc::clone(&self.package)),
+        }
     }
 
     /// During a trip the working directory may contain additional worlds
@@ -114,32 +160,31 @@ impl Active {
             .unwrap_or_else(|| self.source.clone())
     }
 
-    fn resource(&self, key: Tgi) -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
-        let Some(entry) = self
-            .package
-            .entries()
-            .iter()
-            .find(|e| e.tgi == key && e.has_stream())
-        else {
-            return Ok(None);
+    fn serialize(&self, base: &Package, stage: &mut u32) -> Result<Changes> {
+        let resource = |key: Tgi| -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
+            let mut entries = base.entries().iter();
+            let entry = entries.find(|e| e.tgi == key && e.has_stream());
+            Ok(entry.map(|entry| base.read(entry)).transpose()?)
         };
-        Ok(Some(self.package.read(entry)?))
-    }
-
-    fn serialize(&self, stage: &mut u32) -> Result<Changes> {
         *stage = 10;
-        let mut header = self
-            .resource(WORLD_FILE_KEY)?
+        let mut header = resource(WORLD_FILE_KEY)?
             .context("missing saved world header")?
             .into_owned();
         save_metadata::set_game_guid(&mut header, self.guid)?;
         *stage = 11;
-        let original = self.resource(NATIVE_PAYLOAD_KEY)?;
+        let original = resource(NATIVE_PAYLOAD_KEY)?;
         let session = Session::begin(self.reader, original.as_deref())?;
         let mut groups = BTreeMap::new();
         *stage = 12;
-        let objects =
-            native_writer::placements::graph(&self.package, self.reader, &session, &mut groups)?;
+        let new_game = self.started.is_some();
+        let objects = native_writer::placements::graph(
+            base,
+            player_signatures()?,
+            self.reader,
+            &session,
+            &mut groups,
+            new_game,
+        )?;
         let native = session.finish()?;
         *stage = 13;
         let mut changes = save_resource_scope::changes(&self.package)?;
@@ -147,6 +192,10 @@ impl Active {
         changes.resources.insert(WORLD_FILE_KEY, header);
         changes.resources.insert(NATIVE_PAYLOAD_KEY, native);
         changes.resources.insert(SAVE_OBJECTS_KEY, objects);
+        let state = lunar_cycle::state_record();
+        changes
+            .resources
+            .insert(lunar_cycle::WORLD_STATE_KEY, state);
         Ok(changes)
     }
 
@@ -173,16 +222,24 @@ impl Active {
         );
         let source = self.source(traveling);
         *stage = 9;
-        ensure!(
-            source.join(&self.file).is_file(),
-            "missing active world in source slot"
-        );
+        // Until its first save a new game has only the installed file.
+        let files = [WORLD_MARKER, self.file.as_str()];
+        let origin = if self.started.is_some() && source.is_file() {
+            Origin::New(&files)
+        } else {
+            ensure!(
+                source.join(&self.file).is_file(),
+                "missing active world in source slot"
+            );
+            Origin::Slot(&source)
+        };
         let start = Instant::now();
-        let changes = self.serialize(stage)?;
+        let base = self.base()?;
+        let changes = self.serialize(&base, stage)?;
         let collected = start.elapsed();
         let companions = save_resource_scope::companions().context("lost companion databases")?;
         *stage = 15;
-        let bytes = encode_world(&self.package, None, &changes)?;
+        let bytes = encode_world(&base, None, &changes)?;
         let packed = start.elapsed();
         *stage = 16;
         // The CLR callback has returned. Pin the generation across publication
@@ -198,8 +255,11 @@ impl Active {
             "save selection changed during save"
         );
         self.check_package()?;
-        let path = save_changes::save_game(&source, &target, |dir| {
+        let path = save_changes::save_game(origin, &target, |dir| {
             *stage = 15;
+            if self.started.is_some() {
+                std::fs::write(dir.join(WORLD_MARKER), world_marker(&self.file)?)?;
+            }
             let mut output = File::create(dir.join(&self.file))?;
             output.write_all(&bytes)?;
             output.sync_all()?;
@@ -237,10 +297,14 @@ impl Active {
     }
 
     fn save_base(&self) -> Result<()> {
+        ensure!(
+            self.started.is_none(),
+            "World Builder cannot save a new game that no save was loaded for"
+        );
         let source = IndexedSaveSlot::open(&self.source)?;
         let base = source.installed_base()?;
         let mut phase = 0;
-        let changes = self.serialize(&mut phase)?;
+        let changes = self.serialize(&self.package, &mut phase)?;
         let name = save_metadata::parse_world_file_name(&changes.resources[&WORLD_FILE_KEY])?;
         let bytes = encode_world(&self.package, Some(base), &changes)?;
         // A second World Builder save can be reading its first output. Its
@@ -261,6 +325,14 @@ impl Active {
         self.check_package()?;
         save_changes::publish_world(&name, &bytes)
     }
+}
+
+/// Names the world that a slot goes on with, as the original does.
+fn world_marker(file: &str) -> Result<Vec<u8>> {
+    let stem = Path::new(file).file_stem().and_then(OsStr::to_str);
+    let mut marker = stem.context("invalid world name")?.as_bytes().to_vec();
+    marker.extend(b"\0\n");
+    Ok(marker)
 }
 
 /// Whether a published save can be opened again and has the packed world.
@@ -344,8 +416,11 @@ fn write_game(handle: u32, travel: bool, traveling: bool) -> u32 {
     };
     let Some(_guard) = reserve() else { return 16 };
     let mut phase = 2;
-    let result =
-        Active::capture().and_then(|active| active.save_slot(name, travel, traveling, &mut phase));
+    let result = Active::capture()
+        .and_then(|active| active.save_slot(Arc::clone(&name), travel, traveling, &mut phase));
+    if !travel {
+        save_changes::finish_replacement(&name, result.is_ok());
+    }
     if let Err(error) = result {
         let _ = writeln!(
             std::io::stderr().lock(),
@@ -486,6 +561,13 @@ mod tests {
         let file = tempfile::tempdir()?;
         save_changes::publish_copy(&source, file.path(), &bytes)?;
         eprintln!("published in {:.1?}", start.elapsed());
+        Ok(())
+    }
+
+    #[test]
+    fn the_marker_of_a_new_slot_names_its_world() -> Result<()> {
+        let marker = world_marker("Sunset Valley_0x0859db3c.nhd")?;
+        assert_eq!(marker, b"Sunset Valley_0x0859db3c\0\n");
         Ok(())
     }
 

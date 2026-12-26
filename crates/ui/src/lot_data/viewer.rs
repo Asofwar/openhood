@@ -2200,6 +2200,14 @@ impl OpenLot {
         }
     }
 
+    /// The geometry state of each owner whose scripts selected one.
+    pub fn set_geometry_states(&mut self, rows: &[(u64, u32)]) {
+        self.objects.set_geometry_states(rows);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_geometry_states(rows);
+        }
+    }
+
     /// Half-transparent models by owner. As with fading trees, the reflection
     /// probe keeps them solid.
     pub fn set_faded_models(&mut self, rows: &[(u64, f32)]) {

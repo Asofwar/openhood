@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_assets::catalog::{visit_model_lods, Catalog};
@@ -136,6 +139,10 @@ pub(crate) struct ColorLod {
     /// Groups with a diffuse overlay sampler in the minimum object profile.
     pub overlay_slots: Box<[Option<OverlaySlot>]>,
     pub mesh: PreparedMesh,
+    /// Name of a geometry state, a part and what it draws in that state.
+    pub geometry_states: Box<[(u32, usize, Range<u32>)]>,
+    /// Materials of a room with baked light.
+    pub lit_room: Option<Box<rcol::LitRoom>>,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
     pub particle_jets: Vec<rcol::ParticleJet>,
@@ -400,9 +407,18 @@ pub(crate) fn load_placed_geometry(
             if lod.is_shadow() || lod.mesh.indices.is_empty() || !seen_lods.insert(lod.key) {
                 return;
             }
-            let Ok(mesh) = prepare_mesh(&lod.mesh) else {
+            let Ok(mut mesh) = prepare_mesh(&lod.mesh) else {
                 return;
             };
+            let geometry_states = lod
+                .mesh
+                .geometry_states
+                .iter()
+                .filter_map(|state| {
+                    let range = mesh.append_triangles(&state.indices).ok()?;
+                    Some((state.name, state.part, range))
+                })
+                .collect();
             let accepts_preset = |index| {
                 !matches!(
                     lod.mesh.part_shader(index),
@@ -516,6 +532,8 @@ pub(crate) fn load_placed_geometry(
                 source_groups,
                 overlay_slots,
                 mesh,
+                geometry_states,
+                lit_room: lod.mesh.lit_room,
                 colors,
                 fullbright_parts,
                 particle_jets: lod.mesh.particle_jets,

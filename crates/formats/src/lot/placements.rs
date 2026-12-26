@@ -719,6 +719,41 @@ pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
     })
 }
 
+/// A container of an installed world in the layout of a save: without a native
+/// table of its own and without the numbers that only a trailer goes with.
+///
+/// The objects still count their drivers in the removed table, and the record
+/// of the managed group is zero. The writer of a save sets both.
+pub fn without_trailer(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let parsed = parse_placements(bytes)?;
+    if parsed.native_table.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    let offset_of = |part: &[u8]| part.as_ptr() as usize - bytes.as_ptr() as usize;
+    let records = offset_of(parsed.records);
+    let components = records + parsed.records.len();
+    let mut saved = bytes[..components].to_vec();
+    // Before the length and the number of the records: offset and length of
+    // the trailer, and the group.
+    saved[records - 20..records - 8].fill(0);
+    let end = bytes.len() - parsed.native_table.len();
+    let mut entries = Reader::new(&bytes[components..end], "lot object component table");
+    while !entries.remaining().is_empty() {
+        let hash = entries.word()?;
+        let size = entries.count()?;
+        let mut row = entries.take(size)?;
+        if hash == SCRIPT_COMPONENT {
+            row = row
+                .get(..4)
+                .ok_or(Error::Invalid("lot object component metadata"))?;
+        }
+        saved.extend(hash.to_le_bytes());
+        saved.extend((row.len() as u32).to_le_bytes());
+        saved.extend(row);
+    }
+    Ok(saved)
+}
+
 /// Reads the common prefix and returns the remaining component stream.
 pub fn parse_placement_prefix(bytes: &[u8]) -> Result<(PlacementPrefix, &[u8]), Error> {
     let mut reader = Reader::new(bytes, "lot object record");
@@ -1031,7 +1066,34 @@ mod tests {
         bytes
     }
 
-    fn without_trailer(records: &[u8], count: u32, components: &[(u32, u16)]) -> Vec<u8> {
+    #[test]
+    fn a_container_of_a_world_takes_the_layout_of_a_save() -> Result<(), Error> {
+        let records = [record(41, &[]), record(42, &[]), vec![0; 4]].concat();
+        let kinds = [(SCRIPT_COMPONENT, 1), (LOCATION_COMPONENT, 4)];
+        let mut saved = container(&records, 2, &kinds);
+        let at = saved.len() - records.len() - 24;
+        saved[at - 12..at - 8].fill(0);
+        assert_eq!(without_trailer(&saved)?, saved, "a save has no trailer");
+
+        let mut world = saved.clone();
+        let script = at + records.len() + 4;
+        world[script] = 8;
+        world.splice(script + 8..script + 8, [0xff; 4]);
+        let table = [&b"NOBJ"[..], &[7; 30]].concat();
+        for (place, word) in [world.len(), table.len(), 0xffff_ffff]
+            .into_iter()
+            .enumerate()
+        {
+            let place = at - 20 + place * 4;
+            world[place..place + 4].copy_from_slice(&(word as u32).to_le_bytes());
+        }
+        world.extend(table);
+        assert!(parse_placements(&world)?.has_own_natives());
+        assert_eq!(without_trailer(&world)?, saved);
+        Ok(())
+    }
+
+    fn container(records: &[u8], count: u32, components: &[(u32, u16)]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
             bytes.extend(word.to_le_bytes());
@@ -1068,7 +1130,7 @@ mod tests {
             records.extend(vec![1; usize::from(version - 13).min(2)]);
             records.extend(record(42, &[]));
             records.extend([0; 4]);
-            let data = without_trailer(&records, 2, &[(component, version)]);
+            let data = container(&records, 2, &[(component, version)]);
             let mut rows = Vec::new();
             parse_placements(&data)
                 .unwrap()
@@ -1102,7 +1164,7 @@ mod tests {
         }
         let second = record(43, &[]);
         let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
-        let data = without_trailer(&records, 2, &[(LIGHTING_COMPONENT, 2)]);
+        let data = container(&records, 2, &[(LIGHTING_COMPONENT, 2)]);
         let placements = parse_placements(&data).unwrap();
         let keys = KeyTable {
             keys: BTreeMap::new(),
@@ -1131,7 +1193,7 @@ mod tests {
         first.extend(0.5f32.to_le_bytes());
         let second = record(43, &[]);
         let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
-        let data = without_trailer(&records, 2, &[(FOOTPRINT_COMPONENT, 3)]);
+        let data = container(&records, 2, &[(FOOTPRINT_COMPONENT, 3)]);
         let placements = parse_placements(&data).unwrap();
         let keys = KeyTable {
             keys: BTreeMap::new(),
@@ -1172,7 +1234,7 @@ mod tests {
             }
             let second = record(43, &[]);
             let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
-            let data = without_trailer(&records, 2, &[(LOCATION_COMPONENT, version)]);
+            let data = container(&records, 2, &[(LOCATION_COMPONENT, version)]);
             let placements = parse_placements(&data).unwrap();
             let keys = KeyTable {
                 keys: BTreeMap::new(),
@@ -1211,7 +1273,7 @@ mod tests {
             records.extend(7_u32.to_le_bytes());
             records.extend(9_u32.to_le_bytes());
             records.extend([0; 4]);
-            let data = without_trailer(&records, 1, &[(component, version)]);
+            let data = container(&records, 1, &[(component, version)]);
             let mut found = Vec::new();
             parse_placements(&data)
                 .unwrap()
@@ -1244,7 +1306,7 @@ mod tests {
         second.extend(0x440u32.to_le_bytes());
         second.extend([0; 13]);
         let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
-        let data = without_trailer(
+        let data = container(
             &records,
             2,
             &[(STEERING_COMPONENT, 6), (SCRIPT_COMPONENT, 1)],
@@ -1289,7 +1351,7 @@ mod tests {
         }
         records.extend(record(43, &[]));
         records.extend([0; 4]);
-        let data = without_trailer(&records, 2, &[(animator, 7)]);
+        let data = container(&records, 2, &[(animator, 7)]);
         let parsed = parse_placements(&data).unwrap();
         let keys = KeyTable {
             keys: BTreeMap::new(),

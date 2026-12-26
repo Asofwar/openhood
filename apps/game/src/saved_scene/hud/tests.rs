@@ -682,7 +682,7 @@ fn check_composite(with_head: bool) -> Result<()> {
 }
 
 #[test]
-fn generated_portraits_share_pixels_across_masks_and_expire_with_the_model() -> Result<()> {
+fn generated_portraits_share_pixels_across_masks_and_outlive_the_model() -> Result<()> {
     use super::super::sims::portrait::ModelId;
     use oh_scriptcore::ui_image_frame::PRIVATE_THUMBNAIL;
     let mut cache = portraits::Cache::default();
@@ -761,21 +761,28 @@ fn generated_portraits_share_pixels_across_masks_and_expire_with_the_model() -> 
             assert_ne!(id(get(&mut cache, &image)?), masked);
             cache.finish_frame();
             cache.finish_frame();
-            let drawn = id(get(&mut cache, &image)?);
-            assert_eq!(renders.get(), 5);
-            // The Sim changes clothes. The game asks for a new picture only
-            // with the next mood, and the window goes on showing this one.
-            cache.models[0].handle += 1;
-            cache.models[0].outfit.instance += 1;
+            let _ = get(&mut cache, &image)?;
+            assert_eq!(renders.get(), 4);
+            // The Sim changes clothes while the image is out of sight.
+            cache.models[0].outfit.instance = 6;
             cache.finish_frame();
-            assert_eq!(id(get(&mut cache, &image)?), drawn);
-            // Another picture of the old outfit cannot be made any more.
-            image.pose += 1;
+            cache.finish_frame();
+            let _ = id(get(&mut cache, &image)?);
+            image.image += 1;
             assert!(matches!(
                 get(&mut cache, &image)?,
                 portraits::State::Unresolved
             ));
-            assert_eq!(renders.get(), 5);
+            assert_eq!(renders.get(), 4);
+            // Only the latest images keep a picture that nobody sees.
+            cache.models[0].outfit.instance = 5;
+            for _ in 0..80 {
+                image.image += 1;
+                image.pose = 1 + image.image as i32 % 5;
+                let _ = get(&mut cache, &image)?;
+                cache.finish_frame();
+            }
+            assert!(cache.shown.len() <= 64);
             Ok(())
         })());
     });

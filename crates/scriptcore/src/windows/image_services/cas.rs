@@ -305,32 +305,45 @@ pub(in crate::windows) fn complete_cas(targets: &[(u32, usize)]) -> Option<thumb
             ))
         })?
     };
-    let destination = cache
-        .then(|| {
-            let package = scope::active_package().ok()??;
-            let version = scope::thumbnail_revision(&package, key)?;
-            Some((package, version))
-        })
-        .flatten();
+    let destination = cache.then(|| destination(key)).flatten();
     let png = if body == 0 {
         render_cas(source, preset, extent, age)
     } else {
         dressed(source, preset, age, body)
             .and_then(|(sample, category)| draw(source, &sample, category, extent))
     };
+    Some(publish(owner, key, destination, png))
+}
+
+pub(super) type Destination = (Arc<oh_dbpf::Package>, u64);
+
+/// The image slot of the save as it is before the picture is taken.
+pub(super) fn destination(key: Tgi) -> Option<Destination> {
+    let package = scope::active_package().ok()??;
+    let version = scope::thumbnail_revision(&package, key)?;
+    Some((package, version))
+}
+
+/// Stores a finished picture unless its world is gone.
+pub(super) fn publish(
+    owner: u32,
+    key: Tgi,
+    destination: Option<Destination>,
+    png: Option<Vec<u8>>,
+) -> thumbnails::State {
     let Some(png) = png else {
-        return Some(thumbnails::State::Failed);
+        return thumbnails::State::Failed;
     };
     if !crate::saved_native_reader::component_queries::thumbnail_template(0)
         .is_some_and(|(world, _)| world == owner)
     {
-        return Some(thumbnails::State::Failed);
+        return thumbnails::State::Failed;
     }
     let bytes = Arc::from(png.as_slice());
     if let Some((package, version)) = destination {
         scope::publish_thumbnail(&package, key, version, png);
     }
-    Some(thumbnails::State::Packed(bytes))
+    thumbnails::State::Packed(bytes)
 }
 
 #[cfg(test)]
