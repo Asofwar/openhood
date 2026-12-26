@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Context, Result};
-use oh_world::native_objects::NativeWorldPose;
+use oh_world::native_objects::{DynamicContour, DynamicFootprintKind, NativeWorldPose};
 
 use super::{ChangeLog, SavedNativeReader, READERS};
 use crate::{
@@ -167,6 +167,26 @@ pub(super) fn on_carrier(reader: &super::Reader, guid: u64) -> bool {
         .any(|object| object.spatial.sim || object.spatial.steering)
 }
 
+/// The contour that the scripts put around an object that is no Sim. The
+/// original adds it to the areas of the object's footprint.
+pub(super) fn object_contour(reader: &super::Reader, guid: u64) -> Option<&DynamicContour> {
+    let world = &reader.world;
+    let object = world.get(world.handle_for_guid(guid)?)?;
+    let contour = world.dynamic_footprint(guid, false)?;
+    (!object.spatial.sim).then_some(contour)
+}
+
+/// The contour is an area without flag `0x8`.
+pub(super) fn is_high(contour: &DynamicContour) -> bool {
+    matches!(
+        contour.kind,
+        DynamicFootprintKind::Discourage {
+            high_impassable: true,
+            ..
+        }
+    )
+}
+
 pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: bool) {
     register(reader, guid, enabled, false);
 }
@@ -252,7 +272,8 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             let sim = object.spatial.sim;
             let (selector, _) = catalog_shape(object);
             let pose = reader.world.transform_pose(guid)?;
-            let polygons = exterior_polygons(state, pose, frames(reader, guid));
+            let contour = object_contour(reader, guid);
+            let polygons = exterior_polygons(state, pose, frames(reader, guid), contour);
             let nav = reader.routing.as_mut()?;
             if nav.owner_removed(guid) {
                 return Some(());
@@ -285,19 +306,28 @@ fn catalog_shape(object: &oh_world::native_objects::NativeObjectState) -> (i8, u
 }
 
 /// What the shapes of a created object at `pose` are built from, one for each
-/// floor with an area that takes part in routing. An error when the
-/// original's shape is not established.
+/// floor with an area that takes part in routing. The `contour` of a script is
+/// such an area too. An error when the original's shape is not established.
 pub(super) fn first_shapes(
     reader: &super::Reader,
     guid: u64,
     pose: NativeWorldPose,
     lot: u64,
     level: i32,
+    contour: Option<&DynamicContour>,
 ) -> Result<Vec<crate::saved_world_routing::FirstShape>, &'static str> {
     let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
         return Err("no_footprint");
     };
-    let levels = state.shape_levels();
+    let contour = match contour {
+        Some(contour) => Some((contour, contour.level_offset.ok_or("contour_level")?)),
+        None => None,
+    };
+    let mut levels = state.shape_levels();
+    let bare = levels.is_empty();
+    levels.extend(contour.map(|(_, level)| level));
+    levels.sort_unstable();
+    levels.dedup();
     if levels.is_empty() {
         return Ok(Vec::new());
     }
@@ -309,8 +339,9 @@ pub(super) fn first_shapes(
     let routing = reader.routing.as_ref().ok_or("no_routing")?;
     let [x, _, z] = pose.position;
     // With Island Paradise the original adds references for swimmers and
-    // boats where the ground of such a lot lies below the sea.
-    if crate::resources::installed_product_flags() & 0x4_0000 != 0 {
+    // boats where the ground of such a lot lies below the sea. A contour
+    // alone is registered without them, as around a Sim.
+    if !bare && crate::resources::installed_product_flags() & 0x4_0000 != 0 {
         let cache = &reader.routes.cache;
         cache.fill(routing, || {
             crate::save_resource_scope::active_package().ok().flatten()
@@ -345,10 +376,14 @@ pub(super) fn first_shapes(
     let shape = |level_offset| {
         let on = level.wrapping_add(i32::from(level_offset));
         let marked = on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0);
-        let outlines = state.shape_outlines(false, level_offset).map(|areas| {
+        let mut outlines = state.shape_outlines(false, level_offset).map(|areas| {
             let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
             copied.map(|points| to_world(pose, &points)).collect()
         });
+        if let Some((contour, _)) = contour.filter(|&(_, on)| on == level_offset) {
+            let group: &mut Vec<_> = &mut outlines[usize::from(!is_high(contour))];
+            group.push(to_world(pose, &contour.points));
+        }
         crate::saved_world_routing::FirstShape {
             outlines,
             level_offset,
@@ -418,18 +453,52 @@ pub(super) fn register_moved_exterior(
     pose: NativeWorldPose,
     copies: &[PlantFrame],
 ) -> bool {
-    routing.register_exterior(guid, sim, selector, exterior_polygons(state, pose, copies))
+    let polygons = exterior_polygons(state, pose, copies, None);
+    routing.register_exterior(guid, sim, selector, polygons)
+}
+
+/// Registers the footprint outside every lot, with the contour of a script.
+pub(super) fn register_exterior_contour(
+    reader: &mut super::Reader,
+    guid: u64,
+) -> Result<(), &'static str> {
+    let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
+        return Err("exterior_unloaded");
+    };
+    let world = &reader.world;
+    let object = world
+        .handle_for_guid(guid)
+        .and_then(|handle| world.get(handle));
+    let (selector, _) = catalog_shape(object.ok_or("no_object")?);
+    let pose = world.transform_pose(guid).ok_or("no_pose")?;
+    let contour = object_contour(reader, guid);
+    let polygons = exterior_polygons(state, pose, frames(reader, guid), contour);
+    let routing = reader.routing.as_mut().ok_or("no_routing")?;
+    // Its shapes on a lot go first.
+    if routing.has_saved_shape(guid) {
+        routing.clear_lot_shapes(guid)?;
+    } else {
+        routing.withdraw_created(guid);
+    }
+    routing
+        .register_exterior(guid, false, selector, polygons)
+        .then_some(())
+        .ok_or("exterior_register")
 }
 
 fn exterior_polygons(
     state: &FootprintState,
     pose: NativeWorldPose,
     copies: &[PlantFrame],
+    contour: Option<&DynamicContour>,
 ) -> Vec<Vec<[f32; 2]>> {
+    // The world takes the first group of a shape only.
+    let contour = contour.filter(|contour| is_high(contour));
     state
         .placement_outlines(0, 6)
         .flat_map(|(points, ..)| with_frames(copies, points))
         .map(|outline| to_world(pose, &outline))
+        .chain(contour.map(|contour| to_world(pose, &contour.points)))
         .collect()
 }
 
@@ -528,11 +597,18 @@ fn with_loaded<R>(
         .routing
         .as_ref()
         .and_then(|nav| nav.blockers.exterior_info(guid));
+    let world = &reader.world;
+    let sim = world
+        .handle_for_guid(guid)
+        .and_then(|handle| world.get(handle))
+        .is_some_and(|object| object.spatial.sim);
+    let contour = world.dynamic_footprint(guid, false).filter(|_| !sim);
     apply(
         state,
         ShapeContext {
             copies,
             exterior,
+            contour,
             routing: reader.routing.as_mut(),
             pose: reader.world.transform_pose(guid),
             shape_pose: reader.shape_poses.get_mut(&guid),
@@ -715,6 +791,8 @@ pub(super) struct ShapeContext<'a> {
     pub(super) revision: &'a mut u64,
     pub(super) changes: &'a mut ChangeLog,
     pub(super) exterior: Option<(bool, i8)>,
+    /// As [`object_contour`] tells.
+    pub(super) contour: Option<&'a DynamicContour>,
     pub(super) copies: &'a [PlantFrame],
 }
 
@@ -749,7 +827,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
                 guid,
                 sim,
                 selector,
-                exterior_polygons(state, pose, context.copies),
+                exterior_polygons(state, pose, context.copies, context.contour),
             );
         } else {
             routing.suspend_shapes(guid, None, None);
@@ -757,6 +835,11 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         return;
     }
     if context.created {
+        return;
+    }
+    if context.contour.is_some() {
+        // The next carry builds the areas and the contour together.
+        routing.mark_shapes_stale(guid);
         return;
     }
     // The outline is rebuilt on its saved lot and level, and carried from there.

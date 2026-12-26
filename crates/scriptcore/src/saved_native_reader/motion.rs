@@ -256,13 +256,7 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
                 |&[u, v]: &[f32; 2]| [left + x[0] * u + z[0] * v, near + x[2] * u + z[2] * v];
             contour.points.iter().map(place).collect::<Vec<_>>()
         });
-        let high = matches!(
-            contour.kind,
-            oh_world::native_objects::DynamicFootprintKind::Discourage {
-                high_impassable: true,
-                ..
-            }
-        );
+        let high = super::footprints::is_high(contour);
         (points, contour.level_offset, high)
     });
     let Some(routing) = reader.routing.as_mut() else {
@@ -376,6 +370,134 @@ pub(super) fn place_private(reader: &mut Reader, guid: u64, anywhere: bool) {
     }
 }
 
+/// A script has set or removed the contour around an object that is no Sim.
+/// The original adds it to the footprint of the object, or takes it out, and
+/// registers the footprint again where the object stands.
+#[cfg(native_stubs)]
+pub(super) fn contour_changed(reader: &mut Reader, guid: u64, anywhere: bool, had: bool) {
+    use super::footprints::{self, ObjectFootprint};
+    // Either change shows a hidden footprint again.
+    if footprints::is_hidden(reader, guid) {
+        footprints::set_registered(reader, guid, true);
+    }
+    reader.touch(guid);
+    footprints::load_saved(reader, guid);
+    footprints::load_created(reader, guid);
+    let loaded = matches!(
+        reader.footprints.get(&guid),
+        Some(ObjectFootprint::Loaded(_))
+    );
+    let contoured = footprints::object_contour(reader, guid).is_some();
+    if contoured && !loaded {
+        // Such as the areas that the engine itself gives a platform.
+        trace_contour(reader, guid, "contour_without_areas");
+    }
+    if !contoured {
+        let after = reader.world.transform_pose(guid);
+        let Some(routing) = reader.routing.as_mut() else {
+            return;
+        };
+        if routing.blockers.exterior_info(guid).is_some() {
+            // The world registration was asked for together with the contour.
+            routing.wait_for_place(guid);
+        }
+        if had && loaded && routing.has_saved_shape(guid) && !routing.owner_removed(guid) {
+            // The saved shapes come back, and move from where they were built.
+            routing.mark_shapes_stale(guid);
+            if let Some(after) = after {
+                let poses = ShapePose::at(after);
+                reader.shape_poses.entry(guid).or_insert(poses);
+            }
+        }
+    }
+    place_shapes(reader, guid, anywhere);
+    if contoured {
+        let (lot, level) = standing_place(reader, guid);
+        let products = crate::resources::installed_product_flags();
+        if lot != Some(0) && over_sea(reader, guid, lot, level, products) {
+            trace_contour(reader, guid, "sea_references");
+        }
+    }
+}
+
+/// Registers the footprint of an object together with the contour of a
+/// script. False leaves the footprint to the rules without a contour.
+#[cfg(native_stubs)]
+fn place_with_contour(reader: &mut Reader, guid: u64, anywhere: bool) -> bool {
+    use super::footprints::{self, ObjectFootprint};
+    if footprints::object_contour(reader, guid).is_none()
+        || !matches!(
+            reader.footprints.get(&guid),
+            Some(ObjectFootprint::Loaded(_))
+        )
+        || footprints::is_hidden(reader, guid)
+        || footprints::on_carrier(reader, guid)
+        || reader.unmanaged.contains_key(&guid)
+    {
+        return false;
+    }
+    let (lot, level) = standing_place(reader, guid);
+    let outside = matches!(lot, Some(lot) if lot == 0 || lot == reader.global_object_group);
+    let Some(routing) = reader.routing.as_mut() else {
+        return false;
+    };
+    if routing.owner_removed(guid) && !routing.waits_for_place(guid) {
+        return false;
+    }
+    let exterior = routing.blockers.exterior_info(guid).is_some();
+    if exterior && !(outside && anywhere) {
+        // Only a script that asks for the world keeps it there.
+        routing.wait_for_place(guid);
+    }
+    if outside && !anywhere {
+        return exterior;
+    }
+    if routing.waits_for_place(guid) {
+        routing.set_footprint_registration(guid, true);
+    }
+    let placed = if outside {
+        footprints::register_exterior_contour(reader, guid)
+    } else if routing.has_saved_shape(guid) {
+        register_with_contour(reader, guid, lot, level)
+    } else {
+        // An object without a saved shape builds each of them anew.
+        return false;
+    };
+    if let Err(cause) = placed {
+        trace_contour(reader, guid, cause);
+        return false;
+    }
+    if let Some(after) = reader.world.transform_pose(guid) {
+        let poses = ShapePose::at(after);
+        reader.shape_poses.entry(guid).or_insert(poses).registered = after;
+    }
+    reader.footprint_lag.remove(&guid);
+    true
+}
+
+/// Builds the shapes of a saved object from its footprint and the contour of a
+/// script. An error leaves the registered ones as they are.
+#[cfg(native_stubs)]
+fn register_with_contour(
+    reader: &mut Reader,
+    guid: u64,
+    lot: Option<u64>,
+    level: Option<i32>,
+) -> Result<(), &'static str> {
+    let pose = reader.world.transform_pose(guid).ok_or("no_pose")?;
+    let (lot, level) = lot.zip(level).ok_or("no_place")?;
+    // The original registers a footprint without a level on level 0.
+    let level = if level == i32::MAX { 0 } else { level };
+    let contour = super::footprints::object_contour(reader, guid);
+    let shapes = super::footprints::first_shapes(reader, guid, pose, lot, level, contour)?;
+    let door = super::routes::door_portals::owns(reader, guid);
+    let routing = reader.routing.as_mut().ok_or("no_routing")?;
+    if !door && routing.leaves_transition(guid, lot, level) {
+        return Err("transition");
+    }
+    routing.register_created(guid, (lot, level), shapes)
+}
+
 /// Registers the shapes of a shown footprint at the object's current pose.
 /// On a Sim or a vehicle the original registers none, and outside every lot
 /// only when asked for a world footprint (`anywhere`).
@@ -394,6 +516,9 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         .is_some_and(|routing| routing.has_scripted_contour(guid))
     {
         place_contour(reader, guid, anywhere);
+        return;
+    }
+    if place_with_contour(reader, guid, anywhere) {
         return;
     }
     if builds_shape(reader, guid) {
@@ -494,6 +619,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 revision: &mut reader.query_revision,
                 changes: &mut reader.query_changes,
                 exterior: None,
+                contour: None,
                 copies: &[],
             };
             super::footprints::mark_shapes(guid, state, context);
@@ -565,7 +691,7 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
         (_, None | Some(0), _) => Err("no_lot"),
         (_, _, None) => Err("no_level"),
         (Some(pose), Some(lot), Some(level)) => {
-            super::footprints::first_shapes(reader, guid, pose, lot, level)
+            super::footprints::first_shapes(reader, guid, pose, lot, level, None)
                 .map(|shapes| ((lot, level), shapes))
         }
     };
@@ -753,8 +879,16 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
         (_, None, _) => Err("no_lot"),
         (_, _, None) => Err("no_level"),
         (Some(pose), Some(lot), Some(level)) => {
-            footprints::first_shapes(reader, guid, pose, lot, level)
-                .map(|shapes| (!shapes.is_empty()).then_some(((lot, level), shapes)))
+            let build = |contour| footprints::first_shapes(reader, guid, pose, lot, level, contour);
+            let built = match footprints::object_contour(reader, guid) {
+                None => build(None),
+                // The footprint itself does not have to go with its contour.
+                contour => build(contour).or_else(|cause| {
+                    trace_contour(reader, guid, cause);
+                    build(None)
+                }),
+            };
+            built.map(|shapes| (!shapes.is_empty()).then_some(((lot, level), shapes)))
         }
     };
     let Some(routing) = reader.routing.as_mut() else {

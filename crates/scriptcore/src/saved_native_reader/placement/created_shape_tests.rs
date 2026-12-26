@@ -973,7 +973,7 @@ fn the_first_shape_is_the_one_that_the_original_saved() {
             let pose = reader.world.world_pose(guid).unwrap();
             let (lot, level) = standing_place(reader, guid);
             let (lot, level) = (lot.unwrap(), level.unwrap());
-            let built = match footprints::first_shapes(reader, guid, pose, lot, level) {
+            let built = match footprints::first_shapes(reader, guid, pose, lot, level, None) {
                 Ok(built) if built.is_empty() => {
                     tally.entry("no area").or_default().push(guid);
                     continue;
@@ -1198,7 +1198,8 @@ fn the_objects_saved_without_a_shape_get_none_where_they_stand() {
                     let pose = reader.world.world_pose(guid);
                     let cause = match (pose, standing_place(reader, guid)) {
                         (Some(pose), (Some(lot), Some(level))) => {
-                            let first = footprints::first_shapes(reader, guid, pose, lot, level);
+                            let first =
+                                footprints::first_shapes(reader, guid, pose, lot, level, None);
                             first.err().unwrap_or("register")
                         }
                         _ => "no_place",

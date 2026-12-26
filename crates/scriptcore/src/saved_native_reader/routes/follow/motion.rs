@@ -8,7 +8,7 @@ use super::{
 use crate::route_search::planner::path::{advance::Cursor, segments};
 use crate::saved_world_routing::rails::Journey;
 use crate::sim_frame::SimSampleV1;
-use oh_world::native_objects::slot_rotation;
+use oh_world::native_objects::{rotate_vector, slot_rotation, NativeTransform};
 
 mod animated;
 pub(super) mod obstacles;
@@ -276,6 +276,16 @@ impl Motion {
                 }
             }
         }
+    }
+
+    /// The point of the body at `pose` from which its controller looks ahead.
+    /// Only a paddle boat looks from its front.
+    pub(super) fn reference(&self, pose: NativeTransform) -> [f32; 3] {
+        let Drive::Vehicle(vehicle) = &self.drive else {
+            return pose.position;
+        };
+        let ahead = rotate_vector(pose.rotation, [0., 0., vehicle.forecast_offset()]);
+        std::array::from_fn(|i| pose.position[i] + ahead[i])
     }
 
     pub(super) fn velocity(&self) -> [f32; 3] {
