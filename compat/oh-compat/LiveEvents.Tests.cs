@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using OpenHood.Compat;
 using Sims3.Gameplay;
+using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Core;
@@ -476,9 +477,15 @@ public static class LiveEventsTests
         Simulator.RunTasks();
         RequireOnly("EVENT_START 1 move-in:goth in game minute 0: library household Goth on lot 0000000000000006 is asked to play");
         Require(((PlayFlowImportFlow)choice.ImportFlow).Accepted == "Goth", "accept the card of the family");
+        var chair = new GameObject(21);
+        var lamp = new GameObject(22);
+        Queries.Objects.Clear();
+        Queries.Objects.AddRange(new object[] { chair, lamp, new GameObject(23) { Stays = true }, ada });
         Observe(events, 0);
         Simulator.RunTasks();
         Require(PlayFlowModel.Singleton.Bought == "Goth 6 False", "buy the house once, unfurnished");
+        Require(Queries.AskedLot == 6, "look at the furniture of the bought house");
+        chair.HasBeenDestroyed = true;
         Household.ActiveHousehold = new Household { Name = "Another" };
         GameStates.Enter(InWorldState.SubState.LiveMode);
         Log.Clear();
@@ -486,7 +493,9 @@ public static class LiveEventsTests
         RequireOnly("EVENT_STATE 1 move-in:goth library household Goth on lot 0000000000000006: the game is in LiveMode");
         house.Household = Household.ActiveHousehold;
         Observe(events, 0);
-        RequireOnly("EVENT_END 1 move-in:goth after 0 game minutes: library household Goth on lot 0000000000000006 is played");
+        RequireOnly("EVENT_END 1 move-in:goth after 0 game minutes: library household Goth on lot 0000000000000006 is played, "
+            + "1 of 2 pieces of furniture are gone, left GameObject 0x0000000000000016");
+        Queries.Objects.Clear();
 
         house.Household = null;
         house.Cost = 20001;
@@ -687,7 +696,14 @@ namespace Sims3.SimIFace
     public static class Queries
     {
         public static readonly List<object> Objects = new List<object>();
+        public static ulong AskedLot;
         public static object[] GetObjects(Type type) { return Objects.FindAll(type.IsInstanceOfType).ToArray(); }
+
+        public static object[] GetObjects(Type type, ulong lot)
+        {
+            AskedLot = lot;
+            return GetObjects(type);
+        }
     }
 
     public static class Simulator
@@ -936,6 +952,8 @@ namespace Sims3.Gameplay.Abstracts
     {
         public GameObject(ulong id) { ObjectId = new ObjectGuid(id); }
         public ObjectGuid ObjectId { get; private set; }
+        public bool Stays;
+        public bool StaysAfterEvict() { return Stays; }
     }
 }
 

@@ -209,7 +209,8 @@ fn one_household_of_an_installed_world() -> Result<()> {
 /// for a while. Prints the refusals of the whole session.
 ///
 /// `OPENHOOD_TEST_WORLD` names another world file than Sunset Valley.
-/// `OPENHOOD_LIVE_EVENT` chooses another household, or `move-in`.
+/// `OPENHOOD_LIVE_EVENT` chooses another household, or `move-in`, which must
+/// leave no furniture of the sold house.
 #[test]
 #[ignore = "requires the installed game, a GPU, the Mono SDK and the matching ScriptCore DLL"]
 fn a_household_of_an_installed_world_is_played() -> Result<()> {
@@ -258,10 +259,14 @@ fn a_household_of_an_installed_world_is_played() -> Result<()> {
     };
     let _ = session.kill();
     session.wait()?;
-    for (what, count) in &Start::read(&read()?).refusals {
+    let log = read()?;
+    for (what, count) in &Start::read(&log).refusals {
         println!("REFUSED\t{world}\t{count}\t{what}");
     }
     ensure!(ended.is_empty(), "{ended}");
+    // `move-in` buys the house without its furniture.
+    let left = log.lines().find(|line| line.contains(" are gone, left "));
+    ensure!(left.is_none(), "{left:?}");
     Ok(())
 }
 

@@ -46,6 +46,8 @@ namespace OpenHood.Compat
         private static readonly LiveMember Price = LiveMember.Method("Core.Lot", "GetUnfurnishedCost");
         private static readonly LiveMember IsEmpty = LiveMember.Method("World", "LotIsEmpty", "UInt64");
         private static readonly LiveMember Lots = LiveMember.Value("Core.LotManager", "AllLots");
+        private static readonly LiveMember StaysInHouse =
+            LiveMember.Method("Abstracts.GameObject", "StaysAfterEvict");
         private static readonly LiveMember Resident = LiveMember.Value("Core.Lot", "Household");
         private static readonly LiveMember FamilyName = LiveMember.Value("CAS.Household", "Name");
         private static readonly LiveMember Active = LiveMember.Value("CAS.Household", "ActiveHousehold");
@@ -123,18 +125,38 @@ namespace OpenHood.Compat
             ulong id = (ulong)game.Get(LiveEventSteps.LotId, house);
             string title = "library household " + game.Get(SavedName, family) + " on lot " + id.ToString("X16");
             int step = 0;
+            List<object> sold = null;
             run.FollowFrames(() =>
             {
                 string now = LiveEventTable.StateName(game);
                 object played = game.Get(Active);
                 if (now == "LiveMode" && played != null && ReferenceEquals(game.Get(Resident, house), played))
-                    return run.End(title + " is played");
+                    return run.End(title + " is played, " + Left(run, sold));
                 if (now != "PlayFlow")
                     return title + ": the game is in " + (now ?? "no state");
                 if (step++ == 0)
-                    run.InTask(() => game.Call(BuyHouse, map, family, id, false));
+                    run.InTask(() =>
+                    {
+                        sold = Furniture(game, id);
+                        game.Call(BuyHouse, map, family, id, false);
+                    });
                 return title + " is asked to play";
             });
+        }
+
+        // What an unfurnished house is sold without.
+        private static List<object> Furniture(LiveGame game, ulong lot)
+        {
+            var sim = game.Type("Actors.Sim");
+            return game.Objects("Abstracts.GameObject", lot)
+                .Where(item => !sim.IsInstanceOfType(item) && !(bool)game.Call(StaysInHouse, item)).ToList();
+        }
+
+        private static string Left(LiveEvent run, List<object> sold)
+        {
+            var left = sold.Where(item => !LiveEventSteps.IsDestroyed(run, item)).ToList();
+            return (sold.Count - left.Count) + " of " + sold.Count + " pieces of furniture are gone"
+                + string.Concat(left.Select(item => ", left " + run.Game.Name(item)).ToArray());
         }
 
         private static List<object> GameLots(LiveGame game)
