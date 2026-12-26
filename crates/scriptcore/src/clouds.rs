@@ -51,9 +51,8 @@ pub(crate) fn probability_weight(bytes: &[u8]) -> Option<f32> {
 }
 
 /// Texture type and group of a world's per-state environment maps.
-pub(crate) use oh_formats::environment_map::{
-    GROUP as ENVIRONMENT_TEXTURE_GROUP, TYPE as ENVIRONMENT_TEXTURE_TYPE,
-};
+pub(crate) const ENVIRONMENT_TEXTURE_TYPE: u32 = oh_formats::environment_map::TYPE;
+pub(crate) const ENVIRONMENT_TEXTURE_GROUP: u32 = oh_formats::environment_map::GROUP;
 /// `ProbabilityWeight` of a settings file without the key: full weight
 /// on the scale the loader multiplies by.
 const MISSING_WEIGHT: f32 = 255.;

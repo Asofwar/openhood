@@ -198,10 +198,7 @@ impl Stage {
             None
         );
         let bytes = pixels.slice(..).get_mapped_range()?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|texel| texel.try_into().unwrap())
-            .collect())
+        Ok(bytes.as_chunks::<4>().0.to_vec())
     }
 }
 
