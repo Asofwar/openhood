@@ -15,7 +15,7 @@ use oh_render::character_material::{ComposedMaterial, MaterialSlot};
 use oh_vfs::GameInstall;
 
 use super::{
-    materials::{Appearance, Colors, Material},
+    materials::{Appearance, Colors, Material, Outfit},
     *,
 };
 use crate::saved_scene::{
@@ -288,13 +288,11 @@ pub(in crate::saved_scene) fn forget() {
     CACHE.with(|state| *state.borrow_mut() = Cache::default());
 }
 
-pub(super) fn lookup(appearance: &Appearance, extent: [u32; 2]) -> Option<Colors> {
+pub(super) fn lookup((key, bytes, materials): Outfit<'_>, extent: [u32; 2]) -> Option<Colors> {
     CACHE.with(|state| {
         let cache = state.borrow();
         let entry = cache.entries.iter().find(|entry| {
-            entry.key == appearance.character.outfit_key
-                && entry.bytes == appearance.bytes
-                && entry.materials == appearance.materials
+            entry.key == key && *entry.bytes == *bytes && entry.materials == materials
         })?;
         let maps = entry
             .maps

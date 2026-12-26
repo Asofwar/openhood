@@ -5,6 +5,7 @@ use super::{
     brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Tool, EMPTY, MANAGER,
 };
 use crate::scene_pick::kind;
+use anyhow::{bail, ensure, Context, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Hit {
@@ -24,6 +25,16 @@ impl Hit {
             .iter()
             .all(|x| x.is_finite())
             .then_some(Self { kind, id, point })
+    }
+
+    fn name(self) -> String {
+        match self.kind {
+            kind::OBJECT => format!("the object {:016X}", self.id),
+            kind::WALL => "a wall".into(),
+            kind::FLOOR => "a floor".into(),
+            kind::TERRAIN => "the terrain".into(),
+            other => format!("a surface of kind {other}"),
+        }
     }
 
     fn object(self) -> Option<tool_edit::Subject> {
@@ -128,6 +139,20 @@ impl Tool {
     }
 }
 
+/// The surface that a press begins on.
+fn pressed(choice: &Choice, x: f32, y: f32) -> Result<Hit> {
+    let hit = Hit::read(x, y).context("no surface under the pointer")?;
+    if !matches!(choice.id, 28 | 29) {
+        let lot = tool_edit::lot().context("no lot is edited")?;
+        tool_edit::local(lot, hit.point).context("the press is outside the lot")?;
+        ensure!(
+            brush_index(choice.id).is_none() || tool_edit::brush_ready(choice.id, choice.keys[0]),
+            "the brush is not ready"
+        );
+    }
+    Ok(hit)
+}
+
 pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
     if event > 3 || (event < 2 && button != 1000) {
         return;
@@ -140,19 +165,17 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         }
     }
     let Some(choice) = super::with_current(|tool| tool.choice.clone()) else {
+        if event == 0 {
+            super::super::trace_idle(u32::MAX, &anyhow::anyhow!("no tool is taken"));
+        }
         return;
     };
-    let hit = if event == 3 { None } else { Hit::read(x, y) };
-    let hit = if event == 0 && !matches!(choice.id, 28 | 29) {
-        hit.filter(|h| {
-            tool_edit::lot()
-                .and_then(|lot| tool_edit::local(lot, h.point))
-                .is_some()
-                && (brush_index(choice.id).is_none()
-                    || tool_edit::brush_ready(choice.id, choice.keys[0]))
-        })
-    } else {
-        hit
+    let hit = match event {
+        0 => pressed(&choice, x, y)
+            .map_err(|reason| super::super::trace_idle(choice.id, &reason))
+            .ok(),
+        3 => None,
+        _ => Hit::read(x, y),
     };
     let drop = event == 1 && choice.id == 4 && hand::drop_on_mouse_up();
     let action = {
@@ -184,43 +207,15 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
     let Some(action) = action else {
         return;
     };
-    match (event, action.choice.id) {
-        (0, 11) => action.design(),
-        (2, 4 | 19 | 20 | 28) => action.preview(),
-        (1, 4 | 19 | 20 | 28) => action.hand(drop),
-        (1, 29) => {
-            if let Some(hit) = action.hit.filter(|h| h.kind == kind::TERRAIN) {
-                if tool_edit::parcel(action.choice.keys, hit.point, action.turn).is_some()
-                    && same(&action.choice, |_| ()).is_some()
-                {
-                    super::set(28, [EMPTY; 3], None, 0);
-                }
-            }
+    if let Err(reason) = action.run(event, drop) {
+        // A press that began nowhere has named its own reason.
+        if event == 0 || action.start.is_some() || drop {
+            super::super::trace_idle(action.choice.id, &reason);
         }
-        (1, 12 | 50) => {
-            if let Some(item) = action
-                .hit
-                .and_then(Hit::object)
-                .filter(|item| !crate::saved_native_reader::is_stair_object(item.id))
-            {
-                tool_edit::delete(item.id, false, false);
-            } else if let Some(gesture) = action.gesture() {
-                tool_edit::build(gesture);
-            }
-        }
-        (1, 0 | 3 | 6 | 8 | 16 | 17 | 25 | 26 | 27 | 30 | 31) => {
-            if let Some(gesture) = action.gesture() {
-                tool_edit::build(gesture);
-            }
-        }
-        (1, 22) => action.eyedropper(),
-        (1, 1 | 2) => action.finish(),
-        (1, 13..=15 | 18 | 23) => action.terrain(),
-        _ => {}
     }
 }
 
-fn held(choice: &Arc<Choice>) -> Option<u64> {
+pub(super) fn held(choice: &Arc<Choice>) -> Option<u64> {
     match choice.id {
         4 => Some(hand::hand_object()).filter(|&id| id != 0),
         19 | 20 => same(choice, |tool| tool.created).flatten(),
@@ -339,29 +334,78 @@ pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
 }
 
 impl Action {
-    fn design(&self) {
+    /// The error names why a press or release did nothing.
+    fn run(&self, event: u32, drop: bool) -> Result<()> {
+        match (event, self.choice.id) {
+            (0, 11) => self.design()?,
+            (2, 4 | 19 | 20 | 28) => self.preview(),
+            (1, 4 | 19 | 20 | 28) => self.hand(drop)?,
+            (1, 29) => {
+                let hit = self
+                    .hit
+                    .filter(|h| h.kind == kind::TERRAIN)
+                    .context("no terrain under the pointer")?;
+                tool_edit::parcel(self.choice.keys, hit.point, self.turn)
+                    .context("the lot cannot be put there")?;
+                if same(&self.choice, |_| ()).is_some() {
+                    super::set(28, [EMPTY; 3], None, 0);
+                }
+            }
+            (1, 12 | 50) => {
+                if let Some(item) = self
+                    .hit
+                    .and_then(Hit::object)
+                    .filter(|item| !crate::saved_native_reader::is_stair_object(item.id))
+                {
+                    ensure!(
+                        tool_edit::delete(item.id, false, false),
+                        "the object {:016X} cannot be deleted",
+                        item.id
+                    );
+                } else {
+                    tool_edit::build(self.gesture()?)?;
+                }
+            }
+            (1, 0 | 3 | 6 | 8 | 16 | 17 | 25 | 26 | 27 | 30 | 31) => {
+                tool_edit::build(self.gesture()?)?;
+            }
+            (1, 22) => self.eyedropper()?,
+            (1, 1 | 2) => self.finish()?,
+            (1, 13..=15 | 18 | 23) => self.terrain()?,
+            (1, id) if id != 11 => bail!("the tool has no action on the lot"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn design(&self) -> Result<()> {
+        // The press has named the missing surface already.
         let Some(hit) = self.hit else {
-            return;
+            return Ok(());
         };
         let kind = match hit.kind {
             kind::WALL => 3,
             kind::FLOOR => 2,
             kind::OBJECT => 1,
-            _ => return,
+            _ => bail!("no design under the pointer"),
         };
         if self.choice.flags & 1 == 0 {
             // BBCompositorManager schedules a second pick and creates the
             // temporary compositor model on the simulator thread.
             events::world(21, 0, 0);
         } else if kind != 1 {
-            if let Some((key, preset, _)) = crate::design::swap::pick(kind, hit.point) {
-                events::pattern(key, preset);
-            }
-        } else if let Some(item) = hit.object() {
-            if let (Some(key), Some(preset)) = (item.key, item.preset) {
-                events::pattern(key, preset);
-            }
+            let (key, preset, _) = crate::design::swap::pick(kind, hit.point)
+                .context("the surface has no material")?;
+            events::pattern(key, preset);
+        } else {
+            let item = hit.object().context("the object is gone")?;
+            let (key, preset) = item
+                .key
+                .zip(item.preset)
+                .context("the object has no design")?;
+            events::pattern(key, preset);
         }
+        Ok(())
     }
 
     fn snap(&self, id: u64) -> Option<oh_world::native_objects::NativeTransform> {
@@ -371,6 +415,15 @@ impl Action {
         (self.choice.id == 4 && self.modifiers != PASS_SLOTS)
             .then(|| tool_edit::find_slot(id, hit.id, hit.point))
             .flatten()
+    }
+
+    /// Moves a new object to where it goes.
+    fn carry(&self, id: u64) -> Option<[f32; 3]> {
+        let aim = self.aim(id)?;
+        if self.created == Some(id) {
+            tool_edit::carry(id, aim, self.turn);
+        }
+        Some(aim)
     }
 
     /// Where the held object goes. World editor objects follow the pointer.
@@ -389,8 +442,8 @@ impl Action {
         if self.choice.id == 4 && !hand::hand_visible() {
             return;
         }
+        let aim = self.carry(id);
         let snap = self.snap(id);
-        let aim = self.aim(id);
         let valid = snap.is_some()
             || aim.is_some_and(|point| {
                 tool_edit::can_place(
@@ -418,50 +471,57 @@ impl Action {
         events::world(if valid { 37 } else { 38 }, id, 0);
     }
 
-    fn hand(&self, drop: bool) {
+    fn hand(&self, drop: bool) -> Result<()> {
         let Some(id) = held(&self.choice) else {
-            let Some(object) = self.hit.and_then(Hit::object) else {
-                return;
-            };
+            let object = self
+                .hit
+                .and_then(Hit::object)
+                .context("no object under the pointer")?;
             if self.choice.id == 28 {
-                if tool_edit::world_subject(object).is_some() {
-                    same(&self.choice, |tool| tool.selected_world = Some(object.id));
-                }
-                return;
+                ensure!(
+                    tool_edit::world_subject(object).is_some(),
+                    "the object does not belong to the open world"
+                );
+                same(&self.choice, |tool| tool.selected_world = Some(object.id));
+                return Ok(());
             }
-            if self.choice.id != 4 {
-                return;
-            }
+            ensure!(self.choice.id == 4, "the tool holds nothing");
             if object.script && self.modifiers & 3 == 3 && events::world(43, object.id, 0) {
                 events::world(44, object.id, 0);
-                return;
+                return Ok(());
             }
-            if !tool_edit::can_pick_up(object) {
-                return;
-            }
+            ensure!(
+                tool_edit::can_pick_up(object),
+                "the object {:016X} cannot be picked up",
+                object.id
+            );
             if same(&self.choice, |_| ()).is_none() {
-                return;
+                return Ok(());
             }
-            if hand::hand_attach(object.id, false) {
-                events::pickup(
-                    object.id,
-                    events::Pickup::Grabbed,
-                    object.key.unwrap_or(EMPTY),
-                );
-            }
-            return;
+            ensure!(
+                hand::hand_attach(object.id, false),
+                "the hand does not take the object {:016X}",
+                object.id
+            );
+            events::pickup(
+                object.id,
+                events::Pickup::Grabbed,
+                object.key.unwrap_or(EMPTY),
+            );
+            return Ok(());
         };
         if self.choice.id == 4 && !hand::hand_visible() {
             if drop && hand::hand_object() == id && hand::hand_attach(id, false) {
                 hand::show(false);
             }
-            return;
+            bail!("the held object is hidden");
         }
         let created = self.created == Some(id);
-        if let Some(point) = self.aim(id) {
+        let mut reason = "no surface under the pointer";
+        if let Some(point) = self.carry(id) {
             let snap = self.snap(id);
             if same(&self.choice, |_| ()).is_none() {
-                return;
+                return Ok(());
             }
             let placed = match snap {
                 Some(pose) => tool_edit::place_in_slot(id, pose, created),
@@ -474,20 +534,23 @@ impl Action {
                     self.hit.is_some_and(|h| h.kind == kind::WALL),
                 ),
             };
-            if placed == tool_edit::Placing::CannotAfford {
-                // The object stays in the hand, and nothing else is told.
-                if drop && hand::hand_object() == id {
-                    hand::hand_attach(id, false);
+            match placed {
+                tool_edit::Placing::CannotAfford => {
+                    // The object stays in the hand, and nothing else is told.
+                    if drop && hand::hand_object() == id {
+                        hand::hand_attach(id, false);
+                    }
+                    events::cannot_afford(point);
+                    bail!("the family cannot pay for the object");
                 }
-                events::cannot_afford(point);
-                return;
-            }
-            if placed == tool_edit::Placing::Done {
-                release(&self.choice, id);
-                if self.inventory != 0 {
-                    events::world(67, id, u64::MAX);
+                tool_edit::Placing::Done => {
+                    release(&self.choice, id);
+                    if self.inventory != 0 {
+                        events::world(67, id, u64::MAX);
+                    }
+                    return Ok(());
                 }
-                return;
+                tool_edit::Placing::Invalid(why) => reason = why,
             }
         }
         if drop && hand::hand_object() == id {
@@ -496,9 +559,10 @@ impl Action {
             hand::hand_attach(id, false);
         }
         events::world(38, id, 0);
+        bail!("the object {id:016X} stays in the hand: {reason}")
     }
 
-    fn eyedropper(&self) {
+    fn eyedropper(&self) -> Result<()> {
         if let Some(hit) = self
             .hit
             .filter(|hit| matches!(hit.kind, kind::FLOOR | kind::WALL))
@@ -508,39 +572,38 @@ impl Action {
             } else {
                 (2, 2)
             };
-            if let Some((product, preset, text)) = crate::design::swap::pick(kind, hit.point) {
-                let keys = [product, preset, EMPTY];
-                events::eyedropper(tool, keys, text.as_deref());
-                if same(&self.choice, |_| ()).is_some() {
-                    super::set(tool as i32, keys, text, 1);
-                }
+            let (product, preset, text) = crate::design::swap::pick(kind, hit.point)
+                .context("the surface has no material")?;
+            let keys = [product, preset, EMPTY];
+            events::eyedropper(tool, keys, text.as_deref());
+            if same(&self.choice, |_| ()).is_some() {
+                super::set(tool as i32, keys, text, 1);
             }
-            return;
+            return Ok(());
         }
-        let Some(item) = self.hit.and_then(Hit::object) else {
-            return;
-        };
-        let Some(key) = item.key else {
-            return;
-        };
-        if item.script && !events::world(53, item.id, 0) {
-            return;
-        }
+        let item = self
+            .hit
+            .and_then(Hit::object)
+            .context("nothing to copy under the pointer")?;
+        let key = item.key.context("the object is no product")?;
+        ensure!(
+            !item.script || events::world(53, item.id, 0),
+            "the object's script refused to be copied"
+        );
         let product = lists::collection_key(key);
-        let Some(id) = lists::collection_tool(product) else {
-            return;
-        };
+        let id = lists::collection_tool(product).context("no tool places the object")?;
         let keys = [product, item.preset.unwrap_or(EMPTY), EMPTY];
         events::eyedropper(id, keys, None);
         // ScriptCore may have started the new tool synchronously.
         if same(&self.choice, |_| ()).is_some() {
             super::set(id as i32, keys, None, 1);
         }
+        Ok(())
     }
 
-    fn gesture(&self) -> Option<tool_edit::Gesture> {
-        let hit = self.hit?;
-        Some(tool_edit::Gesture {
+    fn gesture(&self) -> Result<tool_edit::Gesture> {
+        let hit = self.hit.context("no surface under the pointer")?;
+        Ok(tool_edit::Gesture {
             tool: self.choice.id,
             keys: self.choice.keys,
             xml: self.choice.xml.clone(),
@@ -556,21 +619,17 @@ impl Action {
         })
     }
 
-    fn finish(&self) {
-        let Some(hit) = self.hit else {
-            return;
-        };
+    fn finish(&self) -> Result<()> {
+        let hit = self.hit.context("no surface under the pointer")?;
         let kind = match (self.choice.id, hit.kind) {
             (1, kind::WALL) => 3,
             (2, kind::FLOOR | kind::TERRAIN) => 2,
-            _ => return,
+            (1, _) => bail!("no wall under the pointer, but {}", hit.name()),
+            _ => bail!("no floor under the pointer, but {}", hit.name()),
         };
         let flood = (self.mode & 2 != 0) ^ (self.modifiers & 2 != 0);
         if kind == 2 {
-            if let Some(gesture) = self.gesture() {
-                tool_edit::finish_area(gesture);
-            }
-            return;
+            return tool_edit::finish_area(self.gesture()?);
         }
         let erase = (self.mode & 1 != 0) ^ (self.modifiers & 1 != 0);
         crate::design::swap::paint(
@@ -579,18 +638,17 @@ impl Action {
             if erase { [EMPTY; 3] } else { self.choice.keys },
             if erase { None } else { self.choice.xml.clone() },
             flood,
-        );
+        )
     }
 
-    fn terrain(&self) {
-        let Some(hit) = self.hit.or(self.start) else {
-            return;
-        };
-        let Some(lot) = tool_edit::lot() else {
-            return;
-        };
+    fn terrain(&self) -> Result<()> {
+        let hit = self
+            .hit
+            .or(self.start)
+            .context("no surface under the pointer")?;
+        let lot = tool_edit::lot().context("no lot is edited")?;
         let start = self.start.unwrap_or(hit);
-        tool_edit::terrain(
+        let changed = tool_edit::terrain(
             lot,
             tool_edit::Stroke {
                 tool: self.choice.id,
@@ -605,6 +663,8 @@ impl Action {
                 elapsed_ms: self.elapsed_ms,
             },
         );
+        ensure!(changed, "the terrain did not change");
+        Ok(())
     }
 }
 

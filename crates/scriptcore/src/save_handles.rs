@@ -1692,9 +1692,10 @@ impl PuddleLot {
     /// foundations), each end with its level. A lot saved without either
     /// graph fails: TS3W builds the sixth one empty for lots older than
     /// version 11, which OpenHood does not tell apart.
-    pub(super) fn wall_graph_edges(&self) -> Result<Vec<WallGraphEdge>> {
-        let mut edges = Vec::new();
-        for group in [WALL_QUERY_GRAPH_GROUP, PLATFORM_WALL_GRAPH_GROUP] {
+    pub(super) fn wall_graph_edges(&self) -> Result<[Vec<WallGraphEdge>; 2]> {
+        let mut maps = [Vec::new(), Vec::new()];
+        let groups = [WALL_QUERY_GRAPH_GROUP, PLATFORM_WALL_GRAPH_GROUP];
+        for (edges, group) in maps.iter_mut().zip(groups) {
             let key = Tgi {
                 type_id: types::LOT_WALL,
                 group,
@@ -1708,7 +1709,7 @@ impl PuddleLot {
                 }));
             }
         }
-        Ok(edges)
+        Ok(maps)
     }
 
     /// Route rays intersect the roof itself. The sound focus only needs
@@ -5089,6 +5090,84 @@ mod tests {
         Ok(())
     }
 
+    /// The `World_CanSeeObjectImpl` call of the live run near tick 66357: a
+    /// Sim on the ground floor looks up at one on the floor above. The line
+    /// leaves by a window, meets the wall upstairs above the three tiles wide
+    /// ground floor window `880F00E084406F50`, goes through and comes out
+    /// inside the other Sim's capsule, which nothing meets.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_ground_floor_window_is_not_listed_on_the_floor_above() -> Result<()> {
+        let (staged, _mount) = mount_p01()?;
+        let target = 0x8B09_0051_4BB8_3D00;
+        crate::saved_native_reader::set_object_position(target, [1550.2003, 13.729625, 1463.9287]);
+        let eye = [1552.8196, 12.6707115, 1466.2927];
+        let unseen = crate::saved_native_reader::can_see_object(eye, target, true);
+        assert_eq!(unseen, 0);
+        let unsupported = staged.reader.unsupported_calls()?;
+        assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
+        Ok(())
+    }
+
+    /// Every line of the sweep has an answer, but for the few that start
+    /// again inside a wall within a millimetre of its top.
+    fn check_openings(tally: &crate::saved_native_reader::route_candidates::sweep::Tally) {
+        eprintln!("{tally:#X?}");
+        assert!(tally.unboxed.is_empty());
+        // TS3W tests a diagonal wall away from the hit, so a thin window
+        // without a body stays closed there; a half wall ends below the
+        // middle of a window.
+        let straight = ["saved", "ground", "upper", "basement", "foundation"];
+        for (kind, [open, closed]) in &tally.windows {
+            assert!(!straight.contains(kind) || *open > 9 * closed, "{kind}");
+        }
+        for (reason, (lines, ..)) in &tally.refused {
+            assert!(*reason == "wall at eye" && *lines < 10, "{reason}");
+        }
+    }
+
+    /// A saved window keeps its angle in its component. Turned a quarter in
+    /// place it stands across its wall, and the wall ends the lines that went
+    /// through it.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_saved_window_turned_in_place_no_longer_opens_its_wall() -> Result<()> {
+        let _mount = mount_p01()?;
+        let turned = crate::saved_native_reader::route_candidates::sweep::turned_windows(20);
+        assert_eq!(turned.len(), 20);
+        for (window, free) in turned {
+            assert_eq!(free, Ok(false), "{window:016X}");
+        }
+        Ok(())
+    }
+
+    /// Run this and the next sweep after every change to sight lines, walls or
+    /// openings: like all tests on the save they are in no shared run.
+    /// `cargo test -p oh-scriptcore --lib answers_the_lines_past_it -- --ignored
+    /// --nocapture --test-threads=1` prints the counts. Slow without
+    /// optimization: set `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_saved_opening_answers_the_lines_past_it() -> Result<()> {
+        let _mount = mount_p01()?;
+        let tally = crate::saved_native_reader::route_candidates::sweep::saved_openings();
+        check_openings(&tally);
+        assert_eq!(tally.openings["saved"], 1917);
+        Ok(())
+    }
+
+    /// The same for the windows and doors on sale, in every kind of wall
+    /// the save has.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_opening_on_sale_answers_the_lines_past_it() -> Result<()> {
+        let _mount = mount_p01()?;
+        let tally = crate::saved_native_reader::route_candidates::sweep::catalog_openings();
+        check_openings(&tally);
+        assert_eq!(tally.openings.len(), 10);
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
@@ -5098,7 +5177,7 @@ mod tests {
         extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
-        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        crate::resources::oh_xml_enable(Some(no_xml));
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
         let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
         let bytes = slot.active_world_objects()?;

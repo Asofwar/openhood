@@ -1,5 +1,6 @@
 //! Adapts a reader snapshot to the synchronous C visitor.
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use oh_vfs::Vfs;
@@ -94,37 +95,50 @@ fn publish<'a, 'n>(
             READY if node.world.is_none() => UNPLACED,
             status => status,
         };
-        let mut actor = SimActorV2 {
+        let actor = |model| SimActorV2 {
             guid: node.guid,
             handle: node.handle,
             level: node.level,
             world: node.world.unwrap_or_default(),
             samples: node.samples.as_ref().into(),
             status,
-            model: std::ptr::null(),
+            model,
         };
         if let State::Built(model) = &node.state {
             if status == READY && need(node) {
                 let vfs = vfs()?;
-                super::model::with_adjustments(
+                let sent = super::model::with_adjustments(
                     &model.character,
                     &model.outfit_bytes,
                     &model.scene,
                     model.rig(node.rig),
                     vfs,
                     model.adjustments(vfs),
-                    |data| {
-                        actor.model = data;
-                        send(actor, node)
-                    },
-                )
-                .with_context(|| format!("publish Sim {:016X}", node.guid))??;
-                continue;
+                    |data| send(actor(data), node),
+                );
+                match sent {
+                    Ok(sent) => {
+                        sent?;
+                        continue;
+                    }
+                    // The others go on. The visitor sees that a model it asked
+                    // for is absent and asks again later.
+                    Err(error) => report_unusable(node, &error),
+                }
             }
         }
-        send(actor, node)?;
+        send(actor(std::ptr::null()), node)?;
     }
     Ok(count)
+}
+
+/// Names a model that cannot be sent, once for each handle.
+fn report_unusable(node: &Node, error: &anyhow::Error) {
+    static REPORTED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if reported.insert(node.handle) {
+        eprintln!("Cannot send the model of Sim {:016X}: {error:#}", node.guid);
+    }
 }
 
 #[cfg(native_stubs)]

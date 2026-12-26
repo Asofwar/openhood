@@ -2,6 +2,7 @@
 //! means the mounted lot's original palette should be read.
 
 use crate::model_frame::materials::SurfaceMaterialV1;
+use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{catalog_wall, objd};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -446,30 +447,24 @@ pub(crate) fn paint(
     keys: [Tgi; 3],
     xml: Option<Vec<u16>>,
     flood: bool,
-) -> bool {
-    let Some(source) = geometry::locate(kind, point, flood, true) else {
-        return false;
-    };
-    let Some(finish) = paint_material(kind, keys, xml) else {
-        return false;
-    };
-    let Ok(Some(package)) = crate::save_resource_scope::active_package() else {
-        return false;
-    };
+) -> Result<()> {
+    let source = geometry::locate(kind, point, flood, true).context("no such surface there")?;
+    let finish = paint_material(kind, keys, xml).context("the material cannot be made")?;
+    let package = crate::save_resource_scope::active_package()?.context("no saved world")?;
     let targets = source.targets.iter();
     let paint = Paint {
         lot: source.target.lot,
         finishes: targets.map(|&target| (target, finish.clone())).collect(),
     };
-    let Some(paid) = crate::user_tools::funds::charge(point, |cost| paint.price(&package, cost))
-    else {
-        return false;
-    };
-    let Some(change) = commit(source, Some(keys[0]), finish.material) else {
-        return false;
-    };
-    crate::user_tools::submit_finish(change, paid);
-    true
+    let paid = crate::user_tools::funds::charge(point, |cost| paint.price(&package, cost))
+        .context("the family cannot pay for the finish")?;
+    let change = commit(source, Some(keys[0]), finish.material)
+        .context("the surface has this material already")?;
+    ensure!(
+        crate::user_tools::submit_finish(change, paid),
+        "no saved world takes the change"
+    );
+    Ok(())
 }
 
 type BlueprintFace = (u32, [f32; 3], [Tgi; 3], Option<Vec<u16>>);

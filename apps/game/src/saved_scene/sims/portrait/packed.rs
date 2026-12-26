@@ -1,6 +1,6 @@
 //! Snapshot the builder's arrays before the visitor returns. Only owned
 //! vectors cross the scene channel. Reborrow them on the render thread.
-use super::{abi, model, Vfs};
+use super::{abi, materials::Material, model, Tgi, Vfs};
 use abi::{SimDeltaV1, SimKeyV1, SimMeshV1, SimModelV2};
 use anyhow::Result;
 
@@ -60,7 +60,28 @@ impl Packed {
         }
     }
 
-    pub(super) fn unpack(&self, vfs: &Vfs) -> Result<model::Model> {
+    /// The same as [`materials::Appearance::outfit`] of the unpacked model.
+    pub(in crate::saved_scene::sims) fn outfit(&self) -> Option<(Tgi, &[u8], Vec<Material>)> {
+        let parts = self.parts.iter().map(|part| {
+            Some(Material {
+                part: part.part.key()?,
+                category: part.category,
+                diffuse: part.diffuse.key(),
+                overlay: part.overlay.key(),
+            })
+        });
+        Some((
+            self.outfit.key()?,
+            &self.outfit_bytes,
+            parts.collect::<Option<_>>()?,
+        ))
+    }
+
+    pub(in crate::saved_scene::sims) fn unpack(&self, vfs: &Vfs) -> Result<model::Model> {
+        #[cfg(test)]
+        if self.rig.type_id == crate::saved_scene::sims::crowd_test::SYNTHETIC {
+            return crate::saved_scene::sims::crowd_test::model(self.rig.instance);
+        }
         let meshes = self
             .parts
             .iter()

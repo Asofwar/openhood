@@ -78,6 +78,16 @@ pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<
     if let Ok((Some(events), _)) = super::event::requested(Some(&events), false) {
         found.push(format!("{}={events}", super::event::VARIABLE));
     }
+    let input = value(super::input::VARIABLE);
+    if let Ok((Some(_), _)) = super::input::requested(Some(&input), false) {
+        // The folder can name the user.
+        let file = std::path::Path::new(&input).file_name().unwrap_or_default();
+        found.push(format!(
+            "{}={}",
+            super::input::VARIABLE,
+            file.to_string_lossy()
+        ));
+    }
     found
 }
 
@@ -150,6 +160,7 @@ mod tests {
                     super::super::weather::VARIABLE => weather.into(),
                     super::super::save::VARIABLE => save.into(),
                     super::super::event::VARIABLE => events.into(),
+                    super::super::input::VARIABLE => return None,
                     _ => follow.into(),
                 })
             })
@@ -170,5 +181,12 @@ mod tests {
         );
         assert_eq!(named("0", "rain", "0", "0", "ghost@0"), [""; 0]);
         assert_eq!(interventions(|_| None), [""; 0]);
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("input.txt");
+        std::fs::write(&path, "0 close").unwrap();
+        let input =
+            |name: &str| (name == super::super::input::VARIABLE).then(|| path.clone().into());
+        assert_eq!(interventions(input), ["OPENHOOD_LIVE_INPUT=input.txt"]);
     }
 }

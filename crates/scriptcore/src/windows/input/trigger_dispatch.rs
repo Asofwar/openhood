@@ -15,9 +15,9 @@ fn queue_key(windows: &Mutex<WindowRegistry>, code: i32, modifiers: i32, pressed
     let mut r = lock(windows);
     let reserved = pressed != 0 && r.editing_text().is_some()
         || pressed == 1
-            && r.triggers
-                .target(code, modifiers)
-                .is_some_and(|owner| r.registered(owner, 24) || r.registered(owner, 25));
+            && r.triggers.target(code, modifiers).is_some_and(|owner| {
+                owner == triggers::TOOL || r.registered(owner, 24) || r.registered(owner, 25)
+            });
     r.input.queue.push(Packet::Key {
         code,
         modifiers,
@@ -106,13 +106,22 @@ impl Router<'_> {
                 if repeat {
                     return;
                 }
+                if pressed {
+                    triggers::follow_tool(self.windows, crate::user_tools::input::key_map());
+                }
                 let event = {
                     let mut r = lock(self.windows);
                     r.triggers
                         .event(code, modifiers, pressed, if pressed { 1. } else { 0. })
                 };
-                if let Some(event) = event {
-                    self.script(event);
+                match event {
+                    Some(event) if event.window == triggers::TOOL => {
+                        crate::user_tools::input::key(pressed, event.second as u32);
+                    }
+                    Some(event) => {
+                        self.script(event);
+                    }
+                    None => {}
                 }
             }
         }
@@ -161,6 +170,78 @@ impl Router<'_> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// The camera of the scripts has the same key, and gets it back.
+    #[test]
+    fn the_map_of_a_tool_takes_the_key_before_the_scripts() {
+        use crate::user_tools;
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut r = WindowRegistry::new();
+        let main = r.windows.get_mut(&MAIN_WINDOW).unwrap();
+        main.events.extend([24, 25]);
+        let map = |text: &[u8]| triggers::parse_test_map(text);
+        let camera = map(b"?shift . = 0x2540007");
+        triggers::register(&mut r, MAIN_WINDOW, 0, 0, false, Some(camera)).unwrap();
+        let tool = map(b"?shift . = 0x2552003");
+        r.triggers.add_tool_map("userToolActiveHandtool", tool);
+        let windows = Mutex::new(r);
+        let events = RefCell::new(Vec::new());
+        let router = Router {
+            windows: &windows,
+            callback: &|e| {
+                events.borrow_mut().push((e.kind, e.second));
+                0
+            },
+        };
+        let period = || {
+            for pressed in [1, 0] {
+                queue_key(&windows, 190, 0, pressed);
+            }
+            let queue = std::mem::take(&mut lock(&windows).input.queue);
+            for packet in queue {
+                router.dispatch(packet);
+            }
+            events.take()
+        };
+        user_tools::init_manager();
+        user_tools::generic_with_product(29, 0, 0, 0, 0);
+        let before = user_tools::input::turned();
+        let with_tool = period();
+        let after = user_tools::input::turned();
+        user_tools::shutdown_manager();
+        let without = period();
+        assert_eq!((before, after), (Some(0), Some(7)));
+        assert_eq!(with_tool, []);
+        assert_eq!(without, [(24, 0x0254_0007), (25, 0x0254_0007)]);
+    }
+
+    /// The window's own camera turns with a drag that is nobody's.
+    #[test]
+    fn a_press_over_the_scene_belongs_to_the_tool_that_is_taken() {
+        use crate::user_tools;
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let windows = Mutex::new(WindowRegistry::new());
+        let press = |key| {
+            let packet = UiMouseV1 {
+                kind: DOWN,
+                key,
+                modifiers: 0,
+                position: [0.5, 0.5],
+            };
+            queue_with(&windows, packet)
+        };
+        user_tools::shutdown_manager();
+        let idle = [press(1000), press(1002)];
+        user_tools::init_manager();
+        user_tools::generic_with_product(29, 0, 0, 0, 0);
+        let taken = [press(1000), press(1002)];
+        user_tools::shutdown_manager();
+        assert_eq!((idle, taken), ([1, 1], [2, 1]));
+    }
 
     #[test]
     fn helper_and_main_deliver_ordered_trigger_edges_and_respect_script_capture() {

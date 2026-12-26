@@ -53,22 +53,20 @@ extern "system" fn source(
 
 #[test]
 fn reports_unready_nodes_and_rejects_incomplete_or_invalid_frames() -> Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let vfs = Vfs::with_cache(Vec::new(), &scratch.path().join("index"))?;
     let source = Source::V2(source);
     let active = |_, _| false;
     let rooted = |level: i32| (0..=2).contains(&level);
-    let (ready, stats) = read_frame(source, 1, &vfs, &active, &rooted)?;
+    let (ready, stats) = read_frame(source, 1, &active, &rooted)?;
     assert!(
         !stats.detail_pending,
         "basement is outside the scanned floors"
     );
-    let (_, above) = read_frame(source, 6, &vfs, &active, &rooted)?;
+    let (_, above) = read_frame(source, 6, &active, &rooted)?;
     assert!(
         above.detail_pending,
         "a building Sim under a floor root blocks"
     );
-    let (_, failed) = read_frame(source, 7, &vfs, &active, &rooted)?;
+    let (_, failed) = read_frame(source, 7, &active, &rooted)?;
     assert_eq!(failed.failed, 1);
     assert!(
         !failed.detail_pending,
@@ -79,9 +77,12 @@ fn reports_unready_nodes_and_rejects_incomplete_or_invalid_frames() -> Result<()
         (stats.placed, stats.building, stats.failed, stats.unplaced),
         (3, 1, 1, 1)
     );
-    for lot in 2..=5 {
-        assert!(read_frame(source, lot, &vfs, &active, &rooted).is_err());
+    for lot in [2, 4, 5] {
+        assert!(read_frame(source, lot, &active, &rooted).is_err());
     }
+    // One Sim without its model is a matter of that Sim.
+    let (bare, _) = read_frame(source, 3, &active, &rooted)?;
+    assert!(bare[&19].model.is_none());
     Ok(())
 }
 
@@ -182,14 +183,9 @@ fn held_clip_in(scratch: &std::path::Path, group: u32) -> Result<Vfs> {
     )
 }
 
-fn read_cached(vfs: &Vfs, source: Source, frame: u64) -> Result<PoseSignature> {
-    let (mut inputs, stats) = read_frame(
-        source,
-        frame,
-        vfs,
-        &|id, guid| id == 4 && guid == 12,
-        &|_| true,
-    )?;
+fn read_cached(source: Source, frame: u64) -> Result<PoseSignature> {
+    let (mut inputs, stats) =
+        read_frame(source, frame, &|id, guid| id == 4 && guid == 12, &|_| true)?;
     assert_eq!(stats.placed, 1);
     let input = inputs.remove(&4).context("missing cached Sim frame")?;
     assert!(input.model.is_none());
@@ -210,7 +206,7 @@ fn cached_live_actor_reposes_when_only_its_joint_rotation_changes() -> Result<()
     let scratch = tempfile::tempdir()?;
     let vfs = held_clip(scratch.path())?;
     let rig = root_rig()?;
-    let read = |frame| read_cached(&vfs, Source::V3(live_source), frame);
+    let read = |frame| read_cached(Source::V3(live_source), frame);
     let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
     let palette = |signature: &PoseSignature| {
         rig.palette(
@@ -341,7 +337,7 @@ fn v4_reposes_a_cached_model_when_only_the_final_joint_position_changes() -> Res
     let vfs = held_clip(scratch.path())?;
     let rig = root_rig()?;
     let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
-    let read = |frame| read_cached(&vfs, Source::V4(complete_source), frame);
+    let read = |frame| read_cached(Source::V4(complete_source), frame);
     let palette =
         |s: &PoseSignature| rig.palette(&vfs, &s.samples, &s.rotations, &s.translations, placement);
     let first = read(1)?;
@@ -363,9 +359,9 @@ fn v4_reposes_a_cached_model_when_only_the_final_joint_position_changes() -> Res
         palette(&position_only)?[0],
         Mat4::from_translation(Vec3::new(5., 7., 9.))
     );
-    let v3 = read_cached(&vfs, Source::V3(live_source), 1)?;
+    let v3 = read_cached(Source::V3(live_source), 1)?;
     assert_eq!(read(3)?, v3);
-    let v2 = read_cached(&vfs, Source::V2(held_source), 1)?;
+    let v2 = read_cached(Source::V2(held_source), 1)?;
     assert_eq!(read(5)?, v2);
     assert_eq!(
         palette(&v2)?[0],
@@ -376,16 +372,8 @@ fn v4_reposes_a_cached_model_when_only_the_final_joint_position_changes() -> Res
 
 #[test]
 fn invalid_v4_records_discard_even_previously_collected_actors() -> Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let vfs = Vfs::with_cache(Vec::new(), &scratch.path().join("index"))?;
     for frame in 6..=8 {
-        let result = read_frame(
-            Source::V4(complete_source),
-            frame,
-            &vfs,
-            &|_, _| true,
-            &|_| true,
-        );
+        let result = read_frame(Source::V4(complete_source), frame, &|_, _| true, &|_| true);
         let error = result.err().context("incomplete V4 frame accepted")?;
         if frame == 8 {
             assert!(format!("{error:#}").contains("invalid array"));
@@ -427,11 +415,9 @@ extern "system" fn faded_source(
 
 #[test]
 fn v5_keeps_the_place_of_a_transparent_sim_and_does_not_wait_for_its_model() -> Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let vfs = Vfs::with_cache(Vec::new(), &scratch.path().join("index"))?;
     let read = |frame| {
         let source = Source::V5(faded_source);
-        read_frame(source, frame, &vfs, &|_, _| true, &|_| true)
+        read_frame(source, frame, &|_, _| true, &|_| true)
     };
     for (frame, opacity) in [(1, 0.5), (2, 0.)] {
         let (inputs, stats) = read(frame)?;
@@ -442,7 +428,9 @@ fn v5_keeps_the_place_of_a_transparent_sim_and_does_not_wait_for_its_model() -> 
     let (inputs, stats) = read(3)?;
     assert!(inputs.is_empty());
     assert_eq!((stats.building, stats.detail_pending), (1, false));
-    assert!(read(4).is_err());
+    let (inputs, _) = read(4)?;
+    assert!(inputs[&4].check().is_err());
+    assert!(read(1)?.0[&4].check().is_ok());
     Ok(())
 }
 
@@ -476,11 +464,9 @@ extern "system" fn ghost_source(
 
 #[test]
 fn v6_brings_the_ghost_look_and_its_clock() -> Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let vfs = Vfs::with_cache(Vec::new(), &scratch.path().join("index"))?;
     let read = |frame| {
         let source = Source::V6(ghost_source);
-        read_frame(source, frame, &vfs, &|_, _| true, &|_| true)
+        read_frame(source, frame, &|_, _| true, &|_| true)
     };
     let (inputs, _) = read(1)?;
     let expected = ghosts::Look {
@@ -489,6 +475,6 @@ fn v6_brings_the_ghost_look_and_its_clock() -> Result<()> {
         shader_seconds: 7.5,
     };
     assert_eq!(inputs[&4].look, expected);
-    assert!(read(2).is_err());
+    assert!(read(2)?.0[&4].check().is_err());
     Ok(())
 }
