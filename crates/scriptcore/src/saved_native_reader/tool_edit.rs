@@ -19,14 +19,15 @@ mod grid;
 mod history;
 #[cfg(test)]
 pub(crate) mod mouse_tests;
+mod on_wall;
 mod parcel;
+pub(crate) mod preview;
 mod scene;
 pub(super) mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
 #[cfg(test)]
 pub(super) use gesture::try_build;
 pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};
-pub(crate) use grid::aim;
 #[cfg(test)]
 pub(super) use grid::on_floor;
 pub(crate) use history::terrain;
@@ -36,6 +37,9 @@ pub(crate) use history::{change_history, flush, replace, report, submit_finish};
 pub(super) use history::{
     delete as record_delete, placed as record_placed, record_realized, restore_suspended, suspend,
 };
+#[cfg(test)]
+pub(super) use on_wall::middle;
+pub(crate) use on_wall::{aim, Aim, Pointer};
 pub(crate) use parcel::parcel;
 #[cfg(test)]
 pub(super) use structure::{build_parts, wall_in, Part};
@@ -303,7 +307,14 @@ pub(crate) fn delete(id: u64, held: bool, stowed: bool) -> bool {
     history::delete(lot, vec![id], false, true, paid, stowed)
 }
 
-pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTransform> {
+/// The slot of `owner` that the held object takes: the nearest one, or the
+/// next one after a slot that it has.
+pub(crate) fn find_slot(
+    id: u64,
+    owner: u64,
+    point: [f32; 3],
+    after: Option<u32>,
+) -> Option<NativeTransform> {
     let lot = lot()?;
     let (handle, slots) = {
         let readers = READERS.lock().ok()?;
@@ -313,7 +324,7 @@ pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTr
         }
         (
             reader.handle,
-            slot_links::tool_slots(reader, owner, id, point)?,
+            slot_links::tool_slots(reader, owner, id, point, after)?,
         )
     };
     for candidate in slots {
@@ -344,12 +355,12 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
     if slot_links::can_attach(id, parent.guid, parent.slot_hash, None) != 0 {
         return Placing::Invalid("the slot does not take the object");
     }
-    let Some(paid) = cost(&item, created) else {
-        return Placing::CannotAfford;
-    };
     if item.script && !events::world(26, id, 0) {
         return Placing::Invalid("the object's script refused its place");
     }
+    let Some(paid) = cost(&item, created) else {
+        return Placing::CannotAfford;
+    };
     let Ok(mut readers) = READERS.lock() else {
         return Placing::Invalid("the saved world is locked");
     };
@@ -409,10 +420,33 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
 }
 
 pub(crate) fn can_place(id: u64, target: [f32; 3], created: bool, turn: i32, world: bool) -> bool {
-    let Some(lot) = (if world { world_target(target) } else { lot() }) else {
-        return false;
-    };
+    fits(id, target, created, turn, world).is_ok()
+}
+
+/// The turn of a new object is one of the lot, that of another one adds to
+/// what it had.
+fn angle_of(lot: u64, turn: i32, created: bool, world: bool) -> f32 {
     let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
+    if world || !created {
+        return angle;
+    }
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let frame = package.and_then(|p| crate::save_handles::lot_frame(&p, lot).ok());
+    angle + frame.map_or(0., |(frame, _)| frame.heading)
+}
+
+/// The error names what keeps the object from its place.
+fn fits(
+    id: u64,
+    target: [f32; 3],
+    created: bool,
+    turn: i32,
+    world: bool,
+) -> Result<(), &'static str> {
+    const TAKEN: &str = "the place is not free";
+    let lot = if world { world_target(target) } else { lot() };
+    let lot = lot.ok_or("the place belongs to no edited lot")?;
+    let angle = angle_of(lot, turn, created, world);
     let Some(pose) = READERS.lock().ok().and_then(|r| {
         let reader = r.active.as_ref()?;
         let owner = manager_of_object(reader, id)?;
@@ -421,13 +455,13 @@ pub(crate) fn can_place(id: u64, target: [f32; 3], created: bool, turn: i32, wor
         }
         placement_pose(reader, id, target, angle, created)
     }) else {
-        return false;
+        return Err("the object belongs to another lot");
     };
     if world {
         let Some(package) = crate::save_resource_scope::active_package().ok().flatten() else {
-            return false;
+            return Err(TAKEN);
         };
-        return READERS.lock().is_ok_and(|r| {
+        let free = READERS.lock().is_ok_and(|r| {
             r.active.as_ref().is_some_and(|r| {
                 let Some(object) = r.world.handle_for_guid(id).and_then(|h| r.world.get(h)) else {
                     return false;
@@ -439,8 +473,13 @@ pub(crate) fn can_place(id: u64, target: [f32; 3], created: bool, turn: i32, wor
                 super::placement_pqi::place(r, &package, object, 0, &[id], road).unwrap_or(false)
             })
         });
+        return free.then_some(()).ok_or(TAKEN);
     }
-    super::footprints::pair::clear_at(lot, id, pose)
+    match super::footprints::pair::clear_at(lot, id, pose) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(TAKEN),
+        Err(why) => Err(why),
+    }
 }
 
 /// `wall` is whether the pointer is on a wall.
@@ -464,16 +503,16 @@ pub(crate) fn place(
     if world && !created && world_subject(s).is_none() {
         return Placing::Invalid("the object does not belong to the open world");
     }
-    if !can_place(id, target, created, turn, world) {
-        return Placing::Invalid("the place is not free");
+    if let Err(why) = fits(id, target, created, turn, world) {
+        return Placing::Invalid(why);
+    }
+    if !world && s.script && !events::world(26, id, 0) {
+        return Placing::Invalid("the object's script refused its place");
     }
     let Some(paid) = cost(&s, created) else {
         return Placing::CannotAfford;
     };
-    if !world && s.script && !events::world(26, id, 0) {
-        return Placing::Invalid("the object's script refused its place");
-    }
-    let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
+    let angle = angle_of(lot, turn, created, world);
     let Some((from, to)) = (if s.owner == Some(0) && created {
         let forward = [angle.sin(), 0., angle.cos()];
         if super::add_object_to_managers(id, lot, target, forward) == 0 {
@@ -511,6 +550,7 @@ pub(super) fn move_by_hand(lot: u64, id: u64, target: [f32; 3]) -> bool {
 /// or not. Its script learns the lot this way and refuses every place while it
 /// still believes that the object is outside.
 pub(crate) fn carry(id: u64, position: [f32; 3], turn: i32) {
+    let angle = lot().map_or(0., |lot| angle_of(lot, turn, true, false));
     let Ok(mut readers) = READERS.lock() else {
         return;
     };
@@ -520,7 +560,6 @@ pub(crate) fn carry(id: u64, position: [f32; 3], turn: i32) {
     if manager_of_object(reader, id) != Some(0) {
         return;
     }
-    let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
     if let Some(pose) = placement_pose(reader, id, position, angle, true) {
         // A point off the map leaves the object where it was.
         let _ = apply_pose(reader, id, pose);
@@ -532,15 +571,11 @@ pub(crate) fn preview_pose(
     position: [f32; 3],
     turn: i32,
     created: bool,
+    world: bool,
 ) -> Option<NativeTransform> {
+    let angle = lot().map_or(0., |lot| angle_of(lot, turn, created, world));
     let readers = READERS.lock().ok()?;
-    placement_pose(
-        readers.active.as_ref()?,
-        id,
-        position,
-        turn as f32 * std::f32::consts::FRAC_PI_4,
-        created,
-    )
+    placement_pose(readers.active.as_ref()?, id, position, angle, created)
 }
 
 fn placement_pose(

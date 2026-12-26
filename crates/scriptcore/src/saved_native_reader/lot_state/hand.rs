@@ -7,6 +7,9 @@ pub(in crate::saved_native_reader) struct Hand {
     owner: u64,
     drop_on_mouse_up: bool,
     hidden: bool,
+    /// The height on the wall that the held object had, once the hand has
+    /// changed it.
+    raised: Option<(u64, f32)>,
 }
 
 impl Hand {
@@ -19,6 +22,20 @@ impl Hand {
         let held = self.owner;
         self.attach(0, false);
         held
+    }
+
+    /// Notes the height of the held object before a first change of it.
+    pub(in crate::saved_native_reader) fn raised(&mut self, guid: u64, from: f32) {
+        if guid == self.owner {
+            self.raised.get_or_insert((guid, from));
+        }
+    }
+
+    /// The object stands where the hand put it, and keeps its height. The
+    /// answer is the one that it had before.
+    pub(in crate::saved_native_reader) fn settled(&mut self, guid: u64) -> Option<f32> {
+        let raised = self.raised.take_if(|(owner, _)| *owner == guid);
+        raised.map(|(_, from)| from)
     }
 
     pub(in crate::saved_native_reader) fn hides(&self, guid: u64) -> bool {
@@ -73,6 +90,9 @@ fn send(apply: impl FnOnce(&mut Hand)) -> bool {
 fn passed_on(reader: &mut Reader, before: u64) {
     let after = reader.hand.owner;
     if before != after {
+        if let Some((guid, elevation)) = reader.hand.raised.take() {
+            reader.components.entry(guid).or_default().elevation = elevation;
+        }
         for guid in [before, after].into_iter().filter(|&guid| guid != 0) {
             changes::follow(reader, guid);
         }

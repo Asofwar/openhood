@@ -39,6 +39,12 @@ pub(crate) type GroundHeight<'a> = &'a dyn Fn(f32, f32) -> Option<f32>;
 /// World rotation quaternion and position of a Transform.
 type Pose = ([f32; 4], [f32; 4]);
 
+#[cfg(all(test, native_stubs))]
+thread_local! {
+    /// How often this thread read every lot of a mounted world.
+    pub(crate) static FULL_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The immutable part of one mounted package. Never retain object or filter
 /// state here; both change during managed post-load.
 #[derive(Default)]
@@ -479,6 +485,8 @@ impl SavedLots {
         lot_ids: impl IntoIterator<Item = u64>,
         routing: &crate::saved_world_routing::SavedWorldRouting,
     ) -> Option<Self> {
+        #[cfg(test)]
+        FULL_READS.with(|reads| reads.set(reads.get() + 1));
         let mut data = Self::read(package, lot_ids)?;
         if let Some(tables) = Arc::get_mut(&mut data.portals) {
             complete(tables, &data.lots, package, routing);

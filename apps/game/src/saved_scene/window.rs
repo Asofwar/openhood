@@ -499,6 +499,11 @@ impl Viewport {
         hud_drag: bool,
     ) -> Vec<i32> {
         let owned = hud.hide_owned(ui);
+        // The scene is the only control of the window. A press that a tool or
+        // the interface took gives it no focus, and Escape takes it away.
+        if ui.memory(|memory| memory.focused()).is_none() {
+            response.request_focus();
+        }
         if let Some(camera) = self.camera.as_mut().filter(|_| !hud_drag) {
             let eye = camera.eye;
             lot_camera_input(ui, response, camera);
@@ -2214,6 +2219,19 @@ pub(super) mod tests {
         assert!(!owned.moved(true, vec![press(W)]), "auto-repeat");
         assert!(!owned.moved(true, vec![egui::Event::PointerGone]));
         assert!(!owned.moved(true, vec![release(W)]));
+    }
+
+    #[test]
+    fn the_camera_hears_its_keys_without_a_click_on_the_scene() {
+        use egui::Key::{ArrowRight, Escape, D};
+        for key in [D, ArrowRight] {
+            let mut rig = InputRig::new(no_keys);
+            rig.frame(true, vec![press(Escape)]);
+            // A tool of the build mode takes this press.
+            rig.frame(true, vec![button(100., true)]);
+            rig.frame(true, vec![button(100., false)]);
+            assert!(rig.moved(true, vec![press(key)]), "{key:?}");
+        }
     }
 
     #[test]

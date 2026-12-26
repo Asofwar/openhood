@@ -158,8 +158,10 @@ struct Capture {
     began: Option<Instant>,
     validity: Option<(u64, bool, bool)>,
     snap: Option<(u64, oh_world::native_objects::NativeTransform)>,
+    /// The slot that a key chose, while the pointer stays at this hit.
+    slot: Option<(pointer::Hit, oh_world::native_objects::NativeTransform)>,
     /// Where the held object goes, once the pointer has moved with it.
-    aim: Option<(u64, [f32; 3])>,
+    aim: Option<(u64, tool_edit::Aim)>,
     active: bool,
     modifiers: u32,
 }
@@ -219,6 +221,7 @@ impl Tool {
     }
 
     pub(super) fn close(self, cancelled: bool) {
+        tool_edit::preview::clear();
         if self.choice.id == 4 {
             let previous = hand::release();
             if previous != 0 && Some(previous) != self.created {
@@ -405,6 +408,7 @@ fn create(choice: &Arc<Choice>, key: Tgi) -> Result<bool> {
 
 pub(crate) fn mode(mode: u32) {
     with_current(|tool| tool.set_mode(mode));
+    pointer::refresh();
 }
 
 pub(crate) fn generic(id: u32, first: f32, _second: f32, a: i32, b: i32) {
@@ -443,6 +447,7 @@ pub(crate) fn generic(id: u32, first: f32, _second: f32, a: i32, b: i32) {
         }
         (id == 115_495_535).then(|| tool.choice.clone())
     };
+    pointer::refresh();
     if let Some(choice) = delete {
         pointer::delete_held(&choice);
     }
@@ -504,6 +509,11 @@ pub(crate) fn trigger(action: u32, code: u32) {
     if !running() {
         return;
     }
+    command(action, code);
+    pointer::refresh();
+}
+
+fn command(action: u32, code: u32) {
     if action == DOWN {
         if let Some(id) = trigger_selection(code) {
             activate_default(id);
@@ -566,10 +576,15 @@ pub(crate) fn trigger(action: u32, code: u32) {
             pointer::delete_held(&choice);
         }
         0x0255_2003 | 0x0255_2004 => pointer::turn(&choice, if code & 1 == 0 { 1 } else { -1 }),
-        0x0255_2005..=0x0255_2007 => super::trace_idle(
-            choice.id,
-            &anyhow::anyhow!("the key command {code:08X} is not supported"),
-        ),
+        0x0255_2005..=0x0255_2007 => {
+            let done = match code & 0xf {
+                5 => pointer::next_slot(&choice),
+                key => pointer::raise(&choice, key == 6),
+            };
+            if let Err(reason) = done {
+                super::trace_idle(choice.id, &reason);
+            }
+        }
         _ => {}
     }
 }

@@ -31,14 +31,14 @@ pub enum Error {
 }
 
 /// A TGI property in an ordered compositor step.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyReference {
     pub property: u32,
     pub key: Option<Tgi>,
 }
 
 /// One ordered step, including identifiers without a known interpretation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
     pub id: Option<u32>,
     pub references: Vec<PropertyReference>,
@@ -46,7 +46,7 @@ pub struct Step {
     pub parameters: Vec<StepParameter>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepParameter {
     pub property: u32,
     pub encoding: u8,
@@ -55,14 +55,14 @@ pub struct StepParameter {
 }
 
 /// An inline recipe and the key used to address it in its parent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddedRecipe {
     pub key: Option<Tgi>,
     pub recipe: Recipe,
 }
 
 /// A diagnosed texture recipe. Its operation sequence is kept in source order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recipe {
     pub version: u32,
     pub pattern_size: u32,

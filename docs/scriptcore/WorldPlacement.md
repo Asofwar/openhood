@@ -811,7 +811,8 @@ OpenHood проверяет собственные области у любог�
 ребре. Эта часть не разобрана, ответ называется `wall_of_basin`.
 
 Рёбра считает `placement/wall_sides.rs`, стену оценивает
-`placement/wall_kinds.rs`. Поиск места и рука их пока не вызывают.
+`placement/wall_kinds.rs`. Рука вызывает их через `placement/wall_fit.rs`
+([правила](UserToolCommands.md#двери-окна-и-картины-в-руке)), поиск места пока нет.
 
 К областям следа добавляется контур, который скрипт дал предмету через
 `RouteManager_AddDiscourageFootprint` с `bPlacementFootprint`

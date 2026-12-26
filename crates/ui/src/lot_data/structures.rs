@@ -5,7 +5,8 @@ use glam::{Vec2, Vec3};
 use oh_dbpf::Tgi;
 use oh_formats::rcol::{Mesh, MeshPart};
 use oh_render::preview::{
-    prepare_mesh, wgpu, GpuMesh, PartLighting, PreparedMesh, PreparedTexture, PreviewRenderer,
+    prepare_mesh, wgpu, GpuImage, GpuMesh, PartLighting, PreparedMesh, PreparedTexture,
+    PreviewRenderer,
 };
 use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
@@ -130,6 +131,32 @@ pub struct Structures {
     baked: BTreeSet<u32>,
 }
 
+/// Surface textures on the GPU by key, so that a change of the building
+/// uploads only what is new.
+#[derive(Clone, Default)]
+pub(super) struct SurfaceImages {
+    images: BTreeMap<Tgi, GpuImage>,
+    /// Atlases made from the shape of the building: the key stays, the image does not.
+    pub(super) changing: BTreeSet<Tgi>,
+}
+
+impl SurfaceImages {
+    pub(super) fn holds(&self, key: Tgi) -> bool {
+        self.images.contains_key(&key)
+    }
+
+    fn keep(&mut self, key: Tgi, image: &GpuImage) {
+        if !self.changing.contains(&key) {
+            self.images.insert(key, image.clone());
+        }
+    }
+
+    /// Drops the textures that no surface shows any more or that look different now.
+    pub(super) fn retain(&mut self, keep: impl Fn(Tgi) -> bool) {
+        self.images.retain(|&key, _| keep(key));
+    }
+}
+
 impl Structures {
     pub(crate) fn translate_horizontal(&mut self, [x, z]: [f32; 2]) {
         self.mesh.translate([x, 0., z]);
@@ -159,8 +186,33 @@ impl Structures {
         stop: &std::sync::atomic::AtomicBool,
         prepare: impl Fn(Tgi) -> Result<PreparedTexture> + Sync,
     ) -> BTreeMap<Tgi, Result<PreparedTexture>> {
-        let used = self.parts.iter().map(|part| part.material).collect();
+        self.prepare_new_textures(&SurfaceImages::default(), threads, stop, prepare)
+    }
+
+    /// [`Self::prepare_textures`] of those that `known` lacks.
+    pub(super) fn prepare_new_textures(
+        &self,
+        known: &SurfaceImages,
+        threads: usize,
+        stop: &std::sync::atomic::AtomicBool,
+        prepare: impl Fn(Tgi) -> Result<PreparedTexture> + Sync,
+    ) -> BTreeMap<Tgi, Result<PreparedTexture>> {
+        let parts = self.parts.iter().map(|part| part.material);
+        let new: BTreeSet<_> = (self.materials.iter())
+            .filter(|material| (material.texture).is_some_and(|key| !known.holds(key.0)))
+            .map(|material| material.id)
+            .collect();
+        let used = parts.filter(|id| new.contains(id)).collect();
         super::prepare_lot_textures(&self.materials, &used, threads, stop, prepare)
+    }
+
+    /// The textures of the surfaces.
+    pub(super) fn textures(&self) -> BTreeSet<Tgi> {
+        let used: BTreeSet<_> = self.parts.iter().map(|part| part.material).collect();
+        (self.materials.iter())
+            .filter(|material| used.contains(&material.id))
+            .filter_map(|material| Some(material.texture?.0))
+            .collect()
     }
 
     /// Uploads static draw ranges and their materials, using color fallback on lookup errors.
@@ -171,9 +223,35 @@ impl Structures {
         renderer: &PreviewRenderer,
         load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
     ) -> Result<(GpuMesh, TextureErrors)> {
-        let used = self.parts.iter().map(|part| part.material).collect();
-        let (images, errors) = load_lot_images(&self.materials, &used, load_texture);
-        let slots: BTreeMap<_, _> = images
+        let mut known = SurfaceImages::default();
+        self.upload_keeping(device, queue, renderer, &mut known, load_texture)
+    }
+
+    /// [`Self::upload`] with the textures that an earlier mesh of the lot
+    /// brought to the GPU. Adds the new ones to them.
+    pub(super) fn upload_keeping(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &PreviewRenderer,
+        known: &mut SurfaceImages,
+        load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+    ) -> Result<(GpuMesh, TextureErrors)> {
+        let used: BTreeSet<_> = self.parts.iter().map(|part| part.material).collect();
+        let keys: BTreeMap<_, _> = (self.materials.iter())
+            .filter(|material| used.contains(&material.id))
+            .map(|material| (material.id, material.texture.map(|key| key.0)))
+            .collect();
+        let held: BTreeMap<u32, GpuImage> = (keys.iter())
+            .filter_map(|(&id, &key)| Some((id, known.images.get(&key?)?.clone())))
+            .collect();
+        let missing = used
+            .iter()
+            .copied()
+            .filter(|id| !held.contains_key(id))
+            .collect();
+        let (images, errors) = load_lot_images(&self.materials, &missing, load_texture);
+        let slots: BTreeMap<_, _> = keys
             .keys()
             .enumerate()
             .map(|(index, &id)| (id, index))
@@ -185,14 +263,21 @@ impl Structures {
             .collect();
         // The distance-model atlas stores its colors without sRGB encoding like the
         // other baked lot atlases.
-        let images: Vec<_> = images
+        let images: Vec<_> = keys
             .iter()
-            .map(|(id, image)| {
-                if self.baked.contains(id) {
-                    renderer.upload_baked_lot_image(device, queue, image)
-                } else {
-                    renderer.upload_image(device, queue, image)
+            .map(|(id, key)| {
+                if let Some(image) = held.get(id) {
+                    return image.clone();
                 }
+                let image = &images[id];
+                if self.baked.contains(id) {
+                    return renderer.upload_baked_lot_image(device, queue, image);
+                }
+                let image = renderer.upload_image(device, queue, image);
+                if let Some(key) = key.filter(|_| !errors.contains_key(id)) {
+                    known.keep(key, &image);
+                }
+                image
             })
             .collect();
         let materials = renderer.bind_images(&images);

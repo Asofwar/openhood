@@ -293,10 +293,7 @@ impl LotLightingJob {
     /// poll and solve rooms one level at a time until the frame's `budget`
     /// runs out.
     pub fn frame(&mut self, budget: Duration) {
-        for (level, room, result) in std::mem::take(&mut self.messages) {
-            self.levels[level].rooms[room].applied = Some(result);
-            self.levels[level].generation += 1;
-        }
+        self.deliver();
         let start = Instant::now();
         for l in 0..self.levels.len() {
             for r in 0..self.levels[l].rooms.len() {
@@ -336,6 +333,26 @@ impl LotLightingJob {
         }
     }
 
+    fn deliver(&mut self) {
+        for (level, room, result) in std::mem::take(&mut self.messages) {
+            self.levels[level].rooms[room].applied = Some(result);
+            self.levels[level].generation += 1;
+        }
+    }
+
+    /// Solves the rooms without light at the lowest detail, which takes a tenth
+    /// of the time of [`Self::settle`]. The refinement is left to that.
+    pub fn light_every_room(&mut self) {
+        let dark = |job: &Self| {
+            let mut rooms = job.levels.iter().flat_map(|level| &level.rooms);
+            rooms.any(|room| room.applied.is_none())
+        };
+        while dark(self) {
+            self.frame(Duration::MAX);
+            self.deliver();
+        }
+    }
+
     /// Solves everything that is left. Takes long: not for the thread that
     /// draws the frames, which gives a clone away and takes it back with
     /// [`Self::adopt`].
@@ -366,6 +383,34 @@ impl LotLightingJob {
         }
         self.effects = now.effects;
         self.set_shown_level(now.shown);
+    }
+
+    /// Lights the rooms of a rebuilt lot as the frames asked of the old one,
+    /// and keeps the light of the storeys that the edit left alone.
+    pub fn follow(&mut self, mut old: Self) {
+        old.deliver();
+        if let Some((direction, color, sky)) = old.daylight {
+            self.set_window_daylight(direction, color, sky);
+        }
+        self.set_dark_lot(old.dark_lot);
+        self.foggy = old.foggy;
+        self.effects = old.effects;
+        self.set_shown_level(old.shown);
+        for (at, old) in old.levels.into_iter().enumerate() {
+            let Some(level) = self.levels.get_mut(at) else {
+                break;
+            };
+            let sunny = |level: &LevelJob| -> Vec<_> {
+                level
+                    .rooms
+                    .iter()
+                    .map(|room| (room.id, room.sunny))
+                    .collect()
+            };
+            if level.input == old.input && sunny(level) == sunny(&old) {
+                *level = old;
+            }
+        }
     }
 
     /// Lightmap texture `k` (0 walls, 1 floors, 2 ceilings, 3 near lights)
@@ -1032,6 +1077,46 @@ mod tests {
             copy.texture(0, 2, 0).0.as_ptr(),
             job.texture(0, 2, 0).0.as_ptr()
         );
+    }
+
+    #[test]
+    fn an_edit_keeps_the_light_of_the_other_storeys_and_no_room_goes_dark() {
+        let mut old = window_job();
+        old.set_dark_lot(true);
+        old.settle();
+        // The edit moves the room of the upper storey.
+        let mut lower = window_job();
+        lower.levels.truncate(1);
+        let lower = lower.levels.remove(0).input;
+        let edited = || {
+            let levels = vec![lower.clone(), level(1, [6, 6, 5, 5])];
+            LotLightingJob::new(levels, &BTreeSet::new(), 1, true, GLOBAL_DETAIL)
+        };
+        let mut job = edited();
+        job.follow(old.clone());
+        assert_eq!(job.applied_detail(0, 3), Some(2));
+        assert_eq!(
+            job.texture(0, 2, 0).0.as_ptr(),
+            old.texture(0, 2, 0).0.as_ptr()
+        );
+        assert_eq!(job.applied_detail(1, 6), None);
+        job.light_every_room();
+        assert_eq!(job.applied_detail(1, 5), Some(0));
+        assert_eq!(job.applied_detail(1, 6), Some(0));
+        assert_eq!(job.applied_detail(0, 3), Some(2));
+        // The rest of the work leads to the light of a new opening.
+        job.settle();
+        let mut opened = edited();
+        opened.set_dark_lot(true);
+        opened.set_shown_level(0);
+        opened.settle();
+        for detail in 0..3 {
+            for map in 0..4 {
+                let map = |job: &LotLightingJob| job.texture(1, detail, map).0.to_vec();
+                assert!(map(&job) == map(&opened));
+            }
+        }
+        assert_eq!(job.room_ambient(1, 6), opened.room_ambient(1, 6));
     }
 
     #[test]
