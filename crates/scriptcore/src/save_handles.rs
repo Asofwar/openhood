@@ -1689,9 +1689,9 @@ impl PuddleLot {
     /// Every edge of the two wall maps TS3W searches for the wall at a
     /// sight hit, whatever its catalog product: the wall graph the physics
     /// reads and the sixth graph (group `0x2E7B01`, walls of decks and
-    /// foundations), each end with its level. A lot saved without either
-    /// graph fails: TS3W builds the sixth one empty for lots older than
-    /// version 11, which OpenHood does not tell apart.
+    /// foundations), each end with its level. TS3W builds the sixth one
+    /// empty for lots older than version 11, which never have it, as most
+    /// lots of an installed world. A lot without the first graph fails.
     pub(super) fn wall_graph_edges(&self) -> Result<[Vec<WallGraphEdge>; 2]> {
         let mut maps = [Vec::new(), Vec::new()];
         let groups = [WALL_QUERY_GRAPH_GROUP, PLATFORM_WALL_GRAPH_GROUP];
@@ -1701,6 +1701,10 @@ impl PuddleLot {
                 group,
                 instance: self.lot_id,
             };
+            let entries = self.package.entries();
+            if group == PLATFORM_WALL_GRAPH_GROUP && entries.iter().all(|entry| entry.tgi != key) {
+                continue;
+            }
             let graph = lot::parse_walls(&read_lot_resource(&self.package, key)?)?;
             for edge in &graph.edges {
                 edges.push(edge.vertices.map(|id| {
@@ -3412,6 +3416,37 @@ mod tests {
             deck: Default::default(),
             greenhouse: None,
         }
+    }
+
+    /// A lot older than decks has walls, but no graph for the walls of decks.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_lot_older_than_decks_has_its_other_walls() -> Result<()> {
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let one = 1_f32.to_bits();
+        let mut graph = words(&[1, 0, 4, 4, 0, 0, 0]);
+        graph.extend(words(&[2, 1, 0, 0, 0, 2, one, 0, 0]));
+        graph.extend(words(&[1, 0]));
+        graph.extend(words(&[1, 5, 1, 0, 2, 0]));
+        let lot = |group: u32| -> Result<_> {
+            let key = Tgi {
+                type_id: types::LOT_WALL,
+                group,
+                instance: 7,
+            };
+            let mut writer = oh_dbpf::PackageWriter::new();
+            writer.add(key, &graph, false)?;
+            let package = oh_dbpf::Package::from_bytes(writer.finish()?)?;
+            let grids = [Vec::new(), Vec::new(), Vec::new()];
+            Ok(puddle_lot_fixture(package, 7, [3, 3], 1, grids))
+        };
+        let [walls, decks] = lot(WALL_QUERY_GRAPH_GROUP)?.wall_graph_edges()?;
+        assert_eq!(walls, [[([0., 0.], 0), ([1., 0.], 0)]]);
+        assert!(decks.is_empty());
+        assert!(lot(PLATFORM_WALL_GRAPH_GROUP)?.wall_graph_edges().is_err());
+        Ok(())
     }
 
     #[cfg(native_stubs)]
