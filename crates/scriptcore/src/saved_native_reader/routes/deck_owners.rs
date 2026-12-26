@@ -6,6 +6,11 @@
 //! the first tile of the room. A room with another first tile gets a new
 //! owner, and an owner without a room is destroyed. This happens after undo
 //! and redo as well, so no command keeps an owner.
+//!
+//! A lot of the library has lists without rows. When the original places such
+//! a lot, it destroys the helpers of platforms and pools that came with it and
+//! makes an owner for every room. The helpers of built fountains stay and get
+//! no row.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,6 +90,14 @@ impl List {
         match self {
             Self::Platforms => "PlatformManager",
             Self::Pools => "PoolManager",
+        }
+    }
+
+    /// The helper that a placed lot does not keep.
+    fn replaced(self) -> Kind {
+        match self {
+            Self::Platforms => Kind::Platform,
+            Self::Pools => Kind::Pool,
         }
     }
 
@@ -218,11 +231,39 @@ fn listed(package: &Package, lot: u64, list: List) -> Result<Vec<(First, u64)>> 
         List::Pools => drop(managers::pool_rooms(&raw)?),
     }
     let mut rows = Vec::new();
-    for row in raw[8..].chunks_exact(LIST_ROW) {
+    for row in raw.get(8..).unwrap_or_default().chunks_exact(LIST_ROW) {
         let first = [row[2], row[3], row[4], row[5]].map(|byte| byte as i8);
         rows.push((first, u64::from_le_bytes(row[6..].try_into()?)));
     }
     Ok(rows)
+}
+
+/// Both lists of a lot that comes from the library: a version and no rows.
+/// The original writes them so, and of any other list it reads the version
+/// alone.
+pub(crate) fn lists_without_owners(lot: u64) -> [(Tgi, Vec<u8>); 2] {
+    List::ALL.map(|list| {
+        let version = list.version().to_le_bytes();
+        (key(list.type_id(), lot), version.to_vec())
+    })
+}
+
+/// The helpers of these kinds on a lot, with the lot-local place of each.
+fn helpers(reader: &Reader, lot: u64, kinds: &[Kind]) -> Vec<(u64, Kind, [f32; 2], i32)> {
+    let Some(plot) = plot(reader, lot) else {
+        return Vec::new();
+    };
+    let on_lot = |guid| super::super::manager_of_object(reader, guid) == Some(lot);
+    let helpers = reader.world.iter().filter(|object| on_lot(object.guid));
+    let mut found: Vec<_> = helpers
+        .filter_map(|object| {
+            let kind = Kind::of_helper(object.catalog).filter(|kind| kinds.contains(kind))?;
+            let [x, _, z] = plot.world_to_local(object.world_position()?);
+            Some((object.guid, kind, [x, z], object.location?.level))
+        })
+        .collect();
+    found.sort_unstable_by_key(|helper| helper.0);
+    found
 }
 
 fn encode(list: List, rows: &[(i16, First, u64)]) -> Result<Vec<u8>> {
@@ -265,7 +306,10 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
     let before = resource(&package, owners)?;
     let mut old = listed(&package, lot, list)?;
     let decks = decks(&package, lot, list)?;
-    if old.is_empty() && decks.is_empty() {
+    let placed = before.as_deref().is_some_and(managers::version_only);
+    if placed {
+        take_replaced(lot, list)?;
+    } else if old.is_empty() && decks.is_empty() {
         return Ok(());
     }
 
@@ -284,6 +328,8 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
                 (owner, movable(owner))
             }
             // A refused creation is counted where it failed.
+            // TODO: an edit could make the owner of a new fountain as well.
+            None if deck.kind == Kind::Fountain && !placed => continue,
             None => match create(&package, lot, &deck) {
                 Ok(Some(owner)) => (owner, true),
                 Ok(None) => continue,
@@ -361,6 +407,36 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
     }
     let failed: Vec<_> = failed.iter().map(|error| format!("{error:#}")).collect();
     ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn is_fountain(owner: u64) -> bool {
+    let readers = READERS.lock().unwrap();
+    let world = &readers.active.as_ref().unwrap().world;
+    let object = world
+        .handle_for_guid(owner)
+        .and_then(|handle| world.get(handle));
+    object.is_some_and(|object| Kind::of_helper(object.catalog) == Some(Kind::Fountain))
+}
+
+/// Destroys the platform or pool helpers that came with a lot of the library.
+fn take_replaced(lot: u64, list: List) -> Result<()> {
+    let gone = {
+        let mut readers = READERS.lock().map_err(|_| anyhow!("no reader"))?;
+        let reader = readers.active.as_mut().context("no reader")?;
+        let gone = helpers(reader, lot, &[list.replaced()]);
+        for &(owner, ..) in &gone {
+            let routing = reader.routing.as_mut().context("no routing")?;
+            if routing.remove_portals(lot, owner) {
+                reader.portal_edits.remove(lot, owner);
+            }
+        }
+        gone
+    };
+    for (owner, ..) in gone {
+        object_factory::destroy(owner);
+    }
     Ok(())
 }
 
@@ -460,7 +536,7 @@ fn create(package: &Package, lot: u64, deck: &Deck) -> Result<Option<u64>> {
 
     let product = match deck.kind {
         Kind::Pool => lists::pool_owner(),
-        Kind::Fountain => return Ok(None),
+        Kind::Fountain => lists::fountain_owner(),
         _ => lists::platform_owner(),
     };
     let product = product.context("no helper for the owner in the catalog")?;
@@ -888,13 +964,47 @@ pub(super) fn lots(reader: &Reader) -> Result<Vec<u64>> {
     Ok(found)
 }
 
+/// Lists the owners of a lot that an earlier OpenHood placed from the library
+/// and saved without rows. No script can make new owners while the world loads,
+/// so the helpers that came with the lot keep their rooms: each stands on a
+/// tile of its own, which was the first one before the lot was turned.
+fn adopt(package: &std::sync::Arc<Package>, reader: &Reader, lot: u64, list: List) -> Result<()> {
+    let kinds = [list.replaced(), Kind::Fountain];
+    let mut helpers = helpers(reader, lot, &kinds);
+    let mut rows = Vec::new();
+    for deck in decks(package, lot, list)? {
+        let of_deck = |&(_, kind, at, level): &(u64, Kind, [f32; 2], i32)| {
+            let [x, z] = at.map(|n| n.floor() as i32);
+            (kind, level) == (deck.kind, deck.level)
+                && (0..4).any(|sector| deck.area.contains(&(x, z, sector)))
+        };
+        // Without a row for each room the next edit makes all owners anew.
+        let at = helpers.iter().position(of_deck).with_context(|| {
+            format!("no owner of the room at {:?} came with the lot", deck.first)
+        })?;
+        rows.push((deck.room, deck.first, helpers.swap_remove(at).0));
+    }
+    let owners = key(list.type_id(), lot);
+    let next = package.with_overlay([(owners, Some(encode(list, &rows)?))])?;
+    install_lot(package, next, &BTreeSet::from([owners]), || Some(()))
+        .context("concurrent lot edit")
+}
+
 /// Lays the passages and areas of the platforms and pools of a lot in a save
 /// that OpenHood wrote, which keeps the tables of an earlier moment. Returns
 /// whether something was not there yet.
 pub(in crate::saved_native_reader) fn restore(reader: &mut Reader, lot: u64) -> Result<bool> {
-    let package = active_package()?.context("no mounted world")?;
     let mut changed = false;
     for list in List::ALL {
+        let mut package = active_package()?.context("no mounted world")?;
+        let saved = resource(&package, key(list.type_id(), lot))?;
+        if saved.as_deref().is_some_and(managers::version_only) {
+            if let Err(error) = adopt(&package, reader, lot, list) {
+                let name = list.manager();
+                eprintln!("{name} cannot list the owners of lot {lot:016X}: {error:#}");
+            }
+            package = active_package()?.context("no mounted world")?;
+        }
         let mut rows = listed(&package, lot, list)?;
         if rows.is_empty() {
             continue;

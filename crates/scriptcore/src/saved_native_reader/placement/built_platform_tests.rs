@@ -211,6 +211,107 @@ fn the_deck_owners_of_an_original_save_need_no_change() {
     });
 }
 
+/// Leaves the lists of a lot with a version and no rows, as in the library.
+fn place_anew(lot: u64) {
+    let package = active_package().unwrap().unwrap();
+    let lists = deck_owners::lists_without_owners(lot).map(|(key, bytes)| (key, Some(bytes)));
+    let changed = lists.iter().map(|list| list.0).collect();
+    let next = package.with_overlay(lists).unwrap();
+    crate::save_resource_scope::install_lot(&package, next, &changed, || Some(())).unwrap();
+}
+
+/// The first tile and room of each row of both lists, and the owners.
+fn rows(lot: u64) -> (Vec<Vec<u8>>, BTreeSet<u64>) {
+    let lists = [managers::PLATFORMS_TYPE, managers::POOLS_TYPE].map(|list| listed(lot, list));
+    let rows = lists
+        .iter()
+        .flatten()
+        .flat_map(|raw| raw[8..].chunks_exact(14));
+    let owner = |row: &[u8]| u64::from_le_bytes(row[6..].try_into().unwrap());
+    rows.map(|row| (row[..6].to_vec(), owner(row))).unzip()
+}
+
+/// The lots of the save whose platforms, pools and fountains all have owners.
+fn owned_lots() -> Vec<u64> {
+    let mut lots = lots();
+    lots.retain(|&lot| {
+        let [rows, lost] = deck_owners::unmatched(lot).unwrap();
+        rows > 0 && lost == 0
+    });
+    assert!(!lots.is_empty());
+    lots
+}
+
+/// The owners that came with the lot belong to the world it came from.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_lot_placed_from_the_library_gets_new_owners() {
+    let _proxies = test_proxies::bind(made, removed);
+    options::with_p01(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            readers.active.as_mut().unwrap().pending_adds_started = true;
+        }
+        let mut fountains = 0;
+        for lot in owned_lots() {
+            let of_fountains = |owners: &BTreeSet<u64>| {
+                let kept = |owner: &&u64| deck_owners::is_fountain(**owner);
+                owners.iter().filter(kept).copied().collect::<Vec<_>>()
+            };
+            let laid = |owners: &BTreeSet<u64>| -> usize {
+                owners.iter().map(|&owner| passages(lot, owner)).sum()
+            };
+            let (places, old) = rows(lot);
+            let before = laid(&old);
+            let old_fountains = of_fountains(&old);
+            place_anew(lot);
+            settle(lot, true);
+            let (found, new) = rows(lot);
+            assert_eq!(found, places, "{lot:016X}");
+            assert!(old.is_disjoint(&new), "{lot:016X}");
+            for owner in &old {
+                assert_eq!(
+                    exists(*owner),
+                    old_fountains.contains(owner),
+                    "{owner:016X}"
+                );
+            }
+            assert_eq!(laid(&new), before, "{lot:016X}");
+            assert_eq!(of_fountains(&new).len(), old_fountains.len());
+            fountains += old_fountains.len();
+            // The next edit is an ordinary one.
+            settle(lot, true);
+            assert_eq!(rows(lot).1, new, "{lot:016X}");
+        }
+        assert!(fountains > 0);
+        assert_eq!(refusals(), []);
+    });
+}
+
+/// A game that OpenHood saved before it made these owners: no script can make
+/// one while the world loads.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_saved_library_lot_lists_the_owners_that_came_with_it() {
+    options::with_p01(|_| {
+        for lot in owned_lots() {
+            let before = rows(lot);
+            place_anew(lot);
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                deck_owners::restore(reader, lot).unwrap();
+            }
+            // Of two helpers in one place either will do.
+            let (places, owners) = rows(lot);
+            assert_eq!(places, before.0, "{lot:016X}");
+            assert_eq!(owners.len(), places.len(), "{lot:016X}");
+            assert_eq!(deck_owners::unmatched(lot).unwrap()[1], 0, "{lot:016X}");
+        }
+        assert_eq!(refusals(), []);
+    });
+}
+
 /// An edit elsewhere on a lot leaves its saved owners alone.
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]

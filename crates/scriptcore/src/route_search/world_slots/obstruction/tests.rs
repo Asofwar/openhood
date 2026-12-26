@@ -121,6 +121,27 @@ fn slot_package(sectors: u8, pool_owner: Option<u64>) -> oh_dbpf::Package {
     oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
 }
 
+/// A lot of the library has lists of a version and no rows.
+#[test]
+fn a_direct_slot_is_answered_on_a_lot_without_a_list_of_owners() {
+    let list = |type_id, version: u32| {
+        let key = Tgi {
+            type_id,
+            group: 0,
+            instance: 0x77,
+        };
+        (key, Some(version.to_le_bytes().to_vec()))
+    };
+    let lists = [
+        list(managers::PLATFORMS_TYPE, 1),
+        list(managers::POOLS_TYPE, 7),
+    ];
+    let package = slot_package(15, None).with_overlay(lists).unwrap();
+    with_lot(&package, &[], |world| {
+        assert_eq!(world.direct_slot(41, 1, false, 101, 0x2108, false), Ok(0));
+    });
+}
+
 #[test]
 fn direct_slot_requires_an_enabled_matching_row_even_for_zero() {
     with_lot(&slot_package(15, None), &[], |world| {

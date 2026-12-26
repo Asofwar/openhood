@@ -74,6 +74,8 @@ fn layers(
         )?;
         edits.insert(target, Some(out));
     }
+    let owners = native::lists_without_owners(lot);
+    edits.extend(owners.map(|(list, bytes)| (list, Some(bytes))));
     Some((fit, edits))
 }
 
@@ -188,9 +190,36 @@ pub(crate) unsafe fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route_search::world_lot::LotView;
+    use crate::route_search::world_lot::{tests::lot_package, LotView};
     use anyhow::{ensure, Context, Result};
     use std::path::PathBuf;
+
+    /// The rows name objects of the world that the lot came from.
+    #[test]
+    fn the_lists_of_owners_come_without_their_rows() -> Result<()> {
+        use oh_formats::lot::managers::{PLATFORMS_TYPE, POOLS_TYPE};
+        let lists = [(PLATFORMS_TYPE, 1_u32), (POOLS_TYPE, 7)];
+        let rows = lists.map(|(list, version)| {
+            let mut bytes = [version, 1].map(u32::to_le_bytes).concat();
+            bytes.extend([1; 14]);
+            (key(list, 0x77), Some(bytes))
+        });
+        let package = lot_package(0., [0, 0]).with_overlay(rows)?;
+        let saved: Entries = package
+            .entries()
+            .iter()
+            .map(|entry| Ok((entry.tgi, package.read(entry)?.into_owned().into())))
+            .collect::<Result<_>>()?;
+        // The fixture ends before the fields that only the header needs.
+        let header = &[&saved[&key(HEADER, 0x77)][..], &[0; 16]].concat();
+        let placed = layers(&package, &saved, 0x77, 0x77, [header, header], [0, 0]);
+        let (_, edits) = placed.context("no fit")?;
+        for (list, version) in lists {
+            let bytes = edits[&key(list, 0x77)].as_deref();
+            assert_eq!(bytes, Some(&version.to_le_bytes()[..]));
+        }
+        Ok(())
+    }
 
     #[test]
     fn stairs_that_cannot_be_rewritten_stay_as_the_library_holds_them() {
