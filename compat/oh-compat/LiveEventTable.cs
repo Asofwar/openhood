@@ -223,6 +223,12 @@ namespace OpenHood.Compat
         private static readonly LiveMember AgeUp = LiveMember.Value("Core.Cheats+TriggerAgeTransition", "Singleton");
         private static readonly LiveMember Age = LiveMember.Value(Description, "Age");
         private static readonly LiveMember Occupation = LiveMember.Value(Sim, "OccupationOrSchool");
+        private static readonly LiveMember Workplace = LiveMember.Method(Career, "FindClosestCareerLocation",
+            Description, "Careers.OccupationNames");
+        private static readonly LiveMember NewJob = LiveMember.Constructor("Careers.AcquireOccupationParameters",
+            "Careers.CareerLocation", "Boolean", "Boolean");
+        private static readonly LiveMember TakeJob = LiveMember.Method(Sim, "AcquireOccupation",
+            "Careers.AcquireOccupationParameters");
         private static readonly LiveMember EventsOf = LiveMember.Value(Career, "CareerEventManager");
         private static readonly LiveMember CareerEvent = LiveMember.Method(CareerEvents, "GetRandomCareerEvent");
         private static readonly LiveMember CareerOffer = LiveMember.Method(CareerEvents, "GetRandomOpportunityEvent");
@@ -360,6 +366,7 @@ namespace OpenHood.Compat
             new LiveEventEntry("pregnancy", 9, "a man and a woman of the town, not in a university town", Pregnancy),
             new LiveEventEntry("birth", 9, "a pregnant Sim in the household", Birth),
             new LiveEventEntry("birthday", 9, "a Sim that ages, in the home town", Birthday),
+            new LiveEventEntry("job", 9, "a workplace in town and a Sim old enough for the work", Job),
             new LiveEventEntry("career-event", 9, "a career or school with an event for today", run =>
                 AtWork(run, CareerEvent, "career event")),
             new LiveEventEntry("career-opportunity", 9, "a career or school with an offer", run =>
@@ -1036,6 +1043,18 @@ namespace OpenHood.Compat
             run.Follow(() => new[] { sim }, () => LiveEventSteps.IsDestroyed(run, sim) ? run.End("the Sim is gone")
                 : game.Get(Age, who).Equals(age) ? "is still " + age
                 : run.End("was " + age + ", is " + game.Get(Age, who)));
+        }
+
+        private static void Job(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run);
+            object work = LiveEventSteps.Choose(run, "Careers.OccupationNames", "Business");
+            object place = game.Call(Workplace, null, game.Description(sim), work);
+            LiveEventSteps.Require(run, place != null, "the town has no workplace for " + work);
+            LiveEventSteps.Require(run, (bool)game.Call(TakeJob, sim, game.Call(NewJob, null, place, false, false)),
+                "the game gives no such work");
+            run.Follow(() => new[] { sim }, () => run.End("works in " + work));
         }
 
         private static void AtWork(LiveEvent run, LiveMember choose, string what)

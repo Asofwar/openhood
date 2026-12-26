@@ -513,6 +513,16 @@ public static class LiveEventsTests
         Simulator.RunTasks();
         Require(school.Ran == 1 && Logged("EVENT_END 2 career-event@2 after 0 game minutes: Career ran EventDaily; "
             + "participants Cid Lane 0x0000000000000002"), "take the one with work");
+        events = Request("job:medical,job@2,job:criminal@3");
+        for (int minute = 1; minute < 4; minute++)
+        {
+            Observe(events, minute);
+            Simulator.RunTasks();
+        }
+        Require(ada.Job == OccupationNames.Business
+            && Logged("EVENT_REFUSED 1 job:medical the town has no workplace for Medical; needs ")
+            && Logged("EVENT_END 2 job@2 after 0 game minutes: works in Business; participants Ada Lane ")
+            && Logged("EVENT_REFUSED 3 job:criminal@3 the game gives no such work; needs "), "take a job");
     }
 
     // The game's clock stands in the editor: each frame shows the same minute.
@@ -797,7 +807,7 @@ public static class LiveEventsTests
             "Situations.TrickOrTreatSituation", "Situations.UFOInvasionSituation", "Situations.WelcomeWagonSituation",
             "ProductVersion/EP1 EP2 EP3 EP4 EP5 EP6 EP7 EP8 EP9 EP10 EP11", "Weather/Rain", "Season/Summer",
             "GameObjectHitType/Terrain", "Utilities.TimeUnit/Hours Minutes", "OutfitCategories/Everyday",
-            "Situations.Party+PartyType/NpcParty", "Interactions.InteractionPriorityLevel/UserDirected High",
+            "Situations.Party+PartyType/NpcParty", "Careers.OccupationNames/Business", "Interactions.InteractionPriorityLevel/UserDirected High",
             "PetSystems.PetPoolType/StrayCat StrayDog WildHorse Unicorn", "ActorSystems.Origin/None",
             "ActorSystems.BuffNames/Germy", "Services.ServiceType/Burglar Repoman FakeMetaAutonomy Magician", "Opportunities.OpportunityNames",
             "CAS.SimDescription+DeathType/None MummyCurse Meteor Thirst HauntingCurse Transmuted JellyBeanDeath Freeze Robot "
@@ -1399,9 +1409,27 @@ namespace Sims3.Gameplay.Utilities
 
 namespace Sims3.Gameplay.Careers
 {
+    public enum OccupationNames : ulong { Medical, Business, Criminal }
+
+    public sealed class CareerLocation
+    {
+        public OccupationNames Work;
+    }
+
+    public struct AcquireOccupationParameters
+    {
+        public readonly CareerLocation Location;
+        public AcquireOccupationParameters(CareerLocation location, bool ui, bool lessons) { Location = location; }
+    }
+
     public sealed class Career
     {
         public int Ran;
+        public static CareerLocation FindClosestCareerLocation(SimDescription sim, OccupationNames work)
+        {
+            return work == OccupationNames.Medical ? null : new CareerLocation { Work = work };
+        }
+
         public readonly CareerEventManager CareerEventManager = new CareerEventManager();
 
         public sealed class EventDaily
@@ -1509,6 +1537,16 @@ namespace Sims3.Gameplay.Actors
         public SimDescription SimDescription { get; private set; }
         public Household Household { get; set; }
         public Careers.Career OccupationOrSchool { get; set; }
+        public Careers.OccupationNames Job;
+
+        public bool AcquireOccupation(Careers.AcquireOccupationParameters job)
+        {
+            if (job.Location.Work == Careers.OccupationNames.Criminal)
+                return false;
+            Job = job.Location.Work;
+            return true;
+        }
+
         public readonly ActorSystems.BuffManager BuffManager = new ActorSystems.BuffManager();
         public Lot LotHome { get; set; }
         public OutfitCategories CurrentOutfitCategory { get; set; }
