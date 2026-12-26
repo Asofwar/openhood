@@ -44,6 +44,16 @@ fn slot_table(places: [[f32; 3]; 3]) -> Vec<u8> {
 /// Asks for heights in a world that is flat at one metre. Its only bridge has
 /// a saved spline along z = 4 from x = 2 to 14.
 fn heights<const N: usize>(slots: bool, sea: f32, points: [([f32; 2], bool); N]) -> [f32; N] {
+    heights_with_bridge_at(4., slots, sea, points)
+}
+
+/// [`heights`] with the bridge object at `z`, four metres beside its deck.
+fn heights_with_bridge_at<const N: usize>(
+    z: f32,
+    slots: bool,
+    sea: f32,
+    points: [([f32; 2], bool); N],
+) -> [f32; N] {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -54,7 +64,7 @@ fn heights<const N: usize>(slots: bool, sea: f32, points: [([f32; 2], bool); N])
     let package = Package::from_bytes(writer.finish().unwrap()).unwrap();
     let _resources = mount_saved_world(package.into(), None, None).unwrap();
 
-    let mut bridge = object(BRIDGE, [2., 1., 4.], None);
+    let mut bridge = object(BRIDGE, [2., 1., z], None);
     bridge.slot_resource = slots.then_some(SLOTS);
     let mut routing = routing_fixture(0, false);
     routing.heightmap = flat_ground().1;
@@ -105,6 +115,13 @@ fn a_bridge_lifts_the_terrain_height_to_its_deck() {
         ([8., 1.], true),
     ];
     assert_eq!(heights(true, 0., points), [5., 3., 1., 1.]);
+}
+
+#[test]
+fn a_bridge_gives_no_height_outside_the_world() {
+    // The deck lies two metres from the border and is six wide on each side.
+    let points = [([8., 0.5], true), ([8., -1.], true)];
+    assert_eq!(heights_with_bridge_at(-2., true, 0., points), [5., -100.]);
 }
 
 #[test]
