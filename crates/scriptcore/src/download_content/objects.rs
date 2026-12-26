@@ -8,6 +8,7 @@ mod write;
 
 use super::{sim_storage, source, streams::Transfer};
 use crate::{
+    design::{reset_object_texture_once, Drawn},
     object_factory, resources, save_resource_scope as scope,
     saved_native_reader::inventory as native,
 };
@@ -130,6 +131,21 @@ fn embed(extra: &mut native::Extras, resource: impl Fn(&Tgi) -> Option<Vec<u8>>)
     }
 }
 
+/// The preset of every object with a design of its own.
+fn presets<'a>(
+    tree: &'a Read,
+    transfer: &'a Transfer,
+    local: &'a [Tgi],
+) -> impl Iterator<Item = Vec<u8>> + 'a {
+    (0..transfer.ids.len()).filter_map(|index| {
+        let row = tree.child(u32::try_from(index).ok()?)?;
+        let (item, _) = read::object(&row, transfer, local)?;
+        let key = item.extra.design?;
+        let mut inline = item.extra.inline;
+        inline.remove(&key).or_else(|| sim_storage::resource(&key))
+    })
+}
+
 pub(super) fn restore(
     owner: &Arc<Package>,
     data: &[u8],
@@ -157,6 +173,7 @@ pub(super) fn restore_at(
     }
     let mut created = Vec::new();
     let mut links = Vec::new();
+    let mut drawn = Drawn::ahead(presets(&tree, transfer, local));
     for (index, &guid) in transfer.ids.iter().enumerate() {
         let Some(row) = tree.child(index as u32) else {
             continue;
@@ -194,7 +211,7 @@ pub(super) fn restore_at(
             continue;
         }
         if !replaced {
-            crate::design::reset_object_texture(guid);
+            reset_object_texture_once(guid, &mut drawn);
         }
         created.push(guid);
         if let Some(pose) = pose.filter(|p| p.parent.is_some()) {
