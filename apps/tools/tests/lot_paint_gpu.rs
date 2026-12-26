@@ -794,6 +794,17 @@ fn live_world_paint_selects_authored_mips_and_blends_the_matching_chunk() -> any
             .all(|(actual, value)| actual.abs_diff(value) <= 2),
         "expected two local groups over blue {expected:?}, got {painted:?}"
     );
+    // Other local layers go over the same world, and so does none.
+    let paint = mesh.terrain_paint().expect("the mesh has paint");
+    for (layers, expected) in [(&layers[4..5], [0, 137, 224, 255]), (&[], far)] {
+        let paint = preview.repaint_terrain((&device, &queue), &paint, layers, [1; 2])?;
+        mesh.replace_terrain_paint(paint);
+        let repainted = render_center(&mesh, 2.0, 80.0)?;
+        assert!(
+            (repainted.into_iter().zip(expected)).all(|(a, b)| a.abs_diff(b) <= 2),
+            "expected {expected:?} after a new stroke, got {repainted:?}"
+        );
+    }
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("world paint GPU validation: {error}");
     }

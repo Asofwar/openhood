@@ -139,6 +139,13 @@ impl Bindings {
         }
     }
 
+    /// The owners and stair designs of the rebuilt lot. The live materials stay.
+    pub(super) fn replace_owners(&mut self, new: Self) {
+        self.owners = new.owners;
+        self.stairs = new.stairs;
+        self.images.extend(new.images);
+    }
+
     pub(super) fn bind(&mut self, owners: impl Iterator<Item = u64>) {
         self.owners.clear();
         self.suppressed.clear();

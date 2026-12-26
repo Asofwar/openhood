@@ -497,7 +497,7 @@ fn verify_managed_load(reader: &SavedNativeReader, status: i32) -> Result<()> {
     );
     let unsupported = reader.unsupported_calls()?;
     ensure!(
-        unsupported.is_empty(),
+        unsupported.is_empty() || save_stream_bridge::scouting(),
         "managed save load requested unsupported native operations ({})",
         unsupported
             .iter()

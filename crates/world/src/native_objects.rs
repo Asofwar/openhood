@@ -442,8 +442,6 @@ pub struct NativeObjects {
     record_frames: HashMap<u32, Affine>,
     /// Saved placement data by saved index, unchanged by later edits.
     saved: Vec<SavedPlacement>,
-    /// Saved placements that were removed since the load.
-    removed: HashSet<u64>,
     links: slot_links::Links,
     dynamic: BTreeMap<u32, DynamicObject>,
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
@@ -618,7 +616,6 @@ impl NativeObjects {
             saved_children,
             record_frames: HashMap::new(),
             saved,
-            removed: HashSet::new(),
             links,
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
@@ -796,14 +793,7 @@ impl NativeObjects {
         }
         self.by_guid.remove(&guid);
         self.world_poses[index] = None;
-        self.removed.insert(guid);
         true
-    }
-
-    /// Whether a saved placement was removed and no object has its GUID now.
-    /// The files of the lot still list it.
-    pub fn saved_is_gone(&self, guid: u64) -> bool {
-        self.removed.contains(&guid) && !self.by_guid.contains_key(&guid)
     }
 
     /// Borrows the world instance that owns the native entities.

@@ -199,9 +199,66 @@ pub(crate) fn set_elevation(guid: u64, value: f32) {
     }
 }
 
+/// The hand moves an object along its wall by this much (`UpDownIncrement` in
+/// the settings of the game).
+const STEP: f32 = 0.2;
+/// The top of a storey.
+const TOP: f32 = 3.;
+
+/// The next height on the wall of a model between `low` and `high`.
+fn moved(elevation: f32, up: bool, [low, high]: [f32; 2]) -> Option<f32> {
+    let next = if up {
+        elevation + STEP
+    } else {
+        elevation - STEP
+    };
+    let fits = if up {
+        high + next <= TOP
+    } else {
+        low + next >= 0.
+    };
+    fits.then_some(next)
+}
+
+/// Moves the object in the hand up or down its wall. The answer is the change
+/// of its height. An object that the hand lets go gets its height back.
+pub(crate) fn raise(guid: u64, up: bool) -> Result<f32, &'static str> {
+    const GONE: &str = "the object is gone";
+    let mut readers = READERS.lock().map_err(|_| GONE)?;
+    let reader = readers.active.as_mut().ok_or(GONE)?;
+    let (product, location, _) =
+        product(reader, guid, "ObjectMoveUpOrDownOnWall").ok_or("the object has no product")?;
+    if !product.movable(location) {
+        return Err("the object does not move up and down");
+    }
+    let object = reader.world.handle_for_guid(guid);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    let bounds = super::sight::bridge::object_bounds(reader, object.ok_or(GONE)?);
+    let [low, high] = bounds
+        .ok()
+        .flatten()
+        .ok_or("the size of the object is unknown")?;
+    let before = reader.components.get(&guid).map_or(0., |c| c.elevation);
+    let after = moved(before, up, [low[1], high[1]]).ok_or("the wall ends there")?;
+    reader.components.entry(guid).or_default().elevation = after;
+    reader.hand.raised(guid, before);
+    Ok(after - before)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_object_moves_on_its_wall_between_the_floor_and_the_ceiling() {
+        let picture = [1.2, 2.5];
+        let up = moved(0., true, picture).unwrap();
+        assert_eq!(moved(up, true, picture), Some(0.4));
+        assert_eq!(moved(0.4, true, picture), None);
+        assert_eq!(moved(-1.1, false, picture), None);
+        assert_eq!(moved(-0.8, false, picture), Some(-1.));
+    }
+
     #[test]
     fn wall_modes_use_two_independent_product_masks() {
         let mut at = NativeLocation {

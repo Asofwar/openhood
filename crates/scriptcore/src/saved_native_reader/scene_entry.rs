@@ -15,6 +15,8 @@ pub(crate) struct Receivers {
     pub(crate) effect: bool,
     pub(crate) tree: bool,
     pub(crate) allow_hiding: bool,
+    /// The kind the OBJK gives the Model component: see `modes`.
+    pub(crate) model_flags: u32,
 }
 
 /// The Model receiver is already known from the staged appearance.
@@ -56,6 +58,13 @@ pub(super) fn configure_in(
     dynamic.disallow_hiding = !receivers.allow_hiding;
     if let Some(components) = reader.components.get_mut(&object.guid) {
         components.apply_animation_options(receivers.realtime, receivers.sim_pose);
+    }
+    if receivers.model_flags != 0 {
+        let components = reader.components.entry(object.guid).or_default();
+        components
+            .transfer
+            .get_or_insert_with(Default::default)
+            .model_flags = receivers.model_flags;
     }
     Ok(())
 }
@@ -208,6 +217,8 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
     Some((at.level, i32::from(at.room.unwrap_or(-1))))
 }
 
+/// The saved models a view of the lot leaves out: hidden ones and those whose
+/// object is gone.
 pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
     let readers = READERS.lock().ok()?;
     let Some(reader) = &readers.active else {
@@ -218,15 +229,9 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
             .iter()
             .copied()
             .filter(|&guid| {
-                !reader.cas_scene.world(guid)
-                    || reader.hand.hides(guid)
+                reader.world.handle_for_guid(guid).is_none()
                     || reader.tool_history.removed.contains(&guid)
-                    || reader.world.saved_is_gone(guid)
-                    || reader
-                        .world
-                        .model_draw_state(guid)
-                        .is_some_and(|m| m.do_not_draw)
-                    || reader.world.is_transparent(guid)
+                    || !model_visible(reader, guid)
             })
             .collect(),
     )
@@ -483,6 +488,10 @@ mod tests {
     use oh_world::native_objects::{appearance::Appearance, NativeObjects};
 
     fn reserve(effect: bool) -> Result<StagedObject> {
+        reserve_kind(effect, 0)
+    }
+
+    fn reserve_kind(effect: bool, model_flags: u32) -> Result<StagedObject> {
         let key = Tgi {
             type_id: types::VPXY,
             group: 3,
@@ -507,6 +516,7 @@ mod tests {
                 effect,
                 tree: false,
                 allow_hiding: true,
+                model_flags,
             },
         )?;
         Ok(object)
@@ -1280,6 +1290,91 @@ mod tests {
             .unwrap()
             .unimplemented
             .is_empty());
+        Ok(())
+    }
+
+    /// Spawners and jigs carry a model for the people who built the world.
+    #[test]
+    fn a_debug_model_is_drawn_neither_from_the_catalog_nor_from_the_save() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        for (model_flags, shown) in [(0, true), (1 << 30, true), (1 << 31, false)] {
+            let object = reserve_kind(false, model_flags)?;
+            let guid = object.guid;
+            let position = [11., 0., 13.];
+            assert_eq!(
+                reader::add_object_to_managers(guid, 71, position, [1., 0., 0.]),
+                1
+            );
+            let place = reader::SavedPlacedLocation {
+                lot: 29,
+                level: 3,
+                room: Some(7),
+            };
+            (READERS.lock().unwrap().active.as_mut().unwrap())
+                .locations
+                .insert(guid, place);
+            assert!(reader::publish_object(object));
+            pump();
+            let drawn = frame(29).unwrap().iter().any(|n| n.model.guid == guid);
+            assert_eq!(drawn, shown, "{model_flags:#x}");
+            let suppressed = suppressed_models(&[guid]).unwrap();
+            assert_eq!(suppressed.is_empty(), shown, "{model_flags:#x}");
+        }
+        Ok(())
+    }
+
+    /// The lot keeps its saved placements, so it has to hear that scripts have
+    /// destroyed one: the jigs of a finished talk, a plate that was cleared.
+    #[test]
+    fn a_saved_model_leaves_the_view_with_its_object() -> Result<()> {
+        use oh_world::native_objects::NativeObjectState;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guid = (1 << 51) + 9;
+        let mut world = NativeObjects::from_saved([NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        }])?;
+        world.restore_appearance(guid, Appearance::from_saved(Some(0), Some((0, u32::MAX))));
+        let mounted = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        assert!(reader::begin_initialization(mounted.handle()));
+        assert!(suppressed_models(&[guid]).unwrap().is_empty());
+        assert!(reader::destroy_saved(guid)?.is_some());
+        assert_eq!(suppressed_models(&[guid]).unwrap(), [guid]);
         Ok(())
     }
 

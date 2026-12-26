@@ -2,9 +2,10 @@
 //! viewport, never from the last pointer position of a different view.
 
 use super::{
-    brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Tool, EMPTY, MANAGER,
+    brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Settings, Tool, EMPTY,
+    MANAGER,
 };
-use crate::scene_pick::kind;
+use crate::{saved_native_reader::wall_placement, scene_pick::kind};
 use anyhow::{bail, ensure, Context, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,6 +105,7 @@ impl Tool {
         capture.modifiers = modifier_bits(mask);
         capture.last = hit;
         capture.snap = None;
+        capture.slot = capture.slot.filter(|(at, _)| Some(*at) == hit);
         if (capture.active || event == 1) && matches!(self.choice.id, 15 | 18 | 23) {
             if let Some(point) = hit.map(|hit| hit.point) {
                 if capture.path.last() != Some(&point) {
@@ -111,20 +113,24 @@ impl Tool {
                 }
             }
         }
-        let start = capture.origin;
-        let path = if event == 1 {
-            capture.origin = None;
-            std::mem::take(&mut capture.path)
-        } else {
-            Vec::new()
-        };
-        Some(Action {
+        let mut action = self.action(brush);
+        if event == 1 {
+            self.capture.origin = None;
+            action.path = std::mem::take(&mut self.capture.path);
+        }
+        Some(action)
+    }
+
+    /// What the tool does where the pointer is.
+    fn action(&self, brush: Brush) -> Action {
+        let capture = &self.capture;
+        Action {
             choice: self.choice.clone(),
             mode: self.mode,
             modifiers: capture.modifiers,
-            hit,
-            start,
-            path,
+            hit: capture.last,
+            start: capture.origin,
+            path: Vec::new(),
             brush,
             turn: self.turn,
             dimensions: self.dimensions,
@@ -135,8 +141,29 @@ impl Tool {
             elapsed_ms: capture
                 .began
                 .map_or(0., |t| t.elapsed().as_secs_f32() * 1000.),
-        })
+        }
     }
+}
+
+/// Shows the gesture again after a key, a button of the panel or another mode
+/// has changed it under a pointer that stays where it is.
+pub(super) fn refresh() {
+    let action = {
+        let Ok(holder) = MANAGER.lock() else {
+            return;
+        };
+        let Some(manager) = holder.as_ref() else {
+            return;
+        };
+        let Some(tool) = manager.active.as_ref() else {
+            return;
+        };
+        let mut action = tool.action(Brush::default());
+        action.set(&manager.settings);
+        action
+    };
+    // A move of the pointer names no reason either.
+    let _ = action.show();
 }
 
 /// The surface that a press begins on.
@@ -177,6 +204,10 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         3 => None,
         _ => Hit::read(x, y),
     };
+    if event != 2 {
+        // The end of a gesture makes the edit itself or none.
+        tool_edit::preview::clear();
+    }
     let drop = event == 1 && choice.id == 4 && hand::drop_on_mouse_up();
     let action = {
         let Ok(mut holder) = MANAGER.lock() else {
@@ -196,11 +227,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
             .unwrap_or_default();
         let mut action = tool.pointer(event, hit, mask, drop, brush);
         if let Some(a) = &mut action {
-            a.single_sector = manager.settings.single_sector;
-            a.stairs = (
-                manager.settings.stairs_width.unwrap_or(1),
-                manager.settings.auto_railing,
-            );
+            a.set(&manager.settings);
         }
         action
     };
@@ -208,7 +235,11 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         return;
     };
     if let Err(reason) = action.run(event, drop) {
-        // A press that began nowhere has named its own reason.
+        // A press that began nowhere has named its own reason. A move is not
+        // over yet, and the release says what stopped it.
+        if event == 2 {
+            return;
+        }
         if event == 0 || action.start.is_some() || drop {
             super::super::trace_idle(action.choice.id, &reason);
         }
@@ -261,8 +292,9 @@ pub(crate) fn preview_target() -> Option<(u64, u64, oh_world::native_objects::Na
         pose
     } else {
         // The next move of the pointer sets the aim of a new object.
-        let point = aim.filter(|(held, _)| *held == id).map_or(point, |a| a.1);
-        tool_edit::preview_pose(id, point, turn, created == Some(id))?
+        let aim = aim.filter(|(held, _)| *held == id);
+        let (point, turn) = aim.map_or((point, turn), |(_, aim)| (aim.point, turn));
+        tool_edit::preview_pose(id, point, turn, created == Some(id), choice.id == 28)?
     };
     same(&choice, |_| (owner, id, pose))
 }
@@ -279,6 +311,7 @@ fn release(choice: &Arc<Choice>, id: u64) {
         tool.inventory = 0;
         tool.capture.validity = None;
         tool.capture.snap = None;
+        tool.capture.slot = None;
         tool.capture.aim = None;
     });
     if active.is_some() && choice.id == 4 && hand::hand_object() == id {
@@ -333,12 +366,77 @@ pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
     }
 }
 
+/// Moves the held object to the next free slot of the object that it is on.
+pub(super) fn next_slot(choice: &Arc<Choice>) -> Result<()> {
+    let id = held(choice).context("the tool holds nothing")?;
+    let now =
+        same(choice, |tool| (tool.capture.last, tool.capture.snap)).context("another tool")?;
+    let (Some(hit), Some((_, pose))) = now else {
+        bail!("the held object is in no slot");
+    };
+    let slot = pose.parent.context("the held object is in no slot")?;
+    let next = tool_edit::find_slot(id, slot.guid, hit.point, Some(slot.slot_hash));
+    let next = next.context("the object has no other free slot")?;
+    same(choice, |tool| {
+        tool.capture.snap = Some((id, next));
+        tool.capture.slot = Some((hit, next));
+    });
+    events::world(37, id, 0);
+    Ok(())
+}
+
+/// Moves the held object up or down its wall.
+pub(super) fn raise(choice: &Arc<Choice>, up: bool) -> Result<()> {
+    let id = held(choice).context("the tool holds nothing")?;
+    let by = wall_placement::raise(id, up).map_err(anyhow::Error::msg)?;
+    // The object stays at its place on the wall until the pointer moves.
+    same(choice, |tool| {
+        if let Some((_, aim)) = tool.capture.aim.as_mut().filter(|(held, _)| *held == id) {
+            aim.point[1] += by;
+        }
+    });
+    Ok(())
+}
+
 impl Action {
+    fn set(&mut self, settings: &Settings) {
+        self.single_sector = settings.single_sector;
+        self.stairs = (settings.stairs_width.unwrap_or(1), settings.auto_railing);
+    }
+
+    /// Whether the scene shows what the tool would do here. A flight of stairs
+    /// follows the pointer before the press too.
+    fn previews(&self, tool: u32) -> bool {
+        match tool {
+            0 | 2 | 3 | 8 | 25 | 26 | 30 => self.start.is_some(),
+            16 => self.modifiers & 1 == 0,
+            _ => false,
+        }
+    }
+
+    /// Shows the edit of the gesture, or the lot as it is when a release here
+    /// would make none.
+    fn show(&self) -> Result<()> {
+        let gesture = if self.previews(self.choice.id) {
+            self.gesture().map(Some)
+        } else {
+            Ok(None)
+        };
+        match gesture {
+            Ok(Some(gesture)) => tool_edit::preview::show(&gesture),
+            none => {
+                tool_edit::preview::clear();
+                none.map(|_| ())
+            }
+        }
+    }
+
     /// The error names why a press or release did nothing.
     fn run(&self, event: u32, drop: bool) -> Result<()> {
         match (event, self.choice.id) {
             (0, 11) => self.design()?,
             (2, 4 | 19 | 20 | 28) => self.preview(),
+            (2, _) => self.show()?,
             (1, 4 | 19 | 20 | 28) => self.hand(drop)?,
             (1, 29) => {
                 let hit = self
@@ -412,27 +510,44 @@ impl Action {
         let hit = self
             .hit
             .filter(|h| h.kind == kind::OBJECT && h.id != 0 && h.id != id)?;
-        (self.choice.id == 4 && self.modifiers != PASS_SLOTS)
-            .then(|| tool_edit::find_slot(id, hit.id, hit.point))
-            .flatten()
+        if self.choice.id != 4 || self.modifiers == PASS_SLOTS {
+            return None;
+        }
+        let chosen = same(&self.choice, |tool| tool.capture.slot).flatten();
+        chosen
+            .filter(|(at, _)| *at == hit)
+            .map(|(_, pose)| pose)
+            .or_else(|| tool_edit::find_slot(id, hit.id, hit.point, None))
     }
 
     /// Moves a new object to where it goes.
-    fn carry(&self, id: u64) -> Option<[f32; 3]> {
+    fn carry(&self, id: u64) -> Option<tool_edit::Aim> {
         let aim = self.aim(id)?;
+        // The object keeps the turn that a wall gave it.
+        same(&self.choice, |tool| tool.turn = aim.turn);
         if self.created == Some(id) {
-            tool_edit::carry(id, aim, self.turn);
+            tool_edit::carry(id, aim.point, aim.turn);
         }
         Some(aim)
     }
 
     /// Where the held object goes. World editor objects follow the pointer.
-    fn aim(&self, id: u64) -> Option<[f32; 3]> {
-        let point = self.hit?.point;
+    fn aim(&self, id: u64) -> Option<tool_edit::Aim> {
+        let hit = self.hit?;
+        let pointer = tool_edit::Pointer {
+            point: hit.point,
+            wall: hit.kind == kind::WALL,
+            free: self.modifiers & FREE != 0,
+        };
         if self.choice.id == 28 {
-            return Some(point);
+            return Some(tool_edit::Aim {
+                point: hit.point,
+                turn: self.turn,
+                wall: pointer.wall,
+            });
         }
-        Some(tool_edit::aim(id, point, self.modifiers & FREE != 0))
+        let created = self.created == Some(id);
+        Some(tool_edit::aim(id, pointer, self.turn, created))
     }
 
     fn preview(&self) {
@@ -445,19 +560,19 @@ impl Action {
         let aim = self.carry(id);
         let snap = self.snap(id);
         let valid = snap.is_some()
-            || aim.is_some_and(|point| {
+            || aim.is_some_and(|aim| {
                 tool_edit::can_place(
                     id,
-                    point,
+                    aim.point,
                     self.created == Some(id),
-                    self.turn,
+                    aim.turn,
                     self.choice.id == 28,
                 )
             });
-        let wall = self.hit.is_some_and(|h| h.kind == kind::WALL);
+        let wall = aim.is_some_and(|aim| aim.wall);
         let Some(previous) = same(&self.choice, |tool| {
             tool.capture.snap = snap.map(|pose| (id, pose));
-            tool.capture.aim = aim.map(|point| (id, point));
+            tool.capture.aim = aim.map(|aim| (id, aim));
             tool.capture.validity.replace((id, valid, wall))
         }) else {
             return;
@@ -518,7 +633,7 @@ impl Action {
         }
         let created = self.created == Some(id);
         let mut reason = "no surface under the pointer";
-        if let Some(point) = self.carry(id) {
+        if let Some(aim) = self.carry(id) {
             let snap = self.snap(id);
             if same(&self.choice, |_| ()).is_none() {
                 return Ok(());
@@ -527,11 +642,11 @@ impl Action {
                 Some(pose) => tool_edit::place_in_slot(id, pose, created),
                 None => tool_edit::place(
                     id,
-                    point,
+                    aim.point,
                     created,
-                    self.turn,
+                    aim.turn,
                     self.choice.id == 28,
-                    self.hit.is_some_and(|h| h.kind == kind::WALL),
+                    aim.wall,
                 ),
             };
             match placed {
@@ -540,7 +655,7 @@ impl Action {
                     if drop && hand::hand_object() == id {
                         hand::hand_attach(id, false);
                     }
-                    events::cannot_afford(point);
+                    events::cannot_afford(aim.point);
                     bail!("the family cannot pay for the object");
                 }
                 tool_edit::Placing::Done => {
@@ -611,7 +726,9 @@ impl Action {
             modifiers: self.modifiers,
             start: self.start.unwrap_or(hit).point,
             end: hit.point,
+            from: self.start.unwrap_or(hit).kind,
             target: hit.kind,
+            eye: crate::saved_native_reader::camera::position(),
             turn: self.turn,
             dimensions: self.dimensions,
             stairs: self.stairs,
@@ -624,6 +741,14 @@ impl Action {
         let kind = match (self.choice.id, hit.kind) {
             (1, kind::WALL) => 3,
             (2, kind::FLOOR | kind::TERRAIN) => 2,
+            // A wall in front of the floor does not stop a stroke over it.
+            (2, _)
+                if self
+                    .start
+                    .is_some_and(|start| matches!(start.kind, kind::FLOOR | kind::TERRAIN)) =>
+            {
+                2
+            }
             (1, _) => bail!("no wall under the pointer, but {}", hit.name()),
             _ => bail!("no floor under the pointer, but {}", hit.name()),
         };

@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 #[cfg(native_stubs)]
 use super::{
-    manager_at, manager_for_position, NativeLocation, Reader, SavedPlacedLocation, READERS,
+    manager_at, manager_for_position, placement::wall_fit, NativeLocation, Reader,
+    SavedPlacedLocation, READERS,
 };
 
 #[cfg(native_stubs)]
@@ -15,7 +16,7 @@ mod edit;
 #[cfg(native_stubs)]
 pub(crate) use edit::set_object_transform;
 #[cfg(native_stubs)]
-pub(super) use edit::{level_pose, matrix, place_pose, relative_change, set_height};
+pub(super) use edit::{carry, level_pose, matrix, place_pose, relative_change, set_height};
 
 fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
     use crate::route_search::radial::normalize;
@@ -1296,12 +1297,18 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
         return;
     };
     let group = object.group;
-    let Some((location, Some(placed))) = location_at(location, manager, global, position, false)
-    else {
+    let Some((mut location, Some(placed))) = location_at(
+        location,
+        manager,
+        global,
+        wall_fit::foot(reader, guid, position),
+        false,
+    ) else {
         let check = created_place_error(manager, position, location);
         super::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
         return;
     };
+    wall_fit::locate(reader, guid, manager, position, &mut location);
     if reader.world.set_placement(guid, group, location).is_some() {
         reader.locations.insert(guid, placed);
     }
@@ -1331,7 +1338,11 @@ fn place_at(
         location.level = placed.level;
     }
     let global = reader.global_object_group;
-    let (location, placed) = location_at(location, lot, global, position, on_lot)?;
+    let point = wall_fit::foot(reader, guid, position);
+    let (mut location, placed) = location_at(location, lot, global, point, on_lot)?;
+    if lot != global {
+        wall_fit::locate(reader, guid, lot, position, &mut location);
+    }
     // A location that left a lot must explicitly report the outside room. An
     // inventory object with no known lot stays unplaced.
     let placed = placed.or_else(|| {

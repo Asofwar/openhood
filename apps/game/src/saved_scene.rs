@@ -65,6 +65,7 @@ mod hud;
 mod lot_build;
 mod lot_edits;
 mod lot_loader;
+mod lot_rebuild;
 mod lot_thumbnail;
 mod materials;
 mod media;
@@ -1589,6 +1590,8 @@ struct SavedSceneRenderer {
     /// Opens the lots that the window does not show. First, so that a load
     /// ends before the device goes.
     loader: lot_loader::Loader<LotState, OpenLot>,
+    /// Rebuilds the open lots that the player edits.
+    rebuilds: lot_rebuild::Rebuilds,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     window: Option<window::Surface>,
@@ -1706,6 +1709,7 @@ impl SavedSceneRenderer {
         finish_gpu_work(&device, validation)?;
         Ok(Self {
             loader: Default::default(),
+            rebuilds: Default::default(),
             instance,
             adapter,
             window: None,
@@ -1805,6 +1809,7 @@ impl SavedSceneRenderer {
     }
 
     /// Opens the window's lot on this thread: there is no frame without it.
+    /// An open lot that was edited keeps its picture until the new one is ready.
     fn open_now(
         &mut self,
         game: &Path,
@@ -1813,11 +1818,12 @@ impl SavedSceneRenderer {
     ) -> Result<()> {
         let lot_id = selection.key.instance;
         let state = LotState::read(sources, lot_id)?;
-        if !matches!(self.lots.get(&lot_id), Some((opened, ..)) if *opened == state) {
-            let lot = self.opening(game, selection, sources)?(&AtomicBool::new(false))?;
-            let sims = sims::Scene::sharing(&self.device, &self.sim_colors)?;
-            self.lots.insert(lot_id, (state, lot, sims));
+        if self.lots.contains_key(&lot_id) {
+            return self.follow_edit(lot_id, state, sources);
         }
+        let lot = self.opening(game, selection, sources)?(&AtomicBool::new(false))?;
+        let sims = sims::Scene::sharing(&self.device, &self.sim_colors)?;
+        self.lots.insert(lot_id, (state, lot, sims));
         Ok(())
     }
 
@@ -1835,7 +1841,9 @@ impl SavedSceneRenderer {
         });
         self.loader = loader;
         if let Some((lot_id, state, mut lot)) = opened {
-            lot.set_watched(false);
+            self.rebuilds.opened(lot_id);
+            let shown = self.window.as_ref().is_some_and(|w| w.lot == lot_id);
+            lot.set_watched(shown);
             let sims =
                 sims::Scene::sharing(&self.device, &self.sim_colors).unwrap_or_else(|error| {
                     eprintln!("Sims of lot {lot_id:016X}: {error:#}");
@@ -1942,6 +1950,7 @@ impl SavedSceneRenderer {
 
     fn close_lot(&mut self, lot: u64) {
         self.loader.withdraw(lot);
+        self.rebuilds.withdraw(lot);
         if let Some((_, lot, sims)) = self.lots.remove(&lot) {
             lot_loader::discard((lot, sims));
         }
@@ -1989,7 +1998,7 @@ impl SavedSceneRenderer {
                 lot.release_rain();
             }
         }
-        let (_, lot, sims) = self
+        let (opened, lot, sims) = self
             .lots
             .get_mut(&lot_id)
             .context("requested saved lot is unavailable")?;
@@ -2023,7 +2032,14 @@ impl SavedSceneRenderer {
         lot.set_force_high_lod(high_lod);
         if let Some((sources, _)) = live {
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
-            sources.refresh_structure(lot, lot_id, (&self.device, &self.queue, &self.preview))?;
+            // Until an edit is rebuilt the live surfaces belong to other walls.
+            if *opened == LotState::read(Some(sources), lot_id)? {
+                sources.refresh_structure(
+                    lot,
+                    lot_id,
+                    (&self.device, &self.queue, &self.preview),
+                )?;
+            }
         }
         let frame = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,

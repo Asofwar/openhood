@@ -463,6 +463,46 @@ fn a_side_that_must_stay_free_takes_no_wall() {
     assert_eq!(answers(Some((FENCE, 0)), 0x80, before), NO);
 }
 
+/// The content that a wall of the save is from can be gone. The wall stands
+/// all the same, and nothing is known against a picture on it.
+#[test]
+fn a_wall_without_its_product_holds_a_picture() {
+    use crate::saved_native_reader::{lot_queries, placement::wall_fit::WallObject};
+    const BEHIND: u32 = 2;
+    let refusal = |product: Option<(Tgi, u32)>, gone: bool, octant: u8| {
+        let mut scene = free_side_scene(product, BEHIND, true);
+        scene.replaced.retain(|(key, _)| !gone || *key != WALL);
+        for (_, data) in scene.replaced.iter_mut().filter(|(key, _)| *key == WALL) {
+            // A wall that does not count as a fence.
+            let at = data.len() - 32 + 4;
+            data[at..at + 4].fill(0);
+        }
+        let mut found = None;
+        with_lot_scene(FRAME, false, &scene, |package| {
+            let jig = jig(JIG_MODEL);
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let areas = crate::saved_native_reader::footprints::pair::state(reader, jig).unwrap();
+            let own = WallObject::read(reader, areas.as_deref(), jig);
+            let own = own.unwrap().unwrap();
+            let angle = f32::from(octant) * std::f32::consts::FRAC_PI_4;
+            found = Some(lot_queries::with_world(reader, Some(package), |world| {
+                own.unmet(world, LOT, 0, [1.5, 2.5], angle)
+            }));
+        });
+        found.unwrap()
+    };
+    let none = Ok(Some("no wall holds the object there"));
+    assert_eq!(refusal(Some((WALL, 0x102)), false, 0), Ok(None));
+    assert_eq!(refusal(Some((WALL, 0x102)), false, 2), none);
+    let unfit = Ok(Some("the wall there holds no such object"));
+    assert_eq!(refusal(Some((WALL, 0x100)), false, 0), unfit);
+    assert_eq!(refusal(Some((WALL, 0x102)), true, 0), Ok(None));
+    // The save can lack the row of the wall too.
+    assert_eq!(refusal(None, true, 0), Ok(None));
+    assert_eq!(refusal(None, true, 2), none);
+}
+
 /// Each side turns with the object, in steps of an eighth, and the error
 /// list names the wall.
 #[test]

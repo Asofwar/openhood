@@ -78,6 +78,8 @@ impl SeaMaterialSource<'_> {
 
 pub(super) struct SeaSurface {
     pub(super) binding: BindGroup,
+    /// Water of a lot instead of the sea.
+    pub(super) lot: bool,
 }
 
 pub(super) fn layout(device: &Device) -> BindGroupLayout {
@@ -122,6 +124,7 @@ pub(super) fn upload(
     layout: &BindGroupLayout,
     source: &SeaMaterialSource<'_>,
     budget: usize,
+    lot: bool,
 ) -> Result<SeaSurface> {
     let (plan, bytes) = source.plan(&device.limits())?;
     ensure!(bytes <= budget, "sea material exceeds the GPU budget");
@@ -180,7 +183,7 @@ pub(super) fn upload(
             entry(7, parameters.as_entire_binding()),
         ],
     });
-    Ok(SeaSurface { binding })
+    Ok(SeaSurface { binding, lot })
 }
 
 pub(super) fn pipeline(
@@ -189,6 +192,7 @@ pub(super) fn pipeline(
     view: &BindGroupLayout,
     material: &BindGroupLayout,
     light: &BindGroupLayout,
+    [vertex_entry, fragment_entry]: [&str; 2],
 ) -> RenderPipeline {
     let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("Reflective sea pipeline layout"),
@@ -201,7 +205,7 @@ pub(super) fn pipeline(
         layout: Some(&layout),
         vertex: VertexState {
             module: shader,
-            entry_point: Some("sea_vertex"),
+            entry_point: Some(vertex_entry),
             compilation_options: Default::default(),
             buffers: &[vertex],
         },
@@ -216,7 +220,7 @@ pub(super) fn pipeline(
         multisample: MultisampleState::default(),
         fragment: Some(FragmentState {
             module: shader,
-            entry_point: Some("shaded_sea"),
+            entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(ColorTargetState {
                 format: COLOR,

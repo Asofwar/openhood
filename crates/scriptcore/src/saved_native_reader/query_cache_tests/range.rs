@@ -212,6 +212,7 @@ fn single_registration_prepares_a_created_sim_for_its_first_position() -> anyhow
             effect: false,
             tree: false,
             allow_hiding: true,
+            model_flags: 0,
         },
     )?;
     assert_eq!(set_human_spatial(guid), 1);

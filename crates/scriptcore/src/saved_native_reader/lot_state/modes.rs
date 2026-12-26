@@ -90,7 +90,7 @@ fn is_debug_model(reader: &Reader, guid: u64) -> bool {
         .components
         .get(&guid)
         .and_then(|c| c.transfer.as_ref())
-        .is_some_and(|model| model.model_flags == 1 << 31)
+        .is_some_and(|model| model.model_flags != u32::MAX && model.model_flags >> 31 != 0)
 }
 
 /// Debug models participate in normal scene visibility once their lot is

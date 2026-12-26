@@ -66,6 +66,17 @@ impl<K: Copy + PartialEq, T: Send + 'static> Loader<K, T> {
         Ok(())
     }
 
+    /// Whether the load of this lot runs and is wanted.
+    pub(super) fn loads(&self, lot: u64) -> bool {
+        let running = self.running.as_ref().filter(|running| running.lot == lot);
+        running.is_some_and(|running| self.wishes.last() == Some(&(lot, running.key)))
+    }
+
+    /// Whether a load runs or waits.
+    pub(super) fn busy(&self) -> bool {
+        self.running.is_some() || !self.wishes.is_empty()
+    }
+
     /// Nobody needs the lot any more. A running load is told to stop.
     pub(super) fn withdraw(&mut self, lot: u64) {
         self.wishes.retain(|&(wanted, _)| wanted != lot);

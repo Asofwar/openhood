@@ -435,12 +435,21 @@ namespace OpenHood.Compat
             Console.Error.WriteLine("LIVE_CONTINUE the session keeps going past unsupported calls");
         }
 
+        /// Names the step a refusal belongs to. Only a scouting run keeps such a record.
+        private static void ScoutStep(string step)
+        {
+            if (LiveContinueRequested())
+                LiveScoutStep(step);
+        }
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_live_scout_step",
+            CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern void LiveScoutStep(string step);
+
         private static void RequireSupportedCalls(uint nativeReaderHandle, string message)
         {
             if (CanPostLoad(nativeReaderHandle) == 1)
                 return;
-            if (!NewGameRequested())
-                throw new InvalidOperationException(message);
             ContinueOrStop(message);
         }
 
@@ -790,6 +799,7 @@ namespace OpenHood.Compat
             Type world = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
             VerifySavedWorldNotifications(world);
             Stage("verified original saved-world notification signatures");
+            ScoutStep("activation");
             bool producer;
             try { producer = HasSavedFrameProducer() == 1; }
             catch (EntryPointNotFoundException) { return false; }
@@ -830,6 +840,7 @@ namespace OpenHood.Compat
                     return false;
                 Volatile.Write(ref scope.Prepared, false);
                 Stage("entered original InWorld live state with the restored active household");
+                ScoutStep("live");
                 if (SavedTaskResume.Accepted != 0)
                     Stage("saved task continuations during activation (" + SavedTaskResume.Continued + "/"
                         + SavedTaskResume.Accepted + " entered)");
@@ -1466,6 +1477,7 @@ namespace OpenHood.Compat
             Volatile.Write(ref scope.InitializingSavedObjects, true);
             var restore = GetObjectStackRestore();
             int completed = 0;
+            int scriptErrors = 0;
             for (int index = 0; index < order.Length; ++index)
             {
                 ulong id = order[index];
@@ -1487,24 +1499,47 @@ namespace OpenHood.Compat
                     + id.ToString("X16") + " " + (target == null ? "<null>" : target.GetType().FullName);
                 try
                 {
-                    ManagedTaskBridge.RunInitialization(id, () =>
+                    ScoutStep(context);
+                    bool ended = ManagedTaskBridge.RunInitialization(id, () =>
                     {
                         if (ManagedTaskBridge.CurrentTask() != id)
                             throw new InvalidOperationException("The PostLoad task identity differs from its object.");
-                        new ScriptErrorObserver(proxy).PostLoad();
+                        try { new ScriptErrorObserver(proxy).PostLoad(); }
+                        catch (InvalidOperationException error)
+                        {
+                            // The bridge keeps the first failure, which would end the scouting run.
+                            if (!LiveContinueRequested() || ManagedTaskBridge.Initialization.Waited)
+                                throw;
+                            ContinueOrStop(error.Message);
+                            ++scriptErrors;
+                            Console.Error.WriteLine("SCOUT_ERROR step=" + context + " error=" + error);
+                        }
                     });
                     CheckSavedLookupFailure(scope);
                     ResourceBridge.CheckFailures();
                     if (CanPostLoad(nativeReaderHandle) != 1)
-                        throw new InvalidOperationException("PostLoad requested an unsupported native operation.");
+                        ContinueOrStop("PostLoad requested an unsupported native operation.");
+                    if (!ended)
+                    {
+                        DropWaitingProxy(scope, id);
+                        Stage(context + " waited in PostLoad and lost its script");
+                        continue;
+                    }
                     if (FindBoundSavedProxy(scope, id) != null)
                         RestoreInitialStack(scope, restore, id, proxy);
                     if (CanPostLoad(nativeReaderHandle) != 1)
-                        throw new InvalidOperationException("RestoreObjectStack requested an unsupported native operation.");
+                        ContinueOrStop("RestoreObjectStack requested an unsupported native operation.");
                     ++completed;
                 }
                 catch (Exception error)
                 {
+                    if (LiveContinueRequested())
+                    {
+                        ContinueOrStop(error.Message);
+                        ++scriptErrors;
+                        Console.Error.WriteLine("SCOUT_ERROR step=" + context + " error=" + error);
+                        continue;
+                    }
                     Stage(context + " stopped: " + error.GetBaseException().Message);
                     StageSavedStacks();
                     throw new InvalidOperationException(context, error);
@@ -1512,9 +1547,22 @@ namespace OpenHood.Compat
             }
             Volatile.Write(ref scope.InitializingSavedObjects, false);
             Stage("completed original InitObjects callbacks (" + completed + ")");
+            if (scriptErrors != 0)
+                Stage("this scouting run passed over " + scriptErrors + " failures of PostLoad");
             if (newScripts != null)
                 ReportFailedScripts(scope);
             StageSavedStacks();
+        }
+
+        // The original marks an object that waits in PostLoad as failed and only
+        // releases its proxy. The native object stays, and nothing is disposed.
+        private static void DropWaitingProxy(SavedProxyScope scope, ulong id)
+        {
+            lock (scope.Proxies)
+                scope.RemovedSaved.Add(id);
+            SavedTaskResume.Discard(id);
+            if (scope.Readiness != null)
+                scope.Readiness.Remove(id);
         }
 
         private static void StageSavedStacks()
@@ -1537,6 +1585,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The stock PendingAdds task registration contract is unavailable.");
             if (BeginSavedPendingAdds(nativeReaderHandle) != 1)
                 throw new InvalidOperationException("The saved native reader cannot enter PendingAdds.");
+            ScoutStep("PendingAdds");
 
             int parked = 0;
             int created = PublishSavedPendingAdds(scope, boundOrder, (id, proxy) =>

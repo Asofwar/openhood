@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use anyhow::{ensure, Context, Result};
 use wgpu::{util::DeviceExt, *};
 
 use super::world_terrain::{
-    self, ColorArrayPlan, GpuFarTerrainAtlas, WorldTerrainLightMaps, WorldTerrainNormalMaps,
-    WorldTerrainPaint,
+    self, ColorArrayPlan, GpuFarTerrainAtlas, WorldTerrainGpu, WorldTerrainLightMaps,
+    WorldTerrainNormalMaps, WorldTerrainPaint,
 };
 use super::{PixelLayout, PreparedTexture};
 
@@ -18,8 +20,9 @@ pub struct TerrainPaintLayer<'a> {
     pub coverage: &'a [u8],
 }
 
+/// The paint of a terrain mesh on the GPU. A copy shares its textures.
 #[derive(Clone)]
-pub(super) struct TerrainPaintGpu {
+pub struct TerrainPaintGpu {
     pub(super) binding: BindGroup,
     world_only_binding: Option<BindGroup>,
     pub(super) world_context: bool,
@@ -28,9 +31,41 @@ pub(super) struct TerrainPaintGpu {
     pub(super) normal_maps: bool,
     pub(super) lod: Option<world_terrain::WorldTerrainLod>,
     pub(super) bytes: usize,
+    /// The ground under the local layers. A tile of the far atlas has none.
+    ground: Option<Arc<WorldTerrainGpu>>,
+    budget: usize,
 }
 
 impl TerrainPaintGpu {
+    /// The most bytes that the paint may take, with the ground under it.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// The same ground under other local layers.
+    pub(super) fn repaint(
+        &self,
+        gpu: (&Device, &Queue),
+        layout: &BindGroupLayout,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+    ) -> Result<Self> {
+        let ground = (self.ground.as_ref()).context("the terrain has no ground of its own")?;
+        ensure!(
+            !layers.is_empty() || self.world,
+            "terrain paint has no layers"
+        );
+        let budget = (self.budget)
+            .checked_sub(ground.bytes)
+            .context("the ground leaves no budget for its paint")?;
+        let local = LocalPaint::upload(gpu, layers, mask_size, budget)?;
+        Ok(Self {
+            binding: local.bind(gpu.0, layout, "Terrain paint", &local.parameters, ground),
+            bytes: local.bytes + ground.bytes,
+            ..self.clone()
+        })
+    }
+
     pub(super) fn world_only(&self) -> Option<Self> {
         let binding = self.world_only_binding.clone()?;
         Some(Self {
@@ -139,7 +174,20 @@ pub(super) fn bind_far_tile(
         normal_maps: tile.normal_map,
         lod: None,
         bytes: 0,
+        ground: None,
+        budget: 0,
     })
+}
+
+/// The local layers of a terrain mesh.
+struct LocalPaint {
+    colors: TextureView,
+    colors_sampler: Sampler,
+    masks: TextureView,
+    mask_sampler: Sampler,
+    composite_sampler: Sampler,
+    parameters: Buffer,
+    bytes: usize,
 }
 
 struct UploadPlan {
@@ -243,8 +291,137 @@ fn pack_mask(
     data
 }
 
+impl LocalPaint {
+    /// Without layers the paint is one clear texel that no draw samples.
+    fn upload(
+        (device, queue): (&Device, &Queue),
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+        budget: usize,
+    ) -> Result<Self> {
+        let fallback = [PreparedTexture {
+            size: [1; 2],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![0; 4],
+        }];
+        let mask_size = if layers.is_empty() { [1; 2] } else { mask_size };
+        let plan = plan(&device.limits(), layers, mask_size, budget, &fallback)?;
+        let masks = world_terrain::array_texture(
+            device,
+            "Terrain paint masks",
+            plan.mask_size,
+            plan.mask_count,
+            1,
+            TextureFormat::Rgba8Unorm,
+        );
+        for group in 0..plan.mask_count {
+            let first = group as usize * CHANNELS;
+            let end = (first + CHANNELS).min(layers.len());
+            let data = pack_mask(
+                &layers[first..end],
+                mask_size,
+                plan.mask_size,
+                plan.mask_bytes,
+            );
+            world_terrain::write_slice(
+                queue,
+                &masks,
+                0,
+                group,
+                plan.mask_size,
+                plan.mask_pitch,
+                &data,
+            );
+        }
+
+        let colors = if layers.is_empty() {
+            world_terrain::upload_colors(
+                device,
+                queue,
+                &plan.colors,
+                std::iter::once(fallback.as_slice()),
+            )
+        } else {
+            world_terrain::upload_colors(
+                device,
+                queue,
+                &plan.colors,
+                layers.iter().map(|layer| layer.mips),
+            )
+        };
+
+        let colors_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Terrain paint color sampler"),
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let mask_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Terrain paint mask sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let parameters = [
+            4. / plan.mask_size[0] as f32,
+            4. / plan.mask_size[1] as f32,
+            layers.len() as f32,
+            0.,
+        ];
+        let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Terrain paint parameters"),
+            contents: bytemuck::cast_slice(&parameters),
+            usage: BufferUsages::UNIFORM,
+        });
+        Ok(Self {
+            colors,
+            colors_sampler,
+            masks: world_terrain::array_view(&masks),
+            mask_sampler,
+            composite_sampler: world_terrain::composite_sampler(device),
+            parameters,
+            bytes: plan.bytes,
+        })
+    }
+
+    fn bind(
+        &self,
+        device: &Device,
+        layout: &BindGroupLayout,
+        label: &str,
+        parameters: &Buffer,
+        ground: &WorldTerrainGpu,
+    ) -> BindGroup {
+        let entry = |binding, resource| BindGroupEntry { binding, resource };
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                entry(0, BindingResource::TextureView(&self.colors)),
+                entry(1, BindingResource::Sampler(&self.colors_sampler)),
+                entry(2, BindingResource::TextureView(&self.masks)),
+                entry(3, BindingResource::Sampler(&self.mask_sampler)),
+                entry(4, parameters.as_entire_binding()),
+                entry(5, BindingResource::TextureView(&ground.colors)),
+                entry(6, BindingResource::TextureView(&ground.masks)),
+                entry(7, ground.params.as_entire_binding()),
+                entry(8, BindingResource::Sampler(&self.composite_sampler)),
+                entry(9, BindingResource::TextureView(&ground.far_colors)),
+                entry(10, BindingResource::TextureView(&ground.light_maps)),
+                entry(11, BindingResource::TextureView(&ground.normal_maps)),
+            ],
+        })
+    }
+}
+
 pub(super) fn upload(
-    (device, queue): (&Device, &Queue),
+    gpu: (&Device, &Queue),
     layout: &BindGroupLayout,
     world_only_parameters: &Buffer,
     layers: &[TerrainPaintLayer<'_>],
@@ -261,126 +438,21 @@ pub(super) fn upload(
         !layers.is_empty() || world.is_some(),
         "terrain paint has no layers"
     );
-    let fallback = [PreparedTexture {
-        size: [1; 2],
-        row_pitch: 4,
-        layout: PixelLayout::Rgba8,
-        data: vec![0; 4],
-    }];
-    let mask_size = if layers.is_empty() { [1; 2] } else { mask_size };
-    let plan = plan(&device.limits(), layers, mask_size, budget, &fallback)?;
-    let world_paint = world_terrain::upload(
-        device,
-        queue,
-        world,
-        far,
-        lights,
-        normals,
-        budget - plan.bytes,
-    )?;
-    let masks = world_terrain::array_texture(
-        device,
-        "Terrain paint masks",
-        plan.mask_size,
-        plan.mask_count,
-        1,
-        TextureFormat::Rgba8Unorm,
-    );
-    for group in 0..plan.mask_count {
-        let first = group as usize * CHANNELS;
-        let end = (first + CHANNELS).min(layers.len());
-        let data = pack_mask(
-            &layers[first..end],
-            mask_size,
-            plan.mask_size,
-            plan.mask_bytes,
-        );
-        world_terrain::write_slice(
-            queue,
-            &masks,
-            0,
-            group,
-            plan.mask_size,
-            plan.mask_pitch,
-            &data,
-        );
-    }
-    let mask_view = world_terrain::array_view(&masks);
-
-    let colors_view = if layers.is_empty() {
-        world_terrain::upload_colors(
-            device,
-            queue,
-            &plan.colors,
-            std::iter::once(fallback.as_slice()),
-        )
-    } else {
-        world_terrain::upload_colors(
-            device,
-            queue,
-            &plan.colors,
-            layers.iter().map(|layer| layer.mips),
-        )
-    };
-
-    let colors_sampler = device.create_sampler(&SamplerDescriptor {
-        label: Some("Terrain paint color sampler"),
-        address_mode_u: AddressMode::Repeat,
-        address_mode_v: AddressMode::Repeat,
-        mag_filter: FilterMode::Linear,
-        min_filter: FilterMode::Linear,
-        mipmap_filter: MipmapFilterMode::Linear,
-        ..Default::default()
-    });
-    let mask_sampler = device.create_sampler(&SamplerDescriptor {
-        label: Some("Terrain paint mask sampler"),
-        address_mode_u: AddressMode::ClampToEdge,
-        address_mode_v: AddressMode::ClampToEdge,
-        mag_filter: FilterMode::Linear,
-        min_filter: FilterMode::Linear,
-        ..Default::default()
-    });
-    let composite_sampler = world_terrain::composite_sampler(device);
-    let parameters = [
-        4. / plan.mask_size[0] as f32,
-        4. / plan.mask_size[1] as f32,
-        layers.len() as f32,
-        0.,
-    ];
-    let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
-        label: Some("Terrain paint parameters"),
-        contents: bytemuck::cast_slice(&parameters),
-        usage: BufferUsages::UNIFORM,
-    });
-    let bind = |label, parameters: &Buffer| {
-        let entry = |binding, resource| BindGroupEntry { binding, resource };
-        device.create_bind_group(&BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &[
-                entry(0, BindingResource::TextureView(&colors_view)),
-                entry(1, BindingResource::Sampler(&colors_sampler)),
-                entry(2, BindingResource::TextureView(&mask_view)),
-                entry(3, BindingResource::Sampler(&mask_sampler)),
-                entry(4, parameters.as_entire_binding()),
-                entry(5, BindingResource::TextureView(&world_paint.colors)),
-                entry(6, BindingResource::TextureView(&world_paint.masks)),
-                entry(7, world_paint.params.as_entire_binding()),
-                entry(8, BindingResource::Sampler(&composite_sampler)),
-                entry(9, BindingResource::TextureView(&world_paint.far_colors)),
-                entry(10, BindingResource::TextureView(&world_paint.light_maps)),
-                entry(11, BindingResource::TextureView(&world_paint.normal_maps)),
-            ],
-        })
-    };
-    let binding = bind("Terrain paint", &parameters);
+    let (device, queue) = gpu;
+    let local = LocalPaint::upload(gpu, layers, mask_size, budget)?;
+    let left = budget - local.bytes;
+    let ground = world_terrain::upload(device, queue, world, far, lights, normals, left)?;
+    let binding = local.bind(device, layout, "Terrain paint", &local.parameters, &ground);
     let world_only_binding = world.is_some().then(|| {
         if layers.is_empty() {
             binding.clone()
         } else {
-            bind(
+            local.bind(
+                device,
+                layout,
                 "World terrain paint without local layers",
                 world_only_parameters,
+                &ground,
             )
         }
     });
@@ -391,8 +463,10 @@ pub(super) fn upload(
         world: world.is_some(),
         light_maps: lights.is_some(),
         normal_maps: normals.is_some(),
-        lod: world_paint.lod,
-        bytes: plan.bytes + world_paint.bytes,
+        lod: ground.lod.clone(),
+        bytes: local.bytes + ground.bytes,
+        ground: Some(Arc::new(ground)),
+        budget,
     })
 }
 

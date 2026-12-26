@@ -208,6 +208,16 @@ impl Geometry {
         }
     }
 
+    /// Gives a direct shape another traversal cost. `None` for other records.
+    pub fn set_cost(&mut self, index: u32, to: f32) -> Option<()> {
+        let record = self.records.get_mut(index.checked_sub(1)? as usize)?;
+        let GeometryData::Shape { cost, .. } = &mut record.data else {
+            return None;
+        };
+        *cost = to;
+        Some(())
+    }
+
     /// Adds the records of another register after the present ones, and
     /// returns how far that moved their IDs.
     pub fn append(&mut self, other: &Self) -> u32 {
