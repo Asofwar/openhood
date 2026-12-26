@@ -2024,7 +2024,8 @@ fn other_object(
             None => return Ok(Other::Unknown("slot")),
         }
     }
-    // An object that can stand on the floor does so when it is not lifted.
+    // One that can also stand on the floor counts as standing there when its
+    // Location has a height.
     let either = product.object & 0x100_0000 != 0;
     let elevation = reader.components.get(&id).map(|own| own.elevation);
     let off_wall = either && elevation.is_some_and(|height| height != 0.);

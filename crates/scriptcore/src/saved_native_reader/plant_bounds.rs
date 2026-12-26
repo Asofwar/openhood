@@ -122,6 +122,17 @@ impl GroupBounds {
         self.cluster.as_ref().map(|cluster| cluster.bounds)
     }
 
+    /// A group of which only this depth is known.
+    #[cfg(test)]
+    pub(super) fn of_depth(depth: f32) -> Self {
+        Self {
+            reach: None,
+            cluster: None,
+            drops_leaves: false,
+            depth: Some(depth),
+        }
+    }
+
     /// How far under the ground a search puts the origin of the group.
     pub(super) fn depth(&self) -> Option<f32> {
         self.depth
@@ -497,6 +508,21 @@ mod tests {
         let other = plant(273., 69., 164., 0.5);
         assert_eq!(bound(&[root, other], shape), Some(6.25));
         assert_eq!(bound(&[], shape), None);
+    }
+
+    #[test]
+    #[cfg(native_stubs)]
+    fn the_first_plant_scales_the_depth_of_the_group() {
+        let shape = Collision {
+            depth: 0.6,
+            half_height: 2.,
+            radius: 0.5,
+            kind: 2,
+        };
+        let plants = [plant(270., 70., 160., 0.5), plant(273., 69., 164., 2.)];
+        assert_eq!(depth(&plants, Some(shape)), Some(0.3));
+        assert_eq!(depth(&plants, None), None);
+        assert_eq!(depth(&[], Some(shape)), None);
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn neighbour(catalog: Tgi, flags: u32) -> u64 {
 }
 
 /// Gives a placed object without a script these areas.
-fn placed_areas(object: u64, areas: Vec<Area>) {
+pub(super) fn placed_areas(object: u64, areas: Vec<Area>) {
     let resource = Footprint {
         version: 6,
         areas,
@@ -1882,7 +1882,7 @@ fn an_object_on_a_roof_skips_the_sims_and_the_height_above() {
 }
 
 /// Moves the model of a created object, whose Location is already set.
-fn stand(object: u64, position: [f32; 3]) {
+pub(super) fn stand(object: u64, position: [f32; 3]) {
     let mut readers = READERS.lock().unwrap();
     let world = &mut readers.active.as_mut().unwrap().world;
     let handle = world.handle_for_guid(object).unwrap();

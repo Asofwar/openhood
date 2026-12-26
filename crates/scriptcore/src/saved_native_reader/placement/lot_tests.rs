@@ -3092,49 +3092,68 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
     });
 }
 
+/// The lot that [`with_second_lot`] adds.
+const OTHER: u64 = LOT + 1;
+
+/// The package with a second lot of the resources of the first, in this
+/// frame: its origin and heading.
+fn with_second_lot(package: &Package, frame: [f32; 4]) -> Package {
+    use crate::saved_world_objects::edit_lot_manager;
+    let mut writer = PackageWriter::new();
+    for entry in package.entries() {
+        let bytes = package.read(entry).unwrap();
+        writer.add(entry.tgi, &bytes, false).unwrap();
+        if entry.tgi.instance == LOT {
+            let key = Tgi {
+                instance: OTHER,
+                ..entry.tgi
+            };
+            let mut bytes = bytes.into_owned();
+            if key.type_id == types::LOT_LOCATION {
+                bytes[20..28].copy_from_slice(&OTHER.to_le_bytes());
+            }
+            if key.type_id == types::LDES {
+                bytes[38..54].copy_from_slice(&words(&frame.map(f32::to_bits)));
+            }
+            writer.add(key, &bytes, false).unwrap();
+        }
+    }
+    let roots = Tgi {
+        type_id: 0x9062_0000,
+        group: 1,
+        instance: 1,
+    };
+    writer.add(roots, &[2, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
+    let mut both = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    for lot in [LOT, OTHER] {
+        let (key, list) = edit_lot_manager(&both, lot, true).unwrap();
+        both = both.with_overlay(vec![(key, Some(list))]).unwrap();
+    }
+    both
+}
+
+/// Lets the reader know the second lot of this package.
+fn add_second_lot(reader: &mut crate::saved_native_reader::Reader, both: &Package) {
+    use crate::route_search::world::SearchCache;
+    reader.routes.cache = SearchCache::of_lots(both, [LOT, OTHER]);
+    let entries = both.entries().iter();
+    let mut locations = entries.filter(|e| e.tgi.type_id == types::LOT_LOCATION);
+    let other = locations.find(|e| e.tgi.instance == OTHER).unwrap();
+    let routing = reader.routing.as_mut().unwrap();
+    routing.add_lot(&both.read(other).unwrap()).unwrap();
+}
+
 /// The rebuild of a lot answers for the objects on that lot only.
 #[test]
 fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
-    use crate::{
-        route_search::world::SearchCache,
-        saved_native_reader::{
-            rooms::{built_slots, portal_slot},
-            SavedPlacedLocation,
-        },
-        saved_world_objects::edit_lot_manager,
+    use crate::saved_native_reader::{
+        rooms::{built_slots, portal_slot},
+        SavedPlacedLocation,
     };
     use oh_formats::lot::{ModularStairPlacement, ModularStairPoint};
     use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
-    const OTHER: u64 = LOT + 1;
     with_lot(|package| {
-        // A second lot with the resources of the first.
-        let mut writer = PackageWriter::new();
-        for entry in package.entries() {
-            let bytes = package.read(entry).unwrap();
-            writer.add(entry.tgi, &bytes, false).unwrap();
-            if entry.tgi.instance == LOT {
-                let key = Tgi {
-                    instance: OTHER,
-                    ..entry.tgi
-                };
-                let mut bytes = bytes.into_owned();
-                if key.type_id == types::LOT_LOCATION {
-                    bytes[20..28].copy_from_slice(&OTHER.to_le_bytes());
-                }
-                writer.add(key, &bytes, false).unwrap();
-            }
-        }
-        let roots = Tgi {
-            type_id: 0x9062_0000,
-            group: 1,
-            instance: 1,
-        };
-        writer.add(roots, &[2, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
-        let mut both = Package::from_bytes(writer.finish().unwrap()).unwrap();
-        for lot in [LOT, OTHER] {
-            let (key, list) = edit_lot_manager(&both, lot, true).unwrap();
-            both = both.with_overlay(vec![(key, Some(list))]).unwrap();
-        }
+        let both = with_second_lot(package, [0., 5., 0., 0.]);
         let end = |x, z| PortalEndpoint { x, z, level: 0 };
         let nowhere = |owner| PortalCost {
             owner,
@@ -3146,12 +3165,8 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
         edit(&|reader| {
-            reader.routes.cache = SearchCache::of_lots(&both, [LOT, OTHER]);
-            let entries = both.entries().iter();
-            let mut locations = entries.filter(|e| e.tgi.type_id == types::LOT_LOCATION);
-            let other = locations.find(|e| e.tgi.instance == OTHER).unwrap();
+            add_second_lot(reader, &both);
             let routing = reader.routing.as_mut().unwrap();
-            routing.add_lot(&both.read(other).unwrap()).unwrap();
             // A flight of two lanes, which names its slots without a table.
             let flight = ModularStairPlacement {
                 id: 1,

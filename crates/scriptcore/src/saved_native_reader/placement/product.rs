@@ -307,6 +307,27 @@ mod tests {
     }
 
     #[test]
+    fn the_present_turn_of_a_picture_decides_and_not_the_tested_one() {
+        let meets = Meeting::Counts {
+            boxes: true,
+            heights: true,
+            sides: false,
+        };
+        let other = placed(PICTURE, 2);
+        // It is tested in the turn of the other one but stands in another.
+        for stood in [0, 4, 6] {
+            let got = meeting(&placed(PICTURE, 2), &other, Some(stood));
+            assert_eq!(got, Meeting::Never, "{stood}");
+        }
+        for tested in [0, 4, 6] {
+            let got = meeting(&placed(PICTURE, tested), &other, Some(2));
+            assert_eq!(got, meets, "{tested}");
+        }
+        // One that is on no lot yet has no present turn.
+        assert_eq!(meeting(&placed(PICTURE, 0), &other, None), meets);
+    }
+
+    #[test]
     fn a_picture_and_a_window_meet_on_both_sides_of_one_wall() {
         let meets = Meeting::Counts {
             boxes: true,
