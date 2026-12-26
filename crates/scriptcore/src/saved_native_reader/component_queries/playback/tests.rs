@@ -1,6 +1,8 @@
 use super::super::{key_bytes, SavedComponents};
 use super::*;
 
+#[cfg(native_stubs)]
+mod poses;
 mod restored;
 
 fn key(instance: u64) -> Tgi {
@@ -77,6 +79,30 @@ pub(in crate::saved_native_reader) fn resource_with_table(
 
 /// The side belongs to the clip: a queued one brings its own, and the last
 /// pose of a clip stays on it.
+/// A small puppy asks for such a pose after a reset. A sample of it would
+/// fail every reader of the pose, and the first look-at would end the session.
+#[test]
+fn a_pose_without_a_clip_ends_the_old_one_and_contributes_nothing() {
+    let mut tracks = AnimationTracks::default();
+    tracks.hold(5, key(1));
+    tracks.hold(10_000, key(2));
+    tracks.play(10_000, actor(3, 1., false));
+    tracks.hold_nothing(10_000);
+    let shown = |t: &AnimationTracks| {
+        t.samples
+            .iter()
+            .map(|s| s.clip_instance)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&tracks), [1]);
+    assert!(!tracks.has(10_000));
+    tracks.advance(0.125);
+    assert_eq!(shown(&tracks), [1]);
+    // The next clip of the priority starts as on a free track.
+    tracks.play(10_000, actor(4, 1., false));
+    assert_eq!(shown(&tracks), [1, 4]);
+}
+
 #[test]
 fn a_clip_plays_on_the_side_its_driver_chose() {
     let ticket = |mirrored| {

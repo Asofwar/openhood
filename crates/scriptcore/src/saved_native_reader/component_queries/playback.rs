@@ -172,11 +172,17 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
     ok
 }
 
-fn clip_key(key: Tgi) -> Tgi {
+pub(super) fn clip_key(key: Tgi) -> Tgi {
     Tgi {
         type_id: oh_formats::types::CLIP,
         ..key
     }
+}
+
+/// Whether neither the save nor any package has this clip. A lookup that
+/// failed says nothing about it.
+pub(super) fn clip_absent(clip: Tgi) -> bool {
+    matches!(crate::object_factory::saved_or_catalog(clip), Ok(None))
 }
 
 fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
@@ -813,6 +819,12 @@ impl AnimationTracks {
 
     pub(super) fn hold(&mut self, priority: u32, key: Tgi) {
         self.replace(priority, None, Some(key));
+    }
+
+    /// A pose of a clip that no package has: whatever the priority showed
+    /// ends, and the poses of the other priorities stay.
+    pub(super) fn hold_nothing(&mut self, priority: u32) {
+        self.replace(priority, None, None);
     }
 
     fn play(&mut self, priority: u32, actor: Actor) {

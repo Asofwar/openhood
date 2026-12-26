@@ -191,6 +191,23 @@ fn a_clip_whose_resource_is_gone_wakes_its_script_and_keeps_its_record() -> anyh
     Ok(())
 }
 
+/// A held pose has no motion, so only its sample names the missing clip.
+/// Without the clip there is nothing to evaluate, but the record stays.
+#[test]
+fn a_saved_pose_whose_clip_is_gone_shows_nothing_and_keeps_its_record() -> anyhow::Result<()> {
+    let _world = clips()?;
+    let mut tracks = AnimationTracks::default();
+    tracks.hold(5, key(1));
+    tracks.hold(10_000, key(99));
+    let (record, mut tracks) = reloaded(&tracks);
+    tracks.resume_clips();
+    assert_eq!(shown(&tracks), [(5, 1, 0.), (10_000, 99, 0.)]);
+    tracks.drop_absent_poses(|clip| clip.instance == 99);
+    assert_eq!(shown(&tracks), [(5, 1, 0.)]);
+    assert_eq!(save(&tracks, &record), (record, Lost::default()));
+    Ok(())
+}
+
 /// A mod can put a clip without frames in place of the saved one.
 #[test]
 fn a_saved_clip_that_has_lost_its_frames_ends_at_once() -> anyhow::Result<()> {

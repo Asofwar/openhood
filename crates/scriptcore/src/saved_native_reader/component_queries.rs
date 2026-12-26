@@ -462,12 +462,21 @@ pub(crate) fn stop_all_animation(guid: u64) {
     }
 }
 
-/// `Animation_PlayPose`: holds the clip on the track with this priority.
+/// `Animation_PlayPose`: holds the clip on the track with this priority. A
+/// clip that no package has takes the place of the old pose and shows none.
 pub(crate) fn play_pose(guid: u64, priority: u32, clip: [u8; 16]) {
-    let clip = key_from_bytes(clip);
+    let clip = playback::clip_key(key_from_bytes(clip));
+    let absent = playback::clip_absent(clip);
+    if absent && super::sacs::query_trace() {
+        eprintln!("POSE_CLIP_ABSENT object={guid:016X} priority={priority} clip={clip}");
+    }
     let known = with_components(guid, |components| {
         if let Some(tracks) = components.animation_mut() {
-            tracks.hold(priority, clip);
+            if absent {
+                tracks.hold_nothing(priority);
+            } else {
+                tracks.hold(priority, clip);
+            }
         }
     });
     if matches!(known, Known::Unmodelled) {
@@ -1476,7 +1485,11 @@ mod tests {
             state.insert(11, SavedComponents::created_object(true));
             state.insert(12, SavedComponents::created_object(false));
         }
-        play_pose(11, 7, [1; 16]);
+        let hold = |c: &mut SavedComponents| {
+            let tracks = c.animation_mut().unwrap();
+            tracks.hold(7, key_from_bytes([1; 16]));
+        };
+        assert!(matches!(with_components(11, hold), Known::Saved(())));
         large_animal_node(11, false);
         large_animal_node(12, false);
         reset_bind_pose(11, true);
