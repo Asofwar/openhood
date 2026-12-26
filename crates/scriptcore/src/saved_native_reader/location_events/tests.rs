@@ -4,7 +4,7 @@ use crate::{
     save_resource_scope::mount_saved_world,
     saved_native_reader::{
         can_get_proxy, lot_roster, lot_state, manager_of_object, motion, rooms,
-        route_candidates::Tree, tool_edit, CreatedScript, Reader, SavedLotBinding,
+        route_candidates::Tree, scene_entry, tool_edit, CreatedScript, Reader, SavedLotBinding,
         SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
     },
     script_events::take_lot_events,
@@ -623,7 +623,10 @@ fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
         false
     ));
     assert_eq!(hand_events(), [(32, 1, 0), (35, 1, 2), (40, 1, 0)]);
+    // The streams of the lot still list it, with its light.
+    assert_eq!(scene_entry::gone_objects(&[1]), Some(vec![1]));
     tool_edit::change_history(false);
+    assert_eq!(scene_entry::gone_objects(&[1]), Some(vec![]));
     let returned = [
         (32, 1, 1),
         (39, 1, 0),
