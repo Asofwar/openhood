@@ -133,24 +133,39 @@ pub(super) fn ground_routing(bytes: &mut Vec<u8>) {
 pub(crate) fn clear_geometry(bytes: &[u8]) -> Option<Vec<u8>> {
     let lot = oh_formats::lot_routing::parse(bytes).ok()?;
     let placement_end = 16usize.checked_add(some_word(bytes, 12)?)?;
-    let mut output = bytes.get(..placement_end)?.to_vec();
-    // The placement has the lower-level field immediately before the
-    // terrain footprint base. Both now refer to ground.
-    output.get_mut(48..56)?.fill(0);
+    // An installed world keeps the records of its own version. The saved
+    // numbers count the records, so those that stay are numbered again.
+    let (version, records) = lot.portal_records().ok()?;
+    let mut numbers = std::collections::HashMap::new();
+    let mut kept = Vec::new();
+    for record in records {
+        if record.get(4..6) != Some(&0x1205u16.to_le_bytes()[..]) {
+            continue;
+        }
+        let number = u32::try_from(numbers.len() + 1).ok()?;
+        numbers.insert(u32::from_le_bytes(*record.first_chunk()?), number);
+        kept.extend(number.to_le_bytes());
+        kept.extend(&record[4..]);
+    }
+    let tables = crate::route_search::world_portals::keep_portals(bytes, &numbers);
+    let mut output = match tables {
+        Some(tables) => tables,
+        None => bytes.get(..placement_end)?.to_vec(),
+    };
+    let placement_end = output.len();
+    let size = u32::try_from(placement_end - 16).ok()?;
+    output.get_mut(12..16)?.copy_from_slice(&size.to_le_bytes());
+    // The front doors went with the building. The lowest level is the ground.
+    output.get_mut(44..52)?.fill(0xff);
+    output.get_mut(52..56)?.fill(0);
     // Older placements have no terrain mask. A nonzero mask is always the
     // last word of a placement that supports it. No footprint survived.
     if (0..32).any(|level| lot.placement().terrain_footprints_ready(level)) {
         output.last_chunk_mut::<4>()?.fill(0);
     }
-    // An installed world keeps the records of its own version.
-    let (version, records) = lot.portal_records().ok()?;
-    let kept: Vec<_> = records
-        .into_iter()
-        .filter(|record| record.get(4..6) == Some(&0x1205u16.to_le_bytes()[..]))
-        .collect();
     output.extend(version.to_le_bytes());
-    output.extend(u32::try_from(kept.len()).ok()?.to_le_bytes());
-    output.extend(kept.concat());
+    output.extend(u32::try_from(numbers.len()).ok()?.to_le_bytes());
+    output.extend(kept);
     let length = u32::try_from(output.len() - placement_end).ok()?;
     output
         .get_mut(16..20)?

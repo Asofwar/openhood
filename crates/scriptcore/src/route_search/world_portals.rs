@@ -339,6 +339,65 @@ impl LotPortals {
     }
 }
 
+/// The placement section of LOT_LOCATION with only the portals that `kept`
+/// numbers anew. The building is gone, so the lot has no inner portal, and
+/// every area waits for its links. `None` for tables that
+/// [`LotPortals::read`] cannot read either.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn keep_portals(bytes: &[u8], kept: &HashMap<u32, u32>) -> Option<Vec<u8>> {
+    let mut header = Reader { bytes, at: 8 };
+    let version = header.u32()?;
+    if !(7..=11).contains(&version) {
+        return None;
+    }
+    let size = usize::try_from(header.u32()?).ok()?;
+    let mut reader = Reader {
+        bytes: bytes.get(..HEADER_SIZE.checked_add(size)?)?,
+        at: HEADER_SIZE,
+    };
+    // Portal section size, lot, unknown word.
+    reader.skip(4 + 8 + 4)?;
+    let mut output = reader.bytes[..reader.at].to_vec();
+    reader.skip(4)?;
+    output.extend(0_u32.to_le_bytes());
+    // Edge portals, entrance, front doors, base level, flags, both matrices
+    // and the kind of the shape.
+    let frame = reader.at;
+    reader.skip(5 * 4 + 3 + 2 * 64 + 4)?;
+    reader.shape()?;
+    if version >= 11 && reader.u32()? != 0 {
+        reader.shape()?;
+    }
+    output.extend(&reader.bytes[frame..reader.at]);
+    let list = |reader: &mut Reader, output: &mut Vec<u8>| {
+        let ids = (0..reader.count()?)
+            .map(|_| reader.u32())
+            .collect::<Option<Vec<_>>>()?;
+        let ids: Vec<_> = ids.iter().filter_map(|id| kept.get(id)).collect();
+        output.extend(u32::try_from(ids.len()).ok()?.to_le_bytes());
+        output.extend(ids.into_iter().flat_map(|id| id.to_le_bytes()));
+        Some(())
+    };
+    list(&mut reader, &mut output)?;
+    let areas = reader.count()?;
+    output.extend(u32::try_from(areas).ok()?.to_le_bytes());
+    for _ in 0..areas {
+        list(&mut reader, &mut output)?;
+        list(&mut reader, &mut output)?;
+        let components = reader.count()?;
+        reader.skip(components.checked_mul(2)?)?;
+        for _ in 0..reader.count()? {
+            let links = reader.count()?;
+            reader.skip(links.checked_mul(6)?)?;
+        }
+        reader.skip(1)?;
+        // No component, no link, not ready.
+        output.extend([0; 4 + 4 + 1]);
+    }
+    output.extend(&reader.bytes[reader.at..]);
+    Some(output)
+}
+
 /// Read the portal section's version and count, then each portal's ID
 /// (`1..=count`) and body.
 fn read_portals(section: &[u8]) -> Option<Portals> {
@@ -489,6 +548,34 @@ mod tests {
         word(placement, 1);
         placement.extend(0u16.to_le_bytes());
         placement.extend(1.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_portal_that_stays_alone_keeps_its_place_in_every_list() {
+        for version in [7, 10, 11] {
+            let bytes = lot_location(version, 1, 1);
+            let old = LotPortals::read(&bytes, false).unwrap();
+            let mut cleared = keep_portals(&bytes, &HashMap::from([(2, 1)])).unwrap();
+            let size = cleared.len() as u32 - 16;
+            cleared[12..16].copy_from_slice(&size.to_le_bytes());
+            let mut portals = Vec::new();
+            word(&mut portals, 10);
+            word(&mut portals, 1);
+            portal_record(&mut portals, 1, 0xAA, [5, 3], 2);
+            cleared[16..20].copy_from_slice(&(portals.len() as u32).to_le_bytes());
+            cleared.extend(portals);
+            let lot = LotPortals::read(&cleared, false).unwrap();
+            assert_eq!(lot.connectivity.portal_list.len(), 1);
+            assert_eq!(lot.connectivity.portal_list[0].owner, 0xAA);
+            assert_eq!(lot.connectivity.areas.len(), 6);
+            let area = &lot.connectivity.areas[5];
+            assert_eq!(area.portals.len(), 1);
+            assert!(area.internal.is_empty() && area.links.is_empty() && !area.connected);
+            assert_eq!(lot.main_entrance, old.main_entrance);
+            assert_eq!(lot.local_to_world, old.local_to_world);
+            let kept = |lot: &LotPortals| lot.connectivity.edge_flags.clone();
+            assert_eq!(kept(&lot), kept(&old));
+        }
     }
 
     #[test]
