@@ -18,6 +18,8 @@ pub(super) mod lot_mounted;
 pub(super) mod mounted;
 mod platform;
 #[cfg(native_stubs)]
+mod product;
+#[cfg(native_stubs)]
 mod subject;
 #[cfg(native_stubs)]
 pub(super) mod wall_fit;
@@ -185,7 +187,12 @@ fn trace_line(stage: &str, detail: &str) -> String {
 #[cfg(native_stubs)]
 pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<T, Unsupported> {
     #[cfg(test)]
-    REFUSED.with(|refused| *refused.borrow_mut() = Some(stage.to_owned()));
+    let detail = {
+        let text = detail();
+        REFUSED.with(|refused| *refused.borrow_mut() = Some(stage.to_owned()));
+        REFUSED_DETAIL.with(|refused| refused.borrow_mut().clone_from(&text));
+        || text
+    };
     NAMED.set(NAMED.get() + 1);
     trace(stage, detail);
     Err(Unsupported)
@@ -360,6 +367,9 @@ thread_local! {
     /// The stage of the last refusal on this thread, for tests.
     pub(super) static REFUSED: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// What that refusal said, for tests.
+    pub(super) static REFUSED_DETAIL: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
 }
 const STREETS: u32 = 0x80;
 const SIDEWALKS: u32 = 0x100;

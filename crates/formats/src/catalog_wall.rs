@@ -17,6 +17,8 @@ pub const FOUNTAIN: u64 = 0xE2E6_DC49_C73E_D2D5;
 pub const DECK: u64 = 0x14ED_BF7E_ECDA_C3D6;
 /// Instance of the `Foundation` wall.
 pub const FOUNDATION: u64 = 0x41B3_4ACD_2EBE_B4CE;
+/// Instance of the `Basement` wall.
+pub const BASEMENT: u64 = 0xF643_B061_70A0_64A6;
 /// Instance of the `Platform` wall.
 pub const PLATFORM: u64 = 0x2A6F_465F_137C_E4C0;
 

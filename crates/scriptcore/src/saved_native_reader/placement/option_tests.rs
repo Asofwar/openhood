@@ -21,18 +21,18 @@ const STAIR_LANDINGS: u32 = 0x1_0000;
 const PLATFORM_WALLS: u32 = 0x10_0000;
 const SEA: u32 = 0x200_0000;
 /// A fence product. No package has to hold it: the key type is enough.
-const FENCE: Tgi = Tgi {
+pub(super) const FENCE: Tgi = Tgi {
     type_id: 0x0418_fe2a,
     group: 0,
     instance: 1,
 };
-const FRAME: [f32; 4] = [0., 5., 0., 0.];
+pub(super) const FRAME: [f32; 4] = [0., 5., 0., 0.];
 
 fn square(half: f32) -> Vec<[f32; 2]> {
     vec![[-half, -half], [half, -half], [half, half], [-half, half]]
 }
 
-fn area(flags: u32, half: f32, surface_type: u32) -> Area {
+pub(super) fn area(flags: u32, half: f32, surface_type: u32) -> Area {
     Area {
         name: 0xB1,
         priority: 0,
@@ -48,7 +48,7 @@ fn area(flags: u32, half: f32, surface_type: u32) -> Area {
     }
 }
 
-fn with_areas(object: u64, areas: Vec<Area>) {
+pub(super) fn with_areas(object: u64, areas: Vec<Area>) {
     let resource = Footprint {
         version: 6,
         areas,
@@ -63,7 +63,7 @@ fn with_areas(object: u64, areas: Vec<Area>) {
 }
 
 /// A jig with one enabled area of half size 0.4 and no model geometry.
-fn jig(catalog: Tgi) -> u64 {
+pub(super) fn jig(catalog: Tgi) -> u64 {
     let object = footprint_request(catalog, Some([None; 2])).object;
     with_areas(object, vec![area(7, 0.4, 3)]);
     set_model_box(object, [[f32::MAX; 3], [f32::MIN; 3]]);
@@ -71,8 +71,8 @@ fn jig(catalog: Tgi) -> u64 {
     object
 }
 
-const YES: (i8, Option<String>) = (1, None);
-const NO: (i8, Option<String>) = (0, None);
+pub(super) const YES: (i8, Option<String>) = (1, None);
+pub(super) const NO: (i8, Option<String>) = (0, None);
 
 /// Places an object without a script on tile (1, 0) with one area.
 fn neighbour(catalog: Tgi, flags: u32) -> u64 {
@@ -82,7 +82,7 @@ fn neighbour(catalog: Tgi, flags: u32) -> u64 {
 }
 
 /// Gives a placed object without a script these areas.
-fn placed_areas(object: u64, areas: Vec<Area>) {
+pub(super) fn placed_areas(object: u64, areas: Vec<Area>) {
     let resource = Footprint {
         version: 6,
         areas,
@@ -301,7 +301,8 @@ fn a_floor_object_needs_a_flat_floor() {
 }
 
 /// The lot whose only wall segment is of product `key`.
-fn walled(key: Tgi) -> Scene<'static> {
+/// The lot with a wall of this product, which is entry 5 of its key table.
+pub(super) fn walled(key: Tgi) -> Scene<'static> {
     let mut attributes = words(&[4, 1, 1, 5]);
     attributes.extend([0; 2]);
     let mut keys = vec![3, 0, 0];
@@ -359,7 +360,7 @@ fn a_known_wall_or_fence_under_the_area_is_an_established_failure() {
 }
 
 /// A wall product key.
-const WALL: Tgi = Tgi {
+pub(super) const WALL: Tgi = Tgi {
     type_id: oh_formats::catalog_wall::TYPE,
     ..FENCE
 };
@@ -367,7 +368,11 @@ const WALL: Tgi = Tgi {
 /// The lot with this product, of a wall with the flags, on its one segment
 /// and a jig that keeps the `sides` free. The segment runs from (2, 1) to
 /// (3, 2), or along the front of tile (1, 1), from (1, 2) to (2, 2).
-fn free_side_scene(product: Option<(Tgi, u32)>, sides: u32, straight: bool) -> Scene<'static> {
+pub(super) fn free_side_scene(
+    product: Option<(Tgi, u32)>,
+    sides: u32,
+    straight: bool,
+) -> Scene<'static> {
     let mut scene = match product {
         Some((key, _)) => walled(key),
         None => Scene::default(),
@@ -396,7 +401,7 @@ fn free_side_scene(product: Option<(Tgi, u32)>, sides: u32, straight: bool) -> S
 }
 
 /// The answer and the code of the error list for the object at this pose.
-fn coded_answer(object: u64, point: [f32; 3], angle: f32) -> (i8, Option<Vec<u64>>) {
+pub(super) fn coded_answer(object: u64, point: [f32; 3], angle: f32) -> (i8, Option<Vec<u64>>) {
     let (answer, codes, _) = reported_answer(object, point, angle);
     (answer, codes)
 }
@@ -994,7 +999,7 @@ fn an_area_can_leave_out_stairs_and_the_height_above() {
 fn an_area_with_an_unknown_word_is_refused_by_name() {
     let refused = (0, Some("subject_area".to_owned()));
     with_lot(|_| {
-        for surface in [0x13, 0x80, 0x103, 0x10003] {
+        for surface in [0x103, 0x10003] {
             let answer = pose_answer(on_ground(surface, 0.4), 0, FREE_SPOT);
             assert_eq!(answer, refused, "{surface:#x}");
         }
@@ -1612,15 +1617,27 @@ fn catalog_words_without_a_placement_rule_do_not_refuse_own_areas() {
             assert_eq!(pose_answer(jig, TURN, FREE_SPOT), YES, "{flags:#x}");
         });
     }
-    // Flags with a rule, or that name a build category with one.
-    for flags in [0x8, 0x80, 0x400, 0x2000, 0x10_0000, 0x100_0000, 0x2000_0000] {
+    // Flags with a rule that this spot meets, and one that asks for a floor
+    // above.
+    for (flags, answer) in [
+        (0x8, YES),
+        (0x80, YES),
+        (0x400, NO),
+        (0x2000, YES),
+        (0x10_0000, YES),
+        (0x100_0000, YES),
+        (0x2000_0000, YES),
+    ] {
+        with_catalog([flags, 0, 0, 0, 0, 0], |jig| {
+            assert_eq!(pose_answer(jig, TURN, FREE_SPOT), answer, "{flags:#x}");
+        });
+    }
+    // Stairs and a building shell have rules that are not analysed.
+    for flags in [0x200_0000, 0x400_0000] {
         with_catalog([flags, 0, 0, 0, 0, 0], |jig| {
             assert_eq!(pose_answer(jig, TURN, FREE_SPOT), refused, "{flags:#x}");
         });
     }
-    with_catalog([0, 0, 2, 0, 0, 0], |jig| {
-        assert_eq!(pose_answer(jig, TURN, FREE_SPOT), refused);
-    });
 }
 
 /// A dug hole takes bare terrain only. Its search leaves the painted floor.
@@ -1654,7 +1671,8 @@ fn a_disabled_own_area_leaves_the_ordinary_catalog_rule() {
     use crate::saved_native_reader::footprints;
     for (flags, answer) in [
         (0x1_8000, YES),
-        (0x400, (0, Some("subject_catalog".to_owned()))),
+        // A lamp under a ceiling, which this spot does not have.
+        (0x400, NO),
     ] {
         with_catalog([flags, 0, 0, 0x1c, 0, 0], |jig| {
             footprints::enable(jig, 0xB1, false);
@@ -1923,7 +1941,7 @@ fn an_object_on_a_roof_skips_the_sims_and_the_height_above() {
 }
 
 /// Moves the model of a created object, whose Location is already set.
-fn stand(object: u64, position: [f32; 3]) {
+pub(super) fn stand(object: u64, position: [f32; 3]) {
     let mut readers = READERS.lock().unwrap();
     let world = &mut readers.active.as_mut().unwrap().world;
     let handle = world.handle_for_guid(object).unwrap();
@@ -2020,7 +2038,7 @@ fn a_roof_stops_a_model_that_reaches_through_it() {
 }
 
 /// The grids of the lot with a floored storey three metres above the ground.
-fn upper_storey() -> Vec<(Tgi, Vec<u8>)> {
+pub(super) fn upper_storey() -> Vec<(Tgi, Vec<u8>)> {
     use oh_formats::lot::rooms;
     let grid = |[width, depth]: [u32; 2], ground: &[u8], upper: &[u8]| {
         let mut data = words(&[1, width, depth, 2]);

@@ -7,7 +7,10 @@ use super::{
         FLOOR_CUT, FREE_SIDES, GROUND,
     },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
-    refuse, trace, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
+    product::Product,
+    refuse, trace,
+    wall_fit::WallObject,
+    Unsupported, ALLOW_OFF_LOT, ROUTABLE,
 };
 use crate::{
     footprints,
@@ -22,7 +25,8 @@ use crate::{
         footprints::{scripted, ObjectFootprint},
         lot_state::modes,
         map_tag::{self, Bounds},
-        Reader,
+        rooms::changes::Placement,
+        wall_placement, Reader,
     },
     special_lot_placement::CatalogPlacement,
 };
@@ -182,14 +186,17 @@ impl PlacementSubject {
         let mut areas = placement_areas(reader, subject)?;
         let side_box = side_box(&areas);
         areas.extend(contour_area(reader, owner)?);
-        if areas.is_empty() {
+        // An object without areas and without words of its own meets the lot
+        // rules alone. Any other one takes the checks of the whole object.
+        let ordinary = areas.is_empty() && (subject.spatial.sim || !has_own_rules(subject, level));
+        if ordinary {
             ordinary_subject(subject, level)?;
             car_build_restriction(reader, subject)?;
         }
         let mut off_platforms = false;
         // A Sim without areas of its own is refused with any cutout.
         let mut wall_cutouts = false;
-        let own = if areas.is_empty() {
+        let own = if ordinary {
             if !subject.spatial.sim {
                 let (catalog, _) = own_catalog(subject)?;
                 off_platforms = catalog.object_flags & NO_PLATFORM != 0;
@@ -198,18 +205,46 @@ impl PlacementSubject {
             None
         } else {
             own_area_subject(subject, level, &areas)?;
-            let corners = joined_corners(reader, subject)?;
             let (catalog, _) = own_catalog(subject)?;
+            let product = Product::of(&catalog);
+            let tree = subject.spatial.tree;
+            let corners = if tree {
+                let plants = reader.tree_bounds.get(&owner);
+                plants.and_then(|plants| plants.local_bounds())
+            } else {
+                joined_corners(reader, subject)?
+            };
+            let corners = corners.map(|corners| off_the_wall(corners, &product));
+            let on_walls = (product.hangs() || product.cuts) && !product.either();
+            let wall = if on_walls {
+                let own = areas.iter().filter(|area| area.offset == 0);
+                let points: Vec<_> = own.flat_map(|area| area.points.iter().copied()).collect();
+                let wall = WallObject::within(reader, bounds(&points), owner);
+                answered("subject_wall", wall, || format!("object={owner:016X}"))?
+            } else {
+                None
+            };
             off_platforms = catalog.object_flags & NO_PLATFORM != 0;
             wall_cutouts = !catalog.wall_cutouts.is_empty();
             Some(OwnAreas {
                 owner,
-                model: model_box(reader, subject),
+                model: if tree {
+                    corners.map(|_| true)
+                } else {
+                    model_box(reader, subject)
+                },
                 corners,
                 clearance_exempt: catalog.room_categories & 0x800 != 0,
                 flat_exempt: catalog.object_flags & (0x2_0000 | WATER_OBJECT) != 0,
                 uneven: false,
-                flag_words: [catalog.object_flags, catalog.secondary_flags],
+                product,
+                wall,
+                hung: wall_placement::hangs(&catalog, subject.location),
+                held_only: subject.transform.map_or(true, |at| at.parent.is_none())
+                    && in_slots_only(subject, &catalog)?,
+                covers_floor: catalog.routing().covers_floor(),
+                plant: tree,
+                stood: Placement::read(reader, owner).map(Placement::octant),
                 overlap_code: (catalog.placement_masks & OWN_CODES == 0).then_some(0x11),
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
@@ -224,6 +259,7 @@ impl PlacementSubject {
                     && !any_zone(subject, &catalog),
                 roofs: Default::default(),
                 stairs: Default::default(),
+                exterior: Default::default(),
                 areas,
             })
         };
@@ -260,6 +296,22 @@ impl PlacementSubject {
         if let Some(own) = &mut self.own {
             own.uneven = uneven;
         }
+    }
+
+    /// How far over the floor of its level the object stands at a place that
+    /// a search found.
+    pub(super) fn lift(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        lot: &LotView,
+        test: &PlacementTest<'_>,
+    ) -> Result<f32, Unsupported> {
+        const PLATFORM: f32 = 0.1875;
+        if let Some(own) = &self.own {
+            return own.lift(world, lot, test, self.level);
+        }
+        let platform = lot.deck.fountain(test.local, self.level)?;
+        Ok(if platform { PLATFORM } else { 0. })
     }
 
     pub(in crate::saved_native_reader) fn can_place(
@@ -714,6 +766,52 @@ fn plain_catalog(catalog: &CatalogPlacement, level: i32, level_key: bool) -> boo
         && !(level == 1 && level_key)
 }
 
+/// Whether an object without areas has a word that the original reads.
+fn has_own_rules(subject: &NativeObjectState, level: i32) -> bool {
+    subject.spatial.tree
+        || own_catalog(subject).is_ok_and(|(catalog, level_key)| {
+            !plain_catalog(&catalog_placement(&catalog), level, level_key)
+        })
+}
+
+/// The original keeps the model box of an object on a wall from reaching into
+/// the wall behind it by a small step.
+fn off_the_wall([mut low, high]: Bounds, product: &Product) -> Bounds {
+    const ON_WALL: u32 = 0x4002;
+    const WALL: f32 = -0.5;
+    let clamped =
+        product.wall & ON_WALL != 0 && !product.opening() && !product.finish() && !product.cuts;
+    if clamped && low[2] > -0.575 {
+        low[2] = low[2].max(WALL);
+    }
+    [low, high]
+}
+
+/// Whether the object fits a slot of another one only, as a sink in a
+/// counter.
+fn in_slots_only(subject: &NativeObjectState, catalog: &objd::Object) -> Result<bool, Unsupported> {
+    /// The masks of the catalog with the slots that they go with.
+    const HELD: [(u64, u32); 2] = [(0x200_0000, 0x400), (4, 0x2000)];
+    if HELD
+        .iter()
+        .all(|(mask, _)| catalog.placement_masks & mask == 0)
+    {
+        return Ok(false);
+    }
+    let data = subject
+        .catalog
+        .and_then(|key| crate::object_factory::saved_or_catalog(key).ok().flatten());
+    let slots = data
+        .ok_or(Unsupported)
+        .and_then(|data| objd::slot_placement_flags(&data).map_err(|_| Unsupported));
+    let slots = answered("subject_slots", slots, || {
+        format!("object={:016X}", subject.guid)
+    })?;
+    Ok(HELD
+        .iter()
+        .any(|&(mask, slot)| catalog.placement_masks & mask != 0 && slots & slot != 0))
+}
+
 /// Own areas are tested only for catalogs without a set word that the
 /// original reads and OpenHood does not model. Every other catalog, and
 /// every area outside the analysed surface masks and intersection bits, is
@@ -723,6 +821,7 @@ pub(super) fn own_area_subject(
     level: i32,
     areas: &[OwnArea],
 ) -> Result<(), Unsupported> {
+    let on_roof = on_roof(subject.location);
     let list = || {
         areas
             .iter()
@@ -747,28 +846,25 @@ pub(super) fn own_area_subject(
         })
     };
     // The area checks read neither Steering nor Effect of the subject, and a
-    // Sim with own areas takes the same checks as an object. A Tree brings a
-    // box of its own, another one against stairs and a lift of the found
-    // place, which are not implemented.
-    if subject.spatial.tree {
-        return fail("components=tree".into());
-    }
+    // Sim with own areas takes the same checks as an object.
     let Ok((profile, level_key)) = own_catalog(subject) else {
         return fail("unreadable_objd".into());
     };
-    let mut catalog = catalog_placement(&profile);
+    let mut objects = profile.object_flags;
     // A cut in another storey has more rules, which are not analysed.
     if own_floor_cut(subject, &profile).is_ok_and(|cut| cut.is_some_and(|cut| cut.storey == 0)) {
-        catalog.object_flags &= !FLOOR_CUT;
+        objects &= !FLOOR_CUT;
     }
-    // The area checks read these beside the words of the whole object.
-    const FLAGS: u32 = 0x100_0000 | 0x2000_0000;
-    const CATEGORIES: u32 = 0x1004_0ed0;
-    if !plain_catalog(&catalog, level, level_key)
-        || catalog.object_flags & FLAGS != 0
-        || (level < 0 && catalog.object_flags & 0x800_0000 != 0)
-        || catalog.categories() & CATEGORIES != 0
-        || profile.first_subcategories & 0x8000_0000 != 0
+    // Stairs, stacked parts and wall finishes ask for more than is analysed,
+    // as does a building shell.
+    const FLAGS: u32 = FLOOR_CUT | 0x400_0000;
+    const CATEGORIES: u32 = 0x1_0000 | 0x2_0000 | 0x4_0000;
+    let categories = Product::of(&profile).categories;
+    if objects & FLAGS != 0
+        || (level < 0 && objects & 0x800_0000 != 0)
+        || categories & CATEGORIES != 0
+        || (level > 0 && profile.secondary_flags & STOREY_BELOW != 0)
+        || (level == 1 && level_key)
     {
         return fail(format!(
             "flags={:#x}/{:#x} wall={:#x} cutouts={} masks={:#x} build={:#x} subcategories={:#x} level_key={level_key}",
@@ -781,7 +877,7 @@ pub(super) fn own_area_subject(
             profile.first_subcategories
         ));
     }
-    if let Some(area) = areas.iter().find(|area| !area.known()) {
+    if let Some(area) = areas.iter().find(|area| !area.known(on_roof)) {
         return fail(format!("area={:08X}", area.name));
     }
     Ok(())
@@ -960,9 +1056,6 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
             format!("object={:016X} level={level} reason={reason}", subject.guid)
         })
     };
-    if subject.spatial.tree {
-        return fail("tree");
-    }
     let Some(key) = subject.catalog.filter(|key| key.type_id == types::OBJD) else {
         return fail("no_objd");
     };
@@ -974,26 +1067,8 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
     };
     if !subject.spatial.sim {
         // The lot test reads Steering only to waive the building zone check
-        // for a non-Sim, so a steered model follows the model rules below.
-        // Placement without a model, or of an effect, is not analysed.
-        let unanalysed = if !subject.spatial.model {
-            Some("no_model")
-        } else if subject.spatial.effect {
-            Some("effect")
-        } else {
-            None
-        };
-        if let Some(reason) = unanalysed {
-            return refuse("subject_catalog", || {
-                format!(
-                    "object={:016X} level={level} objd={:016X} reason={reason} steering={}/{}",
-                    subject.guid,
-                    key.instance,
-                    subject.spatial.steering,
-                    subject.spatial.steering_kind
-                )
-            });
-        }
+        // for a non-Sim, so a steered model follows the model rules below. An
+        // object without a model, or an effect, does so too.
         // On every storey, basements included, the same catalog conditions
         // apply as for objects placed along lot edges. A Footprint component
         // without an enabled placement area adds none. Movement flags do

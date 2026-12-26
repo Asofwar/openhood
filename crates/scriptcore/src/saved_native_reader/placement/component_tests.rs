@@ -258,14 +258,15 @@ fn an_effect_without_a_model_is_answered_as_an_object_without_one() {
 }
 
 #[test]
-fn a_tree_and_a_held_tree_stay_refused_by_name() {
+fn a_tree_without_its_box_and_a_held_tree_stay_refused_by_name() {
     let refused = (0, Some("subject_area".to_owned()));
+    let boxless = (0, Some("area_object".to_owned()));
     with_words(false, || {
         let tree = NativeSpatialComponents {
             tree: true,
             ..PLAIN
         };
-        assert_eq!(pose_answer(created(tree), 0, FREE_SPOT), refused);
+        assert_eq!(pose_answer(created(tree), 0, FREE_SPOT), boxless);
         // The box of what is held belongs to the box of its holder. A plain
         // holder keeps the answer it had.
         let tree = NativeSpatialComponents {
@@ -446,7 +447,7 @@ fn the_jigs_of_installed_events_are_answered() {
     let mut found = BTreeMap::new();
     installed_own_areas(|object, areas| {
         let own = subject::own_area_subject(object, 0, areas).is_ok();
-        let unknown = areas.iter().filter(|area| !area.known());
+        let unknown = areas.iter().filter(|area| !area.known(false));
         let mut refused: Vec<String> = unknown
             .map(|area| format!("{:#x}/{:#x}", area.intersection, area.surface))
             .collect();

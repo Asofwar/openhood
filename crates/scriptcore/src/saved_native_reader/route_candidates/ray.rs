@@ -1443,6 +1443,7 @@ mod tests {
             visible_for_los: true,
         };
         let mut shape = speedtree::Collision {
+            depth: 0.,
             half_height: 4.,
             radius: 1.,
             kind: 3,

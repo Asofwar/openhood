@@ -29,6 +29,8 @@ mod cuts;
 mod doors;
 #[path = "edited_lot_tests.rs"]
 mod edited_lots;
+#[path = "kind_tests.rs"]
+mod kinds;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "lot_edit_tests.rs"]
@@ -1145,7 +1147,8 @@ fn a_catalog_model_without_placement_areas_still_tests_the_tile_and_route_centre
         // has a diagonal wall, and the third has no supporting Sim floor.
         assert_eq!(place(MOVABLE_MODEL, 0x14), Ok(Some([2.5, 5., 0.5])));
         assert_eq!(place(MOVABLE_MODEL, 4), Ok(Some([1.5, 5., 1.5])));
-        assert_eq!(place(WALL_MODEL, 0x14), Err(Unsupported));
+        // Without an area of its own no wall is asked for.
+        assert_eq!(place(WALL_MODEL, 0x14), Ok(Some([2.5, 5., 0.5])));
     });
 }
 
@@ -1168,7 +1171,7 @@ fn catalog_rules_without_a_footprint_hold_on_upper_storeys() {
             assert!(accepts(model, level), "{level}");
             assert!(accepts(plain, level), "{level}");
             assert!(accepts(scrap, level), "{level}");
-            assert!(!accepts(wall, level), "{level}");
+            assert!(accepts(wall, level), "{level}");
         }
         // The storey below is checked above the ground floor.
         assert!(accepts(storey, 0) && accepts(storey, -1));
@@ -1214,8 +1217,8 @@ fn a_steered_model_follows_the_ordinary_model_rules() {
         assert_eq!(check(MOVABLE_MODEL, steered, 0), Ok(()));
         assert_eq!(check(MOVABLE_MODEL, steered, 1), Ok(()));
         assert_eq!(check(WALL_MODEL, steered, 1), Err(Unsupported));
-        // A subject without a model, or an effect, stays an exact refusal.
-        let unanalysed = [
+        // Neither a missing model nor an effect changes that.
+        let bare = [
             NativeSpatialComponents {
                 model: false,
                 ..steered
@@ -1225,8 +1228,8 @@ fn a_steered_model_follows_the_ordinary_model_rules() {
                 ..steered
             },
         ];
-        for spatial in unanalysed {
-            assert_eq!(check(FREE_MODEL, spatial, 0), Err(Unsupported));
+        for spatial in bare {
+            assert_eq!(check(FREE_MODEL, spatial, 0), Ok(()));
         }
     });
 }
@@ -3089,49 +3092,68 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
     });
 }
 
+/// The lot that [`with_second_lot`] adds.
+const OTHER: u64 = LOT + 1;
+
+/// The package with a second lot of the resources of the first, in this
+/// frame: its origin and heading.
+fn with_second_lot(package: &Package, frame: [f32; 4]) -> Package {
+    use crate::saved_world_objects::edit_lot_manager;
+    let mut writer = PackageWriter::new();
+    for entry in package.entries() {
+        let bytes = package.read(entry).unwrap();
+        writer.add(entry.tgi, &bytes, false).unwrap();
+        if entry.tgi.instance == LOT {
+            let key = Tgi {
+                instance: OTHER,
+                ..entry.tgi
+            };
+            let mut bytes = bytes.into_owned();
+            if key.type_id == types::LOT_LOCATION {
+                bytes[20..28].copy_from_slice(&OTHER.to_le_bytes());
+            }
+            if key.type_id == types::LDES {
+                bytes[38..54].copy_from_slice(&words(&frame.map(f32::to_bits)));
+            }
+            writer.add(key, &bytes, false).unwrap();
+        }
+    }
+    let roots = Tgi {
+        type_id: 0x9062_0000,
+        group: 1,
+        instance: 1,
+    };
+    writer.add(roots, &[2, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
+    let mut both = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    for lot in [LOT, OTHER] {
+        let (key, list) = edit_lot_manager(&both, lot, true).unwrap();
+        both = both.with_overlay(vec![(key, Some(list))]).unwrap();
+    }
+    both
+}
+
+/// Lets the reader know the second lot of this package.
+fn add_second_lot(reader: &mut crate::saved_native_reader::Reader, both: &Package) {
+    use crate::route_search::world::SearchCache;
+    reader.routes.cache = SearchCache::of_lots(both, [LOT, OTHER]);
+    let entries = both.entries().iter();
+    let mut locations = entries.filter(|e| e.tgi.type_id == types::LOT_LOCATION);
+    let other = locations.find(|e| e.tgi.instance == OTHER).unwrap();
+    let routing = reader.routing.as_mut().unwrap();
+    routing.add_lot(&both.read(other).unwrap()).unwrap();
+}
+
 /// The rebuild of a lot answers for the objects on that lot only.
 #[test]
 fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
-    use crate::{
-        route_search::world::SearchCache,
-        saved_native_reader::{
-            rooms::{built_slots, portal_slot},
-            SavedPlacedLocation,
-        },
-        saved_world_objects::edit_lot_manager,
+    use crate::saved_native_reader::{
+        rooms::{built_slots, portal_slot},
+        SavedPlacedLocation,
     };
     use oh_formats::lot::{ModularStairPlacement, ModularStairPoint};
     use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
-    const OTHER: u64 = LOT + 1;
     with_lot(|package| {
-        // A second lot with the resources of the first.
-        let mut writer = PackageWriter::new();
-        for entry in package.entries() {
-            let bytes = package.read(entry).unwrap();
-            writer.add(entry.tgi, &bytes, false).unwrap();
-            if entry.tgi.instance == LOT {
-                let key = Tgi {
-                    instance: OTHER,
-                    ..entry.tgi
-                };
-                let mut bytes = bytes.into_owned();
-                if key.type_id == types::LOT_LOCATION {
-                    bytes[20..28].copy_from_slice(&OTHER.to_le_bytes());
-                }
-                writer.add(key, &bytes, false).unwrap();
-            }
-        }
-        let roots = Tgi {
-            type_id: 0x9062_0000,
-            group: 1,
-            instance: 1,
-        };
-        writer.add(roots, &[2, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
-        let mut both = Package::from_bytes(writer.finish().unwrap()).unwrap();
-        for lot in [LOT, OTHER] {
-            let (key, list) = edit_lot_manager(&both, lot, true).unwrap();
-            both = both.with_overlay(vec![(key, Some(list))]).unwrap();
-        }
+        let both = with_second_lot(package, [0., 5., 0., 0.]);
         let end = |x, z| PortalEndpoint { x, z, level: 0 };
         let nowhere = |owner| PortalCost {
             owner,
@@ -3143,12 +3165,8 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
         edit(&|reader| {
-            reader.routes.cache = SearchCache::of_lots(&both, [LOT, OTHER]);
-            let entries = both.entries().iter();
-            let mut locations = entries.filter(|e| e.tgi.type_id == types::LOT_LOCATION);
-            let other = locations.find(|e| e.tgi.instance == OTHER).unwrap();
+            add_second_lot(reader, &both);
             let routing = reader.routing.as_mut().unwrap();
-            routing.add_lot(&both.read(other).unwrap()).unwrap();
             // A flight of two lanes, which names its slots without a table.
             let flight = ModularStairPlacement {
                 id: 1,

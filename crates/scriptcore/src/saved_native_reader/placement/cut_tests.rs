@@ -17,15 +17,23 @@ const MASK: Tgi = Tgi {
 };
 
 /// A door one tile wide on the back edge of its tile, cut from both sides.
-fn door_definition() -> Vec<u8> {
-    let plain = catalog_definition(0x15, &[0, 2, 0, 1, 1]);
+pub(super) fn door_definition() -> Vec<u8> {
+    door_of(1, 0)
+}
+
+/// A door with these object flags over its own tile and the next ones along X.
+pub(super) fn door_of(tiles: u8, flags: u32) -> Vec<u8> {
+    let plain = catalog_definition(0x15, &[flags, 2, 0, 1, 1]);
     // The cutout count, the script flag and nine words end the record.
     let count = plain.len() - 38;
     let mut body = plain[12..count].to_vec();
-    body.push(2);
-    for [from, to] in [[-0.5_f32, 0.5], [0.5, -0.5]] {
-        body.extend(words(&[from, -0.5, to, -0.5].map(f32::to_bits)));
-        body.extend(words(&[0, 1]));
+    body.push(2 * tiles);
+    for tile in 0..tiles {
+        for [from, to] in [[-0.5_f32, 0.5], [0.5, -0.5]] {
+            let [from, to] = [from, to].map(|x| x + f32::from(tile));
+            body.extend(words(&[from, -0.5, to, -0.5].map(f32::to_bits)));
+            body.extend(words(&[0, 1]));
+        }
     }
     body.extend(&plain[count + 1..]);
     let mut definition = words(&[0x15, 4 + body.len() as u32, 36]);
