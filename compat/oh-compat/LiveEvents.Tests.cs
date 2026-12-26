@@ -6,12 +6,15 @@ using System.Text.RegularExpressions;
 using OpenHood.Compat;
 using Sims3.Gameplay;
 using Sims3.Gameplay.Abstracts;
+using Sims3.Gameplay.ActorSystems;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
+using Sims3.Gameplay.Careers;
 using Sims3.Gameplay.Core;
 using Sims3.Gameplay.Objects.Vehicles;
 using Sims3.Gameplay.Services;
 using Sims3.Gameplay.Situations;
+using Sims3.Gameplay.Utilities;
 using Sims3.SimIFace;
 using Sims3.SimIFace.CAS;
 using Sims3.UI;
@@ -53,6 +56,11 @@ public static class LiveEventsTests
         VerifyEditorRefusals();
         VerifyHouseholdChoice();
         VerifyMoveIn();
+        VerifyHouseParty();
+        VerifyWatch();
+        VerifyAlarm();
+        VerifyBuffEnd();
+        VerifyWork();
         Console.WriteLine("Live events check passed.");
         return 0;
     }
@@ -371,6 +379,111 @@ public static class LiveEventsTests
         Require(Log.Count == 0, "a task that runs after the end asks for nothing");
     }
 
+    // Only grown Sims of other homes are guests.
+    private static void VerifyHouseParty()
+    {
+        object events = Request("house-party:2,house-party:9@2,house-party:x@3");
+        for (ulong id = 2; id < 6; id++)
+            LotManager.Actors.Add(new Sim("Guest " + id, id) { LotHome = id == 2 ? ada.LotHome : new Lot(id) });
+        LotManager.Actors[2].SimDescription.YoungAdultOrAbove = false;
+        SimClock.Time.Ticks = 100;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 house-party:2 in game minute 1: HouseParty; participants Ada Lane 0x0000000000000001");
+        var party = (HouseParty)Sims3.Gameplay.Autonomy.Situation.sAllSituations.Find(item => item is HouseParty);
+        Require(party.Lot == ada.LotHome && party.Invited == "Guest 4, Guest 5" && party.Starts == 160,
+            "the guests come in an hour: " + party.Invited + " at " + party.Starts);
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 2 house-party:9@2 only 2 such Sims are in the world; needs ");
+        Observe(events, 3);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 3 house-party:x@3 'x' is no number of guests; needs ");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(party);
+        Observe(events, 4);
+        RequireOnly("EVENT_END 1 house-party:2 after 3 game minutes: the last HouseParty is over; ");
+    }
+
+    // A session that loads a save in the middle of an event sees its end.
+    private static void VerifyWatch()
+    {
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Clear();
+        object events = Request("watch:burglar-situation,watch:x@2,watch:x@4");
+        var theft = new BurglarSituation(Service.Add("Burglar"), ada.LotHome) { Worker = new Sim("Bo Thief", 2) };
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 watch:burglar-situation in game minute 1: BurglarSituation; "
+            + "participants Bo Thief 0x0000000000000002");
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 2 watch:x@2 'x' is unknown; known are BurglarSituation; needs ");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(theft);
+        Observe(events, 3);
+        RequireOnly("EVENT_END 1 watch:burglar-situation after 2 game minutes: ");
+        Observe(events, 4);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 3 watch:x@4 no situation goes on; needs ");
+    }
+
+    // The first alarm due that calls the method rings, in the town or on a lot.
+    private static void VerifyAlarm()
+    {
+        object events = Request("alarm:holiday-is-over,alarm:nothing@2");
+        SimClock.Time.Ticks = 100;
+        var town = AlarmManager.Global;
+        town.Add(1, 400, HolidayIsOver);
+        town.Add(2, 110, VerifyAlarm);
+        var lot = new Lot(9) { AlarmManager = new AlarmManager() };
+        lot.AlarmManager.Add(3, 300, HolidayIsOver);
+        LotManager.AllLots.Clear();
+        LotManager.AllLots.Add(ada.LotHome);
+        LotManager.AllLots.Add(lot);
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Log.Count == 2 && Logged("EVENT_END 1 alarm:holiday-is-over after 0 game minutes: "
+            + "LiveEventsTests.HolidayIsOver is called now, not in 200 minutes"), "name the method and its time");
+        Require(lot.AlarmManager.Moved == "3 to 0" && town.Moved == null, "only the first one due is moved");
+        Log.Clear();
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 2 alarm:nothing@2 no alarm calls nothing; the alarms call HolidayIsOver, VerifyAlarm; needs ");
+        LotManager.AllLots.Clear();
+    }
+
+    private static void HolidayIsOver() { }
+
+    private static void VerifyBuffEnd()
+    {
+        object events = Request("buff-end:Germy,buff-end:on-fire@2");
+        var cold = new BuffInstance { mTimeoutCount = 900 };
+        ada.BuffManager.List[BuffNames.Germy] = cold;
+        ada.BuffManager.List[BuffNames.OnFire] = new BuffInstance { mTimeoutCount = -1 };
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 buff-end:Germy in game minute 1: has Germy; ");
+        Require(cold.mTimeoutCount == 0, "the game ends it, not the request");
+        ada.BuffManager.List.Remove(BuffNames.Germy);
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Log.Count == 2 && Logged("EVENT_END 1 buff-end:Germy after 1 game minutes: Germy is over")
+            && Logged("EVENT_REFUSED 2 buff-end:on-fire@2 OnFire has no end of its own now"), "a fire goes on");
+    }
+
+    // The selected Sim has no work, the child of the household goes to school.
+    private static void VerifyWork()
+    {
+        object events = Request("career-event,career-event@2");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 career-event Ada Lane 0x0000000000000001 has no career or school of that kind; needs ");
+        var school = new Career();
+        home.AllActors.Add(new Sim("Cid Lane", 2) { OccupationOrSchool = school });
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(school.Ran == 1 && Logged("EVENT_END 2 career-event@2 after 0 game minutes: Career ran EventDaily; "
+            + "participants Cid Lane 0x0000000000000002"), "take the one with work");
+    }
+
     // The game's clock stands in the editor: each frame shows the same minute.
     private static void VerifyEditor()
     {
@@ -637,11 +750,11 @@ public static class LiveEventsTests
             "Objects.Miscellaneous.Meteor", "Objects.Miscellaneous.MeteorShower", "Objects.Urnstone",
             "Objects.Vehicles.Boat", "Objects.Vehicles.BoatTaxi", "Objects.Vehicles.CarUFO", "PetSystems.StrayGoToLot",
             "Services.ServiceSituation",
-            "Situations.AlienAbductionSituation", "Situations.AlienSituation", "Situations.BarBrawlSituation",
+            "Autonomy.Situation", "Situations.HouseParty", "Situations.AlienAbductionSituation", "Situations.AlienSituation", "Situations.BarBrawlSituation",
             "Situations.ImprovedProtestSituation", "Situations.NpcParty", "Situations.ParentsLeavingTownSituation",
             "Situations.TrickOrTreatSituation", "Situations.UFOInvasionSituation", "Situations.WelcomeWagonSituation",
             "ProductVersion/EP1 EP2 EP3 EP4 EP5 EP6 EP7 EP8 EP9 EP10 EP11", "Weather/Rain", "Season/Summer",
-            "GameObjectHitType/Terrain", "Utilities.TimeUnit/Hours", "OutfitCategories/Everyday",
+            "GameObjectHitType/Terrain", "Utilities.TimeUnit/Hours Minutes", "OutfitCategories/Everyday",
             "Situations.Party+PartyType/NpcParty", "Interactions.InteractionPriorityLevel/UserDirected High",
             "PetSystems.PetPoolType/StrayCat StrayDog WildHorse Unicorn", "ActorSystems.Origin/None",
             "ActorSystems.BuffNames/Germy", "Services.ServiceType/Burglar Repoman FakeMetaAutonomy Magician", "Opportunities.OpportunityNames",
@@ -1065,6 +1178,7 @@ namespace Sims3.Gameplay.CAS
         public bool IsDead { get { return DeathStyle != DeathType.None; } }
         public bool IsHuman = true;
         public bool IsEP11Bot;
+        public bool YoungAdultOrAbove = true;
         public bool Baby;
         public bool IsPregnant;
         public bool IsVisuallyPregnant;
@@ -1151,8 +1265,107 @@ namespace Sims3.Gameplay.Autonomy
     }
 }
 
+namespace Sims3.Gameplay.Utilities
+{
+    public enum TimeUnit { Minutes, Hours }
+    public delegate void AlarmTimerCallback();
+    public struct AlarmHandle
+    {
+        private readonly uint id;
+        public AlarmHandle(uint id) { this.id = id; }
+        public override string ToString() { return id.ToString(); }
+    }
+
+    public struct DateAndTime
+    {
+        public long Ticks;
+    }
+
+    public static class SimClock
+    {
+        public static DateAndTime Time;
+        public static DateAndTime CurrentTime() { return Time; }
+        public static DateAndTime Add(DateAndTime time, TimeUnit unit, float delta)
+        {
+            return new DateAndTime { Ticks = time.Ticks + (long)delta * (unit == TimeUnit.Hours ? 60 : 1) };
+        }
+    }
+
+    public sealed class AlarmManager
+    {
+        private sealed class Timer
+        {
+            public DateAndTime AlarmDateAndTime;
+            public AlarmTimerCallback CallBack;
+        }
+
+        private static readonly AlarmManager sWorldAlarmManager = new AlarmManager();
+        private readonly Dictionary<AlarmHandle, List<Timer>> mTimers = new Dictionary<AlarmHandle, List<Timer>>();
+        public string Moved;
+        public static AlarmManager Global { get { return sWorldAlarmManager; } }
+
+        public void Add(uint id, long at, AlarmTimerCallback call)
+        {
+            mTimers[new AlarmHandle(id)] = new List<Timer>
+            {
+                new Timer { AlarmDateAndTime = new DateAndTime { Ticks = at }, CallBack = call }
+            };
+        }
+
+        public float GetTimeLeft(AlarmHandle handle, TimeUnit unit)
+        {
+            return mTimers[handle][0].AlarmDateAndTime.Ticks - SimClock.Time.Ticks;
+        }
+
+        public void SetNewAlarmTime(AlarmHandle handle, float time, TimeUnit unit)
+        {
+            Moved += handle + " to " + time;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Careers
+{
+    public sealed class Career
+    {
+        public int Ran;
+        public readonly CareerEventManager CareerEventManager = new CareerEventManager();
+
+        public sealed class EventDaily
+        {
+            public void RunEvent(Career career) { career.Ran++; }
+        }
+    }
+
+    public sealed class CareerEventManager
+    {
+        public Career.EventDaily GetRandomCareerEvent() { return new Career.EventDaily(); }
+    }
+}
+
 namespace Sims3.Gameplay.ActorSystems
 {
+    public enum BuffNames { Germy, OnFire }
+
+    public sealed class BuffInstance
+    {
+        public float mTimeoutCount;
+        public bool mTimeoutPaused;
+    }
+
+    public sealed class BuffManager
+    {
+        public readonly Dictionary<BuffNames, BuffInstance> List = new Dictionary<BuffNames, BuffInstance>();
+        public bool HasElement(BuffNames name) { return List.ContainsKey(name); }
+
+        public BuffInstance GetElement(BuffNames name)
+        {
+            BuffInstance found;
+            List.TryGetValue(name, out found);
+            return found;
+        }
+    }
+
     public sealed class InteractionQueue
     {
         public readonly List<Interactions.InteractionInstance> InteractionList =
@@ -1222,6 +1435,8 @@ namespace Sims3.Gameplay.Actors
 
         public SimDescription SimDescription { get; private set; }
         public Household Household { get; set; }
+        public Careers.Career OccupationOrSchool { get; set; }
+        public readonly ActorSystems.BuffManager BuffManager = new ActorSystems.BuffManager();
         public Lot LotHome { get; set; }
         public OutfitCategories CurrentOutfitCategory { get; set; }
         public ActorSystems.InteractionQueue InteractionQueue { get; private set; }
@@ -1249,6 +1464,7 @@ namespace Sims3.Gameplay.Core
         public Lot(ulong id) { this.id = id; }
         public ulong LotId { get { return id; } }
         public Household Household { get; set; }
+        public Utilities.AlarmManager AlarmManager = Utilities.AlarmManager.Global;
         public bool IsCommunityLot { get; set; }
         public bool IsWorldLot { get; set; }
         public bool IsResidentialLot { get { return !IsCommunityLot; } }
@@ -1370,6 +1586,22 @@ namespace Sims3.Gameplay.Services
 
 namespace Sims3.Gameplay.Situations
 {
+    public sealed class HouseParty : Autonomy.Situation
+    {
+        public readonly Sim Host;
+        public readonly string Invited;
+        public readonly long Starts;
+
+        public HouseParty(Lot lot, Sim host, List<SimDescription> guests, OutfitCategories clothes,
+            Utilities.DateAndTime start) : base(lot)
+        {
+            Host = host;
+            Invited = string.Join(", ", guests.ConvertAll(guest => guest.FullName).ToArray());
+            Starts = start.Ticks;
+            sAllSituations.Add(this);
+        }
+    }
+
     public sealed class UFOInvasionSituation : Autonomy.Situation
     {
         public static string Last;
