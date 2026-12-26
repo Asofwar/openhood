@@ -55,11 +55,13 @@ pub struct ExteriorRooms {
 }
 
 impl ExteriorRooms {
-    /// Reads both version-13 classification lists and retains the first list.
+    /// Reads both classification lists and retains the first one. A world of
+    /// the base game has version 9, a saved game version 13. The lists are the
+    /// same in both. Before version 8 the engine works the rooms out anew.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader::new(bytes, "room classification");
         let version = u16::from_le_bytes(reader.array()?);
-        if version != 13 {
+        if !(8..=13).contains(&version) {
             return Err(Error::Version {
                 kind: "room classification",
                 version: u32::from(version),
@@ -251,6 +253,15 @@ mod tests {
         assert!(outside.contains(17));
         assert!(!outside.contains(20));
         assert!(ExteriorRooms::parse(&bytes[..bytes.len() - 1]).is_err());
+
+        // The worlds of the base game were written by an earlier version.
+        bytes[0] = 9;
+        let outside = ExteriorRooms::parse(&bytes).unwrap();
+        assert!(outside.contains(17) && !outside.contains(20));
+        for other in [7, 14] {
+            bytes[0] = other;
+            assert!(ExteriorRooms::parse(&bytes).is_err());
+        }
     }
 
     proptest! {

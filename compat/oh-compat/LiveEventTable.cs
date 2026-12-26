@@ -343,7 +343,11 @@ namespace OpenHood.Compat
             new LiveEventEntry("opportunity", 9, "an opportunity the selected Sim may have", Opportunity),
             new LiveEventEntry("object", 10, "an object on the home lot with this debug interaction", ObjectEvent),
             new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory),
-            new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim)
+            new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim),
+            new LiveEventEntry("household", 13, "the choice of a household and a household of the town",
+                LiveEventHousehold.PlayExisting, LiveEventHousehold.IsMenuOpen),
+            new LiveEventEntry("move-in", 13, "the choice of a household, a family of the library and an empty house",
+                LiveEventHousehold.MoveIn, LiveEventHousehold.IsMenuOpen)
         };
 
         internal static string[] Names
@@ -1132,7 +1136,7 @@ namespace OpenHood.Compat
         }
 
         // Null while the game stands between two states.
-        private static string StateName(LiveGame game)
+        internal static string StateName(LiveGame game)
         {
             object state = game.Call(SubState, null);
             return state == null ? null

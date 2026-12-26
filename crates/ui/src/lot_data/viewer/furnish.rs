@@ -60,9 +60,6 @@ impl Furnished {
         let mut room_surfaces = structures::RoomSurfaces::default();
         let mut roof_details = RoofDetails::default();
         let (fences, fence_issues) = fences.apply(lot, &mut wall_heights, vfs, &mut appearance);
-        if !fence_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
         issues.extend(fence_issues);
         issues.extend(parts.attachments.apply(lot, vfs));
         issues.extend(parts.stairs.apply(lot, vfs, &mut appearance));
@@ -91,8 +88,6 @@ impl Furnished {
             room_surfaces = rooms.surfaces;
             room_surfaces.wall_classes =
                 installed::wall_classes(vfs, lot, parts.lowest_level, &parts.wall_products);
-        } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
         }
         if let Some(roof) = parts.roof {
             let (notes, details) = roof.apply(lot, vfs);
@@ -104,9 +99,6 @@ impl Furnished {
                     roof_details.near = gables.near;
                     roof_details.gable_atlas = gables.atlas;
                     for (reason, count) in gables.skipped {
-                        if wall_geometry == LotDetailStatus::Complete {
-                            wall_geometry = LotDetailStatus::Unknown;
-                        }
                         issues.push(format!("Built {count} walls under a roof uncut: {reason}"));
                     }
                 }
@@ -116,9 +108,6 @@ impl Furnished {
                 }
             }
         } else if !parts.upper_edges.is_empty() {
-            if wall_geometry == LotDetailStatus::Complete {
-                wall_geometry = LotDetailStatus::Unknown;
-            }
             issues.push("Built walls under a roof uncut: no roof definition".into());
         }
         let (saved, mut hanging, mut opening_issues) = installed::openings::collect(
@@ -139,9 +128,6 @@ impl Furnished {
         let openings = saved.with_fences(fences);
         let mut cuts = openings.apply(lot, &mut roof_details.near, vfs, parts.lowest_level, &[]);
         opening_issues.append(&mut cuts.issues);
-        if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
-            wall_geometry = LotDetailStatus::Unknown;
-        }
         issues.extend(opening_issues);
         Self {
             appearance,
@@ -227,22 +213,43 @@ impl Furnished {
     }
 }
 
-/// Every wall of the lot must have reached the mesh.
-pub(super) fn check_walls(
-    status: &mut LotDetailStatus,
+/// Names the walls of the lot that did not reach the mesh. They will not come
+/// any more, so that nobody has to wait for them.
+pub(super) fn name_missing_walls(
     lot: &LotSpec,
     structures: Option<&Structures>,
+    issues: &mut Vec<String>,
 ) {
-    if *status != LotDetailStatus::Complete {
-        return;
-    }
     let installed: BTreeSet<_> = structures
         .iter()
         .flat_map(|geometry| geometry.parts())
         .filter(|part| part.kind == StructureKind::Wall)
         .map(|part| (part.level, part.id))
         .collect();
-    if (lot.walls.iter()).any(|wall| !installed.contains(&(wall.level, wall.id))) {
-        *status = LotDetailStatus::Unknown;
+    let missing = (lot.walls.iter())
+        .filter(|wall| !installed.contains(&(wall.level, wall.id)))
+        .count();
+    if missing > 0 {
+        issues.push(format!("Built {missing} walls without geometry"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wall_without_geometry_is_named() {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let mut issues = Vec::new();
+        name_missing_walls(&lot, None, &mut issues);
+        assert_eq!(
+            issues,
+            [format!("Built {} walls without geometry", lot.walls.len())]
+        );
+        lot.walls.clear();
+        issues.clear();
+        name_missing_walls(&lot, None, &mut issues);
+        assert!(issues.is_empty());
     }
 }

@@ -12,9 +12,14 @@ namespace OpenHood.Compat
         internal readonly int Section;
         internal readonly string Needs;
         internal readonly Action<LiveEvent> Start;
+        // Set for an event of a state whose clock stands: it starts when the
+        // game is ready for it, not at a minute.
+        internal readonly Func<LiveGame, bool> Ready;
 
-        internal LiveEventEntry(string name, int section, string needs, Action<LiveEvent> start)
+        internal LiveEventEntry(string name, int section, string needs, Action<LiveEvent> start,
+            Func<LiveGame, bool> ready = null)
         {
+            Ready = ready;
             Name = name;
             Section = section;
             Needs = needs;
@@ -68,16 +73,34 @@ namespace OpenHood.Compat
             this.entry = entry;
             this.log = log;
             title = number + " " + request;
-            last = "not due before minute " + minute;
+            last = entry.Ready == null ? "not due before minute " + minute : "the game was not ready for it";
         }
 
         internal bool IsDue(long minute)
         {
-            if (step != Step.Waiting || minute < Minute)
+            if (step != Step.Waiting || !(entry.Ready == null ? minute >= Minute : IsReady()))
                 return false;
             step = Step.Starting;
             last = "the call of the game has not returned";
             return true;
+        }
+
+        internal bool WaitsForGame
+        {
+            get { return entry.Ready != null; }
+        }
+
+        private bool IsReady()
+        {
+            try
+            {
+                return entry.Ready(Game);
+            }
+            catch (Exception error)
+            {
+                Fail(error);
+                return false;
+            }
         }
 
         // Stops the start of an event with the condition that failed.
@@ -321,7 +344,7 @@ namespace OpenHood.Compat
             minute = now;
             foreach (var item in events)
             {
-                if (next && item.IsDue(now))
+                if ((next || item.WaitsForGame) && item.IsDue(now))
                 {
                     var started = item;
                     Start(started, () => started.Run(minute));

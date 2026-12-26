@@ -152,9 +152,104 @@ pub fn parse_modular_stair_groups(bytes: &[u8]) -> Result<Vec<ModularStairGroup>
     Ok(stairs)
 }
 
+/// The same stairs on another lot: `owner` names the objects there and `place`
+/// moves a point of the old lot. A flight keeps its direction towards the move.
+pub fn move_modular_stairs(
+    bytes: &[u8],
+    owner: impl Fn(u64) -> Option<u64>,
+    place: impl Fn([f32; 2]) -> [f32; 2],
+) -> Result<Vec<u8>, Error> {
+    const UNKNOWN: Error = Error::Invalid("modular stair without an object");
+    let groups = parse_modular_stair_groups(bytes)?;
+    let style = match u32::from_le_bytes(Reader::new(bytes, "modular stairs").array()?) {
+        5.. => 8,
+        _ => 2,
+    };
+    let base = place([0.; 2]);
+    let mut out = bytes.to_vec();
+    let mut put = |at: usize, value: &[u8]| out[at..at + value.len()].copy_from_slice(value);
+    // The parser has checked the length of every record.
+    let mut at = 8;
+    for group in &groups {
+        let stair = &group.placement;
+        let owner = owner(stair.owner).ok_or(UNKNOWN)?;
+        // The directions go by eighths of a turn: 0 is -Z, 2 is -X, 4 is +Z.
+        let ahead = match stair.orientation {
+            0 => [0., -1.],
+            2 => [-1., 0.],
+            4 => [0., 1.],
+            6 => [1., 0.],
+            _ => return Err(Error::Invalid("modular stair orientation")),
+        };
+        let ahead = place(ahead);
+        let orientation: u32 = match [ahead[0] - base[0], ahead[1] - base[1]] {
+            [_, z] if z < -0.5 => 0,
+            [x, _] if x < -0.5 => 2,
+            [_, z] if z > 0.5 => 4,
+            _ => 6,
+        };
+        at += 4 + style;
+        put(at, &owner.to_le_bytes());
+        put(at + 8, &orientation.to_le_bytes());
+        at += 12;
+        for end in [stair.from, stair.to] {
+            let [x, z] = place([end.x, end.z]);
+            put(at, &x.to_le_bytes());
+            put(at + 4, &z.to_le_bytes());
+            at += 12;
+        }
+        at += 4;
+        for railing in &group.railings {
+            at += 4 + style;
+            let [x, z] = place(railing.anchor);
+            put(at, &x.to_le_bytes());
+            put(at + 4, &z.to_le_bytes());
+            at += 8;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stairs_move_with_their_objects_and_turn_with_the_lot() -> Result<(), Error> {
+        for (version, style) in [(4u32, 2usize), (6, 8)] {
+            let mut bytes: Vec<_> = [version, 1, 21].map(u32::to_le_bytes).concat();
+            bytes.extend(vec![7; style]);
+            bytes.extend(123u64.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            for (x, z, level) in [(2f32, 9f32, 1i32), (3., 5., 0)] {
+                bytes.extend(x.to_le_bytes());
+                bytes.extend(z.to_le_bytes());
+                bytes.extend(level.to_le_bytes());
+            }
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend(vec![8; style]);
+            bytes.extend([2f32, 9.].map(f32::to_le_bytes).concat());
+            bytes.extend(0u32.to_le_bytes());
+
+            // A quarter of a turn on a lot that is ten metres deep.
+            let place = |[x, z]: [f32; 2]| [z, 10. - x];
+            let moved = move_modular_stairs(&bytes, |id| (id == 123).then_some(9), place)?;
+            let old = &parse_modular_stair_groups(&bytes)?[0];
+            let new = &parse_modular_stair_groups(&moved)?[0];
+            assert_eq!((new.placement.owner, new.placement.orientation), (9, 2));
+            assert_eq!([new.placement.from.x, new.placement.from.z], [9., 8.]);
+            assert_eq!([new.placement.to.x, new.placement.to.z], [5., 7.]);
+            assert_eq!(new.placement.from.level, 1);
+            assert_eq!(new.railings[0].anchor, [9., 8.]);
+            assert_eq!(
+                (new.style, new.railings[0].style),
+                (old.style, old.railings[0].style)
+            );
+            assert!(move_modular_stairs(&bytes, |_| None, place).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn version_three_keeps_the_catalog_ordinal_without_saved_finishes() {

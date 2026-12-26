@@ -214,6 +214,7 @@ fn refresh(
     lot.set_object_materials(&materials);
     lot.set_object_overlays(&overlays);
     lot.set_suppressed_models(&sources.materials.suppressed(lot.material_owners())?);
+    lot.set_gone_lights(&sources.materials.gone(lot.light_owners())?);
     lot.refresh_floor_marks(floor_marks::read(sources.floor_marks, id)?)
 }
 

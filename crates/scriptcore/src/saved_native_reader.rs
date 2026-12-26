@@ -4456,7 +4456,15 @@ fn report_unmanaged(reader: &mut Reader) {
             *reported = true;
             let prop = reader.prop_origins.remove(&guid);
             if sacs::query_trace() {
-                eprintln!("{}", sacs::scene_entry_line(native, guid, prop.as_ref()));
+                let object = reader
+                    .world
+                    .handle_for_guid(guid)
+                    .and_then(|handle| reader.world.get(handle));
+                let parts = object.map(|o| (o.catalog, o.spatial.effect, o.spatial.tree));
+                eprintln!(
+                    "{} catalog/effect/tree={parts:?}",
+                    sacs::scene_entry_line(native, guid, prop.as_ref())
+                );
             }
             let count = reader.unimplemented.entry(native).or_default();
             *count = count.saturating_add(1);

@@ -200,7 +200,7 @@ impl LotRebuild {
             job.light_every_room();
             job
         });
-        let mut wall_geometry = furnished.wall_geometry;
+        let wall_geometry = furnished.wall_geometry;
         let (lowest_level, display_level) = (furnished.lowest_level, furnished.display_level);
         let mut saved = lot.clone();
 
@@ -262,11 +262,10 @@ impl LotRebuild {
                 Ok((structures, mesh))
             })
             .transpose()?;
-        furnish::check_walls(
-            &mut wall_geometry,
-            &lot,
-            structures.as_ref().map(|(structures, _)| structures),
-        );
+        if wall_geometry == LotDetailStatus::Complete {
+            let structures = structures.as_ref().map(|(structures, _)| structures);
+            furnish::name_missing_walls(&lot, structures, &mut issues);
+        }
         finishes.built = build.revision;
         finishes.revision = live.revision;
         finishes.active = rows;

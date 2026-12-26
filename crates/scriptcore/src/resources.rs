@@ -819,7 +819,7 @@ pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
     if crate::download_content::install::contains(key) {
         return true;
     }
-    (key.type_id != XML && save_resource_scope::contains(key))
+    save_resource_scope::contains(key)
         || user_outfits::contains(key)
         || user_presets::has_color(*key)
         || (!user_presets::removed_color(*key)
@@ -881,7 +881,12 @@ pub(crate) fn load_xml(instance: u64, group: u32, type_id: u32) -> *mut c_void {
         group,
         instance,
     };
-    let load = || parse_resource(player_vfs()?, resources.parser, key);
+    let load = || {
+        let own = save_resource_scope::with_resource(&key, |bytes| {
+            Ok(parse_xml(resources.parser, bytes, &format!("{key} world")))
+        })?;
+        own.map_or_else(|| parse_resource(player_vfs()?, resources.parser, key), Ok)
+    };
     catch_unwind(|| match load() {
         Ok(document) => document,
         Err(error) => {
@@ -922,16 +927,21 @@ pub(crate) fn load_xml_text(instance: u64, group: u32, type_id: u32) -> *const u
         group,
         instance,
     };
-    catch_unwind(
-        || match player_vfs().and_then(|packages| lpstr_resource(packages, key)) {
-            Ok(text) => text,
-            Err(error) => {
-                let _ = writeln!(io::stderr().lock(), "Cannot read XML text {key}: {error:#}");
-                ptr::null()
-            }
-        },
-    )
+    catch_unwind(|| match document_text(key) {
+        Ok(text) => text,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "Cannot read XML text {key}: {error:#}");
+            ptr::null()
+        }
+    })
     .unwrap_or(ptr::null())
+}
+
+fn document_text(key: Tgi) -> Result<*const u8> {
+    match save_resource_scope::with_resource(&key, script_text)? {
+        Some(text) => Ok(text),
+        None => lpstr_resource(player_vfs()?, key),
+    }
 }
 
 fn lpstr_resource(packages: &Vfs, key: Tgi) -> Result<*const u8> {
@@ -949,7 +959,7 @@ fn script_text(bytes: &[u8]) -> Result<*const u8> {
 }
 
 /// Every key of a type that `resource_exists` finds: the installed packages
-/// and, except for XML, the mounted save world.
+/// and the mounted world.
 pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
     // A part search enumerates every mounted CASP key, even if the part
     // cannot be used by this installation's product mask.
@@ -965,9 +975,7 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
         keys.retain(|&k| !user_presets::removed_color(k));
         keys.extend(user_presets::color_keys(type_id));
     }
-    if type_id != XML {
-        keys.extend(save_resource_scope::keys_of_type(type_id));
-    }
+    keys.extend(save_resource_scope::keys_of_type(type_id));
     keys
 }
 
@@ -1031,7 +1039,7 @@ pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
         group,
         instance,
     };
-    let saved = type_id != XML && save_resource_scope::contains(&key);
+    let saved = save_resource_scope::contains(&key);
     u32::from(saved)
         + u32::from(user_outfits::contains(&key))
         + resource_packages(type_id)
@@ -1052,7 +1060,7 @@ fn counted_resource(vfs: &Vfs, type_id: u32, group: u32, instance: u64) -> u32 {
 
 fn indexed_bytes(index: u32, key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let mut index = index as usize;
-    if key.type_id != XML && save_resource_scope::contains(&key) {
+    if save_resource_scope::contains(&key) {
         if index == 0 {
             return save_resource_scope::with_resource(&key, |data| {
                 ensure!(
@@ -1723,6 +1731,47 @@ mod tests {
             CoTaskMemFree(block);
             CoTaskMemFree(empty);
         }
+        Ok(())
+    }
+
+    /// The table of a town's residents. A town without one keeps its families;
+    /// with the table of another town the scripts take every family away.
+    #[test]
+    fn a_document_of_the_played_world_is_read_from_it() -> anyhow::Result<()> {
+        use oh_dbpf::{Package, PackageWriter};
+        use std::{ffi::CStr, sync::Arc};
+        extern "system" {
+            fn CoTaskMemFree(block: *mut std::ffi::c_void);
+        }
+
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Tgi {
+            type_id: types::XML,
+            group: 0,
+            instance: 0x9876_5432_10fe_dcba,
+        };
+        assert!(!super::resource_exists_by_key(&key));
+        let mut writer = PackageWriter::new();
+        writer.add(key, b"<Town/>", true)?;
+        let package = Arc::new(Package::from_bytes(writer.finish()?)?);
+        let world = crate::save_resource_scope::mount_saved_world(package, None, None)?;
+        assert!(super::resource_exists_by_key(&key));
+        assert_eq!(super::count_resources(key.instance, 0, types::XML), 1);
+        assert_eq!(
+            super::indexed_bytes(0, key)?.as_deref(),
+            Some(&b"<Town/>"[..])
+        );
+        assert!(super::keys_of_type(types::XML).contains(&key));
+        let text = super::document_text(key)?;
+        drop(world);
+        // SAFETY: the call returned an owned string with a terminator.
+        unsafe {
+            assert_eq!(CStr::from_ptr(text.cast()).to_str()?, "<Town/>");
+            CoTaskMemFree(text.cast_mut().cast());
+        }
+        assert!(!super::resource_exists_by_key(&key));
         Ok(())
     }
 

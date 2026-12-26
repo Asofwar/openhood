@@ -819,3 +819,44 @@ fn an_unreadable_folder_of_mods_costs_only_its_own_packages() {
     assert_eq!(winner(&vfs), "Mods/Packages/a");
     assert_eq!(vfs.copy_count(&KEY).unwrap(), 2);
 }
+
+#[test]
+fn a_document_of_a_world_is_found_in_no_other_world() {
+    let temp = tempfile::tempdir().unwrap();
+    let document = Tgi {
+        type_id: 0x0333_406C,
+        group: 0,
+        instance: 7,
+    };
+    let common = Tgi {
+        instance: 8,
+        ..document
+    };
+    let picture = Tgi {
+        type_id: 0x00B2_D882,
+        ..document
+    };
+    let base = temp.path().join("base.package");
+    package(&base, &[(common, b"game", false)]);
+    let world = temp.path().join("Town.world");
+    package(
+        &world,
+        &[
+            (picture, b"picture", false),
+            (document, b"town", false),
+            (common, b"town", false),
+        ],
+    );
+    let sources = vec![Source::new(&base, 0), Source::new(&world, 1)];
+    let index = temp.path().join("index");
+    // The second mount reads the kept index.
+    for cached in [false, true] {
+        let vfs = Vfs::with_cache(sources.clone(), &index).unwrap();
+        assert_eq!(vfs.cache_hit(), cached);
+        assert!(vfs.find(&document).is_none());
+        assert_eq!(vfs.copy_count(&common).unwrap(), 1);
+        let read = |key| vfs.read(&vfs.get(key).unwrap()).unwrap().into_owned();
+        assert_eq!(read(&common), b"game");
+        assert_eq!(read(&picture), b"picture");
+    }
+}

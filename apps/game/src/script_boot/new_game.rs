@@ -176,6 +176,100 @@ fn installed_worlds_start_their_scripts() -> Result<()> {
     Ok(())
 }
 
+const PLAY: &str = "script_boot::new_game::one_household_of_an_installed_world";
+/// How long the town may take to offer and to start a household.
+const PLAY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Plays until the parent has read what it waits for and ends the process.
+fn play_on(host: &mut ScriptHost, _library: &Path) -> Result<i64> {
+    let started = Instant::now();
+    let (mut frames, mut told) = (0, 0);
+    while started.elapsed() < PLAY_LIMIT {
+        let ticks = host.advance(-1)?;
+        frames += 1;
+        let minutes = started.elapsed().as_secs() / 30;
+        if minutes > told {
+            told = minutes;
+            println!("PLAYED {frames} frames, {ticks} ticks");
+        }
+    }
+    anyhow::bail!("nobody ended the session")
+}
+
+#[test]
+#[ignore = "a child process of a_household_of_an_installed_world_is_played"]
+fn one_household_of_an_installed_world() -> Result<()> {
+    if std::env::var_os(CHILD).is_none() {
+        return Ok(());
+    }
+    run_driven(Some(play_on))
+}
+
+/// Chooses a household of the town with the game's own panels and plays on
+/// for a while. Prints the refusals of the whole session.
+///
+/// `OPENHOOD_TEST_WORLD` names another world file than Sunset Valley.
+/// `OPENHOOD_LIVE_EVENT` chooses another household, or `move-in`, which must
+/// leave no furniture of the sold house.
+#[test]
+#[ignore = "requires the installed game, a GPU, the Mono SDK and the matching ScriptCore DLL"]
+fn a_household_of_an_installed_world_is_played() -> Result<()> {
+    let scratch = configured_path("OPENHOOD_BOOT_SCRATCH")?.join("new-game-play");
+    fs::create_dir_all(&scratch)?;
+    let log_path = scratch.join("session.log");
+    let log = fs::File::create(&log_path)?;
+    let world = std::env::var("OPENHOOD_TEST_WORLD").unwrap_or_else(|_| "Sunset Valley".into());
+    let event = std::env::var("OPENHOOD_LIVE_EVENT").unwrap_or_else(|_| "household".into());
+    let mut session = Command::new(std::env::current_exe()?)
+        .args(["--exact", PLAY, "--ignored", "--nocapture"])
+        .env(CHILD, "1")
+        .env("OPENHOOD_BOOT_WORLD", format!("{world}.world"))
+        .env_remove("OPENHOOD_BOOT_SAVE")
+        .env("OPENHOOD_BOOT_LIVE", "1")
+        .env("OPENHOOD_BOOT_SCRATCH", &scratch)
+        .env("OPENHOOD_BOOT_RANDOM_SEED", "5")
+        .env("OPENHOOD_LIVE_EVENT", event)
+        .env(NO_DIALOGS, "1")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    let started = Instant::now();
+    let read =
+        || Ok::<_, std::io::Error>(String::from_utf8_lossy(&fs::read(&log_path)?).into_owned());
+    let mut played = None;
+    let ended = loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if let Some(status) = session.try_wait()? {
+            break format!("the session ended with {status}");
+        }
+        let log = read()?;
+        if let Some(line) = log.lines().find(|line| line.contains(": EVENT_REFUSED ")) {
+            break line.to_owned();
+        }
+        if played.is_none() && log.lines().any(|line| line.contains(" is played")) {
+            played = Some(Instant::now());
+        }
+        if played.is_some_and(|since| since.elapsed().as_secs() > 60) {
+            break String::new();
+        }
+        if started.elapsed() > PLAY_LIMIT {
+            break "no household within the time".into();
+        }
+    };
+    let _ = session.kill();
+    session.wait()?;
+    let log = read()?;
+    for (what, count) in &Start::read(&log).refusals {
+        println!("REFUSED\t{world}\t{count}\t{what}");
+    }
+    ensure!(ended.is_empty(), "{ended}");
+    // `move-in` buys the house without its furniture.
+    let left = log.lines().find(|line| line.contains(" are gone, left "));
+    ensure!(left.is_none(), "{left:?}");
+    Ok(())
+}
+
 #[test]
 fn a_log_names_its_first_refusal_and_counts_the_rest() {
     let log = "BOOT_STAGE\tcompleted original InitObjects callbacks (12)\n\

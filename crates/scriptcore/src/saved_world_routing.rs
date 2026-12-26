@@ -838,6 +838,16 @@ impl SavedWorldRouting {
         }
     }
 
+    /// The content of a lot was replaced: read its stairs again, and let its
+    /// ground be drawn again when it next comes into focus.
+    #[cfg(native_stubs)]
+    pub(crate) fn renew_building(&mut self, package: &Package, lot: u64) {
+        self.grounds.take(&lot);
+        self.stairs.retain(|key, _| key.0 != lot);
+        self.stairs
+            .extend(stairs::read_lots(package, |id| id == lot));
+    }
+
     /// Name a refusal that leaves the session running, once for each owner.
     pub(crate) fn refuse_once(&mut self, call: &'static str, owner: u64, reason: &str) {
         if self.refused.insert((call, owner)) {

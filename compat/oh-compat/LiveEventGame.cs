@@ -83,6 +83,7 @@ namespace OpenHood.Compat
         };
 
         private static readonly LiveMember SelectedActor = LiveMember.Value("Core.PlumbBob", "SelectedActor");
+        private static readonly LiveMember ActiveHousehold = LiveMember.Value("CAS.Household", "ActiveHousehold");
         private static readonly LiveMember HouseholdActors = LiveMember.Value("CAS.Household", "AllActors");
         private static readonly LiveMember SimDescriptionOf = LiveMember.Value("Actors.Sim", "SimDescription");
         private static readonly LiveMember FullName = LiveMember.Value("CAS.SimDescription", "FullName");
@@ -221,7 +222,12 @@ namespace OpenHood.Compat
 
         internal List<object> Family
         {
-            get { return Items(Get(HouseholdActors, household)); }
+            get
+            {
+                // A new game gets its household in the session.
+                object family = household ?? Get(ActiveHousehold);
+                return family == null ? new List<object>() : Items(Get(HouseholdActors, family));
+            }
         }
 
         internal object Description(object sim)

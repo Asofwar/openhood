@@ -342,6 +342,11 @@ fn a_lot_saved_without_contours_answers_with_its_own_ground() -> Result<()> {
         }
         drop(readers);
         assert!(crate::saved_native_reader::take_refusals().is_empty());
+        // A house of the library brings a ground of its own.
+        crate::saved_native_reader::inventory::finish_lot(ID, &[]);
+        let readers = crate::saved_native_reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(reader.routing.as_ref().unwrap().grounds().is_empty());
     }
     Ok(())
 }

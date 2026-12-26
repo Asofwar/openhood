@@ -2084,8 +2084,12 @@ mod tests {
         assert_eq!(with_object(1, |s| s.location.unwrap().flags), Some(0x10));
         assert!((object_forward(2)[0] - 1.).abs() < 1.0e-6);
         remove_object_from_manager(1);
+        // The files of the lot list both objects for as long as it is open.
+        let undrawn = || super::super::scene_entry::suppressed_models(&[1, 2]);
+        assert_eq!(undrawn(), Some(vec![]));
         assert_eq!(destroy_saved(1)?, Some(true));
         assert_eq!(destroy_saved(1)?, None);
+        assert_eq!(undrawn(), Some(vec![1]));
         assert_eq!(object_display_position(1), [0.; 3]);
         assert_eq!(nearby(new), [2]);
         assert!(mounted.unsupported_calls()?.is_empty());

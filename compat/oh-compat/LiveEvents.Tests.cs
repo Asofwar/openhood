@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using OpenHood.Compat;
 using Sims3.Gameplay;
+using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Core;
@@ -15,6 +16,7 @@ using Sims3.SimIFace;
 using Sims3.SimIFace.CAS;
 using Sims3.UI;
 using Sims3.UI.CAS;
+using Sims3.UI.GameEntry;
 
 public static class LiveEventsTests
 {
@@ -49,6 +51,8 @@ public static class LiveEventsTests
         VerifyOpenEvents();
         VerifyEditor();
         VerifyEditorRefusals();
+        VerifyHouseholdChoice();
+        VerifyMoveIn();
         Console.WriteLine("Live events check passed.");
         return 0;
     }
@@ -436,6 +440,116 @@ public static class LiveEventsTests
         RequireOnly("EVENT_END 1 cas:mirror after 0 game minutes: the game is in LiveMode again");
     }
 
+    // The clock stands in the choice, so the event follows the menu.
+    private static void VerifyHouseholdChoice()
+    {
+        var family = new Household { Name = "Bell Family" };
+        home = null;
+        object events = Request("household:bell-family", false);
+        LotManager.AllLots.Clear();
+        LotManager.AllLots.Add(new Lot(3));
+        LotManager.AllLots.Add(new Lot(4) { Household = new Household { Name = "Locked" } });
+        LotManager.AllLots.Add(new Lot(5) { Household = family });
+        PlayFlowModel.Singleton = new PlayFlowModel { Offered = 5 };
+        PlayFlowController.Singleton = null;
+        Observe(events, 0);
+        GameStates.Enter(InWorldState.SubState.PlayFlow);
+        Observe(events, 0);
+        var choice = PlayFlowController.Singleton = new PlayFlowController();
+        Observe(events, 0);
+        Require(Simulator.Tasks.Count == 0 && Log.Count == 0, "wait for the menu");
+        choice.ActivateFlow(choice.MenuFlow);
+        Observe(events, 0);
+        Simulator.RunTasks();
+        Require(PlayFlowModel.Singleton.SelectedLotId == 5, "select the house on the map");
+        RequireOnly("EVENT_START 1 household:bell-family in game minute 0: household Bell Family on lot 0000000000000005 is selected");
+        var flow = (PlayFlowInWorldFlow)choice.InWorldFlow;
+        Observe(events, 0);
+        Simulator.RunTasks();
+        Require(flow.Accepted == 5 && choice.Played == 0, "accept the card once, and wait for its picture");
+        choice.IsHouseholdZooping = false;
+        Observe(events, 0);
+        Simulator.RunTasks();
+        Observe(events, 0);
+        Require(choice.Played == 1 && Simulator.Tasks.Count == 0, "press play once");
+        Household.ActiveHousehold = family;
+        GameStates.Enter(InWorldState.SubState.LiveMode);
+        Log.Clear();
+        Observe(events, 0);
+        RequireOnly("EVENT_END 1 household:bell-family after 0 game minutes: household Bell Family on lot 0000000000000005 is played");
+
+        events = Request("household:nobody", false);
+        GameStates.Enter(InWorldState.SubState.PlayFlow);
+        choice.ActivateFlow(choice.MenuFlow);
+        Observe(events, 0);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 household:nobody 'nobody' is unknown; offered are Bell-Family 0000000000000005");
+
+        // In a new game the family of the other events is the played one.
+        events = Request("household", false);
+        Observe(events, 50);
+        Stop(events);
+        RequireOnly("EVENT_OPEN 1 household the game was not ready for it");
+        Household.ActiveHousehold = null;
+        LotManager.AllLots.Clear();
+    }
+
+    private static void VerifyMoveIn()
+    {
+        home = null;
+        var town = new Lot(9) { IsWorldLot = true };
+        var ground = new Lot(3) { Bare = true };
+        var taken = new Lot(4) { Household = new Household { Name = "Owners" } };
+        var dear = new Lot(5) { Cost = 30000 };
+        var house = new Lot(6) { Cost = 9000 };
+        LotManager.AllLots.Clear();
+        LotManager.AllLots.AddRange(new[] { town, ground, taken, dear, house });
+        World.Bare = id => LotManager.AllLots.Exists(lot => lot.LotId == id && lot.Bare);
+        var bin = BinModel.Singleton;
+        bin.ExportBinContents.Clear();
+        bin.ExportBinContents.Add(new SavedFamily { HouseholdName = "With House", LotId = 7, HouseholdFunds = 1 });
+        bin.ExportBinContents.Add(new SavedFamily { HouseholdName = "Goth", LotId = ulong.MaxValue, HouseholdFunds = 20000 });
+        object events = Request("move-in:goth", false);
+        PlayFlowModel.Singleton = new PlayFlowModel();
+        var choice = PlayFlowController.Singleton = new PlayFlowController();
+        GameStates.Enter(InWorldState.SubState.PlayFlow);
+        choice.ActivateFlow(choice.MenuFlow);
+        Observe(events, 0);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 move-in:goth in game minute 0: library household Goth on lot 0000000000000006 is asked to play");
+        Require(((PlayFlowImportFlow)choice.ImportFlow).Accepted == "Goth", "accept the card of the family");
+        var chair = new GameObject(21);
+        var lamp = new GameObject(22);
+        Queries.Objects.Clear();
+        Queries.Objects.AddRange(new object[] { chair, lamp, new GameObject(23) { Stays = true }, ada });
+        Observe(events, 0);
+        Simulator.RunTasks();
+        Require(PlayFlowModel.Singleton.Bought == "Goth 6 False", "buy the house once, unfurnished");
+        Require(Queries.AskedLot == 6, "look at the furniture of the bought house");
+        chair.HasBeenDestroyed = true;
+        Household.ActiveHousehold = new Household { Name = "Another" };
+        GameStates.Enter(InWorldState.SubState.LiveMode);
+        Log.Clear();
+        Observe(events, 0);
+        RequireOnly("EVENT_STATE 1 move-in:goth library household Goth on lot 0000000000000006: the game is in LiveMode");
+        house.Household = Household.ActiveHousehold;
+        Observe(events, 0);
+        RequireOnly("EVENT_END 1 move-in:goth after 0 game minutes: library household Goth on lot 0000000000000006 is played, "
+            + "1 of 2 pieces of furniture are gone, left GameObject 0x0000000000000016");
+        Queries.Objects.Clear();
+
+        house.Household = null;
+        house.Cost = 20001;
+        events = Request("move-in", false);
+        GameStates.Enter(InWorldState.SubState.PlayFlow);
+        choice.ActivateFlow(choice.MenuFlow);
+        Observe(events, 0);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 move-in no empty house costs 20000 or less");
+        Household.ActiveHousehold = null;
+        LotManager.AllLots.Clear();
+    }
+
     private static void VerifyEditorRefusals()
     {
         foreach (string argument in new[] { "swim", "edit-", "edit-0", "edit--5", "new-x" })
@@ -485,9 +599,9 @@ public static class LiveEventsTests
             Require(!string.IsNullOrEmpty((string)field("Needs")) && field("Start") != null, known + " says what it needs");
             sections.Add((int)field("Section"));
         }
-        for (int section = 1; section <= 12; section++)
+        for (int section = 1; section <= 13; section++)
             Require(sections.Contains(section), "an event of section " + section);
-        Require(sections.Count == 12, "no other section");
+        Require(sections.Count == 13, "no other section");
     }
 
     private static void VerifyInstalledMembers(string directory)
@@ -496,7 +610,7 @@ public static class LiveEventsTests
         foreach (string name in new[] { "ScriptCore", "SimIFace", "UI", "Sims3GameplayObjects", "Sims3GameplaySystems" })
             assemblies.Add(Assembly.LoadFrom(System.IO.Path.Combine(directory, name + ".dll")));
         var compat = typeof(BootTrace).Assembly;
-        foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable" })
+        foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable", "LiveEventHousehold" })
             RuntimeHelpers.RunClassConstructor(compat.GetType("OpenHood.Compat." + name, true).TypeHandle);
         object game = Activator.CreateInstance(compat.GetType("OpenHood.Compat.LiveGame", true), Any, null,
             new object[] { assemblies.ToArray(), null }, null);
@@ -629,7 +743,14 @@ namespace Sims3.SimIFace
     public static class Queries
     {
         public static readonly List<object> Objects = new List<object>();
+        public static ulong AskedLot;
         public static object[] GetObjects(Type type) { return Objects.FindAll(type.IsInstanceOfType).ToArray(); }
+
+        public static object[] GetObjects(Type type, ulong lot)
+        {
+            AskedLot = lot;
+            return GetObjects(type);
+        }
     }
 
     public static class Simulator
@@ -649,10 +770,12 @@ namespace Sims3.SimIFace
         // The game's task ends an exception without a word.
         public static void RunTasks()
         {
-            foreach (Sims3.Gameplay.OneShotFunctionTask task in Tasks)
+            // A task may add another one.
+            var due = Tasks.ToArray();
+            Tasks.Clear();
+            foreach (Sims3.Gameplay.OneShotFunctionTask task in due)
                 try { task.Function(); }
                 catch (Exception) { Dropped++; }
-            Tasks.Clear();
         }
     }
 }
@@ -698,13 +821,111 @@ namespace Sims3.UI.CAS
     }
 }
 
+namespace Sims3.SimIFace
+{
+    public struct Vector2 { }
+
+    public static class World
+    {
+        public static Predicate<ulong> Bare;
+        public static bool LotIsEmpty(ulong lot) { return Bare(lot); }
+    }
+}
+
+namespace Sims3.UI.GameEntry
+{
+    public enum MaptagTypes : ulong { None, AvailableHousehold = 128 }
+    public enum LotValidity { Invalid, Unavailable, Valid }
+    public sealed class UIBinInfo { public ulong LotId; }
+
+    public interface IExportBinContents
+    {
+        ulong LotId { get; }
+        string HouseholdName { get; }
+        int HouseholdFunds { get; }
+        bool HasHumanSims();
+    }
+
+    public sealed class PlayFlowController
+    {
+        public interface IFlow { }
+        public enum NavigationType { Next, Play }
+        private sealed class Menu : IFlow { }
+
+        private readonly IFlow menu = new Menu(), town = new PlayFlowInWorldFlow(), library = new PlayFlowImportFlow();
+        private IFlow mCurrentFlow;
+        public int Played;
+        public static PlayFlowController Singleton { get; set; }
+        public IFlow MenuFlow { get { return menu; } }
+        public IFlow InWorldFlow { get { return town; } }
+        public IFlow ImportFlow { get { return library; } }
+        public bool IsHouseholdZooping { get; set; }
+        public void ActivateFlow(IFlow flow) { mCurrentFlow = flow; }
+        private void MaptagSelected(ulong lot, MaptagTypes type, Vector2 mouse)
+        {
+            if (mCurrentFlow == town && type == MaptagTypes.AvailableHousehold)
+                PlayFlowModel.Singleton.SelectedLotId = lot;
+        }
+        public void OnNavigation(NavigationType type) { Played += type == NavigationType.Play ? 1 : 0; }
+    }
+
+    internal sealed class PlayFlowImportFlow : PlayFlowController.IFlow
+    {
+        public string Accepted;
+        public void HouseholdSelectApproved(IExportBinContents family) { Accepted += family.HouseholdName; }
+    }
+
+    internal sealed class PlayFlowInWorldFlow : PlayFlowController.IFlow
+    {
+        private enum Substate { WelcomeState, ChosenState }
+        private Substate mCurrSubState;
+        public ulong Accepted;
+        public void HouseholdSelectApproved(UIBinInfo card)
+        {
+            Accepted += card.LotId;
+            mCurrSubState = Substate.ChosenState;
+            PlayFlowController.Singleton.IsHouseholdZooping = true;
+        }
+        public override string ToString() { return mCurrSubState.ToString(); }
+    }
+}
+
 namespace Sims3.Gameplay
 {
     public delegate void Function();
 
+    public sealed class PlayFlowModel
+    {
+        public static PlayFlowModel Singleton { get; set; }
+        public ulong Offered;
+        public ulong SelectedLotId { get; set; }
+        public string Bought;
+        public void PlayBinHousehold(IExportBinContents family, ulong lot, bool furnished)
+        {
+            Bought += family.HouseholdName + " " + lot + " " + furnished;
+        }
+        public LotValidity GetLotValidity(ulong lot) { return lot == Offered ? LotValidity.Valid : LotValidity.Unavailable; }
+    }
+
+    public sealed class SavedFamily : IExportBinContents
+    {
+        public ulong LotId { get; set; }
+        public string HouseholdName { get; set; }
+        public int HouseholdFunds { get; set; }
+        public bool HasHumanSims() { return true; }
+    }
+
+    public sealed class BinModel
+    {
+        private readonly List<IExportBinContents> families = new List<IExportBinContents>();
+        public List<IExportBinContents> ExportBinContents { get { return families; } }
+        public static readonly BinModel Singleton = new BinModel();
+        public UIBinInfo GetLotInfo(ulong lot) { return new UIBinInfo { LotId = lot }; }
+    }
+
     public static class InWorldState
     {
-        public enum SubState { LiveMode, BuyMode, CASFullMode, CASDresserMode, CASMirrorMode, None }
+        public enum SubState { LiveMode, BuyMode, CASFullMode, CASDresserMode, CASMirrorMode, PlayFlow, None }
     }
 
     public sealed class InWorldSubState
@@ -778,6 +999,8 @@ namespace Sims3.Gameplay.Abstracts
     {
         public GameObject(ulong id) { ObjectId = new ObjectGuid(id); }
         public ObjectGuid ObjectId { get; private set; }
+        public bool Stays;
+        public bool StaysAfterEvict() { return Stays; }
         public Vector3 Position { get; set; }
         public bool IsOutside { get; set; }
     }
@@ -860,6 +1083,8 @@ namespace Sims3.Gameplay.CAS
         private readonly List<Sim> actors = new List<Sim>();
         public List<Sim> AllActors { get { return actors; } }
         public int DelinquentFunds { get; set; }
+        public string Name { get; set; }
+        public static Household ActiveHousehold { get; set; }
         public List<SimDescription> SimDescriptions = new List<SimDescription>();
 
         public static Household Find(ulong id)
@@ -1023,7 +1248,13 @@ namespace Sims3.Gameplay.Core
         private readonly ulong id;
         public Lot(ulong id) { this.id = id; }
         public ulong LotId { get { return id; } }
+        public Household Household { get; set; }
         public bool IsCommunityLot { get; set; }
+        public bool IsWorldLot { get; set; }
+        public bool IsResidentialLot { get { return !IsCommunityLot; } }
+        public bool Bare;
+        public int Cost;
+        public int GetUnfurnishedCost() { return Cost; }
         public Mailbox Mailbox { get; set; }
     }
 

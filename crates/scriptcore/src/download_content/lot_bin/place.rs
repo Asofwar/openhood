@@ -1,8 +1,8 @@
 //! Restore the content directory first, then stage the native objects.
 //! The managed script receives the remapped IDs in original index order.
 use super::{
-    bins, fit::Fit, header, key, objects, snapshot, store, Block, Directory, HEADER, KEYS, OBJECTS,
-    SCRIPT,
+    bins, bins::Entries, fit::Fit, header, key, objects, snapshot, store, Block, Directory, HEADER,
+    KEYS, OBJECTS, SCRIPT,
 };
 use crate::{
     download_content::{source::Reader, streams::Transfer},
@@ -10,8 +10,13 @@ use crate::{
     saved_native_reader::inventory as native,
 };
 use oh_dbpf::{Package, Tgi};
-use oh_formats::lot::{floors::height_grid_key, parse_description};
+use oh_formats::lot::{
+    floors::height_grid_key, move_modular_stairs, parse_description, MODULAR_STAIRS_TYPE,
+};
 use std::{collections::BTreeMap, ffi::c_void};
+
+/// New layers of a lot; `None` takes a layer away.
+type Layers = BTreeMap<Tgi, Option<Vec<u8>>>;
 
 fn read(package: &Package, key: Tgi) -> Option<Vec<u8>> {
     let entry = package
@@ -19,6 +24,77 @@ fn read(package: &Package, key: Tgi) -> Option<Vec<u8>> {
         .iter()
         .find(|e| e.tgi == key && e.has_stream())?;
     Some(package.read(entry).ok()?.into_owned())
+}
+
+/// The layers of the content `id` in the frame of the target `lot`. Those of
+/// the old building go away.
+fn layers(
+    package: &Package,
+    saved: &Entries,
+    id: u64,
+    lot: u64,
+    [src, dst]: [&[u8]; 2],
+    [turn, position]: [u16; 2],
+) -> Option<(Fit, Layers)> {
+    let from = parse_description(src).ok()?;
+    let to = parse_description(dst).ok()?;
+    let fit = Fit::choose(
+        &from,
+        &to,
+        saved.get(&height_grid_key(id))?,
+        &read(package, height_grid_key(lot))?,
+        turn,
+        position,
+    )?;
+    let mut edits = BTreeMap::new();
+    for e in package
+        .entries()
+        .iter()
+        .filter(|e| e.tgi.instance == lot && store::layer(e.tgi))
+    {
+        edits.insert(e.tgi, None);
+    }
+    edits.insert(key(HEADER, lot), Some(header::placed(src, dst)?));
+    for (&k, bytes) in saved {
+        if k.instance != id || !store::layer(k) {
+            continue;
+        }
+        let target = Tgi { instance: lot, ..k };
+        let old = if k == height_grid_key(id) || k == oh_formats::lot::floors::terrain_grid_key(id)
+        {
+            read(package, target)
+        } else {
+            None
+        };
+        let out = fit.layer(
+            k,
+            bytes,
+            old.as_deref(),
+            [from.level_range[0], to.level_range[0]],
+        )?;
+        edits.insert(target, Some(out));
+    }
+    Some((fit, edits))
+}
+
+/// The stairs of the building name their objects, which have new numbers here.
+/// A layer that cannot be rewritten stays as the library holds it, and a trace
+/// line names the reason: the rest of the lot does not depend on it.
+fn name_stairs(edits: &mut Layers, lot: u64, fit: &Fit, saved: &[u64], created: &[u64]) -> bool {
+    let Some(Some(stairs)) = edits.get_mut(&key(MODULAR_STAIRS_TYPE, lot)) else {
+        return true;
+    };
+    let owner = |id| saved.iter().position(|&old| old == id).map(|i| created[i]);
+    match move_modular_stairs(stairs, owner, |point| fit.point(point)) {
+        Ok(moved) => {
+            *stairs = moved;
+            true
+        }
+        Err(error) => {
+            eprintln!("LOT_FAIL check=stairs lot={lot:016X}: {error}");
+            false
+        }
+    }
 }
 
 pub(in crate::download_content) fn restore(
@@ -33,46 +109,9 @@ pub(in crate::download_content) fn restore(
     let lookup = |ty| saved.get(&key(ty, id)).map(|bytes| bytes.as_ref());
     let src = lookup(HEADER)?;
     let dst = read(&package, key(HEADER, lot))?;
-    let from = parse_description(src).ok()?;
-    let to = parse_description(&dst).ok()?;
-    let fit = Fit::choose(
-        &from,
-        &to,
-        saved.get(&height_grid_key(id))?,
-        &read(&package, height_grid_key(lot))?,
-        turn,
-        position,
-    )?;
-    let mut edits = BTreeMap::new();
-    for e in package
-        .entries()
-        .iter()
-        .filter(|e| e.tgi.instance == lot && store::layer(e.tgi))
-    {
-        edits.insert(e.tgi, None);
-    }
-    edits.insert(key(HEADER, lot), Some(header::placed(src, &dst)?));
-    for (&k, bytes) in &saved {
-        if k.instance != id || !store::layer(k) {
-            continue;
-        }
-        let target = Tgi { instance: lot, ..k };
-        let old = if k == height_grid_key(id) || k == oh_formats::lot::floors::terrain_grid_key(id)
-        {
-            read(&package, target)
-        } else {
-            None
-        };
-        let out = fit.layer(
-            k,
-            bytes,
-            old.as_deref(),
-            [from.level_range[0], to.level_range[0]],
-        )?;
-        edits.insert(target, Some(out));
-    }
+    let (fit, mut edits) = layers(&package, &saved, id, lot, [src, &dst], [turn, position])?;
+    let (from, to) = (parse_description(src).ok()?, parse_description(&dst).ok()?);
     let changed = edits.keys().copied().collect();
-    let next = package.with_overlay(edits).ok()?;
     let script = Block::read(lookup(SCRIPT)?, false)?;
     let native_block = Block::read(lookup(OBJECTS)?, true)?;
     let mut list = Reader(lookup(store::IDS)?);
@@ -89,6 +128,7 @@ pub(in crate::download_content) fn restore(
         .chain(script.global.iter().copied().filter(objects::local_key))
         .collect::<Vec<_>>();
     bins::acquire(&package, &refs)?;
+    let saved_ids = transfer.ids.clone();
     let created = objects::restore_at(
         &package,
         native_block.bytes,
@@ -97,6 +137,11 @@ pub(in crate::download_content) fn restore(
         |item| fit.transform(&from, &to, item),
     )?;
     transfer.keys = script.global;
+    name_stairs(&mut edits, lot, &fit, &saved_ids, &transfer.ids);
+    let Ok(next) = package.with_overlay(edits) else {
+        objects::cancel(created);
+        return None;
+    };
     if native::register_lot(lot, &created).is_none()
         || scope::install_lot(&package, next, &changed, || publish(&transfer)).is_none()
     {
@@ -138,4 +183,145 @@ pub(crate) unsafe fn place(
     // SAFETY: Writable ref parameter as described above.
     unsafe { turn.cast::<u16>().write_unaligned(chosen) };
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route_search::world_lot::LotView;
+    use anyhow::{ensure, Context, Result};
+    use std::path::PathBuf;
+
+    #[test]
+    fn stairs_that_cannot_be_rewritten_stay_as_the_library_holds_them() {
+        let fit = Fit::new([20, 30], [20, 30], 2, 4).unwrap();
+        let stairs = |orientation: u32| {
+            let mut bytes: Vec<_> = [4u32, 1, 21].map(u32::to_le_bytes).concat();
+            bytes.extend([7; 2]);
+            bytes.extend(123u64.to_le_bytes());
+            bytes.extend(orientation.to_le_bytes());
+            // Two ends, no railing and no state.
+            bytes.extend([0; 32]);
+            bytes
+        };
+        let layer = key(MODULAR_STAIRS_TYPE, 5);
+        let named = |bytes: Vec<u8>, saved| {
+            let mut edits = BTreeMap::from([(layer, Some(bytes))]);
+            let named = name_stairs(&mut edits, 5, &fit, &[saved], &[900]);
+            (named, edits.remove(&layer).flatten().unwrap())
+        };
+        let (moved, bytes) = named(stairs(0), 123);
+        assert!(moved);
+        assert_eq!(bytes[14..22], 900u64.to_le_bytes());
+        // An object the lot does not list, and a diagonal flight.
+        assert_eq!(named(stairs(0), 124), (false, stairs(0)));
+        assert_eq!(named(stairs(1), 123), (false, stairs(1)));
+        let unknown = vec![99, 0, 0, 0];
+        assert_eq!(named(unknown.clone(), 123), (false, unknown));
+    }
+
+    /// Every lot of the installed library on the first lots of a town that are
+    /// large enough: the floors of the new building must be readable there and
+    /// its objects must stand on that lot.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn a_library_lot_stands_whole_on_a_lot_of_an_installed_world() -> Result<()> {
+        let root = PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").context("game")?);
+        let world = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let package = Package::open(world)?;
+        let lots: Vec<_> = package
+            .entries()
+            .iter()
+            .filter(|e| e.tgi.type_id == HEADER && e.has_stream())
+            .map(|e| e.tgi.instance)
+            .collect();
+        ensure!(!lots.is_empty(), "no lots");
+        let (mut placed, mut broken) = (0, Vec::new());
+        for pack in ["EP2", "EP3", "EP5", "EP6"] {
+            let folder = root.join(pack).join("GameData/Shared/NonPackaged/Library");
+            for file in std::fs::read_dir(folder)? {
+                let path = file?.path();
+                let Ok(library) = Package::open(&path) else {
+                    continue;
+                };
+                let Some(id) = library.entries().iter().find(|e| e.tgi.type_id == HEADER) else {
+                    continue;
+                };
+                let id = id.tgi.instance;
+                let mut saved = Entries::new();
+                for entry in library.entries().iter().filter(|e| e.tgi.instance == id) {
+                    saved.insert(entry.tgi, library.read(entry)?.into_owned().into());
+                }
+                let src = saved[&key(HEADER, id)].clone();
+                let from = parse_description(&src)?;
+                let target = lots.iter().find_map(|&lot| {
+                    let dst = read(&package, key(HEADER, lot))?;
+                    let fits = parse_description(&dst).ok()?.dimensions == from.dimensions;
+                    fits.then_some((lot, dst))
+                });
+                let Some((lot, dst)) = target else { continue };
+                let name = format!("{} v{} on {lot:016X}", path.display(), from.version);
+                let Some((fit, edits)) = layers(&package, &saved, id, lot, [&src, &dst], [4, 4])
+                else {
+                    broken.push(format!("{name}: no fit"));
+                    continue;
+                };
+                placed += 1;
+                let native = Block::read(&saved[&key(OBJECTS, id)], true).context("objects")?;
+                let mut list = Reader(&saved[&key(store::IDS, id)]);
+                let count = list.u32().context("count")? as usize;
+                let transfer = Transfer {
+                    keys: native.global,
+                    ids: list.ids(count).context("ids")?,
+                    ..Default::default()
+                };
+                let next_stairs = edits.get(&key(MODULAR_STAIRS_TYPE, lot)).cloned().flatten();
+                let next = package.with_overlay(edits)?;
+                let view = LotView::read(&next, lot).context("lot view")?;
+                let to = parse_description(&dst)?;
+                let ids: Vec<_> = (1..=transfer.ids.len() as u64).collect();
+                let mut edits =
+                    BTreeMap::from([(key(MODULAR_STAIRS_TYPE, lot), next_stairs.clone())]);
+                if !name_stairs(&mut edits, lot, &fit, &transfer.ids, &ids) {
+                    broken.push(format!("{name}: stairs without an object"));
+                }
+                let mut outside = 0;
+                for mut state in objects::states(native.bytes, &transfer, &native.local) {
+                    fit.transform(&from, &to, &mut state);
+                    let root = state.pose.filter(|pose| pose.parent.is_none());
+                    let plants = state.extra.plants.iter().map(|(matrix, _)| {
+                        let [x, y, z, _] = matrix[3];
+                        [x, y, z]
+                    });
+                    for position in plants.chain(root.map(|pose| pose.position)) {
+                        let point = view.local(position);
+                        let inside =
+                            |value: f32, size: u32| (-0.1..=size as f32 + 0.1).contains(&value);
+                        outside += usize::from(
+                            !inside(point.x, to.dimensions[0])
+                                || !inside(point.z, to.dimensions[1]),
+                        );
+                    }
+                }
+                if outside > 0 {
+                    broken.push(format!("{name}: {outside} objects outside the lot"));
+                }
+                let mut point = view.local(parse_description(&dst)?.origin);
+                (point.x, point.z) = (2.5, 2.5);
+                point.y = 1000.;
+                if view.floor_level_checked(point, false).is_err() {
+                    let size = view.floor_grid().map(|g| g.dimensions());
+                    broken.push(format!(
+                        "{name}: {:?} {:?} grid {size:?} water {:?}",
+                        from.dimensions,
+                        view.level_range(),
+                        view.water_at(point),
+                    ));
+                }
+            }
+        }
+        assert!(placed > 0);
+        assert!(broken.is_empty(), "{placed} placed\n{}", broken.join("\n"));
+        Ok(())
+    }
 }

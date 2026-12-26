@@ -1366,11 +1366,10 @@ fn prepare_open_lot(
         Ok((structures, mesh))
     })
     .transpose()?;
-    furnish::check_walls(
-        &mut furnished.wall_geometry,
-        &lot,
-        structures.as_ref().map(|(structures, _)| structures),
-    );
+    if furnished.wall_geometry == LotDetailStatus::Complete {
+        let structures = structures.as_ref().map(|(structures, _)| structures);
+        furnish::name_missing_walls(&lot, structures, &mut structure_issues);
+    }
     let objects = furnished.viewed_placements(&lot, world_heading.unwrap_or_default())?;
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
@@ -2249,6 +2248,17 @@ impl OpenLot {
         }
     }
 
+    /// The objects that light the rooms or stand in their light.
+    pub fn light_owners(&self) -> &[u64] {
+        (self.lot_lighting.as_ref()).map_or(&[], |job| job.owners())
+    }
+
+    /// Lights the rooms without the owners whose object has left the lot.
+    /// Returns whether the owners changed.
+    pub fn set_gone_lights(&mut self, owners: &[u64]) -> bool {
+        (self.lot_lighting.as_mut()).is_some_and(|job| job.set_gone(owners))
+    }
+
     /// Reports whether the selected lot's room lighting has been built.
     pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
         self.lot_lighting
@@ -2300,8 +2310,18 @@ impl OpenLot {
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
+    ///
+    /// A wall that is left out or not cut to shape is among
+    /// [`Self::structure_issues`]. It does not change any more, so that nobody
+    /// has to wait for it.
     pub fn wall_geometry_readiness(&self) -> LotDetailStatus {
         self.wall_geometry
+    }
+
+    /// What the lot leaves out or draws otherwise than the original, found when
+    /// it was opened and edited.
+    pub fn structure_issues(&self) -> &[String] {
+        &self.structure_issues
     }
 
     /// Submits instances separately for comparison with the viewer's batched draws.

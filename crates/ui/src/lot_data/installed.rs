@@ -309,11 +309,7 @@ pub(super) fn read_lot_edit(
                     "Skipped {platform} platform wall edges outside the floor grid"
                 ));
             }
-            if skipped.is_empty() && platform == 0 {
-                Status::Complete
-            } else {
-                Status::Unknown
-            }
+            Status::Complete
         }
         Err(error) => {
             issues.push(format!("World lot walls: {error:#}"));

@@ -90,6 +90,62 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
     ));
 }
 
+/// The lot whose frames a new game asks for until a household is played, or 0.
+/// The renderer selects the same one from the path of `oh_installed_world_path_v1`.
+#[cfg(native_stubs)]
+#[no_mangle]
+pub extern "system" fn oh_world_start_lot() -> u64 {
+    let path = match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(Ok(LoadRequest::InstalledWorld(path))) => path.clone(),
+        _ => return 0,
+    };
+    catch_unwind(|| crate::SavedLotSelection::first_lot(path))
+        .ok()
+        .and_then(Result::ok)
+        .map_or(0, |lot| lot.key.instance)
+}
+
+/// Finds the world of a new game before the scripts request it.
+/// See [`crate::InstalledWorldPathV1`].
+///
+/// # Safety
+///
+/// `name` must point to `name_len` readable units and `path` to `capacity`
+/// writable ones, both for the duration of the call.
+#[cfg(native_stubs)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_installed_world_path_v1(
+    name: *const u16,
+    name_len: u32,
+    path: *mut u16,
+    capacity: u32,
+) -> u32 {
+    if name.is_null() || path.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller provides `name_len` readable units.
+    let name = unsafe { std::slice::from_raw_parts(name, name_len as usize) };
+    let found = catch_unwind(|| -> Result<Vec<u16>> {
+        let world = index_world(&String::from_utf16(name)?)?;
+        let path = world.path.to_str().context("the path is not Unicode")?;
+        Ok(path.encode_utf16().collect())
+    })
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("the search for the world panicked")));
+    match found {
+        Ok(units) if units.len() <= capacity as usize => {
+            // SAFETY: the caller provides `capacity` writable units, and the
+            // new vector overlaps nothing.
+            unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), path, units.len()) };
+            units.len() as u32
+        }
+        Ok(_) => 0,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "Cannot find the world: {error:#}");
+            0
+        }
+    }
+}
+
 /// Starts a game in the installed world that was requested last. Answers 1 once
 /// its scripts run and 0 after a refusal, which the error output names.
 #[cfg(native_stubs)]

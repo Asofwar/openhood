@@ -3,7 +3,7 @@
 //! are appended, in manager order.
 
 use super::{
-    bins, header, key, objects, relocate, Block, Directory, HEADER, KEYS, OBJECTS, SCRIPT,
+    bins, fit, header, key, objects, relocate, Block, Directory, HEADER, KEYS, OBJECTS, SCRIPT,
 };
 use crate::{
     download_content::streams::Transfer, save_resource_scope as scope,
@@ -90,7 +90,11 @@ pub(in crate::download_content) fn save(lot: u64, mut script: Transfer, date: i6
         ids: script.ids,
         ..Default::default()
     };
-    let (bytes, mut local, inline) = objects::capture(&mut native)?;
+    let (bytes, mut local, inline) = {
+        let header = entries.get(&key(HEADER, id))?;
+        let place = oh_formats::lot::parse_description(header).ok()?;
+        objects::capture_at(&mut native, |item| fit::to_lot(&place, item))?
+    };
     entries.extend(inline);
     objects::dependencies(&mut local, &mut entries);
     let objects = Block {

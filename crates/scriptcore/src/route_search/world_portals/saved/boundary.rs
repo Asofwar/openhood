@@ -230,11 +230,15 @@ impl EdgeWorld for Boundary<'_, '_> {
     }
 
     fn occupied(&self, lot: &LotConnectivity, [lo, hi]: [Point; 2]) -> Result<bool, Unsupported> {
+        #[cfg(native_stubs)]
+        self.map.world.trace_stage("portals.edge_shapes");
         let level = self.level.as_ref().ok_or(Unsupported)?;
         let probe = Probe::rect(lo, hi);
         if probe.try_masks(self.map.geometry()?, level, |slot| self.blocked(slot))? {
             return Ok(true);
         }
+        #[cfg(native_stubs)]
+        self.map.world.trace_stage("portals.edge_objects");
         let rectangle = [lo, [lo[0], hi[1]], hi, [hi[0], lo[1]]];
         Ok(!self
             .map
@@ -244,6 +248,8 @@ impl EdgeWorld for Boundary<'_, '_> {
     }
 
     fn road_flags(&self, waypoint: Point) -> Result<[bool; 2], Unsupported> {
+        #[cfg(native_stubs)]
+        self.map.world.trace_stage("portals.road");
         let point = roadside(self.map.view()?, waypoint);
         #[cfg(native_stubs)]
         if let Some(roads) = self.map.world.routing.and_then(|r| r.roads.as_ref()) {
@@ -254,6 +260,8 @@ impl EdgeWorld for Boundary<'_, '_> {
     }
 
     fn anchor(&self, level: i32) -> Result<Option<Point>, Unsupported> {
+        #[cfg(native_stubs)]
+        self.map.world.trace_stage("portals.entrance");
         let world = self.map.world;
         let lot_id = self.map.id();
         #[cfg(native_stubs)]
@@ -296,6 +304,8 @@ impl EdgeWorld for Boundary<'_, '_> {
         level: i32,
         previous: Option<Surface>,
     ) -> Result<Option<Surface>, Unsupported> {
+        #[cfg(native_stubs)]
+        self.map.world.trace_stage("portals.edge_ground");
         let id = self.map.id();
         let grids = self.map.world.grids(id)?;
         if grids.heights.is_none() {

@@ -31,8 +31,8 @@ pub use placements::{
     PlacementTransform, Placements, PlantGroup, PlantInstance, ANIMATION_COMPONENT, SACS_COMPONENT,
 };
 pub use stairs::{
-    parse_modular_stair_groups, parse_modular_stairs, ModularRailing, ModularStairGroup,
-    ModularStairPlacement, ModularStairPoint, ModularStyle, MODULAR_STAIRS_TYPE,
+    move_modular_stairs, parse_modular_stair_groups, parse_modular_stairs, ModularRailing,
+    ModularStairGroup, ModularStairPlacement, ModularStairPoint, ModularStyle, MODULAR_STAIRS_TYPE,
 };
 
 pub use slots::{
