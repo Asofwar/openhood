@@ -41,6 +41,7 @@ pub struct LotRebuild {
     paint: Option<TerrainPaintGpu>,
     placed: Placed,
     lighting: Option<LotLightingJob>,
+    pond: Option<pond::Pond>,
 }
 
 /// The texture of a terrain layer, the size of its mask and the mask.
@@ -72,6 +73,8 @@ pub struct RebuiltBuilding {
     lot: LotSpec,
     /// Unless the paint of the ground is still the same.
     paint: Option<TerrainPaintGpu>,
+    /// Unless the pond is still the same.
+    water: Option<pond::NewWater>,
     floor_holes: Vec<bool>,
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
@@ -139,7 +142,7 @@ impl LotRebuild {
         let origin = &self.origin;
         let base_world = origin.base_world.as_deref();
         let read = installed::read_lot_edit(&origin.world, origin.key, base_world, edits)?;
-        let (mut lot, mut issues, parts) = (read.spec, read.issues, read.catalog);
+        let (mut lot, mut issues, mut parts) = (read.spec, read.issues, read.catalog);
         let placed = Placed {
             origin: parts.origin,
             heading: parts.heading,
@@ -167,6 +170,14 @@ impl LotRebuild {
                 }
             }
         };
+        ensure_wanted(stop)?;
+        let mut water = None;
+        if let Some(pond) = &self.pond {
+            match pond.follow(parts.water.take(), (device, queue), preview, vfs) {
+                Ok(new) => water = new,
+                Err(error) => issues.push(format!("Lot water: {error:#}")),
+            }
+        }
         ensure_wanted(stop)?;
         let mut furnished = Furnished::new(parts, &mut lot, vfs, &mut issues);
         let recipes = std::mem::take(&mut furnished.appearance.recipes);
@@ -278,6 +289,7 @@ impl LotRebuild {
         Ok(Rebuilt::Building(Box::new(RebuiltBuilding {
             lot: saved,
             paint,
+            water,
             floor_holes,
             structures,
             wall_geometry,
@@ -323,6 +335,7 @@ impl OpenLot {
                 .lot_lighting
                 .as_ref()
                 .map(|job| LotLightingJob::clone(job)),
+            pond: self.pond.clone(),
         })
     }
 
@@ -335,6 +348,9 @@ impl OpenLot {
         }
         if let Some(paint) = new.paint {
             self.terrain.replace_terrain_paint(paint);
+        }
+        if let Some(water) = new.water {
+            self.replace_water(water);
         }
         let saved = lot.objects.len();
         self.object_gpu.reserve_instances(device, saved)?;

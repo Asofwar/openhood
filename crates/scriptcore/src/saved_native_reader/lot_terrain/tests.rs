@@ -172,6 +172,40 @@ fn consecutive_edits_update_both_grids_search_and_one_frame_snapshot() -> Result
 }
 
 #[test]
+fn an_edit_at_the_water_shows_the_lot_anew() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let shown = || crate::saved_native_reader::scene_media::compositor_revision(ID);
+    // The whole lot lies half a metre under water.
+    let base = Arc::new(package_with(false, 0.5, vec![])?);
+    let resources = mount_saved_world(base, None, None)?;
+    let reader = mount()?;
+    let mut last = shown();
+    for z in 1..=4 {
+        for x in 1..=4 {
+            set_height(ID, x as f32, z as f32, 4.);
+            assert!(shown() > last, "{x} {z}");
+            last = shown();
+        }
+    }
+    // Dry itself, but the water of the rim begins beside it.
+    set_height(ID, 1., 1., 4.5);
+    assert!(shown() > last);
+    last = shown();
+    set_height(ID, 2., 2., 4.5);
+    assert_eq!(shown(), last, "no water near");
+    drop((reader, resources));
+
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let _reader = mount()?;
+    let dry = shown();
+    set_height(ID, 1., 1., 4.);
+    assert_eq!(shown(), dry);
+    Ok(())
+}
+
+#[test]
 fn floor_coverage_rim_and_height_limits_refuse_edits_without_an_unsupported_call() -> Result<()> {
     let base = Arc::new(package(true)?);
     let _guard = TEST_WORLD
