@@ -1128,14 +1128,15 @@ public static class BootTraceTests
     private static void VerifyNewGameGroups()
     {
         var create = typeof(BootTrace).GetMethod("CreateObjectGroups", BindingFlags.Static | BindingFlags.NonPublic);
-        IntPtr lots = Marshal.AllocHGlobal(32);
+        IntPtr lots = Marshal.AllocHGlobal(40);
         try
         {
             WriteRow(lots, 0, 11, 1, 0);
             WriteRow(lots, 16, 12, 1, 0);
-            create.Invoke(null, new object[] { typeof(GroupManager), 5ul, lots, 2 });
-            Require(string.Join(",", Array.ConvertAll(GroupManager.Groups.ToArray(), id => id.ToString())) == "5,11,12",
-                "the global layer comes first, and a failed handler does not stop the next lot");
+            Marshal.WriteInt64(lots, 32, 13);
+            create.Invoke(null, new object[] { typeof(GroupManager), 5ul, lots, 2, IntPtr.Add(lots, 32), 1 });
+            Require(string.Join(",", Array.ConvertAll(GroupManager.Groups.ToArray(), id => id.ToString())) == "5,11,12,13",
+                "the global layer comes first, a failed handler does not stop the next lot, and a layer has a group too");
         }
         finally { Marshal.FreeHGlobal(lots); }
     }

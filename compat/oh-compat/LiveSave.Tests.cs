@@ -18,6 +18,8 @@ public static class LiveSaveTests
         Hook(live, "Slot", new Func<string>(() => @"C:\scratch\version-2\data.sims3"));
         Hook(live, "NotKept", new Func<int>(() => notKept));
         VerifySave();
+        VerifyNewGame();
+        VerifyDescription();
         VerifyFailures();
         VerifyObstacles();
         VerifyEnds();
@@ -49,6 +51,41 @@ public static class LiveSaveTests
         Options.Name = "Mine.sims3";
         Observe(save, 300);
         Require(Options.Name == "Mine.sims3", "a name of the player stays");
+    }
+
+    // A new game has no slot. It takes the name that the dialog of the game would offer.
+    private static void VerifyNewGame()
+    {
+        Sims3.SimIFace.LoadSaveFileInfo.Slot = null;
+        try
+        {
+            Sims3.Gameplay.GameStates.WorldFileMetadata = new Sims3.Gameplay.Town { mCaption = "Quiet Bay.world" };
+            object save = Request(1);
+            Observe(save, 100);
+            Require(Options.Name == "Quiet Bay.sims3" && Options.Saves == 1, "the name of the town");
+
+            save = Request(1);
+            Options.Existing = "Quiet Bay";
+            Observe(save, 100);
+            Require(Options.Saves == 0 && Logged("a save with the name of the town exists"), "no slot is replaced unasked");
+        }
+        finally { Sims3.SimIFace.LoadSaveFileInfo.Slot = @"D:\Saves\One.sims3"; }
+    }
+
+    private static void VerifyDescription()
+    {
+        Sims3.Gameplay.CAS.Household.ActiveHousehold = Sims3.Gameplay.CAS.Household.sHouseholdList[0];
+        try
+        {
+            object save = Request(1);
+            Observe(save, 0);
+            Observe(save, 100);
+            const string town = " tick 77, 2 lots, 1 households, 2 Sims, 1 of them in the world, 1 relationships, "
+                + "funds 500, household 0000000000000009, interactions System.Object absent";
+            Require(Log.Count == 3 && Logged("the session starts with" + town) && Logged("the save starts with" + town),
+                "both moments are described alike");
+        }
+        finally { Sims3.Gameplay.CAS.Household.ActiveHousehold = null; }
     }
 
     private static void VerifyFailures()
@@ -159,13 +196,66 @@ namespace Sims3.SimIFace
 {
     public sealed class LoadSaveFileInfo : IDisposable
     {
-        public string ID { get { return @"D:\Saves\One.sims3"; } }
+        public static string Slot = @"D:\Saves\One.sims3";
+        public string ID { get { return Slot; } }
         public void Dispose() { }
     }
 
     public sealed class LoadSaveManager
     {
         public static LoadSaveFileInfo GetCurrentSaveGameInfo() { return new LoadSaveFileInfo(); }
+    }
+}
+
+namespace Sims3.Gameplay.CAS
+{
+    public sealed class SimDescription
+    {
+        public Sim CreatedSim { get; set; }
+    }
+
+    public sealed class Sim
+    {
+        public object CurrentInteraction { get { return new object(); } }
+    }
+
+    public sealed class Household
+    {
+        public static List<Household> sHouseholdList = new List<Household> { new Household() };
+        public static Household ActiveHousehold { get; set; }
+        public ulong HouseholdId { get { return 9; } }
+        public int FamilyFunds { get { return 500; } }
+        public List<SimDescription> AllSimDescriptions
+        {
+            get { return new List<SimDescription> { new SimDescription { CreatedSim = new Sim() }, new SimDescription() }; }
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Core
+{
+    public static class LotManager
+    {
+        private static Dictionary<ulong, object> sLots = new Dictionary<ulong, object> { { 1, null }, { 2, null } };
+        private static List<object> sActorList = new List<object> { null };
+        internal static int Count { get { return sLots.Count + sActorList.Count; } }
+    }
+}
+
+namespace Sims3.Gameplay.Socializing
+{
+    public static class Relationship
+    {
+        public static Dictionary<int, Dictionary<int, int>> sAllRelationships =
+            new Dictionary<int, Dictionary<int, int>> { { 1, new Dictionary<int, int> { { 2, 3 } } } };
+    }
+}
+
+namespace Sims3.Gameplay.Utilities
+{
+    public static class SimClock
+    {
+        public static long CurrentTicks { get { return 77; } }
     }
 }
 
@@ -187,6 +277,16 @@ namespace Sims3.UI
 
 namespace Sims3.Gameplay
 {
+    public sealed class Town
+    {
+        public string mCaption;
+    }
+
+    public static class GameStates
+    {
+        internal static Town WorldFileMetadata { get; set; }
+    }
+
     public class GameflowBase
     {
         public static GameflowBase Singleton { get { return null; } }
@@ -230,8 +330,11 @@ namespace Sims3.Gameplay.UI
             Saves = 0;
             Synchronous = Running = Refuse = false;
             Savable = true;
-            Name = null;
+            Name = Existing = null;
         }
+
+        public static string Existing;
+        private static bool SaveFileNameExists(string name) { return name == Existing; }
 
         public static Options Current;
         private bool mUIDisableSave;

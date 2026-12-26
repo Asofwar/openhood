@@ -37,6 +37,7 @@ namespace OpenHood.Compat
         private Stopwatch clock;
         private ulong before;
         private int notKept;
+        private bool described;
         private bool waiting;
         private bool slow;
         private bool done;
@@ -55,6 +56,8 @@ namespace OpenHood.Compat
         // Called between frames on the driver thread.
         internal void Observe(long elapsed)
         {
+            if (!described)
+                described = Describe("the session starts with");
             if (done || elapsed < dueTicks)
                 return;
             try
@@ -93,6 +96,7 @@ namespace OpenHood.Compat
             }
             if (string.IsNullOrEmpty((string)Get(options, "SaveName")))
                 NameOpenedSlot();
+            Describe("the save starts with");
             before = Outcome();
             notKept = NotKept();
             clock = Stopwatch.StartNew();
@@ -102,16 +106,36 @@ namespace OpenHood.Compat
 
         // The game's load menu keeps the name of the slot it opens, and its Save
         // command asks for a name only when there is none. This host opens the
-        // slot without that menu.
+        // slot without that menu. A new game has no slot, and nobody answers here:
+        // it takes the name that the game would offer, unless a save has it.
         private void NameOpenedSlot()
         {
             using (var info = (IDisposable)Method(simInterface.GetType("Sims3.SimIFace.LoadSaveManager", true),
                 "GetCurrentSaveGameInfo").Invoke(null, null))
             {
                 string id = info == null ? null : (string)Get(info, "ID");
-                if (!string.IsNullOrEmpty(id))
-                    options.GetType().GetProperty("SaveName").SetValue(options, Path.GetFileName(id), null);
+                string name = string.IsNullOrEmpty(id) ? TownName() : Path.GetFileName(id);
+                if (name != null)
+                    options.GetType().GetProperty("SaveName").SetValue(options, name, null);
             }
+        }
+
+        private string TownName()
+        {
+            object world = Type("Sims3.Gameplay.GameStates").GetProperty("WorldFileMetadata", Static | BindingFlags.NonPublic).GetValue(null, null);
+            var caption = world == null ? null : world.GetType().GetField("mCaption");
+            string name = caption == null ? null : (string)caption.GetValue(world);
+            if (string.IsNullOrEmpty(name))
+                return null;
+            if (name.EndsWith(".world", StringComparison.OrdinalIgnoreCase))
+                name = name.Substring(0, name.Length - 6);
+            var exists = options.GetType().GetMethod("SaveFileNameExists",
+                BindingFlags.Static | BindingFlags.NonPublic, null, new[] { typeof(string) }, null);
+            if (exists == null)
+                throw new MissingMethodException(options.GetType().FullName, "SaveFileNameExists");
+            if ((bool)exists.Invoke(null, new object[] { name }))
+                throw new InvalidOperationException("a save with the name of the town exists");
+            return name + ".sims3";
         }
 
         private string Obstacle(object responder)
@@ -141,6 +165,45 @@ namespace OpenHood.Compat
             if ((bool)Method(hud.GetType(), "CheckForEmergency", typeof(string).MakeByRefType()).Invoke(hud, reason))
                 return "an emergency at home (" + reason[0] + ")";
             return null;
+        }
+
+        // What the scripts of the game see. The line of a save and the first one of
+        // the session that loads it must agree. False until a household is played.
+        private bool Describe(string moment)
+        {
+            const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                Type households = Type("Sims3.Gameplay.CAS.Household");
+                object active = households.GetProperty("ActiveHousehold", any).GetValue(null, null);
+                if (active == null)
+                    return false;
+                Type lots = Type("Sims3.Gameplay.Core.LotManager");
+                var all = (ICollection)households.GetField("sHouseholdList", any).GetValue(null);
+                int sims = 0, relationships = 0;
+                foreach (object household in all)
+                    sims += ((ICollection)Get(household, "AllSimDescriptions")).Count;
+                var known = (IDictionary)Type("Sims3.Gameplay.Socializing.Relationship").GetField("sAllRelationships", any).GetValue(null);
+                foreach (ICollection of in known.Values)
+                    relationships += of.Count;
+                string running = "";
+                foreach (object member in (IEnumerable)Get(active, "AllSimDescriptions"))
+                {
+                    object sim = Get(member, "CreatedSim");
+                    object interaction = sim == null ? null : Get(sim, "CurrentInteraction");
+                    running += " " + (sim == null ? "absent" : interaction == null ? "idle" : interaction.GetType().FullName);
+                }
+                Report(moment + " tick " + Type("Sims3.Gameplay.Utilities.SimClock").GetProperty("CurrentTicks", any).GetValue(null, null)
+                    + ", " + ((ICollection)lots.GetField("sLots", any).GetValue(null)).Count + " lots, " + all.Count + " households, "
+                    + sims + " Sims, " + ((ICollection)lots.GetField("sActorList", any).GetValue(null)).Count + " of them in the world, "
+                    + relationships + " relationships, funds " + Get(active, "FamilyFunds") + ", household "
+                    + ((ulong)Get(active, "HouseholdId")).ToString("X16") + ", interactions" + running);
+            }
+            catch (Exception error)
+            {
+                Report("the town is not described: " + Unwrap(error).Message);
+            }
+            return true;
         }
 
         private void Watch()

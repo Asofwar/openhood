@@ -139,6 +139,8 @@ struct PreparedSave {
     managed: ManagedSaveLease,
     reader: SavedNativeReader,
     objn_substitutions: Option<u32>,
+    /// Set for a game that started in an installed world.
+    first_save: Option<new_game::FirstSave>,
     _resources: save_resource_scope::SavedWorldMount,
 }
 
@@ -442,6 +444,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 managed,
                 reader,
                 objn_substitutions: objn_substitutions.filter(|_| verification.is_ok()),
+                first_save: None,
                 _resources: mount,
             });
             if let Err(error) = verification {
@@ -3058,14 +3061,7 @@ fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Op
     let world_state = world
         .entries()
         .iter()
-        .find(|entry| {
-            entry.tgi
-                == Tgi {
-                    type_id: crate::lunar_cycle::WORLD_STATE_TYPE,
-                    group: 1,
-                    instance: 1,
-                }
-        })
+        .find(|entry| entry.tgi == crate::lunar_cycle::WORLD_STATE_KEY)
         .and_then(|entry| world.read(entry).ok());
     let moon_day = world_state
         .as_deref()

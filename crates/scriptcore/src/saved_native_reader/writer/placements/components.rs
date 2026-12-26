@@ -299,7 +299,7 @@ fn model(
             data.extend(
                 extra
                     .and_then(|x| x.inline.get(&key))
-                    .context("unavailable model recipe")?,
+                    .with_context(|| format!("unavailable model recipe {key}"))?,
             );
         }
     }
@@ -308,7 +308,7 @@ fn model(
     if let Some(key) = design {
         let bytes = extra
             .and_then(|x| x.inline.get(&key))
-            .context("unavailable model design")?;
+            .with_context(|| format!("unavailable model design {key}"))?;
         let (body, references) = crate::design::inline_design(bytes)?;
         ensure!(
             body.len() == 12 + word(&body, 8)?,
@@ -351,6 +351,7 @@ pub(super) fn encode(
     let look = reader.world.inventory_appearance(id);
     let dynamic = reader.dynamic.get(&id);
     let original = original.unwrap_or_else(|| SourceRow {
+        alternate: None,
         keys: keys.input.clone(),
         parts: Vec::new(),
         script: None,
@@ -365,9 +366,10 @@ pub(super) fn encode(
                 .map(|s| (s.class_name.as_ref(), s.allow_catalog_class_update))
         })
         .or_else(|| {
-            original
-                .script
-                .as_ref()
+            // An installed world can name a script that the game does not create.
+            let script = original.script.as_ref();
+            script
+                .filter(|_| obj.managed_record.is_some())
                 .map(|(name, update)| (name.as_str(), *update))
         })
         .filter(|_| !reader.disabled_scripts.contains(&id));
@@ -811,6 +813,7 @@ mod tests {
             );
             // Three keys, no presets, no design and no flags before the tail.
             let original = matches!(guid, KEPT | CHANGED).then(|| super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(
                     super::MODEL,
@@ -855,6 +858,7 @@ mod tests {
                 },
             );
             let row = super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(kind, vec![0; 47])],
                 script: None,
@@ -947,6 +951,7 @@ mod tests {
                 &mut super::Writer::default(),
                 &object,
                 Some(super::SourceRow {
+                    alternate: None,
                     keys: source,
                     parts: vec![(super::ANIMATION, saved.clone())],
                     script: None,
@@ -1026,6 +1031,7 @@ mod tests {
             };
             let mut keys = super::Keys::new(&[], table);
             let source = super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: record
                     .map(|bytes| (super::ANIMATION, bytes.to_vec()))
@@ -1117,6 +1123,7 @@ mod tests {
             };
             let mut keys = super::Keys::new(&[], table);
             let source = super::SourceRow {
+                alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(super::ANIMATION, record.to_vec())],
                 script: None,

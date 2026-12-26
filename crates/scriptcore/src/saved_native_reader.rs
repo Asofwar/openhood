@@ -5856,6 +5856,8 @@ pub(crate) use sacs::release::stop_all_animation;
 /// Location flags of the running world: `0x409` is the enclosure, `0x10` asks
 /// for a new angle. A record leaves them out, and a loader ignores them.
 pub(crate) const RUNNING_LOCATION: u32 = 0x419;
+/// Set for an object whose floor opening is turned off.
+const NO_FLOOR_CUTOUT: u32 = 0x800;
 
 /// Whether an object stands with the angle its Footprint component holds.
 /// `0x80` says that the component keeps one; after a turn in place `0x10`
@@ -5878,8 +5880,10 @@ pub(crate) fn clear_lot_place(location: &mut NativeLocation) {
 pub(crate) fn unplaced_location(location: NativeLocation) -> bool {
     // The loader may set bit 1. Setting a direction adds bit 4 without
     // assigning a lot, floor or room. Bit 2 says nothing about the place.
-    matches!(location.flags & !RUNNING_LOCATION, 0 | 2 | 4 | 6)
-        && location.x == 0.0
+    matches!(
+        location.flags & !(RUNNING_LOCATION | NO_FLOOR_CUTOUT),
+        0 | 2 | 4 | 6
+    ) && location.x == 0.0
         && location.z == 0.0
         && location.level == i32::MAX
 }
@@ -8042,7 +8046,7 @@ mod tests {
                 level: i32::MAX,
             })
         };
-        for flags in [0, 2, 4, 6, 9, 0x10, 0x400, 0x41f] {
+        for flags in [0, 2, 4, 6, 9, 0x10, 0x400, 0x41f, 0x800, 0x802] {
             assert!(empty(flags), "{flags:#x}");
         }
         for flags in [0x20, 0x80, 0x1000] {

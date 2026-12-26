@@ -73,6 +73,8 @@ type ReadNewGame = extern "system" fn(
     u64,
     *const SavedLotBinding,
     i32,
+    *const u64,
+    i32,
     *const NewScriptRow,
     i32,
 ) -> i32;
@@ -319,6 +321,7 @@ pub(super) fn read_objects(
 pub(super) fn read_new_game(
     stream: &SaveStream,
     reader: &SavedNativeReader,
+    layers: &[u64],
     scripts: &[NewScript],
 ) -> AnyResult<i32> {
     let read = NEW_GAME
@@ -346,6 +349,8 @@ pub(super) fn read_new_game(
         saved_native_reader::global_object_manager_id(),
         lots.as_ptr(),
         count(lots.len(), "lot count")?,
+        layers.as_ptr(),
+        count(layers.len(), "layer count")?,
         rows.as_ptr(),
         count(rows.len(), "count of scripts to create")?,
     ))
