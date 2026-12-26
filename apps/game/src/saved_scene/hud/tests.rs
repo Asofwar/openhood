@@ -682,7 +682,7 @@ fn check_composite(with_head: bool) -> Result<()> {
 }
 
 #[test]
-fn generated_portraits_share_pixels_across_masks_and_expire_with_the_model() -> Result<()> {
+fn generated_portraits_share_pixels_across_masks_and_outlive_the_model() -> Result<()> {
     use super::super::sims::portrait::ModelId;
     use oh_scriptcore::ui_image_frame::PRIVATE_THUMBNAIL;
     let mut cache = portraits::Cache::default();
@@ -762,7 +762,27 @@ fn generated_portraits_share_pixels_across_masks_and_expire_with_the_model() -> 
             cache.finish_frame();
             cache.finish_frame();
             let _ = get(&mut cache, &image)?;
-            assert_eq!(renders.get(), 5);
+            assert_eq!(renders.get(), 4);
+            // The Sim changes clothes while the image is out of sight.
+            cache.models[0].outfit.instance = 6;
+            cache.finish_frame();
+            cache.finish_frame();
+            let _ = id(get(&mut cache, &image)?);
+            image.image += 1;
+            assert!(matches!(
+                get(&mut cache, &image)?,
+                portraits::State::Unresolved
+            ));
+            assert_eq!(renders.get(), 4);
+            // Only the latest images keep a picture that nobody sees.
+            cache.models[0].outfit.instance = 5;
+            for _ in 0..80 {
+                image.image += 1;
+                image.pose = 1 + image.image as i32 % 5;
+                let _ = get(&mut cache, &image)?;
+                cache.finish_frame();
+            }
+            assert!(cache.shown.len() <= 64);
             Ok(())
         })());
     });
