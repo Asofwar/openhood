@@ -443,9 +443,55 @@ fn a_pool_follows_the_edits_of_the_lot() -> Result<()> {
     let undone = bench.settle(&mut lot)?;
     let changed = difference(&first, &undone);
     assert!(changed < 0.01, "the undone pool is another: {changed}");
+    let edits = drained(&world)?;
+    let fresh = open(edits.clone())?;
+    check_with(&bench, &mut lot, "redone", (edits, fresh))?;
+    assert!(lot.pools.is_empty());
     if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
         // The rows of this picture carry no padding.
         let picture = image::RgbaImage::from_raw(SIZE[0], SIZE[1], undone).context("no picture")?;
+        image::DynamicImage::from(picture).to_rgb8().save(path)?;
+    }
+    Ok(())
+}
+
+/// The editor builds a second pool upstairs, which the lot of an old world
+/// shows one storey above the first one through undo and redo.
+/// `OPENHOOD_TEST_EDITS` names the directory that the test
+/// `a_pool_upstairs_on_an_old_lot_keeps_its_level` of `oh-scriptcore` filled.
+#[test]
+#[ignore = "requires the installed game, an edit of the editor and a wgpu adapter"]
+fn a_pool_of_the_editor_is_drawn_on_its_storey() -> Result<()> {
+    let directory = std::env::var_os("OPENHOOD_TEST_EDITS").context("set OPENHOOD_TEST_EDITS")?;
+    let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let world = format!("{game}/GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let edits = dumped(Path::new(&directory), 1)?;
+    let bench = Bench::new()?;
+    let open = |edits| bench.open_in(&world, POOL_LOT, edits);
+    let mut lot = open(Vec::new())?;
+    let stock = lot.pools.shown.levels.clone();
+    assert_eq!(stock.keys().copied().collect::<Vec<_>>(), [1]);
+    for name in ["built", "undone", "redone"] {
+        let edits = if name == "undone" {
+            Vec::new()
+        } else {
+            edits.clone()
+        };
+        let fresh = open(edits.clone())?;
+        check_with(&bench, &mut lot, name, (edits, fresh))?;
+        let levels = &lot.pools.shown.levels;
+        assert_eq!(levels[&1].vertices, stock[&1].vertices, "{name}");
+        let upstairs = levels.get(&2).map(|water| water.vertices.len());
+        assert_eq!(upstairs, (name != "undone").then_some(9 * 4), "{name}");
+    }
+    let water = &lot.pools.shown.levels[&2];
+    let points = water.vertices.iter().map(|v| Vec3::from(v.position));
+    let middle = points.sum::<Vec3>() / water.vertices.len() as f32;
+    lot.start = LotCamera::facing(middle + Vec3::new(4., 6., 4.), middle);
+    let built = bench.settle(&mut lot)?;
+    if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
+        // The rows of this picture carry no padding.
+        let picture = image::RgbaImage::from_raw(SIZE[0], SIZE[1], built).context("no picture")?;
         image::DynamicImage::from(picture).to_rgb8().save(path)?;
     }
     Ok(())

@@ -18,7 +18,8 @@ use crate::viewer_data::load_sky_reflection_placeholder;
 /// The water lies this far below the floor around the pool, in metres.
 const BELOW_FLOOR: f32 = 0.25;
 /// Lots before this version count the foundation layers from the ground and
-/// keep their pools on it, although the bottom lies in the storey below.
+/// keep the pools there on it, although the bottom lies in the storey below.
+/// The first edit of the foundations gives such a lot a layer for each storey.
 const LAYERS_WITH_BASEMENTS: u16 = 40;
 /// `pool_layer1_n` and `pool_layer2_n`.
 const RIPPLES: [u64; 2] = [0x4c5d_2ae8_690a_de75, 0x4c59_2ae8_6906_f52a];
@@ -64,14 +65,15 @@ pub(super) fn read(
         [width, depth] == lot.dimensions,
         "foundations disagree with the lot dimensions"
     );
-    let ground = lot.level_range[0].unsigned_abs();
+    let [low, high] = lot.level_range;
+    let ground = low.unsigned_abs();
+    let from_ground = lot.version < LAYERS_WITH_BASEMENTS
+        && i64::from(layers) != i64::from(high) - i64::from(low) + 1;
     for stored in 0..layers {
-        let level = if lot.version >= LAYERS_WITH_BASEMENTS {
-            stored + 1
-        } else if stored == 0 {
-            ground
-        } else {
-            break;
+        let level = match (from_ground, stored) {
+            (false, _) => stored + 1,
+            (true, 0) => ground,
+            (true, _) => ground + stored + 1,
         };
         for at in (0..width).flat_map(|x| (0..depth).map(move |z| [x, z])) {
             let products = (layer.products(at.map(|side| side as i32), stored))
@@ -285,11 +287,55 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_old_lot_has_water_on_every_storey() -> Result<()> {
+        // With its layer for the cellar, which the editor adds.
+        let decks = [[[POOL; 4], NONE], [NONE, [POOL; 4]], [NONE; 2]];
+        let levels = pools(33, &decks)?.surfaces(&BTreeSet::from([POOL]));
+        assert_eq!(levels.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(levels[&1].positions[0], [0., 2.75, 0.]);
+        assert_eq!(levels[&2].positions[0], [1., 5.75, 0.]);
+        Ok(())
+    }
+
+    #[test]
     fn only_pools_hold_water() -> Result<()> {
         let decks = [[[9; 4], NONE], [NONE; 2], [NONE; 2]];
         assert!(pools(60, &decks)?
             .surfaces(&BTreeSet::from([POOL]))
             .is_empty());
+        Ok(())
+    }
+
+    /// No player has edited these lots, and every old one has its pools in the
+    /// ground.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with the installed worlds"]
+    fn the_pools_of_every_old_installed_lot_lie_in_the_ground() -> Result<()> {
+        let (_, sources, worlds) = super::super::installed_worlds()?;
+        let vfs = Vfs::new(sources)?;
+        let mut basements = 0;
+        for path in worlds {
+            let package = Package::open(&path)?;
+            for entry in package.entries() {
+                if entry.tgi.type_id != types::LDES {
+                    continue;
+                }
+                let bytes = package.read(entry)?;
+                let lot = lot::parse_description(&bytes)?;
+                if lot.version >= LAYERS_WITH_BASEMENTS {
+                    continue;
+                }
+                let id = entry.tgi.instance;
+                let heights = super::super::resource(&package, floors::height_grid_key(id))?;
+                let pools = read(&package, &lot, &lot::parse_height_grid(&heights)?, id)?;
+                let ground = lot.level_range[0].unsigned_abs();
+                for level in pools.meshes(&vfs)?.into_keys() {
+                    assert_eq!(level, ground, "lot {id:016X}");
+                    basements += u32::from(ground > 1);
+                }
+            }
+        }
+        assert!(basements > 0);
         Ok(())
     }
 }
