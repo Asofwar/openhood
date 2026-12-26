@@ -416,6 +416,29 @@ impl Workspace {
         Ok(next)
     }
 
+    pub(super) fn lot(&self) -> u64 {
+        self.lot
+    }
+
+    /// The point of a storey's floor that the eye would see at `point` if
+    /// nothing stood in between.
+    pub(super) fn behind(&self, point: [f32; 3], eye: [f32; 3], level: i32) -> Option<[f32; 3]> {
+        let floor = |at| {
+            let [x, _, z] = self.plot.world_to_local(at);
+            let inside = (0. ..=self.size[0] as f32).contains(&x)
+                && (0. ..=self.size[1] as f32).contains(&z);
+            Some(self.point(inside.then_some([x, z])?, level).ok()?[1])
+        };
+        // A sloping floor needs a second look, and hardly a third.
+        let mut at = point;
+        let mut height = floor(point).unwrap_or(point[1]);
+        for _ in 0..4 {
+            at = super::gesture::along_ray(point, eye, height)?;
+            height = floor(at)?;
+        }
+        Some(at)
+    }
+
     /// The saved world that the work starts from.
     pub(super) fn package(&self) -> Arc<Package> {
         self.package.clone()

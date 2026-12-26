@@ -202,18 +202,27 @@ pub(crate) fn locate_in(
     }
     let xz = [point.x, point.z];
     let lot = Lot::read(package, id).ok()?;
-    // What stands on a storey belongs to it up to its top.
-    let level = match kind {
-        WALL | FENCE | STAIRS | RAILING => view.floor_level(point),
-        _ => view.nearest_level(point, false),
+    if matches!(kind, WALL | FENCE | STAIRS | RAILING) {
+        // What stands on a storey belongs to it up to its top. A little below
+        // the next floor `floor_level` names that one already, which is right
+        // only for what has nothing here.
+        let next = view.floor_level(point).ok()?;
+        let own = (view.level_range()[0]..=next)
+            .rev()
+            .find(|&level| view.floor(point, level).is_ok_and(|y| f64::from(point.y) >= y));
+        let mut levels = vec![own.unwrap_or(next), next];
+        levels.dedup();
+        return levels.into_iter().find_map(|level| match kind {
+            WALL | FENCE => wall(&lot, kind, xz, level, flood, paint),
+            _ => stairs(&lot, kind, xz, level, flood),
+        });
     }
-    .ok()?;
+    let level = view.nearest_level(point, false).ok()?;
     let part = Part::at(xz, level);
     let layer = view.layer(level)?;
     match kind {
         FLOOR | CEILING => floor(&lot, kind, part, layer, flood, paint),
-        WALL | FENCE | EDGE => wall(&lot, kind, xz, level, flood, paint),
-        STAIRS | RAILING => stairs(&lot, kind, xz, level, flood),
+        EDGE => wall(&lot, kind, xz, level, flood, paint),
         FOUNDATION => foundation(&lot, part, layer, xz),
         _ => None,
     }

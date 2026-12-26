@@ -69,11 +69,12 @@ fn the_whole_height_of_a_wall_takes_a_covering() {
             wall.run(place)
         });
         let place = place.unwrap();
-        for (key, height) in [(first, 0.1), (other, 1.4), (first, 1.6), (other, 2.8)] {
+        let heights = [0.1, 1.4, 1.6, 2.8, 2.96];
+        for (key, height) in [first, other].into_iter().cycle().zip(heights) {
             let painted = paint_at(place, key, height);
             assert!(painted.is_ok(), "{height}: {painted:?}");
         }
-        for _ in 0..4 {
+        for _ in 0..6 {
             tool_edit::change_history(false);
         }
         editing(place.lot, false);

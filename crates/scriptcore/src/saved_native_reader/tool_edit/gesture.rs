@@ -5,7 +5,7 @@ use super::{
     structure::{
         pools::{BUILT_FOUNTAIN, POOL},
         price::RETURNED,
-        Workspace,
+        Change, Workspace,
     },
 };
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::objd::build as catalog;
+use std::collections::BTreeMap;
 
 const EMPTY: Tgi = Tgi {
     type_id: 0,
@@ -30,7 +31,11 @@ pub(crate) struct Gesture {
     pub(crate) modifiers: u32,
     pub(crate) start: [f32; 3],
     pub(crate) end: [f32; 3],
+    /// What the pointer was on at the start and at the end.
+    pub(crate) from: u32,
     pub(crate) target: u32,
+    /// Where the camera looks from.
+    pub(crate) eye: [f32; 3],
     pub(crate) turn: i32,
     pub(crate) dimensions: Option<[i32; 2]>,
     pub(crate) stairs: (u32, bool),
@@ -55,6 +60,16 @@ fn rectangle([a, b]: [[f32; 2]; 2], size: [u32; 2], diamond: bool) -> Vec<[u32; 
         }
     }
     tiles
+}
+
+/// Where the ray from the eye through a point crosses a height.
+pub(super) fn along_ray(point: [f32; 3], eye: [f32; 3], height: f32) -> Option<[f32; 3]> {
+    if (height - point[1]).abs() < 0.01 {
+        return Some(point);
+    }
+    let part = (height - eye[1]) / (point[1] - eye[1]);
+    let at = [0, 1, 2].map(|i| eye[i] + (point[i] - eye[i]) * part);
+    (part > 0. && at.iter().all(|v| v.is_finite())).then_some([at[0], height, at[2]])
 }
 
 fn endpoints(a: [i32; 2], b: [i32; 2], mode: u32) -> Vec<[i32; 2]> {
@@ -87,10 +102,39 @@ fn endpoints(a: [i32; 2], b: [i32; 2], mode: u32) -> Vec<[i32; 2]> {
     }
 }
 
+/// The tiles that the floor tool covers.
+struct Tiles {
+    work: Workspace,
+    layer: u32,
+    /// The sectors of each tile.
+    cells: BTreeMap<[u32; 2], u8>,
+    keys: [Tgi; 3],
+    erase: bool,
+}
+
 impl Gesture {
+    /// The original asks the floors and the ground for the point, never the
+    /// walls. So a wall under the pointer, which can be the one that is being
+    /// drawn, does not move the end of the stroke.
+    fn on_floor(&self, work: &Workspace) -> Result<[[f32; 3]; 2]> {
+        let [mut start, mut end] = [self.start, self.end];
+        match self.tool {
+            0 | 2 | 3 | 6 | 8 | 16 | 26 | 30 | 31 => {
+                let level = work.level_at(start)?;
+                if matches!(self.from, kind::WALL | kind::OBJECT) {
+                    start = work.behind(start, self.eye, level).unwrap_or(start);
+                }
+                end = work.behind(end, self.eye, level).unwrap_or(end);
+            }
+            25 => end = along_ray(end, self.eye, start[1]).unwrap_or(end),
+            _ => {}
+        }
+        Ok([start, end])
+    }
+
     fn local(&self, work: &Workspace) -> Result<[[f32; 2]; 2]> {
         let mut points = [[0.; 2]; 2];
-        for (p, out) in [self.start, self.end].into_iter().zip(&mut points) {
+        for (p, out) in self.on_floor(work)?.into_iter().zip(&mut points) {
             let [x, _, z] = work.plot.world_to_local(p);
             ensure!(
                 (0. ..=work.size[0] as f32).contains(&x)
@@ -161,11 +205,68 @@ impl Gesture {
         Ok(())
     }
 
+    fn stair(&self) -> bool {
+        matches!(self.tool, 16 | 17)
+            || (matches!(self.tool, 12 | 50) && self.target == kind::OBJECT)
+    }
+
     fn edit(&self) -> Result<bool> {
-        let id = lot().context("no active lot")?;
-        let mut work = Workspace::open(id)?;
+        if self.stair() {
+            let (work, points, level) = self.open()?;
+            return work.stair(self, points, level);
+        }
+        let Some(change) = self.structure()? else {
+            return Ok(false);
+        };
+        Ok(
+            funds::charge(self.end, |cost| change.price(self.returned(), cost))
+                .is_some_and(|paid| history::structure(change, paid)),
+        )
+    }
+
+    /// The part of its price that a removed product gives back. Only a wall
+    /// that moves is worth its whole price where it stood.
+    fn returned(&self) -> f32 {
+        if self.tool == 25 {
+            1.
+        } else {
+            RETURNED
+        }
+    }
+
+    fn open(&self) -> Result<(Workspace, [[f32; 2]; 2], i32)> {
+        let work = Workspace::open(lot().context("no active lot")?)?;
         let points = self.local(&work)?;
         let level = work.level_at(self.start)?;
+        Ok((work, points, level))
+    }
+
+    /// The edit that the gesture would make if it ended now, with its price.
+    pub(super) fn staged(&self) -> Result<Option<(Change, f32)>> {
+        let change = if self.stair() {
+            let (work, points, level) = self.open()?;
+            work.staged_stair(self, points, level)?
+        } else if self.tool == 2 {
+            self.tiles()?.work.finish()?
+        } else {
+            self.structure()?
+        };
+        Ok(change.map(|change| {
+            let price = funds::price(|cost| change.price(self.returned(), cost));
+            (change, price)
+        }))
+    }
+
+    /// Two gestures with the same steps make the same edit.
+    pub(super) fn steps(&self) -> Result<[i32; 5]> {
+        let (_, [a, b], level) = self.open()?;
+        let step = |v: f32| (v * 4.).floor() as i32;
+        Ok([step(a[0]), step(a[1]), step(b[0]), step(b[1]), level])
+    }
+
+    fn structure(&self) -> Result<Option<Change>> {
+        let (mut work, points, level) = self.open()?;
+        let id = work.lot();
         let ctrl = self.modifiers & 1 != 0;
         match self.tool {
             0 | 8 | 30 => self.walls(&mut work, points, level)?,
@@ -198,13 +299,11 @@ impl Gesture {
                 let (a, b, _) = work.nearest_wall(points[1], level)?;
                 work.wall(a, b, level, None)?;
             }
-            12 | 50 if self.target == kind::OBJECT => return work.stair(self, points, level),
             12 | 50 if self.target == kind::FLOOR => {
                 for tile in rectangle(points, work.size, false) {
                     work.floor(tile, level, 15, None)?;
                 }
             }
-            16 | 17 => return work.stair(self, points, level),
             25 => {
                 let (a, b, key) = work.nearest_wall(points[0], level)?;
                 let delta = [0, 1].map(|i| (points[1][i] - points[0][i]).round() as i32);
@@ -221,29 +320,21 @@ impl Gesture {
                 }
             }
             31 => self.curve(&mut work, points[0], level)?,
-            _ => return Ok(false),
+            _ => return Ok(None),
         }
-        let Some(change) = work.finish()? else {
-            return Ok(false);
-        };
-        // Only a wall that moves is worth its whole price where it stood.
-        let returned = if self.tool == 25 { 1. } else { RETURNED };
-        Ok(funds::charge(self.end, |cost| change.price(returned, cost))
-            .is_some_and(|paid| history::structure(change, paid)))
+        work.finish()
     }
 
-    fn floor_area(&self) -> Result<bool> {
+    fn tiles(&self) -> Result<Tiles> {
         use crate::route_search::height::foundation::sector_mask;
         use crate::saved_native_reader::rooms::design::{locate, Piece};
-        let id = lot().context("no lot")?;
-        let mut work = Workspace::open(id)?;
-        let points = self.local(&work)?;
-        let level = work.level_at(self.start)?;
+        let (mut work, points, level) = self.open()?;
+        let id = work.lot();
         let layer = work.layer(level)?;
         let erase = (self.mode & 1 != 0) ^ (self.modifiers & 1 != 0);
         let flood = (self.mode & 2 != 0) ^ (self.modifiers & 2 != 0);
         let keys = if erase { [EMPTY; 3] } else { self.keys };
-        let mut cells = std::collections::BTreeMap::<[u32; 2], u8>::new();
+        let mut cells = BTreeMap::<[u32; 2], u8>::new();
         if flood {
             // Choose the connected surface in the old grid before changing
             // the palette. A room may have more than one floor covering.
@@ -275,12 +366,30 @@ impl Gesture {
                 cells.insert(at, mask);
             }
         }
-        if cells.is_empty() {
-            return Ok(false);
-        }
         for (&at, &mask) in &cells {
             work.floor(at, level, mask, (!erase).then_some(keys[0]))?;
         }
+        Ok(Tiles {
+            work,
+            layer,
+            cells,
+            keys,
+            erase,
+        })
+    }
+
+    fn floor_area(&self) -> Result<bool> {
+        let Tiles {
+            work,
+            layer,
+            cells,
+            keys,
+            erase,
+        } = self.tiles()?;
+        if cells.is_empty() {
+            return Ok(false);
+        }
+        let id = work.lot();
         let package = work.package();
         let geometry = work.finish()?;
         let xml = if erase { None } else { self.xml.clone() };

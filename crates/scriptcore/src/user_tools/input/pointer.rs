@@ -177,6 +177,10 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         3 => None,
         _ => Hit::read(x, y),
     };
+    if event != 2 {
+        // The end of a gesture makes the edit itself or none.
+        tool_edit::preview::clear();
+    }
     let drop = event == 1 && choice.id == 4 && hand::drop_on_mouse_up();
     let action = {
         let Ok(mut holder) = MANAGER.lock() else {
@@ -208,7 +212,11 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
         return;
     };
     if let Err(reason) = action.run(event, drop) {
-        // A press that began nowhere has named its own reason.
+        // A press that began nowhere has named its own reason. A move is not
+        // over yet, and the release says what stopped it.
+        if event == 2 {
+            return;
+        }
         if event == 0 || action.start.is_some() || drop {
             super::super::trace_idle(action.choice.id, &reason);
         }
@@ -334,10 +342,21 @@ pub(super) fn turn(choice: &Arc<Choice>, direction: i32) {
 }
 
 impl Action {
+    /// Whether the scene shows what the tool would do here. A flight of stairs
+    /// follows the pointer before the press too.
+    fn previews(&self, tool: u32) -> bool {
+        match tool {
+            0 | 2 | 3 | 8 | 25 | 26 | 30 => self.start.is_some(),
+            16 => self.modifiers & 1 == 0,
+            _ => false,
+        }
+    }
+
     /// The error names why a press or release did nothing.
     fn run(&self, event: u32, drop: bool) -> Result<()> {
         match (event, self.choice.id) {
             (0, 11) => self.design()?,
+            (2, id) if self.previews(id) => tool_edit::preview::show(&self.gesture()?)?,
             (2, 4 | 19 | 20 | 28) => self.preview(),
             (1, 4 | 19 | 20 | 28) => self.hand(drop)?,
             (1, 29) => {
@@ -611,7 +630,9 @@ impl Action {
             modifiers: self.modifiers,
             start: self.start.unwrap_or(hit).point,
             end: hit.point,
+            from: self.start.unwrap_or(hit).kind,
             target: hit.kind,
+            eye: crate::saved_native_reader::camera::position(),
             turn: self.turn,
             dimensions: self.dimensions,
             stairs: self.stairs,
@@ -624,6 +645,13 @@ impl Action {
         let kind = match (self.choice.id, hit.kind) {
             (1, kind::WALL) => 3,
             (2, kind::FLOOR | kind::TERRAIN) => 2,
+            // A wall in front of the floor does not stop a stroke over it.
+            (2, _) if self.start.is_some_and(|start| {
+                matches!(start.kind, kind::FLOOR | kind::TERRAIN)
+            }) =>
+            {
+                2
+            }
             (1, _) => bail!("no wall under the pointer, but {}", hit.name()),
             _ => bail!("no floor under the pointer, but {}", hit.name()),
         };

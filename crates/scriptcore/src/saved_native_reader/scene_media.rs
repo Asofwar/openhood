@@ -222,6 +222,16 @@ pub(crate) fn rebuild(lot: u64) {
     reader.scene_media.rebuild.insert(lot, revision());
 }
 
+/// Lets the open scene read the lot again, as [`rebuild`] does, with the
+/// materials of its objects as they are.
+pub(crate) fn redraw(lot: u64) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            reader.scene_media.rebuild.insert(lot, revision());
+        }
+    }
+}
+
 pub(crate) fn compositor_revision(lot: u64) -> u64 {
     READERS
         .lock()

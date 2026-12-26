@@ -219,6 +219,7 @@ impl Tool {
     }
 
     pub(super) fn close(self, cancelled: bool) {
+        tool_edit::preview::clear();
         if self.choice.id == 4 {
             let previous = hand::release();
             if previous != 0 && Some(previous) != self.created {

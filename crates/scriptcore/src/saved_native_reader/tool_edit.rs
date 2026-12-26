@@ -20,6 +20,7 @@ mod history;
 #[cfg(test)]
 pub(crate) mod mouse_tests;
 mod parcel;
+pub(crate) mod preview;
 mod scene;
 pub(super) mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
@@ -344,12 +345,12 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
     if slot_links::can_attach(id, parent.guid, parent.slot_hash, None) != 0 {
         return Placing::Invalid("the slot does not take the object");
     }
-    let Some(paid) = cost(&item, created) else {
-        return Placing::CannotAfford;
-    };
     if item.script && !events::world(26, id, 0) {
         return Placing::Invalid("the object's script refused its place");
     }
+    let Some(paid) = cost(&item, created) else {
+        return Placing::CannotAfford;
+    };
     let Ok(mut readers) = READERS.lock() else {
         return Placing::Invalid("the saved world is locked");
     };
@@ -467,12 +468,12 @@ pub(crate) fn place(
     if !can_place(id, target, created, turn, world) {
         return Placing::Invalid("the place is not free");
     }
-    let Some(paid) = cost(&s, created) else {
-        return Placing::CannotAfford;
-    };
     if !world && s.script && !events::world(26, id, 0) {
         return Placing::Invalid("the object's script refused its place");
     }
+    let Some(paid) = cost(&s, created) else {
+        return Placing::CannotAfford;
+    };
     let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
     let Some((from, to)) = (if s.owner == Some(0) && created {
         let forward = [angle.sin(), 0., angle.cos()];
