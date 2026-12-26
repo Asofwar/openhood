@@ -3707,10 +3707,8 @@ fn terrain_type_at(
 
 /// `World_GetTerrainHeightImpl` for level 0 with lots: the floor of the lot
 /// under the point, else the world heightmap, and -100 outside the world.
-/// With objects included, a point without a lot floor may take the deck
-/// height of a road bridge. OpenHood does not model the decks, so it answers
-/// only where no bridge can hold the point, whether or not the bridges have
-/// been set up yet; there the answer is the plain ground height.
+/// With objects included, a point without a lot floor takes the deck of the
+/// road bridge that holds it, unless the ground there is higher.
 #[cfg(native_stubs)]
 pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
     // The ordered map bounds reject an unordered coordinate before any floor or bridge lookup.
@@ -3726,8 +3724,16 @@ pub(crate) fn terrain_height(x: f32, z: f32, include_objects: bool) -> f32 {
             if let Some(floor) = lot_floor_height(reader, package, x, z)? {
                 return Some(floor);
             }
-            if bridge_deck::may_hold(reader, [x, z]) {
-                return None;
+            let ground = || ground_height(reader, package, x, z);
+            match bridge_deck::height(reader, [x, z], ground) {
+                Ok(Some(height)) => return Some(height),
+                Ok(None) => {}
+                Err(_) => {
+                    if sacs::query_trace() {
+                        eprintln!("HEIGHT_FAIL x={x} z={z} check=bridge");
+                    }
+                    return None;
+                }
             }
         }
         ground_height(reader, package, x, z)
@@ -3989,9 +3995,6 @@ fn door_sides(guid: u64, definition: i32) -> Result<Option<Vec<u32>>> {
         };
         let object = reader.world.get(handle).context("missing door object")?;
         let catalog = object.catalog.context("missing door catalog key")?;
-        let transform = object
-            .world_transform()
-            .context("missing root door transform")?;
         let location = object.location.context("missing door Location")?;
         let placed = reader
             .locations
@@ -4006,13 +4009,22 @@ fn door_sides(guid: u64, definition: i32) -> Result<Option<Vec<u32>>> {
             object.group == placed.lot && location.level == placed.level,
             "unsupported non-wall door placement"
         );
-        let [qx, qy, qz, qw] = transform.rotation;
-        ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
+        let turn = if let Some(transform) = object.world_transform() {
+            let [qx, qy, qz, qw] = transform.rotation;
+            ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
+            (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy)
+        } else {
+            // A door in the slot of another object turns with it.
+            let pose = reader.world.world_pose(guid).context("missing door pose")?;
+            ensure!(pose.up[1] > 0.999_99, "unsupported tilted door");
+            let [x, _, z] = pose.z_axis();
+            x.atan2(z)
+        };
         let heading = object
             .destination_frame
             .context("missing door lot frame")?
             .heading;
-        let yaw = (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy) - heading;
+        let yaw = turn - heading;
         ensure!(yaw.is_finite(), "invalid door yaw");
         let octant = ((yaw / f32::from_bits(0x3f49_0fda)).round_ties_even() as i32).rem_euclid(8);
         (

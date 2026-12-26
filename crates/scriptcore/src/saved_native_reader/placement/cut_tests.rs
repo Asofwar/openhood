@@ -6,7 +6,7 @@ use crate::saved_native_reader::{
 };
 use oh_world::{lot_build::Opening, native_objects::appearance::Appearance};
 
-const DOOR: Tgi = Tgi {
+pub(super) const DOOR: Tgi = Tgi {
     instance: 120,
     ..DEFINITION
 };
@@ -88,7 +88,7 @@ fn with_door(run: impl FnOnce(u64)) {
 }
 
 /// Places a new door as the hand does.
-fn put(at: [f32; 2]) -> u64 {
+pub(super) fn put(at: [f32; 2]) -> u64 {
     // The lot has to be its first manager, so `model_request` will not do.
     let look = Appearance::from_catalog(true, true);
     let staged = stage_object(DOOR, None, None, None, true, look).unwrap();
@@ -103,7 +103,7 @@ fn put(at: [f32; 2]) -> u64 {
     door
 }
 
-fn carry(door: u64, from: [f32; 2], to: [f32; 2]) {
+pub(super) fn carry(door: u64, from: [f32; 2], to: [f32; 2]) {
     crate::saved_native_reader::set_object_position(door, pose(to).position);
     tool_edit::record_placed(LOT, door, pose(from), pose(to), false, None, 0.);
 }

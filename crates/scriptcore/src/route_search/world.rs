@@ -1070,7 +1070,7 @@ impl SearchWorld for SavedSearchWorld<'_> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use oh_world::native_objects::{
         NativeGroupFrame, NativeLocation, NativeObjectState, NativeParent, NativeTransform,
         SlotAttachment,
@@ -1079,11 +1079,7 @@ pub(super) mod tests {
     use super::super::world_lot::tests::lot_package;
     use super::*;
 
-    pub(in super::super) fn object(
-        guid: u64,
-        position: [f32; 3],
-        level: Option<i32>,
-    ) -> NativeObjectState {
+    pub(crate) fn object(guid: u64, position: [f32; 3], level: Option<i32>) -> NativeObjectState {
         NativeObjectState {
             guid,
             group: 1,
