@@ -2133,7 +2133,11 @@ impl SavedSceneRenderer {
         lot.set_suppressed_models(&suppressed);
         lot.set_faded_models(&faded);
         if let Some((sources, _)) = live {
-            lot.set_gone_lights(&sources.materials.gone(lot.light_owners())?);
+            let gone = sources.materials.gone(lot.light_owners())?;
+            if lot.set_gone_lights(&gone) {
+                let owners = lot.light_owners().len();
+                eprintln!("ROOM_LIGHTS gone={} of={owners}", gone.len());
+            }
         }
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {

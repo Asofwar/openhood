@@ -2254,10 +2254,9 @@ impl OpenLot {
     }
 
     /// Lights the rooms without the owners whose object has left the lot.
-    pub fn set_gone_lights(&mut self, owners: &[u64]) {
-        if let Some(job) = &mut self.lot_lighting {
-            job.set_gone(owners);
-        }
+    /// Returns whether the owners changed.
+    pub fn set_gone_lights(&mut self, owners: &[u64]) -> bool {
+        (self.lot_lighting.as_mut()).is_some_and(|job| job.set_gone(owners))
     }
 
     /// Reports whether the selected lot's room lighting has been built.

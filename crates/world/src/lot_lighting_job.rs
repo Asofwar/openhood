@@ -246,10 +246,11 @@ impl LotLightingJob {
 
     /// Names all owners whose object has left the lot. Their rooms are solved
     /// without them, and again with them once an undone sale brings them back.
-    pub fn set_gone(&mut self, gone: &[u64]) {
+    /// Returns whether the owners changed.
+    pub fn set_gone(&mut self, gone: &[u64]) -> bool {
         let gone: BTreeSet<_> = gone.iter().copied().collect();
         if self.gone == gone {
-            return;
+            return false;
         }
         let changed: BTreeSet<_> = self.gone.symmetric_difference(&gone).copied().collect();
         let changed = |owner: Option<u64>| owner.is_some_and(|id| changed.contains(&id));
@@ -265,6 +266,7 @@ impl LotLightingJob {
             }
         }
         self.gone = gone;
+        true
     }
 
     /// Updates daylight on the existing window copies. Only rooms with a
