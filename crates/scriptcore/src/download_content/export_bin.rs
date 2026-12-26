@@ -6,16 +6,18 @@ use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::{LazyLock, PoisonError, RwLock};
+use std::sync::{LazyLock, OnceLock, PoisonError, RwLock};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
-use oh_dbpf::Package;
+use oh_dbpf::{Package, Tgi};
 
 use super::package_info::{self, PackageInfo};
+use crate::household_thumbnails::{FIRST_IMAGE, LARGE_LOT_IMAGE};
 use crate::resources::{task_string, PRODUCT_PACKS};
 
 const SEPARATOR: u16 = 0x1a;
+const FIRST_LOT_IMAGE: u32 = LARGE_LOT_IMAGE - 2;
 const INSTALLED_LIBRARY: &str = "GameData/Shared/NonPackaged/Library";
 
 pub(super) struct Source {
@@ -26,6 +28,9 @@ pub(super) struct Source {
 struct Entry {
     product: u32,
     info: PackageInfo,
+    path: PathBuf,
+    /// The pictures of the lot and its family, under the ID of the content.
+    pictures: Vec<Tgi>,
 }
 
 fn configured(name: &str) -> Option<PathBuf> {
@@ -67,7 +72,36 @@ fn open(path: &Path, name: Vec<u16>, product: Option<u32>) -> Result<Entry> {
     Ok(Entry {
         product: product.unwrap_or(0),
         info: package_info::read(&package, name, seconds, product)?,
+        path: path.to_owned(),
+        pictures: package
+            .entries()
+            .iter()
+            .map(|entry| entry.tgi)
+            .filter(is_picture)
+            .collect(),
     })
+}
+
+fn is_picture(key: &Tgi) -> bool {
+    matches!(key.type_id & !3, FIRST_IMAGE | FIRST_LOT_IMAGE)
+}
+
+fn stored(entries: &[Entry], key: Tgi) -> Option<Vec<u8>> {
+    let entry = entries.iter().find(|entry| entry.pictures.contains(&key))?;
+    let package = Package::open(&entry.path).ok()?;
+    let index = package.entries().iter().find(|entry| entry.tgi == key)?;
+    package.read(index).ok().map(|bytes| bytes.to_vec())
+}
+
+/// The panels ask for a family or a lot of the library by the ID of its
+/// content. No package is opened before a script has listed the library:
+/// until then nobody can know such an ID.
+pub(crate) fn picture(key: Tgi) -> Option<Vec<u8>> {
+    if !is_picture(&key) {
+        return None;
+    }
+    let entries = ENTRIES.get()?;
+    stored(&entries.read().unwrap_or_else(PoisonError::into_inner), key)
 }
 
 fn enumerate(sources: &[Source]) -> Vec<Entry> {
@@ -189,7 +223,7 @@ fn store_hidden(names: &BTreeSet<Vec<u16>>) {
 
 pub(crate) fn hide(name: Option<Vec<u16>>) -> i32 {
     let Some(name) = name else { return 0 };
-    let entries = ENTRIES.read().unwrap_or_else(PoisonError::into_inner);
+    let entries = entries().read().unwrap_or_else(PoisonError::into_inner);
     if !entries
         .iter()
         .any(|entry| entry.info.name == name && entry.info.download_type & 7 == 0)
@@ -217,7 +251,7 @@ pub(crate) fn delete(name: Option<OsString>) -> i32 {
     {
         return 0;
     }
-    let mut entries = ENTRIES.write().unwrap_or_else(PoisonError::into_inner);
+    let mut entries = entries().write().unwrap_or_else(PoisonError::into_inner);
     if !super::disk::remove("Library", &name) {
         return 0;
     }
@@ -275,7 +309,11 @@ fn installed() -> Vec<Entry> {
     enumerate(&sources())
 }
 
-static ENTRIES: LazyLock<RwLock<Vec<Entry>>> = LazyLock::new(|| RwLock::new(installed()));
+static ENTRIES: OnceLock<RwLock<Vec<Entry>>> = OnceLock::new();
+
+fn entries() -> &'static RwLock<Vec<Entry>> {
+    ENTRIES.get_or_init(|| RwLock::new(installed()))
+}
 
 pub(crate) fn has_hidden() -> bool {
     !hidden().is_empty()
@@ -283,7 +321,7 @@ pub(crate) fn has_hidden() -> bool {
 
 pub(crate) fn refresh() {
     let replacement = installed();
-    *ENTRIES.write().unwrap_or_else(PoisonError::into_inner) = replacement;
+    *entries().write().unwrap_or_else(PoisonError::into_inner) = replacement;
 }
 
 fn descriptions(entries: &[Entry], hidden: &BTreeSet<Vec<u16>>) -> Vec<u16> {
@@ -319,13 +357,13 @@ fn result(units: &[u16]) -> *mut c_void {
 }
 
 pub(crate) fn list() -> *mut c_void {
-    let entries = ENTRIES.read().unwrap_or_else(PoisonError::into_inner);
+    let entries = entries().read().unwrap_or_else(PoisonError::into_inner);
     result(&descriptions(&entries, &hidden()))
 }
 
 pub(crate) fn info(name: Option<OsString>) -> *mut c_void {
     let Some(name) = name else { return null_mut() };
-    let entries = ENTRIES.read().unwrap_or_else(PoisonError::into_inner);
+    let entries = entries().read().unwrap_or_else(PoisonError::into_inner);
     result(&lookup(&entries, &name))
 }
 
@@ -346,6 +384,8 @@ mod tests {
                 lot: units("lot"),
                 household: units("family"),
             },
+            path: PathBuf::new(),
+            pictures: Vec::new(),
         }
     }
 
@@ -377,6 +417,38 @@ mod tests {
             ]
         );
         assert_eq!(data.iter().filter(|&&ch| ch == SEPARATOR).count(), 4);
+    }
+
+    #[test]
+    fn a_picture_is_read_from_the_package_of_its_content() -> Result<()> {
+        let library = tempfile::tempdir()?;
+        let picture = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let family = picture(FIRST_IMAGE + 2, 0x51);
+        let lot = picture(LARGE_LOT_IMAGE, 0x52);
+        let other = picture(oh_formats::types::IMAG_PNG, 0x51);
+        let mut entries = Vec::new();
+        for (name, key) in [("a.package", family), ("b.package", lot)] {
+            let mut writer = oh_dbpf::PackageWriter::new();
+            writer.add(key, name.as_bytes(), false)?;
+            writer.add(other, b"other", false)?;
+            let path = library.path().join(name);
+            std::fs::write(&path, writer.finish()?)?;
+            entries.push(Entry {
+                path,
+                pictures: vec![key],
+                ..row(name, 0)
+            });
+        }
+        assert_eq!(stored(&entries, family).as_deref(), Some(&b"a.package"[..]));
+        assert_eq!(stored(&entries, lot).as_deref(), Some(&b"b.package"[..]));
+        assert_eq!(stored(&entries, picture(FIRST_IMAGE + 1, 0x51)), None);
+        assert_eq!(stored(&entries, picture(FIRST_IMAGE + 2, 0x52)), None);
+        assert!(is_picture(&family) && is_picture(&lot) && !is_picture(&other));
+        Ok(())
     }
 
     #[test]

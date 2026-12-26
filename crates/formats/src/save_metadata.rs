@@ -171,6 +171,23 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], Error> {
     Ok(*field)
 }
 
+/// The header of a new save: the builds of the code and of the content, the
+/// installed world it starts from and the identity of the game.
+pub fn new_world_header(versions: [&str; 2], file: &str, guid: u64) -> Result<Vec<u8>, Error> {
+    let mut output = b"\x01S3\0".to_vec();
+    output.extend(4_u32.to_le_bytes());
+    output.push(4);
+    for version in versions {
+        let length = u32::try_from(version.len()).map_err(|_| Error::FieldSize)?;
+        output.extend(length.to_le_bytes());
+        output.extend(version.as_bytes());
+    }
+    write_name(&mut output, file)?;
+    output.push(0);
+    output.extend(guid.to_le_bytes());
+    Ok(output)
+}
+
 /// Reads the case-preserving base file name, including its extension, from
 /// the saved world's load header. The suffix is unrelated to file selection.
 pub fn parse_world_file_name(bytes: &[u8]) -> Result<String, Error> {
@@ -378,6 +395,20 @@ mod tests {
             parse_menu_metadata(&bytes[..prefix.len() + 5]),
             Err(Error::Truncated)
         );
+    }
+
+    /// The header of an original save has these 95 bytes for these fields.
+    #[test]
+    fn a_new_header_has_the_layout_of_an_original_one() {
+        let guid = 0x0102_0304_0a0b_0c0d;
+        let versions = ["0.Steam-0.0.32", "1.Content.rl.41"];
+        let bytes = new_world_header(versions, "Aurora Skies.world", guid).unwrap();
+        assert_eq!(bytes.len(), 95);
+        assert_eq!(bytes[..13], *b"\x01S3\0\x04\0\0\0\x04\x0e\0\0\0");
+        assert_eq!(bytes[13..27], *b"0.Steam-0.0.32");
+        assert_eq!(bytes[86], 0);
+        assert_eq!(parse_world_file_name(&bytes).unwrap(), "Aurora Skies.world");
+        assert_eq!(parse_game_guid(&bytes), Ok(Some(guid)));
     }
 
     fn world_header(version: u32, little: bool, name: &str) -> Vec<u8> {

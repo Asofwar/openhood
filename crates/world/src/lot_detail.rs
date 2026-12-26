@@ -312,12 +312,8 @@ impl Registry {
         if selector == 0 || base != Status::Complete {
             return Poll::base(base);
         }
-        let Some(state) = self.lots.get(&lot) else {
-            return Poll::base(if lot == 0 {
-                Status::Unknown
-            } else {
-                Status::Complete
-            });
+        let Some(state) = self.lots.get(&self.scanned_lot(lot)) else {
+            return Poll::base(Status::Complete);
         };
         let Some(index) = SELECTORS.iter().position(|&mask| mask == selector) else {
             return Poll::base(Status::Unknown);
@@ -340,8 +336,20 @@ impl Registry {
         }
     }
 
+    /// The lot whose nodes a waiter observes. A wait for all lots asks each lot
+    /// for its detail and only the first lot of the list for its nodes: TS3W
+    /// keeps one scene request per waiter. The place of a lot in the original
+    /// list is unknown, so the lowest id is the first here.
+    fn scanned_lot(&self, lot: u64) -> u64 {
+        if lot != 0 {
+            return lot;
+        }
+        self.lots.keys().next().copied().unwrap_or_default()
+    }
+
     /// Coalesce the work of simultaneous waiters, not their selected masks.
     pub fn queue_scan(&mut self, lot: u64) -> Option<Request> {
+        let lot = self.scanned_lot(lot);
         let state = self.lots.get_mut(&lot)?;
         if state.phase != Phase::Loaded || state.scans.queued {
             return None;
@@ -540,6 +548,37 @@ mod tests {
     }
 
     #[test]
+    fn masked_wait_for_all_lots_scans_the_first_one() {
+        let mut world = Registry::new([1, 2, 3], 2);
+        assert_eq!(world.poll(0, SIM, 0), Poll::base(Status::Pending));
+        let load = world.next_frame(0).unwrap();
+        world.finish_frame(load, Status::Complete);
+        // The first lot has no detail and so no nodes to wait for.
+        let idle = world.poll(0, SIM, 0);
+        assert_eq!(idle.status, Status::Pending as i32);
+        assert_eq!(world.queue_scan(0), None);
+        assert_eq!(world.poll(0, SIM, idle.after), Poll::base(Status::Complete));
+
+        assert!(world.set_priority(1, 4));
+        assert_eq!(world.poll(0, SIM, 0), Poll::base(Status::Pending));
+        let first = world.next_frame(0).unwrap();
+        world.finish_frame(first, Status::Complete);
+        let wait = world.poll(0, SIM, 0);
+        assert_eq!(world.queue_scan(0), Some(first));
+        world.publish_nodes(first, SIM);
+        assert_eq!(world.poll(0, SIM, wait.after), wait);
+        world.publish_nodes(first, OBJECT);
+        assert_eq!(world.poll(0, SIM, wait.after), Poll::base(Status::Complete));
+        // Another lot that starts to load holds the waiter up again.
+        assert!(world.set_priority(3, 4));
+        assert_eq!(world.poll(0, SIM, wait.after), Poll::base(Status::Pending));
+        assert_eq!(
+            Registry::new([], 0).poll(0, SIM, 0),
+            Poll::base(Status::Complete)
+        );
+    }
+
+    #[test]
     fn masked_wait_requires_a_new_scan_of_the_selected_lot() {
         let mut world = Registry::new([1, 2], 1);
         assert_eq!(world.poll(1, SIM | OBJECT, 0), Poll::base(Status::Pending));
@@ -553,7 +592,6 @@ mod tests {
         assert_eq!(world.poll(1, SIM, first.after), first);
         assert_eq!(world.poll(1, 0, 0), Poll::base(Status::Complete));
         assert_eq!(world.poll(1, 1, 0), Poll::base(Status::Unknown));
-        assert_eq!(world.poll(0, SIM, 0), Poll::base(Status::Unknown));
         world.publish_nodes(load, OBJECT);
         assert_eq!(
             world.poll(1, SIM, first.after),

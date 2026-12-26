@@ -14,7 +14,7 @@ pub(super) const ROOT_LIST: Tgi = Tgi {
     group: 1,
     instance: 1,
 };
-const GLOBAL_LAYER: Tgi = Tgi {
+pub(super) const GLOBAL_LAYER: Tgi = Tgi {
     type_id: 0x0498_da7e,
     ..ROOT_LIST
 };

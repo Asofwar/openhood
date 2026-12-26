@@ -1,5 +1,5 @@
-//! Saves the installed P01 slot out of a live session without a window, loads
-//! the written slot in a new process and saves it again.
+//! Saves the installed P01 slot, or a new game, out of a live session without a
+//! window, loads the written slot in a new process and saves it again.
 
 use super::*;
 use oh_dbpf::{Package, Tgi};
@@ -94,8 +94,15 @@ fn check_load(log: &str, saved: &SavedWorld, not_kept: usize) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Start<'a> {
+    Slot(&'a Path),
+    /// A new game in the installed world, with the first household it offers.
+    World(&'a str),
+}
+
 fn play(
-    save: &Path,
+    start: Start<'_>,
     output: &Path,
     minutes: &str,
     check: impl FnOnce(&str) -> Result<()>,
@@ -103,10 +110,20 @@ fn play(
     let scratch = output.join("scratch");
     fs::create_dir_all(&scratch)?;
     let log = fs::File::create(output.join("session.log"))?;
-    let status = Command::new(std::env::current_exe()?)
+    let mut session = Command::new(std::env::current_exe()?);
+    match start {
+        Start::Slot(save) => session
+            .env("OPENHOOD_BOOT_SAVE", save)
+            .env_remove("OPENHOOD_BOOT_WORLD")
+            .env_remove("OPENHOOD_LIVE_EVENT"),
+        Start::World(world) => session
+            .env("OPENHOOD_BOOT_WORLD", format!("{world}.world"))
+            .env_remove("OPENHOOD_BOOT_SAVE")
+            .env("OPENHOOD_LIVE_EVENT", "household"),
+    };
+    let status = session
         .args(["--exact", SESSION, "--ignored", "--nocapture"])
         .env(CHILD, "1")
-        .env("OPENHOOD_BOOT_SAVE", save)
         .env("OPENHOOD_BOOT_SCRATCH", &scratch)
         .env("OPENHOOD_BOOT_LIVE", "1")
         .env("OPENHOOD_BOOT_RANDOM_SEED", "5")
@@ -255,12 +272,60 @@ fn a_live_save_loads_in_a_new_process_and_is_saved_again() -> Result<()> {
     let output = tempfile::tempdir()?;
     let output = std::env::var_os("OPENHOOD_TEST_OUTPUT")
         .map_or_else(|| output.path().to_owned(), PathBuf::from);
-    let (first, not_kept) = play(&original, &output.join("first"), "5", |_| Ok(()))?;
+    let (first, not_kept) = play(Start::Slot(&original), &output.join("first"), "5", |_| {
+        Ok(())
+    })?;
     let saved = SavedWorld::read(&first)?;
     SavedWorld::read(&original)?.compare(&saved)?;
-    let (second, _) = play(&first, &output.join("second"), "30", |log| {
+    let (second, _) = play(Start::Slot(&first), &output.join("second"), "30", |log| {
         check_load(log, &saved, not_kept)
     })?;
     saved.compare(&SavedWorld::read(&second)?)?;
     Ok(())
+}
+
+/// What the scripts saw at a moment of a session.
+fn town<'a>(log: &'a str, moment: &str) -> Result<&'a str> {
+    log.lines()
+        .find_map(|line| Some(line.split_once(moment)?.1.trim()))
+        .with_context(|| format!("no line '{moment}'"))
+}
+
+/// Prints the refusals of a session and how often each occurred.
+fn print_refusals(name: &str, session: &Path) -> Result<()> {
+    let log = String::from_utf8_lossy(&fs::read(session.join("session.log"))?).into_owned();
+    for (what, count) in &super::new_game::Start::read(&log).refusals {
+        println!("REFUSED\t{name}\t{count}\t{what}");
+    }
+    Ok(())
+}
+
+/// A household of an installed world is played for some hours and saved. The
+/// slot holds the same town, plays on and is saved again.
+///
+/// `OPENHOOD_TEST_WORLD` names another world file than Sunset Valley.
+#[test]
+#[ignore = "requires the installed game, a GPU, the Mono SDK and the matching ScriptCore DLL"]
+fn a_new_game_is_saved_loaded_and_saved_again() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let output = std::env::var_os("OPENHOOD_TEST_OUTPUT")
+        .map_or_else(|| output.path().to_owned(), PathBuf::from);
+    let world = std::env::var("OPENHOOD_TEST_WORLD").unwrap_or_else(|_| "Sunset Valley".into());
+    let (started, loaded) = (output.join("new"), output.join("loaded"));
+    let mut before = String::new();
+    let new = play(Start::World(&world), &started, "120", |log| {
+        before = town(log, "the save starts with")?.to_owned();
+        Ok(())
+    });
+    print_refusals("new", &started)?;
+    let (first, not_kept) = new?;
+    let saved = SavedWorld::read(&first)?;
+    let again = play(Start::Slot(&first), &loaded, "180", |log| {
+        println!("saved:  {before}");
+        println!("loaded: {}", town(log, "the session starts with")?);
+        check_load(log, &saved, not_kept)
+    });
+    print_refusals("loaded", &loaded)?;
+    let (second, _) = again?;
+    saved.compare(&SavedWorld::read(&second)?)
 }

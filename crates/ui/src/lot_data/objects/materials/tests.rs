@@ -6,12 +6,15 @@ use super::*;
 use crate::lot_data::demo;
 use anyhow::{ensure, Context, Result};
 use oh_formats::types;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 mod gpu;
 
 const FIRST: u64 = (1 << 56) + 12;
 const SECOND: u64 = (2 << 56) + 12;
+/// A geometry state of the test model that hides its first part.
+const STATE: u32 = 0x94b9_a835;
 
 struct Pair {
     objects: LotObjects,
@@ -65,6 +68,7 @@ impl Pair {
             for (i, lod) in lods.iter_mut().enumerate() {
                 lod.source_groups = vec![Some(3), Some(7)].into();
                 lod.overlay_slots = vec![None, None].into();
+                lod.geometry_states = Box::new([(STATE, 0, 0..0)]);
                 lod.overlay_slots[i] = Some(crate::viewer_data::OverlaySlot { authored: None });
                 lod.placement_diffuse[0] = true;
                 lod.colors[0][0].type_id = types::TXTC;
@@ -148,6 +152,27 @@ fn colors(frame: &ObjectFrame, index: usize) -> Vec<u64> {
         .iter()
         .map(|color| color.unwrap().key.instance)
         .collect()
+}
+
+#[test]
+fn only_a_state_that_the_model_has_makes_a_batch_of_its_own() -> Result<()> {
+    let mut pair = Pair::new()?;
+    let mut groups = |rows: &[(u64, u32)]| {
+        pair.objects.set_geometry_states(rows);
+        let frame = pair.frame(0, &[])?;
+        let keys: BTreeSet<_> = frame
+            .groups
+            .iter()
+            .map(|group| group.batch_key(&frame.models[&group.key]).geometry)
+            .collect();
+        anyhow::Ok(keys)
+    };
+    assert_eq!(groups(&[])?, BTreeSet::from([None]));
+    assert_eq!(groups(&[(FIRST, STATE + 1)])?, BTreeSet::from([None]));
+    let both = BTreeSet::from([None, Some(STATE)]);
+    assert_eq!(groups(&[(FIRST, STATE), (99, STATE)])?, both);
+    assert_eq!(groups(&[])?, BTreeSet::from([None]));
+    Ok(())
 }
 
 #[test]

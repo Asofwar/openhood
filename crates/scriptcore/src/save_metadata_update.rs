@@ -94,7 +94,7 @@ pub(crate) fn has_world(world: Option<OsString>, save: Option<OsString>) -> i8 {
 /// Build fields for slots without a prior header. The EP content field is
 /// specifically the first expansion's assets. The game version belongs to
 /// the newest enabled product, which can be different from the engine build.
-fn installed_versions() -> [String; 4] {
+pub(crate) fn installed_versions() -> [String; 4] {
     use crate::resources::{game_file, installed_product_flags, PRODUCT_PACKS};
 
     fn property(bytes: Option<&[u8]>, name: &str, separator: char) -> String {

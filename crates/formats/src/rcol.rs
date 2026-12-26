@@ -20,7 +20,9 @@ pub(crate) mod reader;
 mod skin;
 
 pub use material::{IndicatorMaterial, MaterialVariant};
-pub use mesh::{Blend, FullBrightMaterial, Mesh, MeshPart, TextureBinding};
+pub use mesh::{
+    Blend, FullBrightMaterial, GeometryState, LitRoom, LitRoomPart, Mesh, MeshPart, TextureBinding,
+};
 pub use particle_anim::{AnimMaterial, AnimVertex, ParticleAnimation, PARTICLE_ANIM_SHADER};
 pub use particle_jet::{
     JetMaterial, JetVertex, ParticleJet, PARTICLE_JET_SHADER, PRECIPITATION_SHADER,
@@ -45,6 +47,9 @@ pub const FLAT_MIRROR_SHADER: u32 = 0xA68D_9E29;
 
 /// MATD shader hash for the FullBright material.
 pub const FULL_BRIGHT_SHADER: u32 = 0x14FA_335E;
+
+/// CASRoom, the technique of a room whose light is baked into a second map.
+pub const CAS_ROOM_SHADER: u32 = 0x94B9_A835;
 
 /// GlassForObjects, which blends its unlit Diffuse colour over the scene.
 pub const GLASS_FOR_OBJECTS_SHADER: u32 = 0x492E_CA7C;

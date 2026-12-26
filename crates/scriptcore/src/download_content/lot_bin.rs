@@ -132,13 +132,27 @@ pub(super) fn package(records: Entries) -> Option<Vec<u8>> {
     db.finish().ok()
 }
 
-fn export(id: u64) -> Option<*mut c_void> {
-    let new_id = relocate::fresh_id()?;
-    let name = format!("ebf_0x{new_id:016x}.package");
-    let name_os = OsStr::new(&name);
-    if export_bin::package(name_os).is_some() {
-        return None;
+/// The number and the package name of an export. A number whose package
+/// already lies in the library is passed over: with a fixed random seed the
+/// numbers start again in every process.
+fn unused_name(
+    mut next: impl FnMut() -> Option<u64>,
+    taken: impl Fn(&OsStr) -> bool,
+) -> Option<(u64, String)> {
+    loop {
+        let id = next()?;
+        let name = format!("ebf_0x{id:016x}.package");
+        if !taken(OsStr::new(&name)) {
+            return Some((id, name));
+        }
     }
+}
+
+fn export(id: u64) -> Option<*mut c_void> {
+    let (new_id, name) = unused_name(relocate::fresh_id, |name| {
+        export_bin::package(name).is_some()
+    })?;
+    let name_os = OsStr::new(&name);
     let bytes = package(snapshot(id, new_id)?)?;
     disk::write("Library", name_os, &bytes).ok()?;
     export_bin::refresh();
@@ -203,4 +217,24 @@ pub(crate) unsafe fn from_library(name: Option<OsString>, old: *mut c_void) -> u
     // SAFETY: The managed out reference is live until this call returns.
     unsafe { old.cast::<u64>().write_unaligned(value) }
     new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_export_passes_over_the_names_the_library_holds() {
+        let mut ids = [5, 6, 7].into_iter();
+        let held = [
+            "ebf_0x0000000000000005.package",
+            "ebf_0x0000000000000006.package",
+        ];
+        let taken = |name: &OsStr| held.iter().any(|held| name == *held);
+        assert_eq!(
+            unused_name(|| ids.next(), taken),
+            Some((7, "ebf_0x0000000000000007.package".to_owned()))
+        );
+        assert_eq!(unused_name(|| ids.next(), taken), None);
+    }
 }

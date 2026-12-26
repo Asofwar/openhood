@@ -940,13 +940,22 @@ namespace OpenHood.Compat
                 {
                     complete = end(stream);
                 }
-                return complete && ReferenceEquals(scope, Volatile.Read(ref postLoadProxyScope)) ? 1 : 0;
+                if (!complete || !ReferenceEquals(scope, Volatile.Read(ref postLoadProxyScope)))
+                    return 0;
+                // A save names the household it goes on with. The host decides whether it needs one.
+                return HasActiveHousehold() ? 1 : 2;
             }
             catch (Exception error)
             {
                 Stage("Managed save failed (" + error.GetType().Name + ")");
                 return 0;
             }
+        }
+
+        private static bool HasActiveHousehold()
+        {
+            return Assembly.Load("Sims3GameplaySystems").GetType("Sims3.Gameplay.CAS.Household", true)
+                .GetProperty("ActiveHousehold", BindingFlags.Static | BindingFlags.Public).GetValue(null, null) != null;
         }
 
         private static T SaveDelegate<T>(Type type, string method, Type argument) where T : class
@@ -1884,8 +1893,6 @@ namespace OpenHood.Compat
                 var createLogic = proxyType.GetMethod("CreateLogic", instance, null, new[] { typeof(string) }, null);
                 var executeType = proxyType.GetProperty("ExecuteType", instance);
                 var targetProxy = scope.Target.PropertyType.GetProperty("Proxy");
-                Type gameObject = Assembly.Load("Sims3GameplaySystems")
-                    .GetType("Sims3.Gameplay.Interfaces.IGameObject", true);
                 if (constructor == null || objectId == null || !objectId.CanRead || !objectId.CanWrite
                     || objectId.PropertyType.FullName != "Sims3.SimIFace.ObjectGuid"
                     || createLogic == null || createLogic.ReturnType != typeof(bool)
@@ -1907,13 +1914,35 @@ namespace OpenHood.Compat
                 }
 
                 // Init(false) can look up its own staged native identity and can create another object.
-                if (!new ScriptErrorObserver(proxy).CreateLogic(createLogic, className, guid))
+                // The original notes what a script throws here and destroys the object.
+                try
+                {
+                    if (!new ScriptErrorObserver(proxy).CreateLogic(createLogic, className, guid))
+                        return 0;
+                }
+                catch (TargetInvocationException error)
+                {
+                    ManagedTaskBridge.CallbackFailed("creation of " + className, guid, error);
                     return 0;
+                }
+                // A script can destroy its own object, which clears the proxy.
+                lock (scope.Created)
+                {
+                    CreatedProxy current;
+                    if (!scope.Created.TryGetValue(guid, out current) || !ReferenceEquals(current, entry))
+                        return 0;
+                }
+                // The original asks for nothing but the answer. Any script logic will do,
+                // the edited Sim is no game object. The rest guards this registry.
                 object target = scope.Target.GetValue(proxy, null);
-                if (!gameObject.IsInstanceOfType(target)
-                    || !ReferenceEquals(targetProxy.GetValue(target, null), proxy)
-                    || !Equals(objectId.GetValue(proxy, null), identity))
-                    throw new InvalidOperationException("Stock object creation did not bind the new script proxy.");
+                string failed = target == null ? "the proxy has no script"
+                    : !ReferenceEquals(targetProxy.GetValue(target, null), proxy) ? "the script has another proxy"
+                    : !Equals(objectId.GetValue(proxy, null), identity) ? "the proxy has another object"
+                    : null;
+                if (failed != null)
+                    throw new InvalidOperationException("Creation of " + className + " as object "
+                        + guid.ToString("X16") + ", script "
+                        + (target == null ? "<null>" : target.GetType().FullName) + ": " + failed + ".");
                 int execution = Convert.ToInt32(executeType.GetValue(proxy, null));
                 published = CompleteCreatedProxy(scope, guid, entry, execution);
                 return published ? 1 : 0;

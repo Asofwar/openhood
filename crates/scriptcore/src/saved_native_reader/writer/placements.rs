@@ -1,10 +1,16 @@
 //! Build OBJN from the live manager roster. The managed graph assigns the
 //! object and task indices after the native and CLR rows have been paired.
 use super::{Id, Reader, Session, Writer, READERS, WRITERS};
-use crate::{save_stream::GraphOutput, saved_world_objects};
+use crate::{
+    save_stream::GraphOutput,
+    saved_world_objects::{
+        self,
+        resource_substitutions::{without_stale_rows, InstalledSignatures, DESIGN_PRESET},
+    },
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::lot;
+use oh_formats::{lot, types};
 use oh_world::native_objects::NativeObjectState;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -103,6 +109,8 @@ impl Keys {
 
 struct SourceRow {
     keys: Arc<Ordinals>,
+    /// The catalog key that loads the object when the first one is missing.
+    alternate: Option<Tgi>,
     parts: Vec<(u32, Vec<u8>)>,
     script: Option<(String, bool)>,
     sequence: usize,
@@ -118,6 +126,35 @@ struct Group {
     count: u32,
     script_offsets: Vec<usize>,
     group_index: usize,
+}
+
+/// The second catalog key of a placement. The live object holds the key of its
+/// design in the same field; that one is written with the model.
+fn alternate_catalog(live: Option<Tgi>, saved: Option<Tgi>) -> Option<Tgi> {
+    let is_catalog = |key: &Tgi| key.type_id != DESIGN_PRESET;
+    live.filter(is_catalog).or_else(|| saved.filter(is_catalog))
+}
+
+/// The third key of a placement always names a visual proxy. A model key stands
+/// for the proxy with its group and instance. An object whose model has none,
+/// such as a tree, has the null proxy.
+fn proxy_key(visual: Option<Tgi>, exists: impl FnOnce(Tgi) -> Result<bool>) -> Result<Tgi> {
+    let null = Tgi {
+        type_id: types::VPXY,
+        group: 0,
+        instance: 0,
+    };
+    let Some(visual) = visual.filter(|key| key.instance != 0) else {
+        return Ok(null);
+    };
+    if visual.type_id == types::VPXY {
+        return Ok(visual);
+    }
+    let proxy = Tgi {
+        type_id: types::VPXY,
+        ..visual
+    };
+    Ok(if exists(proxy)? { proxy } else { null })
 }
 
 fn resource(package: &Package, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
@@ -145,10 +182,15 @@ fn table(id: u64) -> Tgi {
 }
 
 impl Group {
-    fn read(package: &Package, id: u64, rows: &mut HashMap<u64, SourceRow>) -> Result<Self> {
+    fn read(
+        package: &Package,
+        installed: &InstalledSignatures,
+        id: u64,
+        rows: &mut HashMap<u64, SourceRow>,
+    ) -> Result<Self> {
         let key_bytes = resource(package, table(id))?;
         let table = lot::parse_editable_key_table(&key_bytes)?;
-        let bytes = resource(package, objn(id))?;
+        let bytes = without_stale_rows(installed, &resource(package, objn(id))?)?;
         let parsed = lot::parse_placements(&bytes)?;
         saved_world_objects::require_world_natives(&parsed)?;
         // 'records' is the validated contiguous region inside this OBJN.
@@ -166,12 +208,14 @@ impl Group {
                 .zip(parts.iter().map(|p| p.to_vec()))
                 .collect();
             let script = row.script.map(|s| (s.class_name.to_owned(), s.flag != 0));
-            local.push((row.prefix.id, parts, script));
+            local.push((row.prefix.id, row.prefix.preset_ref, parts, script));
         })?;
         let keys = Keys::new(&key_bytes, table);
-        for (guid, parts, script) in local {
+        for (guid, alternate, parts, script) in local {
+            let alternate = keys.input.get(&alternate).copied();
             let row = SourceRow {
                 keys: Arc::clone(&keys.input),
+                alternate: alternate.filter(|key| key.type_id != 0),
                 parts,
                 script,
                 sequence: rows.len(),
@@ -202,6 +246,8 @@ impl Group {
         original: Option<SourceRow>,
         links: &mut Vec<Link>,
     ) -> Result<()> {
+        let saved = original.as_ref().and_then(|row| row.alternate);
+        let alternate = alternate_catalog(object.preset, saved);
         let parts = components::encode(
             reader,
             writer,
@@ -209,7 +255,8 @@ impl Group {
             original,
             &mut self.keys,
             &self.versions,
-        )?;
+        )
+        .with_context(|| format!("object {:016X}", object.guid))?;
         self.head.extend(object.guid.to_le_bytes());
         self.head.extend(10u32.to_le_bytes());
         self.head.extend(u32::try_from(parts.len())?.to_le_bytes());
@@ -220,7 +267,10 @@ impl Group {
             );
             self.head.extend(kind.to_le_bytes());
         }
-        for key in [object.catalog, object.preset, object.visual] {
+        let proxy = proxy_key(object.visual, |key| {
+            Ok(crate::object_factory::find_saved_or_catalog(key)?.is_some())
+        })?;
+        for key in [object.catalog, alternate, Some(proxy)] {
             self.head.extend(self.keys.index(key)?.to_le_bytes());
         }
         for (kind, data) in parts {
@@ -374,7 +424,8 @@ fn visit_groups(
                     .dynamic
                     .get(&guid)
                     .is_some_and(|d| d.script.is_some())
-                    || rows.get(&guid).is_some_and(|r| r.script.is_some());
+                    || (object.managed_record.is_some()
+                        && rows.get(&guid).is_some_and(|r| r.script.is_some()));
                 if script && !reader.disabled_scripts.contains(&guid) {
                     links.push(Link {
                         guid,
@@ -392,11 +443,29 @@ fn visit_groups(
     Ok(())
 }
 
+/// The answers of the graph exporter besides a failure.
+const WRITTEN: i32 = 1;
+const WRITTEN_WITHOUT_HOUSEHOLD: i32 = 2;
+
+fn check_graph(status: i32, needs_household: bool) -> Result<()> {
+    match status {
+        WRITTEN => Ok(()),
+        WRITTEN_WITHOUT_HOUSEHOLD if !needs_household => Ok(()),
+        WRITTEN_WITHOUT_HOUSEHOLD => {
+            anyhow::bail!("no household is played yet, and such a save cannot be loaded")
+        }
+        _ => anyhow::bail!("managed object save failed"),
+    }
+}
+
+/// `needs_household` refuses a world that no household is played in.
 pub(crate) fn graph(
     package: &Package,
+    installed: &InstalledSignatures,
     reader: u32,
     session: &Session,
     changes: &mut BTreeMap<Tgi, Vec<u8>>,
+    needs_household: bool,
 ) -> Result<Vec<u8>> {
     let write = *WRITE_GRAPH
         .get()
@@ -404,22 +473,20 @@ pub(crate) fn graph(
     let mut rows = HashMap::new();
     let mut groups = saved_world_objects::placement_order(package)?
         .into_iter()
-        .map(|id| Group::read(package, id, &mut rows))
+        .map(|id| Group::read(package, installed, id, &mut rows))
         .collect::<Result<Vec<_>>>()?;
     let mut links = Vec::new();
     visit_groups(&mut groups, &mut rows, &mut links, reader, None)?;
     let stream = GraphOutput::create().context("cannot open object graph stream")?;
     // No registry, native reader or resource lock may span a CLR callback.
-    ensure!(
-        write(
-            reader,
-            session.id(),
-            stream.id(),
-            links.as_mut_ptr(),
-            i32::try_from(links.len())?
-        ) == 1,
-        "managed object save failed"
+    let status = write(
+        reader,
+        session.id(),
+        stream.id(),
+        links.as_mut_ptr(),
+        i32::try_from(links.len())?,
     );
+    check_graph(status, needs_household)?;
     let graph = stream
         .finish()
         .context("managed writer did not close the graph")?;
@@ -462,7 +529,52 @@ pub(crate) fn graph(
 mod tests {
     use super::*;
     use oh_dbpf::PackageWriter;
-    use oh_formats::types;
+
+    #[test]
+    fn a_design_does_not_take_the_place_of_the_alternate_catalog() {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let design = Some(key(DESIGN_PRESET, 1));
+        let catalog = Some(key(types::OBJD, 2));
+        assert_eq!(alternate_catalog(design, None), None);
+        assert_eq!(alternate_catalog(design, catalog), catalog);
+        assert_eq!(alternate_catalog(None, catalog), catalog);
+        assert_eq!(alternate_catalog(catalog, None), catalog);
+        assert_eq!(alternate_catalog(None, design), None);
+    }
+
+    #[test]
+    fn a_placement_names_the_visual_proxy_of_its_model() -> Result<()> {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 1,
+            instance,
+        };
+        let null = Tgi {
+            group: 0,
+            ..key(types::VPXY, 0)
+        };
+        let proxy = |visual| proxy_key(visual, |key| Ok(key.instance == 5));
+        assert_eq!(proxy(Some(key(types::MODL, 5)))?, key(types::VPXY, 5));
+        assert_eq!(proxy(Some(key(types::SPT2, 6)))?, null);
+        assert_eq!(proxy(None)?, null);
+        // The proxy itself is not looked up.
+        assert_eq!(proxy(Some(key(types::VPXY, 7)))?, key(types::VPXY, 7));
+        Ok(())
+    }
+
+    /// The game loads no slot whose menu data name no household.
+    #[test]
+    fn a_new_game_is_not_saved_before_a_household_is_played() {
+        assert!(check_graph(WRITTEN, true).is_ok());
+        assert!(check_graph(WRITTEN_WITHOUT_HOUSEHOLD, false).is_ok());
+        let refusal = check_graph(WRITTEN_WITHOUT_HOUSEHOLD, true).unwrap_err();
+        assert!(refusal.to_string().contains("no household"));
+        assert!(check_graph(0, false).is_err());
+    }
 
     #[test]
     fn a_container_with_its_own_native_objects_is_not_rewritten() -> Result<()> {
@@ -483,7 +595,8 @@ mod tests {
             package.add(objn(7), &bytes, false)?;
             package.add(table(7), &[3, 0, 0, 0, 0, 0, 0], false)?;
             let package = Package::from_bytes(package.finish()?)?;
-            let error = Group::read(&package, 7, &mut HashMap::new()).err();
+            let installed = InstalledSignatures::default();
+            let error = Group::read(&package, &installed, 7, &mut HashMap::new()).err();
             assert_eq!(
                 error.map(|error| error.to_string()).as_deref(),
                 refused.then_some("saved placements have their own native objects")

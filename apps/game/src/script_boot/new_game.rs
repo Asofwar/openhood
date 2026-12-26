@@ -24,18 +24,18 @@ fn one_start_of_an_installed_world() -> Result<()> {
 
 /// What the log of one start tells.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Start {
+pub(super) struct Start {
     /// Scripts that the original initialization went through.
     scripts: usize,
     entered: bool,
     /// The first line that names a refusal.
     first_refusal: Option<String>,
     /// How often each refused operation, failed script or `*_FAIL` line occurs.
-    refusals: BTreeMap<String, usize>,
+    pub(super) refusals: BTreeMap<String, usize>,
 }
 
 impl Start {
-    fn read(log: &str) -> Self {
+    pub(super) fn read(log: &str) -> Self {
         let mut start = Self::default();
         for line in log.lines() {
             let stage = line.strip_prefix("BOOT_STAGE\t").unwrap_or(line);

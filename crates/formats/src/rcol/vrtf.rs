@@ -89,6 +89,12 @@ impl Layout {
             .min_by_key(|item| item.index)
     }
 
+    pub(super) fn element(&self, usage: u32, index: u32) -> Option<&Element> {
+        self.elements
+            .iter()
+            .find(|item| item.usage == usage && item.index == index)
+    }
+
     pub(super) fn color0(&self) -> (bool, Option<&Element>) {
         let declaration = self
             .elements

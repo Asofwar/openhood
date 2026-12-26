@@ -27,6 +27,9 @@ struct SavedWorld {
     /// and stores none of them.
     #[cfg(native_stubs)]
     base_pictures: HashMap<Tgi, Resource>,
+    /// The package is the installed world of a new game, not a save.
+    #[cfg(native_stubs)]
+    new_game: bool,
     photos: HashMap<Tgi, Resource>,
     imported: HashMap<Tgi, Resource>,
     #[cfg(native_stubs)]
@@ -137,6 +140,21 @@ impl SavedWorldMount {
             world.base_pictures = pictures;
         }
     }
+
+    /// The mounted package is the installed world of a new game. Its pictures
+    /// are those of a base from the start, as after a load.
+    pub(crate) fn start_from_world(&self, world: &Arc<Package>) {
+        self.set_base_pictures(world);
+        let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(world) = mounted.as_mut() {
+            world.new_game = true;
+            world
+                .entries
+                .retain(|key, _| !world.base_pictures.contains_key(key));
+            let pictures = world.base_pictures.keys().copied();
+            world.household_thumbnails = crate::household_thumbnails::Index::of_world(pictures);
+        }
+    }
 }
 
 /// The pictures of this lot no longer show it.
@@ -190,6 +208,8 @@ pub(crate) fn mount_saved_world(
             household_thumbnails,
             #[cfg(native_stubs)]
             base_pictures: HashMap::new(),
+            #[cfg(native_stubs)]
+            new_game: false,
             photos: HashMap::new(),
             imported: HashMap::new(),
             #[cfg(native_stubs)]
@@ -576,7 +596,7 @@ pub(crate) struct Changes {
 /// Capture cached changes without holding the mount across a DBPF decode.
 #[cfg(native_stubs)]
 pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
-    let (mut state, imported, outfits, thumbnails) = {
+    let (mut state, imported, outfits, thumbnails, new_game) = {
         let mount = SAVED_WORLD
             .lock()
             .map_err(|_| anyhow!("saved world lock poisoned"))?;
@@ -626,6 +646,7 @@ pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
                 .collect::<Vec<_>>(),
             Arc::clone(&world.outfits),
             world.household_thumbnails.clone(),
+            world.new_game,
         )
     };
     let validation = crate::household_thumbnails::VALIDATION;
@@ -637,6 +658,9 @@ pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
         if let Some(bytes) = thumbnails.updated_validation(&owner.read(entry)?) {
             state.resources.insert(validation, bytes);
         }
+    } else if new_game {
+        let bytes = thumbnails.new_validation();
+        state.resources.insert(validation, bytes);
     }
     for (key, record) in imported {
         let bytes = match record {
@@ -691,7 +715,19 @@ fn rewrite_outfits(
         group: 0,
         instance,
     };
-    if let Some(table) = table {
+    let whole = chunk_key(saved_outfits::WHOLE_STREAM);
+    if let Some(entry) = entries
+        .get(&whole)
+        .filter(|_| !entries.contains_key(&chunk_key(saved_outfits::PRESET_CHUNK)))
+    {
+        // An installed world of the first years. The reader takes only this one.
+        let stream = writer.whole_stream(
+            &package.read(entry)?,
+            cached.iter().map(|(key, value)| (*key, value.as_ref())),
+        )?;
+        changes.resources.insert(whole, stream);
+        cached.clear();
+    } else if let Some(table) = table {
         let ids = saved_outfits::parse_key_ids(&table)?;
         while let Some(entry) = entries.get(&chunk_key(next)) {
             let data = package.read(entry)?;
@@ -1078,6 +1114,71 @@ pub(crate) mod tests {
         assert!(changes(&world)?.resources.is_empty());
         invalidate_images(&world, &[valid], false);
         assert_eq!(picture(valid)?, None);
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_new_game_lists_the_installed_pictures_that_still_hold() -> Result<()> {
+        use crate::household_thumbnails::{Index, VALIDATION};
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (kept, edited) = (lot_picture(5), lot_picture(9));
+        let world = package_with(&[KEY, kept, edited])?;
+        let mount = mount_saved_world(Arc::clone(&world), None, None)?;
+        mount.start_from_world(&world);
+        for key in [KEY, kept, edited] {
+            assert!(contains(&key), "{key}");
+        }
+        mark_lot(9);
+        let changes = changes(&world)?;
+        let index = Index::parse(&changes.resources[&VALIDATION]).context("the list")?;
+        assert!(index.is_valid(&kept) && !index.is_valid(&edited));
+        Ok(())
+    }
+
+    /// Installed worlds of the first years keep all outfits in one resource.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_new_outfit_joins_the_whole_stream_of_an_old_world() -> Result<()> {
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let whole = Tgi {
+            type_id: saved_outfits::STREAM_TYPE,
+            group: 0,
+            instance: saved_outfits::WHOLE_STREAM,
+        };
+        // Empty parts, empty presets of version 2 and no outfit.
+        let stream = [7_u32, 0, 2, 0, 0].map(u32::to_le_bytes).concat();
+        let mut world = PackageWriter::new();
+        world.add(whole, &stream, false)?;
+        let table = [3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        world.add(saved_outfits::KEY_TABLE, &table, false)?;
+        let world = Arc::new(Package::from_bytes(world.finish()?)?);
+        let _mount = mount_saved_world(Arc::clone(&world), None, None)?;
+        let outfit = Tgi {
+            type_id: types::SIMO,
+            group: 0,
+            instance: 7,
+        };
+        // Version 20 with its own empty key table.
+        let mut bytes = [20_u32, 4, 0x7777].map(u32::to_le_bytes).concat();
+        bytes.push(0);
+        add_outfit(&world, outfit, bytes.clone())?;
+        let changes = changes(&world)?;
+        let mut saved = PackageWriter::new();
+        for key in [whole, saved_outfits::KEY_TABLE] {
+            saved.add(key, &changes.resources[&key], false)?;
+        }
+        let saved = read_saved_outfits(&Package::from_bytes(saved.finish()?)?)?;
+        assert_eq!(saved[&outfit].as_ref(), bytes);
+        let first = Tgi {
+            instance: saved_outfits::FIRST_OUTFIT_CHUNK,
+            ..whole
+        };
+        assert!(!changes.resources.contains_key(&first), "nobody reads it");
         Ok(())
     }
 

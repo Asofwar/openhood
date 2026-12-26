@@ -31,6 +31,20 @@ fn measured_objects_and_descriptions_share_one_stream_and_skip_occupied_ids() {
 }
 
 #[test]
+fn measured_ids_go_on_after_those_of_a_save() {
+    let source = Source::measured();
+    source.continue_after([0x6c11_001a_0000_0010, 0xffff_0000_0000_0010]);
+    assert_eq!(source.next(), Some(0xf000_0000_0000_0010));
+    let saved = [0xf000_0000_0001_3e10, 0xf000_0000_0000_0020];
+    source.continue_after(saved);
+    let next = source.next().unwrap();
+    assert_eq!(next, 0xf000_0000_0010_0000);
+    // An older save does not turn the counter back.
+    source.continue_after([saved[1]]);
+    assert_eq!(source.next(), Some(next + 16));
+}
+
+#[test]
 fn measured_workers_never_reissue_a_counter_value() {
     let source = Source::measured();
     let mut results = std::thread::scope(|scope| {

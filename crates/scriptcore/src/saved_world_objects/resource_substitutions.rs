@@ -14,6 +14,8 @@ use super::SavedWorldObject;
 use crate::manager_key;
 
 const SIGNATURE_MAP: u32 = 0x94c5_d14a;
+/// A design of one object, which its Model component refers to.
+pub(crate) const DESIGN_PRESET: u32 = 0x044a_e110;
 const WORLD_LOAD_HEADER: Tgi = Tgi {
     type_id: 0x9062_4c1b,
     group: 0,
@@ -91,7 +93,8 @@ impl SubstitutionRequest {
             guid: object.guid,
             group_id: object.group_id,
             catalog: object.catalog,
-            alternate: object.preset?,
+            // Older OpenHood saves hold the key of a design here.
+            alternate: object.preset.filter(|key| key.type_id != DESIGN_PRESET)?,
             visual: object.visual,
             signatures: object.signatures,
         })
@@ -390,6 +393,41 @@ pub(crate) fn lot_was_refreshed(
     (!unresolved).then_some(false)
 }
 
+/// A container without the rows whose resource has changed since they were
+/// written. Loading refreshed their objects and marked the lot, which resets its
+/// Sims. A saved lot has only current rows, so that happens once.
+///
+/// An object without a row is refreshed again, but does not mark the lot.
+pub(crate) fn without_stale_rows(
+    installed: &InstalledSignatures,
+    container: &[u8],
+) -> Result<Vec<u8>> {
+    let mut rest = container;
+    let version = take::<4>(&mut rest)?;
+    let mut out = version.to_vec();
+    if u32::from_le_bytes(version) != 20 {
+        return Ok(container.to_vec());
+    }
+    for maps in [&installed.object_keys, &installed.visuals] {
+        let table = rest;
+        let (_, mut rows) = read_rows(&mut rest)?;
+        rows.retain(|&(instance, authored)| match maps.get(&instance) {
+            None => false,
+            // Mounted copies disagree, so nothing shows that the row is stale.
+            Some(None) => true,
+            Some(Some(actual)) => *actual != 0 && actual.wrapping_add(1) == authored,
+        });
+        out.extend_from_slice(&table[..8]);
+        out.extend(u32::try_from(rows.len())?.to_le_bytes());
+        for (instance, signature) in rows {
+            out.extend(instance.to_le_bytes());
+            out.extend(signature.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(rest);
+    Ok(out)
+}
+
 /// Instances routed to the OBJK and VPXY signature maps by the version-20 reader.
 fn dependency_instances(catalog: Option<Tgi>, visual: Option<Tgi>) -> Option<(u64, u64)> {
     let key = catalog?;
@@ -456,6 +494,39 @@ mod tests {
         let report = audit(&[request], &world, &vfs, &InstalledSignatures::default())?;
         assert_eq!((report.refreshed_catalogs, report.unresolved), (1, 0));
         assert_eq!(report.confirmed_count(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_container_has_no_row_of_a_changed_resource() -> Result<()> {
+        let table = |kind: u32, rows: &[(u64, u32)]| {
+            let mut data = [1, kind, rows.len() as u32].map(u32::to_le_bytes).concat();
+            for (instance, signature) in rows {
+                data.extend(instance.to_le_bytes());
+                data.extend(signature.to_le_bytes());
+            }
+            data
+        };
+        let container = |objects: &[_], visuals: &[_]| {
+            let tables = [table(types::OBJK, objects), table(types::VPXY, visuals)];
+            [&20u32.to_le_bytes()[..], &tables.concat(), &[9; 5]].concat()
+        };
+        let installed = InstalledSignatures {
+            object_keys: HashMap::from([(1, Some(7)), (2, Some(7)), (3, None)]),
+            visuals: HashMap::from([(5, Some(9)), (6, Some(0))]),
+        };
+        // Instance 2 has changed, 3 is ambiguous, 4 and 6 have no signature.
+        let old = container(&[(1, 8), (2, 6), (3, 1), (4, 1)], &[(5, 10), (6, 1)]);
+        let new = without_stale_rows(&installed, &old)?;
+        assert_eq!(new, container(&[(1, 8), (3, 1)], &[(5, 10)]));
+
+        let refreshed = |bytes: &[u8]| {
+            let group = GroupSignatures::read(bytes)?;
+            let objects = ObjnSubstitutions::default();
+            Ok::<_, anyhow::Error>(lot_was_refreshed(&installed, &group, 1, &objects))
+        };
+        assert_eq!(refreshed(&old)?, Some(true));
+        assert_eq!(refreshed(&new)?, None, "only the ambiguous row is left");
         Ok(())
     }
 

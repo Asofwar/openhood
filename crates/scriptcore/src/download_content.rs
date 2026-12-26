@@ -109,6 +109,15 @@ pub(super) fn object_guid(occupied: impl Fn(u64) -> bool) -> Option<u64> {
     SOURCE.object_guid(occupied)
 }
 
+/// Goes on after the IDs a save has. With a fixed random seed they come from a
+/// counter, so a save of such a session holds IDs that a new session would give
+/// out again. The managed host never takes the ID of a saved object twice, even
+/// when the object is gone.
+#[cfg(native_stubs)]
+pub(crate) fn continue_after(saved: impl IntoIterator<Item = u64>) {
+    SOURCE.continue_after(saved);
+}
+
 enum Source {
     #[cfg(native_stubs)]
     Live,
@@ -149,6 +158,22 @@ impl Source {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg_attr(not(any(native_stubs, test)), allow(dead_code))]
+    fn continue_after(&self, saved: impl IntoIterator<Item = u64>) {
+        // Descriptions and tasks take IDs of the same counter but are not among
+        // the saved objects. The gap is far above their number.
+        const GAP: u64 = 0xf_ffff;
+        #[cfg_attr(not(native_stubs), allow(irrefutable_let_patterns))]
+        let Self::Measured(last) = self
+        else {
+            return;
+        };
+        let last_saved = saved.into_iter().filter(|id| id >> 56 == 0xf0).max();
+        if let Some(id) = last_saved {
+            last.fetch_max((id | GAP) & !0xf, Ordering::Relaxed);
         }
     }
 

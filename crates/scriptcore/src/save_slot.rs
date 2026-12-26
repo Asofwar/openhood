@@ -13,7 +13,7 @@ use oh_formats::{lot, save_metadata, types};
 #[cfg(any(native_stubs, test))]
 use oh_formats::{save_native, save_objects};
 
-const WORLD_MARKER: &str = "1a5tf1l3.dat";
+pub(crate) const WORLD_MARKER: &str = "1a5tf1l3.dat";
 const SAVE_METADATA_FILE: &str = "Meta.data";
 const MAX_WORLD_MARKER_BYTES: usize = 1024;
 const MAX_HOUSEHOLD_METADATA_BYTES: u32 = 1024 * 1024;

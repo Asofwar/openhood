@@ -197,7 +197,11 @@ namespace OpenHood.Compat
             var controls = profile ? null : SavedProfileSpeed.BindSpeed(gameplay, simInterface, "User");
             // The choice of a household pauses the game itself.
             Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface)
-                : newGame ? new Action(() => { }) : new Action(() => controls(1));
+                : newGame ? new Action(() => { }) : new Action(() =>
+                {
+                    LiveSave.NameOpenedSlot(gameplay, simInterface);
+                    controls(1);
+                });
             Register(gameplay, savedHousehold, ready, start, () =>
             {
                 driver.AdvanceFrame();

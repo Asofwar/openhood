@@ -202,8 +202,31 @@ pub(crate) fn days_until_full() -> i32 {
     with(|moon| moon.days_until_full())
 }
 
-/// Type of the saved world state resource that keeps the cycle day.
-pub(crate) const WORLD_STATE_TYPE: u32 = 0xA237_7025;
+/// The saved world state resource that keeps the cycle day.
+#[cfg(native_stubs)]
+pub(crate) const WORLD_STATE_KEY: oh_dbpf::Tgi = oh_dbpf::Tgi {
+    type_id: 0xA237_7025,
+    group: 1,
+    instance: 1,
+};
+
+/// The mode of a world whose look no script has changed.
+#[cfg(any(native_stubs, test))]
+const ORDINARY_WORLD: u32 = 4;
+
+/// The world state record of this moment: the cycle day and the world's mode.
+#[cfg(native_stubs)]
+pub(crate) fn state_record() -> Vec<u8> {
+    let mode = crate::weather::with(|settings| settings.world_mode());
+    record(with(|moon| moon.day), mode)
+}
+
+/// `mode` is 0 when neither a save nor a script has named one.
+#[cfg(any(native_stubs, test))]
+fn record(day: u32, mode: u32) -> Vec<u8> {
+    let mode = if mode == 0 { ORDINARY_WORLD } else { mode };
+    [4, day, mode].map(u32::to_le_bytes).concat()
+}
 
 /// The cycle day stored in the world state resource: a little-endian
 /// version word, then from version 3 the day. Older or short records have
@@ -336,6 +359,14 @@ mod tests {
             Some(2)
         );
         assert_eq!(saved_world_mode(&[4, 0, 0, 0, 5, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_written_state_has_the_day_and_the_mode() {
+        let new = record(2, 0);
+        assert_eq!(new, [4, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0]);
+        assert_eq!(saved_day(&new), Some(2));
+        assert_eq!(saved_world_mode(&record(3, 1)), Some(1));
     }
 
     #[test]

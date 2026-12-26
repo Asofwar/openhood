@@ -415,6 +415,7 @@ public static class LiveEventsTests
         GameStates.Enter(InWorldState.SubState.LiveMode);
         Observe(events, 1);
         Require(Gameflow.Locked, "the screen of the game unlocks the speed");
+        Require(Sims3.Gameplay.UI.Responder.Instance.Hud.Changed.Count == 0, "the cheat takes no new portraits");
         RequireOnly("EVENT_END 1 cas:edit-30 after 0 game minutes: the game is in LiveMode again");
 
         // Without dialogs that screen does not open. The player closes this one.
@@ -438,6 +439,31 @@ public static class LiveEventsTests
         Require(!Gameflow.Locked, "the speed is free");
         Observe(events, 1);
         RequireOnly("EVENT_END 1 cas:mirror after 0 game minutes: the game is in LiveMode again");
+        VerifyPortraitsAfter("mirror", InWorldState.SubState.CASMirrorMode);
+        VerifyPortraitsAfter("dresser", InWorldState.SubState.CASDresserMode);
+    }
+
+    // Both pieces of furniture end with this call. Without it the interface
+    // keeps the portraits of the old look.
+    private static void VerifyPortraitsAfter(string kind, InWorldState.SubState editor)
+    {
+        object events = Request("cas:" + kind);
+        Observe(events, 1);
+        Simulator.RunTasks();
+        GameStates.Enter(editor);
+        Observe(events, 1);
+        PlumbBob.SelectedActor = null;
+        GameStates.Enter(InWorldState.SubState.LiveMode);
+        Log.Clear();
+        Observe(events, 1);
+        Observe(events, 1);
+        Require(Sims3.Gameplay.UI.Responder.Instance.Hud.Changed.Count == 0 && Simulator.Tasks.Count == 1, "once, in a script task");
+        Simulator.RunTasks();
+        Require(Sims3.Gameplay.UI.Responder.Instance.Hud.Changed.Count == 1
+            && Sims3.Gameplay.UI.Responder.Instance.Hud.Changed[0].Equals(ada.ObjectId), "the portraits of the edited Sim");
+        RequireOnly("EVENT_STATE 1 cas:" + kind + " the game is in LiveMode again and its portraits are taken anew");
+        Observe(events, 1);
+        RequireOnly("EVENT_END 1 cas:" + kind + " after 0 game minutes: the game is in LiveMode again");
     }
 
     // The clock stands in the choice, so the event follows the menu.
@@ -972,6 +998,7 @@ namespace Sims3.Gameplay
             ModalDialog.EnableModalDialogs = true;
             CASController.Singleton = new CASController();
             CASLogic.Single = new CASLogic();
+            Sims3.Gameplay.UI.Responder.Instance.Hud.Changed.Clear();
         }
     }
 
@@ -979,6 +1006,24 @@ namespace Sims3.Gameplay
     {
         public OneShotFunctionTask(Function function) { Function = function; }
         public Function Function { get; private set; }
+    }
+}
+
+namespace Sims3.Gameplay.UI
+{
+    public interface IHudModel { }
+
+    public sealed class HudModel : IHudModel
+    {
+        public readonly List<ObjectGuid> Changed = new List<ObjectGuid>();
+        public void NotifySimChanged(ObjectGuid sim) { Changed.Add(sim); }
+    }
+
+    public sealed class Responder
+    {
+        public static readonly Responder Instance = new Responder();
+        internal readonly HudModel Hud = new HudModel();
+        public IHudModel HudModel { get { return Hud; } }
     }
 }
 

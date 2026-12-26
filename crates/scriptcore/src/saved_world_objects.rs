@@ -11,6 +11,8 @@ use oh_formats::save_objects::{SavedClass, SavedObjects};
 use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
 pub(crate) mod deferred_scripts;
+#[cfg(native_stubs)]
+pub(crate) mod first_save;
 mod manager_order;
 #[cfg(native_stubs)]
 pub(crate) mod new_world;
