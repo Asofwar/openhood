@@ -1672,7 +1672,20 @@ impl PreviewRenderer {
         source: &SeaMaterialSource<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget)?);
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, false)?);
+        Ok(())
+    }
+
+    /// Attaches the water of a lot, its pond, to a mesh laid out like the sea's.
+    /// It shows the sky and lets the ground through; no pick stops at it.
+    pub fn set_lot_water_surface(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        source: &SeaMaterialSource<'_>,
+        budget: usize,
+    ) -> Result<()> {
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, true)?);
         Ok(())
     }
 

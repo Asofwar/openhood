@@ -404,7 +404,9 @@ impl PickDraw<'_, '_> {
             }
         }
         for (index, batch) in scene.surfaces.iter().enumerate() {
-            if let Some(sea) = &batch.mesh.sea_surface {
+            // The kind of hit of a lot's own water is not established, so the
+            // ground below it still answers.
+            if let Some(sea) = batch.mesh.sea_surface.as_ref().filter(|sea| !sea.lot) {
                 self.pass.set_pipeline(&self.pipelines.water);
                 self.pass.set_bind_group(1, &sea.binding, &[]);
                 self.bind(batch.mesh);

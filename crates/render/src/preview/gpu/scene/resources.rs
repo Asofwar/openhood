@@ -195,6 +195,7 @@ pub(super) struct Resources {
     pub color: MaterialPipelines,
     pub burnt: RenderPipeline,
     pub sea: RenderPipeline,
+    pub lot_water: RenderPipeline,
     pub jets: [RenderPipeline; 2],
     pub particle_models: RenderPipeline,
     pub fullbright: RenderPipeline,
@@ -299,13 +300,20 @@ impl Resources {
             immediate_size: 0,
         });
         let jets = particle_jet::pipelines(device, &shader, preview, &lighting_bindings.layout);
-        let sea = sea::pipeline(
-            device,
-            &shader,
-            &view_layout,
-            &preview.sea_layout,
-            &lighting_bindings.layout,
-        );
+        let [sea, lot_water] = [
+            ["sea_vertex", "shaded_sea"],
+            ["lot_water_vertex", "shaded_lot_water"],
+        ]
+        .map(|entries| {
+            sea::pipeline(
+                device,
+                &shader,
+                &view_layout,
+                &preview.sea_layout,
+                &lighting_bindings.layout,
+                entries,
+            )
+        });
         let baked_lot = scene_pipeline(
             device,
             &color_layout,
@@ -495,6 +503,7 @@ impl Resources {
             color,
             burnt: super::burnt::pipeline(device, &shader, &view_layout, &lighting_bindings.layout),
             sea,
+            lot_water,
             jets,
             particle_models: scene_pipeline(
                 device,
