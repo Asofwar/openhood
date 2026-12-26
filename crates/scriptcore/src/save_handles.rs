@@ -605,16 +605,18 @@ impl SavedLotFootprint {
         (0.0..=width as f32).contains(&x) && (0.0..=depth as f32).contains(&z)
     }
 
+    /// The room at a point of the lot; `None` without a readable grid. What
+    /// the grid does not hold, such as the far edges of the lot, is room 0.
     fn room(self, bytes: &[u8], local: [f32; 2], level: i32) -> Option<i16> {
         let [low, high] = self.level_range;
         let levels = u32::try_from(high.checked_sub(low)?.checked_add(1)?).ok()?;
-        let layer = u32::try_from(level.checked_sub(low)?).ok()?;
+        let layer = u32::try_from(level.checked_sub(low)?).ok();
         let grid = lot::rooms::parse(bytes).ok()?;
         let [width, depth] = self.dimensions;
         if grid.dimensions() != [width, depth, levels] {
             return None;
         }
-        grid.room(local, layer)
+        Some(layer.and_then(|layer| grid.room(local, layer)).unwrap_or(0))
     }
 }
 
@@ -2501,24 +2503,31 @@ impl LotRooms {
     }
 }
 
-/// The only lot under a world position, and the point on it.
-fn saved_lot_at_position(
+/// The lot under a world position, edges included, and the point on it. Of two
+/// lots that hold it TS3W takes the one that the world lists first, as
+/// [`first_listed_lot`] does.
+fn saved_lot_at_position<'a>(
     footprints: &HashMap<u64, SavedLotFootprint>,
     position: [f32; 3],
+    order: impl FnOnce() -> Option<&'a [u64]>,
 ) -> Result<(u64, SavedLotFootprint, [f32; 2]), &'static str> {
-    let mut matches = footprints.iter().filter(|(_, lot)| lot.holds(position));
-    let (&id, &lot) = matches.next().ok_or("no_lot")?;
-    if matches.next().is_some() {
-        return Err("two_lots");
-    }
-    let point = lot.local_position(position);
-    let [width, depth] = lot.dimensions.map(|size| size as f32);
-    let [x, z] = point;
-    if x > 0.0 && z > 0.0 && x < width && z < depth {
-        Ok((id, lot, point))
-    } else {
-        Err("lot_edge")
-    }
+    let lots = footprints.iter().filter(|(_, lot)| lot.holds(position));
+    let lots: Vec<_> = lots.map(|(&id, &lot)| (id, lot)).collect();
+    let (id, lot) = match lots[..] {
+        [] => return Err("no_lot"),
+        [only] => only,
+        _ => {
+            let order = order().ok_or("two_lots")?;
+            let place = |id| order.iter().position(|&listed| listed == id);
+            let mut listed = Vec::with_capacity(lots.len());
+            for &(id, lot) in &lots {
+                listed.push((place(id).ok_or("two_lots")?, id, lot));
+            }
+            let first = listed.into_iter().min_by_key(|&(place, ..)| place);
+            first.map(|(_, id, lot)| (id, lot)).ok_or("two_lots")?
+        }
+    };
+    Ok((id, lot, lot.local_position(position)))
 }
 
 /// Empties the Location of every object of the global manager that stands on
@@ -2583,11 +2592,12 @@ enum SavedPlace {
 /// of some objects first, by rules that are not all known. So the saved level
 /// is the answer here in that case too, and [`trace_levels`] names the objects
 /// where the floors under the plain Transform give another one.
-fn saved_place(
+fn saved_place<'a>(
     object: &NativeObjectState,
     world: &NativeObjects,
     global_group: u64,
     footprints: &HashMap<u64, SavedLotFootprint>,
+    order: impl FnOnce() -> Option<&'a [u64]>,
     accepts_saved_level: impl Fn(&SavedLevel) -> bool,
 ) -> Result<SavedPlace, &'static str> {
     // Attached objects take the lot, level, and room from the root Location.
@@ -2618,7 +2628,7 @@ fn saved_place(
     }
     let saved = [location.x, location.z];
     let kept = location.flags & 0x80 != 0;
-    let (id, lot, point) = match saved_lot_at_position(footprints, position) {
+    let (id, lot, point) = match saved_lot_at_position(footprints, position, order) {
         Ok(found) => found,
         // Only a group that is a lot itself puts its objects on a lot without
         // the ground under them. A street lamp belongs to a group of the world.
@@ -2694,6 +2704,7 @@ fn saved_placed_locations(
     footprints: &HashMap<u64, SavedLotFootprint>,
     accepts_saved_level: impl Fn(&SavedLevel) -> bool,
 ) -> (HashMap<u64, SavedPlacedLocation>, Vec<(u64, &'static str)>) {
+    let order = std::cell::OnceCell::new();
     let mut room_grids = HashMap::new();
     let mut placed = HashMap::new();
     let mut refused = Vec::new();
@@ -2703,6 +2714,11 @@ fn saved_placed_locations(
             world,
             global_group,
             footprints,
+            || {
+                order
+                    .get_or_init(|| saved_world_objects::placement_order(package).ok())
+                    .as_deref()
+            },
             &accepts_saved_level,
         );
         let place = match place {
@@ -3440,7 +3456,15 @@ mod tests {
         assert_eq!(grid.locate([8.5, 2., 4.25], 0), ([0.5, 0.25], Some(7)));
         assert_eq!(grid.locate([8.25, 2., 4.5], 0).1, Some(10));
         assert_eq!(grid.locate([8.25, 2., 4.5], -1).1, Some(4));
-        assert_eq!(grid.locate([8.25, 2., 4.5], 1).1, None);
+        // Past the far edge of the grid and past its levels.
+        assert_eq!(grid.locate([9., 2., 4.5], 0).1, Some(0));
+        assert_eq!(grid.locate([8.25, 2., 4.5], 1).1, Some(0));
+        assert_eq!(grid.locate([8.25, 2., 4.5], -2).1, Some(0));
+        let unread = LotRooms {
+            bytes: None,
+            ..grid
+        };
+        assert_eq!(unread.locate([8.25, 2., 4.5], 0).1, None);
     }
 
     #[test]
@@ -6136,6 +6160,11 @@ mod tests {
             object.location.as_mut().unwrap().flags = flags;
             object
         });
+        // On the far edge of the lot, which its room grid does not hold.
+        let mut border = running.clone();
+        border.guid = 22;
+        border.transform.as_mut().unwrap().position[0] = 2.0;
+        border.location.as_mut().unwrap().x = 2.0;
         // A lamp of a group that is no lot, on the street and on a lot.
         let mut street = foreign.clone();
         street.guid = 18;
@@ -6182,6 +6211,7 @@ mod tests {
             flagged,
             docked,
             foreign,
+            border,
         ]))?;
         let (locations, refused) = saved_placed_locations(
             &package,
@@ -6205,6 +6235,8 @@ mod tests {
             );
         }
         assert_eq!(locations[&17].room, Some(0));
+        let border = &locations[&22];
+        assert_eq!((border.lot, border.room), (lot_id, Some(0)));
         assert_eq!(locations[&18], SavedPlacedLocation::outside(0));
         let refused: std::collections::BTreeMap<_, _> = refused.into_iter().collect();
         assert_eq!(
@@ -6226,7 +6258,7 @@ mod tests {
             Some(1)
         });
         off.sort_unstable();
-        assert_eq!(off, [1, 2, 5, 10, 11, 12, 14, 16].map(|guid| (guid, 1)));
+        assert_eq!(off, [1, 2, 5, 10, 11, 12, 14, 16, 22].map(|guid| (guid, 1)));
         for floor in [Some(0), None] {
             let off = levels_off_the_floor(&world, &locations, |_, _| floor);
             assert_eq!(off, []);
@@ -6300,7 +6332,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_lot_membership_requires_one_matching_rotated_footprint() {
+    fn a_saved_point_is_on_the_first_listed_lot_whose_rotated_frame_holds_it() {
         let lot = SavedLotFootprint {
             frame: NativeGroupFrame {
                 origin: [10.0, 0.0, 20.0],
@@ -6313,12 +6345,21 @@ mod tests {
         let local = lot.local_position(position);
         assert!((local[0] - 2.0).abs() < 0.0001 && (local[1] - 3.0).abs() < 0.0001);
         let mut lots = HashMap::from([(42, lot)]);
-        let lot_at = |lots: &_, position| saved_lot_at_position(lots, position).map(|(id, ..)| id);
-        assert_eq!(lot_at(&lots, position), Ok(42));
-        assert_eq!(lot_at(&lots, lot.frame.origin), Err("lot_edge"));
-        assert_eq!(lot_at(&lots, [100.0, 0.0, 18.0]), Err("no_lot"));
+        let lot_at = |lots: &_, position, order: Option<&[u64]>| {
+            saved_lot_at_position(lots, position, || order).map(|(id, ..)| id)
+        };
+        assert_eq!(lot_at(&lots, position, None), Ok(42));
+        assert_eq!(lot_at(&lots, lot.frame.origin, None), Ok(42));
+        assert_eq!(lot_at(&lots, [100.0, 0.0, 18.0], None), Err("no_lot"));
         lots.insert(43, lot);
-        assert_eq!(lot_at(&lots, position), Err("two_lots"));
+        for (order, expected) in [
+            (Some(&[42, 43][..]), Ok(42)),
+            (Some(&[43, 42]), Ok(43)),
+            (Some(&[42]), Err("two_lots")),
+            (None, Err("two_lots")),
+        ] {
+            assert_eq!(lot_at(&lots, position, order), expected, "{order:?}");
+        }
     }
 
     /// The points are those of saved windows, curtains and wall lamps.
