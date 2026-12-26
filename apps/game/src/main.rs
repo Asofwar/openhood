@@ -78,7 +78,11 @@ struct Args {
     #[arg(long, requires = "script_boot_trace")]
     script_boot_mono_profile: bool,
     /// Profile 50 game hours after the selected save reaches live simulation.
-    #[arg(long, requires = "script_boot_save")]
+    #[arg(
+        long,
+        requires = "script_boot_save",
+        conflicts_with = "script_boot_world"
+    )]
     script_boot_saved_profile: bool,
     /// Show the household of the selected save, or the town of a new game, in a live window.
     #[arg(long, requires = "live_source")]

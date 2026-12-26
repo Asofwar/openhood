@@ -15,6 +15,9 @@ use oh_formats::lot::{
 };
 use std::{collections::BTreeMap, ffi::c_void};
 
+/// New layers of a lot; `None` takes a layer away.
+type Layers = BTreeMap<Tgi, Option<Vec<u8>>>;
+
 fn read(package: &Package, key: Tgi) -> Option<Vec<u8>> {
     let entry = package
         .entries()
@@ -23,8 +26,8 @@ fn read(package: &Package, key: Tgi) -> Option<Vec<u8>> {
     Some(package.read(entry).ok()?.into_owned())
 }
 
-/// The layers of the content `id` in the frame of the target `lot`. `None`
-/// takes a layer of the old building away.
+/// The layers of the content `id` in the frame of the target `lot`. Those of
+/// the old building go away.
 fn layers(
     package: &Package,
     saved: &Entries,
@@ -32,7 +35,7 @@ fn layers(
     lot: u64,
     [src, dst]: [&[u8]; 2],
     [turn, position]: [u16; 2],
-) -> Option<(Fit, BTreeMap<Tgi, Option<Vec<u8>>>)> {
+) -> Option<(Fit, Layers)> {
     let from = parse_description(src).ok()?;
     let to = parse_description(dst).ok()?;
     let fit = Fit::choose(
@@ -76,7 +79,7 @@ fn layers(
 
 /// The stairs of the building name their objects, which have new numbers here.
 fn name_stairs(
-    edits: &mut BTreeMap<Tgi, Option<Vec<u8>>>,
+    edits: &mut Layers,
     lot: u64,
     fit: &Fit,
     saved: &[u64],

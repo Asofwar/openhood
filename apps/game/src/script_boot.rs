@@ -220,13 +220,13 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
             &mut host,
             &library,
             scene,
-            new_game,
             match headless {
                 Some(play) => Player::Script(play),
                 None if live => Player::Window(keep_speed, input),
                 None => Player::Measurement,
             },
             Requests {
+                new_game,
                 weather,
                 death,
                 follow,
@@ -278,6 +278,8 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
 
 /// What the environment asks of a live session.
 struct Requests {
+    /// A world without a save.
+    new_game: bool,
     weather: Option<LiveWeather>,
     death: Option<LiveDeath>,
     follow: Option<LiveFollow>,
@@ -289,9 +291,9 @@ fn run_saved_session(
     host: &mut ScriptHost,
     library: &Path,
     scene: &SavedSceneBinding,
-    new_game: bool,
     mut player: Player,
     Requests {
+        new_game,
         weather,
         death,
         follow,
