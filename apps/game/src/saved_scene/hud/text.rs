@@ -111,7 +111,11 @@ impl Fonts {
             egui::pos2(l, t),
             egui::pos2(plane.size.x - r, plane.size.y - b),
         );
-        if !area.is_positive() {
+        let wrap = window.word_wrap == 4;
+        // One line that may leave its window needs no room there: the border of
+        // a radio button puts the caption past its right edge.
+        let bounded = wrap || matches!(window.overflow, 1 | 2);
+        if bounded && !area.is_positive() {
             return Ok(false);
         }
         // SAFETY: this method runs synchronously inside the DLL's UiFrameSinkV1.
@@ -130,7 +134,6 @@ impl Fonts {
         let family = read(window.font_family, window.font_family_len)?;
         let face = self.resolve(painter, family, window, visit)?;
         let text = read(window.text, window.text_len)?;
-        let wrap = window.word_wrap == 4;
         let ellipsis = window.overflow == 2;
         let width = if wrap || ellipsis {
             area.width()

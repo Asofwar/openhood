@@ -99,26 +99,6 @@ impl WindowRegistry {
     }
 }
 
-pub(in crate::windows) fn refresh_dirty(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) {
-    let dirty: Vec<_> = {
-        let r = lock(windows);
-        r.windows
-            .iter()
-            .filter_map(|(&h, w)| {
-                (w.class == GRID_CLASS
-                    && !w.factory
-                    && w.attached
-                    && w.loaded_state
-                    && (r.grid_text.contains_key(&h) || w.grid.cells.values().any(Cell::paints)))
-                .then_some(h)
-            })
-            .collect()
-    };
-    for handle in dirty {
-        refresh(windows, events, handle);
-    }
-}
-
 pub(crate) fn get(grid: u32, column: i32, row: i32) -> *mut core::ffi::c_void {
     let units = {
         let r = lock(&WINDOWS);
@@ -234,7 +214,7 @@ mod tests {
         store_area(&windows, &events, grid, [0., 0., 240., 80.]);
         set_with(&windows, &events, grid, 0, i32::MAX, "first".into()).unwrap();
         set_with(&windows, &events, grid, 0, i32::MAX, "second".into()).unwrap();
-        refresh_dirty(&windows, &events);
+        refresh_stale(&windows, &events);
         {
             let r = lock(&windows);
             assert_eq!(r.cell_text(grid, (0, 1)), Some("second"));

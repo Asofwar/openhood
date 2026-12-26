@@ -203,6 +203,31 @@ fn unestablished(code: i32, what: &str) -> Step {
     Step::None
 }
 
+/// Whether the field keeps a key. Any other key goes on to the windows around
+/// it and reaches the key maps of the scripts: Enter and Escape close a dialog
+/// from its line of text.
+pub(in crate::windows) fn keeps_key(
+    windows: &Mutex<WindowRegistry>,
+    handle: u32,
+    code: i32,
+) -> bool {
+    let registry = lock(windows);
+    let Some(window) = registry.windows.get(&handle) else {
+        return false;
+    };
+    let state = state(window);
+    match code {
+        13 => state & ACCEPTS_RETURN != 0,
+        45 => state & ACCEPTS_INSERT != 0,
+        // Up and Down.
+        38 | 40 => window.word_or(WRAP, 0) != 0 && state & (READ_ONLY | CLIPBOARD) != READ_ONLY,
+        8 | 32..=37 | 39 | 46 | 48..=57 | 65..=90 => true,
+        // The signs of the digit block and of the main keys, except `]`.
+        106 | 107 | 109..=111 | 186..=192 | 219 | 220 | 222 => true,
+        _ => false,
+    }
+}
+
 /// One pressed or repeated key by its virtual code.
 pub(in crate::windows) fn key(
     windows: &Mutex<WindowRegistry>,

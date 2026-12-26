@@ -207,7 +207,7 @@ pub(crate) fn advance_ui_frame() {
     input::process();
     tick::process();
     uint32::scroll::advance();
-    grid::cell_text::refresh_dirty(&WINDOWS, &send_to_script);
+    grid::refresh_stale(&WINDOWS, &send_to_script);
     effects::advance_ui_frame();
 }
 
