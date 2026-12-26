@@ -237,6 +237,61 @@ pub unsafe extern "system" fn oh_saved_visit_faded_models_v1(
     }
 }
 
+/// The geometry state that the scripts selected for one model.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeometryStateV1 {
+    pub guid: u64,
+    pub name: u32,
+}
+
+pub type GeometryStateSinkV1 = extern "system" fn(*mut c_void, *const GeometryStateV1);
+pub type VisitGeometryStatesV1 =
+    unsafe extern "system" fn(*const u64, usize, Option<GeometryStateSinkV1>, *mut c_void) -> i32;
+
+/// The state each owner draws. An owner that draws its default triangles has no row.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn collect_geometry<'a>(
+    owners: &[u64],
+    mut lookup: impl FnMut(u64) -> Option<&'a oh_world::native_objects::appearance::ModelDrawState>,
+) -> Vec<GeometryStateV1> {
+    owners
+        .iter()
+        .filter_map(|&guid| {
+            // Groups without the selected name hold their base entry, named zero.
+            let groups = &lookup(guid)?.bound_geometry;
+            let name = groups.iter().map(|v| v.name).find(|&name| name != 0)?;
+            Some(GeometryStateV1 { guid, name })
+        })
+        .collect()
+}
+
+/// Visits the models that draw a named geometry state.
+///
+/// # Safety
+/// The caller lends `count` aligned and initialized owner IDs, and a valid
+/// context for all callbacks. A callback must not retain a borrowed row.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_saved_visit_geometry_states_v1(
+    ids: *const u64,
+    count: usize,
+    sink: Option<GeometryStateSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    // SAFETY: the caller lends the ID array and callback context for this visit.
+    unsafe {
+        visit(
+            ids,
+            count,
+            sink,
+            context,
+            crate::saved_native_reader::scene_entry::geometry_states,
+        )
+    }
+}
+
 /// Visits a complete snapshot outside the reader lock.
 ///
 /// # Safety
@@ -418,6 +473,38 @@ mod tests {
         assert_eq!(scratched[1..], rows);
         draw.bound_materials.clear();
         assert_eq!(collect(&draw), scratched[..1]);
+    }
+
+    #[test]
+    fn a_model_reports_the_state_that_one_of_its_groups_has() {
+        use oh_formats::rcol::mlod::GeometryVariant;
+        let lod = Tgi {
+            type_id: 0x01d1_0f34,
+            group: 0,
+            instance: 1,
+        };
+        let group = |group, name| GeometryVariant {
+            lod,
+            group,
+            name,
+            indices: Vec::new(),
+        };
+        // Group zero does not have the selected state and holds its base entry.
+        let selected = ModelDrawState {
+            bound_geometry: vec![group(0, 0), group(1, 77)],
+            ..Default::default()
+        };
+        let base = ModelDrawState {
+            bound_geometry: vec![group(0, 0)],
+            ..Default::default()
+        };
+        let rows = collect_geometry(&[5, 6, 7, 5], |guid| match guid {
+            5 => Some(&selected),
+            6 => Some(&base),
+            _ => None,
+        });
+        let row = GeometryStateV1 { guid: 5, name: 77 };
+        assert_eq!(rows, [row, row]);
     }
 
     #[test]

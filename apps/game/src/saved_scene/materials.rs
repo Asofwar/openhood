@@ -5,9 +5,9 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::PreparedTexture;
 use oh_scriptcore::model_frame::materials::{
-    FadedModelV1, ObjectMaterialV1, ObjectOverlayV1, SurfaceMaterialV1, VisitFadedModelsV1,
-    VisitObjectMaterialsV1, VisitObjectOverlaysV1, VisitSuppressedModelsV1,
-    VisitSurfaceMaterialsV1,
+    FadedModelV1, GeometryStateV1, ObjectMaterialV1, ObjectOverlayV1, SurfaceMaterialV1,
+    VisitFadedModelsV1, VisitGeometryStatesV1, VisitObjectMaterialsV1, VisitObjectOverlaysV1,
+    VisitSuppressedModelsV1, VisitSurfaceMaterialsV1,
 };
 use oh_scriptcore::ui_image_frame::VisitUiImageBytesV1;
 use oh_ui::lot_data::viewer::{CreatedModel, ObjectMaterial, ObjectOverlay, SurfaceMaterial};
@@ -18,6 +18,7 @@ pub(super) struct Source {
     overlays: VisitObjectOverlaysV1,
     suppressed: VisitSuppressedModelsV1,
     faded: VisitFadedModelsV1,
+    geometry: VisitGeometryStatesV1,
     bytes: VisitUiImageBytesV1,
     surfaces: VisitSurfaceMaterialsV1,
 }
@@ -38,6 +39,10 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     // SAFETY: the same DLL lends one row at a time during the call.
     let faded = unsafe { library.get::<VisitFadedModelsV1>(b"oh_saved_visit_faded_models_v1") }
         .context("find the faded model visitor")?;
+    // SAFETY: the same DLL lends one row at a time during the call.
+    let geometry =
+        unsafe { library.get::<VisitGeometryStatesV1>(b"oh_saved_visit_geometry_states_v1") }
+            .context("find the geometry state visitor")?;
     // SAFETY: encoded design images have the same visitor ABI as the HUD.
     let bytes = unsafe { library.get::<VisitUiImageBytesV1>(b"oh_visit_ui_image_bytes_v1") }
         .context("find the material image visitor")?;
@@ -52,6 +57,7 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
         overlays: *overlays,
         suppressed: *suppressed,
         faded: *faded,
+        geometry: *geometry,
     })
 }
 
@@ -150,12 +156,19 @@ impl Source {
             read(self.colors, owners)?,
             read_overlays(self.overlays, owners)?,
             read_faded(self.faded, owners)?,
+            read_geometry(self.geometry, owners)?,
         ))
     }
 }
 
-/// The materials, the overlays and the opacity of half-transparent models.
-type Snapshot = (Vec<ObjectMaterial>, Vec<ObjectOverlay>, Vec<(u64, f32)>);
+/// The materials, the overlays, the opacity of half-transparent models and
+/// the selected geometry states.
+type Snapshot = (
+    Vec<ObjectMaterial>,
+    Vec<ObjectOverlay>,
+    Vec<(u64, f32)>,
+    Vec<(u64, u32)>,
+);
 
 fn read(visit: VisitObjectMaterialsV1, owners: &[u64]) -> Result<Vec<ObjectMaterial>> {
     let mut rows = Vec::new();
@@ -232,6 +245,30 @@ fn read_faded(visit: VisitFadedModelsV1, owners: &[u64]) -> Result<Vec<(u64, f32
     ensure!(
         usize::try_from(count).ok() == Some(rows.len()),
         "incomplete faded model frame"
+    );
+    Ok(rows)
+}
+
+/// The owners that draw a named geometry state, with the hash of the name.
+fn read_geometry(visit: VisitGeometryStatesV1, owners: &[u64]) -> Result<Vec<(u64, u32)>> {
+    extern "system" fn collect(context: *mut c_void, row: *const GeometryStateV1) {
+        // SAFETY: read_geometry owns the vector and the visitor lends a valid row.
+        let (rows, row) = unsafe { (&mut *context.cast::<Vec<(u64, u32)>>(), *row) };
+        rows.push((row.guid, row.name));
+    }
+    let mut rows = Vec::new();
+    // SAFETY: the ID array and the output vector outlive the synchronous visit.
+    let count = unsafe {
+        visit(
+            owners.as_ptr(),
+            owners.len(),
+            Some(collect),
+            std::ptr::from_mut(&mut rows).cast(),
+        )
+    };
+    ensure!(
+        usize::try_from(count).ok() == Some(rows.len()),
+        "incomplete geometry state frame"
     );
     Ok(rows)
 }

@@ -88,7 +88,8 @@ impl SceneInstances<'_> {
             .map(|batch| {
                 let parts = (0..batch.mesh.draws.len())
                     .filter(|&part| batch.mesh.has_solid_part(part))
-                    .count();
+                    .count()
+                    + batch.mesh.overlays.len();
                 let submissions = if self.individual_draws {
                     batch.instances.len()
                 } else {
@@ -878,12 +879,27 @@ impl SceneRenderer {
                     (eye.distance(object.position()), faded)
                 })
         });
+        let overlays = scene.objects.iter().flat_map(|objects| {
+            objects
+                .batches
+                .iter()
+                .filter(|batch| batch.opacity >= 1. && !batch.mesh.overlays.is_empty())
+                .map(move |batch| {
+                    let object = &objects.transforms[batch.instances.start as usize];
+                    let faded = Faded::Overlays(objects, batch);
+                    (eye.distance(object.position()), faded)
+                })
+        });
         let plants = plants.into_iter().flat_map(|plants| {
             plants
                 .fading()
                 .map(move |(position, draw)| (eye.distance(position), Faded::Plant(plants, draw)))
         });
-        let mut faded: Vec<_> = characters.chain(objects).chain(plants).collect();
+        let mut faded: Vec<_> = characters
+            .chain(objects)
+            .chain(overlays)
+            .chain(plants)
+            .collect();
         if faded.is_empty() {
             return;
         }
@@ -915,6 +931,11 @@ impl SceneRenderer {
                 }
                 Faded::Plant(plants, draw) => {
                     plants.draw_fading(pass, &self.resources.plants, draw);
+                }
+                Faded::Overlays(objects, batch) => {
+                    pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
+                    pass.set_pipeline(&self.resources.overlays);
+                    preview.draw_overlays(pass, batch.mesh, &batch.instances);
                 }
                 Faded::Object(objects, batch) => {
                     pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
@@ -1083,6 +1104,7 @@ fn scene_pass<'a>(
 enum Faded<'a> {
     HairEdges(&'a GpuMesh, &'a [usize]),
     Object(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
+    Overlays(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
     Plant(&'a PlantInstances<'a>, &'a PlantDraw<'a>),
     Character(&'a StaticBatch<'a>, f32),
 }
@@ -1279,7 +1301,127 @@ fn draw_batches_with_casters(
 
 #[cfg(test)]
 mod tests {
-    use super::SceneInstances;
+    use super::*;
+    use crate::preview::{
+        BakedLightPart, GammaCurve, PixelLayout, PreparedMesh, PreparedTexture, Vertex,
+    };
+
+    /// A wall behind a pane, both over the whole picture. Returns its middle.
+    fn picture(light: [u8; 4], strength: f32, pane: Option<[f32; 4]>) -> Result<[u8; 4]> {
+        let gpu = wgpu::Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let corners = [[-9., -9.], [9., -9.], [9., 9.], [-9., 9.]];
+        let plane = |z: f32| {
+            corners.map(|[x, y]| Vertex {
+                position: [x, y, z],
+                normal: [0., 0., 1.],
+                uv: [0.; 2],
+            })
+        };
+        let mesh = PreparedMesh {
+            vertices: [plane(0.), plane(1.)].concat(),
+            triangles: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            lines: vec![0, 1],
+            parts: vec![0..6, 6..12],
+            drop_shadows: Vec::new(),
+            black_parts: Vec::new(),
+            indicators: Vec::new(),
+            center: [0.; 3],
+            radius: 13.,
+        };
+        let white = PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![255; 4],
+        };
+        let materials = preview.bind_images([&preview.upload_image(&device, &queue, &white)]);
+        let mut mesh = preview.upload(&device, &mesh, &materials, &[Some(0), None])?;
+        let map = preview.upload_lightmap(&device, &queue, [1, 1], &[light])?;
+        let wall = Some(BakedLightPart {
+            lightmap: 0,
+            strength: [strength; 3],
+        });
+        let uvs = [[0.; 2]; 8];
+        preview.set_mesh_baked_light(&device, &mut mesh, &uvs, &[&map], &[wall, None])?;
+        preview.set_mesh_overlays(
+            (&device, &queue),
+            &mut mesh,
+            &[(1, Some(pane.unwrap_or([0.; 4])))],
+        )?;
+
+        let transforms = [Instance::new([0.; 3], 1., 0.)];
+        let buffer = InstanceBuffer::new(&device, 1)?;
+        let batches = [InstanceBatch {
+            mesh: &mesh,
+            instances: 0..1,
+            opacity: 1.,
+        }];
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: Some(SceneInstances {
+                buffer: &buffer,
+                transforms: &transforms,
+                batches: &batches,
+                individual_draws: false,
+            }),
+        };
+        // So large a coefficient leaves the values as they are.
+        let camera = CameraView::look_at([0., 0., 5.], [0.; 3], 1., [0.1, 50.])?
+            .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        let target = RenderTarget::new(&device, [64; 2]);
+        let light = SceneLight {
+            toward_light: [0., 1., 0.],
+            shadows: false,
+            timestamps: false,
+        };
+        renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+        let pixels = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64 * 256,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.color.texture().as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &pixels,
+                layout: TexelCopyBufferLayout {
+                    bytes_per_row: Some(256),
+                    ..Default::default()
+                },
+            },
+            target.color.texture().size(),
+        );
+        encoder.map_buffer_on_submit(&pixels, MapMode::Read, .., |result| result.unwrap());
+        queue.submit([encoder.finish()]);
+        device.poll(PollType::wait_indefinitely())?;
+        let bytes = pixels.slice(..).get_mapped_range()?;
+        let middle = 32 * 256 + 32 * 4;
+        Ok(bytes[middle..middle + 4].try_into()?)
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_baked_room_takes_its_light_from_the_map_and_shows_through_glass() -> Result<()> {
+        let near = |pixel: [u8; 4], value: f32| {
+            let expected = value * 255.;
+            let close = pixel[..3]
+                .iter()
+                .all(|&channel| (f32::from(channel) - expected).abs() <= 2.);
+            assert!(close, "{pixel:?} instead of {expected}");
+        };
+        near(picture([0, 0, 0, 255], 3., None)?, 0.25);
+        near(picture([51, 51, 51, 0], 3., None)?, 0.25 + 0.2 * 3.);
+        // A black pane of a quarter opacity leaves three quarters of the wall.
+        let shaded = picture([51, 51, 51, 0], 3., Some([0., 0., 0., 0.25]))?;
+        near(shaded, 0.85 * 0.75);
+        Ok(())
+    }
 
     #[test]
     fn a_hidden_batch_keeps_only_its_shadow() {

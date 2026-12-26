@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use anyhow::{ensure, Context, Result};
 use oh_assets::catalog::{visit_model_lods, Catalog};
@@ -136,6 +139,13 @@ pub(crate) struct ColorLod {
     /// Groups with a diffuse overlay sampler in the minimum object profile.
     pub overlay_slots: Box<[Option<OverlaySlot>]>,
     pub mesh: PreparedMesh,
+    /// Name of a geometry state, a part and what it draws in that state.
+    pub geometry_states: Box<[(u32, usize, Range<u32>)]>,
+    /// Materials of a room with baked light.
+    pub lit_room: Option<Box<rcol::LitRoom>>,
+    /// Parts of such a room that blend over the solid scene, with the colour
+    /// of those without a diffuse map.
+    pub room_overlays: Vec<(usize, Option<[f32; 4]>)>,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
     pub particle_jets: Vec<rcol::ParticleJet>,
@@ -398,9 +408,18 @@ pub(crate) fn load_placed_geometry(
             if lod.is_shadow() || lod.mesh.indices.is_empty() || !seen_lods.insert(lod.key) {
                 return;
             }
-            let Ok(mesh) = prepare_mesh(&lod.mesh) else {
+            let Ok(mut mesh) = prepare_mesh(&lod.mesh) else {
                 return;
             };
+            let geometry_states = lod
+                .mesh
+                .geometry_states
+                .iter()
+                .filter_map(|state| {
+                    let range = mesh.append_triangles(&state.indices).ok()?;
+                    Some((state.name, state.part, range))
+                })
+                .collect();
             let accepts_preset = |index| {
                 !matches!(
                     lod.mesh.part_shader(index),
@@ -493,6 +512,24 @@ pub(crate) fn load_placed_geometry(
             for jet in &lod.mesh.particle_jets {
                 colors[jet.part] = jet.material.texture.into_iter().collect();
             }
+            // Glows of a baked room show only along their normal: they are left out.
+            let mut room_overlays = Vec::new();
+            if let Some(room) = &lod.mesh.lit_room {
+                for (part, textures) in colors.iter().enumerate() {
+                    let glass = room.glass.iter().find(|glass| glass.0 == part);
+                    match lod.mesh.part_shader(part) {
+                        Some(rcol::PHONG_ALPHA_SHADER) => room_overlays.push((part, None)),
+                        Some(rcol::GLASS_FOR_OBJECTS_SHADER) => {
+                            let color = glass
+                                .filter(|_| textures.is_empty())
+                                .map(|&(_, color)| color);
+                            room_overlays.push((part, color));
+                        }
+                        Some(rcol::ADDITIVE_SHADER) => room_overlays.push((part, Some([0.; 4]))),
+                        _ => {}
+                    }
+                }
+            }
             let media_parts = (0..mesh.parts.len())
                 .map(|part| MediaPart::from_mesh(&lod.mesh, part))
                 .collect();
@@ -514,6 +551,9 @@ pub(crate) fn load_placed_geometry(
                 source_groups,
                 overlay_slots,
                 mesh,
+                geometry_states,
+                lit_room: lod.mesh.lit_room,
+                room_overlays,
                 colors,
                 fullbright_parts,
                 particle_jets: lod.mesh.particle_jets,

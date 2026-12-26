@@ -38,6 +38,8 @@ pub(super) struct Surface {
     pub(super) normal: Option<Tgi>,
     pub(super) video: Option<Tgi>,
     pub(super) diffuse: Option<Tgi>,
+    /// Name of the geometry state its scripts selected.
+    pub(super) geometry: Option<u32>,
     selected: Option<DiffuseMaps>,
     overlays: Option<Arc<Overlays>>,
 }
@@ -93,6 +95,7 @@ pub(super) struct Bindings {
     owners: Vec<u64>,
     suppressed: std::collections::BTreeSet<u64>,
     faded: BTreeMap<u64, f32>,
+    geometry: BTreeMap<u64, u32>,
     hide_unbound: bool,
     selected: BTreeMap<(u64, Tgi), DiffuseMaps>,
     overlays: BTreeMap<u64, Arc<Overlays>>,
@@ -128,6 +131,9 @@ impl Bindings {
                         .and_then(|id| self.designs.get(&id).copied())
                 })
                 .or(placement.diffuse),
+            geometry: placement
+                .native_id
+                .and_then(|id| self.geometry.get(&id).copied()),
             overlays: placement
                 .native_id
                 .and_then(|id| self.overlays.get(&id))
@@ -143,6 +149,7 @@ impl Bindings {
         self.owners.clear();
         self.suppressed.clear();
         self.faded.clear();
+        self.geometry.clear();
         self.owners.extend(owners);
         self.owners.sort_unstable();
         self.owners.dedup();
@@ -178,6 +185,10 @@ impl LotObjects {
         self.materials.faded.clear();
         let half_transparent = rows.iter().copied().filter(|row| row.1 < SOLID);
         self.materials.faded.extend(half_transparent);
+    }
+
+    pub(in crate::lot_data) fn set_geometry_states(&mut self, rows: &[(u64, u32)]) {
+        self.materials.geometry = rows.iter().copied().collect();
     }
 
     pub(in crate::lot_data) fn material_owners(&self) -> &[u64] {

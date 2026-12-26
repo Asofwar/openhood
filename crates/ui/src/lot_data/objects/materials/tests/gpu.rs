@@ -120,6 +120,31 @@ fn lod_view(
 
 #[test]
 #[ignore = "requires a GPU adapter without a window"]
+fn a_geometry_state_changes_only_the_instance_that_selected_it() -> Result<()> {
+    let mut pair = Pair::new()?;
+    let mut view = View::new()?;
+    let mut draw = |rows: &[(u64, u32)]| {
+        pair.objects.set_geometry_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw(&frame, &pair.near)
+    };
+    let before = draw(&[])?;
+    // The model does not have this state and keeps its own triangles.
+    assert!(before == draw(&[(FIRST, STATE + 1)])?);
+    let changed = draw(&[(FIRST, STATE)])?;
+    assert!(before == draw(&[])?);
+    let mut sides = [0; 2];
+    let (initial, _) = before.as_chunks::<4>();
+    let (updated, _) = changed.as_chunks::<4>();
+    for (index, (a, b)) in initial.iter().zip(updated).enumerate() {
+        sides[(index % 128) / 64] += u32::from(a != b);
+    }
+    assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
 fn diffuse_and_reset_affect_only_the_selected_instance_pixels() -> Result<()> {
     let mut pair = Pair::new()?;
     let mut view = View::new()?;

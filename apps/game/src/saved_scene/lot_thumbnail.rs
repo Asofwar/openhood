@@ -207,12 +207,13 @@ fn refresh(
     clocks::positions(sources.positions, id, &mut positions)?;
     lot.set_clock_poses(&positions);
     lot.set_created_models(device, &created)?;
-    let (materials, overlays, _) = sources
+    let (materials, overlays, _, geometry) = sources
         .materials
         .snapshot(lot.material_owners(), &created)?;
     lot.set_design_images(&materials, |key| sources.materials.design_image(key))?;
     lot.set_object_materials(&materials);
     lot.set_object_overlays(&overlays);
+    lot.set_geometry_states(&geometry);
     lot.set_suppressed_models(&sources.materials.suppressed(lot.material_owners())?);
     lot.refresh_floor_marks(floor_marks::read(sources.floor_marks, id)?)
 }

@@ -8,9 +8,9 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    BurntFloor, BurntMaterial, BurntVertex, FullBrightPart, GhostFrame, GhostMaterial,
-    GhostSurface, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, HeadDraw,
-    HeadLights, HeadPipeline, IndicatorDraw, Influence, InstanceBatch, InstanceBuffer,
+    BakedLightPart, BurntFloor, BurntMaterial, BurntVertex, FullBrightPart, GhostFrame,
+    GhostMaterial, GhostSurface, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh,
+    HeadDraw, HeadLights, HeadPipeline, IndicatorDraw, Influence, InstanceBatch, InstanceBuffer,
     InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting, ParticleModel, ParticleModelDraw,
     ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PickSample,
     PickedGeometry, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PortraitProgram,
@@ -63,12 +63,33 @@ impl PreparedMesh {
         }
     }
 
+    /// Adds triangles that no part draws until [`GpuMesh::set_part_draw`]
+    /// selects the returned range.
+    pub fn append_triangles(&mut self, indices: &[u32]) -> Result<Range<u32>> {
+        let (faces, rest) = indices.as_chunks::<3>();
+        let end = self.triangles.len() + indices.len();
+        ensure!(
+            rest.is_empty()
+                && end <= u32::MAX as usize / 2
+                && indices.iter().all(|&i| (i as usize) < self.vertices.len()),
+            "invalid alternative triangles"
+        );
+        let range = self.triangles.len() as u32..end as u32;
+        self.triangles.extend_from_slice(indices);
+        self.lines.extend(face_lines(faces));
+        Ok(range)
+    }
+
     /// Returns the bytes occupied by its vertex, triangle and line arrays.
     pub fn buffer_bytes(&self) -> usize {
         std::mem::size_of_val(self.vertices.as_slice())
             + std::mem::size_of_val(self.triangles.as_slice())
             + std::mem::size_of_val(self.lines.as_slice())
     }
+}
+
+fn face_lines(faces: &[[u32; 3]]) -> impl Iterator<Item = u32> + '_ {
+    faces.iter().flat_map(|&[a, b, c]| [a, b, b, c, c, a])
 }
 
 /// Interleaves vertex attributes, validates draw ranges and generates line indices.
@@ -116,13 +137,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
             uv,
         })
         .collect();
-    let lines = mesh
-        .indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .flat_map(|face| [face[0], face[1], face[1], face[2], face[2], face[0]])
-        .collect();
+    let lines = face_lines(mesh.indices.as_chunks::<3>().0).collect();
     let mut parts = Vec::with_capacity(mesh.parts.len().max(1));
     let mut drop_shadows = Vec::new();
     for (index, part) in mesh.parts.iter().enumerate() {

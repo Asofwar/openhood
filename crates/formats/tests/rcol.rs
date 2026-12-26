@@ -140,6 +140,96 @@ fn decodes_triangle_with_private_chunks_and_delayed_texture() {
     assert_eq!(mesh.parts[0].indices, 0..3);
 }
 
+/// The triangle with a CASRoom material, a second UV set and three geometry
+/// states: hidden, turned round, and one with an index outside the group.
+fn lit_room() -> Vec<u8> {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let mut lod = chunks[0].1.clone();
+    lod[12..16].copy_from_slice(&(88u32 + 3 * 20).to_le_bytes());
+    let count = lod.len() - 4;
+    lod[count..count + 4].copy_from_slice(&3u32.to_le_bytes());
+    let states: Vec<u8> = [[7, 0, 0, 0, 0], [8, 3, 0, 3, 1], [9, 6, 0, 3, 1]]
+        .iter()
+        .flatten()
+        .flat_map(|word: &u32| word.to_le_bytes())
+        .collect();
+    lod.splice(count + 4..count + 4, states);
+    chunks[0].1 = lod;
+    chunks[1].1 = tagged(
+        b"VRTF",
+        &[
+            2,
+            24,
+            4,
+            0,
+            0x0002_0000,
+            0x0c05_0001,
+            0x1006_0002,
+            0x1406_0102,
+        ],
+    );
+    for (vertex, light) in [[0i16, 0], [8, 0], [0, 4]].iter().enumerate() {
+        let at = 16 + 24 * vertex + 20;
+        chunks[2].1[at..at + 4].copy_from_slice(&light.map(i16::to_le_bytes).concat());
+    }
+    let mut ibuf = tagged(b"IBUF", &[0x101, 0, 0]);
+    ibuf.extend(
+        [0u16, 1, 2, 2, 1, 0, 0, 1, 3]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    chunks[3].1 = ibuf;
+    let float = f32::to_bits;
+    let mut matd = tagged(b"MATD", &[0x103, 0, rcol::CAS_ROOM_SHADER, 0, 0, 0]);
+    matd.extend(tagged(b"MTNF", &[0, 0, 4]));
+    push(&mut matd, &[0x6cc0_fd85, 4, 4, 80, 0xe7ca_9166, 4, 4, 96]);
+    push(&mut matd, &[0x4f7d_cb9b, 1, 3, 112, 0x4205_20e9, 1, 2, 124]);
+    push(&mut matd, &[0x3000_0001, 0, 0, 0, 0x3000_0002, 0, 0, 0]);
+    push(&mut matd, &[float(3.), float(2.), float(1.)]);
+    push(&mut matd, &[float(1.), float(0.125)]);
+    chunks[4].1 = matd;
+    let textures = [key(types::DDS, 100), key(types::DDS, 101)];
+    container(1, &chunks, &textures)
+}
+
+#[test]
+fn a_part_keeps_the_triangles_of_each_readable_geometry_state() {
+    let input = lit_room();
+    let mesh = rcol::parse(&input).unwrap().decode_mesh().unwrap();
+    assert_eq!(mesh.indices, [0, 1, 2]);
+    let states: Vec<_> = mesh
+        .geometry_states
+        .iter()
+        .map(|state| (state.name, state.part, state.indices.as_slice()))
+        .collect();
+    assert_eq!(states, [(7, 0, &[][..]), (8, 0, &[2, 1, 0])]);
+}
+
+#[test]
+fn a_room_material_has_a_light_map_on_the_second_uv_set() {
+    let input = lit_room();
+    let mesh = rcol::parse(&input).unwrap().decode_mesh().unwrap();
+    let room = mesh.lit_room.unwrap();
+    assert_eq!(
+        room.parts,
+        [rcol::LitRoomPart {
+            part: 0,
+            map: key(types::DDS, 101),
+            strength: [3., 2., 1.],
+        }]
+    );
+    assert_eq!(room.uvs, [[0., 0.], [1., 0.], [0., 0.5]]);
+    let plain = triangle();
+    let plain = rcol::parse(&plain).unwrap().decode_mesh().unwrap();
+    assert!(plain.lit_room.is_none() && plain.geometry_states.is_empty());
+}
+
 #[test]
 fn a_skipped_empty_group_does_not_renumber_material_slots() {
     let input = triangle();

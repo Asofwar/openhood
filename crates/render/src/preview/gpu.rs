@@ -151,6 +151,9 @@ pub struct GpuMesh {
     baked_lot_parts: Vec<Option<BindGroup>>,
     lighting_parts: Vec<Option<BindGroup>>,
     interior_lightmaps: Option<InteriorLightmapMesh>,
+    /// Parts that blend over the solid scene, with a material of their own
+    /// for those without a diffuse map.
+    overlays: Vec<(usize, Option<BindGroup>)>,
     center: Vec3,
     radius: f32,
 }
@@ -179,6 +182,15 @@ pub struct InteriorLightmapPart {
     /// Factor that turns the stored second UV set into light-map coordinates:
     /// 1/32768 for floors and 1/4096 for walls, as in the original vertex shaders.
     pub uv_scale: f32,
+}
+
+/// One part of a model whose light is baked into a map of its second UV set.
+#[derive(Clone, Copy, Debug)]
+pub struct BakedLightPart {
+    /// Index into the light maps passed with the parts.
+    pub lightmap: usize,
+    /// Factor of the light map, to which the technique adds 0.25.
+    pub strength: [f32; 3],
 }
 
 /// Pipelines that replace the regular material pipeline for selected draw ranges.
@@ -249,6 +261,13 @@ impl GpuMesh {
     pub fn suppress_part(&mut self, part: usize) {
         if let Some(range) = self.draws.get_mut(part) {
             range.end = range.start;
+        }
+    }
+
+    /// Draw one part from a range that [`PreparedMesh::append_triangles`] gave.
+    pub fn set_part_draw(&mut self, part: usize, range: Range<u32>) {
+        if let Some(draw) = self.draws.get_mut(part) {
+            *draw = range;
         }
     }
 
@@ -368,6 +387,7 @@ impl GpuMesh {
                 .drop_shadows
                 .binary_search_by_key(&part, |shadow| shadow.ordinal)
                 .is_err()
+            && !self.overlays.iter().any(|(ordinal, _)| *ordinal == part)
             && self
                 .mirrors
                 .as_ref()
@@ -1392,6 +1412,105 @@ impl PreviewRenderer {
         Ok(())
     }
 
+    /// Lights parts of a model by a baked map alone. `uvs` holds the second UV
+    /// set of every vertex, and `lightmaps` holds linear values.
+    pub fn set_mesh_baked_light(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        uvs: &[[f32; 2]],
+        lightmaps: &[&GpuImage],
+        parts: &[Option<BakedLightPart>],
+    ) -> Result<()> {
+        ensure!(
+            uvs.len() == mesh.vertex_count
+                && parts.len() == mesh.draws.len()
+                && parts.iter().flatten().all(|part| {
+                    part.lightmap < lightmaps.len()
+                        && part.strength.iter().all(|value| value.is_finite())
+                }),
+            "invalid baked light"
+        );
+        let parts = parts
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&part, &image)| {
+                let (part, image) = part.zip(image)?;
+                let [r, g, b] = part.strength;
+                // The zero in the third word tells it from the maps of a lot.
+                let params = device.create_buffer_init(&util::BufferInitDescriptor {
+                    label: Some("Baked light material"),
+                    contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 0., 1.]]),
+                    usage: BufferUsages::UNIFORM,
+                });
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (
+                        &mesh.materials.bindings[image].view,
+                        &lightmaps[part.lightmap].view,
+                    ),
+                    &params,
+                ))
+            })
+            .collect();
+        mesh.interior_lightmaps = Some(InteriorLightmapMesh {
+            uvs: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Baked light coordinates"),
+                contents: bytemuck::cast_slice(uvs),
+                usage: BufferUsages::VERTEX,
+            }),
+            parts,
+            effects: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Blends parts over the solid scene by their alpha instead of testing it.
+    /// A part with a linear colour uses that in place of a diffuse map.
+    pub fn set_mesh_overlays(
+        &self,
+        (device, queue): (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        parts: &[(usize, Option<[f32; 4]>)],
+    ) -> Result<()> {
+        ensure!(
+            parts.iter().all(|(part, _)| *part < mesh.draws.len()),
+            "invalid overlay part"
+        );
+        mesh.overlays = parts
+            .iter()
+            .map(|&(part, color)| {
+                let binding = color.map(|[r, g, b, a]| {
+                    let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
+                    let texel = PreparedTexture {
+                        size: [1, 1],
+                        row_pitch: 4,
+                        layout: PixelLayout::Rgba8,
+                        data: [r, g, b, a].map(byte).to_vec(),
+                    };
+                    let texture = upload(device, queue, &texel, false);
+                    self.bind_material_texture(device, &texture).binding
+                });
+                (part, binding)
+            })
+            .collect();
+        Ok(())
+    }
+
+    fn draw_overlays(&self, pass: &mut RenderPass<'_>, mesh: &GpuMesh, instances: &Range<u32>) {
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        for (part, binding) in &mesh.overlays {
+            let binding = binding
+                .as_ref()
+                .unwrap_or_else(|| self.solid_binding(mesh, *part, false));
+            pass.set_bind_group(1, binding, &[]);
+            InstanceDraw::Batched(instances.clone()).encode(pass, &mesh.draws[*part]);
+        }
+    }
+
     /// Update only the two per-room material channels that changed. The
     /// atlas, draw ranges and all the ordinary light values stay resident.
     pub fn set_mesh_room_effects(
@@ -1724,6 +1843,7 @@ impl PreviewRenderer {
             baked_lot_parts: Vec::new(),
             lighting_parts: Vec::new(),
             interior_lightmaps: None,
+            overlays: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
         })

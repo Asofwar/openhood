@@ -14,6 +14,9 @@ const BLOOM_FACTOR: u32 = 0x4168_508b;
 const VERTEX_COLOR_SCALE: u32 = 0xa2fd_73ca;
 const ALPHA_MASK_THRESHOLD: u32 = 0xe77a_2b60;
 const INDICATOR_SHADER: u32 = 0xdef1_6564;
+/// The baked light of a CASRoom material and its factor.
+const ROOM_LIGHT_MAP: u32 = 0xe7ca_9166;
+const ROOM_LIGHT_SCALE: u32 = 0x4f7d_cb9b;
 const PHONG_SHADER: u32 = 0xb910_5a6d;
 /// Factor that a surface shader applies to its diffuse map.
 const DIFFUSE: u32 = 0x637d_aa05;
@@ -71,6 +74,15 @@ impl IndicatorMaterial {
     }
 }
 
+/// Constants of a CASRoom material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RoomLight {
+    pub(super) map: Option<Tgi>,
+    pub(super) strength: [f32; 3],
+    /// Scale of the packed second UV set.
+    pub(super) uv_scale: f32,
+}
+
 #[derive(Default)]
 pub(super) struct Surface {
     pub(super) shader: Option<u32>,
@@ -82,6 +94,9 @@ pub(super) struct Surface {
     pub(super) overlay: Option<Tgi>,
     pub(super) vertex_color_scale: Option<[f32; 3]>,
     pub(super) alpha_threshold: Option<f32>,
+    pub(super) room: Option<RoomLight>,
+    /// Diffuse colour and opacity of a GlassForObjects material.
+    pub(super) glass: Option<[f32; 4]>,
     /// The Diffuse factor of a Phong material leaves nothing of any map.
     pub(super) black: bool,
 }
@@ -251,6 +266,11 @@ impl Material {
             } else {
                 None
             },
+            room: (shader == super::CAS_ROOM_SHADER).then_some(RoomLight {
+                map: None,
+                strength: [1.; 3],
+                uv_scale: 1. / 32767.,
+            }),
             ..Surface::default()
         };
         for parameter in parameters(header.remaining())? {
@@ -270,6 +290,11 @@ impl Material {
                     if parameter == super::DIRT_OVERLAY {
                         surface.overlay.get_or_insert(texture);
                     }
+                    if let Some(room) = surface.room.as_mut() {
+                        if parameter == ROOM_LIGHT_MAP {
+                            room.map.get_or_insert(texture);
+                        }
+                    }
                     if shader == FULL_BRIGHT_SHADER && parameter == DIFFUSE_MAP {
                         surface.diffuse.get_or_insert(texture);
                     }
@@ -281,6 +306,16 @@ impl Material {
                         let mut color = [f32::NAN; 3];
                         read_components(&mut value, &mut color)?;
                         surface.black = color == [0.; 3];
+                    }
+                    DIFFUSE if shader == super::GLASS_FOR_OBJECTS_SHADER && words >= 4 => {
+                        let mut color = [0.; 4];
+                        read_components(&mut value, &mut color)?;
+                        surface.glass = Some(color);
+                    }
+                    ROOM_LIGHT_SCALE if words >= 3 => {
+                        if let Some(room) = surface.room.as_mut() {
+                            read_components(&mut value, &mut room.strength)?;
+                        }
                     }
                     BLOOM_FACTOR if shader == FULL_BRIGHT_SHADER && words == 1 => {
                         let factor = f32::from_le_bytes(value.array()?);
@@ -308,6 +343,9 @@ impl Material {
                         let scale = f32::from_le_bytes(value.array()?);
                         if scale.is_finite() && scale != 0.0 {
                             self.packed_uv_scale = scale;
+                        }
+                        if let Some(room) = surface.room.as_mut().filter(|_| words >= 2) {
+                            read_components(&mut value, std::slice::from_mut(&mut room.uv_scale))?;
                         }
                     }
                     UV_SCALE if words >= 2 => read_components(&mut value, &mut self.uv_scale)?,

@@ -194,6 +194,7 @@ pub(super) struct Resources {
     pub plants: PlantPipelines,
     pub faded_sim: FadedSim,
     pub hair_edges: RenderPipeline,
+    pub overlays: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -333,6 +334,7 @@ impl Resources {
             color: sims(Some(FADED), once_per_pixel()),
         };
         let hair_edges = sim_pipeline("shaded_hair_edge", back, Some(COVERED), no_stencil(), false);
+        let overlays = sim_pipeline("shaded_overlay", None, Some(COVERED), no_stencil(), false);
         let color = MaterialPipelines {
             sims: Some(sims(None, no_stencil())),
             baked_lot: Some(baked_lot.clone()),
@@ -500,6 +502,7 @@ impl Resources {
             ),
             faded_sim,
             hair_edges,
+            overlays,
             terrain_bloom,
             probe_color,
             depth,

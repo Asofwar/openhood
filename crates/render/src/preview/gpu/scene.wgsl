@@ -301,6 +301,18 @@ fn shaded_hair_edge(
     return vec4(color.rgb, coverage);
 }
 
+// A part that blends by the alpha of its material.
+@fragment
+fn shaded_overlay(
+    input: VertexOutput, @builtin(front_facing) front: bool,
+) -> @location(0) vec4<f32> {
+    let coverage = sample_object_color(input).a;
+    if coverage < 0.002 { discard; }
+    cutout = 0.0;
+    let color = scene_color(input, front);
+    return vec4(color.rgb, coverage);
+}
+
 @vertex
 fn interior_vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
@@ -323,8 +335,12 @@ fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
     let light = textureSampleLevel(
         material_aux, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
     );
-    if color.a < 0.3 { discard; }
     let ambient = authored_material.bloom_and_tint.yzw;
+    // CASRoom has no alpha test, no fog and no bloom of its own.
+    if authored_material.alpha_test.z == 0.0 {
+        return encode_scene_lighting(color.rgb * (0.25 + light.rgb * ambient), 0.0);
+    }
+    if color.a < 0.3 { discard; }
     var incident = light.rgb + light.a * ambient;
     let flash = authored_material.alpha_test.y;
     var bloom = 0.5 * flash;

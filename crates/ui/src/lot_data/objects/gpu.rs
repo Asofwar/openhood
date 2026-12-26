@@ -7,9 +7,9 @@ use std::{
 use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::{
-    wgpu, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch,
-    InstanceBuffer, MirrorMode, PlantDraw, PlantInstances, PreviewRenderer, RenderTarget,
-    SceneInstances,
+    wgpu, BakedLightPart, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance,
+    InstanceBatch, InstanceBuffer, MirrorMode, PlantDraw, PlantInstances, PreviewRenderer,
+    RenderTarget, SceneInstances,
 };
 
 use super::{
@@ -161,6 +161,10 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
     };
     // Each selected material uses the shared two-vec4 uniform layout.
     lod.mesh.buffer_bytes() as u64
+        + lod
+            .lit_room
+            .as_ref()
+            .map_or(0, |room| std::mem::size_of_val(room.uvs.as_slice()) as u64)
         + if key.meteor {
             0
         } else {
@@ -328,7 +332,11 @@ fn upload_image(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &PreviewRenderer,
     (data, levels): Upload<'_>,
+    linear: bool,
 ) -> GpuImage {
+    if linear {
+        return renderer.upload_baked_lot_image(device, queue, data);
+    }
     match levels {
         Some(levels) => renderer.upload_image_levels(device, queue, data, levels),
         None => renderer.upload_image(device, queue, data),
@@ -589,7 +597,7 @@ impl LotObjectGpu {
                     anyhow::anyhow!("evicted texture still needed by the GPU draw plan")
                 })?;
                 main.stats.texture_uploads += 1;
-                let image = upload_image((device, queue), renderer, (data, levels));
+                let image = upload_image((device, queue), renderer, (data, levels), key.linear);
                 entry.insert((image, (bytes, self.draws)));
             }
         }
@@ -610,6 +618,7 @@ impl LotObjectGpu {
                 .enumerate()
                 .map(|(part, image)| {
                     let overlay = key.overlays.get(part).copied().flatten();
+                    let overlay = overlay.filter(|image| !image.linear);
                     image.map(|base| {
                         *indices.entry((base, overlay)).or_insert_with(|| {
                             let style = if key.video == Some(base.key) {
@@ -662,6 +671,27 @@ impl LotObjectGpu {
                     None,
                 )
             };
+            for (name, part, range) in &lod.geometry_states {
+                if key.geometry == Some(*name) {
+                    mesh.set_part_draw(*part, range.clone());
+                }
+            }
+            if let Some(room) = &lod.lit_room {
+                let mut maps = Vec::new();
+                let mut parts = vec![None; lod.mesh.parts.len()];
+                for lit in &room.parts {
+                    let map = key.overlays.get(lit.part).copied().flatten();
+                    if let Some(map) = map.filter(|image| image.linear) {
+                        parts[lit.part] = Some(BakedLightPart {
+                            lightmap: maps.len(),
+                            strength: lit.strength,
+                        });
+                        maps.push(&self.images[&map].0);
+                    }
+                }
+                renderer.set_mesh_baked_light(device, &mut mesh, &room.uvs, &maps, &parts)?;
+                renderer.set_mesh_overlays((device, queue), &mut mesh, &lod.room_overlays)?;
+            }
             if key.burned_glass {
                 // BurnedWindowGlass produces a degenerate clip position for
                 // every vertex. Retain the window frame around the opening.
@@ -828,6 +858,7 @@ mod tests {
                 instance: 1,
             },
             index: 0,
+            linear: false,
         };
         let mut frame = ObjectFrame::default();
         frame.resident_images.insert(key, 16);
@@ -846,6 +877,7 @@ mod tests {
         let image = |instance| TextureFrame {
             key: tgi(instance),
             index: 0,
+            linear: false,
         };
         let mesh = |id, images: &[u64]| BatchKey {
             burned_glass: false,
@@ -857,6 +889,7 @@ mod tests {
             lod: 0,
             colors: images.iter().map(|&id| Some(image(id))).collect(),
             overlays: Vec::new(),
+            geometry: None,
             fullbright_placement: None,
         };
         // Image 1 belongs to no mesh, image 3 to two of them.
@@ -907,7 +940,8 @@ mod tests {
         };
         // Made by the frame thread there would be four of them.
         let levels = vec![([4, 4], vec![255; 64])];
-        let uploaded = |levels| super::upload_image((&device, &queue), &preview, (&image, levels));
+        let uploaded =
+            |levels| super::upload_image((&device, &queue), &preview, (&image, levels), false);
         assert_eq!(uploaded(Some(&levels)).level_count(), 2);
         assert_eq!(uploaded(None).level_count(), 4);
         Ok(())
@@ -1053,6 +1087,7 @@ mod tests {
             colors: vec![Some(TextureFrame {
                 key: authored,
                 index: 1,
+                linear: false,
             })],
         };
         let tint_scale = [0.25, 0.5, 0.75];
@@ -1085,6 +1120,7 @@ mod tests {
         group.colors[0] = Some(TextureFrame {
             key: fallback,
             index: 0,
+            linear: false,
         });
         assert!(group
             .batch_key(&model)
