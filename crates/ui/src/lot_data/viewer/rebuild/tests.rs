@@ -341,12 +341,8 @@ fn a_pond_follows_the_edits_of_the_ground() -> Result<()> {
     let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
     let world = format!("{game}/GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
     let bench = Bench::new()?;
-    // The water is drawn with the light of the world alone.
-    let open = |edits| -> Result<OpenLot> {
-        let mut lot = bench.open_in(&world, POND_LOT, edits)?;
-        lot.configure_clear_noon_lighting()?;
-        Ok(lot)
-    };
+    // As the running game, which does not turn on the light of the lot tools.
+    let open = |edits| bench.open_in(&world, POND_LOT, edits);
     let follow = |lot: &mut OpenLot, name, edits: LotEdits| {
         let mut fresh = open(edits.clone())?;
         assert_eq!(fresh.lot_water.is_some(), name != "filled");

@@ -3333,7 +3333,7 @@ impl OpenLot {
         }
         surfaces.extend(sea);
         let lot_water = (self.lot_water.as_ref())
-            .filter(|_| !cas && self.clear_noon_lighting)
+            .filter(|_| !cas)
             .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
         if lot_water.is_some() {
             self.picking.surface(Surface::Sea);
