@@ -132,6 +132,10 @@ impl Stamp {
 
 /// An XML document of the scripts.
 const DOCUMENT: u32 = 0x0333_406C;
+/// A settings file, such as `Sea.ini`.
+const SETTINGS: u32 = 0x1F88_6EAD;
+/// Type and group of the pictures with the colors of the sky by the hour.
+const SKY_COLORS: (u32, u32) = (0x00B2_D882, 0x0076_A684);
 
 struct File {
     path: PathBuf,
@@ -145,13 +149,14 @@ struct File {
 impl File {
     /// Whether the resource is one that only the world of this file has. The
     /// game mounts a world while it is played and no other world beside it,
-    /// so that a document of one town must not answer in the next one.
+    /// so that a document or the sky of one town must not answer in the next one.
     fn keeps_to_itself(&self, key: &Tgi) -> bool {
-        key.type_id == DOCUMENT
-            && self
-                .path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("world"))
+        let kept =
+            matches!(key.type_id, DOCUMENT | SETTINGS) || (key.type_id, key.group) == SKY_COLORS;
+        kept && self
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("world"))
     }
 
     fn open(&self) -> Result<Package> {
