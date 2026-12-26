@@ -224,6 +224,25 @@ fn a_bulldozed_lot_updates_the_room_of_what_stays() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The plant of a soil stands at its local position once the soil is gone.
+#[test]
+fn what_a_demolition_leaves_off_the_lot_does_not_stop_the_rest() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut left = object(1, None);
+    left.transform.as_mut().unwrap().position = [500., 0., 500.];
+    let mut sim = object(2, None);
+    sim.spatial.sim = true;
+    let _mounted = mount([left, sim])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    let rooms = with(|reader| {
+        reader.locations.insert(1, placed(LOT, 0, 7));
+        motion::refresh_rooms(reader, LOT)?;
+        anyhow::Ok([1, 2].map(|id| reader.locations[&id].room))
+    })?;
+    assert_eq!(rooms, [Some(7), Some(3)]);
+    Ok(())
+}
+
 /// The scripts make some objects at the origin of the world and put them into
 /// their slots only then.
 #[test]
