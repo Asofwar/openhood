@@ -744,6 +744,10 @@ fn suspend(operation: impl FnOnce(&mut RunningTask) -> Result<bool, TaskRuntimeE
                 match crate::native_profile::blocked(|| operation(&mut active.task)) {
                     Ok(granted) => {
                         active.granted = granted;
+                        #[cfg(native_stubs)]
+                        if !granted {
+                            crate::saved_native_reader::scout::waited(active.task.id());
+                        }
                         i8::from(granted)
                     }
                     Err(_) => 0,

@@ -79,6 +79,24 @@ pub(super) fn record_native_call(
     function: &str,
     arguments: impl FnOnce() -> Vec<Value>,
 ) {
+    let mut arguments = Some(arguments);
+    #[cfg(any(native_stubs, test))]
+    let mut scouted = None;
+    #[cfg(any(native_stubs, test))]
+    if crate::saved_native_reader::scout::listening() {
+        if let Some(read) = arguments.take() {
+            let values = read();
+            crate::saved_native_reader::scout::note_call(function, &values);
+            scouted = Some(values);
+        }
+    }
+    let arguments = move || match arguments {
+        Some(read) => read(),
+        #[cfg(any(native_stubs, test))]
+        None => scouted.unwrap_or_default(),
+        #[cfg(not(any(native_stubs, test)))]
+        None => Vec::new(),
+    };
     let output = TRACE.get_or_init(|| {
         let path = std::env::var_os("OPENHOOD_NATIVE_TRACE")?;
         match OpenOptions::new().append(true).create(true).open(path) {

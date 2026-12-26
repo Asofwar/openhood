@@ -531,11 +531,40 @@ namespace OpenHood.Compat
             return worker;
         }
 
-        internal static void RunInitialization(ulong id, Action callback)
+        // The one call of a PostLoad. The original drops what is left of it at the first wait.
+        internal sealed class Initialization
+        {
+            internal volatile string WaitedAt;
+
+            internal static bool Waited
+            {
+                get { return initializing != null && initializing.WaitedAt != null; }
+            }
+
+            internal void Run(Action callback)
+            {
+                initializing = this;
+                try { callback(); }
+                catch (Exception)
+                {
+                    // The dropped remainder has no failures of its own.
+                    if (WaitedAt == null)
+                        throw;
+                }
+                finally { initializing = null; }
+            }
+        }
+
+        [ThreadStatic]
+        private static Initialization initializing;
+
+        /// <summary>Runs a PostLoad on its own task. False when it waited and was cut there.</summary>
+        internal static bool RunInitialization(ulong id, Action callback)
         {
             lock (scripts)
                 loadingReset = 0;
-            var worker = new System.Threading.Tasks.Task(() => Run(id, callback));
+            var pass = new Initialization();
+            var worker = new System.Threading.Tasks.Task(() => Run(id, () => pass.Run(callback)));
             lock (dispatchSync)
             {
                 RequireSuccess(Native.RegisterInitialization(id), "grant initialization permit");
@@ -556,8 +585,15 @@ namespace OpenHood.Compat
             if (!worker.Wait(timeout))
                 throw new TimeoutException("The PostLoad worker did not finish after its permit ended.");
             CheckFailures();
+            if (pass.WaitedAt != null)
+            {
+                Console.Error.WriteLine("POSTLOAD_WAITED object=" + id.ToString("X16") + "\n" + pass.WaitedAt);
+                return false;
+            }
             if (suspended != 0)
-                throw new InvalidOperationException("PostLoad did not complete on its initialization permit.");
+                throw new InvalidOperationException("PostLoad did not complete on its initialization permit, status "
+                    + suspended + ".");
+            return true;
         }
 
         internal static Thread RestoreBeforeFirstPermit(ulong id, object proxy, Func<bool> restore)
@@ -668,6 +704,9 @@ namespace OpenHood.Compat
             var removal = CurrentRemoval();
             if (removal == null)
             {
+                // Its permit does not come back, so the script must not run on.
+                if (initializing != null)
+                    throw new TaskCancelled();
                 var script = Script.Current;
                 if (script != null)
                     script.DeliverReset(simulator);
@@ -1605,6 +1644,12 @@ namespace OpenHood.Compat
 
         private sealed class TaskCancelled : Exception
         {
+            internal TaskCancelled()
+            {
+                // The script may catch the exception itself.
+                if (initializing != null && initializing.WaitedAt == null)
+                    initializing.WaitedAt = Environment.StackTrace;
+            }
         }
 
         private static class Native

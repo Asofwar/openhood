@@ -1049,6 +1049,28 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The Physics component of the catalog entry starts visible for sight.
+    #[test]
+    fn a_created_object_keeps_whether_sight_lines_see_it() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let solid = objk(&[TRANSFORM_COMPONENT, 0x1A8F_EB14], &[]);
+        let solid = create_entry(&solid, &[])?.context("no object")?;
+        assert_eq!(reader::visible_for_los(solid, None), 1);
+        assert_eq!(reader::visible_for_los(solid, Some(false)), 1);
+        assert_eq!(reader::visible_for_los(solid, None), 0);
+
+        let bodiless = objk(&[TRANSFORM_COMPONENT], &[]);
+        let bodiless = create_entry(&bodiless, &[])?.context("no object")?;
+        assert_eq!(reader::visible_for_los(bodiless, None), 0);
+        assert_eq!(reader::visible_for_los(bodiless, Some(false)), 1);
+        assert_eq!(reader::visible_for_los(bodiless, Some(true)), 0);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     /// The simulator tables hold script objects only, so an object without a
     /// Script component is absent from them and from the queries over them.
     #[test]
