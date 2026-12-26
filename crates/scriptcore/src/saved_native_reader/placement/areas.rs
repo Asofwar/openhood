@@ -476,9 +476,8 @@ fn has_shell(world: &SavedSearchWorld<'_>, lot: u64) -> Result<bool, Unsupported
 }
 
 fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported> {
-    let entry = package.entries().iter().find(|entry| entry.tgi == key);
-    let bytes = entry.map(|entry| package.read(entry).map(|bytes| bytes.into_owned()));
-    bytes.transpose().map_err(|_| Unsupported)
+    let bytes = package.stream(key).map_err(|_| Unsupported)?;
+    Ok(bytes.map(|bytes| bytes.into_owned()))
 }
 
 /// Room rule of the area attributes for the room of definition 0. An area
@@ -2499,6 +2498,18 @@ mod tests {
         };
         assert_eq!(heights(0.8), [7.75, 7.75]);
         assert_eq!(heights(1.8), [7.75, 5., 5., 5., 5.]);
+    }
+
+    #[test]
+    fn a_new_house_without_fence_posts_has_no_post() {
+        let key = Tgi {
+            type_id: fence_posts::TYPE,
+            group: 0,
+            instance: 0x77,
+        };
+        let package = crate::route_search::world_lot::tests::lot_package(0., [0, 0]);
+        let package = package.with_overlay([(key, None)]).unwrap();
+        assert!(matches!(post_at(&package, 0x77, 0, [1., 1.]), Ok(None)));
     }
 
     fn sector() -> AreaSector {

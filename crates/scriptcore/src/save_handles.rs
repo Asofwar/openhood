@@ -655,15 +655,21 @@ pub(super) fn room_grid(
     use lot::rooms;
 
     let key = rooms::definition_key(lot_id, definition);
-    let saved = read_lot_resource(package, key);
     // A grid that is there and cannot be read stays an error.
-    if definition != rooms::PLATFORM || package.entries().iter().any(|entry| entry.tgi == key) {
-        return saved;
+    if let Some(saved) = package.stream(key)? {
+        return Ok(saved);
     }
-    let made = read_lot_resource(package, rooms::classification_key(lot_id))
-        .ok()
-        .and_then(|bytes| rooms::platforms_of_old_lot(&bytes, dimensions));
-    made.map_or(saved, |grid| Ok(grid.into()))
+    let lists = (definition == rooms::PLATFORM)
+        .then(|| {
+            package
+                .stream(rooms::classification_key(lot_id))
+                .ok()
+                .flatten()
+        })
+        .flatten();
+    let made = lists.and_then(|bytes| rooms::platforms_of_old_lot(&bytes, dimensions));
+    made.map(Into::into)
+        .with_context(|| format!("missing saved lot resource {key}"))
 }
 
 fn saved_lot_point(
@@ -6575,12 +6581,7 @@ pub(super) fn special_lot(package: &oh_dbpf::Package, lot_id: u64) -> Result<Spe
     let desc = lot::parse_description(&ldes)?;
     let heights = read_lot_resource(package, lot::floors::height_grid_key(lot_id))?.into_owned();
     let rooms_key = lot::rooms::definition_key(lot_id, 1);
-    let rooms = package
-        .entries()
-        .iter()
-        .any(|entry| entry.tgi == rooms_key)
-        .then(|| read_lot_resource(package, rooms_key).map(|bytes| bytes.into_owned()))
-        .transpose()?;
+    let rooms = package.stream(rooms_key)?.map(|bytes| bytes.into_owned());
     let [width, depth] = desc.dimensions.map(i32::try_from);
     Ok(SpecialLot {
         size: crate::special_lot_placement::LotSize {
