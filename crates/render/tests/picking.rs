@@ -1,9 +1,72 @@
-use oh_formats::rcol::Mesh;
+use oh_formats::rcol::{Blend, Mesh};
 use oh_render::preview::{
     prepare_mesh, wgpu, CameraView, CascadeSettings, Instance, InstanceBatch, InstanceBuffer,
     PickedGeometry, PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
     SceneInstances, SceneLight, ScenePicker, SceneRenderer, StaticBatch,
 };
+
+/// The cone around a lamp hangs in front of what the player points at.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_glow_that_is_off_lets_the_pointer_through() -> anyhow::Result<()> {
+    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let settings = CascadeSettings {
+        resolution: 64,
+        ..Default::default()
+    };
+    let renderer = SceneRenderer::new(&device, &preview, settings)?;
+    let target = RenderTarget::new(&device, [64; 2]);
+    let view = CameraView::look_at([0., 0., 4.], [0.; 3], 1., [0.1, 10.])?;
+    let triangle = prepare_mesh(&Mesh {
+        positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+        normals: vec![[0., 0., 1.]; 3],
+        uvs: vec![[0.5; 2]; 3],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    })?;
+    let images = preview.upload_images(&device, &queue, &[]);
+    let solid = preview.upload(&device, &triangle, &images, &[None])?;
+    let glow = |strength: f32| Blend::Glow {
+        diffuse: [strength, strength, strength, 1.],
+        contour: 1.,
+        fade: 500.,
+    };
+    let clear = Blend::Glass { diffuse: [0.; 4] };
+    let mut picker = ScenePicker::new(&device, &preview);
+    for (blend, hit) in [(glow(0.), 0), (glow(0.5), 1), (clear, 1), (Blend::Alpha, 1)] {
+        let mut front = preview.upload(&device, &triangle, &images, &[None])?;
+        preview.set_mesh_blends(&device, &mut front, &[(0, blend)])?;
+        let buffer = InstanceBuffer::new(&device, 2)?;
+        let batch = |mesh, index| InstanceBatch {
+            mesh,
+            instances: index..index + 1,
+            opacity: 1.,
+        };
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: Some(SceneInstances {
+                buffer: &buffer,
+                transforms: &[
+                    Instance::new([0.; 3], 1., 0.),
+                    Instance::new([0., 0., 1.], 1., 0.),
+                ],
+                batches: &[batch(&solid, 0), batch(&front, 1)],
+                individual_draws: false,
+            }),
+        };
+        let light = SceneLight::default();
+        renderer.draw(gpu, &preview, &target, &view, &scene, light)?;
+        picker.submit(gpu, &preview, (&view, target.size, None), &scene, [0.5; 2])?;
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        let picked = picker.sample()?.map(|sample| sample.geometry);
+        assert_eq!(picked, Some(PickedGeometry::Instance(hit)), "{blend:?}");
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]

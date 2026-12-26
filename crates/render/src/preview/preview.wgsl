@@ -13,6 +13,8 @@ struct VertexOutput {
     @location(9) @interpolate(flat) interior_flag: f32,
     @location(10) @interpolate(flat) waterline: f32,
     @location(11) @interpolate(flat) weather: vec3<f32>,
+    // Of the whole object, for the parts that mix with the scene.
+    @location(12) @interpolate(flat) opacity: f32,
 }
 
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
@@ -62,6 +64,7 @@ fn transform_vertex(
         0.0,
         -3.4028234e38,
         vec3(0.0),
+        1.0,
     );
 }
 
@@ -81,12 +84,14 @@ fn vertex(
     @location(10) interior_light: vec4<f32>,
     @location(11) direct: vec3<f32>, @location(12) direction: vec3<f32>,
     @location(13) waterline: f32, @location(14) rotation: vec4<f32>,
+    @location(15) opacity: f32,
 ) -> VertexOutput {
     var output = transform_vertex(
         tilt(position, rotation), tilt(normal, rotation), position_scale, sin_cos, uv, uv,
         vec2(0.0, 0.3),
     );
     output.waterline = waterline;
+    output.opacity = opacity;
     if interior_light.w == 0.0 {
         output.interior_light = interior_light.rgb;
         output.weather = direct;
