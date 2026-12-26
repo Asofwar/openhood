@@ -4,6 +4,9 @@ use super::fit::Fit;
 use oh_dbpf::Tgi;
 use oh_formats::{lot, types};
 
+const DECKS: u32 = 0x0093_d6d6;
+const FLOOR_MASK: u32 = 0x0093_d6a5;
+
 fn word(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(*data.get(at..)?.first_chunk()?))
 }
@@ -106,13 +109,22 @@ impl Fit {
             return None;
         }
         result.try_reserve_exact(len).ok()?;
-        let fill = if matches!(group, 0x0093_d6d6 | 0x0093_deb7) {
-            255
-        } else {
-            0
+        // Beside the building the lot stays as it is without one: no deck, no
+        // floor, and a floor mask that cuts nothing out.
+        let fill = match group {
+            DECKS => 0xff,
+            FLOOR_MASK => 0x0f,
+            _ => 0,
         };
         result.resize(header + len, fill);
         let plane = tw as usize * td as usize * stride;
+        if group == FLOOR_MASK {
+            let ground = plane * usize::try_from(levels[0].checked_neg()?).ok()?;
+            result
+                .get_mut(header + ground..)?
+                .get_mut(..plane)?
+                .fill(0xff);
+        }
         if height {
             let target = target.filter(|v| word(v, 4) == Some(tw) && word(v, 8) == Some(td))?;
             let retained = target.get(header..)?;
@@ -147,7 +159,7 @@ impl Fit {
                             return None;
                         }
                         output.copy_from_slice(&h.to_le_bytes());
-                    } else if matches!(group, 0x0093_d6a5 | 0x002e_2c5c) && stride == 1 {
+                    } else if matches!(group, FLOOR_MASK | 0x002e_2c5c) && stride == 1 {
                         let shift = self.turn;
                         let low = input[0] & 15;
                         output[0] = input[0] & 0xf0 | (low >> shift | low << (4 - shift)) & 15;
