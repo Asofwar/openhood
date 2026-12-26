@@ -271,11 +271,7 @@ fn new_objects_and_saved_objects_with_wrong_flag_counts_keep_their_geometry() ->
     assert!(mounted.unsupported_calls()?.is_empty());
     assert_eq!(reader::footprints::is_enabled(1, 7), 0);
     assert_eq!(invoke(1, 7), (1, [2., 14.], [14., 24.], -3));
-    assert_eq!(
-        mounted
-            .unsupported_calls()?
-            .get("World_ObjectIsFootprintEnabled"),
-        Some(&1)
-    );
+    // Its areas have the flags of the resource, which has them all off.
+    assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
