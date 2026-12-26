@@ -272,6 +272,10 @@ namespace OpenHood.Compat
         private static readonly LiveMember NoPanel = LiveMember.Value("CAS.CASState", "None");
         private static readonly LiveMember ShowPanel = LiveMember.Method(Panels, "SetCurrentState", "CAS.CASState");
         private static readonly LiveMember AllowCamera = LiveMember.Method(Panels, "AllowCameraMovement", "Boolean");
+        private static readonly LiveMember UiModels = LiveMember.Value("UI.Responder", "Instance");
+        private static readonly LiveMember HudOf = LiveMember.Value("UI.Responder", "HudModel");
+        private static readonly LiveMember TakePortraits = LiveMember.Method("UI.HudModel", "NotifySimChanged",
+            "ObjectGuid");
         private static readonly LiveMember EditorLoads = LiveMember.Method("CAS.LoadScreen", "Loading");
         private static readonly LiveMember DialogsOn = LiveMember.Value("ModalDialog", "EnableModalDialogs");
         private static readonly LiveMember UnlockSpeed = LiveMember.Method("Gameflow", "UnlockGameSpeed");
@@ -1041,13 +1045,13 @@ namespace OpenHood.Compat
             LiveEventSteps.Require(run, known && Array.IndexOf(new[] { "edit", "new", "dresser", "mirror" }, kind) >= 0,
                 "'" + run.Argument + "' is unknown; known are edit, new, dresser, mirror, each with -<seconds> to leave again");
             LiveEventSteps.Require(run, StateName(game) == "LiveMode", "the game is in " + (StateName(game) ?? "no state"));
-            if (kind != "new")
-                LoadEditor(run, kind);
+            object edited = kind == "new" ? null : LoadEditor(run, kind);
+            bool furniture = kind == "dresser" || kind == "mirror";
             string wanted = kind == "dresser" ? "CASDresserMode" : kind == "mirror" ? "CASMirrorMode" : "CASFullMode";
             game.Call(kind == "dresser" ? ToDresser : kind == "mirror" ? ToMirror : ToFullEditor, null);
             LiveEventSteps.Require(run, game.Get(NextState).ToString() == wanted, "the game did not go to " + wanted);
 
-            bool entered = false, asked = false, unlocking = false, unlocked = false;
+            bool entered = false, asked = false, finishing = false, finished = false;
             double? opened = null;
             run.FollowFrames(() =>
             {
@@ -1058,16 +1062,23 @@ namespace OpenHood.Compat
                         return "the game goes to " + game.Get(NextState);
                     // The screen that ends the editor unlocks the speed. It
                     // does not open while the game's dialogs are off.
-                    if (!unlocked && !game.Is(DialogsOn))
+                    bool locked = !game.Is(DialogsOn);
+                    if (!finished && (locked || furniture))
                     {
-                        if (!unlocking)
+                        if (!finishing)
                             run.InTask(() =>
                             {
-                                game.Call(UnlockSpeed, null);
-                                unlocked = true;
+                                if (locked)
+                                    game.Call(UnlockSpeed, null);
+                                // The last act at a mirror or a dresser. The
+                                // cheat leaves the portraits as they are.
+                                if (furniture)
+                                    game.Call(TakePortraits, game.Get(HudOf, game.Get(UiModels)), game.Guid(edited));
+                                finished = true;
                             });
-                        unlocking = true;
-                        return "the game is in " + now + " again and its speed is locked";
+                        finishing = true;
+                        return "the game is in " + now + " again and "
+                            + (locked ? "its speed is locked" : "its portraits are taken anew");
                     }
                     return run.End("the game is in " + now + " again");
                 }
@@ -1088,7 +1099,7 @@ namespace OpenHood.Compat
         }
 
         // As the cheat on a Sim, the mirror and the dresser do it.
-        private static void LoadEditor(LiveEvent run, string kind)
+        private static object LoadEditor(LiveEvent run, string kind)
         {
             var game = run.Game;
             object sim = LiveEventSteps.Selected(run), who = game.Description(sim), outfit = game.Get(Outfit, sim);
@@ -1105,6 +1116,7 @@ namespace OpenHood.Compat
             object editor = game.Call(EditorLogic, null);
             game.Call(LoadEdited, editor, who, outfit, 0);
             game.Set(EditsCopy, editor, true);
+            return sim;
         }
 
         // What the close button does after the player's yes: nothing is saved.
