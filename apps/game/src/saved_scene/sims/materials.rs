@@ -12,7 +12,7 @@ use oh_render::{
         apply_hat, prepare_skin_tone, ComposedMaterial, Compositor, Layer, Map, MaterialSlot,
         Recipe,
     },
-    preview::{prepare_texture, GpuMaterials, PreparedTexture, PreviewRenderer},
+    preview::{prepare_texture, wgpu, GpuMaterials, PreparedTexture, PreviewRenderer},
 };
 use oh_ui::character_material::CharacterPaint;
 use oh_vfs::Vfs;
@@ -25,6 +25,7 @@ pub(super) struct Appearance {
     pub bytes: Arc<[u8]>,
 }
 
+#[derive(Clone)]
 pub(super) struct Colors {
     pub maps: Vec<Arc<ComposedMaterial>>,
     pub slots: Vec<MaterialSlot>,
@@ -39,6 +40,9 @@ impl Colors {
         renderer.bind_character_colors(gpu.0, &self.maps, &self.slots)
     }
 }
+
+/// What decides the colors of a Sim: the outfit, its data and its parts.
+pub(super) type Outfit<'a> = (Tgi, &'a [u8], &'a [Material]);
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Material {
@@ -106,6 +110,10 @@ impl Appearance {
         paint.pet_surface(game, material.part, material.category, coat)
     }
 
+    pub fn outfit(&self) -> Outfit<'_> {
+        (self.character.outfit_key, &self.bytes, &self.materials)
+    }
+
     /// The mesh parts that the hair program of the original draws.
     pub fn hair_parts(&self) -> Vec<usize> {
         let hair = |material: &Material| self.character.is_human_hair(material.part);
@@ -116,31 +124,42 @@ impl Appearance {
             .collect()
     }
 
-    pub fn upload(
-        &self,
-        vfs: &Vfs,
-        gpu: Gpu<'_>,
-        renderer: &PreviewRenderer,
-        compositor: &Compositor,
-    ) -> Result<(GpuMaterials, Vec<Option<usize>>)> {
-        self.compose(vfs, gpu, compositor)?.bind(gpu, renderer)
+    /// Composes all maps or none.
+    pub fn compose(&self, vfs: &Vfs, gpu: Gpu<'_>, compositor: &Compositor) -> Result<Colors> {
+        self.compose_each(vfs, gpu, compositor, &mut |outcome| outcome)
     }
 
-    pub fn compose(
+    /// Composes one map after another. `step` sees the outcome of each and
+    /// either ends the work or, by returning `Ok`, goes on without that map.
+    pub fn compose_each(
         &self,
         vfs: &Vfs,
         (device, queue): Gpu<'_>,
         compositor: &Compositor,
+        step: &mut dyn FnMut(Result<()>) -> Result<()>,
     ) -> Result<Colors> {
+        let mut attempt = |error| step(Err(error));
         let appearance = &self.character.outfit.appearance;
         let paint = CharacterPaint(vfs);
         let mut warnings = Vec::new();
-        let coat = paint.prepare_pelt(&self.character, &mut warnings)?;
+        let coat = match paint.prepare_pelt(&self.character, &mut warnings) {
+            Ok(coat) => coat,
+            Err(error) => {
+                attempt(error)?;
+                None
+            }
+        };
         for warning in warnings {
             eprintln!("Saved Sim outfit {}: {warning}", self.character.outfit_key);
         }
         let tone = if matches!(appearance.species, Some(0x100 | 0x10000)) {
-            self.character.skin_tone(vfs)?
+            match self.character.skin_tone(vfs) {
+                Ok(tone) => tone,
+                Err(error) => {
+                    attempt(error)?;
+                    None
+                }
+            }
         } else {
             None
         };
@@ -160,63 +179,94 @@ impl Appearance {
             };
             bound.insert(material, slot);
             slots.push(slot);
-            let region = match material.category {
-                2 => Some(SkinRegion::Scalp),
-                3 => Some(SkinRegion::Face),
-                4..=7 => Some(SkinRegion::Body),
-                _ => None,
-            };
-            let skin_map = match region.zip(tone.as_ref()) {
-                Some((region, tone)) => {
-                    if let std::collections::btree_map::Entry::Vacant(entry) = skin.entry(region) {
-                        entry.insert(self.skin(vfs, tone, region)?);
-                    }
-                    skin.get(&region)
+            let color = self.color(
+                (vfs, &paint),
+                (device, queue, compositor),
+                (material, slot),
+                (tone.as_ref(), coat.as_ref()),
+                &mut skin,
+            );
+            step(match color {
+                Ok(color) => {
+                    colors.extend(color.map(Arc::new));
+                    Ok(())
                 }
-                None => None,
-            };
-            let surface = self.surface(&paint, material, coat.as_ref())?;
-            // GEOM defaults would cover face detail and tint bare feet. A
-            // skin atlas takes overlays only from the matched CAS preset.
-            let use_direct = surface.is_none()
-                && (skin_map.is_none()
-                    || self
-                        .character
-                        .materials
-                        .get(&material.part)
-                        .and_then(|list| list.first())
-                        .is_some_and(|preset| preset.texture("Multiplier").is_some()));
-            let diffuse = material
-                .diffuse
-                .filter(|_| use_direct)
-                .map(|key| image(vfs, key))
-                .transpose()?;
-            let top = surface.as_ref().or(diffuse.as_ref());
-            let Some(base) = skin_map.or(top) else {
-                continue;
-            };
-            let overlay = material
-                .overlay
-                .filter(|key| use_direct && Some(*key) != material.diffuse)
-                .map(|key| image(vfs, key))
-                .transpose()?;
-            let hair = self
-                .character
-                .scalp_hair(vfs)
-                .filter(|_| region == Some(SkinRegion::Scalp))
-                .map(|hair| paint.prepare_hair(&hair))
-                .collect::<Result<Vec<_>>>()?;
-            let layers: Vec<_> = [top.filter(|_| skin_map.is_some()), overlay.as_ref()]
-                .into_iter()
-                .flatten()
-                .chain(&hair)
-                .map(|map| Layer {
-                    image: Some(map),
-                    mask: None,
-                    opacity: 1.,
-                })
-                .collect();
-            let color = compositor.compose(
+                Err(error) => Err(error),
+            })?;
+        }
+        Ok(Colors {
+            maps: colors,
+            slots,
+        })
+    }
+
+    /// The map of one material, or none if nothing covers its part.
+    fn color(
+        &self,
+        (vfs, paint): (&Vfs, &CharacterPaint<'_>),
+        (device, queue, compositor): (&wgpu::Device, &wgpu::Queue, &Compositor),
+        (material, slot): (Material, MaterialSlot),
+        (tone, coat): (Option<&Tone>, Option<&PreparedTexture>),
+        skin: &mut BTreeMap<SkinRegion, PreparedTexture>,
+    ) -> Result<Option<ComposedMaterial>> {
+        let region = match material.category {
+            2 => Some(SkinRegion::Scalp),
+            3 => Some(SkinRegion::Face),
+            4..=7 => Some(SkinRegion::Body),
+            _ => None,
+        };
+        let skin_map = match region.zip(tone) {
+            Some((region, tone)) => {
+                if let std::collections::btree_map::Entry::Vacant(entry) = skin.entry(region) {
+                    entry.insert(self.skin(vfs, tone, region)?);
+                }
+                skin.get(&region)
+            }
+            None => None,
+        };
+        let surface = self.surface(paint, material, coat)?;
+        // GEOM defaults would cover face detail and tint bare feet. A
+        // skin atlas takes overlays only from the matched CAS preset.
+        let use_direct = surface.is_none()
+            && (skin_map.is_none()
+                || self
+                    .character
+                    .materials
+                    .get(&material.part)
+                    .and_then(|list| list.first())
+                    .is_some_and(|preset| preset.texture("Multiplier").is_some()));
+        let diffuse = material
+            .diffuse
+            .filter(|_| use_direct)
+            .map(|key| image(vfs, key))
+            .transpose()?;
+        let top = surface.as_ref().or(diffuse.as_ref());
+        let Some(base) = skin_map.or(top) else {
+            return Ok(None);
+        };
+        let overlay = material
+            .overlay
+            .filter(|key| use_direct && Some(*key) != material.diffuse)
+            .map(|key| image(vfs, key))
+            .transpose()?;
+        let hair = self
+            .character
+            .scalp_hair(vfs)
+            .filter(|_| region == Some(SkinRegion::Scalp))
+            .map(|hair| paint.prepare_hair(&hair))
+            .collect::<Result<Vec<_>>>()?;
+        let layers: Vec<_> = [top.filter(|_| skin_map.is_some()), overlay.as_ref()]
+            .into_iter()
+            .flatten()
+            .chain(&hair)
+            .map(|map| Layer {
+                image: Some(map),
+                mask: None,
+                opacity: 1.,
+            })
+            .collect();
+        compositor
+            .compose(
                 device,
                 queue,
                 &Recipe {
@@ -224,12 +274,7 @@ impl Appearance {
                     base,
                     layers: &layers,
                 },
-            )?;
-            colors.push(Arc::new(color));
-        }
-        Ok(Colors {
-            maps: colors,
-            slots,
-        })
+            )
+            .map(Some)
     }
 }

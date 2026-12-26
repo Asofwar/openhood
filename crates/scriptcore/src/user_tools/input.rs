@@ -7,6 +7,7 @@ mod pointer;
 use super::{events, running, tool_edit, MANAGER};
 use crate::catalog_products::lists;
 use crate::saved_native_reader::lot_state::hand;
+use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use std::{
     sync::Arc,
@@ -311,6 +312,8 @@ pub(crate) fn set(id: i32, keys: [Tgi; 3], xml: Option<Vec<u16>>, flags: u32) ->
 pub(super) fn product(operation: u32, key: Tgi, preset: u32) {
     let id = if operation == 51 {
         let Some(id) = lists::collection_tool(key) else {
+            let reason = anyhow::anyhow!("no tool places the product {key:?}");
+            super::trace_idle(operation, &reason);
             return;
         };
         id
@@ -321,27 +324,36 @@ pub(super) fn product(operation: u32, key: Tgi, preset: u32) {
 }
 
 fn select(choice: Choice) -> bool {
-    if !running() {
-        return false;
-    }
+    let id = choice.id;
+    take(choice).unwrap_or_else(|reason| {
+        super::trace_idle(id, &reason);
+        false
+    })
+}
+
+/// Returns whether the tool is still the current one after the callbacks. The
+/// error names why it could not be taken.
+fn take(choice: Choice) -> Result<bool> {
+    ensure!(running(), "no tool manager");
     if with_current(|tool| tool.choice.reusable(&choice)) == Some(true) {
-        return true;
+        return Ok(true);
     }
     super::close(false);
-    if !choice.valid() || (!matches!(choice.id, 28 | 29) && tool_edit::lot().is_none()) {
-        return false;
-    }
+    ensure!(choice.valid(), "no such tool");
+    ensure!(
+        matches!(choice.id, 28 | 29) || tool_edit::lot().is_some(),
+        "no lot is edited"
+    );
     let choice = Arc::new(choice);
     {
         let Ok(mut holder) = MANAGER.lock() else {
-            return false;
+            return Ok(false);
         };
-        let Some(manager) = holder.as_mut() else {
-            return false;
-        };
-        if manager.active.is_some() || manager.close_current.is_some() {
-            return false;
-        }
+        let manager = holder.as_mut().context("no tool manager")?;
+        ensure!(
+            manager.active.is_none() && manager.close_current.is_none(),
+            "another tool did not close"
+        );
         let mut tool = Tool::new(choice.clone());
         if choice.id == 2 {
             tool.turn = manager.settings.floor_turn;
@@ -349,45 +361,46 @@ fn select(choice: Choice) -> bool {
         manager.active = Some(tool);
     }
     if let Some(key) = choice.object_key() {
-        if !create(&choice, key) {
+        let created = create(&choice, key);
+        if !matches!(created, Ok(true)) {
             if same(&choice, |_| ()).is_some() {
                 super::close(false);
             }
-            return false;
+            return created;
         }
     }
     if matches!(choice.id, 7 | 21) {
         tool_edit::roof_selection(choice.id, choice.keys[0]);
     }
-    same(&choice, |_| ()).is_some()
+    Ok(same(&choice, |_| ()).is_some())
 }
 
-fn create(choice: &Arc<Choice>, key: Tgi) -> bool {
+/// Returns whether the tool is still the current one.
+fn create(choice: &Arc<Choice>, key: Tgi) -> Result<bool> {
     let id = crate::object_factory::create_pinned(key, &[]);
-    if id == 0 {
-        return false;
-    }
+    ensure!(id != 0, "the object {key:?} cannot be created");
     if same(choice, |tool| tool.created = Some(id)).is_none() {
         crate::object_factory::destroy(id);
-        return false;
+        return Ok(false);
     }
     if let Some(xml) = choice.xml.as_ref().filter(|xml| !xml.is_empty()) {
         crate::design::set_object_preset(id, Some(xml.clone()));
         crate::design::reset_object_texture(id);
     }
     if same(choice, |_| ()).is_none() {
-        return false;
+        return Ok(false);
     }
     if choice.id == 4 {
-        if !hand::hand_attach(id, false) {
-            return false;
-        }
+        ensure!(
+            hand::hand_attach(id, false),
+            "the hand does not take the object {key:?}"
+        );
         if choice.flags & 2 != 0 {
             hand::show(false);
         }
         events::pickup(id, events::Pickup::Created, key);
     }
-    true
+    Ok(true)
 }
 
 pub(crate) fn mode(mode: u32) {
@@ -465,6 +478,28 @@ fn activate_default(id: u32) {
     select(Choice::from_product(id, key, 0));
 }
 
+/// The installed key map that the current tool puts over those of the scripts.
+/// Tools that hold an object have it only meanwhile.
+pub(crate) fn key_map() -> Option<&'static str> {
+    let choice = with_current(|tool| tool.choice.clone())?;
+    match choice.id {
+        2 => Some("userToolFloorPattern"),
+        16 => Some("userToolModularStairs"),
+        29 | 31 => Some("userToolActiveHandtool"),
+        _ => pointer::held(&choice).map(|_| "userToolActiveHandtool"),
+    }
+}
+
+/// A key of the tool's own map.
+pub(crate) fn key(pressed: bool, code: u32) {
+    trigger(if pressed { DOWN } else { UP }, code);
+}
+
+#[cfg(test)]
+pub(crate) fn turned() -> Option<i32> {
+    with_current(|tool| tool.turn)
+}
+
 pub(crate) fn trigger(action: u32, code: u32) {
     if !running() {
         return;
@@ -531,6 +566,10 @@ pub(crate) fn trigger(action: u32, code: u32) {
             pointer::delete_held(&choice);
         }
         0x0255_2003 | 0x0255_2004 => pointer::turn(&choice, if code & 1 == 0 { 1 } else { -1 }),
+        0x0255_2005..=0x0255_2007 => super::trace_idle(
+            choice.id,
+            &anyhow::anyhow!("the key command {code:08X} is not supported"),
+        ),
         _ => {}
     }
 }

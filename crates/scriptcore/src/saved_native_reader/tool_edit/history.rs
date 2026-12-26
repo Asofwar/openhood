@@ -181,6 +181,7 @@ impl Member {
             return;
         };
         reader.unmanaged.remove(&id);
+        reader.list_again(id);
         reader.locations.moved(id);
         rooms::changes::follow(reader, id);
         reader.tool_history.removed.remove(&id);

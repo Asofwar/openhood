@@ -202,9 +202,9 @@ pub(crate) fn locate_in(
     }
     let xz = [point.x, point.z];
     let lot = Lot::read(package, id).ok()?;
-    // Flights and railings belong to the storey under the point.
+    // What stands on a storey belongs to it up to its top.
     let level = match kind {
-        STAIRS | RAILING => view.floor_level(point),
+        WALL | FENCE | STAIRS | RAILING => view.floor_level(point),
         _ => view.nearest_level(point, false),
     }
     .ok()?;

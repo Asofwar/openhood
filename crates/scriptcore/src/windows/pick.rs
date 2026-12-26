@@ -69,6 +69,21 @@ pub(super) fn tool_hit_in(
     ))
 }
 
+/// Takes away what [`point_at`] made, for the tests of the headless window.
+#[cfg(test)]
+pub(crate) fn leave_scene() {
+    let scene = {
+        let mut registry = lock(&WINDOWS);
+        registry.cursor.pointer = None;
+        let mut windows = registry.windows.iter();
+        windows.find_map(|(&handle, w)| w.scene_pick.is_some().then_some(handle))
+    };
+    if let Some(handle) = scene {
+        super::management::remove_child(super::MAIN_WINDOW, handle);
+        super::destroy_window(handle);
+    }
+}
+
 /// Puts the pointer over the scene as if a frame had been drawn there.
 #[cfg(test)]
 pub(crate) fn point_at(kind: u32, object: u64, world: [f32; 3]) -> [f32; 2] {

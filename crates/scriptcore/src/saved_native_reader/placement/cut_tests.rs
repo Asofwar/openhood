@@ -144,6 +144,17 @@ fn a_placed_door_cuts_its_wall_until_an_undo() {
     });
 }
 
+/// The game asks for the rooms of a new door when it goes back to live mode.
+#[test]
+fn a_door_placed_by_hand_answers_its_rooms() {
+    with_door(|door| {
+        let rooms = |door| crate::saved_native_reader::door_sides(door, 1).unwrap();
+        assert_eq!(rooms(door), Some(vec![0, 0]));
+        carry(door, [2.5, 1.5], [4.5, 2.5]);
+        assert_eq!(rooms(door), Some(vec![0, 0]));
+    });
+}
+
 #[test]
 fn a_moved_door_takes_its_cut_along() {
     with_door(|door| {

@@ -2116,9 +2116,17 @@ fn furnish_tile(object: u64, tile: [f32; 2], half: f32) {
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
     let handle = reader.world.handle_for_guid(object).unwrap();
-    let centre = tile.map(|v| v + 0.5);
-    assert!(reader.world.set_dynamic_location(handle, centre, 0));
-    assert!(reader.world.set_dynamic_location_flags(handle, 0x80));
+    let group = reader.world.get(handle).unwrap().group;
+    let [x, z] = tile.map(|v| v + 0.5);
+    // The component keeps the angle and waits for no new one.
+    let location = oh_world::native_objects::NativeLocation {
+        flags: 0x80,
+        x,
+        z,
+        level: 0,
+    };
+    let placed = reader.world.set_placement(object, group, location);
+    assert!(placed.is_some());
     reader.locations.insert(
         object,
         crate::saved_native_reader::SavedPlacedLocation {

@@ -46,8 +46,38 @@ fn on_places(run: impl FnOnce(&mut std::vec::IntoIter<Place>)) {
 
 /// Paints the wall from `[1, 3]` to `[2, 3]`, over the ground.
 fn paint(place: Place, key: Tgi) -> bool {
+    paint_at(place, key, 0.5).is_ok()
+}
+
+fn paint_at(place: Place, key: Tgi, height: f32) -> anyhow::Result<()> {
     let [x, y, z] = stand_on(place, [1.5, 3.05], 0).unwrap();
-    swap::paint(3, [x, y + 0.5, z], [key, NO_KEY, NO_KEY], None, false)
+    let keys = [key, NO_KEY, NO_KEY];
+    swap::paint(3, [x, y + height, z], keys, None, false)
+}
+
+/// Above its middle a wall is nearer to the next storey, but not on it.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_whole_height_of_a_wall_takes_a_covering() {
+    on_places(|places| {
+        let [first, other] = coverings(2);
+        let wall = lists::tool_default(0).unwrap();
+        let wall = Use::new(0, wall, [1., 3.], [6., 3.]);
+        scripts::family(Some(RICH));
+        let place = places.find(|&place| {
+            editing(place.lot, true);
+            wall.run(place)
+        });
+        let place = place.unwrap();
+        for (key, height) in [(first, 0.1), (other, 1.4), (first, 1.6), (other, 2.8)] {
+            let painted = paint_at(place, key, height);
+            assert!(painted.is_ok(), "{height}: {painted:?}");
+        }
+        for _ in 0..4 {
+            tool_edit::change_history(false);
+        }
+        editing(place.lot, false);
+    });
 }
 
 #[test]

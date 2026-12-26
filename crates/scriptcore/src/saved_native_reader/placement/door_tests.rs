@@ -142,6 +142,31 @@ fn a_door_has_its_passage_where_it_stands() {
     });
 }
 
+/// TS3W takes an object out of the tile lists of its lot and puts it at
+/// their end whenever its place is set, and a wall asks the first window.
+#[test]
+fn a_door_goes_to_the_end_of_its_tile_lists_whenever_its_place_is_set() {
+    with_doors(&SINGLE, || {
+        let [first, second] = [created(DOOR_MODEL), created(DOOR_MODEL)];
+        let order = || {
+            let readers = READERS.lock().unwrap();
+            let listed = &readers.active.as_ref().unwrap().listed;
+            listed[&first].cmp(&listed[&second])
+        };
+        set_object_position(first, HERE);
+        set_object_position(second, THERE);
+        assert!(order().is_lt());
+        // The same place again counts, and so does a turn.
+        set_object_position(first, HERE);
+        assert!(order().is_gt());
+        set_object_rotation(second, 0.);
+        assert!(order().is_lt());
+        let suspended = tool_edit::suspend(first);
+        tool_edit::restore_suspended(suspended);
+        assert!(order().is_gt());
+    });
+}
+
 #[test]
 fn a_double_door_has_two_passages_and_another_object_has_none() {
     let slots = [

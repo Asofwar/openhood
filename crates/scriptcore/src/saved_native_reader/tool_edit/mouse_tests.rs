@@ -23,10 +23,12 @@ static FUNDS: AtomicI64 = AtomicI64::new(0);
 extern "system" fn ignore(_: usize) {}
 extern "system" fn ignore_notice(_: u32, _: u32, _: u32) {}
 
-/// A family with money whose objects accept every place.
-extern "system" fn family(event: u32, _: u64, value: u64, _: *const u8) -> i32 {
+/// A family with money whose objects accept every place on the edited lot, as
+/// the scripts of the game do.
+extern "system" fn family(event: u32, target: u64, value: u64, _: *const u8) -> i32 {
     match event {
-        26 | 51 => 1,
+        26 => i32::from(Some(super::super::object_lot_id(target)) == lot()),
+        51 => 1,
         49 => FUNDS.load(Ordering::Relaxed) as i32,
         50 => {
             FUNDS.fetch_add(value as i64, Ordering::Relaxed);

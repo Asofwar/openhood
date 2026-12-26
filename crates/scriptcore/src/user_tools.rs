@@ -282,6 +282,68 @@ pub(crate) fn generic(operation: u32) {
     }
 }
 
+/// The names that the scripts give the tools.
+fn tool_name(tool: u32) -> &'static str {
+    match tool {
+        0 => "Wall",
+        1 => "Wallpaper",
+        2 => "FloorPattern",
+        3 => "DeckFoundation",
+        4 => "Object",
+        6 => "Roof",
+        7 => "RoofPattern",
+        8 => "Fence",
+        9 => "Household",
+        11 => "ObjDesignMode",
+        12 => "Sledgehammer",
+        13 => "LevelRect",
+        14 => "FlattenLot",
+        15 => "SculptBrush",
+        16 => "ModularStairs",
+        17 => "ModularRailings",
+        18 => "PaintBrush",
+        19 => "Fireplace",
+        20 => "Column",
+        21 => "AutoRoof",
+        22 => "EyeDropper",
+        23 => "WaterBrush",
+        24 => "BuildBuyDebugTool",
+        25 => "WallDrag",
+        26 => "Basement",
+        27 => "RoofPitch",
+        28 => "WorldObject",
+        29 => "WorldLotOps",
+        30 => "HalfWall",
+        31 => "CurvedPool",
+        50 => "Sell",
+        51 => "Collections",
+        _ => "Unknown",
+    }
+}
+
+fn idle_line(tool: u32, reason: &anyhow::Error) -> String {
+    format!(
+        "BUILD_FAIL tool={tool} name={} reason={reason:#}",
+        tool_name(tool)
+    )
+}
+
+/// Names a tool that did nothing on a press, or that could not be taken. The
+/// scripts hear nothing of it.
+fn trace_idle(tool: u32, reason: &anyhow::Error) {
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        eprintln!("{}", idle_line(tool, reason));
+    }
+    #[cfg(test)]
+    IDLE.with_borrow_mut(|lines| lines.push(idle_line(tool, reason)));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lines of [`trace_idle`] on this thread.
+    pub(crate) static IDLE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn refusal_line(operation: u32) -> String {
     format!("USER_TOOL_REFUSED entry={GENERIC} operation={operation}")
 }
