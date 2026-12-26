@@ -108,6 +108,31 @@ impl Index {
         Some(out)
     }
 
+    /// The index of a new game: all pictures of its installed world hold.
+    pub(crate) fn of_world(pictures: impl IntoIterator<Item = Tgi>) -> Self {
+        Self {
+            valid: pictures.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The record for a world without one.
+    pub(crate) fn new_validation(&self) -> Vec<u8> {
+        let keys: BTreeSet<_> = self
+            .valid
+            .iter()
+            .filter(|key| !self.is_stale(key))
+            .collect();
+        let mut out = 0x100_u32.to_le_bytes().to_vec();
+        out.extend((keys.len() as u32).to_le_bytes());
+        for key in keys {
+            out.extend(key.type_id.to_le_bytes());
+            out.extend(key.group.to_le_bytes());
+            out.extend(key.instance.to_le_bytes());
+        }
+        out
+    }
+
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         let [version, count] = [
             u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?),

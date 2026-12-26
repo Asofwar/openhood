@@ -24,6 +24,8 @@ pub(crate) struct NewWorldObjects {
     pub(crate) lot_added: Vec<u64>,
     /// The global layer, the only container with a managed group.
     pub(crate) global_group: u64,
+    /// The other layers, in load order.
+    pub(crate) layers: Vec<u64>,
     /// Origin and heading of each container.
     pub(crate) frames: HashMap<u64, ([f32; 3], f32)>,
     /// The driver numbers count in the joined list of [`Self::natives`].
@@ -77,6 +79,20 @@ impl NewWorldObjects {
             .iter()
             .map(|natives| Ok((natives.first, save_native::parse_table(&natives.table)?)))
     }
+
+    /// The joined list as the one table of a save.
+    pub(crate) fn joined_natives(&self) -> Result<Vec<u8>> {
+        let mut slots = Vec::new();
+        for natives in self.natives() {
+            let (first, table) = natives?;
+            ensure!(
+                table.resource_keys().next().is_none(),
+                "the native table at slot {first} has keys and cannot be joined"
+            );
+            slots.extend((0..table.len()).map(|slot| table.get(slot)));
+        }
+        Ok(save_native::write::table(&[], &[], &slots)?)
+    }
 }
 
 pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWorldObjects> {
@@ -97,6 +113,7 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
     let mut world = NewWorldObjects {
         lot_added: order.lot_added,
         global_group: 0,
+        layers: Vec::new(),
         frames: HashMap::new(),
         objects: Vec::new(),
         scripts: Vec::new(),
@@ -129,6 +146,8 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
                 global.replace((group_id, data)).is_none(),
                 "several containers have a managed group"
             );
+        } else if !world.lot_added.contains(&group_id) {
+            world.layers.push(group_id);
         }
 
         let start = world.objects.len();
@@ -474,6 +493,82 @@ mod tests {
         assert_eq!(rows(&placed), [(OBJECT, "Fixture.New".into(), 1)]);
         placed.scripts[0].class = None;
         assert_eq!(rows(&placed), []);
+        Ok(())
+    }
+
+    /// The writer of all saves gets a package in the form of a save.
+    #[test]
+    fn an_installed_world_takes_the_form_of_a_save() -> Result<()> {
+        use super::super::first_save::as_save;
+        use oh_formats::save_native::NATIVE_PAYLOAD_KEY;
+        let world = world(
+            container(OBJECT, "Fixture.New", NO_RECORD, NO_RECORD, 1)?,
+            container(OBJECT + 1, CLASS, 5, 0, 2)?,
+        )?;
+        let of_lot = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: LOT,
+        };
+        let (picture, look, ground) = (0xd84e_7fc6, 0x00b2_d882, 0x7777);
+        let mut writer = PackageWriter::new();
+        for (index, entry) in world.entries().iter().enumerate() {
+            writer.copy_entry(&world, index)?;
+            assert_ne!(entry.tgi.type_id, ground);
+        }
+        for kind in [picture, look, ground] {
+            writer.add(of_lot(kind), b"installed", false)?;
+        }
+        let elsewhere = Tgi {
+            instance: 1234,
+            ..of_lot(ground)
+        };
+        writer.add(elsewhere, b"terrain", false)?;
+        let world = Package::from_bytes(writer.finish()?)?;
+        let edited = world.entries().iter().position(|e| e.tgi == of_lot(look));
+        let edited = edited.context("the look of the lot")?;
+        let world = world.with_replacements([(edited, b"rewritten".to_vec())])?;
+
+        let bytes = graph();
+        let placed = read(&world, &save_objects::parse(&bytes)?)?;
+        assert_eq!(placed.layers, [0; 0], "the only layer is the global one");
+        let natives = placed.joined_natives()?;
+        assert_eq!(save_native::parse(&natives)?.len(), 3);
+        let save = as_save(&world, b"header", &natives)?;
+        let get = |key: Tgi| {
+            let entry = save.entries().iter().find(|entry| entry.tgi == key);
+            entry.map(|entry| save.read(entry).map(|bytes| bytes.into_owned()))
+        };
+        assert_eq!(get(NATIVE_PAYLOAD_KEY).context("natives")??, natives);
+        assert_eq!(get(of_lot(ground)).context("ground")??, b"installed");
+        assert!(get(of_lot(picture)).is_none(), "a picture stays installed");
+        assert_eq!(get(of_lot(look)).context("an edit")??, b"rewritten");
+        assert!(get(elsewhere).is_none(), "the terrain stays installed");
+        for id in [LOT, GROUP] {
+            let container = get(Tgi {
+                instance: id,
+                ..of_lot(OBJN)
+            })
+            .context("container")??;
+            let container = lot::parse_placements(&container)?;
+            assert_eq!(container.record_count, 1);
+            super::super::require_world_natives(&container)?;
+        }
+        let removed = Tgi {
+            instance: REMOVED_LOT,
+            ..of_lot(OBJN)
+        };
+        assert!(get(removed).is_none(), "a removed lot stays behind");
+
+        let foreign = NativePayload {
+            type_id: 0x1234,
+            bytes: &[0; 4],
+        };
+        let natives = write::table(&[], &[], &[Some(foreign)])?;
+        let error = as_save(&world, b"header", &natives)
+            .err()
+            .context("a refusal")?;
+        assert!(error.to_string().contains("type 00001234"), "{error}");
         Ok(())
     }
 

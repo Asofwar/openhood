@@ -23,6 +23,8 @@ pub(crate) struct NewScript {
 
 pub(crate) struct PlacedWorld {
     pub(crate) reader: SavedNativeReader,
+    /// Containers besides the lots and the global layer.
+    pub(crate) layers: Vec<u64>,
     /// Objects whose script the game creates, in load order.
     pub(crate) to_create: Vec<NewScript>,
     /// Objects with a Script component but no class and no record.
@@ -33,6 +35,8 @@ pub(crate) struct PlacedWorld {
     pub(crate) located: usize,
     /// What the running scene and the lots ask for later.
     pub(crate) objects: Vec<SavedWorldObject>,
+    /// The native objects of all containers in one table, for a save.
+    pub(crate) natives: Result<Vec<u8>>,
 }
 
 /// The files of a world that [`stage`] does not read.
@@ -41,6 +45,20 @@ pub(crate) struct WorldFacts {
     pub(crate) identity: crate::world_name::WorldIdentity,
     pub(crate) title: Option<Arc<[u16]>>,
     pub(crate) sky_times: crate::sky_time::SkyTimes,
+}
+
+/// What the first save of a new game needs besides the running world.
+pub(super) struct FirstSave {
+    /// The name of the world in a save: that of the installed file and its number.
+    pub(super) file: String,
+    /// The native table that the numbers of the running objects count in.
+    pub(super) natives: Result<Vec<u8>>,
+}
+
+/// The original adds the number of the world to the name of its file.
+fn saved_file_name(path: &Path, identity: crate::world_name::WorldIdentity) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    format!("{stem}_0x{:08x}.nhd", identity.name)
 }
 
 /// Runs the first start of the placed world. Its resources stay mounted while
@@ -54,10 +72,16 @@ pub(crate) fn start(
 ) -> Result<()> {
     let PlacedWorld {
         reader,
+        layers,
         to_create,
         objects,
+        natives,
         ..
     } = placed;
+    let first_save = FirstSave {
+        file: saved_file_name(path, facts.identity),
+        natives,
+    };
     let handle = reader.handle();
     start_sky(
         &package,
@@ -71,6 +95,7 @@ pub(crate) fn start(
     let identity = Some(facts.identity);
     let mount =
         save_resource_scope::mount_saved_world(package.clone(), identity, Some(facts.sky_times))?;
+    mount.start_from_world(&package);
     save_resource_scope::set_file_name(Some(facts.file_name));
     save_resource_scope::set_world_name_key(facts.title);
     crate::saved_native_reader::camera::flight::load(handle, &package, None);
@@ -82,7 +107,7 @@ pub(crate) fn start(
         );
     }
     // No world lock is held across managed reentry.
-    let status = save_stream_bridge::read_new_game(&stream, &reader, &to_create)?;
+    let status = save_stream_bridge::read_new_game(&stream, &reader, &layers, &to_create)?;
     let managed = (status == save_stream_bridge::WORLD_PREPARED).then(|| ManagedSaveLease(handle));
     let mut verification = verify_managed_load(&reader, status);
     if status == save_stream_bridge::WORLD_PREPARED && save_stream_bridge::oh_live_continue() == 1 {
@@ -101,6 +126,7 @@ pub(crate) fn start(
         managed,
         reader,
         objn_substitutions: None,
+        first_save: Some(first_save),
         _resources: mount,
     });
     if let Err(error) = verification {
@@ -181,6 +207,10 @@ pub(crate) fn stage(
         .collect();
 
     let to_create = scripts_to_create(&placed);
+    // A save names the class that the game creates, not the one of the file.
+    for script in &placed.scripts {
+        placed.objects[script.object].script_class = script.class.as_deref().map(Into::into);
+    }
     let mut states = native_states(&placed.objects, &placed.frames, &described.frames)?;
     // The object has its script from the start, though the game makes it later.
     let created: std::collections::HashSet<_> = to_create.iter().map(|new| new.guid).collect();
@@ -254,11 +284,14 @@ pub(crate) fn stage(
         Some(&substitutions),
     ))?;
 
+    let natives = placed.joined_natives();
     let unlisted = placed.unlisted.len();
     let without_class = placed.scripts.iter().filter(|s| s.class.is_none()).count();
     Ok(PlacedWorld {
         reader,
+        layers: placed.layers,
         objects: placed.objects,
+        natives,
         to_create,
         without_class,
         unlisted,
@@ -293,6 +326,18 @@ mod tests {
     use super::*;
     use crate::saved_native_reader::component_queries;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_saved_world_has_the_number_of_the_town_in_its_name() {
+        let identity = |name| crate::world_name::WorldIdentity {
+            name,
+            world_type: 0,
+        };
+        let name = |path: &str, number| saved_file_name(Path::new(path), identity(number));
+        let town = name("Worlds/Sunset Valley.world", 0x0859_db3c);
+        assert_eq!(town, "Sunset Valley_0x0859db3c.nhd");
+        assert_eq!(name("My.Town.world", 0), "My.Town_0x00000000.nhd");
+    }
 
     fn worlds(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
         for entry in std::fs::read_dir(directory)? {

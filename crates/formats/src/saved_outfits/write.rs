@@ -1,6 +1,6 @@
 //! Inverse of standalone(). Other world services share the key table,
 //! so key IDs already present in the source cannot be reordered.
-use super::{parse_key_ids, Error, Reader, BLOCK_MAGIC, NEWEST_CHUNK, WIDE_OUTFIT};
+use super::{parse_key_ids, whole_outfits, Error, Reader, BLOCK_MAGIC, NEWEST_CHUNK, WIDE_OUTFIT};
 use oh_dbpf::Tgi;
 use std::collections::BTreeMap;
 
@@ -133,6 +133,20 @@ impl OutfitWriter {
             count = count.checked_add(1).ok_or(Error::Invalid("outfit count"))?;
         }
         result[4..8].copy_from_slice(&count.to_le_bytes());
+        Ok(result)
+    }
+
+    /// Replaces the outfits that end a [`super::WHOLE_STREAM`]. The caches
+    /// before them stay as they are.
+    pub fn whole_stream<'a>(
+        &mut self,
+        original: &[u8],
+        outfits: impl IntoIterator<Item = (Tgi, &'a [u8])>,
+    ) -> Result<Vec<u8>, Error> {
+        let end = whole_outfits(original)?.0.len();
+        let mut result = original[..original.len() - end].to_vec();
+        // A chunk differs only by the version before its count.
+        result.extend(&self.chunk(outfits)?[4..]);
         Ok(result)
     }
 

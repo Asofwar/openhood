@@ -736,3 +736,11 @@ namespace Sims3.Gameplay.Utilities
         public static long ConvertToTicks(float interval, TimeUnit unit) { return (long)(interval * 2250); }
     }
 }
+
+namespace Sims3.SimIFace
+{
+    public static class LoadSaveManager
+    {
+        public static System.IDisposable GetCurrentSaveGameInfo() { return null; }
+    }
+}

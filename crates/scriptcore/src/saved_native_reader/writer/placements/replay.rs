@@ -9,6 +9,7 @@ use crate::{
     save_resource_scope::{active_package, changes},
     save_slot::{IndexedSaveSlot, SAVE_OBJECTS_KEY},
     save_stream::memory,
+    saved_world_objects::resource_substitutions::player_signatures,
 };
 use oh_formats::{save_metadata::WORLD_FILE_KEY, save_native::NATIVE_PAYLOAD_KEY, save_objects};
 
@@ -83,7 +84,8 @@ pub(crate) fn save(path: &Path) -> Result<Vec<u8>> {
     let reader = READERS.lock().unwrap().active.as_ref().unwrap().handle;
     let session = Session::begin(reader, Some(&resource(package, NATIVE_PAYLOAD_KEY)?))?;
     let mut resources = BTreeMap::new();
-    let objects = graph(package, reader, &session, &mut resources)?;
+    let installed = player_signatures()?;
+    let objects = graph(package, installed, reader, &session, &mut resources, false)?;
     resources.insert(NATIVE_PAYLOAD_KEY, session.finish()?);
     resources.insert(SAVE_OBJECTS_KEY, objects);
     resources.insert(

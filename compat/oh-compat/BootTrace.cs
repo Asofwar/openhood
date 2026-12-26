@@ -940,13 +940,22 @@ namespace OpenHood.Compat
                 {
                     complete = end(stream);
                 }
-                return complete && ReferenceEquals(scope, Volatile.Read(ref postLoadProxyScope)) ? 1 : 0;
+                if (!complete || !ReferenceEquals(scope, Volatile.Read(ref postLoadProxyScope)))
+                    return 0;
+                // A save names the household it goes on with. The host decides whether it needs one.
+                return HasActiveHousehold() ? 1 : 2;
             }
             catch (Exception error)
             {
                 Stage("Managed save failed (" + error.GetType().Name + ")");
                 return 0;
             }
+        }
+
+        private static bool HasActiveHousehold()
+        {
+            return Assembly.Load("Sims3GameplaySystems").GetType("Sims3.Gameplay.CAS.Household", true)
+                .GetProperty("ActiveHousehold", BindingFlags.Static | BindingFlags.Public).GetValue(null, null) != null;
         }
 
         private static T SaveDelegate<T>(Type type, string method, Type argument) where T : class
