@@ -505,6 +505,8 @@ fn create_from_objk(
         (None, None) if has_script => return Ok(None),
         _ => {}
     }
+    // An import restores component properties from its own stream. Lighting has
+    // none there: it starts as the catalog makes it.
     let (mut model, receivers, mut components) = catalog_parts(
         object_key,
         overrides.realtime,
@@ -512,11 +514,6 @@ fn create_from_objk(
         overrides.rig,
     )
     .map_err(at("components"))?;
-    if reserved.is_some() {
-        // An import restores component properties from its own stream,
-        // and the Lighting properties there are not read.
-        model.lighting = None;
-    }
     // Transform implies Slot, and so does the property itself.
     if let Some(table) = overrides.slots {
         model.slots = Some(table);
@@ -700,6 +697,12 @@ pub(super) fn catalog_parts(
         effect: objd::objk_has_component(object_key, 0x80D9_1E9E)?,
         tree: objd::objk_has_component(object_key, 0xC602_CD31)?,
         allow_hiding: objd::parse_objk_allows_hiding(object_key)?.unwrap_or(true),
+        // An entry that ends before this byte leaves the ordinary kind.
+        model_flags: match objd::parse_objk_visibility(object_key).unwrap_or(0) {
+            1 if has_model => 1 << 31,
+            2 if has_model => 1 << 30,
+            _ => 0,
+        },
     };
     // The visual state descriptor tests Effect, Model and Script.
     let has_visual = has_model
@@ -1097,6 +1100,28 @@ pub(crate) mod tests {
             destroy(guid);
             assert_eq!(reader::object_is_valid(guid), 0);
         }
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// The Physics component of the catalog entry starts visible for sight.
+    #[test]
+    fn a_created_object_keeps_whether_sight_lines_see_it() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let solid = objk(&[TRANSFORM_COMPONENT, 0x1A8F_EB14], &[]);
+        let solid = create_entry(&solid, &[])?.context("no object")?;
+        assert_eq!(reader::visible_for_los(solid, None), 1);
+        assert_eq!(reader::visible_for_los(solid, Some(false)), 1);
+        assert_eq!(reader::visible_for_los(solid, None), 0);
+
+        let bodiless = objk(&[TRANSFORM_COMPONENT], &[]);
+        let bodiless = create_entry(&bodiless, &[])?.context("no object")?;
+        assert_eq!(reader::visible_for_los(bodiless, None), 0);
+        assert_eq!(reader::visible_for_los(bodiless, Some(false)), 1);
+        assert_eq!(reader::visible_for_los(bodiless, Some(true)), 0);
         assert!(world.unsupported_calls()?.is_empty());
         Ok(())
     }
@@ -1927,6 +1952,23 @@ pub(crate) mod tests {
         data.extend([0, 0]);
         data[4..8].copy_from_slice(&6_u32.to_le_bytes());
         assert_eq!(catalog_parts(&data, false, false, None)?.0.steering, None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_catalog_marks_models_for_builders_and_for_the_distant_view() -> Result<()> {
+        for (tail, flags) in [(0_u8, 0), (1, 1 << 31), (2, 1 << 30)] {
+            let mut data = 7_u32.to_le_bytes().to_vec();
+            data.extend(8_u32.to_le_bytes());
+            data.resize(12, 0);
+            data.push(1);
+            data.extend(0x2954_E734_u32.to_le_bytes());
+            data.extend([0, tail]);
+            let size = data.len() as u32 - 8;
+            data[4..8].copy_from_slice(&size.to_le_bytes());
+            let (_, receivers, _) = catalog_parts(&data, false, false, None)?;
+            assert_eq!(receivers.model_flags, flags);
+        }
         Ok(())
     }
 

@@ -71,6 +71,13 @@ pub(super) fn dependencies(local: &mut Vec<Tgi>, entries: &mut Resources) {
 }
 
 pub(super) fn capture(transfer: &mut Transfer) -> Option<Export> {
+    capture_at(transfer, |_| {})
+}
+
+pub(super) fn capture_at(
+    transfer: &mut Transfer,
+    place: impl Fn(&mut native::State),
+) -> Option<Export> {
     let mut local = transfer
         .keys
         .iter()
@@ -80,9 +87,10 @@ pub(super) fn capture(transfer: &mut Transfer) -> Option<Export> {
     let mut entries = Resources::new();
     let mut tree = Fields::default();
     for (index, &guid) in transfer.ids.iter().enumerate() {
-        let Some(object) = native::snapshot(guid) else {
+        let Some(mut object) = native::snapshot(guid) else {
             continue;
         };
+        place(&mut object);
         let row = write::object(&object, &transfer.ids, &mut transfer.keys, &mut local)?;
         entries.extend(object.extra.inline);
         tree.put(STREAM ^ u32::try_from(index).ok()?, row);
@@ -94,6 +102,16 @@ pub(super) fn cancel(created: Vec<u64>) {
     for guid in created.into_iter().rev() {
         object_factory::destroy(guid)
     }
+}
+
+/// The objects of a content package as its stream has them.
+#[cfg(test)]
+pub(super) fn states(data: &[u8], transfer: &Transfer, local: &[Tgi]) -> Vec<native::State> {
+    let tree = Read::new(data).unwrap();
+    (0..transfer.ids.len() as u32)
+        .filter_map(|index| read::object(&tree.child(index)?, transfer, local))
+        .map(|(state, _)| state)
+        .collect()
 }
 
 pub(super) fn restore(

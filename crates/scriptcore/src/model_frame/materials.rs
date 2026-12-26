@@ -198,6 +198,32 @@ pub unsafe extern "system" fn oh_saved_visit_suppressed_models_v1(
     }
 }
 
+/// Return the IDs whose object was destroyed or sold: their light leaves the rooms.
+///
+/// # Safety
+/// The caller keeps the owner slice and callback context valid during this
+/// synchronous visit. The callback must copy each ID before returning.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_saved_visit_gone_objects_v1(
+    ids: *const u64,
+    count: usize,
+    sink: Option<SuppressedModelSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    // SAFETY: the slice and sink obey the same contract as the material visitor.
+    unsafe {
+        visit(
+            ids,
+            count,
+            sink,
+            context,
+            crate::saved_native_reader::scene_entry::gone_objects,
+        )
+    }
+}
+
 /// The opacity of one model that is neither solid nor transparent.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

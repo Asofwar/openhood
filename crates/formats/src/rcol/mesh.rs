@@ -30,6 +30,49 @@ pub struct MeshPart {
     pub textures: Vec<TextureBinding>,
 }
 
+/// How a part mixes with the scene behind it. None of them writes depth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Blend {
+    /// A lit surface by the alpha of its diffuse map.
+    Alpha,
+    /// An unlit colour, multiplied by the diffuse map if there is one, by its alpha.
+    Glass { diffuse: [f32; 4] },
+    /// Adds its colour, strongest where the surface faces the camera.
+    Glow {
+        diffuse: [f32; 4],
+        /// Exponent of the cosine between the normal and the view.
+        contour: f32,
+        /// Distance in metres from which the glow weakens.
+        fade: f32,
+    },
+}
+
+impl Blend {
+    /// The way a shader mixes, with every factor left at one.
+    pub(super) fn of(shader: u32) -> Option<Self> {
+        let diffuse = [1.; 4];
+        Some(match shader {
+            super::PHONG_ALPHA_SHADER => Self::Alpha,
+            super::GLASS_FOR_OBJECTS_SHADER => Self::Glass { diffuse },
+            super::ADDITIVE_SHADER => Self::Glow {
+                diffuse,
+                contour: 1.,
+                fade: f32::MAX,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Whether the part leaves the scene as it is, like a lamp glow that is off.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Alpha => false,
+            Self::Glass { diffuse } => diffuse[3] <= 0.,
+            Self::Glow { diffuse, .. } => diffuse[..3].iter().all(|&channel| channel <= 0.),
+        }
+    }
+}
+
 /// Parameters from the selected FullBright MATD and its vertex declaration.
 #[derive(Debug)]
 pub struct FullBrightMaterial {
@@ -77,6 +120,8 @@ pub struct Mesh {
     /// Parts that the Diffuse factor of their material makes black, whatever
     /// map they have.
     pub black_parts: Vec<usize>,
+    /// Parts that mix with the scene instead of covering it.
+    pub blends: Vec<(usize, Blend)>,
     /// DirtOverlay of each selected MATD, with trailing absences omitted.
     /// The broader texture lists include inactive named alternatives as well.
     pub part_overlays: Vec<Option<Tgi>>,
@@ -112,8 +157,6 @@ pub struct LitRoom {
     pub parts: Vec<LitRoomPart>,
     /// Second UV set per vertex of the mesh, zero for the other parts.
     pub uvs: Vec<[f32; 2]>,
-    /// Colour and opacity of the GlassForObjects parts.
-    pub glass: Vec<(usize, [f32; 4])>,
 }
 
 /// Diffuse times (0.25 + light map times strength).
@@ -243,9 +286,6 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
                 });
             }
         }
-        if let Some(color) = material.surface.glass {
-            room.glass.push((mesh.parts.len(), color));
-        }
 
         let start = mesh.indices.len();
         let to_local = |index| base + (index - bias);
@@ -284,6 +324,9 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         mesh.part_shaders.push(material.surface.shader);
         if material.surface.black {
             mesh.black_parts.push(mesh.parts.len());
+        }
+        if let Some(blend) = material.surface.blend {
+            mesh.blends.push((mesh.parts.len(), blend));
         }
         if let Some(overlay) = material.surface.overlay {
             mesh.part_overlays.resize(mesh.parts.len(), None);

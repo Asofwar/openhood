@@ -2473,6 +2473,8 @@ pub fn trace_walls(
 /// A group of object occluders inside a bounding sphere (64 bytes at `+0x10`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OccluderCluster {
+    /// Native id of the object the occluders belong to, when known.
+    pub owner: Option<u64>,
     /// Sphere centre.
     pub center: V3,
     /// Squared radius (`+0x10`).
@@ -2501,6 +2503,7 @@ impl OccluderCluster {
         let radius = diagonal * 0.5;
         let reach = radius + 0.8;
         Self {
+            owner: None,
             center: scale(sum, 0.5),
             radius_squared: radius * radius,
             reach_squared: reach * reach,
@@ -3602,12 +3605,14 @@ mod tests {
     fn object_clusters_multiply_member_transmissions() {
         let clusters = vec![
             OccluderCluster {
+                owner: None,
                 center: [0.0, 0.0, 0.0],
                 radius_squared: 1.0,
                 reach_squared: 1.0,
                 members: vec![0, 1],
             },
             OccluderCluster {
+                owner: None,
                 center: [0.0, 0.0, 5.0],
                 radius_squared: 1.0,
                 reach_squared: 1.0,

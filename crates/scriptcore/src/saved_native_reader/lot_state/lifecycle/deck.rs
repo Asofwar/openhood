@@ -213,6 +213,8 @@ impl Deck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route_search::{planner::portal_cost::PortalObject, world_portals::LotPortals};
+    use anyhow::Context;
 
     #[test]
     fn demolition_keeps_boundary_portals_with_variants_and_discards_object_portals(
@@ -224,32 +226,75 @@ mod tests {
             class: 0,
             subtype: 0,
         };
-        let mut data = deck.routing(0.);
-        let end = 16 + u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-        let mut portals = words([10, 2]);
-        data[40..44].copy_from_slice(&3i32.to_le_bytes());
-        data[end - 8..end - 4].copy_from_slice(&11u32.to_le_bytes());
-        data[end - 4..end].copy_from_slice(&3u32.to_le_bytes());
-        for (owner, count) in [(0x0001_0002u64, 0u32), (0x0003_1205, 1)] {
-            let mut portal = vec![0; 102 + 56 * count as usize];
-            portal[4..12].copy_from_slice(&owner.to_le_bytes());
-            portal[98..102].copy_from_slice(&count.to_le_bytes());
-            portals.extend(portal);
+        // A saved lot ends its tables with two lists and three words. A new deck
+        // leaves them out.
+        let mut plain = deck.routing(0.);
+        let end = 16 + u32::from_le_bytes(plain[12..16].try_into().unwrap()) as usize;
+        plain.splice(end..end, [0; 20]);
+        plain[12..16].copy_from_slice(&(end as u32 + 20 - 16).to_le_bytes());
+        // An installed world has older records: version 5 without variants, and
+        // up to version 9 a shorter one.
+        for (version, size) in [(10, 102), (9, 98), (5, 90)] {
+            let mut data = plain.clone();
+            let end = 16 + u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+            let mut portals = words([version, 2]);
+            data[40..44].copy_from_slice(&3i32.to_le_bytes());
+            data[end - 8..end - 4].copy_from_slice(&11u32.to_le_bytes());
+            data[end - 4..end].copy_from_slice(&3u32.to_le_bytes());
+            for (id, owner, count) in [
+                (1u32, 0x0001_0002u64, 0u32),
+                (2, 0x0003_1205, u32::from(version > 5)),
+            ] {
+                let mut portal = vec![0; size + 56 * count as usize];
+                portal[..4].copy_from_slice(&id.to_le_bytes());
+                portal[4..12].copy_from_slice(&owner.to_le_bytes());
+                if version > 5 {
+                    portal[size - 4..size].copy_from_slice(&count.to_le_bytes());
+                }
+                portals.extend(portal);
+            }
+            data[16..20].copy_from_slice(&(portals.len() as u32).to_le_bytes());
+            data.splice(end..end + 8, portals);
+            let cleaned = super::super::super::deck::clear_geometry(&data).unwrap();
+            let routing = oh_formats::lot_routing::parse(&cleaned)?;
+            assert_eq!(routing.placement().id(), 9);
+            assert_eq!(routing.placement().main_entrance(), 3);
+            assert_eq!(routing.placement().ground_material(), 11);
+            assert!(!routing.placement().terrain_footprints_ready(0));
+            assert_eq!(routing.placement().local_to_world([0.; 3]), deck.origin);
+            let costs = routing.portal_costs()?;
+            assert_eq!(costs.len(), 1);
+            assert_eq!(costs[0].owner, 0x0003_1205);
+            // Searches read the tables that name these records.
+            let tables = LotPortals::read(&cleaned, false).unwrap();
+            assert_eq!(tables.connectivity.front_doors, [-1; 2]);
+            assert_eq!(routing.levels(&routing.geometry()?)?.len(), 1);
+            assert!(super::super::super::deck::clear_geometry(&data[..end]).is_none());
         }
-        data[16..20].copy_from_slice(&(portals.len() as u32).to_le_bytes());
-        data.splice(end..end + 8, portals);
-        let cleaned = super::super::super::deck::clear_geometry(&data).unwrap();
-        let routing = oh_formats::lot_routing::parse(&cleaned)?;
-        assert_eq!(routing.placement().id(), 9);
-        assert_eq!(routing.placement().main_entrance(), 3);
-        assert_eq!(routing.placement().ground_material(), 11);
-        assert!(!routing.placement().terrain_footprints_ready(0));
-        assert_eq!(routing.placement().local_to_world([0.; 3]), deck.origin);
-        let costs = routing.portal_costs()?;
-        assert_eq!(costs.len(), 1);
-        assert_eq!(costs[0].owner, 0x0003_1205);
-        assert_eq!(routing.levels(&routing.geometry()?)?.len(), 1);
-        assert!(super::super::super::deck::clear_geometry(&data[..end]).is_none());
+        Ok(())
+    }
+
+    /// Every lot of an installed world can lose its building.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn a_demolished_lot_of_an_installed_world_keeps_readable_tables() -> anyhow::Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("game")?;
+        let world = "GameData/Shared/NonPackaged/Worlds/Sunset Valley.world";
+        let package = oh_dbpf::Package::open(std::path::Path::new(&root).join(world))?;
+        let entries = package.entries().iter();
+        for entry in entries.filter(|entry| entry.tgi.type_id == types::LOT_LOCATION) {
+            let bytes = package.read(entry)?;
+            let old = LotPortals::read(&bytes, false).context("tables of the world")?;
+            let cleared = super::super::super::deck::clear_geometry(&bytes).context("cleared")?;
+            let tables = LotPortals::read(&cleared, false);
+            let tables = tables.with_context(|| format!("tables of {}", entry.tgi))?;
+            let [old, new] = [&old, &tables].map(|lot| &lot.connectivity);
+            let edge = old.edge_count as usize;
+            let owners = |portals: &[std::sync::Arc<PortalObject>]| -> Vec<u64> {
+                portals.iter().map(|portal| portal.owner).collect()
+            };
+            assert_eq!(owners(&new.portal_list), owners(&old.portal_list[..edge]));
+        }
         Ok(())
     }
 

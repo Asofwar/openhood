@@ -188,12 +188,45 @@ pub extern "system" fn oh_live_continue() -> i32 {
     i32::from(std::env::var_os("OPENHOOD_LIVE_CONTINUE").is_some_and(|value| value == "1"))
 }
 
+/// Whether this process is a scouting session: a live window told to keep
+/// going, without a measurement. The managed host applies the same rule.
+#[cfg(native_stubs)]
+pub(crate) fn scouting() -> bool {
+    oh_live_continue() == 1
+        && std::env::var_os("OPENHOOD_BOOT_LIVE").is_some_and(|value| value == "1")
+        && std::env::var_os("OPENHOOD_BOOT_SAVED_PROFILE").map_or(true, |value| value.is_empty())
+}
+
+/// Names what a scouting session does next, so that every refusal it
+/// reports carries the object and the step it belongs to.
+///
+/// # Safety
+///
+/// `text` must be null or point to a UTF-16 string that ends with a zero.
+#[no_mangle]
+pub unsafe extern "system" fn oh_live_scout_step(text: *const u16) {
+    #[cfg(native_stubs)]
+    if !text.is_null() {
+        // SAFETY: the caller passes a string that ends with a zero.
+        let units = unsafe {
+            let length = (0..).take_while(|&index| *text.add(index) != 0).count();
+            std::slice::from_raw_parts(text, length)
+        };
+        saved_native_reader::scout::step(String::from_utf16_lossy(units));
+    }
+    #[cfg(not(native_stubs))]
+    let _ = text;
+}
+
 /// Starts checking every unimplemented import during the original InitObjects pass.
 #[no_mangle]
 pub extern "system" fn oh_save_begin_initialization(handle: u32) -> i32 {
     let ready = saved_native_reader::begin_initialization(handle);
     #[cfg(native_stubs)]
     if ready {
+        if scouting() {
+            saved_native_reader::scout::listen();
+        }
         saved_native_reader::footsteps::prepare();
     }
     i32::from(ready)

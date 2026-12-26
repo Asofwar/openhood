@@ -143,15 +143,14 @@ pub(crate) struct ColorLod {
     pub geometry_states: Box<[(u32, usize, Range<u32>)]>,
     /// Materials of a room with baked light.
     pub lit_room: Option<Box<rcol::LitRoom>>,
-    /// Parts of such a room that blend over the solid scene, with the colour
-    /// of those without a diffuse map.
-    pub room_overlays: Vec<(usize, Option<[f32; 4]>)>,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
     pub particle_jets: Vec<rcol::ParticleJet>,
     pub vertex_colors: Box<[[f32; 3]]>,
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
+    /// Parts that mix with the scene instead of covering it.
+    pub blends: Vec<(usize, rcol::Blend)>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
 }
 
@@ -512,24 +511,6 @@ pub(crate) fn load_placed_geometry(
             for jet in &lod.mesh.particle_jets {
                 colors[jet.part] = jet.material.texture.into_iter().collect();
             }
-            // Glows of a baked room show only along their normal: they are left out.
-            let mut room_overlays = Vec::new();
-            if let Some(room) = &lod.mesh.lit_room {
-                for (part, textures) in colors.iter().enumerate() {
-                    let glass = room.glass.iter().find(|glass| glass.0 == part);
-                    match lod.mesh.part_shader(part) {
-                        Some(rcol::PHONG_ALPHA_SHADER) => room_overlays.push((part, None)),
-                        Some(rcol::GLASS_FOR_OBJECTS_SHADER) => {
-                            let color = glass
-                                .filter(|_| textures.is_empty())
-                                .map(|&(_, color)| color);
-                            room_overlays.push((part, color));
-                        }
-                        Some(rcol::ADDITIVE_SHADER) => room_overlays.push((part, Some([0.; 4]))),
-                        _ => {}
-                    }
-                }
-            }
             let media_parts = (0..mesh.parts.len())
                 .map(|part| MediaPart::from_mesh(&lod.mesh, part))
                 .collect();
@@ -553,13 +534,13 @@ pub(crate) fn load_placed_geometry(
                 mesh,
                 geometry_states,
                 lit_room: lod.mesh.lit_room,
-                room_overlays,
                 colors,
                 fullbright_parts,
                 particle_jets: lod.mesh.particle_jets,
                 vertex_colors,
                 placement_diffuse,
                 mirror_parts,
+                blends: lod.mesh.blends,
                 vertical_billboard: None,
             });
         }) {
@@ -589,6 +570,10 @@ fn part_textures(
         Some(rcol::FLAT_MIRROR_SHADER) => Vec::new(),
         // A missing atlas cannot be replaced with the object's color preset.
         Some(rcol::DROP_SHADOW_SHADER) => textures(rcol::DROP_SHADOW_ATLAS).take(1).collect(),
+        // Neither has a place for the preset: without a map they are a plain colour.
+        Some(rcol::GLASS_FOR_OBJECTS_SHADER | rcol::ADDITIVE_SHADER) => {
+            textures(rcol::DIFFUSE_MAP).collect()
+        }
         _ => textures(rcol::DIFFUSE_MAP)
             .chain(presets.iter().copied())
             .collect(),
@@ -687,6 +672,25 @@ mod tests {
         assert!(part_textures(shadow, &bindings[..1], &[key(3)]).is_empty());
         assert_eq!(part_textures(None, &bindings, &[key(3)]), [key(1), key(3)]);
         assert!(part_textures(Some(rcol::FLAT_MIRROR_SHADER), &bindings, &[key(3)]).is_empty());
+    }
+
+    #[test]
+    fn glass_and_glows_never_take_the_design_of_the_object() {
+        let [map, preset] = [1, 2].map(|instance| Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance,
+        });
+        let own = [rcol::TextureBinding {
+            parameter: rcol::DIFFUSE_MAP,
+            texture: map,
+        }];
+        for shader in [rcol::GLASS_FOR_OBJECTS_SHADER, rcol::ADDITIVE_SHADER] {
+            assert_eq!(part_textures(Some(shader), &own, &[preset]), [map]);
+            assert_eq!(part_textures(Some(shader), &[], &[preset]), []);
+        }
+        let alpha = Some(rcol::PHONG_ALPHA_SHADER);
+        assert_eq!(part_textures(alpha, &own, &[preset]), [map, preset]);
     }
 
     /// An object without a picture has no model in the game, is a character or

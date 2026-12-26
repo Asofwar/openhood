@@ -1,21 +1,110 @@
 //! Rain over a saved house with the installed models. Pictures go to
 //! `OPENHOOD_TEST_FRAME_OUTPUT` when it is set, never to the repository.
-use std::{collections::BTreeSet, path::Path, time::Instant};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
+use oh_assets::{AssetServer, AssetState, Handle, LoadedAsset};
+use oh_dbpf::Tgi;
+use oh_formats::rcol::ParticleJet;
 use oh_render::preview::{
-    wgpu, PendingSceneTiming, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+    wgpu, PendingSceneTiming, PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget,
+    SceneLight, SceneRenderer,
 };
+use oh_vfs::Vfs;
 use oh_world::{
     lot_weather::{Haze, Snapshot},
     precipitation::Precipitation,
 };
 
+use super::super::super::demo;
 use super::super::{
     open_lot_with_install, BuildingView, LotCamera, LotFrameOptions, LotFrameStatus, OpenLot,
     RoofVisibility,
 };
+
+use super::{Loaded, Model, ObjectImage, ObjectModel, RETRY};
+
+/// Asks until the model is there or the load has failed.
+fn wait(model: &mut Model, assets: &AssetServer, now: Instant) -> Option<Loaded> {
+    let start = Instant::now();
+    loop {
+        let loaded = model.arrive(assets, 7, now);
+        if loaded.is_some() || matches!(model, Model::Failed(..)) {
+            return loaded;
+        }
+        assert!(start.elapsed().as_secs() < 20, "the model never came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// While a lot opens, its files leave no memory for the snow of a game that
+/// was saved in the snow. It has to fall as soon as they are drawn.
+#[test]
+fn a_model_without_memory_is_asked_for_again() -> Result<()> {
+    const PART: usize = 4;
+    let tgi = |instance| Tgi {
+        type_id: 0,
+        group: 0,
+        instance,
+    };
+    let mut assets = AssetServer::with_resident_limit(Vfs::new(Vec::new())?, 1, 2 * PART)?;
+    assets.register(|_, key| Ok(LoadedAsset::new((), key.instance as usize)))?;
+    assets.register(move |_, _| {
+        let lods = demo::model(demo::courtyard().objects[0].model.0)?;
+        let mut lods = lods.context("no demo model")?;
+        let mut jet = ParticleJet {
+            part: 0,
+            first_vertex: 0,
+            material: Default::default(),
+            vertices: Vec::new(),
+        };
+        jet.material.texture = Some(tgi(1));
+        lods[0].particle_jets.push(jet);
+        Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, PART))
+    })?;
+    assets.register(|_, _| {
+        let image = PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![0; 4],
+        };
+        Ok(LoadedAsset::new(ObjectImage::still(image), PART))
+    })?;
+    let fill = |bytes: usize| -> Handle<()> {
+        let lot = assets.load(tgi(bytes as u64));
+        while matches!(lot.state(), AssetState::Loading) {
+            std::thread::yield_now();
+        }
+        lot
+    };
+    let mut now = Instant::now();
+    let mut model = Model::Failed(String::new(), now);
+    // First there is no memory for the model, then none for its image.
+    for bytes in [2 * PART, PART] {
+        let lot = fill(bytes);
+        assert!(matches!(lot.state(), AssetState::Ready(_)));
+        assert!(wait(&mut model, &assets, now).is_none());
+        let Model::Failed(error, again) = &model else {
+            panic!("{bytes} bytes of the lot leave no memory for the model");
+        };
+        assert!(error.contains("budget exceeded"), "{error}");
+        assert_eq!(*again, now + RETRY);
+        drop(lot);
+        let loads = assets.metrics().loads;
+        assert!(model.arrive(&assets, 7, now + RETRY / 2).is_none());
+        assert_eq!(assets.metrics().loads, loads, "no load on every frame");
+        now += RETRY;
+    }
+    let loaded = wait(&mut model, &assets, now).context("the snow never falls")?;
+    assert_eq!(loaded.images.len(), 1);
+    Ok(())
+}
 
 const SIZE: [u32; 2] = [1920, 1080];
 
@@ -30,6 +119,11 @@ struct Stage {
 
 impl Stage {
     fn open() -> Result<Self> {
+        Self::open_within(1 << 30)
+    }
+
+    /// Opens the lot with a limit on the bytes of its decoded files.
+    fn open_within(budget: usize) -> Result<Self> {
         let save = std::env::var("OPENHOOD_TEST_SAVE_WORLD")?;
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("OPENHOOD_GAME_DIR")?;
         let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -51,7 +145,7 @@ impl Stage {
             &[],
             (Some(Path::new(&game)), None),
             0,
-            1 << 30,
+            budget,
             (&device, &queue),
             &preview,
         )?;
@@ -90,6 +184,21 @@ impl Stage {
 
     fn submit(
         &mut self,
+        pose: [[f32; 3]; 2],
+        view: BuildingView,
+        timestamps: bool,
+    ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        let (status, timing) = self.render(pose, view, timestamps)?;
+        ensure!(
+            !status.issues.iter().any(|issue| issue.starts_with("Rain")),
+            "{:?}",
+            status.issues
+        );
+        Ok((status, timing))
+    }
+
+    fn render(
+        &mut self,
         [eye, aim]: [[f32; 3]; 2],
         view: BuildingView,
         timestamps: bool,
@@ -104,20 +213,14 @@ impl Stage {
                 ..Default::default()
             },
         };
-        let (status, timing) = self.lot.draw(
+        self.lot.draw(
             (&self.device, &self.queue),
             &self.preview,
             &self.renderer,
             &self.target,
             &camera,
             &options,
-        )?;
-        ensure!(
-            !status.issues.iter().any(|issue| issue.starts_with("Rain")),
-            "{:?}",
-            status.issues
-        );
-        Ok((status, timing))
+        )
     }
 
     /// Draws until the view is at rest: every model has arrived, a thread has
@@ -126,7 +229,7 @@ impl Stage {
         let start = Instant::now();
         while !self.draw(pose, view)? || !self.rests() {
             ensure!(start.elapsed().as_secs() < 180, "the lot did not load");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(5));
         }
         self.draw(pose, view)?;
         Ok(())
@@ -303,6 +406,43 @@ fn rain_falls_round_a_saved_house_and_not_in_it() -> Result<()> {
     Ok(())
 }
 
+/// The scripts of a game saved in the snow ask for it at once, while the files
+/// of the whole lot wait for their first frame and leave no memory for more.
+#[test]
+#[ignore = "requires the Aurora Skies P01 save, the game and a wgpu adapter"]
+fn snow_falls_after_a_start_that_fills_the_memory() -> Result<()> {
+    const FULL: usize = 3;
+    let mut stage = Stage::open_within(256 << 20)?;
+    let [x, z] = stage.lot.lot_extent.map(|side| side / 2.);
+    let pose = [[x - 4., 14., z], [x + 10., 4., z]];
+    let view = BuildingView::WallsDown(stage.lot.level_id(1).context("missing house floor")?);
+    let start = Instant::now();
+    let mut refused = false;
+    for frame in 0.. {
+        ensure!(start.elapsed().as_secs() < 180, "no snow");
+        // The scripts run after two frames, and the game loads for seconds
+        // between the first ones.
+        stage.weather(if frame < 2 { 0 } else { 3 }, 1., 3.);
+        let (status, _) = stage.render(pose, view, false)?;
+        stage.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let issue = status.issues.iter().find(|line| line.starts_with("Rain"));
+        if let Some(issue) = issue {
+            ensure!(issue.contains("budget exceeded"), "{issue}");
+            refused = true;
+        }
+        while frame <= FULL && stage.lot.assets.metrics().pending > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if frame > FULL && issue.is_none() && !stage.lot.rain.waits() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(refused, "the memory was never full");
+    assert!(stage.lot.rain.held());
+    Ok(())
+}
+
 /// The shared sky of the installed game at noon: clear and stormy.
 const CLEAR: Haze = Haze {
     distances: [30., 4500., 1.],
@@ -407,7 +547,7 @@ fn cost_of_rain() -> Result<()> {
                 stage.submit(pose, view, false)?;
                 longest = longest.max(begin.elapsed().as_secs_f64() * 1000.);
                 stage.device.poll(wgpu::PollType::wait_indefinitely())?;
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(stage.lot.rain.held(), wet == 1);
             ensure!(!stage.lot.rain.waits(), "the model came too late");
@@ -442,7 +582,7 @@ fn cost_of_rain() -> Result<()> {
                         ground: 0.,
                         sea: None,
                     },
-                )?;
+                );
                 longest = longest.max(begin.elapsed().as_secs_f64() * 1000.);
             }
             uploads.push(longest);

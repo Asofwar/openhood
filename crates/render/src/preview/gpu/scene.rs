@@ -89,7 +89,7 @@ impl SceneInstances<'_> {
                 let parts = (0..batch.mesh.draws.len())
                     .filter(|&part| batch.mesh.has_solid_part(part))
                     .count()
-                    + batch.mesh.overlays.len();
+                    + batch.mesh.visible_overlays().count();
                 let submissions = if self.individual_draws {
                     batch.instances.len()
                 } else {
@@ -738,10 +738,14 @@ impl SceneRenderer {
                 })
                 .peekable();
             if sea.peek().is_some() {
-                pass.set_pipeline(&self.resources.sea);
                 pass.set_bind_group(0, &preview.view, &[]);
                 pass.set_bind_group(2, lighting.as_ref(), &[]);
                 for (batch, surface) in sea {
+                    pass.set_pipeline(if surface.lot {
+                        &self.resources.lot_water
+                    } else {
+                        &self.resources.sea
+                    });
                     surface.draw(&mut pass, batch.mesh, batch.parts);
                 }
             }
@@ -883,7 +887,9 @@ impl SceneRenderer {
             objects
                 .batches
                 .iter()
-                .filter(|batch| batch.opacity >= 1. && !batch.mesh.overlays.is_empty())
+                .filter(|batch| {
+                    batch.opacity >= 1. && batch.mesh.visible_overlays().next().is_some()
+                })
                 .map(move |batch| {
                     let object = &objects.transforms[batch.instances.start as usize];
                     let faded = Faded::Overlays(objects, batch);
@@ -934,8 +940,8 @@ impl SceneRenderer {
                 }
                 Faded::Overlays(objects, batch) => {
                     pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
-                    pass.set_pipeline(&self.resources.overlays);
-                    preview.draw_overlays(pass, batch.mesh, &batch.instances);
+                    let pipelines = &self.resources.overlays;
+                    preview.draw_overlays(pass, batch.mesh, &batch.instances, pipelines);
                 }
                 Faded::Object(objects, batch) => {
                     pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
@@ -1104,6 +1110,7 @@ fn scene_pass<'a>(
 enum Faded<'a> {
     HairEdges(&'a GpuMesh, &'a [usize]),
     Object(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
+    /// The parts of a solid model that mix with the scene.
     Overlays(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
     Plant(&'a PlantInstances<'a>, &'a PlantDraw<'a>),
     Character(&'a StaticBatch<'a>, f32),
@@ -1294,6 +1301,9 @@ fn draw_batches_with_casters(
                 }
                 continue;
             }
+            if depth_only && !batch.mesh.overlays.is_empty() && casts_shadow(batch.mesh) {
+                preview.draw_overlay_shadows(pass, batch.mesh, &instances);
+            }
             draw(pass, batch.mesh, None, instances, regular);
         }
     }
@@ -1302,6 +1312,8 @@ fn draw_batches_with_casters(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_formats::rcol::Blend;
+
     use crate::preview::{
         BakedLightPart, GammaCurve, PixelLayout, PreparedMesh, PreparedTexture, Vertex,
     };
@@ -1347,11 +1359,8 @@ mod tests {
         });
         let uvs = [[0.; 2]; 8];
         preview.set_mesh_baked_light(&device, &mut mesh, &uvs, &[&map], &[wall, None])?;
-        preview.set_mesh_overlays(
-            (&device, &queue),
-            &mut mesh,
-            &[(1, Some(pane.unwrap_or([0.; 4])))],
-        )?;
+        let diffuse = pane.unwrap_or([0.; 4]);
+        preview.set_mesh_blends(&device, &mut mesh, &[(1, Blend::Glass { diffuse })])?;
 
         let transforms = [Instance::new([0.; 3], 1., 0.)];
         let buffer = InstanceBuffer::new(&device, 1)?;

@@ -282,7 +282,6 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
             media_parts: Box::default(),
             geometry_states: Box::default(),
             lit_room: None,
-            room_overlays: Vec::new(),
             mesh,
             colors: vec![Vec::new(); count],
             fullbright_parts: Box::default(),
@@ -290,6 +289,7 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
             vertex_colors: Box::default(),
             placement_diffuse: vec![false; count],
             mirror_parts: Vec::new(),
+            blends: Vec::new(),
             vertical_billboard: None,
         });
     }

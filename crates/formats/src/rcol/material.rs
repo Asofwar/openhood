@@ -1,8 +1,9 @@
 use oh_dbpf::Tgi;
 
 use super::{
-    mesh::TextureBinding, reader::Reader, Chunk, Error, Rcol, Target, DIFFUSE_MAP,
-    FULL_BRIGHT_SHADER,
+    mesh::{Blend, TextureBinding},
+    reader::Reader,
+    Chunk, Error, Rcol, Target, DIFFUSE_MAP, FULL_BRIGHT_SHADER,
 };
 
 const UV_SCALES: u32 = 0x4205_20e9;
@@ -20,6 +21,10 @@ const ROOM_LIGHT_SCALE: u32 = 0x4f7d_cb9b;
 const PHONG_SHADER: u32 = 0xb910_5a6d;
 /// Factor that a surface shader applies to its diffuse map.
 const DIFFUSE: u32 = 0x637d_aa05;
+/// Exponent of the cosine between a glow and the view.
+const CONTOUR_SMOOTHING: u32 = 0x1e27_dccd;
+/// Distance in metres up to which a glow keeps its strength.
+const FADE_DISTANCE: u32 = 0x9572_10ea;
 
 /// MATD parameters used by the Plumbob technique. The model supplies both
 /// its motion and its optical properties, even without texture references.
@@ -95,10 +100,9 @@ pub(super) struct Surface {
     pub(super) vertex_color_scale: Option<[f32; 3]>,
     pub(super) alpha_threshold: Option<f32>,
     pub(super) room: Option<RoomLight>,
-    /// Diffuse colour and opacity of a GlassForObjects material.
-    pub(super) glass: Option<[f32; 4]>,
     /// The Diffuse factor of a Phong material leaves nothing of any map.
     pub(super) black: bool,
+    pub(super) blend: Option<Blend>,
 }
 
 /// A named material for one group of an internal MLOD.
@@ -271,6 +275,7 @@ impl Material {
                 strength: [1.; 3],
                 uv_scale: 1. / 32767.,
             }),
+            blend: Blend::of(shader),
             ..Surface::default()
         };
         for parameter in parameters(header.remaining())? {
@@ -301,16 +306,25 @@ impl Material {
                     self.textures.push(TextureBinding { parameter, texture });
                 }
             } else if kind == 1 {
+                match (&mut surface.blend, parameter) {
+                    (Some(Blend::Glass { diffuse } | Blend::Glow { diffuse, .. }), DIFFUSE)
+                        if words >= 3 =>
+                    {
+                        read_components(&mut value, &mut diffuse[..words.min(4)])?
+                    }
+                    (Some(Blend::Glow { contour, .. }), CONTOUR_SMOOTHING) if words == 1 => {
+                        read_components(&mut value, std::slice::from_mut(contour))?;
+                    }
+                    (Some(Blend::Glow { fade, .. }), FADE_DISTANCE) if words == 1 => {
+                        read_components(&mut value, std::slice::from_mut(fade))?;
+                    }
+                    _ => {}
+                }
                 match parameter {
                     DIFFUSE if shader == PHONG_SHADER && words >= 3 => {
                         let mut color = [f32::NAN; 3];
                         read_components(&mut value, &mut color)?;
                         surface.black = color == [0.; 3];
-                    }
-                    DIFFUSE if shader == super::GLASS_FOR_OBJECTS_SHADER && words >= 4 => {
-                        let mut color = [0.; 4];
-                        read_components(&mut value, &mut color)?;
-                        surface.glass = Some(color);
                     }
                     ROOM_LIGHT_SCALE if words >= 3 => {
                         if let Some(room) = surface.room.as_mut() {

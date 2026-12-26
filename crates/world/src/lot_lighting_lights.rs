@@ -140,6 +140,8 @@ pub struct ObjectLight {
 /// The lights and occluders of one object in the solver frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlacedLights {
+    /// Native id of the object, when known.
+    pub owner: Option<u64>,
     /// Object level, the solver its lights belong to.
     pub level: i32,
     /// Object origin `(x, z)` in solver cells; its occluders belong to the
@@ -462,6 +464,7 @@ pub fn fill_level(
         let owner = if object.visible { 3 } else { 1 } | if only_bare_11 { 4 } else { 0 };
         for (i, entry) in object.lights.iter().enumerate() {
             let mut light = entry.light;
+            light.state.owner = object.owner;
             let (room, own_sunny) = assign(light.origin());
             if let LightShape::Window(mut window, open) = light.shape {
                 let partner_sunny = partner(i).map(|j| assign(object.lights[j].light.origin()).1);
@@ -493,10 +496,10 @@ pub fn fill_level(
             }
             occluders.extend(object.occluders.iter().copied());
             let members = (start..occluders.len()).collect();
-            clusters
-                .entry(room)
-                .or_default()
-                .push(OccluderCluster::new(&occluders, members));
+            clusters.entry(room).or_default().push(OccluderCluster {
+                owner: object.owner,
+                ..OccluderCluster::new(&occluders, members)
+            });
             report.occluders += object.occluders.len();
         }
     }
@@ -702,6 +705,7 @@ mod tests {
     fn levels_list_shown_lights_by_room_and_repeat_the_street_on_level_0() {
         let objects = vec![
             PlacedLights {
+                owner: None,
                 level: 0,
                 origin: [0.5, 0.5],
                 visible: true,
@@ -715,6 +719,7 @@ mod tests {
                 )],
             },
             PlacedLights {
+                owner: None,
                 level: 0,
                 origin: [0.5, 0.5],
                 visible: false,
@@ -722,6 +727,7 @@ mod tests {
                 occluders: Vec::new(),
             },
             PlacedLights {
+                owner: None,
                 level: 0,
                 origin: [0.5, 0.5],
                 visible: true,

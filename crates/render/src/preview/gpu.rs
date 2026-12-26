@@ -8,6 +8,8 @@ use super::{
     view::{BillboardInstance, CameraView, Instance, InstanceTransform, FOV_Y},
     PixelLayout, PreparedCube, PreparedMesh, PreparedTexture, Vertex,
 };
+use oh_formats::rcol::Blend;
+
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload, upload_levels};
 
@@ -36,7 +38,7 @@ pub use scene::{
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
-pub use terrain_paint::TerrainPaintLayer;
+pub use terrain_paint::{TerrainPaintGpu, TerrainPaintLayer};
 pub use world_terrain::{
     GpuFarTerrainAtlas, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
     WorldTerrainNormalMaps, WorldTerrainPaint,
@@ -151,9 +153,8 @@ pub struct GpuMesh {
     baked_lot_parts: Vec<Option<BindGroup>>,
     lighting_parts: Vec<Option<BindGroup>>,
     interior_lightmaps: Option<InteriorLightmapMesh>,
-    /// Parts that blend over the solid scene, with a material of their own
-    /// for those without a diffuse map.
-    overlays: Vec<(usize, Option<BindGroup>)>,
+    /// Parts that mix with the solid scene, from [`PreviewRenderer::set_mesh_blends`].
+    overlays: Vec<Overlay>,
     center: Vec3,
     radius: f32,
 }
@@ -191,6 +192,21 @@ pub struct BakedLightPart {
     pub lightmap: usize,
     /// Factor of the light map, to which the technique adds 0.25.
     pub strength: [f32; 3],
+}
+
+/// A part that mixes with the solid scene.
+struct Overlay {
+    part: usize,
+    blend: Blend,
+    /// The factors of an unlit material.
+    binding: Option<BindGroup>,
+}
+
+/// Pipelines of the parts that mix with the solid scene.
+struct OverlayPipelines {
+    alpha: RenderPipeline,
+    glass: RenderPipeline,
+    glow: RenderPipeline,
 }
 
 /// Pipelines that replace the regular material pipeline for selected draw ranges.
@@ -232,6 +248,19 @@ impl GpuMesh {
     /// Restore the terrain cells exposed by demolition while preserving
     /// the lot's material and terrain paint bindings.
     pub fn restore_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        self.replace_ground_cells(device, mesh)?;
+        // The base texture already carries world ground. Keep live world
+        // sampling when available, but drop every authored local layer.
+        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
+            paint.binding = paint.world_only()?.binding;
+            Some(paint)
+        });
+        Ok(())
+    }
+
+    /// Cut and close cells of the terrain under a changed building. All of
+    /// its paint stays.
+    pub fn replace_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
         ensure!(
             mesh.parts.len() == self.draws.len(),
             "mismatched terrain materials"
@@ -245,12 +274,6 @@ impl GpuMesh {
         };
         self.triangles = buffer("Restored ground triangles", &mesh.triangles);
         self.lines = buffer("Restored ground lines", &mesh.lines);
-        // The base texture already carries world ground. Keep live world
-        // sampling when available, but drop every authored local layer.
-        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
-            paint.binding = paint.world_only()?.binding;
-            Some(paint)
-        });
         self.draws.clone_from(&mesh.parts);
         self.vertex_count = mesh.vertices.len();
         self.update_terrain_vertices(device, mesh)
@@ -408,11 +431,22 @@ impl GpuMesh {
                 .drop_shadows
                 .binary_search_by_key(&part, |shadow| shadow.ordinal)
                 .is_err()
-            && !self.overlays.iter().any(|(ordinal, _)| *ordinal == part)
+            && !self.is_overlay(part)
             && self
                 .mirrors
                 .as_ref()
                 .is_none_or(|mirrors| mirrors.ordinals.binary_search(&part).is_err())
+    }
+
+    fn is_overlay(&self, part: usize) -> bool {
+        self.overlays.iter().any(|overlay| overlay.part == part)
+    }
+
+    /// The overlays that change the scene.
+    fn visible_overlays(&self) -> impl Iterator<Item = &Overlay> {
+        self.overlays
+            .iter()
+            .filter(|overlay| !overlay.blend.is_empty())
     }
 
     /// Select the depth-only technique on this batch's copy of the model.
@@ -461,6 +495,16 @@ impl GpuMesh {
         self.terrain_paint = Some(paint);
         self.mark_as_terrain();
         true
+    }
+
+    /// The live paint of this terrain, to be repainted away from the frames.
+    pub fn terrain_paint(&self) -> Option<TerrainPaintGpu> {
+        self.terrain_paint.clone()
+    }
+
+    /// Shows a repainted copy of this mesh's [`GpuMesh::terrain_paint`].
+    pub fn replace_terrain_paint(&mut self, paint: TerrainPaintGpu) {
+        self.terrain_paint = Some(paint);
     }
 
     /// Returns whether scene draws use a live terrain paint material on this mesh.
@@ -812,6 +856,8 @@ pub struct PreviewRenderer {
     /// For a part whose material lets no diffuse light through.
     black: BindGroup,
     neutral_view: TextureView,
+    /// Diffuse map of an unlit material without one.
+    white_view: TextureView,
     identity: Buffer,
 }
 
@@ -948,6 +994,7 @@ impl PreviewRenderer {
         };
         let (neutral_view, neutral) = plain([185, 193, 204, 255]);
         let (_, black) = plain([0, 0, 0, 255]);
+        let (white_view, _) = plain([255; 4]);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Preview shader"),
             source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
@@ -1034,6 +1081,7 @@ impl PreviewRenderer {
             neutral,
             black,
             neutral_view,
+            white_view,
             portrait: Default::default(),
             identity,
         }
@@ -1488,47 +1536,97 @@ impl PreviewRenderer {
         Ok(())
     }
 
-    /// Blends parts over the solid scene by their alpha instead of testing it.
-    /// A part with a linear colour uses that in place of a diffuse map.
-    pub fn set_mesh_overlays(
+    /// Mixes parts with the solid scene as their materials say, instead of
+    /// drawing them like the rest of the mesh.
+    pub fn set_mesh_blends(
         &self,
-        (device, queue): (&Device, &Queue),
+        device: &Device,
         mesh: &mut GpuMesh,
-        parts: &[(usize, Option<[f32; 4]>)],
+        parts: &[(usize, Blend)],
     ) -> Result<()> {
         ensure!(
             parts.iter().all(|(part, _)| *part < mesh.draws.len()),
-            "invalid overlay part"
+            "invalid blended part"
         );
         mesh.overlays = parts
             .iter()
-            .map(|&(part, color)| {
-                let binding = color.map(|[r, g, b, a]| {
-                    let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
-                    let texel = PreparedTexture {
-                        size: [1, 1],
-                        row_pitch: 4,
-                        layout: PixelLayout::Rgba8,
-                        data: [r, g, b, a].map(byte).to_vec(),
-                    };
-                    let texture = upload(device, queue, &texel, false);
-                    self.bind_material_texture(device, &texture).binding
+            .map(|&(part, blend)| {
+                let factors = match blend {
+                    Blend::Alpha => None,
+                    Blend::Glass { diffuse } => Some([diffuse, [0.; 4]]),
+                    Blend::Glow {
+                        diffuse,
+                        contour,
+                        fade,
+                    } => Some([diffuse, [contour, fade, 0., 0.]]),
+                };
+                let binding = factors.map(|factors| {
+                    let params = device.create_buffer_init(&util::BufferInitDescriptor {
+                        label: Some("Blended material"),
+                        contents: bytemuck::bytes_of(&factors),
+                        usage: BufferUsages::UNIFORM,
+                    });
+                    let view = mesh.part_images[part].map_or(&self.white_view, |index| {
+                        &mesh.materials.bindings[index].view
+                    });
+                    material_binding(
+                        device,
+                        &self.material_layout,
+                        (&self.sampler, &self.bloom_sampler),
+                        (view, &self.neutral_view),
+                        &params,
+                    )
                 });
-                (part, binding)
+                Overlay {
+                    part,
+                    blend,
+                    binding,
+                }
             })
             .collect();
         Ok(())
     }
 
-    fn draw_overlays(&self, pass: &mut RenderPass<'_>, mesh: &GpuMesh, instances: &Range<u32>) {
+    fn draw_overlays(
+        &self,
+        pass: &mut RenderPass<'_>,
+        mesh: &GpuMesh,
+        instances: &Range<u32>,
+        pipelines: &OverlayPipelines,
+    ) {
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-        for (part, binding) in &mesh.overlays {
-            let binding = binding
+        for overlay in mesh.visible_overlays() {
+            let part = overlay.part;
+            pass.set_pipeline(match overlay.blend {
+                Blend::Alpha => &pipelines.alpha,
+                Blend::Glass { .. } => &pipelines.glass,
+                Blend::Glow { .. } => &pipelines.glow,
+            });
+            let binding = overlay
+                .binding
                 .as_ref()
-                .unwrap_or_else(|| self.solid_binding(mesh, *part, false));
+                .unwrap_or_else(|| self.solid_binding(mesh, part, false));
             pass.set_bind_group(1, binding, &[]);
-            InstanceDraw::Batched(instances.clone()).encode(pass, &mesh.draws[*part]);
+            InstanceDraw::Batched(instances.clone()).encode(pass, &mesh.draws[part]);
+        }
+    }
+
+    /// Glass throws a shadow like any solid part, a glow throws none.
+    fn draw_overlay_shadows(
+        &self,
+        pass: &mut RenderPass<'_>,
+        mesh: &GpuMesh,
+        instances: &InstanceDraw,
+    ) {
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        for overlay in &mesh.overlays {
+            if !matches!(overlay.blend, Blend::Glow { .. }) {
+                let part = overlay.part;
+                pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
+                instances.encode(pass, &mesh.draws[part]);
+            }
         }
     }
 
@@ -1662,7 +1760,20 @@ impl PreviewRenderer {
         source: &SeaMaterialSource<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget)?);
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, false)?);
+        Ok(())
+    }
+
+    /// Attaches the water of a lot, its pond, to a mesh laid out like the sea's.
+    /// It shows the sky and lets the ground through; no pick stops at it.
+    pub fn set_lot_water_surface(
+        &self,
+        gpu: (&Device, &Queue),
+        mesh: &mut GpuMesh,
+        source: &SeaMaterialSource<'_>,
+        budget: usize,
+    ) -> Result<()> {
+        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, true)?);
         Ok(())
     }
 
@@ -1689,6 +1800,17 @@ impl PreviewRenderer {
         )?;
         mesh.terrain_paint = Some(paint);
         Ok(())
+    }
+
+    /// The paint with other local layers over the same world ground.
+    pub fn repaint_terrain(
+        &self,
+        gpu: (&Device, &Queue),
+        paint: &TerrainPaintGpu,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+    ) -> Result<TerrainPaintGpu> {
+        paint.repaint(gpu, &self.terrain_paint_layout, layers, mask_size)
     }
 
     /// Attaches source world ground mips and their signed masks beneath any local paint.

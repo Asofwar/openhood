@@ -52,7 +52,7 @@ const CROWN_CORNERS: usize = 16;
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
-    radius: f32,
+    pub(super) radius: f32,
 }
 
 pub(super) enum ObjectImage {
@@ -67,7 +67,7 @@ type Upload<'a> = (&'a PreparedTexture, Option<&'a MipLevels>);
 impl ObjectImage {
     /// Makes the smaller levels here, on the loading thread, for the thread
     /// that draws the frames.
-    fn still(image: PreparedTexture) -> Self {
+    pub(super) fn still(image: PreparedTexture) -> Self {
         let levels = image.srgb_mip_chain();
         Self::Static(image, levels)
     }
@@ -104,9 +104,13 @@ pub fn open_assets(
         locale,
         textures,
         false,
-        BTreeMap::new(),
+        Recipes::default(),
     )
 }
+
+/// Colour recipes of the placements. The loading threads read them, and a
+/// rebuilt lot adds its new ones.
+pub(super) type Recipes = Arc<std::sync::RwLock<BTreeMap<Tgi, Recipe>>>;
 
 pub(super) fn open(
     vfs: Vfs,
@@ -115,7 +119,7 @@ pub(super) fn open(
     locale: u8,
     textures: TextureOptions,
     demo: bool,
-    recipes: BTreeMap<Tgi, Recipe>,
+    recipes: Recipes,
 ) -> Result<AssetServer> {
     let localization = Catalog::new(&vfs, locale)?.localization();
     let mut server = AssetServer::with_resident_limit(vfs, workers, budget_bytes)?;
@@ -130,7 +134,7 @@ pub fn register(
     localization: Localization,
     textures: TextureOptions,
 ) -> Result<()> {
-    register_decoders(server, localization, textures, false, BTreeMap::new())
+    register_decoders(server, localization, textures, false, Recipes::default())
 }
 
 fn register_decoders(
@@ -138,7 +142,7 @@ fn register_decoders(
     localization: Localization,
     textures: TextureOptions,
     demo: bool,
-    recipes: BTreeMap<Tgi, Recipe>,
+    recipes: Recipes,
 ) -> Result<()> {
     let image_budget = server.metrics().budget_bytes;
     plants::register(server, textures)?;
@@ -196,7 +200,11 @@ fn register_decoders(
         } else {
             None
         };
-        let image = match (generated, recipes.get(&key)) {
+        let recipe = match recipes.read() {
+            Ok(recipes) => recipes.get(&key).cloned(),
+            Err(_) => anyhow::bail!("the object recipes are lost"),
+        };
+        let image = match (generated, &recipe) {
             (Some(image), _) => ObjectImage::still(image),
             (None, Some(recipe)) => {
                 ObjectImage::still(object_recipe::compose_program(vfs, recipe, textures)?)
@@ -1172,6 +1180,51 @@ impl LotObjects {
                 fan(&corners.map(|[x, z]| placement.transform.transform_point([x, high.y, z])));
             }
         }
+    }
+
+    /// The models of the lot with their storeys and places.
+    #[cfg(test)]
+    pub(super) fn placed(&self) -> Vec<(Tgi, u32, [f32; 3], f32)> {
+        (self.placements.iter())
+            .map(|p| (p.key, p.level, p.position.to_array(), p.yaw))
+            .collect()
+    }
+
+    /// Takes the saved placements of the rebuilt lot. Models, images and the
+    /// state that the frames set stay, so nothing leaves the picture to load
+    /// again. The created tail comes back with the next frame.
+    pub(super) fn replace_saved(&mut self, mut new: Self) {
+        let place = |p: &Placement| (p.native_id, p.key, p.position.to_array().map(f32::to_bits));
+        let shown: BTreeMap<_, _> = (self.placements.iter())
+            .map(|p| (place(p), (p.id, p.lod)))
+            .collect();
+        let mut ids = BTreeMap::new();
+        for placement in &mut new.placements {
+            if let Some(&(id, lod)) = shown.get(&place(placement)) {
+                placement.lod = lod;
+                ids.insert(id, placement.id);
+            }
+        }
+        self.switching_lods = std::mem::take(&mut self.switching_lods)
+            .into_iter()
+            .filter_map(|(id, lod)| Some((*ids.get(&id)?, lod)))
+            .collect();
+        self.tree_opacity = std::mem::take(&mut self.tree_opacity)
+            .into_iter()
+            .filter_map(|(id, opacity)| Some((*ids.get(&id)?, opacity)))
+            .collect();
+        new.wall_objects.remember(&mut self.wall_objects);
+        self.placements = new.placements;
+        self.created_count = 0;
+        self.authored_indices = new.authored_indices;
+        self.authored_poses.clear();
+        self.wall_objects = new.wall_objects;
+        self.saved_parents = new.saved_parents;
+        self.live_parents.clear();
+        self.gates = new.gates;
+        self.stairs = new.stairs;
+        self.behind_walls.clear();
+        self.materials.replace_owners(new.materials);
     }
 
     /// The dynamically published tail has its own lifetime. Discard

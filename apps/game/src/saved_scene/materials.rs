@@ -17,6 +17,7 @@ pub(super) struct Source {
     colors: VisitObjectMaterialsV1,
     overlays: VisitObjectOverlaysV1,
     suppressed: VisitSuppressedModelsV1,
+    gone: VisitSuppressedModelsV1,
     faded: VisitFadedModelsV1,
     geometry: VisitGeometryStatesV1,
     bytes: VisitUiImageBytesV1,
@@ -36,6 +37,9 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     let suppressed =
         unsafe { library.get::<VisitSuppressedModelsV1>(b"oh_saved_visit_suppressed_models_v1") }
             .context("find the suppressed model visitor")?;
+    // SAFETY: the same DLL lends one object ID at a time during the call.
+    let gone = unsafe { library.get::<VisitSuppressedModelsV1>(b"oh_saved_visit_gone_objects_v1") }
+        .context("find the visitor of destroyed objects")?;
     // SAFETY: the same DLL lends one row at a time during the call.
     let faded = unsafe { library.get::<VisitFadedModelsV1>(b"oh_saved_visit_faded_models_v1") }
         .context("find the faded model visitor")?;
@@ -56,6 +60,7 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
         colors: *visit,
         overlays: *overlays,
         suppressed: *suppressed,
+        gone: *gone,
         faded: *faded,
         geometry: *geometry,
     })
@@ -120,25 +125,12 @@ impl Source {
     }
 
     pub(super) fn suppressed(&self, owners: &[u64]) -> Result<Vec<u64>> {
-        extern "system" fn copy(context: *mut c_void, id: *const u64) {
-            // SAFETY: the synchronous callback receives a live ID and the output vector.
-            unsafe { (*context.cast::<Vec<u64>>()).push(*id) };
-        }
-        let mut result: Vec<u64> = Vec::new();
-        // SAFETY: both slices live through the entire synchronous call.
-        let n = unsafe {
-            (self.suppressed)(
-                owners.as_ptr(),
-                owners.len(),
-                Some(copy),
-                std::ptr::from_mut(&mut result).cast(),
-            )
-        };
-        ensure!(
-            usize::try_from(n).ok() == Some(result.len()),
-            "incomplete suppressed model frame"
-        );
-        Ok(result)
+        read_ids(self.suppressed, owners).context("suppressed models")
+    }
+
+    /// The owners whose object was destroyed or sold.
+    pub(super) fn gone(&self, owners: &[u64]) -> Result<Vec<u64>> {
+        read_ids(self.gone, owners).context("destroyed objects")
     }
 
     pub(super) fn snapshot(&self, saved: &[u64], created: &[CreatedModel]) -> Result<Snapshot> {
@@ -159,6 +151,28 @@ impl Source {
             read_geometry(self.geometry, owners)?,
         ))
     }
+}
+
+fn read_ids(visit: VisitSuppressedModelsV1, owners: &[u64]) -> Result<Vec<u64>> {
+    extern "system" fn copy(context: *mut c_void, id: *const u64) {
+        // SAFETY: the synchronous callback receives a live ID and the output vector.
+        unsafe { (*context.cast::<Vec<u64>>()).push(*id) };
+    }
+    let mut result: Vec<u64> = Vec::new();
+    // SAFETY: both slices live through the entire synchronous call.
+    let n = unsafe {
+        visit(
+            owners.as_ptr(),
+            owners.len(),
+            Some(copy),
+            std::ptr::from_mut(&mut result).cast(),
+        )
+    };
+    ensure!(
+        usize::try_from(n).ok() == Some(result.len()),
+        "incomplete object frame"
+    );
+    Ok(result)
 }
 
 /// An image if it can be read. An unreadable one costs its objects that image

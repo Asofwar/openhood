@@ -690,7 +690,6 @@ impl LotObjectGpu {
                     }
                 }
                 renderer.set_mesh_baked_light(device, &mut mesh, &room.uvs, &maps, &parts)?;
-                renderer.set_mesh_overlays((device, queue), &mut mesh, &lod.room_overlays)?;
             }
             if key.burned_glass {
                 // BurnedWindowGlass produces a degenerate clip position for
@@ -747,6 +746,9 @@ impl LotObjectGpu {
                         .map(|(probe, _)| Arc::clone(probe)),
                     self.mirror_mode,
                 )?;
+            }
+            if !key.meteor && !lod.blends.is_empty() {
+                renderer.set_mesh_blends(device, &mut mesh, &lod.blends)?;
             }
             let bytes = mesh_bytes(lod, &key);
             self.meshes.insert(key, (mesh, (bytes, self.draws), skin));

@@ -12,12 +12,20 @@ use oh_world::native_objects::NativeObjectState;
 use crate::{route_search::world_lot::LotView, saved_native_reader::world_facing_rotation};
 
 pub(super) fn read(package: &Package) -> HashMap<(u64, u64), ModularStairPlacement> {
+    read_lots(package, |_| true)
+}
+
+pub(super) fn read_lots(
+    package: &Package,
+    wanted: impl Fn(u64) -> bool,
+) -> HashMap<(u64, u64), ModularStairPlacement> {
     let mut stairs = HashMap::new();
     let mut seen = HashSet::new();
     for entry in package
         .entries()
         .iter()
         .filter(|e| e.tgi.type_id == MODULAR_STAIRS_TYPE && e.tgi.group == 0)
+        .filter(|e| wanted(e.tgi.instance))
     {
         let lot = entry.tgi.instance;
         if !seen.insert(lot) {

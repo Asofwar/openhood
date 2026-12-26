@@ -230,6 +230,51 @@ fn a_room_material_has_a_light_map_on_the_second_uv_set() {
     assert!(plain.lit_room.is_none() && plain.geometry_states.is_empty());
 }
 
+/// The triangle with an untextured material of one shader.
+fn blended(shader: u32, diffuse: [f32; 4]) -> Vec<(usize, rcol::Blend)> {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let mut matd = tagged(b"MATD", &[0x103, 0, shader, 0, 0, 0]);
+    matd.extend(tagged(b"MTNF", &[0, 0, 3, 0x637d_aa05, 1, 4, 64]));
+    push(&mut matd, &[0x1e27_dccd, 1, 1, 80, 0x9572_10ea, 1, 1, 84]);
+    push(&mut matd, &diffuse.map(f32::to_bits));
+    push(&mut matd, &[2f32.to_bits(), 500f32.to_bits()]);
+    chunks[4].1 = matd;
+    let rebuilt = container(1, &chunks, &[key(types::DDS, 100)]);
+    let mesh = rcol::parse(&rebuilt).unwrap().decode_mesh().unwrap();
+    mesh.blends
+}
+
+#[test]
+fn a_blended_part_keeps_the_factors_of_its_material() {
+    use rcol::Blend;
+    let diffuse = [0.5, 0.25, 0.125, 0.75];
+    let glass = blended(rcol::GLASS_FOR_OBJECTS_SHADER, diffuse);
+    assert_eq!(glass, [(0, Blend::Glass { diffuse })]);
+    let glow = |diffuse| {
+        let blends = blended(rcol::ADDITIVE_SHADER, diffuse);
+        let (contour, fade) = (2., 500.);
+        let expected = Blend::Glow {
+            diffuse,
+            contour,
+            fade,
+        };
+        assert_eq!(blends, [(0, expected)]);
+        blends[0].1
+    };
+    assert!(!glow(diffuse).is_empty());
+    // A lamp that is off has a black glow with an alpha of one.
+    assert!(glow([0., 0., 0., 1.]).is_empty());
+    let alpha = blended(rcol::PHONG_ALPHA_SHADER, diffuse);
+    assert_eq!(alpha, [(0, Blend::Alpha)]);
+    assert_eq!(blended(0xb910_5a6d, diffuse), []);
+}
+
 #[test]
 fn a_skipped_empty_group_does_not_renumber_material_slots() {
     let input = triangle();

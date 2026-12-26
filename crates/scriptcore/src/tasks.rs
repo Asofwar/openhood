@@ -145,6 +145,8 @@ thread_local! {
 struct ActiveTask {
     task: RunningTask,
     granted: bool,
+    /// The task of a PostLoad, which no dispatcher serves.
+    loading: bool,
 }
 
 struct NativeTasks {
@@ -154,6 +156,7 @@ struct NativeTasks {
 
 enum Pending {
     Queued(TaskWorker),
+    Loading(TaskWorker),
     Cancelled,
 }
 
@@ -181,7 +184,12 @@ impl NativeTasks {
                 _ => ScheduleError::ObjectPublicationRejected,
             })?;
         }
-        pending.insert(id, Pending::Queued(task));
+        let worker = if permit == FirstPermit::Initialization {
+            Pending::Loading(task)
+        } else {
+            Pending::Queued(task)
+        };
+        pending.insert(id, worker);
         Ok(())
     }
 
@@ -203,7 +211,7 @@ impl NativeTasks {
             // cancellation. Dropping the token clears any unclaimed permit.
             return Ok(matches!(
                 std::mem::replace(slot, Pending::Cancelled),
-                Pending::Queued(_)
+                Pending::Queued(_) | Pending::Loading(_)
             ));
         }
         self.runtime.cancel(id)
@@ -372,8 +380,9 @@ pub extern "system" fn oh_task_enter(id: u64) -> i32 {
                 if slot.is_some() || !valid_id(id) {
                     return ERROR;
                 }
-                let token = match tasks().take_worker(id) {
-                    Ok(Some(Pending::Queued(token))) => token,
+                let (token, loading) = match tasks().take_worker(id) {
+                    Ok(Some(Pending::Queued(token))) => (token, false),
+                    Ok(Some(Pending::Loading(token))) => (token, true),
                     Ok(Some(Pending::Cancelled)) => return 0,
                     _ => return ERROR,
                 };
@@ -382,6 +391,7 @@ pub extern "system" fn oh_task_enter(id: u64) -> i32 {
                         *slot = Some(ActiveTask {
                             task,
                             granted: true,
+                            loading,
                         });
                         1
                     }
@@ -588,7 +598,8 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
         return 0;
     }
     analyze_yield();
-    match external(render) {
+    // The script asks for this wait itself, so it also ends a PostLoad.
+    match without_permit(render) {
         Some(0) => -2,
         Some(_) => 1,
         None => -1,
@@ -597,7 +608,20 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
 
 /// Release the permit while doing independent work. The caller may touch
 /// the live world again only after this worker is dispatched a second time.
+/// The script never asked for this wait. A PostLoad would lose its task by
+/// it, so there the work is done in place.
 pub(crate) fn external<T>(operation: impl FnOnce() -> T) -> Option<T> {
+    let loading = WORKER.try_with(|worker| {
+        let worker = worker.try_borrow().ok();
+        worker.is_some_and(|slot| slot.as_ref().is_some_and(|w| w.loading && w.granted))
+    });
+    if loading == Ok(true) {
+        return Some(operation());
+    }
+    without_permit(operation)
+}
+
+fn without_permit<T>(operation: impl FnOnce() -> T) -> Option<T> {
     let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut result = None;
     suspend(|task| {
@@ -725,6 +749,10 @@ fn suspend(operation: impl FnOnce(&mut RunningTask) -> Result<bool, TaskRuntimeE
                 match crate::native_profile::blocked(|| operation(&mut active.task)) {
                     Ok(granted) => {
                         active.granted = granted;
+                        #[cfg(native_stubs)]
+                        if !granted {
+                            crate::saved_native_reader::scout::waited(active.task.id());
+                        }
                         i8::from(granted)
                     }
                     Err(_) => 0,
@@ -978,6 +1006,7 @@ mod tests {
                 *slot.borrow_mut() = Some(ActiveTask {
                     task,
                     granted: true,
+                    loading: false,
                 });
             });
             let mut key: Option<Tgi> = None;
@@ -1018,6 +1047,7 @@ mod tests {
                 *slot.borrow_mut() = Some(ActiveTask {
                     task,
                     granted: true,
+                    loading: false,
                 })
             });
             assert_eq!(oh_task_current(), 7);
@@ -1037,6 +1067,26 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(worker.join().unwrap(), Some(42));
+    }
+
+    #[test]
+    fn a_loading_object_keeps_its_turn_over_external_work() {
+        // Nothing dispatches during PostLoad, so a released permit is lost.
+        let _guard = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        const ID: u64 = 0x5a11_0ad0;
+        assert_eq!(oh_task_register_initialization(ID), 1);
+        let worker = std::thread::spawn(|| {
+            assert_eq!(oh_task_enter(ID), 1);
+            let result = external(|| 42);
+            let current = oh_task_current();
+            (result, current, oh_task_finish())
+        });
+        while !worker.is_finished() && oh_task_wait_idle(0) != 1 {
+            std::thread::yield_now();
+        }
+        let lost = oh_task_cancel(ID);
+        assert_eq!(worker.join().unwrap(), (Some(42), ID, 1));
+        assert_eq!(lost, 0);
     }
 
     #[test]

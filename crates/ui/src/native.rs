@@ -59,15 +59,16 @@ pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut L
         camera.dolly(scroll * 0.022);
     }
     if response.has_focus() {
+        use egui::Key;
         let (right, up, forward, distance) = ui.input(|input| {
             let active = |key| input.key_down(key) || input.key_pressed(key);
-            let axis =
-                |positive, negative| f32::from(active(positive)) - f32::from(active(negative));
+            let either = |[letter, arrow]: [_; 2]| f32::from(active(letter) || active(arrow));
+            let axis = |positive, negative| either(positive) - either(negative);
             let speed = if input.modifiers.shift { 16. } else { 6. };
             (
-                axis(egui::Key::D, egui::Key::A),
-                axis(egui::Key::E, egui::Key::Q),
-                axis(egui::Key::W, egui::Key::S),
+                axis([Key::D, Key::ArrowRight], [Key::A, Key::ArrowLeft]),
+                axis([Key::E; 2], [Key::Q; 2]),
+                axis([Key::W, Key::ArrowUp], [Key::S, Key::ArrowDown]),
                 input.stable_dt.clamp(1. / 120., 0.055) * speed,
             )
         });

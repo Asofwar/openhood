@@ -41,7 +41,7 @@ use oh_scriptcore::{
         GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
-    SavedLotSelection,
+    InstalledWorldPathV1, SavedLotSelection, INSTALLED_WORLD_PATH_V1,
 };
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
@@ -65,6 +65,7 @@ mod hud;
 mod lot_build;
 mod lot_edits;
 mod lot_loader;
+mod lot_rebuild;
 mod lot_thumbnail;
 mod materials;
 mod media;
@@ -442,6 +443,34 @@ pub(super) fn undrawn_frames() -> u64 {
     UNDRAWN_FRAMES.load(Ordering::Relaxed)
 }
 
+/// The first lot of the installed world that the scripts will load by `name`.
+/// The native library finds the file, as it does for their request.
+pub(super) fn new_game_lot(library: &Path, name: &str) -> Result<SavedLotSelection> {
+    const LONGEST_PATH: usize = 0x8000;
+    // SAFETY: `library` is the trusted OpenHood DLL already selected for Mono.
+    let library = unsafe { libloading::Library::new(library) }
+        .context("open the library that finds the installed world")?;
+    // SAFETY: the shared versioned ABI; the library outlives the call.
+    let find = unsafe { library.get::<InstalledWorldPathV1>(INSTALLED_WORLD_PATH_V1) }
+        .context("find the installed world export")?;
+    let name: Vec<u16> = name.encode_utf16().collect();
+    let mut path = vec![0; LONGEST_PATH];
+    // SAFETY: both buffers live through the call with the lengths given here.
+    let length = unsafe {
+        find(
+            name.as_ptr(),
+            u32::try_from(name.len())?,
+            path.as_mut_ptr(),
+            LONGEST_PATH as u32,
+        )
+    };
+    let path = path
+        .get(..length as usize)
+        .filter(|path| !path.is_empty())
+        .context("the installed world was not found")?;
+    SavedLotSelection::first_lot(String::from_utf16(path)?.into())
+}
+
 /// Keeps the producer registered on the same native library that Mono imports.
 pub(super) struct SavedSceneBinding {
     _lot_thumbnails: lot_thumbnail::Registration,
@@ -499,7 +528,8 @@ impl SavedSceneBinding {
         Ok([count(0), count(1)])
     }
 
-    pub(super) fn attach(library: &Path, game: &Path, save: &Path) -> Result<Self> {
+    /// `start` is the household lot of a save or the first lot of an installed world.
+    pub(super) fn attach(library: &Path, game: &Path, start: SavedLotSelection) -> Result<Self> {
         // SAFETY: `library` is the trusted OpenHood DLL already selected for Mono.
         let library = unsafe { libloading::Library::new(library) }
             .context("open the frame producer library mapped into Mono")?;
@@ -545,7 +575,7 @@ impl SavedSceneBinding {
                 .context("find the group portrait registration export")?;
         let recording = recording::Binding::attach(&library)?;
         let lot_thumbnails = lot_thumbnail::Registration::attach(&library)?;
-        let worker = SavedSceneWorker::start(game, save, Some(sources), spatial_readiness)?;
+        let worker = SavedSceneWorker::start(game, start, Some(sources), spatial_readiness)?;
         let mut requests = REQUESTS
             .lock()
             .map_err(|_| anyhow::anyhow!("frame lock poisoned"))?;
@@ -845,11 +875,10 @@ struct SavedSceneWorker {
 impl SavedSceneWorker {
     fn start(
         game: &Path,
-        save: &Path,
+        selection: SavedLotSelection,
         live: Option<LiveSceneSources>,
         spatial_readiness: LotSpatialReadiness,
     ) -> Result<Self> {
-        let selection = SavedLotSelection::open(save).context("select the saved household lot")?;
         let home = selection.key.instance;
         let selections: BTreeMap<_, _> = selection
             .world_lots()?
@@ -1311,6 +1340,15 @@ fn complete_detail_frame(
                     frame.lot_id,
                 );
             }
+            let walls = frame.status.issues.iter();
+            let walls = walls.filter(|text| text.contains(" wall") && !text.contains("identified"));
+            let walls: Vec<_> = walls.collect();
+            if !walls.is_empty() {
+                oh_vfs::log_once(format!(
+                    "Saved lot {:016X} walls that differ from the original: {walls:?}",
+                    frame.lot_id
+                ));
+            }
             outcome
         }
         Err(error) => {
@@ -1552,6 +1590,8 @@ struct SavedSceneRenderer {
     /// Opens the lots that the window does not show. First, so that a load
     /// ends before the device goes.
     loader: lot_loader::Loader<LotState, OpenLot>,
+    /// Rebuilds the open lots that the player edits.
+    rebuilds: lot_rebuild::Rebuilds,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     window: Option<window::Surface>,
@@ -1669,6 +1709,7 @@ impl SavedSceneRenderer {
         finish_gpu_work(&device, validation)?;
         Ok(Self {
             loader: Default::default(),
+            rebuilds: Default::default(),
             instance,
             adapter,
             window: None,
@@ -1768,6 +1809,7 @@ impl SavedSceneRenderer {
     }
 
     /// Opens the window's lot on this thread: there is no frame without it.
+    /// An open lot that was edited keeps its picture until the new one is ready.
     fn open_now(
         &mut self,
         game: &Path,
@@ -1776,11 +1818,12 @@ impl SavedSceneRenderer {
     ) -> Result<()> {
         let lot_id = selection.key.instance;
         let state = LotState::read(sources, lot_id)?;
-        if !matches!(self.lots.get(&lot_id), Some((opened, ..)) if *opened == state) {
-            let lot = self.opening(game, selection, sources)?(&AtomicBool::new(false))?;
-            let sims = sims::Scene::sharing(&self.device, &self.sim_colors)?;
-            self.lots.insert(lot_id, (state, lot, sims));
+        if self.lots.contains_key(&lot_id) {
+            return self.follow_edit(lot_id, state, sources);
         }
+        let lot = self.opening(game, selection, sources)?(&AtomicBool::new(false))?;
+        let sims = sims::Scene::sharing(&self.device, &self.sim_colors)?;
+        self.lots.insert(lot_id, (state, lot, sims));
         Ok(())
     }
 
@@ -1798,7 +1841,9 @@ impl SavedSceneRenderer {
         });
         self.loader = loader;
         if let Some((lot_id, state, mut lot)) = opened {
-            lot.set_watched(false);
+            self.rebuilds.opened(lot_id);
+            let shown = self.window.as_ref().is_some_and(|w| w.lot == lot_id);
+            lot.set_watched(shown);
             let sims =
                 sims::Scene::sharing(&self.device, &self.sim_colors).unwrap_or_else(|error| {
                     eprintln!("Sims of lot {lot_id:016X}: {error:#}");
@@ -1905,6 +1950,7 @@ impl SavedSceneRenderer {
 
     fn close_lot(&mut self, lot: u64) {
         self.loader.withdraw(lot);
+        self.rebuilds.withdraw(lot);
         if let Some((_, lot, sims)) = self.lots.remove(&lot) {
             lot_loader::discard((lot, sims));
         }
@@ -1952,7 +1998,7 @@ impl SavedSceneRenderer {
                 lot.release_rain();
             }
         }
-        let (_, lot, sims) = self
+        let (opened, lot, sims) = self
             .lots
             .get_mut(&lot_id)
             .context("requested saved lot is unavailable")?;
@@ -1986,7 +2032,14 @@ impl SavedSceneRenderer {
         lot.set_force_high_lod(high_lod);
         if let Some((sources, _)) = live {
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
-            sources.refresh_structure(lot, lot_id, (&self.device, &self.queue, &self.preview))?;
+            // Until an edit is rebuilt the live surfaces belong to other walls.
+            if *opened == LotState::read(Some(sources), lot_id)? {
+                sources.refresh_structure(
+                    lot,
+                    lot_id,
+                    (&self.device, &self.queue, &self.preview),
+                )?;
+            }
         }
         let frame = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,
@@ -2080,6 +2133,13 @@ impl SavedSceneRenderer {
         lot.set_suppressed_models(&suppressed);
         lot.set_faded_models(&faded);
         lot.set_geometry_states(&geometry);
+        if let Some((sources, _)) = live {
+            let gone = sources.materials.gone(lot.light_owners())?;
+            if lot.set_gone_lights(&gone) {
+                let owners = lot.light_owners().len();
+                eprintln!("ROOM_LIGHTS gone={} of={owners}", gone.len());
+            }
+        }
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)
@@ -2504,8 +2564,12 @@ mod tests {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
         let lots = std::env::var("OPENHOOD_DETAIL_LOTS").context("set OPENHOOD_DETAIL_LOTS")?;
-        let worker =
-            SavedSceneWorker::start(Path::new(&game), Path::new(&save), None, spatial_ready)?;
+        let worker = SavedSceneWorker::start(
+            Path::new(&game),
+            SavedLotSelection::open(Path::new(&save))?,
+            None,
+            spatial_ready,
+        )?;
         let requests = worker.requests.clone().unwrap();
         let ask = |lot| {
             let mut details = requests.details.lock().unwrap();
@@ -2817,7 +2881,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let slot = directory.path().join("Fixture.sims3");
         std::fs::create_dir(&slot)?;
-        let error = SavedSceneWorker::start(directory.path(), &slot, None, spatial_ready)
+        let error = SavedLotSelection::open(&slot)
             .err()
             .expect("empty save must be rejected before creating a GPU device");
         assert!(format!("{error:#}").contains("contains no .nhd worlds"));
@@ -2842,8 +2906,11 @@ mod tests {
         let produce = unsafe { library.get::<ProduceFrame>(b"oh_saved_produce_frame") }?;
         assert_eq!(produce(lot_id), 0);
         {
-            let binding =
-                SavedSceneBinding::attach(Path::new(&dll), Path::new(&game), Path::new(&save))?;
+            let binding = SavedSceneBinding::attach(
+                Path::new(&dll),
+                Path::new(&game),
+                SavedLotSelection::open(Path::new(&save))?,
+            )?;
             let requests = binding._worker.requests.as_ref().unwrap();
             assert_eq!(
                 requests.details.lock().unwrap().status(0, 0),
@@ -2892,8 +2959,12 @@ mod tests {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
         let lot = SavedLotSelection::open(Path::new(&save))?.key.instance;
-        let worker =
-            SavedSceneWorker::start(Path::new(&game), Path::new(&save), None, spatial_ready)?;
+        let worker = SavedSceneWorker::start(
+            Path::new(&game),
+            SavedLotSelection::open(Path::new(&save))?,
+            None,
+            spatial_ready,
+        )?;
         let requests = worker.requests.as_ref().unwrap();
         let mut frames = 0;
         let mut frame = || -> Result<LotFrameStatus> {

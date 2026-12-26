@@ -417,6 +417,8 @@ pub(crate) fn flight_through_the_tool(
         start,
         end,
         target: kind::OBJECT,
+        from: kind::FLOOR,
+        eye: [0.; 3],
         turn: stair.orientation as i32,
         dimensions: None,
         stairs: (saved.len() as u32, false),

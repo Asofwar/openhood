@@ -9,6 +9,10 @@ use std::{
 
 use super::{edit, Level, LotGeometry, PortalCheckCache, Square, Unsupported};
 use crate::route_search::unreadable;
+#[cfg(native_stubs)]
+use crate::saved_world_routing::LotGround;
+#[cfg(native_stubs)]
+use oh_formats::lot_routing::{Geometry, GeometryData, LevelGeometryRef};
 use oh_formats::lot_routing::{ObjectShape, ShapeGroup};
 
 /// Centre in lot XZ and radius.
@@ -60,6 +64,7 @@ struct LotEdits {
     unplaced: BTreeSet<u64>,
     outlines: Outlines,
     arrived: Vec<crate::saved_world_routing::Settled>,
+    ground: Option<Arc<LotGround>>,
 }
 
 /// The edits behind the tables that [`apply_updates`] made last.
@@ -107,7 +112,13 @@ pub(crate) fn apply_updates(
     let stale = routing.stale_shapes();
     let outlines = routing.outlines();
     let settled = routing.settled();
-    if removed.is_empty() && stale.is_empty() && outlines.is_empty() && settled.is_empty() {
+    let grounds = routing.grounds();
+    if removed.is_empty()
+        && stale.is_empty()
+        && outlines.is_empty()
+        && settled.is_empty()
+        && grounds.is_empty()
+    {
         return applied;
     }
     // A shape that stands elsewhere is not on its saved lot and level.
@@ -161,6 +172,7 @@ pub(crate) fn apply_updates(
                 .into_iter()
                 .map(|(_, shape)| shape.clone())
                 .collect(),
+            ground: grounds.get(id).cloned(),
             ..here.remove(&at).unwrap_or_default()
         };
         if edits == LotEdits::default() {
@@ -175,6 +187,9 @@ pub(crate) fn apply_updates(
         } else {
             geometry.update(&removed, stale, &unplaced, &edits.outlines);
             geometry.settle(edits.arrived.iter());
+            if let Some(ground) = &edits.ground {
+                geometry.draw_ground(ground);
+            }
         }
         applied.lots.insert(*id, edits);
     }
@@ -438,6 +453,55 @@ impl LotGeometry {
         }
         self.levels = levels;
         self.updates = Arc::new(changes);
+        self.prepared = Arc::default();
+    }
+
+    /// Adds the materials of the ground to a lot that was saved without them.
+    #[cfg(native_stubs)]
+    pub(super) fn draw_ground(&mut self, ground: &LotGround) {
+        const MATERIAL: i8 = 22;
+        const PATCH: u32 = 9;
+        const LOT: u32 = 7;
+        const FILLED: u32 = 0x200;
+
+        let Some(at) = self.levels.iter().position(|level| level.floor == 0) else {
+            return;
+        };
+        let lot = self.placement.id();
+        let root = self.root_square();
+        let register = Arc::make_mut(&mut self.register);
+        let level = Arc::make_mut(&mut self.levels[at]);
+        let whole = level.entries.iter().map(|entry| entry.geometry_id);
+        let whole = whole.filter_map(|id| Some((id, register.record(id)?)));
+        let whole = whole
+            .filter(|(_, record)| record.kind == LOT && record.owner == Some(lot))
+            .find(|(_, record)| matches!(record.data, GeometryData::Shape { .. }))
+            .map(|(id, _)| id);
+        if let Some(id) = whole {
+            register.set_cost(id, ground.cost);
+        }
+        for (index, patch) in (0u64..).zip(&ground.patches) {
+            let group = ShapeGroup::new(vec![patch.contour.clone()]);
+            let selector = MATERIAL as u8;
+            let shape = ObjectShape {
+                index: 1,
+                lot,
+                owner: index << 16 | u64::from(selector) << 8 | 5,
+                clearance: 0.,
+                flags: u32::from_le_bytes([0, selector, 0, 4]),
+                level_offset: 0,
+                options: patch.material,
+                groups: vec![group.clone()],
+            };
+            let fresh = Geometry::direct(PATCH, shape, patch.cost, &[]);
+            let geometry_id = register.append(&fresh) + 1;
+            let entry = level.entries.len() as u32;
+            level.entries.push(LevelGeometryRef {
+                geometry_id,
+                metadata: FILLED,
+            });
+            level.add_group(root, entry, &group, 0.);
+        }
         self.prepared = Arc::default();
     }
 

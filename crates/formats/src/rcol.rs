@@ -21,7 +21,7 @@ mod skin;
 
 pub use material::{IndicatorMaterial, MaterialVariant};
 pub use mesh::{
-    FullBrightMaterial, GeometryState, LitRoom, LitRoomPart, Mesh, MeshPart, TextureBinding,
+    Blend, FullBrightMaterial, GeometryState, LitRoom, LitRoomPart, Mesh, MeshPart, TextureBinding,
 };
 pub use particle_anim::{AnimMaterial, AnimVertex, ParticleAnimation, PARTICLE_ANIM_SHADER};
 pub use particle_jet::{
@@ -51,10 +51,10 @@ pub const FULL_BRIGHT_SHADER: u32 = 0x14FA_335E;
 /// CASRoom, the technique of a room whose light is baked into a second map.
 pub const CAS_ROOM_SHADER: u32 = 0x94B9_A835;
 
-/// GlassForObjects, which blends its Diffuse colour over the scene.
+/// GlassForObjects, which blends its unlit Diffuse colour over the scene.
 pub const GLASS_FOR_OBJECTS_SHADER: u32 = 0x492E_CA7C;
 
-/// Additive, a glow that a view along the normal of the surface shows.
+/// Additive, a glow that adds its colour to the scene.
 pub const ADDITIVE_SHADER: u32 = 0x5AF1_6731;
 
 /// The Phong technique that blends by the alpha of its diffuse map.

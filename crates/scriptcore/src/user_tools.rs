@@ -331,9 +331,7 @@ fn idle_line(tool: u32, reason: &anyhow::Error) -> String {
 /// Names a tool that did nothing on a press, or that could not be taken. The
 /// scripts hear nothing of it.
 fn trace_idle(tool: u32, reason: &anyhow::Error) {
-    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-        eprintln!("{}", idle_line(tool, reason));
-    }
+    eprintln!("{}", idle_line(tool, reason));
     #[cfg(test)]
     IDLE.with_borrow_mut(|lines| lines.push(idle_line(tool, reason)));
 }

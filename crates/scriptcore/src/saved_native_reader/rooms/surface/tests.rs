@@ -325,7 +325,28 @@ fn a_lot_saved_without_contours_answers_with_its_own_ground() -> Result<()> {
         // A floor answers by itself, and a hole in it has nothing to say.
         assert_eq!(terrain_surface::index(0.5, 0.1, 1), 6);
         assert_eq!(terrain_surface::index(0.5, 0.9, 1), 0);
+        // Routes to the lot in focus go by the outlines of its materials.
+        crate::saved_native_reader::lot_focus::set_focus_lot(ID);
+        let readers = crate::saved_native_reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let drawn = &reader.routing.as_ref().unwrap().grounds()[&ID];
+        let patches: Vec<_> = drawn.patches.iter().collect();
+        if ground == 0 {
+            assert!(patches.is_empty(), "{patches:?}");
+        } else {
+            let [patch] = patches[..] else {
+                panic!("{patches:?}");
+            };
+            assert_eq!((patch.material, patch.cost), (1, 1.));
+            assert_eq!(patch.contour, [[0., 0.], [2., 0.], [2., 2.], [0., 2.]]);
+        }
+        drop(readers);
         assert!(crate::saved_native_reader::take_refusals().is_empty());
+        // A house of the library brings a ground of its own.
+        crate::saved_native_reader::inventory::finish_lot(ID, &[]);
+        let readers = crate::saved_native_reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(reader.routing.as_ref().unwrap().grounds().is_empty());
     }
     Ok(())
 }
@@ -336,4 +357,11 @@ fn names_keep_table_order_and_original_text() {
     assert_eq!(terrain_name(xml.as_bytes(), 0).unwrap(), "X");
     assert_eq!(terrain_name(xml.as_bytes(), 1).unwrap(), "Я & Z");
     assert_eq!(terrain_name(xml.as_bytes(), 2).unwrap(), "Unknown");
+}
+
+#[test]
+fn ground_costs_are_named_in_tenths() {
+    let xml = r#"<Table><TerrainType name="A" cost="10.0"><Texture name="T"/></TerrainType>
+        <TerrainType name="B" cost="25.0"/><TerrainType name="C"/></Table>"#;
+    assert_eq!(costs(xml.as_bytes()).unwrap(), [1., 2.5, 1.]);
 }

@@ -81,7 +81,7 @@ pub(crate) fn buy_and_draw(lot: u64) -> [i64; 2] {
         let [x, y, z] = object_position(source.id);
         let target = (-6..=6)
             .flat_map(|dx| (-6..=6).map(move |dz| [x + dx as f32, y, z + dz as f32]))
-            .find(|&at| can_place(id, aim(id, at, false), true, 0, false));
+            .find(|&at| can_place(id, grid::aim(id, at, false), true, 0, false));
         if let Some(target) = target {
             open_ground = Some(target);
             bought = Some((id, target));

@@ -213,6 +213,8 @@ impl Player {
             return orders;
         }
         raw.events.clear();
+        // Another window may have the keyboard of the user meanwhile.
+        raw.focused = true;
         let mut last = *self.last.get_or_insert(now);
         while let Some(step) = self
             .steps
@@ -317,11 +319,14 @@ mod tests {
     }
 
     fn feed(player: &mut Player, ms: u64, events: Vec<Event>) -> (Vec<Event>, Vec<Order>) {
+        let plays = player.steps.peek().is_some();
         let mut raw = egui::RawInput {
             events,
+            focused: false,
             ..Default::default()
         };
         let orders = player.feed(Duration::from_millis(ms), 2., &mut raw);
+        assert_eq!(raw.focused, plays);
         (raw.events, orders)
     }
 

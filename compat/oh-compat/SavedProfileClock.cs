@@ -32,7 +32,8 @@ namespace OpenHood.Compat
             if (sceneReady == null)
                 throw new ArgumentNullException("sceneReady");
             var householdType = gameplay.GetType("Sims3.Gameplay.CAS.Household", true);
-            if (!householdType.IsInstanceOfType(savedHousehold))
+            // A new game has no household yet, so only its scene is checked.
+            if (savedHousehold != null && !householdType.IsInstanceOfType(savedHousehold))
                 throw new ArgumentException("Expected the exact restored household object.", "savedHousehold");
 
             this.savedHousehold = savedHousehold;
@@ -117,7 +118,8 @@ namespace OpenHood.Compat
         private void RequireLiveSave()
         {
             bool ready = sceneReady();
-            bool active = ReferenceEquals(activeHousehold.GetValue(null, null), savedHousehold);
+            bool active = savedHousehold == null
+                || ReferenceEquals(activeHousehold.GetValue(null, null), savedHousehold);
             if (ready && active)
                 return;
             string failed = ready ? "the saved household is not active"
@@ -184,12 +186,18 @@ namespace OpenHood.Compat
         internal static SavedProfileFrameDriver RegisterLive(Assembly gameplay, Assembly simInterface, object savedHousehold,
             ulong lotId, Func<bool> sceneReady, Action checkFrame, bool profile)
         {
+            bool newGame = savedHousehold == null;
+            if (profile && newGame)
+                throw new ArgumentNullException("savedHousehold");
             // A measurement accepts live mode only.
-            var inState = profile ? SavedProfileFrameDriver.BindLiveState(gameplay) : LiveState.BindFollowed(gameplay);
+            var inState = profile ? SavedProfileFrameDriver.BindLiveState(gameplay)
+                : LiveState.BindFollowed(gameplay, newGame);
             Func<bool> ready = () => sceneReady() && inState();
             var driver = new SavedProfileFrameDriver(lotId, ready);
             var controls = profile ? null : SavedProfileSpeed.BindSpeed(gameplay, simInterface, "User");
-            Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface) : new Action(() => controls(1));
+            // The choice of a household pauses the game itself.
+            Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface)
+                : newGame ? new Action(() => { }) : new Action(() => controls(1));
             Register(gameplay, savedHousehold, ready, start, () =>
             {
                 driver.AdvanceFrame();

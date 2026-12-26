@@ -39,9 +39,15 @@ struct SlotPackage {
     package: Arc<Package>,
 }
 
-/// The active household's lot and the saved world containing its geometry.
+/// Writes the UTF-16 path of the file that a request for the named installed
+/// world loads, and returns its length, or 0 when there is none.
+pub type InstalledWorldPathV1 = unsafe extern "system" fn(*const u16, u32, *mut u16, u32) -> u32;
+/// The export with the ABI of [`InstalledWorldPathV1`].
+pub const INSTALLED_WORLD_PATH_V1: &[u8] = b"oh_installed_world_path_v1";
+
+/// The lot a session starts with and the world containing its geometry.
 pub struct SavedLotSelection {
-    /// Path to the `.nhd` in the selected save slot.
+    /// Path to the `.nhd` in the selected save slot, or to an installed `.world`.
     pub world: PathBuf,
     /// Exact LDES resource key in the selected world.
     pub key: Tgi,
@@ -60,6 +66,19 @@ impl SavedLotSelection {
             world: slot.worlds[slot.active_world].path.clone(),
             key,
         })
+    }
+
+    /// Selects the lot of a new game in an installed `.world`. No household is
+    /// active yet, so the session starts with the first lot of the file.
+    pub fn first_lot(world: PathBuf) -> Result<Self> {
+        let package = Package::open(&world).context("open the installed world")?;
+        let key = package
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES)
+            .find_map(|entry| lot_key(&package, entry.tgi.instance))
+            .context("the installed world has no lot")?;
+        Ok(Self { world, key })
     }
 
     /// Lists the ordinary lot managers available from the active saved world.
@@ -492,6 +511,11 @@ mod tests {
             false,
         )?;
         fs::write(&home, writer.finish()?)?;
+
+        // A new game starts with the first lot that has both of its records.
+        let selected = SavedLotSelection::first_lot(home.clone())?;
+        assert_eq!((selected.world, selected.key), (home.clone(), lot));
+        assert!(SavedLotSelection::first_lot(travel).is_err());
 
         let selected = SavedLotSelection::open(&slot_path)?;
         assert_eq!(selected.world, home);

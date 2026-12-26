@@ -202,7 +202,7 @@ mod save_slot;
 mod tattoo;
 #[cfg(any(native_stubs, test))]
 mod weather;
-pub use save_slot::SavedLotSelection;
+pub use save_slot::{InstalledWorldPathV1, SavedLotSelection, INSTALLED_WORLD_PATH_V1};
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod commands;
