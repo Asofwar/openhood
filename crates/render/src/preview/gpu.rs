@@ -185,6 +185,15 @@ pub struct InteriorLightmapPart {
     pub uv_scale: f32,
 }
 
+/// One part of a model whose light is baked into a map of its second UV set.
+#[derive(Clone, Copy, Debug)]
+pub struct BakedLightPart {
+    /// Index into the light maps passed with the parts.
+    pub lightmap: usize,
+    /// Factor of the light map, to which the technique adds 0.25.
+    pub strength: [f32; 3],
+}
+
 /// A part that mixes with the solid scene.
 struct Overlay {
     part: usize,
@@ -275,6 +284,13 @@ impl GpuMesh {
     pub fn suppress_part(&mut self, part: usize) {
         if let Some(range) = self.draws.get_mut(part) {
             range.end = range.start;
+        }
+    }
+
+    /// Draw one part from a range that [`PreparedMesh::append_triangles`] gave.
+    pub fn set_part_draw(&mut self, part: usize, range: Range<u32>) {
+        if let Some(draw) = self.draws.get_mut(part) {
+            *draw = range;
         }
     }
 
@@ -1486,6 +1502,61 @@ impl PreviewRenderer {
             uvs,
             parts,
             effects,
+        });
+        Ok(())
+    }
+
+    /// Lights parts of a model by a baked map alone. `uvs` holds the second UV
+    /// set of every vertex, and `lightmaps` holds linear values.
+    pub fn set_mesh_baked_light(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        uvs: &[[f32; 2]],
+        lightmaps: &[&GpuImage],
+        parts: &[Option<BakedLightPart>],
+    ) -> Result<()> {
+        ensure!(
+            uvs.len() == mesh.vertex_count
+                && parts.len() == mesh.draws.len()
+                && parts.iter().flatten().all(|part| {
+                    part.lightmap < lightmaps.len()
+                        && part.strength.iter().all(|value| value.is_finite())
+                }),
+            "invalid baked light"
+        );
+        let parts = parts
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&part, &image)| {
+                let (part, image) = part.zip(image)?;
+                let [r, g, b] = part.strength;
+                // The zero in the third word tells it from the maps of a lot.
+                let params = device.create_buffer_init(&util::BufferInitDescriptor {
+                    label: Some("Baked light material"),
+                    contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 0., 1.]]),
+                    usage: BufferUsages::UNIFORM,
+                });
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (
+                        &mesh.materials.bindings[image].view,
+                        &lightmaps[part.lightmap].view,
+                    ),
+                    &params,
+                ))
+            })
+            .collect();
+        mesh.interior_lightmaps = Some(InteriorLightmapMesh {
+            uvs: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Baked light coordinates"),
+                contents: bytemuck::cast_slice(uvs),
+                usage: BufferUsages::VERTEX,
+            }),
+            parts,
+            effects: Vec::new(),
         });
         Ok(())
     }

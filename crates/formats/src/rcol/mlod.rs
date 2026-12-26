@@ -82,30 +82,39 @@ impl super::Rcol<'_> {
                 self.chunk(mesh.index_buffer, b"IBUF", "geometry state indices")?
                     .data,
             )?;
-            for (name, [start, min_vertex, count, triangles]) in mesh.geometry_states {
-                let index_count = (triangles as usize)
-                    .checked_mul(3)
-                    .ok_or(Error::Invalid("geometry state triangles"))?;
-                let indices = index.read(start as usize, index_count)?;
-                let end = min_vertex
-                    .checked_add(count)
-                    .ok_or(Error::Invalid("geometry state vertices"))?;
-                if indices
-                    .iter()
-                    .any(|&i| i < min_vertex || i >= end || i as usize >= mesh.vertex_count)
-                {
-                    return Err(Error::Invalid("geometry state index"));
-                }
+            for &(name, range) in &mesh.geometry_states {
                 variants.push(GeometryVariant {
                     lod: lod.tgi,
                     group,
                     name,
-                    indices,
+                    indices: state_indices(&index, &mesh, range)?,
                 });
             }
         }
         Ok(variants)
     }
+}
+
+/// Triangles of one geometry state, relative to the vertices of its group.
+pub(super) fn state_indices(
+    index: &super::ibuf::IndexBuffer<'_>,
+    mesh: &Group,
+    [start, min_vertex, count, triangles]: [u32; 4],
+) -> Result<Vec<u32>, Error> {
+    let index_count = (triangles as usize)
+        .checked_mul(3)
+        .ok_or(Error::Invalid("geometry state triangles"))?;
+    let indices = index.read(start as usize, index_count)?;
+    let end = min_vertex
+        .checked_add(count)
+        .ok_or(Error::Invalid("geometry state vertices"))?;
+    if indices
+        .iter()
+        .any(|&i| i < min_vertex || i >= end || i as usize >= mesh.vertex_count)
+    {
+        return Err(Error::Invalid("geometry state index"));
+    }
+    Ok(indices)
 }
 
 /// One mesh group sharing a buffer range and a material.

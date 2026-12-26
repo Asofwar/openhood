@@ -87,7 +87,7 @@ pub(crate) fn submit(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + S
 
 /// A fire-and-forget request starts at a simulation boundary, after the
 /// managed caller has regained control.
-pub(super) fn enqueue(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
+pub(crate) fn enqueue(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
     lock().batches.push_back(Batch {
         requests: requests.into(),
         results: Vec::new(),

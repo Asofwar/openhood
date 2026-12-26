@@ -194,6 +194,7 @@ impl LiveMedia {
                     let frame = TextureFrame {
                         key,
                         index: LIVE_BIT | revision as usize,
+                        linear: false,
                     };
                     Input::Live(frame, texture)
                 };
@@ -279,6 +280,8 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
             source_groups: (0..count).map(Some).collect(),
             overlay_slots: Box::default(),
             media_parts: Box::default(),
+            geometry_states: Box::default(),
+            lit_room: None,
             mesh,
             colors: vec![Vec::new(); count],
             fullbright_parts: Box::default(),
