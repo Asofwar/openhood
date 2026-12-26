@@ -307,26 +307,42 @@ fn a_created_car_has_the_steering_type_of_its_catalog_component() -> anyhow::Res
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR with the base game catalog"]
 fn installed_taxi_follows_a_route_handed_to_it() -> anyhow::Result<()> {
+    assert_eq!(start_installed(0, 0xAA2)?, Body::Car);
+    Ok(())
+}
+
+/// Both paddle boats of the expansion start with their own body.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with EP10"]
+fn installed_paddle_boats_follow_a_route_handed_to_them() -> anyhow::Result<()> {
+    for instance in [0x98_B28A, 0x98_B46D] {
+        assert_eq!(start_installed(0x9000_0000, instance)?, Body::Paddleboat);
+    }
+    Ok(())
+}
+
+/// Creates the vehicle of an installed catalog entry, starts its route and
+/// returns the body that follows it.
+fn start_installed(group: u32, instance: u64) -> anyhow::Result<Body> {
     use anyhow::Context;
     let _guard = super::super::super::TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _world = mount_empty()?;
-    let taxi = oh_dbpf::Tgi {
+    let catalog = oh_dbpf::Tgi {
         type_id: oh_formats::types::OBJD,
-        group: 0,
-        instance: 0xAA2,
+        group,
+        instance,
     };
     let definition =
-        crate::object_factory::saved_or_catalog(taxi)?.context("missing taxi definition")?;
+        crate::object_factory::saved_or_catalog(catalog)?.context("missing vehicle definition")?;
     let link = oh_formats::objd::parse(&definition)?
         .model_link
-        .context("missing taxi object key")?;
-    let objk = crate::object_factory::saved_or_catalog(link)?.context("missing taxi OBJK")?;
-    let (handle, car) = hand_route_to_catalog_vehicle(&objk, taxi)?;
+        .context("missing vehicle object key")?;
+    let objk = crate::object_factory::saved_or_catalog(link)?.context("missing vehicle OBJK")?;
+    let (handle, car) = hand_route_to_catalog_vehicle(&objk, catalog)?;
     assert!(start_route(handle, [0; 16], 0));
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
-    assert_eq!(reader.routes.followers[&car].body, Body::Car);
-    Ok(())
+    Ok(reader.routes.followers[&car].body)
 }

@@ -241,4 +241,5 @@ pub(in crate::saved_native_reader) fn check_mounted_motion(handle: u32, guid: u6
 }
 
 mod animated;
+mod boats;
 mod outcomes;

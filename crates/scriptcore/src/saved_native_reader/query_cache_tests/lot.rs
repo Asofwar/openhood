@@ -4,6 +4,7 @@ use super::*;
 use anyhow::Context;
 use oh_world::native_objects;
 
+mod contours;
 mod loaded;
 
 fn member(guid: u64, parent: Option<u64>) -> NativeObjectState {

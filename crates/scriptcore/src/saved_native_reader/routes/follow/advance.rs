@@ -184,7 +184,7 @@ pub(crate) fn routing_motion(guid: u64) -> Option<[[f32; 3]; 2]> {
 
 fn blocked(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
     let actor = &reader.routes.followers[&guid];
-    if !matches!(actor.body, Body::Simple | Body::Animated) {
+    if !matches!(actor.body, Body::Simple | Body::Animated | Body::Paddleboat) {
         return Ok(false);
     }
     let Some(SavedPayload::Route(route)) = reader.payloads.get(actor.slot).and_then(Option::as_ref)
@@ -195,7 +195,7 @@ fn blocked(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
     super::super::obstruction::near_end(
         reader,
         guid,
-        transform(reader, guid)?.position,
+        actor.motion.reference(transform(reader, guid)?),
         actor.paths.get(actor.index..).ok_or(Unsupported)?,
         actor.motion.distance(),
         &route,
