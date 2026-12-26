@@ -130,6 +130,9 @@ impl Stamp {
     }
 }
 
+/// An XML document of the scripts.
+const DOCUMENT: u32 = 0x0333_406C;
+
 struct File {
     path: PathBuf,
     label: String,
@@ -140,6 +143,17 @@ struct File {
 }
 
 impl File {
+    /// Whether the resource is one that only the world of this file has. The
+    /// game mounts a world while it is played and no other world beside it,
+    /// so that a document of one town must not answer in the next one.
+    fn keeps_to_itself(&self, key: &Tgi) -> bool {
+        key.type_id == DOCUMENT
+            && self
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("world"))
+    }
+
     fn open(&self) -> Result<Package> {
         ensure!(
             Stamp::read(&self.path)? == self.stamp,
@@ -362,6 +376,9 @@ impl Vfs {
                 };
                 for (entry, node) in archive.entries().iter().enumerate() {
                     let tgi = node.tgi;
+                    if file.keeps_to_itself(&tgi) {
+                        continue;
+                    }
                     if self
                         .get(&tgi)
                         .is_some_and(|first| first.package > package as u32)
@@ -733,7 +750,7 @@ fn open_optional(files: Vec<File>) -> Result<Vec<File>> {
 
 fn build_index(files: &[File]) -> Result<(Vec<ResourceRef>, usize)> {
     ensure!(u32::try_from(files.len()).is_ok(), "too many packages");
-    let indices: Vec<Result<Vec<Tgi>>> = files
+    let indices: Vec<Result<Vec<(u32, Tgi)>>> = files
         .par_iter()
         .map(|file| {
             let opened;
@@ -750,21 +767,21 @@ fn build_index(files: &[File]) -> Result<(Vec<ResourceRef>, usize)> {
                 "too many entries in {}",
                 file.path.display()
             );
-            Ok(entries.iter().map(|entry| entry.tgi).collect())
+            Ok(entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !file.keeps_to_itself(&entry.tgi))
+                .map(|(row, entry)| (row as u32, entry.tgi))
+                .collect())
         })
         .collect();
     let mut rows = Vec::new();
     for (package, index) in indices.into_iter().enumerate() {
-        rows.extend(
-            index?
-                .into_iter()
-                .enumerate()
-                .map(|(entry, tgi)| ResourceRef {
-                    tgi,
-                    package: package as u32,
-                    entry: entry as u32,
-                }),
-        );
+        rows.extend(index?.into_iter().map(|(entry, tgi)| ResourceRef {
+            tgi,
+            package: package as u32,
+            entry,
+        }));
     }
     rows.par_sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
     let total = rows.len();

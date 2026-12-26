@@ -11,7 +11,7 @@ use oh_dbpf::Tgi;
 use crate::{File, ResourceRef};
 
 const MAGIC: &[u8; 5] = b"OHVFS";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const ROW_BYTES: usize = 24;
 
 pub(super) fn manifest(files: &[File]) -> Vec<u8> {
