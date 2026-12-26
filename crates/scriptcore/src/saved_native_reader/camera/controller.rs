@@ -134,11 +134,17 @@ pub(crate) fn entry(value: i8) -> i8 {
     }
 }
 
+/// The longest step of a camera in seconds. After a longer frame the original
+/// moves its camera by this much and drops the rest, so that a player sees the
+/// whole flight over the town also when the first frames after a load are slow.
+const LONGEST_STEP: f32 = 0.5;
+
 pub(in crate::saved_native_reader) fn advance(
     reader: &mut Reader,
     seconds: f32,
     delta: [f32; 2],
 ) -> (bool, Option<bool>) {
+    let seconds = seconds.min(LONGEST_STEP);
     if reader.camera_controller_type == super::cas::CONTROLLER {
         super::cas::advance(reader, seconds);
         return (false, None);
