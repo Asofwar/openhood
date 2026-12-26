@@ -15,7 +15,7 @@ pub fn definition_key(lot_id: u64, definition: i32) -> Tgi {
     let group = match definition {
         0 => 0x002E_7B0E,
         1 => 0x002E_7CF1,
-        3 => 0x002E_7CF3,
+        PLATFORM => 0x002E_7CF3,
         _ => 0x002E_7CF0,
     };
     Tgi {
@@ -23,6 +23,31 @@ pub fn definition_key(lot_id: u64, definition: i32) -> Tgi {
         group,
         instance: lot_id,
     }
+}
+
+/// The definition of platform rooms, the newest of the four.
+pub const PLATFORM: i32 = 3;
+
+/// The first version of the room manager that has a grid of [`PLATFORM`] rooms.
+const FIRST_WITH_PLATFORMS: u16 = 11;
+
+/// The grid of [`PLATFORM`] rooms that the engine makes for a lot of an earlier
+/// version, which has none: room 0 everywhere. `None` if the room manager,
+/// whose lists have the version, is of a later one.
+pub fn platforms_of_old_lot(classification: &[u8], dimensions: [u32; 3]) -> Option<Vec<u8>> {
+    let version = u16::from_le_bytes(*classification.first_chunk()?);
+    if version >= FIRST_WITH_PLATFORMS {
+        return None;
+    }
+    let cells = dimensions
+        .iter()
+        .try_fold(8usize, |size, &n| size.checked_mul(n as usize))?;
+    let mut grid = vec![0; cells.checked_add(16)?];
+    let header = [1, dimensions[0], dimensions[1], dimensions[2]];
+    for (field, value) in grid.chunks_exact_mut(4).zip(header) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    Some(grid)
 }
 
 /// The definition that gives an object's Location its room. Scripts name
@@ -225,6 +250,21 @@ mod tests {
         assert_eq!(grid.room([2.0, 0.0], 0), None);
         assert_eq!(grid.room([-0.1, 0.0], 0), None);
         assert_eq!(grid.room([0.0, 0.0], 2), None);
+    }
+
+    #[test]
+    fn a_lot_of_an_earlier_version_has_room_zero_in_the_platform_grid() {
+        for version in [9_u16, 10] {
+            let bytes = platforms_of_old_lot(&version.to_le_bytes(), [2, 3, 4]).unwrap();
+            let grid = parse(&bytes).unwrap();
+            assert_eq!(grid.dimensions(), [2, 3, 4]);
+            assert_eq!(grid.room_in_sector([1, 2], 3, 3), Some(0));
+            assert_eq!(grid.room_in_sector([2, 2], 3, 3), None);
+        }
+        for version in [11_u16, 13] {
+            assert!(platforms_of_old_lot(&version.to_le_bytes(), [2, 3, 4]).is_none());
+        }
+        assert!(platforms_of_old_lot(&[9], [2, 3, 4]).is_none());
     }
 
     #[test]

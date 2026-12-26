@@ -240,7 +240,11 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
     for (guid, sounds) in pending {
         super::resume_object_sounds(world, guid, sounds);
     }
+    // Nothing on a lot that was just placed is in use.
+    super::routes::deck_owners::settle(lot, |_| true);
 }
+
+pub(crate) use super::routes::deck_owners::lists_without_owners;
 
 pub(crate) fn sea_level() -> Option<f32> {
     READERS

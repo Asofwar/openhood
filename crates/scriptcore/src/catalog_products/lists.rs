@@ -416,6 +416,13 @@ pub(crate) fn pool_owner() -> Option<Tgi> {
     helper("PoolHelper", "Sims3.Gameplay.Pools.Pool")
 }
 
+pub(crate) fn fountain_owner() -> Option<Tgi> {
+    helper(
+        "FountainHelper",
+        "Sims3.Gameplay.Objects.Environment.BuildableFountain",
+    )
+}
+
 /// The object that the engine places for a built part. The original finds it
 /// by the number that the installed name table gives the name; the catalog
 /// name of the product is a text key.

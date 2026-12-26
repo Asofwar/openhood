@@ -644,6 +644,28 @@ fn read_lot_resource(package: &oh_dbpf::Package, key: Tgi) -> Result<std::borrow
     Ok(package.read(entry)?)
 }
 
+/// The rooms of a lot in one definition. A lot of an earlier version has no
+/// platform rooms; the engine makes that grid, with room 0 everywhere.
+pub(super) fn room_grid(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    definition: i32,
+    dimensions: [u32; 3],
+) -> Result<std::borrow::Cow<'_, [u8]>> {
+    use lot::rooms;
+
+    let key = rooms::definition_key(lot_id, definition);
+    let saved = read_lot_resource(package, key);
+    // A grid that is there and cannot be read stays an error.
+    if definition != rooms::PLATFORM || package.entries().iter().any(|entry| entry.tgi == key) {
+        return saved;
+    }
+    let made = read_lot_resource(package, rooms::classification_key(lot_id))
+        .ok()
+        .and_then(|bytes| rooms::platforms_of_old_lot(&bytes, dimensions));
+    made.map_or(saved, |grid| Ok(grid.into()))
+}
+
 fn saved_lot_point(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -1189,7 +1211,7 @@ pub(super) fn lot_location_on_lot(
     use lot::rooms;
 
     let (local, dimensions, lowest, level) = saved_lot_point(package, lot_id, position, true)?;
-    let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
+    let bytes = room_grid(package, lot_id, definition, dimensions)?;
     let grid = rooms::parse(&bytes)?;
     ensure!(
         grid.dimensions() == dimensions,
@@ -1249,11 +1271,11 @@ fn lot_point_level(
     let level = view
         .floor_level_checked(point, floor_test)
         .map_err(|_| anyhow::anyhow!("cannot determine the lot floor at the position"))?;
-    let bytes = read_lot_resource(package, lot::rooms::definition_key(lot_id, definition))?;
-    let grid = lot::rooms::parse(&bytes)?;
     let dimensions = view
         .grid_dimensions()
         .map_err(|_| anyhow::anyhow!("invalid LDES dimensions"))?;
+    let bytes = room_grid(package, lot_id, definition, dimensions)?;
+    let grid = lot::rooms::parse(&bytes)?;
     ensure!(
         grid.dimensions() == dimensions,
         "room grid does not match LDES"
@@ -1302,8 +1324,11 @@ pub(super) fn room_at_lot_tile(
             instance: lot_id,
         },
     )?;
-    let lowest = lot::parse_description(&ldes)?.level_range[0];
-    let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
+    let description = lot::parse_description(&ldes)?;
+    let [lowest, highest] = description.level_range;
+    let [width, depth] = description.dimensions;
+    let levels = u32::try_from(i64::from(highest) - i64::from(lowest) + 1)?;
+    let bytes = room_grid(package, lot_id, definition, [width, depth, levels])?;
     let grid = rooms::parse(&bytes)?;
     Ok(room_at_tile_corner(&grid, [x, z], level, lowest))
 }
@@ -1332,7 +1357,7 @@ pub(super) fn room_area_on_lot(
     use lot::rooms;
 
     let (local, dimensions, lowest, level) = saved_lot_point(package, lot_id, position, true)?;
-    let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
+    let bytes = room_grid(package, lot_id, definition, dimensions)?;
     let grid = rooms::parse(&bytes)?;
     ensure!(
         grid.dimensions() == dimensions,

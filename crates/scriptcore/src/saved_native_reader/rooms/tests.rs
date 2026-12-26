@@ -284,6 +284,56 @@ fn room_information_separates_sectors_from_tiles_and_uses_the_first_standard_roo
     assert_eq!(information::read(&lot, &features, 11, 0).unwrap(), [0; 24]);
 }
 
+/// The towns of the base game come from a time without platforms.
+#[test]
+fn a_lot_of_an_earlier_version_has_no_platform_rooms() {
+    let id = 0x77;
+    let lot = |version: u8| {
+        let lists = vec![version, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        crate::route_search::world_lot::tests::lot_package(0., [9, 0])
+            .with_overlay([(lot::rooms::classification_key(id), Some(lists))])
+            .unwrap()
+    };
+    let room = |package, tile, definition| {
+        crate::save_handles::room_at_lot_tile(package, id, tile, 0, definition).ok()
+    };
+    let old = lot(9);
+    assert_eq!(room(&old, [1, 1], 3), Some(0));
+    assert_eq!(room(&old, [2, 1], 3), Some(-1));
+    let platforms = Lot::read(&old, id).unwrap().grid(3).unwrap();
+    assert!(platforms[16..].iter().all(|&byte| byte == 0));
+    // The other grids are as old as the lots, and later lots have all four.
+    assert_eq!(room(&old, [1, 1], 2), None);
+    assert_eq!(room(&lot(13), [1, 1], 3), None);
+}
+
+/// Room 0 stands only for a grid that is not there.
+#[test]
+fn a_damaged_platform_grid_of_an_old_lot_stays_an_error() -> Result<()> {
+    let id = 0x77;
+    let key = lot::rooms::definition_key(id, lot::rooms::PLATFORM);
+    let mut writer = oh_dbpf::PackageWriter::new();
+    writer.add(
+        lot::rooms::classification_key(id),
+        &[9, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        false,
+    )?;
+    writer.add(key, &[0; 512], true)?;
+    let mut bytes = writer.finish()?;
+    let whole = Package::from_bytes(bytes.clone())?;
+    let read = |package: &Package| {
+        crate::save_handles::room_grid(package, id, lot::rooms::PLATFORM, [2, 2, 2])
+            .map(|grid| grid.len())
+            .ok()
+    };
+    assert_eq!(read(&whole), Some(512));
+    let entry = whole.entries().iter().find(|entry| entry.tgi == key);
+    let start = entry.context("missing grid")?.offset as usize;
+    bytes[start..start + 8].fill(0xff);
+    assert_eq!(read(&Package::from_bytes(bytes)?), None);
+    Ok(())
+}
+
 /// Exercise construction data without mounting scripts or starting a world.
 #[test]
 #[ignore = "requires an installed game and OPENHOOD_TEST_ROUTE_WORLD"]

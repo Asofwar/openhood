@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{
     catalog_wall::{self, Finish},
@@ -52,7 +52,11 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-    fn indices(&mut self, lot: &Lot<'_>, id: u16) -> Result<[u16; 4]> {
+    /// The keys of a finish, or `None` for a tile without a floor.
+    fn indices(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<[u16; 4]>> {
+        if id == 0 {
+            return Ok(None);
+        }
         if self.finishes.is_empty() {
             let palette = resource(
                 lot.package,
@@ -75,30 +79,30 @@ impl Palette {
             .context("missing construction keys")?;
             self.keys = lot::parse_key_table(&bytes)?.keys;
         }
-        Ok(self
-            .finishes
-            .get(&id)
-            .context("unknown floor finish")?
-            .key_ordinals)
+        match self.finishes.get(&id) {
+            Some(finish) => Ok(Some(finish.key_ordinals)),
+            // An earlier OpenHood left this number beside the building of a
+            // library lot, where the lot has no floor.
+            None if id == u16::MAX => Ok(None),
+            None => bail!("unknown floor finish"),
+        }
     }
 
     /// The surface query only reads the first key. A hole is a nonzero
     /// product without a catalog entry, distinct from an unpainted tile.
     pub(super) fn floor_product(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<Tgi>> {
-        if id == 0 {
+        let Some([index, ..]) = self.indices(lot, id)? else {
             return Ok(None);
-        }
-        let index = self.indices(lot, id)?[0];
+        };
         let product = *self.keys.get(&index).context("unknown floor product")?;
         Ok((product != EMPTY).then_some(product))
     }
 
     /// Resolve a product, preset and preset ordinal without loading the catalog.
     pub(super) fn finish(&mut self, lot: &Lot<'_>, id: u16) -> Result<Option<(Tgi, Tgi, u16)>> {
-        if id == 0 {
+        let Some(indices) = self.indices(lot, id)? else {
             return Ok(None);
-        }
-        let indices = self.indices(lot, id)?;
+        };
         let [product, a, b, preset] =
             indices.map(|n| self.keys.get(&n).copied().context("unknown finish key"));
         let (product, a, b, preset) = (product?, a?, b?, preset?);
@@ -292,6 +296,27 @@ fn pattern_surface(bytes: &[u8]) -> Result<Option<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_filler_of_a_placed_lot_is_no_floor() {
+        let package = crate::route_search::world_lot::tests::lot_package(0., [0, 0]);
+        let entry = lot::FinishPaletteEntry {
+            key_ordinals: [1; 4],
+            use_count: 1,
+        };
+        let mut palette = Palette {
+            finishes: BTreeMap::from([(3, entry)]),
+            keys: BTreeMap::from([(1, HOLE)]),
+            ..Default::default()
+        };
+        let lot = Lot::read(&package, 0x77).unwrap();
+        assert_eq!(palette.floor_product(&lot, 3).unwrap(), Some(HOLE));
+        for bare in [0, u16::MAX] {
+            assert_eq!(palette.floor_product(&lot, bare).unwrap(), None);
+            assert_eq!(palette.mounted_surface(&package, 0x77, bare).unwrap(), 0);
+        }
+        assert!(palette.floor_product(&lot, 4).is_err());
+    }
 
     #[test]
     fn surface_precedes_the_highest_category_then_the_pattern() {

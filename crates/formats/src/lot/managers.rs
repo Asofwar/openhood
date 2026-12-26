@@ -44,6 +44,12 @@ pub fn chimney_stacks(bytes: &[u8]) -> Result<Vec<Vec<u64>>, Error> {
     Ok(stacks)
 }
 
+/// Whether a platform or pool list has nothing but its version. A lot of the
+/// library has such lists: the original makes the owners when it places the lot.
+pub fn version_only(bytes: &[u8]) -> bool {
+    bytes.len() == 4
+}
+
 /// Owners in signed pool ID order. A later row for the same ID replaces its owner.
 pub fn pool_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
     Ok(pool_rooms(bytes)?.into_values().collect())
@@ -53,6 +59,9 @@ pub fn pool_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
 pub fn pool_rooms(bytes: &[u8]) -> Result<std::collections::BTreeMap<i16, u64>, Error> {
     let mut reader = Reader::new(bytes, "pool manager");
     let version = reader.word()?;
+    if version_only(bytes) {
+        return Ok(std::collections::BTreeMap::new());
+    }
     let count = reader.count()?;
     let tail = usize::from(version == 6);
     if count.checked_mul(14).and_then(|n| n.checked_add(tail)) != Some(reader.remaining().len()) {
@@ -77,6 +86,9 @@ pub fn platform_owners(bytes: &[u8]) -> Result<Vec<u64>, Error> {
             kind: "platform manager",
             version,
         });
+    }
+    if version_only(bytes) {
+        return Ok(Vec::new());
     }
     let count = reader.count()?;
     if count.checked_mul(14) != Some(reader.remaining().len()) {
@@ -184,7 +196,7 @@ mod tests {
             bytes.extend(owner.to_le_bytes());
         }
         assert_eq!(pool_owners(&bytes).unwrap(), [wide, 100]);
-        for end in 0..bytes.len() {
+        for end in (0..bytes.len()).filter(|&end| end != 4) {
             assert!(pool_owners(&bytes[..end]).is_err());
         }
         bytes[0] = 6;
@@ -204,12 +216,27 @@ mod tests {
             bytes.extend(owner.to_le_bytes());
         }
         assert_eq!(platform_owners(&bytes).unwrap(), owners);
-        for end in 0..bytes.len() {
+        for end in (0..bytes.len()).filter(|&end| end != 4) {
             assert!(platform_owners(&bytes[..end]).is_err());
         }
         bytes[0] = 2;
         assert!(matches!(
             platform_owners(&bytes),
+            Err(Error::Version { .. })
+        ));
+    }
+
+    /// The lots of the library have the lists in this form.
+    #[test]
+    fn a_list_of_only_a_version_has_no_owners() {
+        let word = |version: u32| version.to_le_bytes();
+        assert_eq!(platform_owners(&word(1)).unwrap(), []);
+        assert_eq!(pool_owners(&word(7)).unwrap(), []);
+        assert!(pool_rooms(&word(7)).unwrap().is_empty());
+        assert!(version_only(&word(1)));
+        assert!(!version_only(&[1u32, 0].map(u32::to_le_bytes).concat()));
+        assert!(matches!(
+            platform_owners(&word(2)),
             Err(Error::Version { .. })
         ));
     }

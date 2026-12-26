@@ -6,8 +6,9 @@ use super::{
     bins, fit, header, key, objects, relocate, Block, Directory, HEADER, KEYS, OBJECTS, SCRIPT,
 };
 use crate::{
-    download_content::streams::Transfer, save_resource_scope as scope,
-    saved_native_reader::lot_state,
+    download_content::streams::Transfer,
+    save_resource_scope as scope,
+    saved_native_reader::{inventory::lists_without_owners, lot_state},
 };
 use oh_dbpf::Tgi;
 use std::{
@@ -19,16 +20,16 @@ use std::{
 pub(super) const IDS: u32 = 0x0611_b0e7;
 
 /// Per-lot construction resources. Never transfer OBJN or the save's
-/// managed object indices into a portable property stream.
+/// managed object indices into a portable property stream. The owners of
+/// platforms and pools stay behind too: see [`lists_without_owners`].
 pub(crate) fn layer(k: Tgi) -> bool {
     match k.type_id {
         KEYS => k.group == 0,
         0x06dc_847e => k.group != 0x00c2_67b3,
         0x048a_166d | 0x04a0_9283 | 0x04ee_6abb | 0x04f6_6bcc | 0x0551_2255 | 0x0553_ead4
         | 0x0563_919e | 0x05e4_faf7 | 0x05ff_3549 | 0x05ff_6ba4 | 0x060e_1826 | 0x0639_3f5d
-        | 0x065b_8b38 | 0x0891_32e8 | 0x092e_36ea | 0x0a0c_e7a9 | 0x0a29_d05f | 0x0a38_8c4f
-        | 0x0f56_f7e8 | 0x11e3_2896 | 0x312e_7545 | 0x9133_81f2 | 0xb125_533a | 0xb142_2971
-        | 0xf12e_5e12 => true,
+        | 0x0891_32e8 | 0x092e_36ea | 0x0a0c_e7a9 | 0x0a38_8c4f | 0x0f56_f7e8 | 0x11e3_2896
+        | 0x312e_7545 | 0x9133_81f2 | 0xb125_533a | 0xb142_2971 | 0xf12e_5e12 => true,
         _ => false,
     }
 }
@@ -76,6 +77,7 @@ pub(in crate::download_content) fn save(lot: u64, mut script: Transfer, date: i6
     if !entries.contains_key(&key(HEADER, id)) {
         return None;
     }
+    entries.extend(lists_without_owners(id));
     let table = Directory::read(entries.get(&key(KEYS, id))?)?;
     let mut local = table.owned().collect();
     objects::dependencies(&mut local, &mut entries);
@@ -158,6 +160,9 @@ mod tests {
             ..key(KEYS, 12)
         }));
         assert!(layer(key(KEYS, 12)));
+        for (list, _) in lists_without_owners(12) {
+            assert!(!layer(list));
+        }
         assert!(layer(key(oh_formats::types::LOT_GRID, 12)));
     }
     #[test]

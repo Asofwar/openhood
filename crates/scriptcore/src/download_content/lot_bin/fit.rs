@@ -237,6 +237,8 @@ pub(super) fn to_lot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_formats::lot::floors;
+
     #[test]
     fn turning_rectangles_keeps_tiles_inside_vertex_boundary() {
         for t in 0..4 {
@@ -281,5 +283,28 @@ mod tests {
         assert_eq!(fit.rise, 2.0);
         assert_eq!(fit.score(&high, &high, [0, 0]), Some(0.0));
         assert_eq!(fit.rise, 0.0);
+    }
+
+    #[test]
+    fn the_lot_beside_a_smaller_building_is_bare_ground() {
+        let fit = Fit::new([1, 1], [2, 1], 0, 0).unwrap();
+        let grid = |size: [u32; 2], cells: &[u8]| {
+            let mut bytes = [1, size[0], size[1], 2].map(u32::to_le_bytes).concat();
+            bytes.extend(cells);
+            bytes
+        };
+        let layer = |key, bytes: Vec<u8>| {
+            let placed = fit.layer(key, &bytes, None, [-1, -1]).unwrap();
+            placed[16..].to_vec()
+        };
+        // The basement, then the ground.
+        let mask = layer(floors::floor_mask_key(5), grid([1, 1], &[0x13, 0x25]));
+        assert_eq!(mask, [0x13, 0x0f, 0x25, 0xff]);
+        // Two by two corners in the building, three by two on the lot.
+        let patterns = layer(floors::floor_pattern_key(5), grid([2, 2], &[7; 64]));
+        for level in patterns.chunks_exact(48) {
+            assert_eq!(level[..32], [7; 32]);
+            assert_eq!(level[32..], [0; 16]);
+        }
     }
 }

@@ -1413,7 +1413,8 @@ fn created_place_error(lot: u64, position: [f32; 3], location: NativeLocation) -
 }
 
 /// A manager accepted a created object at `position`: its Location takes the
-/// lot, floor and room there. Without a readable lot it stays unplaced.
+/// lot, floor and room there. Beside the lot it takes the lot alone and stays
+/// on no floor and in no room. Without a readable lot it stays unplaced.
 #[cfg(native_stubs)]
 pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, position: [f32; 3]) {
     let global = reader.global_object_group;
@@ -1431,6 +1432,20 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
         return;
     };
     let group = object.group;
+    let beside = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .and_then(|package| crate::save_handles::lot_frame_holds(&package, manager, position).ok())
+        == Some(false);
+    if beside {
+        let placed = SavedPlacedLocation {
+            lot: manager,
+            level: location.level,
+            room: Some(-1),
+        };
+        reader.locations.insert(guid, placed);
+        return;
+    }
     let Some((mut location, Some(placed))) = location_at(
         location,
         manager,

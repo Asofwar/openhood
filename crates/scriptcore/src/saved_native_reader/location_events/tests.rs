@@ -224,6 +224,33 @@ fn a_bulldozed_lot_updates_the_room_of_what_stays() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The scripts make some objects at the origin of the world and put them into
+/// their slots only then.
+#[test]
+fn an_object_added_beside_its_lot_takes_the_lot_alone() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut made = object(1, None);
+    let far = [500., 0., 500.];
+    made.transform.as_mut().unwrap().position = far;
+    let unplaced = made.location.as_mut().unwrap();
+    (unplaced.x, unplaced.z, unplaced.level) = (0., 0., i32::MAX);
+    let _mounted = mount([made])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    with(|reader| {
+        reader
+            .locations
+            .insert(1, SavedPlacedLocation::outside(i32::MAX));
+        start(reader);
+        motion::locate_added(reader, 1, LOT, far);
+    });
+    assert_eq!(updates(), [update(1, LOT, i32::MAX, -1)]);
+    // On the lot it gets a floor and a room.
+    with(|reader| motion::locate_added(reader, 1, LOT, [0.5, 5., 0.25]));
+    assert_eq!(updates(), [update(1, LOT, 0, 3)]);
+    assert!(with(|reader| reader.unimplemented.is_empty()));
+    Ok(())
+}
+
 /// Removing a proxy enters the scripts, and they already see the new lot.
 #[test]
 fn a_bulldozed_lot_shows_only_its_ground_to_the_handlers() -> anyhow::Result<()> {
