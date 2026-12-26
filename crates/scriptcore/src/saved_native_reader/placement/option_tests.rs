@@ -1208,6 +1208,47 @@ fn a_sim_on_the_area_is_left_to_managed_code() {
     }
 }
 
+/// A body that leans or lies counts with what it covers seen from above. A
+/// paddling Sim leans with the boat, and such a Sim beside a lot once ended
+/// a live session.
+#[test]
+fn a_sim_that_leans_or_lies_covers_the_ground_under_its_whole_body() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    // A turn about z: a positive one lays the head towards smaller x.
+    let lean = |degrees: f32| {
+        let (sin, cos) = (degrees.to_radians() / 2.).sin_cos();
+        [0., 0., sin, cos]
+    };
+    for (x, degrees, touched) in [
+        (1.6, 0., false),
+        (1.6, 2., false),
+        (1.6, -20., false),
+        (1.6, 20., true),
+        (2.7, 90., true),
+        (3.1, 90., false),
+        (1.6, -90., false),
+        (0.9, 180., true),
+    ] {
+        let up = if degrees == 180. { 6.8 } else { 5. };
+        let scene = Scene {
+            sim: [x, up, 2.5],
+            sim_rotation: lean(degrees),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let refused = pose_answer(jig, TURN, FREE_SPOT).1;
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!(
+                (unsupported_pqi(), sims),
+                (None, touched),
+                "{x} {degrees} {refused:?}"
+            );
+        });
+    }
+}
+
 /// A Sim on the pavement reaches over the edge of the lot. Its level comes
 /// from the world terrain there.
 #[test]

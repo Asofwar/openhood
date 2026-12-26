@@ -857,7 +857,9 @@ impl RouteScene {
                         consider(t * distance2(eye, end).sqrt(), 4, 0, Some(point));
                     }
                     Ok(None) => {}
-                    Err(scene_ray::WallDoubt) => return Err(self.refuse("wall at eye", id)),
+                    Err(scene_ray::WallDoubt) => {
+                        return Err(self.refuse("wall under unknown roof", id))
+                    }
                 }
             }
             let roofs = scene_ray::roofs::intersections(

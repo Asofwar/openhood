@@ -88,6 +88,69 @@ fn lines([low, high]: [Point; 2], every: bool) -> Vec<[Point; 2]> {
     lines
 }
 
+/// Lines from eyes in and beside every wall of the save: at its ends and in
+/// between, in the middle of its thickness, on its faces and just outside
+/// them, and at the height of its foot and top, a hair under and over them.
+/// Returns how many there are and the refusals with their first case.
+pub(crate) fn wall_eyes() -> (usize, BTreeMap<String, (usize, String)>) {
+    const HAIR: [f32; 5] = [-6e-4, -1e-5, 0., 1e-5, 6e-4];
+    const GOALS: [Point; 5] = [
+        [1.3, -0.9, 0.7],
+        [-0.8, 0.4, 1.6],
+        [0., -1.2, 0.],
+        [1.5, 0., -0.2],
+        [-1.1, -0.3, -1.4],
+    ];
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let mut scene = reader.scene_for(SIGHT);
+    scene.records.clear();
+    scene.unknown.clear();
+    let (mut lines, mut refused) = (0, BTreeMap::new());
+    for lot in &reader.routing.as_ref().unwrap().lots {
+        // A line anywhere above the lot opens its building.
+        let [start, end] = [[1.5, 0., 1.5], [2.5, 1., 2.5]].map(|at| lot.local_to_world(at));
+        let _ = scene.cast(reader, start, end, None);
+        let walls = match scene.buildings.borrow().lots.get(&lot.id()) {
+            Some(Some(building)) => building.walls.clone(),
+            _ => continue,
+        };
+        for (index, wall) in walls.iter().enumerate() {
+            let run = [wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]];
+            let length = run[0].hypot(run[1]);
+            let heights = HAIR
+                .iter()
+                .flat_map(|hair| [wall.bottom + hair, wall.top + hair]);
+            for (n, height) in heights.enumerate() {
+                let along = [0., 0.001, 0.5, 0.999, 1.][(n + index) % 5];
+                let across = [0., 0.0749, 0.075, 0.0751, -0.04][(n * 2 + index) % 5];
+                let eye = lot.local_to_world([
+                    wall.a[0] + run[0] * along - run[1] / length * across,
+                    height,
+                    wall.a[1] + run[1] * along + run[0] / length * across,
+                ]);
+                for way in GOALS {
+                    let goal = std::array::from_fn(|i| eye[i] + way[i]);
+                    let raised = Some((lot.id(), wall.level));
+                    lines += 1;
+                    scene.begin_query();
+                    if scene.cast(reader, eye, goal, raised).is_err() {
+                        let (rule, about) = scene.refusal().unwrap_or(("none", 0));
+                        let entry = refused.entry(rule.to_owned()).or_insert_with(|| {
+                            (
+                                0,
+                                format!("{about:016X} eye={eye:?} goal={goal:?} {wall:?}"),
+                            )
+                        });
+                        entry.0 += 1;
+                    }
+                }
+            }
+        }
+    }
+    (lines, refused)
+}
+
 /// The part of `records` that comes within `reach` of `center` in the plane.
 fn records_near(records: &[Record], center: Point, reach: f32) -> Vec<Record> {
     let flat = |[x, _, z]: Point| [x, 0., z];

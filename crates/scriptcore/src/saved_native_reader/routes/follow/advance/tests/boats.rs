@@ -4,7 +4,7 @@ use super::*;
 use crate::route_search::planner::path::segments::normalize;
 use crate::saved_native_reader::{
     forget_sim_flags, routes::follow::start_route, set_sim_flags, with_route, SavedNativeReader,
-    TEST_WORLD,
+    VisualBinding, TEST_WORLD,
 };
 use std::sync::{Arc, MutexGuard};
 
@@ -16,6 +16,11 @@ const WATER_PATH: u32 = 0x8D43_950A;
 const START: [f32; 3] = [827.180_66, 10.100_451, 1169.971];
 const LENGTH: f32 = 27.618_66;
 const STEP: f32 = 0.125;
+const RIG: oh_dbpf::Tgi = oh_dbpf::Tgi {
+    type_id: oh_formats::types::RIG,
+    group: 0,
+    instance: BOAT,
+};
 
 struct Scene {
     route: u32,
@@ -92,6 +97,13 @@ fn moored(occupied: bool) -> anyhow::Result<Scene> {
         [0; 2],
         &[0, 1, 2],
     );
+    let mut writer = oh_dbpf::PackageWriter::new();
+    for entry in 0..package.entries().len() {
+        writer.copy_entry(&package, entry)?;
+    }
+    let rig = crate::saved_native_reader::look_target::tests::rig();
+    writer.add(RIG, &rig, false)?;
+    let package = oh_dbpf::Package::from_bytes(writer.finish()?)?;
     let package = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
     let route = crate::saved_native_reader::routes::create::create(0x10003, 0);
     with_route(route, |route| {
@@ -205,9 +217,21 @@ fn a_paddle_boat_tells_the_scripts_of_a_swimmer_at_its_goal() -> anyhow::Result<
 }
 
 /// Before the first step the bow is taken two metres ahead, later half a one.
+/// Without a rig the body keeps the axle of the common four-metre base.
 #[test]
 fn a_paddle_boat_looks_ahead_from_its_bow() -> anyhow::Result<()> {
+    looks_ahead(true, 0.5)?;
+    looks_ahead(false, 2.)
+}
+
+fn looks_ahead(rigged: bool, later: f32) -> anyhow::Result<()> {
     let scene = moored(false)?;
+    if rigged {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.animation_rigs.insert(BOAT, (RIG, false));
+        reader.visual_bindings.insert(BOAT, VisualBinding::Stored);
+    }
     assert!(start_route(scene.route, spec(), 3));
     let ahead = || {
         let readers = READERS.lock().unwrap();
@@ -219,7 +243,6 @@ fn a_paddle_boat_looks_ahead_from_its_bow() -> anyhow::Result<()> {
     };
     assert!((ahead() - 2.).abs() < 1e-3);
     assert!(advance_with(1, STEP, &mut |_| Ok(())));
-    // Without a rig the body keeps the axle of the common four-metre base.
-    assert!((ahead() - 2.).abs() < 1e-3);
+    assert!((ahead() - later).abs() < 1e-3, "{rigged} {}", ahead());
     Ok(())
 }

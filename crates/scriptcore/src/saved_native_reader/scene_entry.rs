@@ -980,6 +980,84 @@ mod tests {
         Ok(())
     }
 
+    /// A meteor chars every Sim it hits, which selects "Burnt" on the Model
+    /// component of a Sim. Its look comes from an outfit without such sets.
+    #[test]
+    fn a_charred_sim_has_no_burnt_look_to_show() -> Result<()> {
+        use oh_world::native_objects::appearance::Command;
+        use oh_world::native_objects::NativeObjectState;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = |guid, sim| NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: oh_world::native_objects::NativeSpatialComponents {
+                sim,
+                model: true,
+                ..Default::default()
+            },
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        let [sim, created, thing, unread] = [1, 2, 3, 4].map(|n| (1_u64 << 51) + n);
+        let mut world = NativeObjects::from_saved([
+            state(sim, true),
+            state(created, true),
+            state(thing, false),
+            state(unread, false),
+        ])?;
+        for guid in [sim, created, thing, unread] {
+            world.restore_appearance(guid, Appearance::from_saved(Some(0), Some((0, u32::MAX))));
+        }
+        let mounted = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        {
+            use reader::VisualBinding::{Stored, Unresolved};
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader
+                .visual_bindings
+                .extend([(sim, Stored), (thing, Stored), (unread, Unresolved)]);
+        }
+        assert!(reader::begin_initialization(mounted.handle()));
+        let burn = |guid, name| {
+            let command = Command::Material {
+                name,
+                duration: 0.,
+                transition: true,
+            };
+            reader::update_appearance(guid, Some(command), "World_ObjectSetMaterial");
+        };
+        for guid in [sim, created, thing] {
+            burn(guid, 18);
+            burn(guid, 19);
+        }
+        assert!(mounted.unsupported_calls()?.is_empty());
+        // Which model another object shows is not known.
+        burn(unread, 18);
+        assert_eq!(mounted.unsupported_calls()?["World_ObjectSetMaterial"], 1);
+        Ok(())
+    }
+
     #[test]
     #[allow(unsafe_code)]
     fn scratch_object_delivers_the_texture_pair_and_releases_the_lock() -> Result<()> {

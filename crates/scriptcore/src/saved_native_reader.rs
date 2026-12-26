@@ -1775,76 +1775,141 @@ pub(crate) fn update_appearance(
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    let visual_work = if reader.world.handle_for_guid(guid).is_none() {
-        false
-    } else {
-        command.map_or(true, |c| {
-            use oh_world::native_objects::appearance::Command;
-            let material = match &c {
-                Command::Material { name, .. } => Some(*name),
-                _ => None,
-            };
-            let geometry = match &c {
-                Command::Geometry(name) => Some(*name),
-                _ => None,
-            };
-            let changes = reader.world.update_appearance(guid, c);
-            let dynamic = reader.dynamic.contains_key(&guid);
-            if (changes.material || changes.geometry)
-                && !dynamic
-                && reader.world.catalog_bindings(guid).is_none()
-            {
-                let object = reader
-                    .world
-                    .handle_for_guid(guid)
-                    .and_then(|h| reader.world.get(h));
-                let visual = object.and_then(|o| match reader.visual_bindings.get(&guid)? {
-                    VisualBinding::Stored => reader.world.saved_model_source(guid),
-                    VisualBinding::RefreshPrimary => crate::time_controller::catalog_proxy(
-                        o.catalog?,
-                        &mut crate::object_factory::saved_or_catalog,
-                    )
-                    .ok(),
-                    VisualBinding::Unresolved => None,
-                });
-                match visual.context("unresolved visual resource").and_then(|k| {
-                    crate::object_factory::read_model_bindings(
-                        k,
-                        crate::object_factory::saved_or_catalog,
-                    )
-                    .with_context(|| format!("visual {k}"))
-                }) {
-                    Ok(bindings) => reader.world.bind_catalog_materials(guid, bindings),
-                    Err(error) => eprintln!(
-                        "Cannot bind appearance for {guid:016X} ({:?}): {error:#}",
-                        reader.visual_bindings.get(&guid)
-                    ),
-                }
-            }
-            let can_bind = material.is_some_and(|name| {
-                reader.world.can_bind_material(guid, name, |texture| {
-                    let read = if dynamic {
-                        crate::object_factory::catalog_resource
-                    } else {
-                        crate::object_factory::saved_or_catalog
-                    };
-                    matches!(read(texture), Ok(Some(_)))
-                })
-            });
-            let can_bind_geometry =
-                geometry.is_some_and(|name| reader.world.can_bind_geometry(guid, name));
-            (changes.material && !can_bind)
-                || (changes.geometry && !can_bind_geometry)
-                || changes
-                    .blend
-                    .is_some_and(|(_, duration, reset)| !reset || !duration.is_finite())
-        })
+    if reader.world.handle_for_guid(guid).is_none() {
+        return;
+    }
+    let refusal = match command {
+        // The name table hashes ASCII names only.
+        None => Some("name".to_owned()),
+        Some(command) => apply_appearance(reader, guid, command),
+    };
+    let Some(reason) = refusal else {
+        return;
     };
     // Reset blend messages have an ECS scene receiver. Asset changes and
     // non-reset blends with unverified prior weight still require scene bindings.
-    if visual_work && INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+    if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
+        eprintln!("APPEARANCE_FAIL entry={entry} object={guid:016X} reason={reason}");
         *reader.unimplemented.entry(entry).or_default() += 1;
     }
+}
+
+/// Applies a command to the components of an object and binds what the scene
+/// must show for it. The answer names what the scene cannot show.
+#[cfg(native_stubs)]
+fn apply_appearance(
+    reader: &mut Reader,
+    guid: u64,
+    command: oh_world::native_objects::appearance::Command,
+) -> Option<String> {
+    use oh_world::native_objects::appearance::Command;
+    let material = match &command {
+        Command::Material { name, .. } => Some(*name),
+        _ => None,
+    };
+    let geometry = match &command {
+        Command::Geometry(name) => Some(*name),
+        _ => None,
+    };
+    let changes = reader.world.update_appearance(guid, command);
+    let dynamic = reader.dynamic.contains_key(&guid);
+    let mut unbound = None;
+    // The scene takes any name and shows the plain look where the model has
+    // no set of that name. An object without a model resource has no sets at
+    // all, so the name stays in its Model component and nothing else happens.
+    if (changes.material || changes.geometry)
+        && reader.world.catalog_bindings(guid).is_none()
+        && !without_model(reader, guid)
+    {
+        let read = if dynamic {
+            let source = reader.world.saved_model_source(guid);
+            source
+                .context("a created object without its model")
+                .and_then(crate::object_factory::catalog_materials)
+        } else {
+            saved_bindings(reader, guid)
+        };
+        match read {
+            Ok(bindings) => reader.world.bind_catalog_materials(guid, bindings),
+            Err(error) => {
+                let binding = reader.visual_bindings.get(&guid);
+                unbound = Some(format!("model binding={binding:?}: {error:#}"));
+            }
+        }
+    }
+    if unbound.is_some() {
+        return unbound;
+    }
+    if let Some((_, duration, reset)) = changes.blend {
+        if !reset {
+            return Some("blend from an unknown weight".into());
+        }
+        if !duration.is_finite() {
+            return Some(format!("blend time {duration}"));
+        }
+    }
+    reader.world.catalog_bindings(guid)?;
+    if let Some(name) = material.filter(|_| changes.material) {
+        let read = if dynamic {
+            crate::object_factory::catalog_resource
+        } else {
+            crate::object_factory::saved_or_catalog
+        };
+        let mut missing = None;
+        let bound = reader.world.can_bind_material(guid, name, |texture| {
+            let found = matches!(read(texture), Ok(Some(_)));
+            if !found {
+                missing = Some(texture);
+            }
+            found
+        });
+        if !bound {
+            return Some(format!("material={name:08X} texture={missing:?}"));
+        }
+    }
+    let name = geometry.filter(|_| changes.geometry)?;
+    (!reader.world.can_bind_geometry(guid, name)).then(|| format!("geometry={name:08X}"))
+}
+
+/// Whether the Model component of an object names no model resource. The
+/// look of a Sim comes from its outfit, which has no material sets.
+#[cfg(native_stubs)]
+fn without_model(reader: &Reader, guid: u64) -> bool {
+    let object = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle));
+    object.is_some_and(|object| object.spatial.sim)
+        || (!matches!(
+            reader.visual_bindings.get(&guid),
+            Some(VisualBinding::RefreshPrimary | VisualBinding::Unresolved)
+        ) && reader.world.saved_model_source(guid).is_none())
+}
+
+/// Material and geometry sets of the model a saved object shows.
+#[cfg(native_stubs)]
+fn saved_bindings(
+    reader: &Reader,
+    guid: u64,
+) -> Result<oh_world::native_objects::appearance::CatalogMaterials> {
+    let model = match reader.visual_bindings.get(&guid) {
+        Some(VisualBinding::Stored) => reader.world.saved_model_source(guid),
+        Some(VisualBinding::RefreshPrimary) => {
+            let object = reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|handle| reader.world.get(handle));
+            let product = object
+                .and_then(|object| object.catalog)
+                .context("no product")?;
+            let read = &mut crate::object_factory::saved_or_catalog;
+            Some(crate::time_controller::catalog_proxy(product, read)?)
+        }
+        Some(VisualBinding::Unresolved) | None => None,
+    }
+    .context("unresolved visual resource")?;
+    crate::object_factory::read_model_bindings(model, crate::object_factory::saved_or_catalog)
+        .with_context(|| format!("visual {model}"))
 }
 
 /// Count an unmodelled call once world initialization has begun. Despite the

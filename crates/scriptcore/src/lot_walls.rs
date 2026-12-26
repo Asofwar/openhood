@@ -50,8 +50,9 @@ pub(crate) enum Roof {
 /// The lot heights a wall needs.
 pub(crate) trait WallFloors {
     /// The floor height of a level at a point, extended a storey per level
-    /// beyond the lot's levels.
-    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f32>;
+    /// beyond the lot's levels. The original rounds it only once the top or
+    /// bottom of the wall is made of it.
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f64>;
     /// The roof over a point for a wall standing on `level`.
     fn roof(&self, level: i32, point: [f32; 2]) -> Roof;
 }
@@ -62,14 +63,14 @@ pub(crate) trait WallFloors {
 pub(crate) fn extended_floor(
     range: [i32; 2],
     level: i32,
-    sample: impl Fn(i32) -> Option<f32>,
-) -> Option<f32> {
+    sample: impl Fn(i32) -> Option<f64>,
+) -> Option<f64> {
     let [low, high] = range;
     if low > high {
         return None;
     }
     let nearest = level.clamp(low, high);
-    Some(sample(nearest)? + STOREY * (level - nearest) as f32)
+    Some(sample(nearest)? + f64::from(STOREY) * f64::from(level - nearest))
 }
 
 /// The top of a wall at one point from its height rule, and whether it is
@@ -81,22 +82,23 @@ pub(crate) fn wall_top(
     level: i32,
     point: [f32; 2],
 ) -> Option<(f32, bool)> {
+    let less = |height: f64, gap: f32| (height - f64::from(gap)) as f32;
     let floor = floors.floor(level, point)?;
     let next = || floors.floor(level + 1, point);
     let top = match mode {
-        0 => floor + STOREY,
+        0 => floor + f64::from(STOREY),
         1 => next()?,
         2 => match floors.roof(level, point) {
-            Roof::At(roof) => (roof - UNDER_ROOF).max(floor),
-            Roof::None => floor + ROOFLESS,
-            Roof::Unresolved => return Some((next()? - TOP_MARGIN, false)),
+            Roof::At(roof) => f64::from((roof - UNDER_ROOF).max(floor as f32)),
+            Roof::None => floor + f64::from(ROOFLESS),
+            Roof::Unresolved => return Some((less(next()?, TOP_MARGIN), false)),
         },
-        4 => return Some((next()? - BEAM, true)),
-        5 => floor + 2. * STOREY,
+        4 => return Some((less(next()?, BEAM), true)),
+        5 => floor + 2. * f64::from(STOREY),
         7 => floor + 1.,
         _ => return None,
     };
-    Some((top - TOP_MARGIN, true))
+    Some((less(top, TOP_MARGIN), true))
 }
 
 /// The box of a wall edge; `None` when its rule gives no height or the top
@@ -104,7 +106,7 @@ pub(crate) fn wall_top(
 pub(crate) fn wall_box(segment: WallSegment, floors: &impl WallFloors) -> Option<WallBox> {
     let [a, b] = segment.ends;
     let [la, lb] = segment.levels;
-    let bottom = floors.floor(la, a)?.min(floors.floor(lb, b)?);
+    let bottom = floors.floor(la, a)?.min(floors.floor(lb, b)?) as f32;
     let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
     let tops = [(la, a), (lb, b), (la, middle)]
         .into_iter()
@@ -134,9 +136,9 @@ mod tests {
     }
 
     impl WallFloors for Flat {
-        fn floor(&self, level: i32, [x, _]: [f32; 2]) -> Option<f32> {
+        fn floor(&self, level: i32, [x, _]: [f32; 2]) -> Option<f64> {
             extended_floor([0, 1], level, |level| {
-                Some(if level == 0 { x * 0.1 } else { 3. })
+                Some(if level == 0 { f64::from(x) * 0.1 } else { 3. })
             })
         }
 
@@ -168,9 +170,9 @@ mod tests {
         assert_eq!(top(1, 0), Some(3. - 0.01));
         assert_eq!(top(4, 0), Some(3. - 0.15));
         // The highest of the ends and the middle: the ground rises to 0.2.
-        assert_eq!(top(0, 0), Some(0.2 + 3. - 0.01));
-        assert_eq!(top(5, 0), Some(0.2 + 6. - 0.01));
-        assert_eq!(top(7, 0), Some(0.2 + 1. - 0.01));
+        assert_eq!(top(0, 0), Some(3.19));
+        assert_eq!(top(5, 0), Some(6.19));
+        assert_eq!(top(7, 0), Some(1.19));
         // On the top level the next floor is a storey up.
         assert_eq!(top(1, 1), Some(6. - 0.01));
         assert_eq!(top(3, 0), None);
@@ -187,7 +189,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(at(Roof::At(5.)), 5. - 0.25 - 0.01);
-        assert_eq!(at(Roof::None), 3. + 0.2 - 0.01);
+        assert_eq!(at(Roof::None), 3.19);
         assert_eq!(at(Roof::Unresolved), 6. - 0.01);
         // A roof just over the floor leaves no box.
         let low = Flat {

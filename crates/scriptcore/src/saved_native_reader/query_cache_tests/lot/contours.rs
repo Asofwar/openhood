@@ -186,6 +186,31 @@ fn a_boat_on_a_lot_has_its_contour_while_it_rests() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A script can give a contour to an object it created out of the world. The
+/// original keeps no shape for an object without a manager.
+#[test]
+fn an_object_out_of_the_world_keeps_nobody_off() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    for (manager, owners) in [(None, vec![]), (Some(5), vec![BOAT])] {
+        let mounted = mount_boat(40.)?;
+        boat_on_lot(0);
+        with_reader(|reader| {
+            let created = DynamicObject {
+                manager,
+                ..Default::default()
+            };
+            reader.dynamic.insert(BOAT, created);
+        });
+        put(BOAT, 40., HIGH, true);
+        assert_eq!(world_owners([40.3, 40.5], 99), owners, "{manager:?}");
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
 /// The state of the refused start: a boat outside every lot.
 #[test]
 fn a_boat_at_sea_keeps_others_off_but_not_itself() -> anyhow::Result<()> {

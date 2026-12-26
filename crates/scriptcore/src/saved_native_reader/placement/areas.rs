@@ -24,8 +24,8 @@ use crate::{
     },
     saved_native_reader::{
         component_queries::on_roof,
-        footprints::scripted,
-        line_of_sight::{IndexItem, Shape},
+        footprints::{pair, scripted},
+        line_of_sight::IndexItem,
         manager_of_object,
         map_tag::{self, Bounds},
         roof_above::open_sky,
@@ -37,7 +37,7 @@ use crate::{
 };
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, objd, types};
-use oh_world::native_objects::{rotate_vector, NativeObjectState};
+use oh_world::native_objects::NativeObjectState;
 use std::{cell::RefCell, rc::Rc};
 
 /// Surface bits with established sector rules.
@@ -1225,12 +1225,11 @@ impl OwnAreas {
 /// box of the installed table reaches less than half as far.
 const FARTHEST_BODY: f32 = 4.;
 
-/// Whether a Sim on the area's level stands on the area. The original draws
-/// a human body as an octagon and any other as the rectangle of its box.
-/// A held Sim counts with its own body. An error names what is not known of
-/// a body near the area: its shape, bone or level, a tilt, or that it lies on
-/// the rim of the Sim query. An unknown pose is an error at any distance, as
-/// nothing tells how far the body is.
+/// Whether a Sim on the area's level covers a part of the area, seen from
+/// above in the pose of its body: upright, tilted or lying. A held Sim counts
+/// with its own body. An error names what is not known of a body near the
+/// area: its shape, bone or level. An unknown pose is an error at any
+/// distance, as nothing tells how far the body is.
 fn sim_overlap(
     reader: &Reader,
     world: &SavedSearchWorld<'_>,
@@ -1261,40 +1260,19 @@ fn sim_overlap(
             return query.misses([x, z], reach).then_some(false).ok_or("bone");
         }
     };
-    let found = query.finds(&body);
-    if found == Some(false) {
+    if !query.finds(&body) {
         return Ok(false);
     }
     let stands = world.body_level(lot, position);
     if stands.map_err(|_| "level")? != level {
         return Ok(false);
     }
-    let [x, _, z, _] = body.rotation;
-    if x.abs() > 1e-3 || z.abs() > 1e-3 {
-        return Err("tilt");
-    }
-    let corners: Vec<[f32; 2]> = match body.shape {
-        Shape::Capsule { radius, .. } => (0..8)
-            .map(|i| {
-                let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-                [radius * cos, radius * sin]
-            })
-            .collect(),
-        Shape::Box { half: [x, _, z] } => vec![[-x, -z], [x, -z], [x, z], [-x, z]],
-    };
-    let corners: Vec<[f32; 2]> = corners
-        .into_iter()
-        .map(|[x, z]| {
-            let [x, _, z] = rotate_vector(body.rotation, [x, 0., z]);
-            let local = lot.local([body.center[0] + x, position[1], body.center[2] + z]);
-            [local.x, local.z]
-        })
-        .collect();
-    let [sides, limits] = [&corners, area].map(bounds);
-    if !overlap(&corners, sides.ok_or("shape")?, area, limits.ok_or("area")?) {
+    let corners = pair::outline(&body, lot);
+    // A body without an outline covers nothing.
+    let Some(sides) = bounds(&corners) else {
         return Ok(false);
-    }
-    found.ok_or("rim")
+    };
+    Ok(overlap(&corners, sides, area, bounds(area).ok_or("area")?))
 }
 
 /// One sphere of the original's Sim queries.
@@ -1303,28 +1281,6 @@ struct SimSphere {
     centre: [f32; 2],
     radius: f32,
     height: f32,
-}
-
-impl SimSphere {
-    fn flat(&self, [x, z]: [f32; 2]) -> f32 {
-        (x - self.centre[0]).hypot(z - self.centre[1])
-    }
-
-    /// Whether the sphere takes a body: its centre, or the lower end of a
-    /// human capsule, lies within the radius and the body's bound. `None` on
-    /// the rim, where the rounding of the original decides.
-    fn finds(&self, body: &IndexItem) -> Option<bool> {
-        let [x, y, z] = body.center;
-        let foot = match body.shape {
-            Shape::Capsule { half_height, .. } => y - half_height,
-            Shape::Box { .. } => y,
-        };
-        let flat = self.flat([x, z]);
-        let reach = self.radius + body.bound_squared.sqrt();
-        let [y, foot] = [y, foot].map(|y| (y - self.height).abs());
-        let past = flat.hypot(y.min(foot)) - reach;
-        (past.abs() > 1e-3).then_some(past < 0.)
-    }
 }
 
 /// The original's Sim queries for an area: a sphere around the whole tiles
@@ -1377,19 +1333,20 @@ impl SimQuery {
     /// Whether a body somewhere within `reach` of a point stays outside.
     fn misses(&self, point: [f32; 2], reach: f32) -> bool {
         let mut spheres = self.0.iter();
-        spheres.all(|sphere| sphere.flat(point) > sphere.radius + reach + 1e-3)
+        spheres.all(|sphere| {
+            let [x, z] = sphere.centre;
+            (point[0] - x).hypot(point[1] - z) > sphere.radius + reach + 1e-3
+        })
     }
 
-    fn finds(&self, body: &IndexItem) -> Option<bool> {
-        let mut found = Some(false);
-        for sphere in &self.0 {
-            match sphere.finds(body) {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => found = None,
-            }
-        }
-        found
+    /// Whether a sphere takes a body whose place is exact: its centre, or
+    /// the lower end of a human capsule however it lies, is within the radius
+    /// and the body's bound.
+    fn finds(&self, body: &IndexItem) -> bool {
+        self.0.iter().any(|sphere| {
+            let [x, z] = sphere.centre;
+            body.touches_range(true, [x, sphere.height, z], sphere.radius) == Some(true)
+        })
     }
 }
 

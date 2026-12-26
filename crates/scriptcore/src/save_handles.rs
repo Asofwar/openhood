@@ -1808,10 +1808,10 @@ impl PuddleLot {
 impl PuddleLot {
     /// Floor of a level at a point, extended a storey per level beyond the
     /// lot's levels.
-    fn wall_floor(&self, level: i32, point: [f32; 2]) -> Option<f32> {
+    fn wall_floor(&self, level: i32, point: [f32; 2]) -> Option<f64> {
         let heights = self.heights()?;
         crate::lot_walls::extended_floor(self.level_range, level, |level| {
-            heights.height(point, self.layer(level)?).map(|h| h as f32)
+            heights.height(point, self.layer(level)?)
         })
     }
 }
@@ -1843,7 +1843,7 @@ impl WallSource<'_> {
         for piece in &roof.pieces {
             let level = piece.floors[0];
             let corner = piece.start.map(f32::floor);
-            let base = lot.wall_floor(level, corner);
+            let base = lot.wall_floor(level, corner).map(|height| height as f32);
             let shape = crate::roof_surface::RoofShape {
                 kind: kinds.kind(package, piece.shape_ref),
                 square_ridge_x: roof.square_ridge_x,
@@ -1873,7 +1873,7 @@ impl WallSource<'_> {
 }
 
 impl crate::lot_walls::WallFloors for WallSource<'_> {
-    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f32> {
+    fn floor(&self, level: i32, point: [f32; 2]) -> Option<f64> {
         self.lot.wall_floor(level, point)
     }
 
@@ -5168,8 +5168,7 @@ mod tests {
         Ok(())
     }
 
-    /// Every line of the sweep has an answer, but for the few that start
-    /// again inside a wall within a millimetre of its top.
+    /// Every line of the sweep has an answer.
     fn check_openings(tally: &crate::saved_native_reader::route_candidates::sweep::Tally) {
         eprintln!("{tally:#X?}");
         assert!(tally.unboxed.is_empty());
@@ -5180,9 +5179,7 @@ mod tests {
         for (kind, [open, closed]) in &tally.windows {
             assert!(!straight.contains(kind) || *open > 9 * closed, "{kind}");
         }
-        for (reason, (lines, ..)) in &tally.refused {
-            assert!(*reason == "wall at eye" && *lines < 10, "{reason}");
-        }
+        assert!(tally.refused.is_empty());
     }
 
     /// A saved window keeps its angle in its component. Turned a quarter in
