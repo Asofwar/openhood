@@ -539,7 +539,9 @@ pub struct LotObjects {
     placements: Vec<Placement>,
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
-    authored_indices: BTreeMap<u64, usize>,
+    /// By object and number of the placement among those of the object: each
+    /// plant of a group has one.
+    authored_indices: BTreeMap<(u64, u32), usize>,
     authored_poses: BTreeMap<usize, Pose>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     /// Requested replacements survive culling while the previous LOD remains bound.
@@ -662,11 +664,14 @@ impl LotObjects {
 
     pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>, hideable: &BTreeSet<u32>) {
         self.authored_indices.clear();
+        let mut numbers = BTreeMap::new();
         for (index, placement) in self.placements.iter_mut().enumerate() {
             placement.native_id = ids.get(&placement.id).copied();
             if let Some(guid) = placement.native_id {
                 // The first of a group of plants stands where its object does.
-                self.authored_indices.entry(guid).or_insert(index);
+                let number = numbers.entry(guid).or_insert(0);
+                self.authored_indices.insert((guid, *number), index);
+                *number += 1;
             }
             placement.allow_hiding = hideable.contains(&placement.id);
         }
@@ -683,7 +688,7 @@ impl LotObjects {
         if guid == 0 {
             return None;
         }
-        self.authored_indices.get(&guid).copied().or_else(|| {
+        self.authored_indices.get(&(guid, 0)).copied().or_else(|| {
             let first = self.placements.len() - self.created_count;
             self.placements[first..]
                 .iter()

@@ -512,6 +512,12 @@ fn joining_trees_announces_the_ones_that_go() -> anyhow::Result<()> {
     let trees = [1, 2].map(|guid| {
         let mut tree = object(guid, None);
         tree.spatial.tree = true;
+        tree.catalog = Some(Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 4,
+        });
+        tree.transform.as_mut().unwrap().position[0] = guid as f32;
         tree
     });
     let _mounted = mount(trees)?;
@@ -537,6 +543,13 @@ fn joining_trees_announces_the_ones_that_go() -> anyhow::Result<()> {
     drain();
     assert_eq!(seen(), [(19, 2, LOT)]);
     assert!(can_get_proxy(1, false) && !can_get_proxy(2, false));
+    // The files of the lot know one plant of the tree that stays.
+    let nodes = scene_entry::frame(LOT).unwrap();
+    let seen: Vec<_> = (nodes.iter())
+        .map(|node| (node.model.guid, node.model.world[3][0]))
+        .collect();
+    assert_eq!(seen, [(1, 1.), (1, 2.)]);
+    assert!(nodes[1].model.handle != 0 && nodes[0].model.handle != nodes[1].model.handle);
     Ok(())
 }
 

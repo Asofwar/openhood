@@ -350,8 +350,9 @@ pub(crate) fn object_overlays(
     })
 }
 
-/// Every plant after the first of a created tree is a scene node of its own
-/// and needs a handle that no object has.
+/// Every plant after the first of a tree is a scene node of its own and needs
+/// a handle that no object has. The files of the lot do not have the plants
+/// that joined a saved tree in play.
 fn number_plants(reader: &mut Reader) -> Option<()> {
     let extra = |reader: &Reader, guid: u64| -> u32 {
         let plants = (reader.components.get(&guid)).and_then(|c| c.transfer.as_ref());
@@ -359,6 +360,8 @@ fn number_plants(reader: &mut Reader) -> Option<()> {
         u32::try_from(count.saturating_sub(1)).unwrap_or(u32::MAX)
     };
     let grown: Vec<_> = (reader.dynamic.keys())
+        .chain(&reader.tool_history.relocated)
+        .filter(|&&guid| reader.world.handle_for_guid(guid).is_some())
         .filter_map(|&guid| {
             let count = extra(reader, guid);
             let known = reader.plant_nodes.get(&guid).map_or(0, |&(_, count)| count);
@@ -372,7 +375,7 @@ fn number_plants(reader: &mut Reader) -> Option<()> {
     Some(())
 }
 
-/// The plants of a created tree as nodes of their own. Their owner takes
+/// The plants of a tree as nodes of their own. Their owner takes
 /// every click and every script call.
 fn plant_nodes(reader: &Reader, owner: CreatedModelV4) -> Option<Vec<CreatedModelV4>> {
     let guid = owner.model.guid;

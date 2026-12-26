@@ -238,7 +238,12 @@ fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>, announced: &[u64]) ->
     }
     if !changed.is_empty() {
         for key in changed {
-            update(reader, &groups[&key])
+            let owner = &groups[&key];
+            update(reader, owner);
+            // The files of the lot do not have the plants that joined.
+            if !reader.dynamic.contains_key(&owner.guid) {
+                reader.tool_history.relocated.insert(owner.guid);
+            }
         }
         super::worth::invalidate(reader, lot);
     }
