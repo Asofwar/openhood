@@ -3,11 +3,12 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use oh_dbpf::Tgi;
 use oh_formats::{
-    casp,
     character_materials::{parse_complate, parse_pattern_paint, Complate, Error},
     types,
 };
 use oh_vfs::Vfs;
+
+use crate::cas_catalog;
 
 use super::{matches_casp, read, GameCharacter, Hair};
 
@@ -83,7 +84,7 @@ impl GameCharacter {
                 };
                 if let Some(layer) = layer {
                     let bytes = read(vfs, key)?;
-                    let priority = casp::parse(&bytes)?.overlay_priority;
+                    let priority = cas_catalog::load(vfs, key, &bytes)?.overlay_priority;
                     layers.push((priority, layer));
                 }
             }
@@ -128,7 +129,7 @@ pub(super) fn resolve_preset(
         return Ok(embedded);
     }
     let bytes = read(vfs, key)?;
-    let cas = casp::parse(&bytes)?;
+    let cas = cas_catalog::load(vfs, key, &bytes)?;
     if cas.category.0 != 23 {
         return Ok(None);
     }

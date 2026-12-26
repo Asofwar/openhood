@@ -4,14 +4,14 @@ use std::{
 };
 
 use oh_dbpf::Tgi;
-use oh_formats::{
-    casp,
-    sim_presets::{Outfit, OutfitXml},
-};
+use oh_formats::sim_presets::{Outfit, OutfitXml};
 use oh_vfs::Vfs;
 
 use super::{read, resolve_geometry_part};
-use crate::cas_defaults::{Defaults, Kind};
+use crate::{
+    cas_catalog,
+    cas_defaults::{Defaults, Kind},
+};
 
 /// Dresses an outfit in the game's own parts where its parts are not
 /// installed, such as content of a store or a mod that was removed. The game
@@ -68,14 +68,14 @@ pub fn replace_missing_parts(vfs: &Vfs, outfit: &mut Outfit) {
 /// The ages, genders and species of a part and its body type.
 fn part_facts(vfs: &Vfs, key: Tgi) -> Option<(u32, u32)> {
     let bytes = read(vfs, key).ok()?;
-    let part = casp::parse(&bytes).ok()?;
+    let part = cas_catalog::load(vfs, key, &bytes).ok()?;
     Some((part.applicability, part.category.0))
 }
 
 /// The text of the first preset, or an empty one. `None` without the part.
 fn first_preset(vfs: &Vfs, key: Tgi) -> Option<Vec<u8>> {
     let bytes = read(vfs, key).ok()?;
-    let part = casp::parse(&bytes).ok()?;
+    let part = cas_catalog::load(vfs, key, &bytes).ok()?;
     Some(
         part.presets
             .first()
@@ -117,6 +117,10 @@ mod tests {
     }
 
     fn casp(category: u32, preset: &str) -> Vec<u8> {
+        casp_with(category, preset, &[])
+    }
+
+    fn casp_with(category: u32, preset: &str, keys: &[Tgi]) -> Vec<u8> {
         let preset = utf16(preset);
         let mut body = Vec::new();
         words(&mut body, &[1, preset.len() as u32 / 2]);
@@ -130,7 +134,11 @@ mod tests {
         let mut record = Vec::new();
         words(&mut record, &[18, body.len() as u32]);
         record.extend(body);
-        record.push(0);
+        record.push(keys.len() as u8);
+        for key in keys {
+            record.extend(key.instance.to_le_bytes());
+            words(&mut record, &[key.group, key.type_id]);
+        }
         record
     }
 
@@ -168,6 +176,19 @@ mod tests {
                 .unwrap();
         }
         package.add(part(93), b"damaged", false).unwrap();
+        // A patch renamed the model of this part, and no package has it.
+        let patched = Tgi {
+            group: 0x0100_0000,
+            ..part(5)
+        };
+        let model = Tgi {
+            type_id: types::VPXY,
+            group: 0x0100_0001,
+            instance: 5,
+        };
+        package
+            .add(patched, &casp_with(5, "patched", &[model]), false)
+            .unwrap();
         std::fs::write(&path, package.finish().unwrap()).unwrap();
         let vfs = Vfs::with_cache(vec![Source::new(path, 0)], &dir.path().join("index")).unwrap();
 
@@ -178,11 +199,12 @@ mod tests {
             materials: [[NONE; 2]; 5],
         };
         // Worn, lost with a default, lost whose default is lost as well, lost
-        // in a slot that has no default, damaged, and worn under a group that
-        // differs in its low bytes.
-        let mut parts = [(5, 5), (90, 5), (91, 6), (92, 7), (93, 5), (5, 5)]
+        // in a slot that has no default, damaged, worn under a group that
+        // differs in its low bytes, and patched without its model.
+        let mut parts = [(5, 5), (90, 5), (91, 6), (92, 7), (93, 5), (5, 5), (5, 5)]
             .map(|(key, category)| slot(key, category));
         parts[5].key.group = 0x00ab_cdef;
+        parts[6].key = patched;
         let outfit = |ages| {
             let bytes = BuilderOutfit {
                 uniform_components: 0,
@@ -210,18 +232,19 @@ mod tests {
         assert_eq!(
             outfit(0x1120),
             (
-                vec![5, 50, 91, 92, 50, 5],
+                vec![5, 50, 91, 92, 50, 5, 50],
                 vec![
                     own(5),
                     utf16("plain"),
                     own(91),
                     own(92),
                     utf16("plain"),
-                    own(5)
+                    own(5),
+                    utf16("plain")
                 ]
             )
         );
         // Nothing is made for a woman.
-        assert_eq!(outfit(0x2120).0, [5, 90, 91, 92, 93, 5]);
+        assert_eq!(outfit(0x2120).0, [5, 90, 91, 92, 93, 5, 5]);
     }
 }

@@ -2,6 +2,7 @@
 //! different handles. Only the embedded portion can be cached between edits.
 use super::{presets::List, resources, Tgi};
 use crate::{design, object_factory, resources::user_presets};
+use oh_assets::cas_catalog;
 use oh_formats::{casp, catalog_wall::FINISH_TYPE, objd, types};
 use std::{
     borrow::Cow,
@@ -30,7 +31,7 @@ struct Catalog {
 impl Catalog {
     fn read(key: Tgi, data: Cow<'static, [u8]>) -> Option<Self> {
         let (ids, finish) = if key.type_id == types::CASP {
-            let part = casp::parse(&data).ok()?;
+            let part = cas_catalog::load(resources::player_vfs().ok()?, key, &data).ok()?;
             (part.presets.iter().map(|p| p.marker).collect(), None)
         } else {
             let object = match key.type_id {

@@ -401,12 +401,9 @@ pub(crate) fn cas_part(key: Tgi) -> [u8; 72] {
 }
 
 /// The requested key followed by the catalog fields in managed order.
-fn cas_part_record(key: Tgi, casp: Option<&[u8]>) -> [u8; 72] {
-    use oh_formats::casp::{self, Role};
+fn cas_part_record(key: Tgi, casp: &oh_formats::casp::CasPart<'_>) -> [u8; 72] {
+    use oh_formats::casp::Role;
     let mut part = [0; 72];
-    let Some(casp) = casp.and_then(|bytes| casp::parse(bytes).ok()) else {
-        return part;
-    };
     let link = |role| {
         casp.links
             .iter()
@@ -1245,7 +1242,7 @@ mod tests {
         assert_eq!(cas_part_load([0; 16]), [0; 72]);
     }
 
-    fn casp(applicability: u32, keys: &[Tgi]) -> Vec<u8> {
+    pub(super) fn casp(applicability: u32, keys: &[Tgi]) -> Vec<u8> {
         let mut data = 18u32.to_le_bytes().to_vec();
         data.extend([0; 4]);
         data.extend(0u32.to_le_bytes()); // No presets.
@@ -1285,7 +1282,9 @@ mod tests {
             instance: 0xB,
             ..key
         };
-        let part = super::cas_part_record(key, Some(&casp(0x1048, &[naked, parent])));
+        let record =
+            |bytes: &[u8]| super::cas_part_record(key, &oh_formats::casp::parse(bytes).unwrap());
+        let part = record(&casp(0x1048, &[naked, parent]));
         assert_eq!(part[..16], super::managed_key_bytes(Some(key)));
         let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
         assert_eq!(word(16), 0x1148, "the human bit fills a missing species");
@@ -1295,13 +1294,11 @@ mod tests {
         assert_eq!(part[32..48], super::managed_key_bytes(Some(parent)));
         assert_eq!(part[48..64], super::managed_key_bytes(Some(naked)));
         assert_eq!(part[64..], [0; 8]);
-        let pet = super::cas_part_record(key, Some(&casp(0x0400_0248, &[naked, parent])));
+        let pet = record(&casp(0x0400_0248, &[naked, parent]));
         assert_eq!(
             u32::from_le_bytes(pet[16..20].try_into().unwrap()),
             0x0400_0248
         );
-        assert_eq!(super::cas_part_record(key, Some(&[1, 2, 3])), [0; 72]);
-        assert_eq!(super::cas_part_record(key, None), [0; 72]);
     }
 
     #[test]

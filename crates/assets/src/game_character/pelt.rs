@@ -7,6 +7,8 @@ use oh_formats::{
 };
 use oh_vfs::Vfs;
 
+use crate::cas_catalog;
+
 use super::{matches_casp, read, GameCharacter};
 
 const COAT_LAYER: u32 = 53;
@@ -46,7 +48,7 @@ impl GameCharacter {
             };
             let key = self.geometry_aliases.get(&key).copied().unwrap_or(key);
             let bytes = read(vfs, key)?;
-            let part = casp::parse(&bytes)?;
+            let part = cas_catalog::load(vfs, key, &bytes)?;
             if part.category.0 != category {
                 unavailable.push(key);
                 continue;
@@ -102,7 +104,7 @@ impl GameCharacter {
                     return Ok(None);
                 }
                 let bytes = read(vfs, key)?;
-                default = default_preset(&casp::parse(&bytes)?)?;
+                default = default_preset(&cas_catalog::load(vfs, key, &bytes)?)?;
                 let Some(material) = &default else {
                     return Ok(None);
                 };
