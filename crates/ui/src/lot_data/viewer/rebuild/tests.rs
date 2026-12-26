@@ -379,3 +379,74 @@ fn a_pond_follows_the_edits_of_the_ground() -> Result<()> {
     assert!(changed < 0.01, "the undone pond is another: {changed}");
     Ok(())
 }
+
+/// A park of Sunset Valley with a pool.
+const POOL_LOT: u64 = 0x0908_0021_70D5_7180;
+
+/// The foundations of the pool lot without its pools.
+fn drained(world: &str) -> Result<LotEdits> {
+    use oh_formats::catalog_foundation::{self, POOL};
+    let package = oh_dbpf::Package::open(Path::new(world))?;
+    let key = oh_formats::lot::floors::deck_foundation_key(POOL_LOT);
+    let mut entries = package.entries().iter();
+    let entry = entries.find(|entry| entry.tgi == key).context("no grid")?;
+    let mut data = package.read(entry)?.into_owned();
+    let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let install = oh_vfs::GameInstall::discover(Path::new(&game))?;
+    let vfs = Vfs::new(install.sources().to_vec())?;
+    let mut pools = 0;
+    for product in data[16..].as_chunks_mut::<4>().0 {
+        let found = vfs.iter_type(catalog_foundation::TYPE).any(|entry| {
+            *product == (entry.tgi().instance as u32).to_le_bytes()
+                && (vfs.read(&entry)).is_ok_and(|data| catalog_foundation::kind(&data) == Ok(POOL))
+        });
+        if *product != [0xff; 4] && found {
+            product.fill(0xff);
+            pools += 1;
+        }
+    }
+    ensure!(pools > 0, "the lot has no pool");
+    Ok(vec![(key, Some(data))])
+}
+
+/// The water of a pool goes with the pool and comes back when that is undone.
+/// It hides with the storey whose floor it lies in.
+#[test]
+#[ignore = "requires the installed game and a wgpu adapter"]
+fn a_pool_follows_the_edits_of_the_lot() -> Result<()> {
+    let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let world = format!("{game}/GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let bench = Bench::new()?;
+    let open = |edits| bench.open_in(&world, POOL_LOT, edits);
+    let mut lot = open(Vec::new())?;
+    let levels = lot.pools.shown.levels.clone();
+    let [(&level, water)] = levels.iter().collect::<Vec<_>>()[..] else {
+        anyhow::bail!("water on {} storeys", levels.len());
+    };
+    let points = water.vertices.iter().map(|v| Vec3::from(v.position));
+    let middle = points.sum::<Vec3>() / water.vertices.len() as f32;
+    // From above, where the running ripples cannot be seen.
+    lot.start = LotCamera::facing(middle + Vec3::new(1., 9., 1.), middle);
+    let first = bench.settle(&mut lot)?;
+    let camera = lot.start.view(SIZE)?;
+    assert_eq!(lot.pools.batches(Some(&[level]), &camera).count(), 1);
+    assert_eq!(lot.pools.batches(Some(&[level + 1]), &camera).count(), 0);
+
+    let same = rebuilt(&bench, &mut lot, Vec::new())?;
+    assert!(same.pools.is_none(), "the same pool is uploaded again");
+    let edits = drained(&world)?;
+    let fresh = open(edits.clone())?;
+    assert!(fresh.pools.is_empty());
+    check_with(&bench, &mut lot, "drained", (edits, fresh))?;
+    assert!(lot.pools.is_empty());
+    check_with(&bench, &mut lot, "undone", (Vec::new(), open(Vec::new())?))?;
+    let undone = bench.settle(&mut lot)?;
+    let changed = difference(&first, &undone);
+    assert!(changed < 0.01, "the undone pool is another: {changed}");
+    if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
+        // The rows of this picture carry no padding.
+        let picture = image::RgbaImage::from_raw(SIZE[0], SIZE[1], undone).context("no picture")?;
+        image::DynamicImage::from(picture).to_rgb8().save(path)?;
+    }
+    Ok(())
+}

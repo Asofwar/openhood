@@ -813,9 +813,8 @@ impl SceneRenderer {
                 None
             } else {
                 let cube = cube.context("missing pool reflection probe")?;
-                let pass = pool_pass.get_or_insert_with(|| {
-                    pools::PoolPass::new(device, preview, &snapshot.layout)
-                });
+                let pass = pool_pass
+                    .get_or_insert_with(|| pools::PoolPass::new(device, preview, &snapshot.layout));
                 let view = pools::View {
                     camera,
                     toward_sun: direction,

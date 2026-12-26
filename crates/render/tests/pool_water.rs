@@ -91,7 +91,13 @@ impl Stage {
         })
     }
 
-    fn level(&self, y: f32, [x0, x1]: [f32; 2], normal: [f32; 3], rgba: [u8; 4]) -> Result<GpuMesh> {
+    fn level(
+        &self,
+        y: f32,
+        [x0, x1]: [f32; 2],
+        normal: [f32; 3],
+        rgba: [u8; 4],
+    ) -> Result<GpuMesh> {
         let corners = [[x0, 9.], [x1, 9.], [x1, -9.], [x0, -9.]];
         let mesh = prepare_mesh(&Mesh {
             positions: corners.map(|[x, z]| [x, y, z]).to_vec(),
@@ -101,7 +107,8 @@ impl Stage {
             ..Default::default()
         })?;
         let images = (self.preview).upload_images(&self.device, &self.queue, &[texel(rgba)]);
-        self.preview.upload(&self.device, &mesh, &images, &[Some(0)])
+        self.preview
+            .upload(&self.device, &mesh, &images, &[Some(0)])
     }
 
     fn shot(&self, look: Look) -> Result<Vec<[u8; 4]>> {
@@ -138,7 +145,9 @@ impl Stage {
         let view = CameraView::look_at(look.eye, [0.; 3], 1., [0.1, 50.])?
             .with_gamma_curve(GammaCurve::new([1e6; 3])?);
         let target = RenderTarget::new(device, [SIDE; 2]);
-        let sky = self.preview.upload_cube(device, queue, &cube([0, 0, 255, 255]))?;
+        let sky = self
+            .preview
+            .upload_cube(device, queue, &cube([0, 0, 255, 255]))?;
         self.renderer.draw_with_effects(
             (device, queue),
             &self.preview,
@@ -230,7 +239,12 @@ fn a_pool_shows_what_is_in_it_through_moving_ripples() -> Result<()> {
     };
     let bent = stage.shot(indoors)?;
     let red = |pixels: &[[u8; 4]]| pixels.iter().filter(|p| p[0] > p[1]).count();
-    assert!(differing(&dry, &bent) > 20, "{} of {}", red(&bent), red(&dry));
+    assert!(
+        differing(&dry, &bent) > 20,
+        "{} of {}",
+        red(&bent),
+        red(&dry)
+    );
     let later = stage.shot(Look {
         seconds: 12.,
         ..indoors
@@ -252,7 +266,12 @@ fn a_pool_mirrors_the_sky_at_a_low_angle_below_what_covers_it() -> Result<()> {
         ..low
     })?;
     let wet = stage.shot(low)?;
-    assert!(blue(&wet) > blue(&dry) + 40, "{} {}", blue(&wet), blue(&dry));
+    assert!(
+        blue(&wet) > blue(&dry) + 40,
+        "{} {}",
+        blue(&wet),
+        blue(&dry)
+    );
     let covered = Look {
         lid: Some(0.5),
         ..low

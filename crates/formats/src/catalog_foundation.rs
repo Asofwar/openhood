@@ -8,6 +8,9 @@ use thiserror::Error;
 /// Resource type of catalog deck foundations.
 pub const TYPE: u32 = 0x316C_78F2;
 
+/// Foundation kind (`+0x88`) of a pool.
+pub const POOL: u32 = 3;
+
 /// Foundation kind (`+0x88`) of a fountain.
 pub const FOUNTAIN: u32 = 5;
 
@@ -48,7 +51,7 @@ pub fn kind(bytes: &[u8]) -> Result<u32, Error> {
 /// Older lots use the first pool with variant zero. For a pool product
 /// the variant is the final word before its table of resource references.
 pub fn is_legacy_pool(bytes: &[u8]) -> Result<bool, Error> {
-    if kind(bytes)? != 3 {
+    if kind(bytes)? != POOL {
         return Ok(false);
     }
     let offset = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;

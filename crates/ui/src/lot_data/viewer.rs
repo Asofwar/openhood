@@ -473,6 +473,7 @@ pub struct OpenLot {
     lot_water: Option<WorldContextMesh>,
     /// Lets an edit replace the pond, unless the lot has no surroundings.
     pond: Option<pond::Pond>,
+    pools: pools::PoolWater,
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
@@ -816,6 +817,7 @@ fn prepare_open_lot(
     let mut world_color = None;
     let mut world_ground = None;
     let mut water_mesh = None;
+    let mut pools = pools::PoolWater::default();
     let mut installed_lot_instance = None;
     let installed_settings = installed_parts
         .as_ref()
@@ -842,6 +844,11 @@ fn prepare_open_lot(
         houseboat = parts.houseboat;
         world_origin = Some(parts.origin);
         water_mesh = parts.water.take();
+        match pools::Shown::default().follow(&parts.pools, gpu, preview, &vfs) {
+            Ok(Some(new)) => pools.replace(new),
+            Ok(None) => {}
+            Err(error) => structure_issues.push(format!("Pool water: {error:#}")),
+        }
         let ground = parts.world_ground.take();
         furnished = Furnished::new(parts, &mut lot, &vfs, &mut structure_issues);
         if let Some(ground) = ground {
@@ -1472,6 +1479,7 @@ fn prepare_open_lot(
         sea,
         lot_water,
         pond,
+        pools,
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
@@ -2035,6 +2043,7 @@ mod indicators;
 mod photo;
 mod picking;
 mod pond;
+mod pools;
 mod precipitation;
 mod room_light;
 mod terrain_update;
@@ -3359,6 +3368,15 @@ impl OpenLot {
             self.picking.surface(Surface::Sea);
         }
         surfaces.extend(lot_water);
+        let water_seconds = self.pools.run(Instant::now());
+        let mut pools_drawn = false;
+        if exterior && has_reflection_probe {
+            for batch in self.pools.batches(selected, camera) {
+                self.picking.surface(Surface::Sea);
+                surfaces.push(batch);
+                pools_drawn = true;
+            }
+        }
         let instances =
             prepared.scene_instances_with_individual_draws(self.individual_object_draws);
         let object_draw_calls = instances.draw_calls();
@@ -3409,6 +3427,7 @@ impl OpenLot {
                         .then(|| self.rain.draw(&precipitation, &rain_cover))
                         .flatten(),
                     fallback: fallback.as_deref(),
+                    water_seconds,
                     plants: prepared.plants(),
                 },
             ),
@@ -3457,6 +3476,7 @@ impl OpenLot {
                 .chain(probe_redraw)
                 .chain(lighting_redraw)
                 .chain(shadow_redraw)
+                .chain(pools_drawn.then_some(Duration::from_millis(16)))
                 .min(),
             used_exterior_probe: captured_probe.is_some(),
             issues: self.structure_issues.clone(),
@@ -3468,6 +3488,9 @@ impl OpenLot {
                 .report(&mut status.issues, has_reflection_probe);
         }
         if !has_reflection_probe {
+            if exterior && !self.pools.is_empty() {
+                (status.issues).push("Pool water: no reflection probe is available".into());
+            }
             status.issues.extend(
                 frame
                     .omitted_reflections()

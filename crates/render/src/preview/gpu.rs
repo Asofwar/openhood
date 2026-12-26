@@ -32,9 +32,9 @@ pub use precipitation::PrecipitationDraw;
 pub use scene::{
     BurntFloor, BurntMaterial, BurntVertex, GhostFrame, GhostMaterial, GhostSurface, IndicatorDraw,
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
-    PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
-    PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneProbe,
-    SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
+    PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial,
+    PoolMaterialSource, PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances,
+    SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
@@ -1716,7 +1716,13 @@ impl PreviewRenderer {
         source: &SeaMaterialSource<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, sea::WaterKind::Sea)?);
+        mesh.sea_surface = Some(sea::upload(
+            gpu,
+            &self.sea_layout,
+            source,
+            budget,
+            sea::WaterKind::Sea,
+        )?);
         Ok(())
     }
 
@@ -1729,7 +1735,13 @@ impl PreviewRenderer {
         source: &SeaMaterialSource<'_>,
         budget: usize,
     ) -> Result<()> {
-        mesh.sea_surface = Some(sea::upload(gpu, &self.sea_layout, source, budget, sea::WaterKind::Lot)?);
+        mesh.sea_surface = Some(sea::upload(
+            gpu,
+            &self.sea_layout,
+            source,
+            budget,
+            sea::WaterKind::Lot,
+        )?);
         Ok(())
     }
 

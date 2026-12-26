@@ -166,11 +166,7 @@ impl View<'_> {
         let flag = |on: bool| f32::from(u8::from(on));
         let [sin, cos] = self.yaw;
         let sun = self.toward_sun;
-        let toward_sun = Vec3::new(
-            cos * sun.x + sin * sun.z,
-            sun.y,
-            cos * sun.z - sin * sun.x,
-        );
+        let toward_sun = Vec3::new(cos * sun.x + sin * sun.z, sun.y, cos * sun.z - sin * sun.x);
         Uniform {
             eye: Vec3::from_array(self.camera.eye())
                 .extend(self.seconds)
