@@ -532,6 +532,8 @@ struct Scene<'a> {
     sim: [f32; 3],
     /// Where the frame of the Sim's group was when its pose was stored.
     sim_origin: [f32; 3],
+    /// How the Sim is turned.
+    sim_rotation: [f32; 4],
     /// The lot's saved modular stairs resource.
     stairs: Option<&'a [u8]>,
     /// A resource the save package lacks.
@@ -563,6 +565,7 @@ impl Default for Scene<'_> {
         Self {
             sim: [8., 5., 6.],
             sim_origin: [0.; 3],
+            sim_rotation: [0., 0., 0., 1.],
             stairs: None,
             missing: None,
             cover: None,
@@ -630,7 +633,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         managed_record: Some(1),
         transform: Some(NativeTransform {
             position: [0, 1, 2].map(|i| scene.sim[i] + scene.sim_origin[i]),
-            rotation: [0., 0., 0., 1.],
+            rotation: scene.sim_rotation,
             parent: None,
         }),
         location: Some(NativeLocation {

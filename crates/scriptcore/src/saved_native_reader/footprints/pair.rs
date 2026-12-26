@@ -1,8 +1,10 @@
 //! Hypothetical two-object placement. Neither participant is moved, hidden,
 //! or temporarily removed from the room or routing indices.
 use super::super::{
-    line_of_sight::Shape, lot_queries, map_tag, placement::PlacementTest, sight, sim_shape, Reader,
-    READERS,
+    line_of_sight::{IndexItem, Shape},
+    lot_queries, map_tag,
+    placement::PlacementTest,
+    sight, sim_shape, Reader, READERS,
 };
 use super::{instances, neighbours::scripted, FootprintState, ObjectFootprint};
 use crate::{
@@ -122,19 +124,22 @@ pub(in crate::saved_native_reader) fn body_outline(
     id: u64,
     lot: &LotView,
 ) -> Vec<Point> {
-    let Some((item, _)) = sim_shape(r, id).and_then(|shape| sight::sim_record(r, id, shape)) else {
-        return vec![];
-    };
-    let relative = |x, z| {
-        let [dx, dy, dz] = rotate_vector(item.rotation, [x, 0., z]);
-        let [a, b, c] = item.center;
-        let p = lot.local([a + dx, b + dy, c + dz]);
-        [p.x, p.z]
-    };
+    let item = sim_shape(r, id).and_then(|shape| sight::sim_record(r, id, shape));
+    item.map_or_else(Vec::new, |(item, _)| outline(&item, lot))
+}
+
+/// What a body covers of the lot seen from above, however it lies: the hull
+/// of the corners of its box. A capsule counts with an eight-sided ring at
+/// each end of its straight part and with both its tips.
+pub(in crate::saved_native_reader) fn outline(item: &IndexItem, lot: &LotView) -> Vec<Point> {
+    let mut points = Vec::with_capacity(18);
     match item.shape {
-        Shape::Capsule { radius: r, .. } => {
+        Shape::Capsule {
+            radius: r,
+            half_height: h,
+        } => {
             let q = r * std::f32::consts::FRAC_1_SQRT_2;
-            [
+            let ring = [
                 [r, 0.],
                 [q, q],
                 [0., r],
@@ -143,14 +148,52 @@ pub(in crate::saved_native_reader) fn body_outline(
                 [-q, -q],
                 [0., -r],
                 [q, -q],
-            ]
-            .map(|[x, z]| relative(x, z))
-            .to_vec()
+            ];
+            points.extend(ring.iter().flat_map(|&[x, z]| [[x, h, z], [x, -h, z]]));
+            points.extend([[0., r + h, 0.], [0., -r - h, 0.]]);
         }
-        Shape::Box { half: [x, _, z] } => [[x, z], [-x, z], [-x, -z], [x, -z]]
-            .map(|[x, z]| relative(x, z))
-            .to_vec(),
+        Shape::Box { half: [x, y, z] } => {
+            let sides = [[x, z], [-x, z], [-x, -z], [x, -z]];
+            points.extend(sides.iter().flat_map(|&[x, z]| [[x, y, z], [x, -y, z]]));
+        }
     }
+    let points = points
+        .into_iter()
+        .map(|point| {
+            let [dx, dy, dz] = rotate_vector(item.rotation, point);
+            let [a, b, c] = item.center;
+            let p = lot.local([a + dx, b + dy, c + dz]);
+            [p.x, p.z]
+        })
+        .collect();
+    hull(points)
+}
+
+/// The corners of the convex hull in turn; empty when the points lie on one
+/// line.
+fn hull(mut points: Vec<Point>) -> Vec<Point> {
+    fn side<'a>(points: impl Iterator<Item = &'a Point>) -> Vec<Point> {
+        let mut corners: Vec<Point> = Vec::new();
+        for &p in points {
+            while let [.., a, b] = corners[..] {
+                if (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0. {
+                    break;
+                }
+                corners.pop();
+            }
+            corners.push(p);
+        }
+        // The other side begins with the last point.
+        corners.pop();
+        corners
+    }
+    points.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
+    let mut corners = side(points.iter());
+    corners.extend(side(points.iter().rev()));
+    if corners.len() < 3 {
+        corners.clear();
+    }
+    corners
 }
 
 struct Pair<'a> {
