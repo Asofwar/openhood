@@ -431,7 +431,7 @@ fn place_with_contour(reader: &mut Reader, guid: u64, anywhere: bool) -> bool {
         )
         || footprints::is_hidden(reader, guid)
         || footprints::on_carrier(reader, guid)
-        || reader.unmanaged.contains_key(&guid)
+        || super::manager_of_object(reader, guid) == Some(0)
     {
         return false;
     }
