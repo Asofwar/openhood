@@ -1,5 +1,5 @@
 //! Scripted orbit changes, map mode and the main camera's two boolean events.
-use super::{apply_pose, record_unimplemented_in, Reader, READERS};
+use super::{apply_pose, record_unimplemented_in, transition, travel, Reader, READERS};
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -61,7 +61,11 @@ pub(super) fn entry(entering: bool) -> &'static str {
 
 /// Unlike an explicit map toggle, a new view can replace a running curve
 /// without changing mode or saving a return pose.
+///
+/// A move that is under way gives the view the time it has left. The
+/// scripts ask for no time of their own after they moved the target.
 pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
+    let package = crate::save_resource_scope::active_package().ok().flatten();
     let enabled = {
         let Ok(mut readers) = READERS.lock() else {
             return;
@@ -69,6 +73,7 @@ pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
         let Some(reader) = readers.active.as_mut() else {
             return;
         };
+        let seconds = reader.camera_travel.map_or(seconds, |t| t.remaining());
         let transition = &mut reader.camera_transition;
         let accepted = match (reader.applied_camera, reader.camera_tuning.get(&0)) {
             (Some(view), Some(tuning)) => {
@@ -80,7 +85,13 @@ pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
             record_unimplemented_in(reader, LERP);
             return;
         }
-        let enabled = transition.effective_map();
+        let enabled = match travel::redirect(reader, package.as_deref(), [zoom, pitch, yaw]) {
+            Some(map) => {
+                reader.camera_transition.cancel();
+                map
+            }
+            None => reader.camera_transition.effective_map(),
+        };
         if reader.camera_map == enabled {
             return;
         }
@@ -92,7 +103,8 @@ pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
 
 fn request(seconds: f32, exit: Option<(f32, f32)>) {
     let enabled = exit.is_none();
-    let (handle, reenter) = {
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let (handle, reenter, redirected) = {
         let Ok(mut readers) = READERS.lock() else {
             return;
         };
@@ -104,6 +116,7 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
         if reader.camera_map == enabled {
             return;
         }
+        let seconds = reader.camera_travel.map_or(seconds, |t| t.remaining());
         let transition = &mut reader.camera_transition;
         let accepted = match (reader.applied_camera, reader.camera_tuning.get(&0)) {
             (Some(view), Some(tuning)) => match exit {
@@ -119,7 +132,16 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
             return;
         }
         reader.camera_map = enabled;
-        (reader.handle, !enabled && transition.effective_map())
+        let mut reenter = transition.effective_map();
+        let mut redirected = false;
+        if let Some([distance, pitch]) = transition.end() {
+            let end = [distance, pitch, transition::UNSET];
+            if let Some(map) = travel::redirect(reader, package.as_deref(), end) {
+                reader.camera_transition.cancel();
+                (reenter, redirected) = (map, true);
+            }
+        }
+        (reader.handle, !enabled && reenter, redirected)
     };
 
     // Listeners read the new flag and may start another transition immediately.
@@ -136,8 +158,8 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
         let Some(reader) = readers.active.as_mut() else {
             return;
         };
-        if reader.handle != handle || reader.camera_map || !reader.camera_transition.effective_map()
-        {
+        let pending = redirected || reader.camera_transition.effective_map();
+        if reader.handle != handle || reader.camera_map || !pending {
             return;
         }
         reader.camera_map = true;
