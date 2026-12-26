@@ -184,7 +184,7 @@ namespace OpenHood.Compat
         }
 
         // The object lives until the game destroys it. A new one can follow it.
-        internal static void Objects(LiveEvent run, string type, Action start, string missing)
+        internal static void Objects(LiveEvent run, string type, Action start, string missing, string detail = "")
         {
             var game = run.Game;
             var known = new HashSet<object>(game.Objects(type));
@@ -195,7 +195,7 @@ namespace OpenHood.Compat
             run.Follow(null, () =>
             {
                 int count = added().Count;
-                return count == 0 ? run.End("no new " + name + " is left") : count + " new " + name + " in the world";
+                return count == 0 ? run.End("no new " + name + " is left") : count + " new " + name + " in the world" + detail;
             });
         }
 
