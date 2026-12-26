@@ -5,6 +5,7 @@
 use super::*;
 use oh_assets::SharedVfs;
 use oh_formats::character_materials::Recipe;
+use oh_render::preview::TerrainPaintGpu;
 use oh_world::{lot_build, lot_lighting_job::LotLightingJob};
 
 #[cfg(test)]
@@ -37,6 +38,7 @@ pub struct LotRebuild {
     finishes: BTreeMap<Tgi, Recipe>,
     recipes: objects::Recipes,
     ground: Ground,
+    paint: Option<TerrainPaintGpu>,
     placed: Placed,
     lighting: Option<LotLightingJob>,
 }
@@ -44,13 +46,14 @@ pub struct LotRebuild {
 /// The texture of a terrain layer, the size of its mask and the mask.
 type PaintLayer = (Option<Tgi>, Option<[u32; 2]>, Vec<u8>);
 
-/// What a rebuild does not touch: a change of it needs the whole lot anew.
+/// The size of the lot and the paint of its ground.
 #[derive(PartialEq)]
 struct Ground {
     size: [u32; 2],
     paint: Vec<PaintLayer>,
 }
 
+/// What a rebuild does not touch: a change of it needs the whole lot anew.
 #[derive(Clone, Copy, PartialEq)]
 struct Placed {
     origin: [f32; 3],
@@ -67,6 +70,8 @@ pub enum Rebuilt {
 /// A complete building for [`OpenLot::install`].
 pub struct RebuiltBuilding {
     lot: LotSpec,
+    /// Unless the paint of the ground is still the same.
+    paint: Option<TerrainPaintGpu>,
     floor_holes: Vec<bool>,
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
@@ -107,6 +112,19 @@ impl Ground {
     }
 }
 
+/// The live paint of the ground with the layers that the lot has now.
+fn repaint(
+    old: &TerrainPaintGpu,
+    lot: &LotSpec,
+    vfs: &Vfs,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<TerrainPaintGpu> {
+    let (mask_size, mips) = read_live_paint(vfs, lot, &mut old.budget())?;
+    let layers = live_layers(lot, &mips);
+    preview.repaint_terrain(gpu, old, &layers, mask_size)
+}
+
 impl LotRebuild {
     /// Reads the edited streams and prepares everything the frames need of
     /// the building. The GPU work shares the device and the queue.
@@ -126,14 +144,30 @@ impl LotRebuild {
             origin: parts.origin,
             heading: parts.heading,
         };
-        if Ground::of(&lot) != self.ground {
-            return Ok(Rebuilt::Whole("the paint of the ground changed"));
+        let ground = Ground::of(&lot);
+        if ground.size != self.ground.size {
+            return Ok(Rebuilt::Whole("the lot has another size"));
         }
         if placed != self.placed {
             return Ok(Rebuilt::Whole("the lot moved"));
         }
         ensure_wanted(stop)?;
         let vfs = &*self.vfs;
+        let paint = if ground == self.ground {
+            None
+        } else {
+            let Some(old) = &self.paint else {
+                return Ok(Rebuilt::Whole("the paint is baked into the ground"));
+            };
+            match repaint(old, &lot, vfs, (device, queue), preview) {
+                Ok(paint) => Some(paint),
+                Err(error) => {
+                    eprintln!("The new paint of the ground: {error:#}");
+                    return Ok(Rebuilt::Whole("the ground cannot be painted over"));
+                }
+            }
+        };
+        ensure_wanted(stop)?;
         let mut furnished = Furnished::new(parts, &mut lot, vfs, &mut issues);
         let recipes = std::mem::take(&mut furnished.appearance.recipes);
         let same = self.recipes.read().is_ok_and(|known| {
@@ -243,6 +277,7 @@ impl LotRebuild {
         issues.extend(cuts.issues);
         Ok(Rebuilt::Building(Box::new(RebuiltBuilding {
             lot: saved,
+            paint,
             floor_holes,
             structures,
             wall_geometry,
@@ -279,6 +314,7 @@ impl OpenLot {
             finishes: build.finishes.recipes.clone(),
             recipes: Arc::clone(&self.recipes),
             ground: Ground::of(&lot),
+            paint: self.terrain.terrain_paint(),
             placed: Placed {
                 origin: self.world_origin?,
                 heading: self.probe_yaw,
@@ -296,6 +332,9 @@ impl OpenLot {
         let heights = &mut lot.terrain.heights;
         if let Some(ground) = self.terrain_update.cover(new.floor_holes, heights)? {
             self.terrain.replace_ground_cells(device, &ground)?;
+        }
+        if let Some(paint) = new.paint {
+            self.terrain.replace_terrain_paint(paint);
         }
         let saved = lot.objects.len();
         self.object_gpu.reserve_instances(device, saved)?;

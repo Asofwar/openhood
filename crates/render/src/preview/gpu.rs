@@ -36,7 +36,7 @@ pub use scene::{
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
-pub use terrain_paint::TerrainPaintLayer;
+pub use terrain_paint::{TerrainPaintGpu, TerrainPaintLayer};
 pub use world_terrain::{
     GpuFarTerrainAtlas, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
     WorldTerrainNormalMaps, WorldTerrainPaint,
@@ -448,6 +448,16 @@ impl GpuMesh {
         self.terrain_paint = Some(paint);
         self.mark_as_terrain();
         true
+    }
+
+    /// The live paint of this terrain, to be repainted away from the frames.
+    pub fn terrain_paint(&self) -> Option<TerrainPaintGpu> {
+        self.terrain_paint.clone()
+    }
+
+    /// Shows a repainted copy of this mesh's [`GpuMesh::terrain_paint`].
+    pub fn replace_terrain_paint(&mut self, paint: TerrainPaintGpu) {
+        self.terrain_paint = Some(paint);
     }
 
     /// Returns whether scene draws use a live terrain paint material on this mesh.
@@ -1577,6 +1587,17 @@ impl PreviewRenderer {
         )?;
         mesh.terrain_paint = Some(paint);
         Ok(())
+    }
+
+    /// The paint with other local layers over the same world ground.
+    pub fn repaint_terrain(
+        &self,
+        gpu: (&Device, &Queue),
+        paint: &TerrainPaintGpu,
+        layers: &[TerrainPaintLayer<'_>],
+        mask_size: [u32; 2],
+    ) -> Result<TerrainPaintGpu> {
+        paint.repaint(gpu, &self.terrain_paint_layout, layers, mask_size)
     }
 
     /// Attaches source world ground mips and their signed masks beneath any local paint.

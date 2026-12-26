@@ -933,16 +933,7 @@ fn prepare_open_lot(
                 .context("world ground leaves no budget for camera paint")?;
             let mut remaining = paint_budget;
             let (mask_size, mips) = read_live_paint(assets.vfs(), &lot, &mut remaining)?;
-            let layers: Vec<_> = lot
-                .terrain
-                .layers
-                .iter()
-                .zip(&mips)
-                .map(|(layer, mips)| TerrainPaintLayer {
-                    mips,
-                    coverage: &layer.coverage,
-                })
-                .collect();
+            let layers = live_layers(&lot, &mips);
             let color = terrain::paint(
                 device,
                 queue,
@@ -1942,6 +1933,20 @@ fn world_paint_bytes(paint: &CameraPaint) -> usize {
             .flat_map(|chunk| &chunk.masks)
             .map(Vec::len)
             .sum::<usize>()
+}
+
+/// The paint of a lot over the images from [`read_live_paint`].
+fn live_layers<'a>(
+    lot: &'a LotSpec,
+    mips: &'a [Vec<PreparedTexture>],
+) -> Vec<TerrainPaintLayer<'a>> {
+    let layers = lot.terrain.layers.iter().zip(mips);
+    layers
+        .map(|(layer, mips)| TerrainPaintLayer {
+            mips,
+            coverage: &layer.coverage,
+        })
+        .collect()
 }
 
 fn read_live_paint(

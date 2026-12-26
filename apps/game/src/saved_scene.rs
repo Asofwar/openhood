@@ -1804,6 +1804,7 @@ impl SavedSceneRenderer {
         });
         self.loader = loader;
         if let Some((lot_id, state, mut lot)) = opened {
+            self.rebuilds.opened(lot_id);
             let shown = self.window.as_ref().is_some_and(|w| w.lot == lot_id);
             lot.set_watched(shown);
             let sims =

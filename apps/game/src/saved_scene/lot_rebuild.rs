@@ -25,7 +25,7 @@ pub(super) struct Rebuilds {
 enum Next {
     /// The picture is up to date.
     Rest,
-    /// The running rebuild comes first.
+    /// The running rebuild or opening comes first.
     Wait,
     Rebuild,
     Open,
@@ -34,8 +34,8 @@ enum Next {
 fn next<K: PartialEq>(shown: &K, wanted: &K, busy: bool, whole: bool) -> Next {
     match () {
         () if shown == wanted => Next::Rest,
-        () if whole => Next::Open,
         () if busy => Next::Wait,
+        () if whole => Next::Open,
         () => Next::Rebuild,
     }
 }
@@ -43,6 +43,11 @@ fn next<K: PartialEq>(shown: &K, wanted: &K, busy: bool, whole: bool) -> Next {
 impl Rebuilds {
     pub(super) fn withdraw(&mut self, lot: u64) {
         self.loader.withdraw(lot);
+        self.whole.remove(&lot);
+    }
+
+    /// The lot has been opened anew. Later edits go on from there.
+    pub(super) fn opened(&mut self, lot: u64) {
         self.whole.remove(&lot);
     }
 }
@@ -95,7 +100,13 @@ impl SavedSceneRenderer {
     ) -> Result<()> {
         let (shown, ..) = self.lots.get(&lot_id).context("the edited lot is closed")?;
         let whole = rebuilds.whole.contains(&lot_id);
-        match next(shown, &wanted, rebuilds.loader.busy(), whole) {
+        let busy = if whole {
+            // An edit that came later does not start the opening again.
+            self.loader.loads(lot_id)
+        } else {
+            rebuilds.loader.busy()
+        };
+        match next(shown, &wanted, busy, whole) {
             Next::Rest => {
                 rebuilds.whole.remove(&lot_id);
             }
@@ -172,5 +183,43 @@ mod tests {
         assert_eq!(next(&2, &3, false, false), Next::Rebuild);
         assert_eq!(next(&2, &3, false, true), Next::Open);
         assert_eq!(next(&3, &3, true, true), Next::Rest);
+    }
+
+    /// Edits that come faster than the lot opens must not keep it from
+    /// opening.
+    #[test]
+    fn an_edit_does_not_start_a_running_opening_again() {
+        let mut loader = Loader::<u8, u8>::default();
+        let (finish, told) = std::sync::mpsc::channel::<()>();
+        let mut told = Some(told);
+        let mut begun = 0;
+        let mut opened = None;
+        let begin = Instant::now();
+        for frame in 0.. {
+            // Every frame finds another edit.
+            let wanted = 2 + (frame % 200) as u8;
+            if next(&1, &wanted, loader.loads(5), true) == Next::Open {
+                loader.want(5, wanted).unwrap();
+            }
+            opened = loader.advance(|_, state| {
+                begun += 1;
+                let told = told.take().context("begun again")?;
+                Ok(Box::new(move |stop| {
+                    let _ = told.recv();
+                    let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
+                    anyhow::ensure!(!stopped, "stopped");
+                    Ok(state)
+                }))
+            });
+            if frame == 20 {
+                finish.send(()).unwrap();
+            }
+            if opened.is_some() {
+                break;
+            }
+            assert!(begin.elapsed() < Duration::from_secs(20), "never opened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((opened, begun), (Some((5, 2, 2)), 1));
     }
 }

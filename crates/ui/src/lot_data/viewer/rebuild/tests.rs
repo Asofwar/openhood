@@ -5,6 +5,8 @@ use anyhow::Context;
 use oh_render::preview::{CascadeSettings, SceneLight, SceneRenderer};
 
 const SIZE: [u32; 2] = [960, 540];
+/// The home of the family.
+const LOT: u64 = 0xAE66_0050_4969_0AF0;
 
 /// The streams that a session wrote out for its `number`-th edit, named
 /// `<number>_<type>_<group>_<instance>[.removed]`.
@@ -77,7 +79,7 @@ impl Bench {
             std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         open_lot_with_edits(
-            &format!("world:{package}#D063545B:00000000:AE66005049690AF0"),
+            &format!("world:{package}#D063545B:00000000:{LOT:016X}"),
             (&[], edits),
             (Some(Path::new(&game)), None),
             0,
@@ -169,6 +171,53 @@ fn difference(a: &[u8], b: &[u8]) -> f32 {
     differ.count() as f32 / (a.len() / 4) as f32
 }
 
+/// Rebuilds the building of `lot` with `edits` and compares it with a lot
+/// that is opened with them.
+fn check(bench: &Bench, lot: &mut OpenLot, name: &str, edits: LotEdits) -> Result<()> {
+    let before = bench.frame(lot)?;
+    let begin = Instant::now();
+    let job = lot.rebuild().context("an installed lot has streams")?;
+    let read = begin.elapsed();
+    let begin = Instant::now();
+    let rebuilt = job.run(
+        edits.clone(),
+        LiveSurfaces::default(),
+        (&bench.device, &bench.queue),
+        &bench.preview,
+        &AtomicBool::new(false),
+    )?;
+    let ran = begin.elapsed();
+    let building = match rebuilt {
+        Rebuilt::Building(building) => building,
+        Rebuilt::Whole(reason) => panic!("{name} needs the whole lot: {reason}"),
+    };
+    let begin = Instant::now();
+    lot.install(&bench.device, *building)?;
+    let installed = begin.elapsed();
+    let begin = Instant::now();
+    let first = bench.frame(lot)?;
+    eprintln!(
+        "{name}: read {read:.1?}, run {ran:.1?}, install {installed:.1?}, first frame {:.1?}, {} drawn after {}, {} loading",
+        begin.elapsed(),
+        first.drawn,
+        before.drawn,
+        first.loading,
+    );
+    assert!(first.drawn > 0 && first.drawn + 8 >= before.drawn);
+    let shown = bench.settle(lot)?;
+
+    let mut fresh = bench.open(edits)?;
+    fresh.start = lot.start;
+    let expected = bench.settle(&mut fresh)?;
+    assert_eq!(lot.scene.snapshot(), fresh.scene.snapshot());
+    assert_eq!(lot.objects.placed(), fresh.objects.placed());
+    let again = bench.settle(lot)?;
+    let (differs, noise) = (difference(&shown, &expected), difference(&shown, &again));
+    eprintln!("{name}: {differs:.4} of the picture differs, {noise:.4} by itself");
+    assert!(differs <= noise + 0.002, "{differs} {noise}");
+    Ok(())
+}
+
 /// `OPENHOOD_TEST_EDITS` names the directory with the streams of the edits.
 #[test]
 #[ignore = "requires the installed game, the Aurora save, edits of a session and a wgpu adapter"]
@@ -179,46 +228,51 @@ fn a_rebuilt_building_is_the_one_of_a_new_opening() -> Result<()> {
     bench.settle(&mut lot)?;
     for number in 1..=4 {
         let edits = dumped(Path::new(&directory), number)?;
-        let before = bench.frame(&mut lot)?;
-        let begin = Instant::now();
-        let job = lot.rebuild().context("an installed lot has streams")?;
-        let read = begin.elapsed();
-        let begin = Instant::now();
-        let rebuilt = job.run(
-            edits.clone(),
-            LiveSurfaces::default(),
-            (&bench.device, &bench.queue),
-            &bench.preview,
-            &AtomicBool::new(false),
-        )?;
-        let ran = begin.elapsed();
-        let Rebuilt::Building(building) = rebuilt else {
-            panic!("edit {number} needs the whole lot");
-        };
-        let begin = Instant::now();
-        lot.install(&bench.device, *building)?;
-        let installed = begin.elapsed();
-        let begin = Instant::now();
-        let first = bench.frame(&mut lot)?;
-        eprintln!(
-            "edit {number}: read {read:.1?}, run {ran:.1?}, install {installed:.1?}, first frame {:.1?}, {} drawn after {}, {} loading",
-            begin.elapsed(),
-            first.drawn,
-            before.drawn,
-            first.loading,
-        );
-        assert!(first.drawn > 0 && first.drawn + 8 >= before.drawn);
-        let shown = bench.settle(&mut lot)?;
+        check(&bench, &mut lot, &format!("edit {number}"), edits)?;
+    }
+    Ok(())
+}
 
-        let mut fresh = bench.open(edits)?;
-        fresh.start = lot.start;
-        let expected = bench.settle(&mut fresh)?;
-        assert_eq!(lot.scene.snapshot(), fresh.scene.snapshot());
-        assert_eq!(lot.objects.placed(), fresh.objects.placed());
-        let again = bench.settle(&mut lot)?;
-        let (differs, noise) = (difference(&shown, &expected), difference(&shown, &again));
-        eprintln!("edit {number}: {differs:.4} of the picture differs, {noise:.4} by itself");
-        assert!(differs <= noise + 0.002, "{differs} {noise}");
+/// The mask of a paint layer with the same strength everywhere.
+fn even_mask(size: [u32; 2], strength: u8) -> Vec<u8> {
+    let blocks = size.map(|side| side.div_ceil(4)).iter().product::<u32>();
+    let mut mask: Vec<u8> = [1, size[0], size[1], 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let selectors = (0..blocks).flat_map(|block| (0x8000 | block as u16).to_le_bytes());
+    mask.extend(selectors);
+    mask.extend(vec![strength; blocks as usize]);
+    mask
+}
+
+/// A stroke of the ground brush keeps the lot open and its objects drawn.
+#[test]
+#[ignore = "requires the installed game, the Aurora save and a wgpu adapter"]
+fn new_paint_of_the_ground_is_the_one_of_a_new_opening() -> Result<()> {
+    let bench = Bench::new()?;
+    let mut lot = bench.open(Vec::new())?;
+    let bare = bench.settle(&mut lot)?;
+    let spec = lot.scene.snapshot().context("no lot")?;
+    let layers = spec.terrain.layers.len() as u32;
+    assert!(layers > 0, "the lot has no paint");
+    let mut last = bare;
+    for strength in [255, 0] {
+        let mask = even_mask(spec.size.map(|side| 4 * side + 1), strength);
+        let edits = (0..layers).map(|slot| {
+            let key = Tgi {
+                type_id: oh_formats::types::LOT_TERRAIN_PAINT,
+                group: 0x00d4_daa4 + slot,
+                instance: LOT,
+            };
+            (key, Some(mask.clone()))
+        });
+        let edits: LotEdits = edits.collect();
+        check(&bench, &mut lot, &format!("paint {strength}"), edits)?;
+        let now = bench.settle(&mut lot)?;
+        let changed = difference(&last, &now);
+        assert!(changed > 0.02, "the paint cannot be seen: {changed}");
+        last = now;
     }
     Ok(())
 }
