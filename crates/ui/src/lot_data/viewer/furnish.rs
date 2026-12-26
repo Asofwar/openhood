@@ -233,3 +233,23 @@ pub(super) fn name_missing_walls(
         issues.push(format!("Built {missing} walls without geometry"));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wall_without_geometry_is_named() {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let mut issues = Vec::new();
+        name_missing_walls(&lot, None, &mut issues);
+        assert_eq!(
+            issues,
+            [format!("Built {} walls without geometry", lot.walls.len())]
+        );
+        lot.walls.clear();
+        issues.clear();
+        name_missing_walls(&lot, None, &mut issues);
+        assert!(issues.is_empty());
+    }
+}

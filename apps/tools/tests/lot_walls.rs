@@ -3,12 +3,13 @@
 //! there.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::types::LDES;
 use oh_render::preview::{wgpu, PreviewRenderer};
-use oh_ui::lot_data::viewer::open_lot;
+use oh_ui::lot_data::viewer::{open_lot, LiveSurfaces, Rebuilt};
 use oh_world::lot_detail::Status;
 
 /// Set `OPENHOOD_TEST_WORLD` to another file name than Sunset Valley and
@@ -27,6 +28,7 @@ fn no_lot_of_an_installed_world_waits_for_its_walls() -> Result<()> {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let preview = PreviewRenderer::new(&device, &queue);
     let (mut opened, mut waiting) = (0, 0);
+    let is_wall = |issue: &&String| issue.contains(" wall") && !issue.contains("identified");
     let mut reasons = BTreeMap::<String, usize>::new();
     for entry in Package::open(&world)?.entries() {
         let key = entry.tgi;
@@ -35,19 +37,35 @@ fn no_lot_of_an_installed_world_waits_for_its_walls() -> Result<()> {
         }
         let preset = format!("world:{}#{key}", world.display());
         let budget = 64 * 1024 * 1024;
-        let lot = open_lot(&preset, &[], 0, budget, (&device, &queue), &preview)?;
+        let mut lot = open_lot(&preset, &[], 0, budget, (&device, &queue), &preview)?;
         opened += 1;
         let walls = lot.wall_geometry_readiness();
         if walls != Status::Complete {
             waiting += 1;
             println!("{:016X} {walls:?}", key.instance);
         }
-        for issue in lot.structure_issues() {
-            if issue.contains(" wall") && !issue.contains("identified") {
-                let reason = issue.rsplit_once(": ").map_or(issue.as_str(), |it| it.1);
-                *reasons.entry(reason.to_owned()).or_default() += 1;
-            }
+        let issues = lot.structure_issues().iter().filter(is_wall);
+        let issues: Vec<_> = issues.cloned().collect();
+        for issue in &issues {
+            let reason = issue.rsplit_once(": ").map_or(issue.as_str(), |it| it.1);
+            *reasons.entry(reason.to_owned()).or_default() += 1;
         }
+        // An edit makes the building anew, with the same walls to leave out.
+        let job = lot.rebuild().context("a lot without streams")?;
+        let stop = AtomicBool::new(false);
+        let live = LiveSurfaces::default();
+        match job.run(Vec::new(), live, (&device, &queue), &preview, &stop)? {
+            Rebuilt::Building(building) => lot.install(&device, *building)?,
+            Rebuilt::Whole(reason) => bail!("{:016X} is not rebuilt: {reason}", key.instance),
+        }
+        let again = lot.structure_issues().iter().filter(is_wall);
+        let named: Vec<_> = again.cloned().collect();
+        ensure!(
+            lot.wall_geometry_readiness() == walls && named == issues,
+            "{:016X} is {:?} after a rebuild: {named:?}, not {issues:?}",
+            key.instance,
+            lot.wall_geometry_readiness(),
+        );
     }
     ensure!(opened > 0, "no lot in {}", world.display());
     println!("{opened} lots: {reasons:#?}");
