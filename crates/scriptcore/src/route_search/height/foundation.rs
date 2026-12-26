@@ -128,16 +128,14 @@ impl Deck {
     ) -> Self {
         let key = lot::floors::deck_foundation_key(id);
         let bytes = package
-            .entries()
-            .iter()
-            .find(|entry| entry.tgi == key)
-            .map(|entry| {
-                let bytes = package.read(entry).map_err(|_| Unsupported)?;
-                deck_bytes(bytes, size, levels, version)
-                    .map(Cow::into_owned)
+            .stream(key)
+            .map_err(|_| Unsupported)
+            .and_then(|bytes| {
+                bytes
+                    .map(|bytes| deck_bytes(bytes, size, levels, version).map(Cow::into_owned))
+                    .transpose()
                     .map_err(|_| Unsupported)
-            })
-            .transpose();
+            });
         Self {
             bytes,
             levels,

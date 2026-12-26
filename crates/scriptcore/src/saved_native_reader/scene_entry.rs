@@ -91,7 +91,7 @@ pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) -> Vec
     }) {
         reader.scene_entries.entry((guid, origin)).or_insert(false);
     }
-    if spatial.model && reader.dynamic.contains_key(&guid) {
+    if (spatial.model || spatial.tree) && reader.dynamic.contains_key(&guid) {
         let floor = entry_floor(reader, guid);
         if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
             dynamic.scene_floor = floor;
@@ -160,6 +160,7 @@ pub(super) fn forget(reader: &mut Reader, guid: u64) {
     reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.unmanaged.remove(&guid);
     reader.scene_entries.retain(|(owner, _), _| *owner != guid);
+    reader.plant_nodes.remove(&guid);
     reader.prop_origins.remove(&guid);
 }
 
@@ -349,14 +350,75 @@ pub(crate) fn object_overlays(
     })
 }
 
+/// Every plant after the first of a tree is a scene node of its own and needs
+/// a handle that no object has. The files of the lot do not have the plants
+/// that joined a saved tree in play.
+fn number_plants(reader: &mut Reader) -> Option<()> {
+    let extra = |reader: &Reader, guid: u64| -> u32 {
+        let plants = (reader.components.get(&guid)).and_then(|c| c.transfer.as_ref());
+        let count = plants.map_or(0, |extras| extras.plants.len());
+        u32::try_from(count.saturating_sub(1)).unwrap_or(u32::MAX)
+    };
+    let grown: Vec<_> = (reader.dynamic.keys())
+        .chain(&reader.tool_history.relocated)
+        .filter(|&&guid| reader.world.handle_for_guid(guid).is_some())
+        .filter_map(|&guid| {
+            let count = extra(reader, guid);
+            let known = reader.plant_nodes.get(&guid).map_or(0, |&(_, count)| count);
+            (count > known).then_some((guid, count))
+        })
+        .collect();
+    for (guid, count) in grown {
+        let first = reader.world.reserve_scene_nodes(count)?;
+        reader.plant_nodes.insert(guid, (first, count));
+    }
+    Some(())
+}
+
+/// The plants of a tree as nodes of their own. Their owner takes
+/// every click and every script call.
+fn plant_nodes(reader: &Reader, owner: CreatedModelV4) -> Option<Vec<CreatedModelV4>> {
+    let guid = owner.model.guid;
+    let [right, up, forward, at] = owner.model.world;
+    let stand = [(right, 0.), (up, 0.), (forward, 0.), (at, 1.)];
+    let stand = stand.map(|([x, y, z], w)| [x, y, z, w]);
+    let (key, plants) = super::lot_state::trees::plants(reader, guid, stand)?;
+    let first = reader.plant_nodes.get(&guid).map_or(0, |&(first, _)| first);
+    let node = |(index, (columns, size)): (u32, ([[f32; 4]; 4], f32))| {
+        let column = |i: usize, scale: f32| [0, 1, 2].map(|axis| columns[i][axis] * scale);
+        CreatedModelV4 {
+            model: CreatedModelV1 {
+                handle: match index {
+                    0 => owner.model.handle,
+                    _ => first + index - 1,
+                },
+                type_id: key.type_id,
+                group: key.group,
+                instance: key.instance,
+                world: [
+                    column(0, size),
+                    column(1, size),
+                    column(2, size),
+                    column(3, 1.),
+                ],
+                ..owner.model
+            },
+            ..owner
+        }
+    };
+    Some((0..).zip(plants).map(node).collect())
+}
+
 pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
     let preview = crate::user_tools::input::preview_target().filter(|(owner, ..)| *owner == lot);
-    let readers = READERS.lock().ok()?;
-    let Some(reader) = &readers.active else {
+    let mut readers = READERS.lock().ok()?;
+    let Some(reader) = &mut readers.active else {
         return Some(Vec::new());
     };
+    number_plants(reader)?;
+    let reader = &*reader;
     let preview = preview.filter(|_| !reader.cas_scene.camera());
     let mut nodes = reader
         .dynamic
@@ -375,13 +437,18 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
         .filter_map(|guid| {
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;
+            // A tree has a Tree component instead of a Model.
+            let tree = object.spatial.tree && !object.spatial.model;
             if object.spatial.sim
-                || !object.spatial.model
+                || !(object.spatial.model || tree)
                 || reader.tool_history.removed.contains(&guid)
             {
                 return None;
             }
-            let key = reader.world.saved_model_source(guid)?;
+            let key = match tree {
+                true => object.catalog?,
+                false => reader.world.saved_model_source(guid)?,
+            };
             let dynamic = reader.dynamic.get(&guid);
             let (world, level, room) =
                 if let Some((_, _, pose)) = preview.filter(|(_, id, ..)| *id == guid) {
@@ -444,7 +511,7 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                 meteor[..7].copy_from_slice(fields);
                 meteor[7] = now;
             }
-            Some(CreatedModelV4 {
+            let node = CreatedModelV4 {
                 model,
                 has_meteor: u32::from(shadow.is_some()),
                 meteor,
@@ -454,10 +521,15 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                 parent: (object.transform)
                     .and_then(|pose| pose.parent)
                     .map_or(0, |parent| parent.guid),
-            })
+            };
+            match tree {
+                true => plant_nodes(reader, node),
+                false => Some(vec![node]),
+            }
         })
+        .flatten()
         .collect::<Vec<_>>();
-    nodes.sort_unstable_by_key(|node| node.model.guid);
+    nodes.sort_by_key(|node| node.model.guid);
     Some(nodes)
 }
 
@@ -715,6 +787,114 @@ mod tests {
             reader::world_weather::marker(reader, object.guid, 0, true);
         }
         assert!(refused()?);
+        Ok(())
+    }
+
+    /// A library lot has a tree object for a whole group of plants.
+    #[test]
+    fn a_created_tree_brings_all_its_plants_to_the_scene_and_takes_them_away() -> Result<()> {
+        use oh_formats::lot::{PlantGroup, PlantInstance};
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lot = 29;
+        let world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![reader::SavedLotBinding {
+                id: lot,
+                editable: 1,
+                reserved: 0,
+            }],
+            Default::default(),
+            None,
+        )?;
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            group: 3,
+            instance: 5,
+        };
+        let appearance = Appearance::from_catalog(false, true);
+        let tree = reader::stage_object(catalog, None, None, None, true, appearance)?;
+        let receivers = Receivers {
+            realtime: false,
+            sim_pose: false,
+            physics: false,
+            audio: false,
+            effect: false,
+            tree: true,
+            allow_hiding: true,
+            model_flags: 0,
+        };
+        configure(tree, receivers)?;
+        assert!(reader::publish_object(tree));
+        let guid = tree.guid;
+        let stand = |x: f32| {
+            let axis = |i| std::array::from_fn(|j| f32::from(u8::from(i == j)));
+            [axis(0), axis(1), axis(2), [x, 2., 3., 1.]]
+        };
+        let plants = vec![(stand(4.), 1.5), (stand(6.), 0.5)];
+        let group = PlantGroup {
+            model: catalog,
+            object_id_low: guid as u32,
+            instances: (plants.iter())
+                .map(|&(columns, instance_factor)| PlantInstance {
+                    columns,
+                    instance_factor,
+                })
+                .collect(),
+        };
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        // The owner stands a metre away from the matrices of the file.
+        let moved = [5., 2., 3.];
+        assert!(reader.world.set_dynamic_position(tree.handle, moved));
+        let components = reader.components.entry(guid).or_default();
+        let shape = reader::route_candidates::Tree::from_group(&group);
+        components.tree = Some(Box::new(shape));
+        components
+            .transfer
+            .get_or_insert_with(Default::default)
+            .plants = plants;
+        reader.locations.insert(
+            guid,
+            SavedPlacedLocation {
+                lot,
+                level: 0,
+                room: None,
+            },
+        );
+        drop(readers);
+        pump();
+        assert!(
+            frame(lot).unwrap().is_empty(),
+            "drawn before its scene entry"
+        );
+
+        reader::add_object_to_scene(guid);
+        pump();
+        let nodes = frame(lot).unwrap();
+        let seen: Vec<_> = (nodes.iter())
+            .map(|node| (node.model.guid, node.model.world[3], node.model.world[0][0]))
+            .collect();
+        assert_eq!(seen, [(guid, moved, 1.5), (guid, [7., 2., 3.], 0.5)]);
+        assert!((nodes.iter()).all(|node| node.model.type_id == types::SPT2));
+        assert_ne!(nodes[0].model.handle, nodes[1].model.handle);
+        assert_eq!(frame(lot).unwrap(), nodes, "the nodes keep their handles");
+        assert!(world.unsupported_calls()?.is_empty());
+
+        reader::set_object_hidden(guid, 1);
+        pump();
+        assert!(frame(lot).unwrap().is_empty(), "drawn while hidden");
+        reader::set_object_hidden(guid, 0);
+        pump();
+        assert_eq!(frame(lot).unwrap().len(), 2);
+        assert_eq!(reader::destroy_dynamic(guid), Some(true));
+        assert!(frame(lot).unwrap().is_empty());
+        let readers = READERS.lock().unwrap();
+        assert!(readers.active.as_ref().unwrap().plant_nodes.is_empty());
         Ok(())
     }
 

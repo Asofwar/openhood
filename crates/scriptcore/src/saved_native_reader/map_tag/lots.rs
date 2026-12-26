@@ -11,7 +11,6 @@ use oh_formats::{
     },
     types,
 };
-use std::borrow::Cow;
 
 pub(in crate::saved_native_reader) mod peaks;
 #[cfg(test)]
@@ -23,14 +22,7 @@ pub(super) fn bounds(package: &Package, id: u64, sea: Option<f32>) -> Result<Bou
         group: 0,
         instance: id,
     };
-    let resource = |key| -> Result<Option<Cow<'_, [u8]>>> {
-        package
-            .entries()
-            .iter()
-            .find(|e| e.tgi == key)
-            .map(|entry| Ok(package.read(entry)?))
-            .transpose()
-    };
+    let resource = |key| package.stream(key);
     let description = resource(key(types::LDES))?.context("missing lot description")?;
     let desc = lot::parse_description(&description)?;
     let size = desc.dimensions.map(|value| value as f32);

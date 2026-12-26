@@ -193,6 +193,15 @@ fn visual_rig<'a>(
         }
         VisualBinding::Unresolved => bail!("could not resolve saved visual dependencies"),
     };
+    // A library lot can name the model itself. The Model component keeps the
+    // group and the instance of such a key and always reads the proxy there.
+    let proxy = match proxy.type_id {
+        types::MODL => Tgi {
+            type_id: types::VPXY,
+            ..proxy
+        },
+        _ => proxy,
+    };
     let bytes = read(proxy)?.with_context(|| format!("missing visual resource {proxy}"))?;
     let (key, bytes) = if proxy.type_id == types::VPXY {
         let references = objd::parse_vpxy_references(&bytes)?;
@@ -299,6 +308,28 @@ mod tests {
         let invalid = RigSource::new(Some(proxy), Some(key), None, VisualBinding::Stored);
         assert!(invalid.rig_bytes(|_| unreachable!())?.is_none());
         Ok(())
+    }
+
+    /// A clock of a library lot names its model, not the proxy.
+    #[test]
+    fn a_visual_that_names_a_model_is_read_through_the_proxy_of_that_model() {
+        let model = Tgi {
+            type_id: types::MODL,
+            group: 0x7000_0001,
+            instance: 9,
+        };
+        let source = RigSource::new(None, Some(model), None, VisualBinding::Stored);
+        let mut requests = Vec::new();
+        let loaded = source.rig_bytes(|key| {
+            requests.push(key);
+            Ok(None)
+        });
+        assert!(loaded.is_err(), "there is no proxy to read");
+        let proxy = Tgi {
+            type_id: types::VPXY,
+            ..model
+        };
+        assert_eq!(requests, [proxy]);
     }
 
     #[test]

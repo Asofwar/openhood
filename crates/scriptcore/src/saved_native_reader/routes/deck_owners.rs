@@ -145,11 +145,7 @@ struct Deck {
 }
 
 fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
-    let entry = package.entries().iter().find(|entry| entry.tgi == key);
-    let entry = entry.filter(|entry| entry.has_stream());
-    Ok(entry
-        .map(|entry| package.read(entry).map(|bytes| bytes.into_owned()))
-        .transpose()?)
+    Ok(package.stream(key)?.map(|bytes| bytes.into_owned()))
 }
 
 fn key(type_id: u32, lot: u64) -> Tgi {

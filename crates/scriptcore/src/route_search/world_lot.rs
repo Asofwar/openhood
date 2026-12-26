@@ -77,11 +77,8 @@ fn resource(package: &Package, key: Tgi) -> Option<Vec<u8>> {
 }
 
 fn read_resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported> {
-    let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
-        return Ok(None);
-    };
-    let bytes = package.read(entry).map_err(|_| Unsupported)?;
-    Ok(Some(bytes.into_owned()))
+    let bytes = package.stream(key).map_err(|_| Unsupported)?;
+    Ok(bytes.map(|bytes| bytes.into_owned()))
 }
 
 impl LotView {
@@ -845,6 +842,33 @@ mod basement_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A building without a layer that the old one had takes that layer away.
+    #[test]
+    fn a_layer_that_a_new_building_took_away_counts_as_none() {
+        let id = 0x77;
+        let mut edits = Vec::new();
+        for key in [
+            lot::pools::resource_key(id),
+            lot::floors::terrain_grid_key(id),
+            lot::floors::deck_foundation_key(id),
+        ] {
+            edits.push((key, None));
+        }
+        let package = lot_package(0., [0, 0]);
+        let whole = LotView::read(&package, id).unwrap();
+        let package = package.with_overlay(edits).unwrap();
+        let view = LotView::read(&package, id).unwrap();
+        let point = LotPoint {
+            x: 0.5,
+            y: 0.,
+            z: 0.5,
+        };
+        assert_eq!(whole.floor_level_checked(point, true).unwrap(), 0);
+        assert_eq!(view.floor_level_checked(point, true).unwrap(), 0);
+        assert!(!view.curved_pool(point, 0).unwrap());
+        assert!(!view.in_pool(point, 0).unwrap());
+    }
 
     /// A 2×2 lot `0x77` at the origin with levels 0..1: level 0 at height
     /// `floor` (vertex 4 only), level 1 at 3.

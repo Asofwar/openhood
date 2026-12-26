@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use glam::{Quat, Vec3};
+use glam::{Mat3, Quat, Vec3, Vec4};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{catalog_wall, character_materials::Recipe, lot, objd, types, world_water};
 use oh_world::lot::{
@@ -619,11 +619,10 @@ fn read_walls(
         group: PLATFORM_WALL_GROUP,
         instance: key.instance,
     };
-    let platform = if package.entries().iter().any(|entry| entry.tgi == platform) {
-        Some(lot::parse_walls(&resource(package, platform)?)?)
-    } else {
-        None
-    };
+    let platform = package
+        .stream(platform)?
+        .map(|bytes| lot::parse_walls(&bytes))
+        .transpose()?;
     let rooms = Tgi {
         type_id: types::LOT_WALL,
         group: ROOM_WALL_GROUP,
@@ -1027,6 +1026,23 @@ pub(super) struct ObjectAppearance {
     pose_nodes: BTreeMap<u64, room_lights::PoseNode>,
 }
 
+impl ObjectAppearance {
+    /// Gives a further placement of an object what the first one has.
+    fn copy_owner(&mut self, first: u32, id: u32) {
+        fn copy<T: Clone>(rows: &mut BTreeMap<u32, T>, first: u32, id: u32) {
+            if let Some(row) = rows.get(&first).cloned() {
+                rows.insert(id, row);
+            }
+        }
+        copy(&mut self.native_ids, first, id);
+        copy(&mut self.plant_models, first, id);
+        copy(&mut self.wall_locations, first, id);
+        if self.hideable.contains(&first) {
+            self.hideable.insert(id);
+        }
+    }
+}
+
 fn read_objects(
     package: &Package,
     key: Tgi,
@@ -1055,6 +1071,10 @@ fn read_objects(
     let world_to_lot = Quat::from_rotation_y(-placements.heading);
     let mut index = 0;
     let mut effects = 0;
+    // A group of plants is one object. Each plant after the first is drawn
+    // as a placement of its own that belongs to the same object.
+    let mut further = 0;
+    let mut plants = Vec::new();
     let decoded = placements.read_records(&keys, |placement| {
         index += 1;
         if let Some(preset) = placement
@@ -1212,11 +1232,22 @@ fn read_objects(
                         ..group.model
                     },
                 );
-                if let [plant] = group.instances.as_slice() {
-                    if group.object_id_low == owner.native_id as u32
-                        && (0.001..=1000.).contains(&plant.instance_factor)
-                    {
-                        object.scale = plant.instance_factor;
+                if group.object_id_low == owner.native_id as u32 {
+                    if let Some((first, others)) = group.instances.split_first() {
+                        if PLANT_SIZES.contains(&first.instance_factor) {
+                            object.scale = first.instance_factor;
+                        }
+                        // No record has these numbers.
+                        let ids = placements.record_count + 1 + further..;
+                        further += others.len() as u32;
+                        let others = further_plants(ids, others, |id, at, turn| {
+                            let (at, turn) = (world_to_lot * (at - origin), world_to_lot * turn);
+                            object_spec(descriptor.dimensions, id, 0, model, at, turn)
+                        });
+                        for other in others {
+                            recipes.copy_owner(index, other.id);
+                            plants.push(other);
+                        }
                     }
                 }
             }
@@ -1236,7 +1267,30 @@ fn read_objects(
             "Skipped {effects} visual effect objects without geometry"
         ));
     }
-    Ok(placements.record_count as usize - out.len() - attachments.pending() - effects)
+    let skipped = placements.record_count as usize - out.len() - attachments.pending() - effects;
+    out.extend(plants);
+    Ok(skipped)
+}
+
+/// The sizes a plant group may give its plants.
+const PLANT_SIZES: std::ops::RangeInclusive<f32> = 0.001..=1000.;
+
+/// The plants of a group after its first one. `place` takes the place and the
+/// rotation of a plant in the world.
+fn further_plants(
+    ids: std::ops::RangeFrom<u32>,
+    plants: &[lot::PlantInstance],
+    place: impl Fn(u32, Vec3, Quat) -> Option<ObjectSpec>,
+) -> Vec<ObjectSpec> {
+    let placed = ids.zip(plants).filter_map(|(id, plant)| {
+        let [x, y, z, at] = plant.columns.map(|column| Vec4::from(column).truncate());
+        let mut object = place(id, at, Quat::from_mat3(&Mat3::from_cols(x, y, z)))?;
+        if PLANT_SIZES.contains(&plant.instance_factor) {
+            object.scale = plant.instance_factor;
+        }
+        Some(object)
+    });
+    placed.collect()
 }
 
 /// Location, the room solver and the saved renderer count floors from ground zero.
@@ -1339,6 +1393,43 @@ mod tests {
                 || (Quat::from_rotation_y(tilted.yaw) * tilt).abs_diff_eq(-lying, 1e-5)
         );
         assert!(spec(lying * 2.).is_none());
+    }
+
+    #[test]
+    fn the_further_plants_of_a_group_stand_apart_and_belong_to_its_object() {
+        let model = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 7,
+        };
+        let plant = |x: f32, instance_factor| {
+            let turn = Mat3::from_rotation_y(0.4);
+            let columns = [turn.x_axis, turn.y_axis, turn.z_axis].map(|a| a.extend(0.).to_array());
+            let [x_axis, y_axis, z_axis] = columns;
+            lot::PlantInstance {
+                columns: [x_axis, y_axis, z_axis, [x, 0.5, 3., 1.]],
+                instance_factor,
+            }
+        };
+        let plants = [plant(2., 1.25), plant(400., 1.), plant(4., f32::NAN)];
+        let placed = further_plants(9.., &plants, |id, at, turn| {
+            object_spec([10, 10], id, 0, model, at, turn)
+        });
+        let seen: Vec<_> = (placed.iter())
+            .map(|object| (object.id, object.position, object.scale))
+            .collect();
+        // The second one is outside the lot.
+        assert_eq!(seen, [(9, [2., 0.5, 3.], 1.25), (11, [4., 0.5, 3.], 1.)]);
+        assert!(placed.iter().all(|object| (object.yaw - 0.4).abs() < 1e-5));
+
+        let mut recipes = ObjectAppearance::default();
+        recipes.native_ids.insert(3, 77);
+        recipes.plant_models.insert(3, model);
+        recipes.hideable.insert(3);
+        recipes.copy_owner(3, 9);
+        assert_eq!(recipes.native_ids[&9], 77);
+        assert_eq!(recipes.plant_models[&9], model);
+        assert!(recipes.hideable.contains(&9) && recipes.wall_locations.is_empty());
     }
 
     #[test]

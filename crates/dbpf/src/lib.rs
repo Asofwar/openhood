@@ -323,6 +323,16 @@ impl Package {
             .ok_or(DbpfError::OutOfBounds("resource"))
     }
 
+    /// The first stream under `key`. A key that is not in the index has none,
+    /// nor has one that an overlay removed.
+    pub fn stream(&self, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
+        self.entries
+            .iter()
+            .find(|entry| entry.tgi == key && entry.has_stream())
+            .map(|entry| self.read(entry))
+            .transpose()
+    }
+
     /// Borrows a stored resource or decodes a compressed one into an owned buffer.
     ///
     /// Pass an entry from this package to read its resource.
@@ -485,6 +495,12 @@ mod overlay_tests {
             Err(DbpfError::NoResourceStream(_))
         ));
         assert_eq!(modified.read(&e[2]).unwrap().as_ref(), &[4, 5]);
+        assert_eq!(
+            modified.stream(key(1)).unwrap().as_deref(),
+            Some(&[1, 2, 3][..])
+        );
+        assert_eq!(modified.stream(key(2)).unwrap(), None);
+        assert_eq!(modified.stream(key(4)).unwrap(), None);
         let next = modified.with_replacements([(0, vec![8; 3])]).unwrap();
         assert_eq!(next.raw(&e[0]).unwrap(), &[1, 2, 3]);
         assert_eq!(next.read(&e[0]).unwrap().as_ref(), &[8; 3]);

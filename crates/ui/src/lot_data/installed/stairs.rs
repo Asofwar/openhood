@@ -61,7 +61,8 @@ pub(super) fn read(
 ) -> Result<Stairs> {
     let mut stairs = Stairs::default();
     let key = lot::companion_key(lot, lot::MODULAR_STAIRS_TYPE);
-    let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
+    let mut entries = package.entries().iter();
+    let Some(entry) = entries.find(|entry| entry.tgi == key && entry.has_stream()) else {
         return Ok(stairs);
     };
     let groups = lot::parse_modular_stair_groups(&package.read(entry)?)?;

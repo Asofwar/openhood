@@ -58,9 +58,7 @@ pub(crate) struct Built {
 }
 
 fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
-    let entry = package.entries().iter().find(|entry| entry.tgi == key);
-    let bytes = entry.map(|entry| package.read(entry)).transpose()?;
-    Ok(bytes.map(|bytes| bytes.into_owned()))
+    Ok(package.stream(key)?.map(|bytes| bytes.into_owned()))
 }
 
 /// Whether Sims walk through a wall of this product.
