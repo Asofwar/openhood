@@ -210,10 +210,10 @@ fn highest_grid(lot: &Lot<'_>, view: &LotView, walls: Option<&Walls>) -> Result<
             }
             for end in ends {
                 let h = crate::lot_walls::extended_floor(lot.levels, end.floor, |l| {
-                    grid.height(end.position, view.layer(l)?).map(|v| v as f32)
+                    grid.height(end.position, view.layer(l)?)
                 })
                 .context("wall endpoint")?;
-                highest = highest.max(h + crate::lot_walls::STOREY);
+                highest = highest.max(h as f32 + crate::lot_walls::STOREY);
             }
         }
     }

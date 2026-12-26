@@ -36,10 +36,9 @@ fn flat(floors: &impl FloorLot, level: i32, [x, z]: [i32; 2]) -> bool {
 
 fn endpoints(floors: &impl FloorLot, wall: &WallBox, [x, _, z]: Point) -> Option<[Point; 2]> {
     let at = |p: [f32; 2]| {
-        let height = lot_walls::extended_floor(floors.levels(), wall.level, |level| {
-            floors.floor(level, p).map(|h| h as f32)
-        })?;
-        Some([p[0], height, p[1]])
+        let height =
+            lot_walls::extended_floor(floors.levels(), wall.level, |level| floors.floor(level, p))?;
+        Some([p[0], height as f32, p[1]])
     };
     let a = at(wall.a)?;
     let b = at(wall.b)?;
