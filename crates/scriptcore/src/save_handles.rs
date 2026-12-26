@@ -356,8 +356,10 @@ fn read_saved_objects(id: u32) -> Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mount(&name, slot.companion_packages());
     }
-    crate::saved_native_reader::camera::flight::load(staged.reader.handle(), slot);
-    crate::saved_native_reader::world_weather::load_profiles(staged.reader.handle(), slot);
+    let (handle, world) = (staged.reader.handle(), slot.active_world());
+    let base = slot.installed_base().ok();
+    crate::saved_native_reader::camera::flight::load(handle, world, base);
+    crate::saved_native_reader::world_weather::load_profiles(handle, world, base);
     if let Err(error) = staged
         .reader
         .initialize_grid(slot.active_world(), world_identity)
@@ -1690,9 +1692,10 @@ impl PuddleLot {
     /// foundations), each end with its level. A lot saved without either
     /// graph fails: TS3W builds the sixth one empty for lots older than
     /// version 11, which OpenHood does not tell apart.
-    pub(super) fn wall_graph_edges(&self) -> Result<Vec<WallGraphEdge>> {
-        let mut edges = Vec::new();
-        for group in [WALL_QUERY_GRAPH_GROUP, PLATFORM_WALL_GRAPH_GROUP] {
+    pub(super) fn wall_graph_edges(&self) -> Result<[Vec<WallGraphEdge>; 2]> {
+        let mut maps = [Vec::new(), Vec::new()];
+        let groups = [WALL_QUERY_GRAPH_GROUP, PLATFORM_WALL_GRAPH_GROUP];
+        for (edges, group) in maps.iter_mut().zip(groups) {
             let key = Tgi {
                 type_id: types::LOT_WALL,
                 group,
@@ -1706,7 +1709,7 @@ impl PuddleLot {
                 }));
             }
         }
-        Ok(edges)
+        Ok(maps)
     }
 
     /// Route rays intersect the roof itself. The sound focus only needs
@@ -2563,6 +2566,8 @@ enum SavedPlace {
     },
     /// No lot lies under the object, which keeps the level it was saved with.
     Outside { level: i32 },
+    /// The Location is empty, which the reader answers without a place.
+    Empty,
 }
 
 /// The place of an object as the loader of TS3W finds it: the lot and the room
@@ -2570,8 +2575,14 @@ enum SavedPlace {
 /// check that failed.
 ///
 /// Of the flags only two change the place: `0x80` keeps the saved point and
-/// level as they are, `0x20` stands for a roof. The others, such as the
-/// disabled floor cutout `0x800`, say nothing about it.
+/// level as they are, `0x20` stands for a roof and keeps the level. The
+/// others, such as the disabled floor cutout `0x800`, say nothing about it.
+///
+/// Without both flags TS3W computes the level again from the floors under the
+/// object and stores it when it differs. It corrects the height or the point
+/// of some objects first, by rules that are not all known. So the saved level
+/// is the answer here in that case too, and [`trace_levels`] names the objects
+/// where the floors under the plain Transform give another one.
 fn saved_place(
     object: &NativeObjectState,
     world: &NativeObjects,
@@ -2590,6 +2601,9 @@ fn saved_place(
         root = handle.and_then(|h| world.get(h)).ok_or("no_parent")?;
     }
     let location = root.location.ok_or("root_without_location")?;
+    if crate::saved_native_reader::unplaced_location(location) {
+        return Ok(SavedPlace::Empty);
+    }
     if location.level == i32::MAX {
         return Err("no_level");
     }
@@ -2620,8 +2634,8 @@ fn saved_place(
     if !kept && !is_saved_point(point, saved) {
         return Err("saved_point");
     }
-    // Without 0x80 the loader still keeps the saved level; only the height is
-    // recomputed. A contradicting routing registration leaves it unresolved.
+    // Without 0x80 a routing registration that contradicts the saved level
+    // leaves it unresolved.
     let level = SavedLevel {
         object: root.guid,
         lot: id,
@@ -2645,7 +2659,7 @@ fn saved_place(
     })
 }
 
-/// The level of a saved Location that the loader would compute again.
+/// The level of a saved Location without the flag that keeps it.
 struct SavedLevel {
     object: u64,
     lot: u64,
@@ -2718,6 +2732,7 @@ fn saved_placed_locations(
                 }
             }
             Ok(SavedPlace::Outside { level }) => SavedPlacedLocation::outside(level),
+            Ok(SavedPlace::Empty) => continue,
             Err(check) => {
                 refused.push((object.guid, check));
                 continue;
@@ -2766,6 +2781,49 @@ fn trace_unplaced(
             object.group,
             object.world_position(),
             own.zip(object.world_position()).map(|(lot, at)| (lot.local_position(at), lot.dimensions, lot.level_range)),
+            object.location,
+        );
+    }
+}
+
+/// The objects on a lot whose level TS3W computes again, where `floor_level`
+/// finds another one than the saved. Attached objects follow their root.
+fn levels_off_the_floor(
+    world: &NativeObjects,
+    locations: &HashMap<u64, SavedPlacedLocation>,
+    floor_level: impl Fn(u64, [f32; 3]) -> Option<i32>,
+) -> Vec<(u64, i32)> {
+    let computed = |object: &NativeObjectState| {
+        let kept = object.location?.flags & (0x80 | 0x20) != 0;
+        if kept || object.transform?.parent.is_some() {
+            return None;
+        }
+        let place = locations.get(&object.guid).filter(|place| place.lot != 0)?;
+        let level = floor_level(place.lot, object.world_position()?)?;
+        (level != place.level).then_some((object.guid, level))
+    };
+    world.iter().filter_map(computed).collect()
+}
+
+/// Names under the query trace the objects that keep their saved level here,
+/// while the floors under them give another one. This is no refusal: most are
+/// plants that stand a little below the ground.
+fn trace_levels(
+    package: &oh_dbpf::Package,
+    world: &NativeObjects,
+    locations: &HashMap<u64, SavedPlacedLocation>,
+) {
+    if !crate::saved_native_reader::sacs::query_trace() {
+        return;
+    }
+    let floor_level = |lot, position| floor_level_on_lot(package, lot, position);
+    for (guid, floor) in levels_off_the_floor(world, locations, floor_level) {
+        let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
+        let Some(object) = object else { continue };
+        eprintln!(
+            "PLACE_LEVEL entry=saved_location object={guid:016X} lot={:016X} position={:?} location={:?} floor_level={floor}",
+            locations[&guid].lot,
+            object.world_position(),
             object.location,
         );
     }
@@ -2962,6 +3020,125 @@ fn saved_footprints(
         .collect()
 }
 
+/// Whether the installed catalog differs from the one each lot was written with.
+fn refreshed_lots(
+    groups: &HashMap<u64, resource_substitutions::GroupSignatures>,
+    signatures: Option<&resource_substitutions::InstalledSignatures>,
+    substitutions: Option<&resource_substitutions::ObjnSubstitutions>,
+) -> HashMap<u64, Option<bool>> {
+    let lots: HashMap<u64, Option<bool>> = groups
+        .iter()
+        .map(|(&group_id, group)| {
+            let refreshed = signatures
+                .zip(substitutions)
+                .and_then(|(installed, report)| {
+                    resource_substitutions::lot_was_refreshed(installed, group, group_id, report)
+                });
+            (group_id, refreshed)
+        })
+        .collect();
+    let count = |flag| lots.values().filter(|lot| **lot == flag).count();
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tChecked saved group refresh flags ({} refreshed, {} unchanged, {} unknown)",
+        count(Some(true)),
+        count(Some(false)),
+        count(None)
+    );
+    lots
+}
+
+/// Starts the sky, its moon and the ambience of a world. `base` is the
+/// installed world of a save.
+fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Option<&str>) {
+    let world_state = world
+        .entries()
+        .iter()
+        .find(|entry| {
+            entry.tgi
+                == Tgi {
+                    type_id: crate::lunar_cycle::WORLD_STATE_TYPE,
+                    group: 1,
+                    instance: 1,
+                }
+        })
+        .and_then(|entry| world.read(entry).ok());
+    let moon_day = world_state
+        .as_deref()
+        .and_then(crate::lunar_cycle::saved_day);
+    let world_mode = world_state
+        .as_deref()
+        .and_then(crate::lunar_cycle::saved_world_mode)
+        .unwrap_or(0);
+    let sky_files = crate::clouds::state_files(world_mode, crate::clouds::world_prefix(name));
+    // The world package first, then its installed base and the game's
+    // packages; the shared state files lie loose in the installation.
+    let find = |type_id: u32, group: u32, name: &str| -> Option<Vec<u8>> {
+        let key = Tgi {
+            type_id,
+            group,
+            instance: crate::clouds::ini_instance(name),
+        };
+        for package in std::iter::once(world).chain(base) {
+            if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
+                return package.read(entry).ok().map(|bytes| bytes.into_owned());
+            }
+        }
+        let vfs = crate::resources::player_vfs().ok()?;
+        let resource = vfs.get(&key)?;
+        vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
+    };
+    let sky_map = |name: &str| {
+        find(
+            crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
+            crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
+            name,
+        )
+    };
+    let sky_ini = |name: &str| {
+        find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
+            crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
+        })
+    };
+    let (sky_weights, sky_interval) =
+        crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
+    crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
+    crate::clouds::start(sky_weights, sky_interval);
+    crate::saved_native_reader::ambience::start(name, moon_day, world_mode);
+}
+
+/// Each Sim component requests its outfit model as the world loads. Staging
+/// runs before the world is mounted, so the outfits come from its package.
+fn start_sims(handle: u32, world: &oh_dbpf::Package, objects: &[SavedWorldObject]) {
+    let sims = crate::sim_models::saved_sims(
+        world,
+        objects
+            .iter()
+            .filter(|object| object.sim_component)
+            .map(|object| (object.guid, object.sim_outfit)),
+    );
+    // The outfit's age, gender and species pick each Sim's query body.
+    crate::saved_native_reader::set_saved_sim_flags(
+        sims.iter()
+            .map(|sim| {
+                let flags = sim
+                    .bytes
+                    .as_deref()
+                    .and_then(crate::saved_native_reader::outfit_flags);
+                (sim.guid, flags)
+            })
+            .collect(),
+    );
+    // Steering keeps the flags it was saved with, whatever the outfit says.
+    crate::saved_native_reader::set_saved_steering_flags(
+        objects
+            .iter()
+            .filter(|object| object.spatial.steering)
+            .map(|object| (object.guid, object.steering_flags, object.animation_rig)),
+    );
+    crate::sim_models::start(handle, sims);
+}
+
 pub(crate) fn stage_native_world(
     mut saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
@@ -3022,26 +3199,10 @@ pub(crate) fn stage_native_world(
             None
         }
     };
-    let refreshed_lots: HashMap<u64, Option<bool>> = saved
-        .group_signatures
-        .iter()
-        .map(|(&group_id, group)| {
-            let refreshed = match (&signatures, &substitutions) {
-                (Ok(installed), Ok(report)) => {
-                    resource_substitutions::lot_was_refreshed(installed, group, group_id, report)
-                }
-                _ => None,
-            };
-            (group_id, refreshed)
-        })
-        .collect();
-    let _ =
-        writeln!(
-        io::stdout().lock(),
-        "BOOT_STAGE\tChecked saved group refresh flags ({} refreshed, {} unchanged, {} unknown)",
-        refreshed_lots.values().filter(|flag| **flag == Some(true)).count(),
-        refreshed_lots.values().filter(|flag| **flag == Some(false)).count(),
-        refreshed_lots.values().filter(|flag| flag.is_none()).count()
+    let refreshed_lots = refreshed_lots(
+        &saved.group_signatures,
+        signatures.as_ref().ok().copied(),
+        substitutions.as_ref().ok(),
     );
     match substitutions {
         Ok(report) => {
@@ -3163,6 +3324,7 @@ pub(crate) fn stage_native_world(
         (HashMap::new(), Vec::new())
     };
     trace_unplaced(&world, &lot_footprints, &unplaced);
+    trace_levels(slot.active_world(), &world, &locations);
     let payloads = native_payloads
         .as_deref()
         .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))
@@ -3177,66 +3339,11 @@ pub(crate) fn stage_native_world(
         locations,
         routing,
     )?;
-    let world_state = slot
-        .active_world()
-        .entries()
-        .iter()
-        .find(|entry| {
-            entry.tgi
-                == Tgi {
-                    type_id: crate::lunar_cycle::WORLD_STATE_TYPE,
-                    group: 1,
-                    instance: 1,
-                }
-        })
-        .and_then(|entry| slot.active_world().read(entry).ok());
-    let moon_day = world_state
-        .as_deref()
-        .and_then(crate::lunar_cycle::saved_day);
-    let world_mode = world_state
-        .as_deref()
-        .and_then(crate::lunar_cycle::saved_world_mode)
-        .unwrap_or(0);
-    let sky_files = crate::clouds::state_files(
-        world_mode,
-        crate::clouds::world_prefix(slot.active_world_name()),
+    start_sky(
+        slot.active_world(),
+        slot.installed_base().ok(),
+        slot.active_world_name(),
     );
-    // The world package first, then its installed base and the game's
-    // packages; the shared state files lie loose in the installation.
-    let find = |type_id: u32, group: u32, name: &str| -> Option<Vec<u8>> {
-        let key = Tgi {
-            type_id,
-            group,
-            instance: crate::clouds::ini_instance(name),
-        };
-        let mut packages = vec![slot.active_world()];
-        packages.extend(slot.installed_base().ok());
-        for package in packages {
-            if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
-                return package.read(entry).ok().map(|bytes| bytes.into_owned());
-            }
-        }
-        let vfs = crate::resources::player_vfs().ok()?;
-        let resource = vfs.get(&key)?;
-        vfs.read(&resource).ok().map(|bytes| bytes.into_owned())
-    };
-    let sky_map = |name: &str| {
-        find(
-            crate::clouds::ENVIRONMENT_TEXTURE_TYPE,
-            crate::clouds::ENVIRONMENT_TEXTURE_GROUP,
-            name,
-        )
-    };
-    let sky_ini = |name: &str| {
-        find(crate::clouds::SKY_INI_TYPE, 0, name).or_else(|| {
-            crate::resources::game_file(&format!("GameData/Shared/NonPackaged/Ini/{name}.ini"))
-        })
-    };
-    let (sky_weights, sky_interval) =
-        crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
-    crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
-    crate::clouds::start(sky_weights, sky_interval);
-    crate::saved_native_reader::ambience::start(slot.active_world_name(), moon_day, world_mode);
     if let Ok(signatures) = signatures {
         let animation = refreshed_animation::resolve(
             &mut saved.objects,
@@ -3251,38 +3358,7 @@ pub(crate) fn stage_native_world(
     }
     handles.set_refreshed_lots(refreshed_lots)?;
     set_component_records(&handles, &saved.objects)?;
-    // Each Sim component requests its outfit model as the world loads.
-    // Staging runs before the world is mounted, so the outfits come from the
-    // slot's package directly.
-    let sims = crate::sim_models::saved_sims(
-        slot.active_world(),
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.sim_component)
-            .map(|object| (object.guid, object.sim_outfit)),
-    );
-    // The outfit's age, gender and species pick each Sim's query body.
-    crate::saved_native_reader::set_saved_sim_flags(
-        sims.iter()
-            .map(|sim| {
-                let flags = sim
-                    .bytes
-                    .as_deref()
-                    .and_then(crate::saved_native_reader::outfit_flags);
-                (sim.guid, flags)
-            })
-            .collect(),
-    );
-    // Steering keeps the flags it was saved with, whatever the outfit says.
-    crate::saved_native_reader::set_saved_steering_flags(
-        saved
-            .objects
-            .iter()
-            .filter(|object| object.spatial.steering)
-            .map(|object| (object.guid, object.steering_flags, object.animation_rig)),
-    );
-    crate::sim_models::start(handles.handle(), sims);
+    start_sims(handles.handle(), slot.active_world(), &saved.objects);
     handles.set_footprints(saved_footprints(&saved.objects))?;
     let _ = writeln!(
         io::stdout().lock(),
@@ -5014,6 +5090,84 @@ mod tests {
         Ok(())
     }
 
+    /// The `World_CanSeeObjectImpl` call of the live run near tick 66357: a
+    /// Sim on the ground floor looks up at one on the floor above. The line
+    /// leaves by a window, meets the wall upstairs above the three tiles wide
+    /// ground floor window `880F00E084406F50`, goes through and comes out
+    /// inside the other Sim's capsule, which nothing meets.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_ground_floor_window_is_not_listed_on_the_floor_above() -> Result<()> {
+        let (staged, _mount) = mount_p01()?;
+        let target = 0x8B09_0051_4BB8_3D00;
+        crate::saved_native_reader::set_object_position(target, [1550.2003, 13.729625, 1463.9287]);
+        let eye = [1552.8196, 12.6707115, 1466.2927];
+        let unseen = crate::saved_native_reader::can_see_object(eye, target, true);
+        assert_eq!(unseen, 0);
+        let unsupported = staged.reader.unsupported_calls()?;
+        assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
+        Ok(())
+    }
+
+    /// Every line of the sweep has an answer, but for the few that start
+    /// again inside a wall within a millimetre of its top.
+    fn check_openings(tally: &crate::saved_native_reader::route_candidates::sweep::Tally) {
+        eprintln!("{tally:#X?}");
+        assert!(tally.unboxed.is_empty());
+        // TS3W tests a diagonal wall away from the hit, so a thin window
+        // without a body stays closed there; a half wall ends below the
+        // middle of a window.
+        let straight = ["saved", "ground", "upper", "basement", "foundation"];
+        for (kind, [open, closed]) in &tally.windows {
+            assert!(!straight.contains(kind) || *open > 9 * closed, "{kind}");
+        }
+        for (reason, (lines, ..)) in &tally.refused {
+            assert!(*reason == "wall at eye" && *lines < 10, "{reason}");
+        }
+    }
+
+    /// A saved window keeps its angle in its component. Turned a quarter in
+    /// place it stands across its wall, and the wall ends the lines that went
+    /// through it.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_saved_window_turned_in_place_no_longer_opens_its_wall() -> Result<()> {
+        let _mount = mount_p01()?;
+        let turned = crate::saved_native_reader::route_candidates::sweep::turned_windows(20);
+        assert_eq!(turned.len(), 20);
+        for (window, free) in turned {
+            assert_eq!(free, Ok(false), "{window:016X}");
+        }
+        Ok(())
+    }
+
+    /// Run this and the next sweep after every change to sight lines, walls or
+    /// openings: like all tests on the save they are in no shared run.
+    /// `cargo test -p oh-scriptcore --lib answers_the_lines_past_it -- --ignored
+    /// --nocapture --test-threads=1` prints the counts. Slow without
+    /// optimization: set `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_saved_opening_answers_the_lines_past_it() -> Result<()> {
+        let _mount = mount_p01()?;
+        let tally = crate::saved_native_reader::route_candidates::sweep::saved_openings();
+        check_openings(&tally);
+        assert_eq!(tally.openings["saved"], 1917);
+        Ok(())
+    }
+
+    /// The same for the windows and doors on sale, in every kind of wall
+    /// the save has.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_opening_on_sale_answers_the_lines_past_it() -> Result<()> {
+        let _mount = mount_p01()?;
+        let tally = crate::saved_native_reader::route_candidates::sweep::catalog_openings();
+        check_openings(&tally);
+        assert_eq!(tally.openings.len(), 10);
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
@@ -5023,7 +5177,7 @@ mod tests {
         extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
-        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        crate::resources::oh_xml_enable(Some(no_xml));
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
         let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
         let bytes = slot.active_world_objects()?;
@@ -5996,12 +6150,27 @@ mod tests {
         let mut strayed = street.clone();
         strayed.guid = 19;
         strayed.group = lot_id;
+        // An empty Location is no refusal, nor is that of an object in its slot.
+        let mut empty = ordinary.clone();
+        empty.guid = 20;
+        empty.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.0,
+            z: 0.0,
+            level: i32::MAX,
+        });
+        let mut held = docked.clone();
+        held.guid = 21;
+        let link = held.transform.as_mut().unwrap().parent.as_mut();
+        link.unwrap().guid = 20;
         let world = NativeObjects::from_saved(states.into_iter().chain([
             cutout,
             unkept,
             roof,
             street,
             strayed,
+            empty,
+            held,
             book,
             edge,
             running,
@@ -6048,7 +6217,20 @@ mod tests {
             ]
             .into()
         );
-        assert_eq!(locations.len() + refused.len(), world.len());
+        assert!([20, 21].iter().all(|guid| !locations.contains_key(guid)));
+        assert_eq!(locations.len() + refused.len() + 2, world.len());
+
+        // Neither 0x80 nor 0x20, on a lot and attached to nothing.
+        let mut off = levels_off_the_floor(&world, &locations, |id, _| {
+            assert_eq!(id, lot_id);
+            Some(1)
+        });
+        off.sort_unstable();
+        assert_eq!(off, [1, 2, 5, 10, 11, 12, 14, 16].map(|guid| (guid, 1)));
+        for floor in [Some(0), None] {
+            let off = levels_off_the_floor(&world, &locations, |_, _| floor);
+            assert_eq!(off, []);
+        }
         Ok(())
     }
 

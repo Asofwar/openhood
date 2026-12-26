@@ -269,8 +269,10 @@ impl LotSpec {
 
         for material in &self.materials {
             if let Some(texture) = material.texture {
+                // The design tools compose the finish of a surface as a PNG.
+                let images = [types::DDS, types::ADS, types::TXTC, types::IMAG_PNG];
                 ensure!(
-                    asset(texture, &[types::DDS, types::ADS, types::TXTC]),
+                    asset(texture, &images),
                     "invalid texture for material {}",
                     material.id
                 );

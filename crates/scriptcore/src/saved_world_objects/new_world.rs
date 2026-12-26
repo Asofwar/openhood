@@ -32,6 +32,9 @@ pub(crate) struct NewWorldObjects {
     /// Containers that no manager list names. They stay in the file from
     /// removed lots, and the game loads only what the lists name.
     pub(crate) unlisted: HashSet<u64>,
+    pub(crate) substitution_requests: Vec<resource_substitutions::SubstitutionRequest>,
+    /// Dependency signature tables of the containers.
+    pub(crate) group_signatures: HashMap<u64, resource_substitutions::GroupSignatures>,
     natives: Vec<ContainerNatives>,
 }
 
@@ -98,6 +101,8 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
         objects: Vec::new(),
         scripts: Vec::new(),
         unlisted: HashSet::new(),
+        substitution_requests: Vec::new(),
+        group_signatures: HashMap::new(),
         natives: Vec::new(),
     };
     let mut global = None;
@@ -149,6 +154,9 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
                             follows_catalog,
                         });
                     }
+                    world.substitution_requests.extend(
+                        resource_substitutions::SubstitutionRequest::from_object(&object),
+                    );
                     world.objects.push(object);
                     anyhow::Ok(())
                 })()
@@ -156,6 +164,7 @@ pub(crate) fn read(package: &Package, graph: &SavedObjects<'_>) -> Result<NewWor
             })
             .with_context(|| format!("parse the objects of container {group_id:016X}"))?;
         join?;
+        world.group_signatures.insert(group_id, signatures);
         world
             .frames
             .insert(group_id, (placements.origin, placements.heading));
@@ -443,6 +452,28 @@ mod tests {
                 task_stack_index: 0,
             }]
         );
+        Ok(())
+    }
+
+    /// The game starts both kinds in one list, in the order of the file.
+    #[test]
+    fn a_script_to_create_counts_the_restored_scripts_before_it() -> Result<()> {
+        use crate::save_handles::new_game::scripts_to_create;
+        let mut placed = read_world(
+            container(OBJECT, "Fixture.New", NO_RECORD, NO_RECORD, 0)?,
+            container(OBJECT + 1, CLASS, 5, 0, 0)?,
+        )?;
+        let rows = |placed: &NewWorldObjects| -> Vec<_> {
+            let rows = scripts_to_create(placed).into_iter();
+            rows.map(|new| (new.guid, new.class, new.bindings_before))
+                .collect()
+        };
+        assert_eq!(rows(&placed), [(OBJECT, "Fixture.New".into(), 0)]);
+        placed.objects.swap(0, 1);
+        placed.scripts[0].object = 1;
+        assert_eq!(rows(&placed), [(OBJECT, "Fixture.New".into(), 1)]);
+        placed.scripts[0].class = None;
+        assert_eq!(rows(&placed), []);
         Ok(())
     }
 

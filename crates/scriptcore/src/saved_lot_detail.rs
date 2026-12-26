@@ -42,6 +42,12 @@ impl Deferred {
     }
 }
 
+/// Priorities set while no view of the world is attached, as in a new game
+/// before the choice of a household. The next view takes them, and
+/// [`forget_world`] drops them with the world. Each enters under a lock of
+/// `PRIORITY_SINK`, so a view that attaches misses none.
+static UNSEEN: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+
 static DEFERRED: Mutex<Deferred> = Mutex::new(Deferred(None));
 
 pub(crate) fn freeze(frozen: bool) {
@@ -51,6 +57,21 @@ pub(crate) fn freeze(frozen: bool) {
         .set(frozen);
     for (lot, priority) in changes {
         apply_priority(lot, priority);
+    }
+}
+
+/// Drops the priorities that no view has taken. The lots of the unloaded world
+/// mean nothing to the view of the next one.
+pub(crate) fn forget_world() {
+    UNSEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let mut deferred = DEFERRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(changes) = &mut deferred.0 {
+        changes.clear();
     }
 }
 
@@ -76,7 +97,8 @@ pub extern "system" fn oh_saved_set_lot_detail_status_v2(monitor: Option<SceneMo
     replace(&MONITOR, monitor.map(Handler::Scene))
 }
 
-/// Binds the current world's lot-priority control. Removal waits for in-flight requests.
+/// Binds the current world's lot-priority control and hands it the priorities
+/// set before. Removal waits for in-flight requests.
 #[no_mangle]
 pub extern "system" fn oh_saved_set_lot_detail_priority_sink(sink: Option<Monitor>) -> i32 {
     if sink.is_none() {
@@ -85,7 +107,31 @@ pub extern "system" fn oh_saved_set_lot_detail_priority_sink(sink: Option<Monito
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0 = None;
     }
-    replace(&PRIORITY_SINK, sink)
+    let Ok(mut current) = PRIORITY_SINK.write() else {
+        return 0;
+    };
+    if current.is_some() && sink.is_some() {
+        return 0;
+    }
+    *current = sink;
+    let Some(update) = sink else {
+        return 1;
+    };
+    let unseen = std::mem::take(
+        &mut *UNSEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    // A newer priority waits for the lock, so an older one never replaces it.
+    let refused = unseen
+        .into_iter()
+        .filter(|&(lot, priority)| update(lot, priority) != 1)
+        .count();
+    drop(current);
+    for _ in 0..refused {
+        crate::saved_native_reader::record_initialization_stub("World_LotSetDetailPriority");
+    }
+    1
 }
 
 fn replace<T>(slot: &RwLock<Option<T>>, monitor: Option<T>) -> i32 {
@@ -115,9 +161,15 @@ pub(crate) fn set_priority(lot_id: u64, priority: i32) {
 }
 
 fn apply_priority(lot_id: u64, priority: u32) {
-    let accepted = PRIORITY_SINK.read().is_ok_and(|sink| {
-        sink.as_ref()
-            .is_some_and(|update| update(lot_id, priority) == 1)
+    let accepted = PRIORITY_SINK.read().is_ok_and(|sink| match &*sink {
+        Some(update) => update(lot_id, priority) == 1,
+        None => {
+            UNSEEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(lot_id, priority);
+            true
+        }
     });
     if !accepted {
         crate::saved_native_reader::record_initialization_stub("World_LotSetDetailPriority");
@@ -141,14 +193,80 @@ pub(crate) fn status(lot_id: u64, flags: u32, after: u64) -> Poll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
+    use oh_world::native_objects::NativeObjects;
+    use std::sync::{MutexGuard, PoisonError};
+
+    /// The statics here belong to the one mounted world.
+    fn alone() -> MutexGuard<'static, ()> {
+        TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn the_window_is_told_of_a_freeze() {
+        let _alone = alone();
         assert_eq!(openhood_lots_frozen_v1(), 0);
         freeze(true);
         assert_eq!(openhood_lots_frozen_v1(), 1);
         freeze(false);
         assert_eq!(openhood_lots_frozen_v1(), 0);
+    }
+
+    #[test]
+    fn a_new_view_takes_the_priorities_set_before_it() {
+        static SEEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+        extern "system" fn sink(lot: u64, priority: u32) -> i32 {
+            SEEN.lock().unwrap().push((lot, priority));
+            1
+        }
+        let _alone = alone();
+        apply_priority(0x5eed_0002, 1);
+        apply_priority(0x5eed_0001, 0);
+        apply_priority(0x5eed_0002, 2);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(Some(sink)), 1);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(None), 1);
+        assert_eq!(*SEEN.lock().unwrap(), [(0x5eed_0001, 0), (0x5eed_0002, 2)]);
+    }
+
+    #[test]
+    fn a_newer_priority_waits_until_a_new_view_has_the_older_ones() {
+        static OPEN: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        extern "system" fn sink(_: u64, _: u32) -> i32 {
+            OPEN.lock().unwrap().push(PRIORITY_SINK.try_read().is_ok());
+            1
+        }
+        let _alone = alone();
+        apply_priority(0x5eed_0003, 1);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(Some(sink)), 1);
+        apply_priority(0x5eed_0003, 2);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(None), 1);
+        // The first call hands over what was set before, the second is direct.
+        assert_eq!(*OPEN.lock().unwrap(), [false, true]);
+    }
+
+    #[test]
+    fn an_unloaded_world_takes_its_priorities_with_it() {
+        static SEEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+        extern "system" fn sink(lot: u64, priority: u32) -> i32 {
+            SEEN.lock().unwrap().push((lot, priority));
+            1
+        }
+        let _alone = alone();
+        let objects = NativeObjects::from_saved([]).unwrap();
+        let lots = Default::default();
+        let world =
+            SavedNativeReader::mount(objects, [], vec![], 1, lots, Default::default(), None)
+                .unwrap();
+        set_priority(0x5eed_0004, 1);
+        freeze(true);
+        set_priority(0x5eed_0005, 2);
+        drop(world);
+        assert_eq!(openhood_lots_frozen_v1(), 1);
+        freeze(false);
+        set_priority(0x5eed_0006, 3);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(Some(sink)), 1);
+        assert_eq!(oh_saved_set_lot_detail_priority_sink(None), 1);
+        assert_eq!(*SEEN.lock().unwrap(), [(0x5eed_0006, 3)]);
     }
 
     #[test]

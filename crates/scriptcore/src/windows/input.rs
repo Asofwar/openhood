@@ -53,6 +53,9 @@ pub(super) struct Input {
     trigger_capture: Option<u32>,
     scroll_press: Option<scroll::Press>,
     popup: Option<Box<combo_box::Popup>>,
+    pub(super) edits: BTreeMap<u32, text_edit::History>,
+    /// When the keyboard reached its window, which starts a caret's blinking.
+    pub(super) caret_since: Option<std::time::Instant>,
     pick_wait: Option<pick_wait::PickWait>,
 }
 
@@ -62,10 +65,20 @@ enum Packet {
         code: i32,
         modifiers: i32,
         pressed: bool,
+        repeat: bool,
+    },
+    Text {
+        text: String,
+        paste: bool,
     },
 }
 
 impl Input {
+    #[cfg(test)]
+    pub(super) fn focus_fixture(&mut self, handle: u32) {
+        self.slots[0].focus = Some(handle);
+    }
+
     pub(super) fn focused(&self, context: usize) -> Option<u32> {
         self.slots.get(context)?.focus
     }
@@ -80,6 +93,7 @@ impl Input {
 
     pub(super) fn forget(&mut self, handle: u32) {
         self.cancel_scroll(handle);
+        self.edits.remove(&handle);
         if self.trigger_capture == Some(handle) {
             self.trigger_capture = None;
         }
@@ -290,10 +304,13 @@ fn queue_with(windows: &Mutex<WindowRegistry>, input: UiMouseV1) -> i32 {
     {
         return 0;
     }
+    // A drag of a build or buy tool must not turn the manual camera.
+    let tool = input.kind == DOWN && input.key == 1000 && crate::user_tools::has_tool();
     let mut r = lock(windows);
-    let on_hud = matches!(input.kind, DOWN | UiMouseV1::WHEEL) && r.hud_press(input.position);
+    let owned =
+        tool || matches!(input.kind, DOWN | UiMouseV1::WHEEL) && r.hud_press(input.position);
     r.input.queue.push(Packet::Mouse(input));
-    1 + i32::from(on_hud)
+    1 + i32::from(owned)
 }
 
 impl WindowRegistry {

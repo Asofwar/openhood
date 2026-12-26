@@ -186,7 +186,8 @@ fn cost(object: &Subject, created: bool) -> Option<f32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placing {
     Done,
-    Invalid,
+    /// Nothing changed, for this reason.
+    Invalid(&'static str),
     CannotAfford,
 }
 
@@ -329,37 +330,37 @@ pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTr
 
 pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> Placing {
     let Some(parent) = target.parent else {
-        return Placing::Invalid;
+        return Placing::Invalid("the pose names no slot");
     };
     let Some(lot) = lot() else {
-        return Placing::Invalid;
+        return Placing::Invalid("no lot is edited");
     };
     let Some(item) = subject(id) else {
-        return Placing::Invalid;
+        return Placing::Invalid("the object is gone");
     };
     if item.sim {
-        return Placing::Invalid;
+        return Placing::Invalid("a Sim is not placed by a tool");
     }
     if slot_links::can_attach(id, parent.guid, parent.slot_hash, None) != 0 {
-        return Placing::Invalid;
+        return Placing::Invalid("the slot does not take the object");
     }
     let Some(paid) = cost(&item, created) else {
         return Placing::CannotAfford;
     };
     if item.script && !events::world(26, id, 0) {
-        return Placing::Invalid;
+        return Placing::Invalid("the object's script refused its place");
     }
     let Ok(mut readers) = READERS.lock() else {
-        return Placing::Invalid;
+        return Placing::Invalid("the saved world is locked");
     };
     let Some(reader) = readers.active.as_mut() else {
-        return Placing::Invalid;
+        return Placing::Invalid("no saved world");
     };
     if manager_of_object(reader, parent.guid) != Some(lot) {
-        return Placing::Invalid;
+        return Placing::Invalid("the slot belongs to another lot");
     }
     let Some(handle) = reader.world.handle_for_guid(id) else {
-        return Placing::Invalid;
+        return Placing::Invalid("the object is gone");
     };
     let join = created && manager_of_object(reader, id) == Some(0);
     let from = if join {
@@ -368,15 +369,15 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
             ..target
         };
         if super::register_created_object(reader, handle, id, lot, Some(pose)).is_none() {
-            return Placing::Invalid;
+            return Placing::Invalid("the object did not join the lot");
         }
         pose
     } else {
         if manager_of_object(reader, id) != Some(lot) {
-            return Placing::Invalid;
+            return Placing::Invalid("the object belongs to another lot");
         }
         let Some(pose) = edit_pose(reader, id) else {
-            return Placing::Invalid;
+            return Placing::Invalid("the object has no pose");
         };
         pose
     };
@@ -392,7 +393,7 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
             }
             reader.spatial_guids.retain(|&guid| guid != id);
         }
-        return Placing::Invalid;
+        return Placing::Invalid("the object cannot be attached to the slot");
     }
     let sounds = join.then(|| {
         super::scene_entry::enter(reader, id, "UserToolUtils_ForwardUserToolMouseEventImpl")
@@ -452,31 +453,31 @@ pub(crate) fn place(
     wall: bool,
 ) -> Placing {
     let Some(lot) = (if world { world_target(target) } else { lot() }) else {
-        return Placing::Invalid;
+        return Placing::Invalid("the place belongs to no edited lot");
     };
     let Some(s) = subject(id) else {
-        return Placing::Invalid;
+        return Placing::Invalid("the object is gone");
     };
     if s.sim || (!world && local(lot, target).is_none()) {
-        return Placing::Invalid;
+        return Placing::Invalid("the place is outside the lot");
     }
     if world && !created && world_subject(s).is_none() {
-        return Placing::Invalid;
+        return Placing::Invalid("the object does not belong to the open world");
     }
     if !can_place(id, target, created, turn, world) {
-        return Placing::Invalid;
+        return Placing::Invalid("the place is not free");
     }
     let Some(paid) = cost(&s, created) else {
         return Placing::CannotAfford;
     };
     if !world && s.script && !events::world(26, id, 0) {
-        return Placing::Invalid;
+        return Placing::Invalid("the object's script refused its place");
     }
     let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
     let Some((from, to)) = (if s.owner == Some(0) && created {
         let forward = [angle.sin(), 0., angle.cos()];
         if super::add_object_to_managers(id, lot, target, forward) == 0 {
-            return Placing::Invalid;
+            return Placing::Invalid("the object did not join the lot");
         }
         let pose = NativeTransform {
             position: target,
@@ -489,7 +490,7 @@ pub(crate) fn place(
     } else {
         None
     }) else {
-        return Placing::Invalid;
+        return Placing::Invalid("the object cannot move there");
     };
     let mode = super::wall_placement::has_mode(id).then_some(u32::from(!wall));
     history::placed(lot, id, from, to, created, mode, paid);
@@ -504,6 +505,26 @@ pub(super) fn move_by_hand(lot: u64, id: u64, target: [f32; 3]) -> bool {
     };
     history::placed(lot, id, from, to, false, None, 0.);
     true
+}
+
+/// A new object moves with the pointer before a lot takes it, on a valid place
+/// or not. Its script learns the lot this way and refuses every place while it
+/// still believes that the object is outside.
+pub(crate) fn carry(id: u64, position: [f32; 3], turn: i32) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if manager_of_object(reader, id) != Some(0) {
+        return;
+    }
+    let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
+    if let Some(pose) = placement_pose(reader, id, position, angle, true) {
+        // A point off the map leaves the object where it was.
+        let _ = apply_pose(reader, id, pose);
+    }
 }
 
 pub(crate) fn preview_pose(

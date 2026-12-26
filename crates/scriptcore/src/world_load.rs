@@ -77,18 +77,38 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
             );
         }
     }
-    store(Some(outcome.map(|world| {
-        #[cfg(native_stubs)]
-        if let Err(error) = crate::world_source::start(&world.path, world.package) {
-            let name = world.path.file_name().unwrap_or(world.path.as_os_str());
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot start a new game in {}: {error:#}",
-                name.to_string_lossy()
-            );
-        }
-        LoadRequest::InstalledWorld(world.path)
-    })));
+    #[cfg(native_stubs)]
+    if outcome.is_ok() && !env::var_os("OPENHOOD_BOOT_WORLD").is_some_and(|name| !name.is_empty()) {
+        // Only the start of the program waits for an installed world so far.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Cannot start a new game: a running session does not start installed worlds yet"
+        );
+    }
+    store(Some(
+        outcome.map(|world| LoadRequest::InstalledWorld(world.path)),
+    ));
+}
+
+/// Starts a game in the installed world that was requested last. Answers 1 once
+/// its scripts run and 0 after a refusal, which the error output names.
+#[cfg(native_stubs)]
+#[no_mangle]
+pub extern "system" fn oh_world_start_new_game() -> i32 {
+    let path = match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(Ok(LoadRequest::InstalledWorld(path))) => path.clone(),
+        _ => return 0,
+    };
+    let outcome = catch_unwind(|| crate::world_source::start(&path))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the start of the world panicked")));
+    if let Err(error) = &outcome {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Cannot start a new game in {}: {error:#}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    i32::from(outcome.is_ok())
 }
 
 fn store(outcome: Option<Result<LoadRequest>>) {

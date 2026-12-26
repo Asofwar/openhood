@@ -1,6 +1,8 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 
 namespace OpenHood.Compat
 {
@@ -32,6 +34,8 @@ namespace OpenHood.Compat
         private const string GameObject = "Abstracts.GameObject";
         private const string Fire = "Objects.Fire";
         private const string Urnstone = "Objects.Urnstone";
+        private const string Editor = "CAS.CASLogic";
+        private const string Panels = "CAS.CASController";
 
         // Shared by several events.
         private static readonly LiveMember Position = LiveMember.Value(GameObject, "Position");
@@ -244,6 +248,38 @@ namespace OpenHood.Compat
         private static readonly LiveMember HouseholdOfId = LiveMember.Method("CAS.Household", "Find", "UInt64");
         private static readonly LiveMember RunStory = LiveMember.Method(StoryAction, "Execute");
 
+        // 12. The editor of Sims.
+        private static readonly LiveMember SubState = LiveMember.Method("GameStates", "GetInWorldSubState");
+        private static readonly LiveMember StateId = LiveMember.Value("InWorldSubState", "StateId");
+        private static readonly LiveMember NextState = LiveMember.Value("GameStates", "NextInWorldStateId");
+        private static readonly LiveMember ToFullEditor = LiveMember.Method("GameStates", "TransitionToCASMode");
+        private static readonly LiveMember ToDresser = LiveMember.Method("GameStates", "TransitionToCASDresserMode");
+        private static readonly LiveMember ToMirror = LiveMember.Method("GameStates", "TransitionToCASMirrorMode");
+        private static readonly LiveMember EditorLogic = LiveMember.Method(Editor, "GetSingleton");
+        private static readonly LiveMember LoadEdited = LiveMember.Method(Editor, "LoadSim",
+            Description, "OutfitCategories", "Int32");
+        private static readonly LiveMember EditsCopy = LiveMember.Value(Editor, "UseTempSimDesc");
+        private static readonly LiveMember EditorBusy = LiveMember.Method(Editor, "IsProcessing");
+        private static readonly LiveMember DropChanges = LiveMember.Method(Editor, "RequestClearChangeReport");
+        private static readonly LiveMember Outfit = LiveMember.Value(Sim, "CurrentOutfitCategory");
+        private static readonly LiveMember IsBot = LiveMember.Value(Description, "IsEP11Bot");
+        private static readonly LiveMember IsBaby = LiveMember.Value(Description, "Baby");
+        private static readonly LiveMember Expects = LiveMember.Value(Description, "IsPregnant");
+        private static readonly LiveMember ShowsPregnancy = LiveMember.Value(Description, "IsVisuallyPregnant");
+        private static readonly LiveMember EditorPanels = LiveMember.Value(Panels, "Singleton");
+        private static readonly LiveMember OpenPanel = LiveMember.Value(Panels, "CurrentState");
+        private static readonly LiveMember PanelKind = LiveMember.Value("CAS.CASState", "mTopState");
+        private static readonly LiveMember NoPanel = LiveMember.Value("CAS.CASState", "None");
+        private static readonly LiveMember ShowPanel = LiveMember.Method(Panels, "SetCurrentState", "CAS.CASState");
+        private static readonly LiveMember AllowCamera = LiveMember.Method(Panels, "AllowCameraMovement", "Boolean");
+        private static readonly LiveMember EditorLoads = LiveMember.Method("CAS.LoadScreen", "Loading");
+        private static readonly LiveMember DialogsOn = LiveMember.Value("ModalDialog", "EnableModalDialogs");
+        private static readonly LiveMember UnlockSpeed = LiveMember.Method("Gameflow", "UnlockGameSpeed");
+
+        // The game's clock stands in the editor, so a stay is real time.
+        private static readonly Stopwatch Watch = Stopwatch.StartNew();
+        private static Func<double> realSeconds = () => Watch.Elapsed.TotalSeconds;
+
         // The name, the section, what the game needs, and the start.
         internal static readonly LiveEventEntry[] Entries =
         {
@@ -305,7 +341,8 @@ namespace OpenHood.Compat
                 AtWork(run, CareerOffer, "opportunity")),
             new LiveEventEntry("opportunity", 9, "an opportunity the selected Sim may have", Opportunity),
             new LiveEventEntry("object", 10, "an object on the home lot with this debug interaction", ObjectEvent),
-            new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory)
+            new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory),
+            new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim)
         };
 
         internal static string[] Names
@@ -989,6 +1026,101 @@ namespace OpenHood.Compat
                     found.AddRange(LiveGame.Items(game.Get(Members, value)));
             }
             return found;
+        }
+
+        // edit, new, dresser or mirror, and the seconds to stay: edit-30.
+        // Without them the player closes the editor.
+        private static void EditSim(LiveEvent run)
+        {
+            var game = run.Game;
+            string kind = run.Argument ?? "edit";
+            int cut = kind.IndexOf('-'), stay = 0;
+            bool known = cut < 0 || int.TryParse(kind.Substring(cut + 1), NumberStyles.None, CultureInfo.InvariantCulture,
+                out stay) && stay > 0;
+            kind = (cut < 0 ? kind : kind.Substring(0, cut)).ToLowerInvariant();
+            LiveEventSteps.Require(run, known && Array.IndexOf(new[] { "edit", "new", "dresser", "mirror" }, kind) >= 0,
+                "'" + run.Argument + "' is unknown; known are edit, new, dresser, mirror, each with -<seconds> to leave again");
+            LiveEventSteps.Require(run, StateName(game) == "LiveMode", "the game is in " + (StateName(game) ?? "no state"));
+            if (kind != "new")
+                LoadEditor(run, kind);
+            string wanted = kind == "dresser" ? "CASDresserMode" : kind == "mirror" ? "CASMirrorMode" : "CASFullMode";
+            game.Call(kind == "dresser" ? ToDresser : kind == "mirror" ? ToMirror : ToFullEditor, null);
+            LiveEventSteps.Require(run, game.Get(NextState).ToString() == wanted, "the game did not go to " + wanted);
+
+            bool entered = false, asked = false, unlocking = false, unlocked = false;
+            double? opened = null;
+            run.FollowFrames(() =>
+            {
+                string now = StateName(game);
+                if (now != wanted)
+                {
+                    if (now == null || !entered)
+                        return "the game goes to " + game.Get(NextState);
+                    // The screen that ends the editor unlocks the speed. It
+                    // does not open while the game's dialogs are off.
+                    if (!unlocked && !game.Is(DialogsOn))
+                    {
+                        if (!unlocking)
+                            run.InTask(() =>
+                            {
+                                game.Call(UnlockSpeed, null);
+                                unlocked = true;
+                            });
+                        unlocking = true;
+                        return "the game is in " + now + " again and its speed is locked";
+                    }
+                    return run.End("the game is in " + now + " again");
+                }
+                entered = true;
+                if (asked)
+                    return wanted + " is asked to close";
+                object panels = game.Get(EditorPanels);
+                if ((bool)game.Call(EditorLoads, null) || game.Get(PanelKind, game.Get(OpenPanel, panels)).ToString() == "None")
+                    return wanted + (opened == null ? " is loading" : " is closing");
+                double time = realSeconds();
+                opened = opened ?? time;
+                if (stay == 0 || time - opened.Value < stay || (bool)game.Call(EditorBusy, game.Call(EditorLogic, null)))
+                    return wanted + " is open";
+                asked = true;
+                run.InTask(() => LeaveEditor(game, panels));
+                return wanted + " is asked to close";
+            });
+        }
+
+        // As the cheat on a Sim, the mirror and the dresser do it.
+        private static void LoadEditor(LiveEvent run, string kind)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), who = game.Description(sim), outfit = game.Get(Outfit, sim);
+            LiveEventSteps.Require(run, !game.Is(IsBot, who), game.Name(sim) + " is a bot, which has an editor of its own");
+            LiveEventSteps.Require(run, !game.Is(IsBaby, who), game.Name(sim) + " is a baby");
+            LiveEventSteps.Require(run, !game.Is(Expects, who) && !game.Is(ShowsPregnancy, who),
+                game.Name(sim) + " is pregnant");
+            if (kind == "edit")
+                LiveEventSteps.Require(run, !game.Is(IsHuman, who) || Array.IndexOf(new[] { "Everyday", "Formalwear",
+                    "Sleepwear", "Swimwear", "Athletic", "Outerwear" }, outfit.ToString()) >= 0,
+                    game.Name(sim) + " wears " + outfit + ", which the game does not edit");
+            else
+                LiveEventSteps.Require(run, game.Is(IsHuman, who), game.Name(sim) + " is an animal, which uses neither");
+            object editor = game.Call(EditorLogic, null);
+            game.Call(LoadEdited, editor, who, outfit, 0);
+            game.Set(EditsCopy, editor, true);
+        }
+
+        // What the close button does after the player's yes: nothing is saved.
+        private static void LeaveEditor(LiveGame game, object panels)
+        {
+            game.Call(AllowCamera, panels, false);
+            game.Call(DropChanges, game.Call(EditorLogic, null));
+            game.Call(ShowPanel, panels, game.Get(NoPanel));
+        }
+
+        // Null while the game stands between two states.
+        private static string StateName(LiveGame game)
+        {
+            object state = game.Call(SubState, null);
+            return state == null ? null
+                : Enum.ToObject(game.Type("InWorldState+SubState"), game.Get(StateId, state)).ToString();
         }
     }
 }

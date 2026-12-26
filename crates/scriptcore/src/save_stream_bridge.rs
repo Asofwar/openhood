@@ -9,6 +9,7 @@ use anyhow::{Context, Result as AnyResult};
 use oh_formats::{save_metadata::ActiveHousehold, save_objects::household::SavedHousehold};
 
 use crate::{
+    save_handles::new_game::NewScript,
     save_stream::{self, SaveStream, IO_ERROR, OUT_OF_RANGE},
     saved_lot_groups::SavedLotBinding,
     saved_native_reader::{self, ProxyLookup, SavedNativeReader},
@@ -51,6 +52,54 @@ pub extern "system" fn oh_save_enable_object_reader_v2(
         read.zip(release)
             .is_some_and(|callbacks| OBJECT_CALLBACKS.set(callbacks).is_ok()),
     )
+}
+
+/// A script that a new game creates.
+#[repr(C)]
+pub(crate) struct NewScriptRow {
+    guid: u64,
+    /// The class name in UTF-8.
+    class: *const u8,
+    class_length: i32,
+    /// How many script bindings the world file has before this object.
+    bindings_before: i32,
+}
+
+type ReadNewGame = extern "system" fn(
+    u32,
+    u32,
+    *const SavedScriptBinding,
+    i32,
+    u64,
+    *const SavedLotBinding,
+    i32,
+    *const NewScriptRow,
+    i32,
+) -> i32;
+static NEW_GAME: OnceLock<ReadNewGame> = OnceLock::new();
+
+/// Registers the managed callback that starts the scripts of an installed world.
+#[no_mangle]
+pub extern "system" fn oh_world_enable_new_game_reader(read: Option<ReadNewGame>) -> i32 {
+    i32::from(read.is_some_and(|read| NEW_GAME.set(read).is_ok()))
+}
+
+/// Takes the script from an object of a new game whose script did not start.
+#[no_mangle]
+pub extern "system" fn oh_world_script_failed(guid: u64) -> i32 {
+    i32::from(matches!(
+        saved_native_reader::disable_script(guid),
+        Ok(Some(true))
+    ))
+}
+
+/// How many calls of the running world had no implementation, or -1 for a
+/// stale reader.
+#[no_mangle]
+pub extern "system" fn oh_save_unsupported_call_count(handle: u32) -> i64 {
+    saved_native_reader::unsupported_call_count(handle)
+        .and_then(|count| i64::try_from(count).ok())
+        .unwrap_or(-1)
 }
 
 /// Unloads the prepared world owned by this reader. A stale reader cannot unload it.
@@ -263,6 +312,42 @@ pub(super) fn read_objects(
         lots.as_ptr(),
         lot_count,
         deferred_catalog_changes.unwrap_or(-1),
+    ))
+}
+
+/// Hands a placed installed world to the scripts.
+pub(super) fn read_new_game(
+    stream: &SaveStream,
+    reader: &SavedNativeReader,
+    scripts: &[NewScript],
+) -> AnyResult<i32> {
+    let read = NEW_GAME
+        .get()
+        .context("managed reader of a new game is not registered")?;
+    let count = |length: usize, what| i32::try_from(length).context(what);
+    let rows = scripts
+        .iter()
+        .map(|script| {
+            Ok(NewScriptRow {
+                guid: script.guid,
+                class: script.class.as_ptr(),
+                class_length: count(script.class.len(), "script class name")?,
+                bindings_before: count(script.bindings_before, "script binding count")?,
+            })
+        })
+        .collect::<AnyResult<Vec<_>>>()?;
+    let (bindings, lots) = (reader.bindings(), reader.lots());
+    // The class names and the rows outlive the call, and the callback copies them.
+    Ok(read(
+        stream.id(),
+        reader.handle(),
+        bindings.as_ptr(),
+        count(bindings.len(), "script binding count")?,
+        saved_native_reader::global_object_manager_id(),
+        lots.as_ptr(),
+        count(lots.len(), "lot count")?,
+        rows.as_ptr(),
+        count(rows.len(), "count of scripts to create")?,
     ))
 }
 

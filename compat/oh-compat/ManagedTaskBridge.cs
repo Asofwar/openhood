@@ -561,6 +561,23 @@ namespace OpenHood.Compat
         /// <summary>Runs a PostLoad on its own task. False when it waited and was cut there.</summary>
         internal static bool RunInitialization(ulong id, Action callback)
         {
+            bool waited;
+            int suspended = RunOnPermit(id, callback, out waited);
+            if (!waited && suspended != 0)
+                throw new InvalidOperationException("PostLoad did not complete on its initialization permit, status "
+                    + suspended + ".");
+            return !waited;
+        }
+
+        /// Runs a callback on one permit. A callback that suspends is ended, and the answer is false.
+        internal static bool TryRunInitialization(ulong id, Action callback)
+        {
+            bool waited;
+            return RunOnPermit(id, callback, out waited) == 0 && !waited;
+        }
+
+        private static int RunOnPermit(ulong id, Action callback, out bool waited)
+        {
             lock (scripts)
                 loadingReset = 0;
             var pass = new Initialization();
@@ -585,15 +602,10 @@ namespace OpenHood.Compat
             if (!worker.Wait(timeout))
                 throw new TimeoutException("The PostLoad worker did not finish after its permit ended.");
             CheckFailures();
-            if (pass.WaitedAt != null)
-            {
+            waited = pass.WaitedAt != null;
+            if (waited)
                 Console.Error.WriteLine("POSTLOAD_WAITED object=" + id.ToString("X16") + "\n" + pass.WaitedAt);
-                return false;
-            }
-            if (suspended != 0)
-                throw new InvalidOperationException("PostLoad did not complete on its initialization permit, status "
-                    + suspended + ".");
-            return true;
+            return suspended;
         }
 
         internal static Thread RestoreBeforeFirstPermit(ulong id, object proxy, Func<bool> restore)

@@ -91,14 +91,14 @@ impl Transition {
 pub(super) struct Profiles([Option<String>; 3]);
 
 impl Profiles {
-    pub(super) fn load(slot: &crate::save_slot::IndexedSaveSlot) -> Self {
+    pub(super) fn load(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>) -> Self {
         Self(
             [
                 "LightingCommon",
                 "LightingCommon_Dumpster",
                 "LightingCommon_Rainbow",
             ]
-            .map(|name| read_ini(slot, name)),
+            .map(|name| read_ini(world, base, name)),
         )
     }
 
@@ -113,7 +113,11 @@ impl Profiles {
     }
 }
 
-fn read_ini(slot: &crate::save_slot::IndexedSaveSlot, name: &str) -> Option<String> {
+fn read_ini(
+    world: &oh_dbpf::Package,
+    base: Option<&oh_dbpf::Package>,
+    name: &str,
+) -> Option<String> {
     let instance = super::super::component_queries::localization_hash(
         &name.encode_utf16().collect::<Vec<_>>(),
     );
@@ -126,8 +130,8 @@ fn read_ini(slot: &crate::save_slot::IndexedSaveSlot, name: &str) -> Option<Stri
         let entry = package.entries().iter().find(|e| e.tgi == key)?;
         Some(package.read(entry).ok()?.into_owned())
     };
-    let bytes = read(slot.active_world())
-        .or_else(|| read(slot.installed_base().ok()?))
+    let bytes = read(world)
+        .or_else(|| read(base?))
         .or_else(|| {
             crate::resources::find_installed_resource(key)
                 .ok()

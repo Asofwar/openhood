@@ -5,6 +5,9 @@
 //! replaces each outfit's key table with ids from the world key table
 //! `05ED1226:00BBB9D2:0000000000000001`. On load it registers every outfit
 //! under its SIMO key, so later lookups of that key succeed.
+//!
+//! An installed world keeps the outfits of its residents the same way. The
+//! worlds of 2009 and 2010 hold the whole stream in one resource.
 
 use std::collections::HashMap;
 
@@ -17,6 +20,10 @@ pub use write::OutfitWriter;
 
 /// Type of the Sim service stream resources.
 pub const STREAM_TYPE: u32 = 0x3427_79A7;
+/// Instance of the older stream, which holds everything in one resource.
+pub const WHOLE_STREAM: u64 = 1;
+/// Instance whose presence tells that the stream is split into resources.
+pub const PRESET_CHUNK: u64 = 0x2_0001;
 /// Instance of the first outfit chunk; later chunks follow without gaps.
 pub const FIRST_OUTFIT_CHUNK: u64 = 0x3_0001;
 /// The world key table that resolves the ids in the stream.
@@ -29,6 +36,8 @@ pub const KEY_TABLE: Tgi = Tgi {
 const BLOCK_MAGIC: u32 = 0x0D16_0D16;
 const OLDEST_CHUNK: u32 = 7;
 const NEWEST_CHUNK: u32 = 8;
+/// The only version of a [`WHOLE_STREAM`] that the installed worlds use.
+const WHOLE_VERSION: u32 = 7;
 const WIDE_OUTFIT: u32 = 21;
 
 /// Resource keys by the ids a stream stores in their place.
@@ -91,17 +100,52 @@ pub fn parse_outfit_chunk(data: &[u8], ids: &KeyIds) -> Result<Vec<(Tgi, Vec<u8>
             version,
         });
     }
+    outfits(reader, ids)
+}
+
+/// Reads the outfits of a [`WHOLE_STREAM`]. The compiled presets and the parts
+/// before them only fill caches of the original.
+pub fn parse_whole_stream(data: &[u8], ids: &KeyIds) -> Result<Vec<(Tgi, Vec<u8>)>, Error> {
+    let mut reader = Reader(data, "Sim service stream");
+    let version = reader.word()?;
+    if version != WHOLE_VERSION {
+        return Err(Error::Version {
+            format: "Sim service stream",
+            version,
+        });
+    }
+    let parts = reader.word()? as usize;
+    reader.skip(parts)?;
+    let version = reader.word()?;
+    if !(1..=2).contains(&version) {
+        return Err(Error::Version {
+            format: "Sim service presets",
+            version,
+        });
+    }
+    let presets = reader.word()? as usize;
+    reader.skip(presets)?;
+    outfits(reader, ids)
+}
+
+/// Reads the counted outfits that end a stream.
+fn outfits(mut reader: Reader<'_>, ids: &KeyIds) -> Result<Vec<(Tgi, Vec<u8>)>, Error> {
     let count = reader.word()?;
     let mut outfits = Vec::new();
     for _ in 0..count {
         let key = ids.key(reader.id(ids.wide)?)?;
-        if reader.word()? != BLOCK_MAGIC {
-            return Err(Error::Invalid("Sim service outfit block"));
-        }
-        let size = reader.word()? as usize;
-        let body = reader.take(size)?;
+        // An older block starts with its size and counts its keys in a byte.
+        let first = reader.word()?;
+        let marked = first == BLOCK_MAGIC;
+        let size = if marked { reader.word()? } else { first };
+        let body = reader.take(size as usize)?;
+        let count = if marked {
+            reader.short()?
+        } else {
+            u16::from(reader.byte()?)
+        };
         let mut keys = Vec::new();
-        for _ in 0..reader.short()? {
+        for _ in 0..count {
             keys.push(ids.key(reader.id(ids.wide)?)?);
         }
         outfits.push((key, standalone(body, &keys)?));
@@ -301,6 +345,53 @@ mod tests {
         assert_eq!(outfit.version, 21);
         assert_eq!(outfit.parts.len(), 1);
         assert_eq!(outfit.parts[0].key, Some(PART));
+        Ok(())
+    }
+
+    /// An outfit block as the installed worlds keep it: version 20, no marker.
+    fn old_block(outfit_id: u32, key_ids: &[u32]) -> Vec<u8> {
+        let body = [20u32, 4, 0x7777].map(u32::to_le_bytes).concat();
+        let mut out = outfit_id.to_le_bytes().to_vec();
+        out.extend_from_slice(&(body.len() as u32 + 1).to_le_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&[0, key_ids.len() as u8]);
+        for id in key_ids {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn unmarked_blocks_count_their_keys_in_a_byte() -> Result<(), Error> {
+        let ids = parse_key_ids(&key_table(true, &[(OUTFIT, 1), (PART, 2)]))?;
+        let mut data = [7u32, 1].map(u32::to_le_bytes).concat();
+        data.extend(old_block(1, &[2, 2]));
+        let outfits = parse_outfit_chunk(&data, &ids)?;
+        assert_eq!(outfits.len(), 1);
+        let (key, bytes) = &outfits[0];
+        assert_eq!(*key, OUTFIT);
+        // The head of the outfit, then its own table with both keys.
+        assert_eq!(bytes.len(), 12 + 1 + 2 * 16);
+        assert_eq!(bytes[12], 2);
+        assert_eq!(bytes[13..21], PART.instance.to_le_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn a_whole_stream_ends_with_its_outfits() -> Result<(), Error> {
+        let ids = parse_key_ids(&key_table(true, &[(OUTFIT, 1), (PART, 2)]))?;
+        let mut data = [7u32, 3].map(u32::to_le_bytes).concat();
+        data.extend([9, 9, 9]);
+        data.extend([2u32, 5].map(u32::to_le_bytes).concat());
+        data.extend([8; 5]);
+        data.extend(1u32.to_le_bytes());
+        data.extend(old_block(1, &[2]));
+        let outfits = parse_whole_stream(&data, &ids)?;
+        assert_eq!(outfits.len(), 1);
+        assert_eq!(outfits[0].0, OUTFIT);
+        assert!(parse_whole_stream(&data[..data.len() - 1], &ids).is_err());
+        data[0] = 6;
+        assert!(parse_whole_stream(&data, &ids).is_err());
         Ok(())
     }
 

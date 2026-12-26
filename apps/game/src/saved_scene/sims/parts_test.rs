@@ -18,7 +18,7 @@ use oh_render::preview::{
 use super::{installed::lot_frame::read_rgb, *};
 use crate::saved_scene::SavedSceneRenderer;
 
-fn key(type_id: u32, instance: u64) -> Tgi {
+pub(super) fn key(type_id: u32, instance: u64) -> Tgi {
     Tgi {
         type_id,
         group: 0,
@@ -34,7 +34,7 @@ const FRONT: [u32; 6] = [0, 1, 2, 0, 2, 3];
 const BACK: [u32; 6] = [0, 2, 1, 0, 3, 2];
 
 /// Body, hair, body again and lashes. Every part shows the same paint.
-fn appearance() -> Result<materials::Appearance> {
+pub(super) fn appearance() -> Result<materials::Appearance> {
     let look = sim_presets::Appearance {
         age: 0x20,
         gender: 0x1000,

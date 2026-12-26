@@ -598,7 +598,8 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
         return 0;
     }
     analyze_yield();
-    match external(render) {
+    // The script asks for this wait itself, so it also ends a PostLoad.
+    match without_permit(render) {
         Some(0) => -2,
         Some(_) => 1,
         None => -1,
@@ -617,6 +618,10 @@ pub(crate) fn external<T>(operation: impl FnOnce() -> T) -> Option<T> {
     if loading == Ok(true) {
         return Some(operation());
     }
+    without_permit(operation)
+}
+
+fn without_permit<T>(operation: impl FnOnce() -> T) -> Option<T> {
     let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut result = None;
     suspend(|task| {

@@ -40,6 +40,7 @@ use super::{
 mod death;
 mod event;
 mod follow;
+mod input;
 mod save;
 mod speed;
 mod step;
@@ -48,6 +49,7 @@ mod weather;
 pub(crate) use death::{interventions, requested as requested_death, LiveDeath};
 pub(crate) use event::requested as requested_events;
 pub(crate) use follow::{requested as requested_follow, LiveFollow};
+pub(crate) use input::{requested as requested_input, LiveInput};
 pub(crate) use save::requested as requested_save;
 pub(crate) use speed::requested as requested_speed;
 pub(crate) use weather::{requested as requested_weather, LiveWeather};
@@ -625,6 +627,8 @@ pub(crate) struct LiveWindow {
     pub(super) worker: Option<Sender<SceneRequest>>,
     /// The speed an unattended session keeps, from `OPENHOOD_LIVE_SPEED`.
     pub(crate) keep_speed: Option<i32>,
+    /// The input an unattended session gets, from `OPENHOOD_LIVE_INPUT`.
+    pub(crate) input: Option<LiveInput>,
     /// Where the window opens, or the default place.
     placement: Option<egui::ViewportInfo>,
 }
@@ -723,6 +727,7 @@ impl LiveWindow {
             native_profile: None,
             worker: None,
             keep_speed: None,
+            input: None,
             placement: None,
         }
     }
@@ -743,6 +748,7 @@ impl LiveWindow {
         let kept = speed::KeptSpeed::new(self.keep_speed);
         let session = Session {
             recording,
+            input: self.input.map(input::Player::new),
             worker: self.worker,
             placement: self.placement,
             ..Session::new(self.surface, link, target)
@@ -859,6 +865,8 @@ const GPU_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 struct Session {
     surface: Surface,
     recording: Option<super::recording::Viewport>,
+    /// Plays instead of the user from the first shown step on.
+    input: Option<input::Player>,
     steps: Steps,
     worker: Option<Sender<SceneRequest>>,
     target: Option<i64>,
@@ -887,6 +895,7 @@ impl Session {
         Self {
             surface,
             recording: None,
+            input: None,
             steps: Steps { link },
             worker: None,
             target,
@@ -1480,6 +1489,26 @@ impl LiveApp<'_> {
         }
     }
 
+    /// Lets the script of `OPENHOOD_LIVE_INPUT` take the place of the user.
+    fn play_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(player) = &mut self.session.input else {
+            return;
+        };
+        if self.session.shown.is_none() {
+            return;
+        }
+        let now = self.session.clock.elapsed();
+        for order in player.feed(now, ctx.pixels_per_point(), raw) {
+            match order {
+                input::Order::Picture(path) => input::save_picture(ctx, path),
+                input::Order::Close => {
+                    self.session.closing = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
     /// Whether the window only waits to be closed, so that no step starts.
     fn ends(&self) -> bool {
         self.session.closing || self.session.result.is_err() || self.device.is_lost()
@@ -1525,6 +1554,7 @@ impl LiveApp<'_> {
 
 impl eframe::App for LiveApp<'_> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.play_input(ctx, raw);
         self.hud.prepare_input(ctx, raw);
     }
 
@@ -1901,6 +1931,7 @@ pub(super) mod tests {
             native_profile: None,
             worker: Some(sender.clone()),
             keep_speed: None,
+            input: None,
             placement: Some(egui::ViewportInfo {
                 outer_rect: Some(outside),
                 inner_rect: Some(outside),

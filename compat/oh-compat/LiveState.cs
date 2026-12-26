@@ -62,9 +62,15 @@ namespace OpenHood.Compat
             get { return isFollowed(); }
         }
 
-        // The household keeps its lot, scene and calendar in these sub states,
-        // and the game returns from them to live mode by itself.
-        private static readonly string[] Followed = { "LiveMode", "BuildMode", "BuyMode", "BlueprintMode" };
+        // The world keeps its scene and calendar in these sub states, and the
+        // game returns from them to live mode by itself. The town is one of
+        // them because Create a Sim can be entered from it and returns there.
+        private static readonly string[] Followed =
+        {
+            "LiveMode", "BuildMode", "BuyMode", "BlueprintMode", "EditTown", "CASFullMode", "CASDresserMode",
+            "CASMirrorMode", "CASTattooMode", "CASStylistMode", "CASTackMode", "CASCollarMode", "CASSurgeryFaceMode",
+            "CASSurgeryBodyMode", "CASMermaidMode", "CABotMode", "CABEditMode"
+        };
 
         // The state machine can stand between two sub states for some frames.
         // The session then goes on when the next one is followed too.

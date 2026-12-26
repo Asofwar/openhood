@@ -11,7 +11,7 @@ using System.Threading;
 namespace OpenHood.Compat
 {
     /// <summary>Invokes the observed managed startup entry points and reports the first fault.</summary>
-    public static class BootTrace
+    public static partial class BootTrace
     {
         private const int StackLimit = 2048;
         private const int InitialTickDispatchLimit = 64;
@@ -62,6 +62,10 @@ namespace OpenHood.Compat
             internal int QueriesWaitingForCreatedProxy;
             internal int QueriesWaitingForPlacement;
             internal string FirstSavedPostLoadQuery;
+            // A new game has no stacks to continue, and its clock stands until the world is entered.
+            internal bool NewGame;
+            // Objects of a new game whose script did not start, by class.
+            internal readonly SortedDictionary<string, int> FailedScripts = new SortedDictionary<string, int>(StringComparer.Ordinal);
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)
             {
@@ -440,10 +444,18 @@ namespace OpenHood.Compat
             CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern void LiveScoutStep(string step);
 
+        private static void RequireSupportedCalls(uint nativeReaderHandle, string message)
+        {
+            if (CanPostLoad(nativeReaderHandle) == 1)
+                return;
+            ContinueOrStop(message);
+        }
+
         private static bool LiveContinueRequested()
         {
             // A measurement or a check without a window stays strict even when the variable is left set.
-            return LiveWindowRequested() && !SavedProfileRequested() && LiveContinue() == 1;
+            // A new game has no window yet, and only a scouting test sets the variable for it.
+            return (LiveWindowRequested() || NewGameRequested()) && !SavedProfileRequested() && LiveContinue() == 1;
         }
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_live_continue", ExactSpelling = true)]
@@ -608,7 +620,10 @@ namespace OpenHood.Compat
                 ResourceBridge.CheckFailures();
                 int worldStatus = WorldLoadStatus();
                 if (worldStatus == 1)
-                    return new byte[0];
+                {
+                    Stage("queued an installed world through original world transition");
+                    return CheckNewGame(scriptCore);
+                }
                 if (worldStatus == 2)
                 {
                     Stage("queued selected save through original world transition");
@@ -649,7 +664,8 @@ namespace OpenHood.Compat
             return events == StartupYield ? tick : tick + 1;
         }
 
-        private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)
+        /// Binds the callbacks through which native code reads the objects of a world.
+        private static void EnableWorldObjects(Assembly scriptCore)
         {
             Type manager = scriptCore.GetType("ScriptCore.LoadSaveManager", true);
             beginLoadObjects = manager.GetMethod("BeginLoadObjects",
@@ -686,7 +702,11 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
             if (EnableSavedObjectWriter(Marshal.GetFunctionPointerForDelegate(savedObjectWriter)) != 1)
                 throw new InvalidOperationException("Unable to initialize the object graph writer.");
+        }
 
+        private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)
+        {
+            EnableWorldObjects(scriptCore);
             Stage("open selected save through LoadSaveManager");
             uint handle = CreateLoadSaveFileInfo(selectedSave);
             if (handle == 0)
@@ -760,7 +780,8 @@ namespace OpenHood.Compat
         // on. Any other error means that the handler never ran, and stops the load.
         private static void NotifySavedWorld(Type world, uint id, params object[] arguments)
         {
-            string name = id == 5 ? "OnWorldLoadStarted" : id == 7 ? "OnWorldLoadFinished" : "OnFinishedLoadingSaveGame";
+            string name = id == 5 ? "OnWorldLoadStarted" : id == 7 ? "OnWorldLoadFinished"
+                : id == 9 ? "OnFinishedLoadingWorldFile" : "OnFinishedLoadingSaveGame";
             MethodInfo handler = SavedWorldNotification(world, name, Type.GetTypeArray(arguments));
             try { WorldEventBridge.Notify(id, () => handler.Invoke(null, arguments), arguments); }
             catch (TargetInvocationException error)
@@ -809,6 +830,23 @@ namespace OpenHood.Compat
                 }))
                 return false;
 
+            return DispatchActivation(scope, isLive, live =>
+            {
+                if (!scope.Activation.ConfirmLive(live, scope.Household, live ? householdProperty.GetValue(null, null) : null))
+                    return false;
+                Volatile.Write(ref scope.Prepared, false);
+                Stage("entered original InWorld live state with the restored active household");
+                ScoutStep("live");
+                if (SavedTaskResume.Accepted != 0)
+                    Stage("saved task continuations during activation (" + SavedTaskResume.Continued + "/"
+                        + SavedTaskResume.Accepted + " entered)");
+                return true;
+            });
+        }
+
+        /// Runs the tasks of a loaded world until its original state is entered and confirmed.
+        private static bool DispatchActivation(SavedProxyScope scope, Func<bool> entered, Func<bool, bool> confirm)
+        {
             int timeout = ManagedTaskBridge.StartupTimeoutMillis();
             var stopwatch = Stopwatch.StartNew();
             long loadingTick = ManagedTaskBridge.Now();
@@ -817,18 +855,11 @@ namespace OpenHood.Compat
                 int remaining = timeout - (int)stopwatch.ElapsedMilliseconds;
                 if (remaining <= 0)
                     break;
-                int dispatched = ManagedTaskBridge.AdvanceSavedActivation(loadingTick, InitialTickDispatchLimit, remaining, isLive);
+                int dispatched = ManagedTaskBridge.AdvanceSavedActivation(loadingTick, InitialTickDispatchLimit, remaining, entered);
                 ManagedTaskBridge.VerifySimClock();
                 CheckSavedActivationCallbacks(scope);
-                bool live = isLive();
-                if (scope.Activation.ConfirmLive(live, scope.Household, live ? householdProperty.GetValue(null, null) : null))
+                if (confirm(entered()))
                 {
-                    Volatile.Write(ref scope.Prepared, false);
-                    Stage("entered original InWorld live state with the restored active household");
-                    ScoutStep("live");
-                    if (SavedTaskResume.Accepted != 0)
-                        Stage("saved task continuations during activation (" + SavedTaskResume.Continued + "/"
-                            + SavedTaskResume.Accepted + " entered)");
                     Stage(ManagedTaskBridge.PassProfile());
                     return true;
                 }
@@ -938,17 +969,8 @@ namespace OpenHood.Compat
                 Assembly simInterface = Assembly.Load("SimIFace");
                 Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
-                {
-                    NotifySavedWorld(simInterface.GetType("Sims3.SimIFace.World", true), 5);
-                    ManagedTaskBridge.CheckFailures();
-                    ResourceBridge.CheckFailures();
-                    Stage("delivered original World.OnWorldLoadStarted");
-                    PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
-                    readiness.Block();
-                    readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
-                    Invoke(beginLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPreLoad");
-                    NotifySavedLotTypes(simInterface, savedLots, savedLotCount);
-                }
+                    BeginWorldLoad(simInterface, gameplay, globalGroup, savedLots, savedLotCount,
+                        deferredCatalogChanges, readiness);
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
                 beginLoadObjects.Invoke(null, new object[] { streamHandle, nativeReaderHandle });
                 if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") == "1")
@@ -988,6 +1010,21 @@ namespace OpenHood.Compat
             {
                 Volatile.Write(ref readingSavedWorld, 0);
             }
+        }
+
+        /// The events of a world load that come before the first script object, in the order of the original.
+        private static void BeginWorldLoad(Assembly simInterface, Assembly gameplay, ulong globalGroup,
+            IntPtr lots, int lotCount, int deferredCatalogChanges, WorldReadyBarrier readiness)
+        {
+            NotifySavedWorld(simInterface.GetType("Sims3.SimIFace.World", true), 5);
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            Stage("delivered original World.OnWorldLoadStarted");
+            PrepareSavedLots(simInterface, gameplay, globalGroup, lots, lotCount);
+            readiness.Block();
+            readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
+            Invoke(beginLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPreLoad");
+            NotifySavedLotTypes(simInterface, lots, lotCount);
         }
 
         private static void PrepareSavedLots(Assembly simInterface, Assembly gameplay, ulong globalGroup,
@@ -1164,13 +1201,14 @@ namespace OpenHood.Compat
         private static bool RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
             Dictionary<int, object> taskStacks, ulong[] boundOrder, ulong[] initializationOrder,
             uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household,
-            WorldReadyBarrier readiness)
+            WorldReadyBarrier readiness, Dictionary<ulong, string> newScripts = null)
         {
             var proxyType = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.ScriptProxy", true);
             var target = proxyType.GetProperty("Target");
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
-            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household };
+            var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household,
+                NewGame = newScripts != null };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;
@@ -1188,19 +1226,25 @@ namespace OpenHood.Compat
                 Stage("completed original EndLoadObjects");
                 readiness.Unblock();
                 Invoke(endLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPostLoad");
-                var alarmGlobal = globalAlarm.GetType().GetProperty("Global", BindingFlags.Public | BindingFlags.Static);
-                if (alarmGlobal == null || !ReferenceEquals(alarmGlobal.GetValue(null, null), globalAlarm))
-                    throw new InvalidOperationException("The original post-load did not publish the saved world alarm.");
-                Stage("verified original post-load published the saved world alarm");
-                if (CanPostLoad(nativeReaderHandle) != 1)
-                    throw new InvalidOperationException("OnObjectGroupsPostLoad requires unsupported native services.");
+                if (newScripts == null)
+                {
+                    var alarmGlobal = globalAlarm.GetType().GetProperty("Global", BindingFlags.Public | BindingFlags.Static);
+                    if (alarmGlobal == null || !ReferenceEquals(alarmGlobal.GetValue(null, null), globalAlarm))
+                        throw new InvalidOperationException("The original post-load did not publish the saved world alarm.");
+                    Stage("verified original post-load published the saved world alarm");
+                }
+                else
+                    FinishWorldFile();
+                RequireSupportedCalls(nativeReaderHandle, "OnObjectGroupsPostLoad requires unsupported native services.");
                 CheckSavedLookupFailure(scope);
                 ManagedTaskBridge.CheckFailures();
                 ResourceBridge.CheckFailures();
                 Stage("completed managed post-load callbacks");
                 if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") != "1")
                 {
-                    InitializeSavedObjects(scope, initializationOrder, nativeReaderHandle);
+                    InitializeSavedObjects(scope, initializationOrder, nativeReaderHandle, newScripts);
+                    if (newScripts != null)
+                        boundOrder = WithoutFailedScripts(scope, boundOrder);
                     CompleteSavedPendingAdds(scope, boundOrder, nativeReaderHandle);
                     Volatile.Write(ref scope.Prepared, true);
                     retained = true;
@@ -1420,7 +1464,8 @@ namespace OpenHood.Compat
                 scope.Workers.Add(id, worker);
         }
 
-        private static void InitializeSavedObjects(SavedProxyScope scope, ulong[] order, uint nativeReaderHandle)
+        private static void InitializeSavedObjects(SavedProxyScope scope, ulong[] order, uint nativeReaderHandle,
+            Dictionary<ulong, string> newScripts)
         {
             if (BeginSavedInitialization(nativeReaderHandle) != 1)
                 throw new InvalidOperationException("The saved native reader cannot enter initialization.");
@@ -1432,6 +1477,12 @@ namespace OpenHood.Compat
             {
                 ulong id = order[index];
                 object proxy;
+                if (newScripts != null)
+                {
+                    if (StartWorldScript(scope, restore, id, newScripts, index, order.Length))
+                        ++completed;
+                    continue;
+                }
                 lock (scope.Proxies)
                 {
                     if (scope.RemovedSaved.Contains(id))
@@ -1454,6 +1505,7 @@ namespace OpenHood.Compat
                             // The bridge keeps the first failure, which would end the scouting run.
                             if (!LiveContinueRequested() || ManagedTaskBridge.Initialization.Waited)
                                 throw;
+                            ContinueOrStop(error.Message);
                             ++scriptErrors;
                             Console.Error.WriteLine("SCOUT_ERROR step=" + context + " error=" + error);
                         }
@@ -1478,6 +1530,7 @@ namespace OpenHood.Compat
                 {
                     if (LiveContinueRequested())
                     {
+                        ContinueOrStop(error.Message);
                         ++scriptErrors;
                         Console.Error.WriteLine("SCOUT_ERROR step=" + context + " error=" + error);
                         continue;
@@ -1491,6 +1544,8 @@ namespace OpenHood.Compat
             Stage("completed original InitObjects callbacks (" + completed + ")");
             if (scriptErrors != 0)
                 Stage("this scouting run passed over " + scriptErrors + " failures of PostLoad");
+            if (newScripts != null)
+                ReportFailedScripts(scope);
             StageSavedStacks();
         }
 
@@ -1535,7 +1590,8 @@ namespace OpenHood.Compat
                 int type = Convert.ToInt32(executeType.GetValue(proxy, null));
                 if (type >= 2 && type <= 4)
                 {
-                    if (!scope.Proxies.ContainsKey(id))
+                    // The scripts of Sims wait for the first step of the clock.
+                    if (scope.NewGame || !scope.Proxies.ContainsKey(id))
                     {
                         StartCreatedWorker(scope, id, proxy, type);
                         ++parked;
@@ -1550,8 +1606,7 @@ namespace OpenHood.Compat
             CheckSavedLookupFailure(scope);
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
-            if (CanPostLoad(nativeReaderHandle) != 1)
-                ContinueOrStop("PendingAdds requested an unsupported native operation.");
+            RequireSupportedCalls(nativeReaderHandle, "PendingAdds requested an unsupported native operation.");
             ulong[] published = scope.Published.ToArray();
             if (SetSavedPublicationOrder(nativeReaderHandle, published, published.Length) != 1)
                 throw new InvalidOperationException("The saved native reader rejected the PendingAdds publication order.");
