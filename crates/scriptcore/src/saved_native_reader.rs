@@ -6398,8 +6398,8 @@ pub(crate) fn change_dynamic_footprint(
     let Some((vertices, allow_world)) = add else {
         // A private removal reports whether a contour was registered.
         let had = reader.world.remove_dynamic_footprint(owner, kind);
-        if had.is_some() {
-            route_dynamic_footprint(reader, owner, kind, false);
+        if let Some(had) = had {
+            route_dynamic_footprint(reader, owner, kind, false, had);
         }
         return had.is_some_and(|had| had || kind != DynamicFootprintKind::Private);
     };
@@ -6419,19 +6419,21 @@ pub(crate) fn change_dynamic_footprint(
             .world
             .add_dynamic_footprint(owner, kind, &vertices, level_offset);
     if added {
-        route_dynamic_footprint(reader, owner, kind, allow_world);
+        route_dynamic_footprint(reader, owner, kind, allow_world, true);
     }
     added
 }
 
-/// Takes a changed contour over into the routing tables: the one that
-/// discourages others from walking through a Sim, and the private one.
+/// Takes a changed contour over into the routing tables: the one that keeps
+/// others away from its owner, and the private one. `had` tells whether the
+/// owner has or had such a contour.
 #[cfg(native_stubs)]
 fn route_dynamic_footprint(
     reader: &mut Reader,
     owner: u64,
     kind: oh_world::native_objects::DynamicFootprintKind,
     anywhere: bool,
+    had: bool,
 ) {
     use oh_world::native_objects::DynamicFootprintKind;
     if kind == DynamicFootprintKind::Private {
@@ -6448,11 +6450,7 @@ fn route_dynamic_footprint(
         .and_then(|handle| reader.world.get(handle))
         .is_some_and(|object| object.spatial.sim);
     if !sim {
-        // It is not a part of the footprint of an object yet. The contour is
-        // stored for the placement tests, and the trace names the owner.
-        if reader.world.dynamic_footprint(owner, false).is_some() {
-            motion::trace_contour(reader, owner, "contour_of_an_object");
-        }
+        motion::contour_changed(reader, owner, anywhere, had);
         return;
     }
     reader.query_revision = reader.query_revision.wrapping_add(1);
