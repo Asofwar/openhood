@@ -152,6 +152,7 @@ pub(super) mod bridge {
     use super::*;
     use crate::route_plan::Unsupported;
     use oh_dbpf::Tgi;
+    use oh_formats::types;
     use oh_world::native_objects::NativeObjectState;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -264,12 +265,17 @@ pub(super) mod bridge {
     /// Saved keys name group 0 while the installed proxies sit in group 1,
     /// so a key without an exact match takes the proxy of its instance when
     /// all mounted copies share one key.
+    /// An object can name its model without a proxy. The engine then takes the
+    /// bounds of the proxy with the key of the model, if there is one.
     /// A null key keeps the Model component's initial bounds. A failed mount
     /// or read is not cached, so a later query tries again.
     pub(in crate::saved_native_reader) fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
         if key.instance == 0 {
             return Some(INITIAL_MODEL_BOUNDS);
         }
+        let direct = key.type_id == types::MODL;
+        let type_id = if direct { types::VPXY } else { key.type_id };
+        let proxy = Tgi { type_id, ..key };
         let cache = bounds_cache();
         if let Some(found) = cache.lock().ok()?.get(&key) {
             return *found;
@@ -278,12 +284,16 @@ pub(super) mod bridge {
             .map_err(|_| BoundsFailure::Vfs)
             .and_then(|vfs| {
                 resolve_bounds(
-                    vfs.find(&key),
-                    &vfs.instance_matches(key.type_id, key.instance),
+                    vfs.find(&proxy),
+                    &vfs.instance_matches(type_id, key.instance),
                     |entry| entry.tgi(),
                     |entry| vfs.read(&entry),
                 )
             });
+        let bounds = match bounds {
+            Err(BoundsFailure::Missing) if direct => Ok(INITIAL_MODEL_BOUNDS),
+            other => other,
+        };
         if let Err(failure) = bounds {
             if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
                 eprintln!("QUERY_FAIL bounds key={key:?} reason={}", failure.name());
@@ -639,6 +649,28 @@ mod tests {
         matches: &[(u32, Option<&'static [u8]>)],
     ) -> Result<[[f32; 3]; 2], BoundsFailure> {
         resolve_bounds(exact, matches, |e| e.0, |e| e.1.ok_or(()))
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn a_model_named_without_a_proxy_has_the_bounds_of_its_proxy() {
+        let key = |type_id, instance| oh_dbpf::Tgi {
+            type_id,
+            group: 1,
+            instance,
+        };
+        let [model, proxy] = [oh_formats::types::MODL, oh_formats::types::VPXY];
+        let bounds = bridge::model_bounds(key(proxy, 0xBE_547B)).unwrap();
+        assert_ne!(bounds, INITIAL_MODEL_BOUNDS);
+        assert_eq!(bridge::model_bounds(key(model, 0xBE_547B)), Some(bounds));
+        // Without a proxy the component keeps what it was created with.
+        let missing = 0x1234_5678_9ABC_DEF0;
+        assert_eq!(bridge::model_bounds(key(proxy, missing)), None);
+        assert_eq!(
+            bridge::model_bounds(key(model, missing)),
+            Some(INITIAL_MODEL_BOUNDS)
+        );
     }
 
     #[test]
