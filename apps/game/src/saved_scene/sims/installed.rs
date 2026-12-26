@@ -192,9 +192,8 @@ fn installed_saved_models() -> Result<()> {
         geometries += model.mesh.parts.len();
         vertices += model.mesh.vertices.len();
         if rigs.insert(sim.rig) {
-            let (materials, parts) = model
-                .appearance
-                .upload(vfs, gpu, &render.preview, &colors)?;
+            let maps = model.appearance.compose(vfs, gpu, &colors)?;
+            let (materials, parts) = maps.bind(gpu, &render.preview)?;
             assert!(parts.iter().any(Option::is_some));
             let (mut mesh, skin) = pipeline.upload(
                 gpu.0,
@@ -272,5 +271,6 @@ fn check_vertices((device, queue): Gpu<'_>, skin: &Skinning, rest: &[Vertex]) ->
     Ok(())
 }
 
+mod crowd;
 mod ghosts;
 pub(super) mod lot_frame;

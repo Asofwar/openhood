@@ -1,5 +1,5 @@
 //! Read the live materials of saved and newly created placements.
-use std::ffi::c_void;
+use std::{collections::BTreeSet, ffi::c_void};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -152,6 +152,36 @@ impl Source {
             read_faded(self.faded, owners)?,
         ))
     }
+}
+
+/// An image if it can be read. An unreadable one costs its objects that image
+/// alone: they keep the look of their model, and the log names it once.
+pub(super) fn readable<T>(
+    named: &mut BTreeSet<Tgi>,
+    key: Tgi,
+    image: Result<Option<T>>,
+) -> Option<T> {
+    image.unwrap_or_else(|error| {
+        if named.insert(key) {
+            eprintln!("Design image {key} cannot be read: {error:#}");
+        }
+        None
+    })
+}
+
+#[test]
+fn an_unreadable_design_image_is_named_once_and_ends_no_frame() {
+    let key = Tgi {
+        type_id: 1,
+        group: 2,
+        instance: 3,
+    };
+    let mut named = BTreeSet::new();
+    let broken = || Err::<Option<u8>, _>(anyhow::anyhow!("not an image"));
+    assert_eq!(readable(&mut named, key, broken()), None);
+    assert_eq!(readable(&mut named, key, broken()), None);
+    assert_eq!(named.len(), 1);
+    assert_eq!(readable(&mut named, key, Ok(Some(7))), Some(7));
 }
 
 /// The materials, the overlays and the opacity of half-transparent models.

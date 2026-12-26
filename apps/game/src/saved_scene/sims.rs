@@ -6,6 +6,7 @@ use std::{
     ffi::c_void,
     io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
 };
 
 use anyhow::{ensure, Context, Result};
@@ -24,6 +25,8 @@ use oh_ui::lot_data::viewer::OpenLot;
 use oh_vfs::Vfs;
 use oh_world::{lot::CharacterFrame, native_objects::appearance::TRANSPARENT};
 
+mod crowd;
+mod dresser;
 mod ghosts;
 mod materials;
 mod model;
@@ -32,6 +35,9 @@ pub(super) mod portrait;
 mod pose;
 pub(super) mod private;
 pub(super) mod tcc;
+
+#[cfg(test)]
+mod crowd_test;
 
 #[cfg(test)]
 mod installed;
@@ -91,8 +97,22 @@ fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
 struct Input {
     guid: u64,
     pose: PoseSignature,
-    model: Option<model::Model>,
+    /// The model, if the frame asked for it, or why it is unusable.
+    model: Option<Result<portrait::Packed>>,
     look: ghosts::Look,
+}
+
+impl Input {
+    /// Whether the numbers of this Sim can be drawn.
+    fn check(&self) -> Result<()> {
+        ensure!(self.look.opacity.is_finite(), "invalid Sim opacity");
+        ensure!(self.look.shader_seconds.is_finite(), "invalid Sim clock");
+        ensure!(
+            self.pose.world.iter().flatten().all(|x| x.is_finite()),
+            "invalid Sim transform"
+        );
+        Ok(())
+    }
 }
 
 /// Marks an error of a Sim's model, which the next frame would meet again.
@@ -106,7 +126,6 @@ impl std::fmt::Display for BadModel {
 }
 
 struct Collector<'a> {
-    vfs: &'a Vfs,
     has_root: &'a dyn Fn(i32) -> bool,
     active: &'a dyn Fn(u32, u64) -> bool,
     inputs: BTreeMap<u32, Input>,
@@ -231,8 +250,6 @@ impl Collector<'_> {
         look: ghosts::Look,
     ) -> Result<()> {
         ensure!(actor.guid != 0 && actor.handle != 0, "invalid Sim identity");
-        ensure!(look.opacity.is_finite(), "invalid Sim opacity");
-        ensure!(look.shader_seconds.is_finite(), "invalid Sim clock");
         self.stats.placed += 1;
         // Nobody waits for the model of a Sim that is not drawn.
         self.stats.detail_pending |= look.opacity >= TRANSPARENT
@@ -243,10 +260,6 @@ impl Collector<'_> {
             abi::FAILED => self.stats.failed += 1,
             abi::UNPLACED => self.stats.unplaced += 1,
             abi::READY => {
-                ensure!(
-                    actor.world.iter().flatten().all(|x| x.is_finite()),
-                    "invalid Sim transform"
-                );
                 // SAFETY: All slices and the optional model belong to this immutable actor.
                 let mut samples = unsafe { model::slice(&actor.samples) }?.to_vec();
                 samples.sort_by_key(|sample| sample.priority);
@@ -259,13 +272,7 @@ impl Collector<'_> {
                     None => Vec::new(),
                 };
                 let model = unsafe { actor.model.as_ref() }
-                    .map(|data| unsafe { model::Model::copy(data, self.vfs) })
-                    .transpose()
-                    .context(BadModel)?;
-                ensure!(
-                    model.is_some() || (self.active)(actor.handle, actor.guid),
-                    "missing Sim model on initial upload"
-                );
+                    .map(|data| unsafe { portrait::Packed::capture(data) });
                 let prev = self.inputs.insert(
                     actor.handle,
                     Input {
@@ -292,12 +299,10 @@ impl Collector<'_> {
 fn read_frame(
     source: Source,
     lot: u64,
-    vfs: &Vfs,
     active: &dyn Fn(u32, u64) -> bool,
     has_root: &dyn Fn(i32) -> bool,
 ) -> Result<(BTreeMap<u32, Input>, Stats)> {
     let mut collector = Collector {
-        vfs,
         has_root,
         active,
         inputs: BTreeMap::new(),
@@ -344,6 +349,10 @@ pub(super) struct Scene {
     pub(super) particle_anchors: ParticleAnchors,
     pipelines: Option<Pipelines>,
     ghosts: ghosts::Palettes,
+    crowd: crowd::Crowd,
+    /// A test that looks at the frames before a new look is ready.
+    #[cfg(test)]
+    impatient: bool,
     current: Stats,
     reported: Option<Stats>,
     tick: u64,
@@ -351,7 +360,7 @@ pub(super) struct Scene {
 
 struct Pipelines {
     skinning: SkinningPipeline,
-    colors: Compositor,
+    colors: Arc<Compositor>,
 }
 
 impl Pipelines {
@@ -359,12 +368,20 @@ impl Pipelines {
         if slot.is_none() {
             *slot = Some(Self {
                 skinning: SkinningPipeline::new(device)?,
-                colors: Compositor::new(device, super::ASSET_BUDGET),
+                colors: Arc::new(Compositor::new(device, super::ASSET_BUDGET)),
             });
         }
         slot.as_ref().context("missing Sim pipelines")
     }
 
+    fn sharing(device: &wgpu::Device, colors: &Arc<Compositor>) -> Result<Self> {
+        Ok(Self {
+            skinning: SkinningPipeline::new(device)?,
+            colors: Arc::clone(colors),
+        })
+    }
+
+    #[cfg(test)]
     fn upload(
         &self,
         guid: u64,
@@ -385,11 +402,26 @@ impl Pipelines {
         preview: &PreviewRenderer,
         extent: [u32; 2],
     ) -> Result<(Actor, GpuMesh)> {
-        let (materials, images) = match tcc::lookup(&model.appearance, extent) {
-            Some(colors) => colors.bind(gpu, preview),
-            None => model.appearance.upload(vfs, gpu, preview, &self.colors),
+        let colors = match tcc::lookup(model.appearance.outfit(), extent) {
+            Some(colors) => Ok(colors),
+            None => model.appearance.compose(vfs, gpu, &self.colors),
         }
         .with_context(|| format!("materials of Sim {guid:016X}"))?;
+        let (actor, mesh, _) = self.bind(guid, model, &colors, gpu, preview)?;
+        Ok((actor, mesh))
+    }
+
+    /// Uploads a model in colors that are composed already and returns what
+    /// they were composed from.
+    fn bind(
+        &self,
+        guid: u64,
+        model: model::Model,
+        colors: &materials::Colors,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+    ) -> Result<(Actor, GpuMesh, materials::Appearance)> {
+        let (materials, images) = colors.bind(gpu, preview)?;
         let (mut mesh, skin) = self.skinning.upload(
             gpu.0,
             preview,
@@ -411,7 +443,7 @@ impl Pipelines {
             last: None,
             shown: false,
         };
-        Ok((actor, mesh))
+        Ok((actor, mesh, model.appearance))
     }
 }
 
@@ -455,7 +487,16 @@ pub(super) struct Focus {
 }
 
 impl Scene {
-    fn draw_pose(&self, lot: &OpenLot, id: u32, input: &Input) -> Result<Option<DrawPose>> {
+    /// The Sims of one lot, whose colors share the budget of the renderer.
+    pub(super) fn sharing(device: &wgpu::Device, colors: &Arc<Compositor>) -> Result<Self> {
+        Ok(Self {
+            pipelines: Some(Pipelines::sharing(device, colors)?),
+            ..Default::default()
+        })
+    }
+
+    fn draw_pose(lot: &OpenLot, actor: &Actor, input: &Input) -> Result<Option<DrawPose>> {
+        input.check()?;
         let signature = &input.pose;
         let Some(level) = lot.level_id(signature.level) else {
             return Ok(None);
@@ -473,20 +514,9 @@ impl Scene {
             axis(2),
             Vec3::from_array(position).extend(1.),
         );
-        let cached = self
-            .actors
-            .get(&id)
-            .filter(|actor| actor.guid == input.guid);
-        let rig = match &input.model {
-            Some(model) => Some(&model.rig),
-            None => {
-                let actor = cached.context("saved Sim model was not supplied")?;
-                (actor.last.as_ref() != Some(signature)).then_some(&actor.rig)
-            }
-        };
-        let palette = rig
-            .map(|rig| {
-                rig.palette(
+        let palette = (actor.last.as_ref() != Some(signature))
+            .then(|| {
+                actor.rig.palette(
                     lot.asset_vfs(),
                     &signature.samples,
                     &signature.rotations,
@@ -495,7 +525,7 @@ impl Scene {
                 )
             })
             .transpose()
-            .with_context(|| format!("pose of Sim {:016X}", input.guid))?;
+            .context("pose the Sim")?;
         Ok(Some(DrawPose {
             level,
             placement,
@@ -503,9 +533,11 @@ impl Scene {
         }))
     }
 
-    /// Whether the lot of this scene holds the model with this handle.
+    /// Whether the lot of this scene holds the model with this handle or is
+    /// preparing it.
     pub(super) fn holds(&self, handle: u32, guid: u64) -> bool {
         self.actors.get(&handle).is_some_and(|a| a.guid == guid)
+            || self.crowd.works_on(handle, guid)
     }
 
     /// The current deformation, including actors outside the live frustum.
@@ -517,7 +549,48 @@ impl Scene {
         Some((id, actor.skin.vertices(), &actor.rig.skeleton))
     }
 
+    /// Notes which Sims the camera of this frame sees and how far they are.
+    pub(super) fn see(&mut self, camera: &oh_render::preview::CameraView) {
+        self.crowd.see(camera);
+    }
+
+    /// Lets the Sims of a lot that is not shown give way when memory is short.
+    pub(super) fn rest(&mut self, lot: &mut OpenLot, gpu: Gpu<'_>, preview: &PreviewRenderer) {
+        if let Some(pipelines) = &self.pipelines {
+            self.crowd
+                .rest(&self.actors, lot, gpu, preview, &pipelines.colors);
+        }
+    }
+
+    /// Reads the Sims of a frame and draws each as well as it can be. Only a
+    /// broken protocol is an error: one unusable Sim costs that Sim alone.
     pub(super) fn prepare(
+        &mut self,
+        source: Option<Source>,
+        lot_id: u64,
+        lot: &mut OpenLot,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+        selected: Option<u64>,
+    ) -> Result<Option<Focus>> {
+        let focus = self.prepare_ready(source, lot_id, lot, gpu, preview, selected)?;
+        // A frame does not wait for new looks, but a test that draws one does.
+        #[cfg(test)]
+        let focus = {
+            let mut focus = focus;
+            let start = std::time::Instant::now();
+            while self.crowd.waiting && !self.impatient {
+                ensure!(start.elapsed().as_secs() < 120, "a Sim gets no look");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                gpu.0.poll(wgpu::PollType::Poll)?;
+                focus = self.prepare_ready(source, lot_id, lot, gpu, preview, selected)?;
+            }
+            focus
+        };
+        Ok(focus)
+    }
+
+    fn prepare_ready(
         &mut self,
         source: Option<Source>,
         lot_id: u64,
@@ -533,124 +606,249 @@ impl Scene {
             }
             return Ok(None);
         };
-        let mut focus = None;
-        let (inputs, mut stats) = read_frame(
+        let asking = self
+            .crowd
+            .asking(self.pipelines.as_ref().map(|p| &*p.colors));
+        let (mut inputs, mut stats) = read_frame(
             source,
             lot_id,
-            lot.asset_vfs(),
-            &|id, guid| self.actors.get(&id).is_some_and(|actor| actor.guid == guid),
+            &|id, guid| {
+                self.actors.get(&id).is_some_and(|actor| actor.guid == guid)
+                    || asking.declines(id, guid)
+            },
             &|level| lot.has_detail_root(level),
         )?;
-        // Resolve every changed pose before replacing any cached actor, ECS
-        // palette or GPU buffer. A malformed later actor rejects the frame.
-        let poses = inputs
-            .iter()
-            .map(|(&id, input)| self.draw_pose(lot, id, input))
-            .collect::<Result<Vec<_>>>()?;
+        let asked = asking.asked.into_inner();
         self.tick = self
             .tick
             .checked_add(1)
             .context("Sim frame counter overflow")?;
         self.particle_anchors.clear();
-        self.actors.retain(|id, actor| {
-            let keep = inputs.get(id).is_some_and(|input| input.guid == actor.guid);
+        let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
+        for (&id, input) in &mut inputs {
+            let packed = match input.model.take() {
+                Some(packed) => packed,
+                None if asked.contains(&id) => Err(anyhow::anyhow!("its model was not supplied")),
+                None => continue,
+            };
+            match packed {
+                Ok(packed) => {
+                    self.crowd
+                        .start((id, input.guid), packed, lot, gpu, &pipelines.colors);
+                }
+                Err(error) => self.crowd.fail((id, input.guid), &error),
+            }
+        }
+        // Work for an old look goes on while the Sim wears it.
+        let named = |id: u32, guid: u64| inputs.get(&id).is_some_and(|i| i.guid == guid);
+        let actors = &self.actors;
+        let wanted =
+            |id: u32, guid: u64| named(id, guid) || actors.get(&id).is_some_and(|a| a.guid == guid);
+        if let Some((id, dressed)) = self.crowd.take(wanted) {
+            if let Err(error) = dressed.and_then(|dressed| {
+                Self::dress(
+                    (&mut self.actors, &mut self.crowd),
+                    id,
+                    dressed,
+                    pipelines,
+                    lot,
+                    gpu,
+                    preview,
+                )
+            }) {
+                self.crowd.fail(id, &error);
+            }
+        }
+        // Until a new look is ready, the Sim keeps the one it had.
+        let worn: BTreeMap<u32, u32> = inputs
+            .iter()
+            .filter_map(|(&id, input)| {
+                let mut same = self.actors.iter().filter(|(_, a)| a.guid == input.guid);
+                let own = self.actors.get(&id).filter(|a| a.guid == input.guid);
+                let model = own.map(|_| id).or_else(|| same.next().map(|(&id, _)| id))?;
+                Some((model, id))
+            })
+            .collect();
+        self.actors.retain(|id, _| {
+            let keep = worn.contains_key(id);
             if !keep {
                 lot.remove_actor(*id);
             }
             keep
         });
-        for ((id, input), pose) in inputs.into_iter().zip(poses) {
-            let Some(DrawPose {
-                level,
-                placement,
-                palette,
-            }) = pose
-            else {
-                lot.set_actor_visible(id, false);
-                stats.unplaced += 1;
+        self.crowd.retain(|id| worn.contains_key(&id), named);
+        self.crowd.waiting = false;
+        let dressed: std::collections::BTreeSet<u32> = worn.values().copied().collect();
+        for (&id, input) in &inputs {
+            if !worn.contains_key(&id) && !self.crowd.failed(id) {
+                self.crowd.waiting = true;
+                // Nobody waits for the model of a Sim that is not drawn, and
+                // an old look will do for now.
+                stats.detail_pending |= !dressed.contains(&id)
+                    && input.look.opacity >= TRANSPARENT
+                    && lot.has_detail_root(input.pose.level);
+            }
+        }
+        let mut focus = None;
+        for (id, input) in worn {
+            let Some(input) = inputs.remove(&input) else {
                 continue;
             };
-            let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-            if let Some(model) = input.model {
-                let (actor, mesh) =
-                    pipelines.upload(input.guid, model, lot.asset_vfs(), gpu, preview)?;
-                lot.set_actor_mesh(id, mesh);
-                self.actors.insert(id, actor);
+            let guid = input.guid;
+            match self.place(id, input, lot, gpu, preview, &mut stats) {
+                Ok(Some(place)) if selected == Some(guid) => focus = Some(place),
+                Ok(_) => {}
+                Err(error) => {
+                    self.crowd.misplace(id, guid, &error);
+                    if self
+                        .actors
+                        .get(&id)
+                        .map_or(true, |actor| actor.last.is_none())
+                    {
+                        lot.set_actor_visible(id, false);
+                    }
+                }
             }
-            let actor = self
-                .actors
-                .get_mut(&id)
-                .context("saved Sim model was not supplied")?;
-            let ghosts::Look {
-                opacity,
-                ghost,
-                shader_seconds,
-            } = input.look;
-            actor.shown = opacity >= TRANSPARENT;
-            let shown = actor.shown;
-            let signature = input.pose;
-            if !signature.samples.is_empty()
-                || !signature.rotations.is_empty()
-                || !signature.translations.is_empty()
-            {
-                stats.posed += 1;
-            }
-            let (guid, world_level) = (input.guid, signature.level);
-            let world_y = signature.world[3][1];
-            if let Some(palette) = palette {
-                actor.coverage.update(&palette);
-                pipelines
-                    .skinning
-                    .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
-                lot.publish_character(CharacterFrame {
-                    id,
-                    level,
-                    position: placement.w_axis.truncate().to_array(),
-                    tick: self.tick,
-                    palette: palette.iter().map(Mat4::to_cols_array).collect(),
-                })?;
-                actor.last = Some(signature);
-            }
-            let center = placement.transform_point3(actor.center).to_array();
-            self.particle_anchors.insert(guid, (level, center));
-            if selected == Some(guid) {
-                focus = Some(Focus {
-                    center: Vec3::from_array(center),
-                    level,
-                });
-            }
-            let light = lot
-                .interior_object_light_at(level, center, None)
-                .map(|light| [light.ambient, light.direct, light.direction])
-                .or_else(|| {
-                    lot.interior_light_at(level, center)
-                        .map(|ambient| [ambient, [0.; 3], [0.; 3]])
-                });
-            let waterline = self
-                .pool_surface
-                .map(|get| get(guid))
-                .filter(|height| height.is_finite())
-                .map(|height| height - world_y + placement.w_axis.y);
-            if actor.ghost != ghost {
-                actor.ghost = ghost;
-                let palette = self.ghosts.get(ghost[0], lot.asset_vfs(), gpu, preview);
-                let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
-                actor.dress(gpu.0, mesh, palette);
-            }
-            let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
-            mesh.set_character_light(gpu.0, gpu.1, light, waterline)?;
-            mesh.set_opacity(opacity, placement.w_axis.truncate().to_array());
-            mesh.set_ghost_frame(GhostFrame {
-                across: (placement.x_axis + placement.z_axis).truncate().to_array(),
-                up: placement.y_axis.truncate().to_array(),
-                game_seconds: shader_seconds,
-                real_seconds: ghosts::real_seconds(),
-            });
-            lot.set_actor_pick_owner(id, guid, world_level);
-            lot.set_actor_visible(id, shown);
+        }
+        if let Some(pipelines) = &self.pipelines {
+            self.crowd
+                .balance(&self.actors, selected, lot, gpu, preview, &pipelines.colors);
         }
         self.current = stats;
         Ok(focus)
+    }
+
+    /// Puts a finished look on its Sim, in place of the old one.
+    fn dress(
+        (actors, crowd): (&mut BTreeMap<u32, Actor>, &mut crowd::Crowd),
+        (id, guid): (u32, u64),
+        dressed: dresser::Dressed,
+        pipelines: &Pipelines,
+        lot: &mut OpenLot,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+    ) -> Result<()> {
+        let dresser::Dressed {
+            model,
+            colors,
+            shared,
+            flaw,
+        } = dressed;
+        let appearance = match model {
+            None => {
+                crowd::repaint(lot, id, &colors, gpu, preview)?;
+                crowd.appearance(id).context("missing Sim look")?
+            }
+            Some(model) => {
+                let old = actors.iter().find(|(_, actor)| actor.guid == guid);
+                let old = old.map(|(&id, _)| id);
+                if let (Some(error), Some(_)) = (&flaw, old) {
+                    // The whole old look is better than a new one with holes.
+                    crowd.fail((id, guid), error);
+                    return Ok(());
+                }
+                let (actor, mesh, appearance) =
+                    pipelines.bind(guid, model, &colors, gpu, preview)?;
+                if let Some(old) = old {
+                    actors.remove(&old);
+                    lot.remove_actor(old);
+                }
+                lot.set_actor_mesh(id, mesh);
+                actors.insert(id, actor);
+                Arc::new(appearance)
+            }
+        };
+        crowd.wear((id, guid), appearance, colors, shared, flaw.as_ref());
+        Ok(())
+    }
+
+    /// Poses, places and lights one Sim. `id` names the model it wears.
+    fn place(
+        &mut self,
+        id: u32,
+        input: Input,
+        lot: &mut OpenLot,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+        stats: &mut Stats,
+    ) -> Result<Option<Focus>> {
+        let actor = self.actors.get_mut(&id).context("missing Sim model")?;
+        let Some(DrawPose {
+            level,
+            placement,
+            palette,
+        }) = Self::draw_pose(lot, actor, &input)?
+        else {
+            lot.set_actor_visible(id, false);
+            stats.unplaced += 1;
+            return Ok(None);
+        };
+        let ghosts::Look {
+            opacity,
+            ghost,
+            shader_seconds,
+        } = input.look;
+        actor.shown = opacity >= TRANSPARENT;
+        let shown = actor.shown;
+        let signature = input.pose;
+        if !signature.samples.is_empty()
+            || !signature.rotations.is_empty()
+            || !signature.translations.is_empty()
+        {
+            stats.posed += 1;
+        }
+        let (guid, world_level) = (input.guid, signature.level);
+        let world_y = signature.world[3][1];
+        if let Some(palette) = palette {
+            actor.coverage.update(&palette);
+            self.pipelines
+                .as_ref()
+                .context("missing Sim pipelines")?
+                .skinning
+                .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
+            lot.publish_character(CharacterFrame {
+                id,
+                level,
+                position: placement.w_axis.truncate().to_array(),
+                tick: self.tick,
+                palette: palette.iter().map(Mat4::to_cols_array).collect(),
+            })?;
+            actor.last = Some(signature);
+        }
+        let center = placement.transform_point3(actor.center);
+        self.particle_anchors
+            .insert(guid, (level, center.to_array()));
+        self.crowd.place(id, center, shown);
+        let light = lot
+            .interior_object_light_at(level, center.to_array(), None)
+            .map(|light| [light.ambient, light.direct, light.direction])
+            .or_else(|| {
+                lot.interior_light_at(level, center.to_array())
+                    .map(|ambient| [ambient, [0.; 3], [0.; 3]])
+            });
+        let waterline = self
+            .pool_surface
+            .map(|get| get(guid))
+            .filter(|height| height.is_finite())
+            .map(|height| height - world_y + placement.w_axis.y);
+        if actor.ghost != ghost {
+            actor.ghost = ghost;
+            let palette = self.ghosts.get(ghost[0], lot.asset_vfs(), gpu, preview);
+            let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
+            actor.dress(gpu.0, mesh, palette);
+        }
+        let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
+        mesh.set_character_light(gpu.0, gpu.1, light, waterline)?;
+        mesh.set_opacity(opacity, placement.w_axis.truncate().to_array());
+        mesh.set_ghost_frame(GhostFrame {
+            across: (placement.x_axis + placement.z_axis).truncate().to_array(),
+            up: placement.y_axis.truncate().to_array(),
+            game_seconds: shader_seconds,
+            real_seconds: ghosts::real_seconds(),
+        });
+        lot.set_actor_pick_owner(id, guid, world_level);
+        lot.set_actor_visible(id, shown);
+        Ok(Some(Focus { center, level }))
     }
 
     pub(super) fn nodes_pending(&self) -> bool {
