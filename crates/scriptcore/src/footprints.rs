@@ -95,15 +95,17 @@ impl FootprintState {
         self.lists.each_ref().map(|list| list.states.clone())
     }
     /// Joins saved flags with the placement areas of the first resource and
-    /// the slot areas of the second. Returns `None` when the placement words
-    /// belong to other areas than the resource has.
+    /// the slot areas of the second. Returns `None` when the resource is only
+    /// the stand-in for areas that the game generates.
     ///
     /// Stairs, platforms, pools and built fountains get their placement
     /// areas from the game at run time. The resource in the package is only
-    /// a stand-in for them, so its areas would answer with a wrong shape.
-    /// Only the count tells them apart here. A mod that gives an ordinary
-    /// object another number of areas therefore looks the same: the game
-    /// takes the new areas and their flags, this returns `None`.
+    /// a stand-in of one area for them, which would answer with a wrong
+    /// shape. An ordinary object can also have words of another count: a
+    /// patch or a mod gave it other areas after it was saved, as the third
+    /// area of the pool ladder. The game then takes the new areas with their
+    /// own flags. One that is left with a single area looks like a stand-in
+    /// here and is refused.
     ///
     /// Slot words of another count only resize to the areas of the resource;
     /// the added words start at 0.
@@ -129,10 +131,13 @@ impl FootprintState {
                 continue;
             };
             if areas.len() != states.len() {
-                if index == 0 {
+                if index == 1 {
+                    states.resize(areas.len(), 0);
+                } else if areas.len() == 1 {
                     return None;
+                } else {
+                    states = areas.iter().map(|area| area.flags).collect();
                 }
-                states.resize(areas.len(), 0);
             }
             *list = AreaList {
                 names: areas.iter().map(|area| area.name).collect(),
@@ -869,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_flags_of_another_length_are_resized_and_generated_areas_rejected() {
+    fn flags_of_another_length_belong_to_old_areas_or_to_generated_ones() {
         let placement = resource(vec![area(1, 0x6), area(2, 0x3)], vec![]);
         let slots = resource(vec![], vec![area(7, 0x4), area(8, 0x4)]);
         let states = |placed: Vec<u32>, slotted: Vec<u32>| {
@@ -880,8 +885,13 @@ mod tests {
         let words = |slotted: Vec<u32>| Some([vec![0x2, 0x7], slotted]);
         assert_eq!(states(vec![0x2, 0x7], vec![0x4]), words(vec![0x4, 0]));
         assert_eq!(states(vec![0x2, 0x7], vec![0x4; 3]), words(vec![0x4; 2]));
-        assert_eq!(states(vec![0x6; 3], vec![0x4; 2]), None);
-        assert_eq!(states(vec![], vec![0x4; 2]), None);
+        let patched = Some([vec![0x6, 0x3], vec![0x4; 2]]);
+        assert_eq!(states(vec![0x7; 3], vec![0x4; 2]), patched);
+        assert_eq!(states(vec![], vec![0x4; 2]), patched);
+        let stand_in = resource(vec![area(1, 0x6)], vec![]);
+        let state = |placed| FootprintState::new(saved(placed, vec![]), [Some(&stand_in), None]);
+        assert!(state(vec![0x6; 3]).is_none());
+        assert!(state(vec![0x2]).is_some());
         assert!(FootprintState::new(saved(vec![], vec![]), [None, None]).is_some());
     }
 

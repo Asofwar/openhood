@@ -1604,7 +1604,17 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
         if object.transform.is_some_and(|t| t.parent.is_some()) {
             continue;
         }
-        let (location, room) = rooms.locate(pose.position, location)?;
+        // The slot child of an object that went with the building keeps its
+        // local position, far from the lot, until something places it.
+        if !crate::save_handles::lot_frame_holds(&package, lot, pose.position)? {
+            continue;
+        }
+        let (location, room) = rooms.locate(pose.position, location).with_context(|| {
+            format!(
+                "object {guid:016X} catalog {:?} at {:?} level {}",
+                object.catalog, pose.position, placed.level
+            )
+        })?;
         if (placed.level, placed.room) == (location.level, Some(room)) {
             continue;
         }

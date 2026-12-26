@@ -6,14 +6,16 @@ use super::{
 };
 use crate::{
     download_content::{source::Reader, streams::Transfer},
+    route_search::height::foundation::deck_bytes,
     save_resource_scope as scope,
     saved_native_reader::inventory as native,
 };
 use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::{
-    floors::height_grid_key, move_modular_stairs, parse_description, MODULAR_STAIRS_TYPE,
+    floors::{deck_foundation_key, height_grid_key},
+    move_modular_stairs, parse_description, Description, MODULAR_STAIRS_TYPE,
 };
-use std::{collections::BTreeMap, ffi::c_void};
+use std::{borrow::Cow, collections::BTreeMap, ffi::c_void};
 
 /// New layers of a lot; `None` takes a layer away.
 type Layers = BTreeMap<Tgi, Option<Vec<u8>>>;
@@ -24,6 +26,19 @@ fn read(package: &Package, key: Tgi) -> Option<Vec<u8>> {
         .iter()
         .find(|e| e.tgi == key && e.has_stream())?;
     Some(package.read(entry).ok()?.into_owned())
+}
+
+/// The decks of the building with one layer for each of its levels. The lot
+/// takes a header of the newest version, and its readers expect this order.
+/// A damaged layer stays as it is for them to refuse by name.
+fn decks<'a>(from: &Description<'_>, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+    deck_bytes(
+        bytes.into(),
+        from.dimensions,
+        from.level_range,
+        from.version,
+    )
+    .unwrap_or(Cow::Borrowed(bytes))
 }
 
 /// The layers of the content `id` in the frame of the target `lot`. Those of
@@ -66,9 +81,13 @@ fn layers(
         } else {
             None
         };
+        let bytes = match k == deck_foundation_key(id) {
+            true => decks(&from, bytes),
+            false => Cow::Borrowed(&bytes[..]),
+        };
         let out = fit.layer(
             k,
-            bytes,
+            &bytes,
             old.as_deref(),
             [from.level_range[0], to.level_range[0]],
         )?;
@@ -192,7 +211,7 @@ mod tests {
     use super::*;
     use crate::route_search::world_lot::{tests::lot_package, LotView};
     use anyhow::{ensure, Context, Result};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// The rows name objects of the world that the lot came from.
     #[test]
@@ -249,6 +268,26 @@ mod tests {
         assert_eq!(named(unknown.clone(), 123), (false, unknown));
     }
 
+    #[test]
+    fn the_decks_of_an_old_house_get_a_layer_for_each_level() -> Result<()> {
+        let package = lot_package(0., [0, 0]);
+        let header = read(&package, key(HEADER, 0x77)).context("header")?;
+        let mut from = parse_description(&header)?;
+        assert_eq!(from.level_range, [0, 1]);
+        let layers = |count: u32| {
+            let mut bytes = [1, 2, 2, count].map(u32::to_le_bytes).concat();
+            bytes.resize(16 + count as usize * 64, 0xff);
+            bytes
+        };
+        // An old lot can keep more layers than it has levels.
+        from.version = 32;
+        assert_eq!(decks(&from, &layers(3))[..], layers(2)[..]);
+        assert_eq!(decks(&from, &layers(1))[..], layers(1)[..], "damaged");
+        from.version = 69;
+        assert_eq!(decks(&from, &layers(2))[..], layers(2)[..]);
+        Ok(())
+    }
+
     /// Every lot of the installed library on the first lots of a town that are
     /// large enough: the floors of the new building must be readable there and
     /// its objects must stand on that lot.
@@ -256,7 +295,17 @@ mod tests {
     #[ignore = "requires OPENHOOD_GAME_DIR"]
     fn a_library_lot_stands_whole_on_a_lot_of_an_installed_world() -> Result<()> {
         let root = PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").context("game")?);
-        let world = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        // The lots of the second town have the platform rooms that an old house lacks.
+        for town in [
+            "GameData/Shared/NonPackaged/Worlds/Sunset Valley.world",
+            "EP3/GameData/Shared/NonPackaged/Worlds/Bridgeport.world",
+        ] {
+            whole_library_lots(&root, &root.join(town))?;
+        }
+        Ok(())
+    }
+
+    fn whole_library_lots(root: &Path, world: &Path) -> Result<()> {
         let package = Package::open(world)?;
         let lots: Vec<_> = package
             .entries()
@@ -266,7 +315,7 @@ mod tests {
             .collect();
         ensure!(!lots.is_empty(), "no lots");
         let (mut placed, mut broken) = (0, Vec::new());
-        for pack in ["EP2", "EP3", "EP5", "EP6"] {
+        for pack in ["", "EP2", "EP3", "EP5", "EP6"] {
             let folder = root.join(pack).join("GameData/Shared/NonPackaged/Library");
             for file in std::fs::read_dir(folder)? {
                 let path = file?.path();
@@ -283,10 +332,15 @@ mod tests {
                 }
                 let src = saved[&key(HEADER, id)].clone();
                 let from = parse_description(&src)?;
-                let target = lots.iter().find_map(|&lot| {
+                // The fullest lot loses the most layers to the new building.
+                let fitting = lots.iter().filter_map(|&lot| {
                     let dst = read(&package, key(HEADER, lot))?;
                     let fits = parse_description(&dst).ok()?.dimensions == from.dimensions;
                     fits.then_some((lot, dst))
+                });
+                let target = fitting.max_by_key(|(lot, _)| {
+                    let entries = package.entries().iter();
+                    entries.filter(|e| e.tgi.instance == *lot).count()
                 });
                 let Some((lot, dst)) = target else { continue };
                 let name = format!("{} v{} on {lot:016X}", path.display(), from.version);
@@ -316,8 +370,11 @@ mod tests {
                 }
                 let mut outside = 0;
                 for mut state in objects::states(native.bytes, &transfer, &native.local) {
+                    let root = (state.pose)
+                        .filter(|pose| pose.parent.is_none() && pose.position != [-20_000.; 3]);
                     fit.transform(&from, &to, &mut state);
-                    let root = state.pose.filter(|pose| pose.parent.is_none());
+                    // An object that stands nowhere waits far off the world.
+                    let root = root.and(state.pose);
                     let plants = state.extra.plants.iter().map(|(matrix, _)| {
                         let [x, y, z, _] = matrix[3];
                         [x, y, z]
@@ -338,7 +395,7 @@ mod tests {
                 let mut point = view.local(parse_description(&dst)?.origin);
                 (point.x, point.z) = (2.5, 2.5);
                 point.y = 1000.;
-                if view.floor_level_checked(point, false).is_err() {
+                if view.floor_level_checked(point, true).is_err() {
                     let size = view.floor_grid().map(|g| g.dimensions());
                     broken.push(format!(
                         "{name}: {:?} {:?} grid {size:?} water {:?}",
@@ -346,6 +403,21 @@ mod tests {
                         view.level_range(),
                         view.water_at(point),
                     ));
+                }
+                // What the sight, the rain and the map ask of a building.
+                let next = std::sync::Arc::new(next);
+                let building = || -> Result<()> {
+                    let read = crate::save_handles::puddle_lot(next.clone(), lot, None)?;
+                    let floors = read.context("a houseboat")?;
+                    floors.building_surfaces(&mut Default::default(), true)?;
+                    floors.wall_graph_edges()?;
+                    crate::save_handles::room_at_lot_tile(&next, lot, [1, 1], 0, 3)?;
+                    let [x, _, z] = parse_description(&dst)?.origin;
+                    crate::save_handles::lot_surface(&next, lot, [x, z], &mut |_| Ok(None))?;
+                    Ok(())
+                };
+                if let Err(error) = building() {
+                    broken.push(format!("{name}: {error:#}"));
                 }
             }
         }

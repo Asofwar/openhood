@@ -224,6 +224,25 @@ fn a_bulldozed_lot_updates_the_room_of_what_stays() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The plant of a soil stands at its local position once the soil is gone.
+#[test]
+fn what_a_demolition_leaves_off_the_lot_does_not_stop_the_rest() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut left = object(1, None);
+    left.transform.as_mut().unwrap().position = [500., 0., 500.];
+    let mut sim = object(2, None);
+    sim.spatial.sim = true;
+    let _mounted = mount([left, sim])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    let rooms = with(|reader| {
+        reader.locations.insert(1, placed(LOT, 0, 7));
+        motion::refresh_rooms(reader, LOT)?;
+        anyhow::Ok([1, 2].map(|id| reader.locations[&id].room))
+    })?;
+    assert_eq!(rooms, [Some(7), Some(3)]);
+    Ok(())
+}
+
 /// The scripts make some objects at the origin of the world and put them into
 /// their slots only then.
 #[test]
@@ -274,6 +293,54 @@ fn a_bulldozed_lot_shows_only_its_ground_to_the_handlers() -> anyhow::Result<()>
     display_levels::with_lot(LOT, || Some(storeys), |levels| *levels = storeys);
     rooms::demolition::bulldoze(LOT, false, false);
     assert_eq!(*HIGHEST.lock().unwrap(), [0]);
+    Ok(())
+}
+
+/// The game bulldozes a lot before it places a house of the library there.
+#[test]
+fn a_library_house_is_shown_on_a_bulldozed_lot() -> anyhow::Result<()> {
+    use crate::{
+        save_resource_scope as scope,
+        saved_native_reader::{display_level, inventory, rooms::changes, scene_media},
+    };
+    use std::collections::BTreeSet;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sim = object(1, None);
+    sim.spatial.sim = true;
+    let _mounted = mount([sim])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    rooms::demolition::bulldoze(LOT, false, false);
+    assert!(with(|reader| reader.unimplemented.is_empty()));
+    let bare = changes::frame(LOT, 0).unwrap();
+    assert!(bare.cleared);
+    let shown = scene_media::compositor_revision(LOT);
+
+    let key = Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: LOT,
+    };
+    let package = scope::active_package()?.unwrap();
+    let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
+    let mut header = package.read(entry)?.into_owned();
+    // The version, the text numbers, the name and the date come first.
+    let name = u32::from_le_bytes(header[26..30].try_into()?) as usize;
+    let dated = u16::from_le_bytes(header[..2].try_into()?) >= 32;
+    let frame = 30 + 2 * name + if dated { 8 } else { 0 };
+    for (at, level) in [(24, -1), (28, 2), (40, 1)] {
+        header[frame + at..][..4].copy_from_slice(&i32::to_le_bytes(level));
+    }
+    let next = package.with_overlay([(key, Some(header))])?;
+    scope::install_lot(&package, next, &BTreeSet::from([key]), || Some(())).unwrap();
+    inventory::finish_lot(LOT, &[]);
+
+    let built = changes::frame(LOT, bare.revision).expect("the scene hears of the house");
+    assert!(!built.cleared);
+    let levels = display_level::display_level_info(LOT);
+    let level = |at: usize| i32::from_le_bytes(levels[at..at + 4].try_into().unwrap());
+    assert_eq!([level(0), level(4), level(8)], [1, -1, 2]);
+    // An open scene has let go of the building and reads the lot again.
+    assert_ne!(scene_media::compositor_revision(LOT), shown);
     Ok(())
 }
 
@@ -445,6 +512,12 @@ fn joining_trees_announces_the_ones_that_go() -> anyhow::Result<()> {
     let trees = [1, 2].map(|guid| {
         let mut tree = object(guid, None);
         tree.spatial.tree = true;
+        tree.catalog = Some(Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 4,
+        });
+        tree.transform.as_mut().unwrap().position[0] = guid as f32;
         tree
     });
     let _mounted = mount(trees)?;
@@ -470,6 +543,13 @@ fn joining_trees_announces_the_ones_that_go() -> anyhow::Result<()> {
     drain();
     assert_eq!(seen(), [(19, 2, LOT)]);
     assert!(can_get_proxy(1, false) && !can_get_proxy(2, false));
+    // The files of the lot know one plant of the tree that stays.
+    let nodes = scene_entry::frame(LOT).unwrap();
+    let seen: Vec<_> = (nodes.iter())
+        .map(|node| (node.model.guid, node.model.world[3][0]))
+        .collect();
+    assert_eq!(seen, [(1, 1.), (1, 2.)]);
+    assert!(nodes[1].model.handle != 0 && nodes[0].model.handle != nodes[1].model.handle);
     Ok(())
 }
 

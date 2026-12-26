@@ -90,8 +90,17 @@ pub(crate) fn allocate(used: &std::collections::HashSet<u64>) -> Option<u64> {
     })
 }
 
+pub(crate) fn contains(id: u64) -> bool {
+    READERS.lock().is_ok_and(|readers| {
+        readers
+            .active
+            .as_ref()
+            .is_some_and(|reader| reader.world.handle_for_guid(id).is_some())
+    })
+}
+
 /// Restore only components that exist in the selected catalog product.
-/// The second pass attaches children after all new IDs have been published.
+/// The second pass attaches children once all new IDs exist.
 pub(crate) fn install(id: u64, mut saved: State, replaced: bool) -> Option<()> {
     let catalog = crate::object_factory::catalog_resource(saved.catalog)
         .ok()
@@ -169,7 +178,21 @@ pub(crate) fn attach(id: u64, pose: NativeTransform) {
             slot_links::attach_bone(id, pose, false);
         } else if let Ok(mut readers) = READERS.lock() {
             if let Some(reader) = readers.active.as_mut() {
-                let _ = slot_links::restore_attachment(reader, id, pose);
+                let status = slot_links::restore_attachment(reader, id, pose);
+                if !matches!(status, Ok(0)) {
+                    let catalog = |guid| {
+                        let handle = reader.world.handle_for_guid(guid)?;
+                        reader.world.get(handle)?.catalog
+                    };
+                    eprintln!(
+                        "IMPORT_LINK object={id:016X} catalog={:?} parent={:016X} catalog={:?} slot={:08X} flags={:?} status={status:?}",
+                        catalog(id),
+                        link.guid,
+                        catalog(link.guid),
+                        link.slot_hash,
+                        link.flags
+                    );
+                }
             }
         }
     }
@@ -205,6 +228,8 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
     reader.map_tag_lots.remove(&lot);
     reader.terrain_surfaces = Default::default();
     reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.build_changes.built(lot);
+    reader.scene_media.show_anew(lot);
     // The old lot left its stairs, its ground and the shapes that routes go around.
     if let (Some(routing), Ok(Some(package))) = (
         reader.routing.as_mut(),
@@ -237,6 +262,7 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
         })
         .collect::<Vec<_>>();
     drop(readers);
+    super::display_level::renew(lot);
     for (guid, sounds) in pending {
         super::resume_object_sounds(world, guid, sounds);
     }

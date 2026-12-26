@@ -655,15 +655,21 @@ pub(super) fn room_grid(
     use lot::rooms;
 
     let key = rooms::definition_key(lot_id, definition);
-    let saved = read_lot_resource(package, key);
     // A grid that is there and cannot be read stays an error.
-    if definition != rooms::PLATFORM || package.entries().iter().any(|entry| entry.tgi == key) {
-        return saved;
+    if let Some(saved) = package.stream(key)? {
+        return Ok(saved);
     }
-    let made = read_lot_resource(package, rooms::classification_key(lot_id))
-        .ok()
-        .and_then(|bytes| rooms::platforms_of_old_lot(&bytes, dimensions));
-    made.map_or(saved, |grid| Ok(grid.into()))
+    let lists = (definition == rooms::PLATFORM)
+        .then(|| {
+            package
+                .stream(rooms::classification_key(lot_id))
+                .ok()
+                .flatten()
+        })
+        .flatten();
+    let made = lists.and_then(|bytes| rooms::platforms_of_old_lot(&bytes, dimensions));
+    made.map(Into::into)
+        .with_context(|| format!("missing saved lot resource {key}"))
 }
 
 fn saved_lot_point(
@@ -1731,11 +1737,12 @@ impl PuddleLot {
                 group,
                 instance: self.lot_id,
             };
-            let entries = self.package.entries();
-            if group == PLATFORM_WALL_GRAPH_GROUP && entries.iter().all(|entry| entry.tgi != key) {
-                continue;
-            }
-            let graph = lot::parse_walls(&read_lot_resource(&self.package, key)?)?;
+            let bytes = match self.package.stream(key)? {
+                Some(bytes) => bytes,
+                None if group == PLATFORM_WALL_GRAPH_GROUP => continue,
+                None => anyhow::bail!("missing saved lot resource {key}"),
+            };
+            let graph = lot::parse_walls(&bytes)?;
             for edge in &graph.edges {
                 edges.push(edge.vertices.map(|id| {
                     let vertex = &graph.vertices[&id];
@@ -1861,10 +1868,10 @@ impl WallSource<'_> {
             instance: lot.lot_id,
         };
         let package = &*lot.package;
-        let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
+        let Some(bytes) = package.stream(key)? else {
             return Ok(Vec::new());
         };
-        let roof = lot::parse_roof(&package.read(entry)?)?;
+        let roof = lot::parse_roof(&bytes)?;
         let mut kinds = crate::roof_volumes::Kinds::new(lot.lot_id);
         let mut roofs = Vec::new();
         let mut profiles = None;
@@ -3487,14 +3494,14 @@ mod tests {
         graph.extend(words(&[2, 1, 0, 0, 0, 2, one, 0, 0]));
         graph.extend(words(&[1, 0]));
         graph.extend(words(&[1, 5, 1, 0, 2, 0]));
+        let key = |group| Tgi {
+            type_id: types::LOT_WALL,
+            group,
+            instance: 7,
+        };
         let lot = |group: u32| -> Result<_> {
-            let key = Tgi {
-                type_id: types::LOT_WALL,
-                group,
-                instance: 7,
-            };
             let mut writer = oh_dbpf::PackageWriter::new();
-            writer.add(key, &graph, false)?;
+            writer.add(key(group), &graph, false)?;
             let package = oh_dbpf::Package::from_bytes(writer.finish()?)?;
             let grids = [Vec::new(), Vec::new(), Vec::new()];
             Ok(puddle_lot_fixture(package, 7, [3, 3], 1, grids))
@@ -3503,6 +3510,11 @@ mod tests {
         assert_eq!(walls, [[([0., 0.], 0), ([1., 0.], 0)]]);
         assert!(decks.is_empty());
         assert!(lot(PLATFORM_WALL_GRAPH_GROUP)?.wall_graph_edges().is_err());
+        // So has a new house without the graph of the old one.
+        let mut lot = lot(WALL_QUERY_GRAPH_GROUP)?;
+        let gone = vec![(key(PLATFORM_WALL_GRAPH_GROUP), None)];
+        lot.package = lot.package.with_overlay(gone)?.into();
+        assert!(lot.wall_graph_edges()?[1].is_empty());
         Ok(())
     }
 
@@ -6588,12 +6600,7 @@ pub(super) fn special_lot(package: &oh_dbpf::Package, lot_id: u64) -> Result<Spe
     let desc = lot::parse_description(&ldes)?;
     let heights = read_lot_resource(package, lot::floors::height_grid_key(lot_id))?.into_owned();
     let rooms_key = lot::rooms::definition_key(lot_id, 1);
-    let rooms = package
-        .entries()
-        .iter()
-        .any(|entry| entry.tgi == rooms_key)
-        .then(|| read_lot_resource(package, rooms_key).map(|bytes| bytes.into_owned()))
-        .transpose()?;
+    let rooms = package.stream(rooms_key)?.map(|bytes| bytes.into_owned());
     let [width, depth] = desc.dimensions.map(i32::try_from);
     Ok(SpecialLot {
         size: crate::special_lot_placement::LotSize {

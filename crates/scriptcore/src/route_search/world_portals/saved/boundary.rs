@@ -24,17 +24,8 @@ const APPROACHES: [u64; 5] = [
 ];
 
 fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported> {
-    package
-        .entries()
-        .iter()
-        .find(|e| e.tgi == key)
-        .map(|entry| {
-            package
-                .read(entry)
-                .map(|bytes| bytes.into_owned())
-                .map_err(|_| Unsupported)
-        })
-        .transpose()
+    let bytes = package.stream(key).map_err(|_| Unsupported)?;
+    Ok(bytes.map(|bytes| bytes.into_owned()))
 }
 
 struct Paving {

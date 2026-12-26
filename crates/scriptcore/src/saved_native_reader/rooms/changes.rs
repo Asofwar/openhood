@@ -75,6 +75,16 @@ impl State {
         lot.cleared = true;
         lot.changed();
     }
+
+    /// The streams of the lot hold another building, so the scene must not
+    /// clear it as it does a bulldozed one.
+    pub(in crate::saved_native_reader) fn built(&mut self, id: u64) {
+        if let Some(lot) = self.0.get_mut(&id) {
+            lot.rows.clear();
+            lot.cleared = false;
+            lot.changed();
+        }
+    }
 }
 
 pub(crate) fn frame(id: u64, previous: u64) -> Option<Snapshot> {

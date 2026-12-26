@@ -55,15 +55,9 @@ pub(crate) fn lot_surface(
         let byte = local[i].floor() as i32 as i8;
         i32::from(byte).clamp(0, (desc.dimensions[i] - 1).min(i8::MAX as u32) as i32)
     });
-    let entry = |key| package.entries().iter().find(|item| item.tgi == key);
 
-    if let Some(deck) = entry(floors::deck_foundation_key(lot_id)) {
-        let bytes = deck_bytes(
-            package.read(deck)?,
-            desc.dimensions,
-            desc.level_range,
-            desc.version,
-        )?;
+    if let Some(deck) = package.stream(floors::deck_foundation_key(lot_id))? {
+        let bytes = deck_bytes(deck, desc.dimensions, desc.level_range, desc.version)?;
         let grid = floors::DeckFoundationLayer::parse(&bytes)?;
         let mut curves = None;
         for base in [level, level - 1] {
@@ -99,8 +93,7 @@ pub(crate) fn lot_surface(
     }
 
     if level == 0 {
-        if let Some(water) = entry(floors::terrain_grid_key(lot_id)) {
-            let bytes = package.read(water)?;
+        if let Some(bytes) = package.stream(floors::terrain_grid_key(lot_id))? {
             let water = floors::TerrainGrid::parse(&bytes)?;
             let bytes = read_lot_resource(package, floors::height_grid_key(lot_id))?;
             let heights = floors::HeightGrid::parse(&bytes)?;
@@ -124,10 +117,9 @@ pub(crate) fn lot_surface(
         }
     }
 
-    let Some(patterns) = entry(floors::floor_pattern_key(lot_id)) else {
+    let Some(bytes) = package.stream(floors::floor_pattern_key(lot_id))? else {
         return Ok(LOT);
     };
-    let bytes = package.read(patterns)?;
     let patterns = floors::FloorPatterns::parse(&bytes)?;
     let pattern = patterns
         .pattern(tile, layer, sector.trailing_zeros() as usize)

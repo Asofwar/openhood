@@ -302,6 +302,14 @@ fn a_lot_of_an_earlier_version_has_no_platform_rooms() {
     assert_eq!(room(&old, [2, 1], 3), Some(-1));
     let platforms = Lot::read(&old, id).unwrap().grid(3).unwrap();
     assert!(platforms[16..].iter().all(|&byte| byte == 0));
+    // An old house brings no such grid and takes away the one of the lot.
+    let grid = [1_u32, 2, 2, 2].map(u32::to_le_bytes).concat();
+    let grid = [grid, [9, 0].repeat(32)].concat();
+    let key = lot::rooms::definition_key(id, 3);
+    let placed = old.with_overlay([(key, Some(grid))]).unwrap();
+    assert_eq!(room(&placed, [1, 1], 3), Some(9));
+    let placed = placed.with_overlay([(key, None)]).unwrap();
+    assert_eq!(room(&placed, [1, 1], 3), Some(0));
     // The other grids are as old as the lots, and later lots have all four.
     assert_eq!(room(&old, [1, 1], 2), None);
     assert_eq!(room(&lot(13), [1, 1], 3), None);

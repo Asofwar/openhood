@@ -31,6 +31,7 @@ pub(in crate::saved_native_reader) struct History {
     change: f64,
     // The source lot still holds the original positions. These sets describe
     // the live scene and deliberately survive flushing either command queue.
+    // A saved tree that others joined counts as relocated too.
     pub(in crate::saved_native_reader) relocated: BTreeSet<u64>,
     pub(in crate::saved_native_reader) removed: BTreeSet<u64>,
 }

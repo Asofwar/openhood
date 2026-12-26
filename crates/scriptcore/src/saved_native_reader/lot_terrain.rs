@@ -98,13 +98,7 @@ pub unsafe extern "C" fn openhood_copy_lot_terrain_v1(
 }
 
 fn bytes(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
-    package
-        .entries()
-        .iter()
-        .find(|entry| entry.tgi == key)
-        .map(|entry| package.read(entry).map(|bytes| bytes.into_owned()))
-        .transpose()
-        .map_err(Into::into)
+    Ok(package.stream(key)?.map(|bytes| bytes.into_owned()))
 }
 
 /// Whether water stands at the vertex or next to it, so that the surface of a

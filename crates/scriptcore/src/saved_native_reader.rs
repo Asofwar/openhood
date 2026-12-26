@@ -458,6 +458,10 @@ pub(crate) struct Reader {
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
     #[cfg(native_stubs)]
     tree_bounds: HashMap<u64, plant_bounds::GroupBounds>,
+    /// The first scene handle and the number of the plants a created tree has
+    /// besides its first one.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    plant_nodes: HashMap<u64, (u32, u32)>,
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
@@ -1067,6 +1071,7 @@ impl SavedNativeReader {
             spatial_shapes: HashMap::new(),
             #[cfg(native_stubs)]
             tree_bounds: HashMap::new(),
+            plant_nodes: HashMap::new(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
             #[cfg(native_stubs)]
@@ -1710,7 +1715,7 @@ pub(crate) fn object_set_model(guid: u64, hash: u32, group: u32) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if reader.world.model_draw_state(guid).is_none() {
+    if !reader.world.has_model_node(guid) {
         return;
     }
     let key = model_key(hash, group, |key| {
@@ -1728,7 +1733,7 @@ pub(crate) fn object_set_model_key(guid: u64, key: Tgi) {
         return;
     };
     if let Some(reader) = readers.active.as_mut() {
-        if reader.world.model_draw_state(guid).is_some() {
+        if reader.world.has_model_node(guid) {
             replace_model(reader, guid, key, "World_ObjectSetModelKey");
         }
     }
@@ -4465,14 +4470,15 @@ pub(crate) fn add_object_to_scene(guid: u64) {
 }
 
 /// Model receives the event even when another component still needs support.
+/// A tree takes the same message, so `reenter` answers for both.
 #[cfg(any(native_stubs, test))]
 fn deliver_scene_entry(
     components: oh_world::native_objects::NativeSpatialComponents,
     audio_ready: bool,
     reenter: impl FnOnce() -> bool,
 ) -> bool {
-    let model_ready = !components.model || reenter();
-    audio_ready && !components.effect && !components.tree && model_ready
+    let model_ready = !(components.model || components.tree) || reenter();
+    audio_ready && !components.effect && model_ready
 }
 
 /// `World_RemoveObjectFromObjectManagerImpl` removes the object from its
@@ -8287,25 +8293,21 @@ mod tests {
         assert!(deliver_scene_entry(sim, true, || unreachable!()));
         assert!(!deliver_scene_entry(sim, false, || unreachable!()));
         let model = NativeSpatialComponents { model: true, ..sim };
-        assert!(deliver_scene_entry(model, true, || true));
-        assert!(!deliver_scene_entry(model, true, || false));
-        for components in [
-            NativeSpatialComponents {
-                effect: true,
-                ..model
-            },
-            NativeSpatialComponents {
-                tree: true,
-                ..model
-            },
-        ] {
-            let mut requeued = false;
-            assert!(!deliver_scene_entry(components, true, || {
-                requeued = true;
-                true
-            }));
-            assert!(requeued, "Model and the other handlers are independent");
+        let tree = NativeSpatialComponents { tree: true, ..sim };
+        for drawn in [model, tree] {
+            assert!(deliver_scene_entry(drawn, true, || true));
+            assert!(!deliver_scene_entry(drawn, true, || false));
         }
+        let effect = NativeSpatialComponents {
+            effect: true,
+            ..model
+        };
+        let mut requeued = false;
+        assert!(!deliver_scene_entry(effect, true, || {
+            requeued = true;
+            true
+        }));
+        assert!(requeued, "Model and the other handlers are independent");
     }
 
     #[test]

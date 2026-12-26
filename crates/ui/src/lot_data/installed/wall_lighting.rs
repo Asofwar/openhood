@@ -171,11 +171,10 @@ pub(super) fn read(package: &Package, key: Tgi) -> Result<WallLighting> {
     )?)?
     .keys;
     let platform_key = companion(types::LOT_WALL, PLATFORM_GRAPH);
-    let platform = if package.entries().iter().any(|e| e.tgi == platform_key) {
-        Some(lot::parse_walls(&resource(package, platform_key)?)?)
-    } else {
-        None
-    };
+    let platform = package
+        .stream(platform_key)?
+        .map(|bytes| lot::parse_walls(&bytes))
+        .transpose()?;
     let mut report = WallLightingReport::default();
     let main = graph_edges(&graph, &mut report, |edge, report| {
         let Some(row) = attributes.get(&edge.id) else {

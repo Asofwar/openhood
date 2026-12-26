@@ -700,6 +700,12 @@ impl RouteScene {
         Unsupported
     }
 
+    /// Refuses a lot whose resources cannot be read and names the cause.
+    fn refuse_lot(&self, reason: &'static str, lot: u64, error: &anyhow::Error) -> Unsupported {
+        eprintln!("SIGHT_LOT_FAIL lot={lot:016X} reason={reason}: {error:#}");
+        self.refuse(reason, lot)
+    }
+
     /// The reason of the last refusal since [`Self::begin_query`].
     pub(crate) fn refusal(&self) -> Option<Refusal> {
         self.refusal.get()
@@ -811,16 +817,17 @@ impl RouteScene {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     let view = LotView::read(&package, id);
                     let building = crate::save_handles::puddle_lot(package, id, routing.sea_level)
-                        .map_err(|_| self.refuse("lot floors", id))?;
+                        .map_err(|error| self.refuse_lot("lot floors", id, &error))?;
                     slot.insert(match building {
                         None => None,
                         Some(floors) => {
-                            let (walls, roofs) = floors
-                                .building_surfaces(modes, true)
-                                .map_err(|_| self.refuse("lot walls and roofs", id))?;
-                            let graph = floors
-                                .wall_graph_edges()
-                                .map_err(|_| self.refuse("lot walls and roofs", id))?;
+                            let (walls, roofs) =
+                                floors.building_surfaces(modes, true).map_err(|error| {
+                                    self.refuse_lot("lot walls and roofs", id, &error)
+                                })?;
+                            let graph = floors.wall_graph_edges().map_err(|error| {
+                                self.refuse_lot("lot walls and roofs", id, &error)
+                            })?;
                             let view = view.ok_or_else(|| self.refuse("lot floors", id))?;
                             Some(Building {
                                 view,

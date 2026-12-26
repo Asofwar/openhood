@@ -56,6 +56,17 @@ impl Fit {
                     self.graph_point(&mut data, start + 34 * n + 16)?;
                 }
             }
+            _ if k == lot::pools::resource_key(k.instance) => {
+                let curves = lot::pools::parse(bytes).ok()?;
+                let start = data.len().checked_sub(curves.len() * 27)?;
+                for (n, curve) in curves.iter().enumerate() {
+                    self.graph_point(&mut data, start + 27 * n)?;
+                    let direction = (curve.direction + 2 * u32::from(self.turn)) % 8;
+                    data.get_mut(start + 27 * n + 20..)?
+                        .get_mut(..4)?
+                        .copy_from_slice(&direction.to_le_bytes());
+                }
+            }
             types::LOT_TERRAIN_PAINT => return self.paint(bytes),
             types::LOT_GRID => return self.regrid(k.group, bytes, target, levels, false),
             0x05ff_6ba4 if k.group == 0x00ff_2067 => {
@@ -213,5 +224,38 @@ impl Fit {
         out.extend(values);
         out.extend(explicit);
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lot::pools;
+
+    /// The rounded corners of a pool turn with the building.
+    #[test]
+    fn a_curved_pool_edge_turns_with_the_building() {
+        let mut table = [1_u32, 1].map(u32::to_le_bytes).concat();
+        table.extend([3_f32, 1.].map(f32::to_le_bytes).concat());
+        table.extend((-1_i32).to_le_bytes());
+        table.extend([2_u32, 1, 6].map(u32::to_le_bytes).concat());
+        table.extend([7, 0, 1]);
+        let key = pools::resource_key(9);
+        // The edge covers x 2..3 and z 1..3 of a lot of 5 by 3.
+        for (turn, anchor, direction) in [
+            (0, [3., 1.], 6),
+            (1, [1., 2.], 0),
+            (2, [2., 2.], 2),
+            (3, [2., 3.], 4),
+        ] {
+            let target = if turn % 2 == 0 { [5, 3] } else { [3, 5] };
+            let fit = Fit::new([5, 3], target, turn, 4).unwrap();
+            let placed = fit.layer(key, &table, None, [0, 0]).unwrap();
+            let [curve] = pools::parse(&placed).unwrap()[..] else {
+                panic!("one edge")
+            };
+            assert_eq!((curve.anchor, curve.direction), (anchor, direction));
+            assert_eq!((curve.size, curve.key_index), ([2, 1], 7));
+        }
     }
 }

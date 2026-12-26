@@ -88,12 +88,14 @@ impl LotObjects {
         // Removing the preview restores the original pose and walls unless the world published its committed move.
         let mut created = Vec::new();
         let mut previous = std::mem::take(&mut self.authored_poses);
+        // The plants of a group come in the order of the file, then those that
+        // joined it in play, which have no placement there.
+        let mut numbers = BTreeMap::new();
         for node in nodes {
-            if let Some(&index) = self
-                .authored_indices
-                .get(&node.guid)
-                .filter(|&&i| i < authored)
-            {
+            let number = numbers.entry(node.guid).or_insert(0);
+            let key = (node.guid, *number);
+            *number += 1;
+            if let Some(&index) = self.authored_indices.get(&key).filter(|&&i| i < authored) {
                 let p = &mut self.placements[index];
                 self.live_parents.insert(p.id, node.parent);
                 let origin = previous.remove(&index).unwrap_or_else(|| p.pose());
@@ -278,6 +280,34 @@ mod tests {
         assert_eq!(objects.set_created_models(&[])?, count);
         assert_eq!(objects.placements[0].position, original.position);
         assert_eq!(objects.placements[0].yaw, original.yaw);
+        Ok(())
+    }
+
+    #[test]
+    fn plants_that_joined_a_saved_tree_stand_beside_those_of_the_file() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.objects.truncate(2);
+        lot.objects[1].model = lot.objects[0].model;
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let ids = objects.placements.iter().map(|p| (p.id, 77)).collect();
+        objects.bind_native_ids(&ids, &BTreeSet::new());
+        let saved = objects.placements.clone();
+        let plant = |handle: u32, x: f32| CreatedPlacement {
+            handle,
+            position: Vec3::new(x, 0., 3.),
+            ..placed(&saved[0], 77, 3.)
+        };
+        let nodes = [plant(5, 1.), plant(6, 2.), plant(7, 4.)];
+        let places = |objects: &LotObjects| -> Vec<_> {
+            objects.placements.iter().map(|p| p.position.x).collect()
+        };
+        assert_eq!(objects.set_created_models(&nodes)?, 3);
+        assert_eq!(places(&objects), [1., 2., 4.]);
+        assert!(objects.placements.iter().all(|p| p.native_id == Some(77)));
+        assert_eq!(objects.index_of_guid(77), Some(0));
+        assert_eq!(objects.set_created_models(&[])?, 2);
+        let before: Vec<_> = saved.iter().map(|p| p.position.x).collect();
+        assert_eq!(places(&objects), before);
         Ok(())
     }
 
