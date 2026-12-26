@@ -41,7 +41,10 @@ pub(super) fn transfer_saved(reader: &mut Reader, guid: u64, destination: u64) {
         .insert(guid, (destination, reader.manager_adds));
     reader.locations.moved(guid);
     #[cfg(native_stubs)]
-    super::motion::register_returned(reader, guid);
+    {
+        reader.list_again(guid);
+        super::motion::register_returned(reader, guid);
+    }
     reader.touch(guid);
 }
 
