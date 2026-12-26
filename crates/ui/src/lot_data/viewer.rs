@@ -471,6 +471,8 @@ pub struct OpenLot {
     sea: Option<SeaSurface>,
     /// The pond of the lot itself.
     lot_water: Option<WorldContextMesh>,
+    /// Lets an edit replace the pond, unless the lot has no surroundings.
+    pond: Option<pond::Pond>,
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
@@ -1206,6 +1208,7 @@ fn prepare_open_lot(
     let mut distant_terrain = Vec::new();
     let mut sea = None;
     let mut lot_water = None;
+    let mut pond = None;
     let mut streets = None;
     let mut neighborhood_lods = Vec::new();
     // Terrain may come from the installed world while the save replaces individual lots.
@@ -1292,19 +1295,18 @@ fn prepare_open_lot(
                             structure_issues.push(format!("World sea surface: {error:#}"))
                         }
                     }
-                    if let Some(mesh) = &water_mesh {
-                        match upload_water(
-                            gpu,
-                            preview,
-                            assets.vfs(),
-                            source,
-                            (mesh, true),
-                            remaining,
-                        ) {
-                            Ok((mesh, _)) => lot_water = Some(mesh),
-                            Err(error) => structure_issues.push(format!("Lot water: {error:#}")),
-                        }
+                    let mut lot_pond = pond::Pond {
+                        world: world.to_owned(),
+                        heading,
+                        budget: remaining,
+                        shown: None,
+                    };
+                    match lot_pond.follow(water_mesh.take(), gpu, preview, assets.vfs()) {
+                        Ok(Some(water)) => (lot_pond.shown, lot_water) = water.into_parts(),
+                        Ok(None) => {}
+                        Err(error) => structure_issues.push(format!("Lot water: {error:#}")),
                     }
+                    pond = Some(lot_pond);
                 }
                 Err(error) => {
                     structure_issues.push(format!("Distant world terrain: {error:#}"));
@@ -1469,6 +1471,7 @@ fn prepare_open_lot(
         distant_terrain,
         sea,
         lot_water,
+        pond,
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
@@ -1674,21 +1677,23 @@ fn prepare_sea(
 ) -> Result<(SeaSurface, usize)> {
     installed::clear_noon_world(source.world)?;
     let sea = installed::sea_mesh::load(source.world, source.origin, source.heading)?;
-    let (surface, bytes) = upload_water(gpu, preview, vfs, source, (&sea.mesh, false), budget)?;
+    let place = (source.world, source.heading);
+    let (surface, bytes) = upload_water(gpu, preview, vfs, place, (&sea.mesh, false), budget)?;
     let surface_y = sea.surface_y;
     Ok((SeaSurface { surface, surface_y }, bytes))
 }
 
 /// Uploads the sea or, for `lot`, the lot's own water, returning the bytes used.
+/// The place is the installed world and the heading of the lot in it.
 fn upload_water(
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
     vfs: &Vfs,
-    source: NeighborhoodSource<'_>,
+    (world, heading): (&Path, f32),
     (prepared, lot): (&PreparedMesh, bool),
     budget: usize,
 ) -> Result<(WorldContextMesh, usize)> {
-    let (root, _) = installed::clear_noon_world(source.world)?;
+    let (root, _) = installed::clear_noon_world(world)?;
     let material_budget = budget
         .checked_sub(prepared.buffer_bytes())
         .context("water geometry exceeds the remaining world context budget")?;
@@ -1710,7 +1715,7 @@ fn upload_water(
             wave_offset: [0.; 2],
             transparency_range: material.shore_depth_start,
             transparency_min: material.shore_depth_end,
-            lot_heading: source.heading,
+            lot_heading: heading,
         },
     };
     let resident = source.payload_bytes(&limits)?;
@@ -2029,6 +2034,7 @@ mod floor_marks;
 mod indicators;
 mod photo;
 mod picking;
+mod pond;
 mod precipitation;
 mod room_light;
 mod terrain_update;
@@ -3347,7 +3353,7 @@ impl OpenLot {
         }
         surfaces.extend(sea);
         let lot_water = (self.lot_water.as_ref())
-            .filter(|_| !cas && self.clear_noon_lighting)
+            .filter(|_| !cas)
             .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
         if lot_water.is_some() {
             self.picking.surface(Surface::Sea);

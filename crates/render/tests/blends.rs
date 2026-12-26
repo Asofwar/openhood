@@ -68,6 +68,11 @@ fn stage() -> Result<Stage> {
 
 /// The middle of the picture with the pane mixed in, with a map if given.
 fn picture(blend: Blend, normal: [f32; 3], map: Option<[u8; 4]>) -> Result<[f32; 3]> {
+    faded(blend, normal, map, 1.)
+}
+
+/// The same while the wall and its pane have only `opacity`.
+fn faded(blend: Blend, normal: [f32; 3], map: Option<[u8; 4]>, opacity: f32) -> Result<[f32; 3]> {
     let stage = stage()?;
     let (device, queue, preview) = (&stage.device, &stage.queue, &stage.preview);
     let maps = [texel([188, 188, 188, 255]), texel(map.unwrap_or_default())];
@@ -83,7 +88,7 @@ fn picture(blend: Blend, normal: [f32; 3], map: Option<[u8; 4]>) -> Result<[f32;
         batches: &[InstanceBatch {
             mesh: &mesh,
             instances: 0..1,
-            opacity: 1.,
+            opacity,
         }],
         individual_draws: false,
     };
@@ -132,7 +137,8 @@ impl Stage {
             .get_mapped_range()?
             .first_chunk::<4>()
             .unwrap();
-        assert!(pollster::block_on(scope.pop()).is_none());
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
         Ok([rgba[0], rgba[1], rgba[2]].map(|channel| f32::from(channel) / 255.))
     }
 }
@@ -187,6 +193,38 @@ fn a_glow_adds_its_colour_and_never_darkens() -> Result<()> {
     let aside = [0.8, 0., 0.6];
     near(glow(0.25, 2., 500., aside)?, more(0.25 * 0.36));
     near(glow(0.25, 1., 500., [0., 0., -1.])?, wall);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn what_mixes_with_the_scene_fades_with_its_object() -> Result<()> {
+    let shown = |blend, map, opacity| faded(blend, TOWARD_EYE, map, opacity);
+    let glass = |diffuse| Blend::Glass { diffuse };
+    for opacity in [0.75, 0.25] {
+        // The wall fades too, so the scene behind the pane is that of clear glass.
+        let behind = shown(glass([0.; 4]), None, opacity)?;
+        let through = |share: f32, color: [f32; 3]| {
+            [0, 1, 2].map(|i| behind[i] * (1. - share) + color[i] * share)
+        };
+        let blue = [0.1, 0.2, 0.8];
+        let pane = shown(glass([0.1, 0.2, 0.8, 0.5]), None, opacity)?;
+        near(pane, through(0.5 * opacity, blue));
+        let glow = Blend::Glow {
+            diffuse: [0.4, 0., 0., 1.],
+            contour: 1.,
+            fade: 500.,
+        };
+        let [red, green, blue] = behind;
+        near(
+            shown(glow, None, opacity)?,
+            [red + 0.4 * opacity, green, blue],
+        );
+        // A lit part: its own colour is what it shows at full alpha.
+        let own = picture(Blend::Alpha, TOWARD_EYE, Some([90, 200, 40, 255]))?;
+        let half = shown(Blend::Alpha, Some([90, 200, 40, 128]), opacity)?;
+        near(half, through(128. / 255. * opacity, own));
+    }
     Ok(())
 }
 

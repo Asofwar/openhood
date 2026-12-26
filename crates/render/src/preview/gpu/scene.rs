@@ -883,12 +883,13 @@ impl SceneRenderer {
                     (eye.distance(object.position()), faded)
                 })
         });
+        // The stable sort leaves them after the solid parts of their object.
         let overlays = scene.objects.iter().flat_map(|objects| {
             objects
                 .batches
                 .iter()
                 .filter(|batch| {
-                    batch.opacity >= 1. && batch.mesh.visible_overlays().next().is_some()
+                    batch.opacity > 0. && batch.mesh.visible_overlays().next().is_some()
                 })
                 .map(move |batch| {
                     let object = &objects.transforms[batch.instances.start as usize];

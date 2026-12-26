@@ -49,7 +49,7 @@ const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-const INSTANCE_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32, 14 => Float32x4];
+const INSTANCE_ATTRIBUTES: [VertexAttribute; 8] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32, 14 => Float32x4, 15 => Float32];
 const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
 const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
@@ -426,6 +426,16 @@ impl GpuMesh {
         self.overlays.iter().any(|overlay| overlay.part == part)
     }
 
+    /// Glass takes the pointer like a solid part, even where it is clear. A
+    /// glow that is off is not there.
+    fn catches_pointer(&self, part: usize) -> bool {
+        let overlay = self.overlays.iter().find(|overlay| overlay.part == part);
+        overlay.map_or_else(
+            || self.has_solid_part(part),
+            |overlay| !(matches!(overlay.blend, Blend::Glow { .. }) && overlay.blend.is_empty()),
+        )
+    }
+
     /// The overlays that change the scene.
     fn visible_overlays(&self) -> impl Iterator<Item = &Overlay> {
         self.overlays
@@ -729,6 +739,21 @@ impl InstanceBuffer {
         write_instance_stream(queue, &self.buffer, transforms, |instance| {
             &instance.transform
         })?;
+        let stride = std::mem::size_of::<InstanceTransform>() as u64;
+        let fading = |batch: &&InstanceBatch<'_>| {
+            batch.opacity > 0.
+                && batch.opacity < 1.
+                && batch.mesh.visible_overlays().next().is_some()
+        };
+        for batch in batches.iter().filter(fading) {
+            let range = batch.instances.start as usize..batch.instances.end as usize;
+            let mut faded: Vec<_> = transforms[range].iter().map(|i| i.transform).collect();
+            for transform in &mut faded {
+                transform.opacity = batch.opacity;
+            }
+            let start = u64::from(batch.instances.start) * stride;
+            queue.write_buffer(&self.buffer, start, bytemuck::cast_slice(&faded));
+        }
         if let Some(buffer) = &self.billboards {
             write_instance_stream(queue, buffer, transforms, |instance| &instance.billboard)?;
         }
@@ -2688,8 +2713,8 @@ mod tests {
     fn billboard_inputs_keep_the_regular_transform_stream_unchanged() -> Result<()> {
         // The shared stream includes the pool clip plane. Only the two
         // atlas rectangles and blend/depth pair use the optional stream.
-        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 3360);
-        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 4960);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 3520);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 5120);
         let yaw = 0.4f32;
         let (sin, cos) = yaw.sin_cos();
         let mut instance = Instance::new([1.0, 2.0, 3.0], 4.0, yaw).with_object_light(
@@ -2706,7 +2731,7 @@ mod tests {
             bytemuck::bytes_of(&instance.transform),
             bytemuck::bytes_of(&[
                 1., 2., 3., 4., sin, cos, 5., 6., 7., 1., 8., 9., 10., 11., 12., 13., 14., 0., 0.,
-                0., 1.,
+                0., 1., 1.,
             ]),
         );
         assert_eq!(
@@ -2736,7 +2761,7 @@ mod tests {
             let [_, transform, atlas] = vertex_layouts(billboards);
             check(
                 &transform.unwrap(),
-                84,
+                88,
                 &[
                     (3, 0, Float32x4),
                     (4, 16, Float32x2),
@@ -2745,6 +2770,7 @@ mod tests {
                     (12, 52, Float32x3),
                     (13, 64, Float32),
                     (14, 68, Float32x4),
+                    (15, 84, Float32),
                 ],
             );
             assert_eq!(atlas.is_some(), billboards);

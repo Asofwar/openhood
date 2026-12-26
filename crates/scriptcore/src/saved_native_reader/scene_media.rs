@@ -101,6 +101,11 @@ pub(super) struct Media {
 }
 
 impl Media {
+    /// Lets the open scene read the lot again.
+    pub(super) fn show_anew(&mut self, lot: u64) {
+        self.rebuild.insert(lot, revision());
+    }
+
     pub(super) fn forget(&mut self, guid: u64) {
         self.starting.remove(&guid);
         self.owners.remove(&guid);
@@ -219,7 +224,7 @@ pub(crate) fn rebuild(lot: u64) {
             refresh(reader, owner);
         }
     }
-    reader.scene_media.rebuild.insert(lot, revision());
+    reader.scene_media.show_anew(lot);
 }
 
 /// Lets the open scene read the lot again, as [`rebuild`] does, with the
@@ -227,7 +232,7 @@ pub(crate) fn rebuild(lot: u64) {
 pub(crate) fn redraw(lot: u64) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
-            reader.scene_media.rebuild.insert(lot, revision());
+            reader.scene_media.show_anew(lot);
         }
     }
 }

@@ -77,9 +77,13 @@ impl Bench {
     fn open(&self, edits: LotEdits) -> Result<OpenLot> {
         let package =
             std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        self.open_in(&package, LOT, edits)
+    }
+
+    fn open_in(&self, package: &str, lot: u64, edits: LotEdits) -> Result<OpenLot> {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         open_lot_with_edits(
-            &format!("world:{package}#D063545B:00000000:{LOT:016X}"),
+            &format!("world:{package}#D063545B:00000000:{lot:016X}"),
             (&[], edits),
             (Some(Path::new(&game)), None),
             0,
@@ -171,33 +175,47 @@ fn difference(a: &[u8], b: &[u8]) -> f32 {
     differ.count() as f32 / (a.len() / 4) as f32
 }
 
-/// Rebuilds the building of `lot` with `edits` and compares it with a lot
-/// that is opened with them.
-fn check(bench: &Bench, lot: &mut OpenLot, name: &str, edits: LotEdits) -> Result<()> {
-    let before = bench.frame(lot)?;
-    let begin = Instant::now();
+/// The building of `lot` with `edits`, not installed.
+fn rebuilt(bench: &Bench, lot: &mut OpenLot, edits: LotEdits) -> Result<Box<RebuiltBuilding>> {
     let job = lot.rebuild().context("an installed lot has streams")?;
-    let read = begin.elapsed();
-    let begin = Instant::now();
     let rebuilt = job.run(
-        edits.clone(),
+        edits,
         LiveSurfaces::default(),
         (&bench.device, &bench.queue),
         &bench.preview,
         &AtomicBool::new(false),
     )?;
+    match rebuilt {
+        Rebuilt::Building(building) => Ok(building),
+        Rebuilt::Whole(reason) => anyhow::bail!("the edit needs the whole lot: {reason}"),
+    }
+}
+
+/// Rebuilds the building of `lot` with `edits` and compares it with a lot
+/// that is opened with them.
+fn check(bench: &Bench, lot: &mut OpenLot, name: &str, edits: LotEdits) -> Result<()> {
+    let fresh = bench.open(edits.clone())?;
+    check_with(bench, lot, name, (edits, fresh))
+}
+
+/// Compares with `fresh`, the lot that was opened with the edits.
+fn check_with(
+    bench: &Bench,
+    lot: &mut OpenLot,
+    name: &str,
+    (edits, mut fresh): (LotEdits, OpenLot),
+) -> Result<()> {
+    let before = bench.frame(lot)?;
+    let begin = Instant::now();
+    let building = rebuilt(bench, lot, edits).with_context(|| name.to_owned())?;
     let ran = begin.elapsed();
-    let building = match rebuilt {
-        Rebuilt::Building(building) => building,
-        Rebuilt::Whole(reason) => panic!("{name} needs the whole lot: {reason}"),
-    };
     let begin = Instant::now();
     lot.install(&bench.device, *building)?;
     let installed = begin.elapsed();
     let begin = Instant::now();
     let first = bench.frame(lot)?;
     eprintln!(
-        "{name}: read {read:.1?}, run {ran:.1?}, install {installed:.1?}, first frame {:.1?}, {} drawn after {}, {} loading",
+        "{name}: run {ran:.1?}, install {installed:.1?}, first frame {:.1?}, {} drawn after {}, {} loading",
         begin.elapsed(),
         first.drawn,
         before.drawn,
@@ -206,7 +224,6 @@ fn check(bench: &Bench, lot: &mut OpenLot, name: &str, edits: LotEdits) -> Resul
     assert!(first.drawn > 0 && first.drawn + 8 >= before.drawn);
     let shown = bench.settle(lot)?;
 
-    let mut fresh = bench.open(edits)?;
     fresh.start = lot.start;
     let expected = bench.settle(&mut fresh)?;
     assert_eq!(lot.scene.snapshot(), fresh.scene.snapshot());
@@ -274,5 +291,91 @@ fn new_paint_of_the_ground_is_the_one_of_a_new_opening() -> Result<()> {
         assert!(changed > 0.02, "the paint cannot be seen: {changed}");
         last = now;
     }
+    Ok(())
+}
+
+/// A home of Sunset Valley with a pond.
+const POND_LOT: u64 = 0x0908_001F_8249_47A0;
+
+/// The water grid of the pond moved by `lift` metres, over a bed that is
+/// `deeper` wherever there is water.
+fn flooded(world: &str, lift: f32, deeper: f32) -> Result<LotEdits> {
+    let package = oh_dbpf::Package::open(Path::new(world))?;
+    let read = |key: Tgi| -> Result<Vec<u8>> {
+        let mut entries = package.entries().iter();
+        let entry = entries.find(|entry| entry.tgi == key).context("no grid")?;
+        Ok(package.read(entry)?.into_owned())
+    };
+    let descriptor = Tgi {
+        type_id: oh_formats::types::LDES,
+        group: 0,
+        instance: POND_LOT,
+    };
+    let level = oh_formats::lot::parse_description(&read(descriptor)?)?.level_range[0];
+    let keys = [
+        oh_formats::lot::floors::height_grid_key(POND_LOT),
+        oh_formats::lot::floors::terrain_grid_key(POND_LOT),
+    ];
+    let [mut ground, mut water] = [read(keys[0])?, read(keys[1])?];
+    let vertices = (water.len() - 12) / 4;
+    let ground_level = 16 + 4 * level.unsigned_abs() as usize * vertices;
+    for vertex in 0..vertices {
+        let [bed, surface] = [ground_level + 4 * vertex, 12 + 4 * vertex];
+        let height = |grid: &[u8], at: usize| -> Result<f32> {
+            Ok(f32::from_le_bytes(grid[at..at + 4].try_into()?))
+        };
+        let [floor, top] = [height(&ground, bed)?, height(&water, surface)?];
+        if top > floor {
+            ground[bed..bed + 4].copy_from_slice(&(floor - deeper).to_le_bytes());
+            water[surface..surface + 4].copy_from_slice(&(top + lift).to_le_bytes());
+        }
+    }
+    Ok(vec![(keys[0], Some(ground)), (keys[1], Some(water))])
+}
+
+/// The pond on screen is that of the edited lot, and only a changed one is
+/// uploaded.
+#[test]
+#[ignore = "requires the installed game and a wgpu adapter"]
+fn a_pond_follows_the_edits_of_the_ground() -> Result<()> {
+    let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let world = format!("{game}/GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let bench = Bench::new()?;
+    // As the running game, which does not turn on the light of the lot tools.
+    let open = |edits| bench.open_in(&world, POND_LOT, edits);
+    let follow = |lot: &mut OpenLot, name, edits: LotEdits| {
+        let mut fresh = open(edits.clone())?;
+        assert_eq!(fresh.lot_water.is_some(), name != "filled");
+        // The game sends the heights of the ground apart from the building.
+        let heights = fresh.scene.snapshot().context("no lot")?.terrain.heights;
+        lot.refresh_terrain(&bench.device, |revision, _, vertices| {
+            vertices.copy_from_slice(&heights);
+            revision + 1
+        })?;
+        check_with(&bench, lot, name, (edits, fresh))?;
+        bench.settle(lot)
+    };
+    let mut lot = open(Vec::new())?;
+    let shown = lot.pond.as_ref().and_then(|pond| pond.shown.clone());
+    let shown = shown.context("the lot shows no pond")?;
+    let vertices = shown.vertices.iter();
+    let wet: Vec<_> = vertices.filter(|vertex| vertex.normal[0] > 0.).collect();
+    let middle = wet.iter().map(|vertex| Vec3::from(vertex.position));
+    let middle = middle.sum::<Vec3>() / wet.len() as f32;
+    lot.start = LotCamera::facing(middle + Vec3::new(9., 4., 9.), middle);
+    let first = bench.settle(&mut lot)?;
+
+    let same = rebuilt(&bench, &mut lot, flooded(&world, 0., 0.)?)?;
+    assert!(same.water.is_none(), "the same pond is uploaded again");
+    let low = follow(&mut lot, "lower", flooded(&world, -0.2, 0.)?)?;
+    let changed = difference(&first, &low);
+    assert!(changed > 0.002, "the water level cannot be seen: {changed}");
+    // The same water over another bed.
+    follow(&mut lot, "deeper", flooded(&world, -0.2, 1.)?)?;
+    follow(&mut lot, "filled", flooded(&world, -9., 0.)?)?;
+    assert!(lot.lot_water.is_none());
+    let undone = follow(&mut lot, "undone", Vec::new())?;
+    let changed = difference(&first, &undone);
+    assert!(changed < 0.01, "the undone pond is another: {changed}");
     Ok(())
 }
