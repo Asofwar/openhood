@@ -80,14 +80,14 @@ struct Owner {
     instances: Vec<Instance>,
 }
 
-fn read(reader: &Reader, guid: u64) -> Option<Owner> {
+/// The plant and where each of them stands with its owner at `current`,
+/// which is where the first one stands.
+pub(in crate::saved_native_reader) fn plants(
+    reader: &Reader,
+    guid: u64,
+    current: Matrix,
+) -> Option<(Tgi, Vec<Instance>)> {
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-    if !object.spatial.tree
-        || object.transform?.parent.is_some()
-        || reader.world.children(guid).next().is_some()
-    {
-        return None;
-    }
     let components = reader.components.get(&guid);
     let model = match components.and_then(|c| c.tree.as_ref()) {
         Some(tree) => tree.key,
@@ -99,16 +99,6 @@ fn read(reader: &Reader, guid: u64) -> Option<Owner> {
             }
         }
     };
-    let current = transform_rows(reader.world.world_pose(guid)?);
-    let [x, _, z, _] = current[3];
-    let [x0, z0, x1, z1] = reader
-        .routing
-        .as_ref()
-        .and_then(|r| r.extents)
-        .unwrap_or([0.; 4]);
-    let level = object
-        .location
-        .map_or(0, |l| if l.level == i32::MAX { 0 } else { l.level });
     let mut instances = components
         .and_then(|c| c.transfer.as_ref())
         .map(|s| s.plants.clone())
@@ -118,6 +108,28 @@ fn read(reader: &Reader, guid: u64) -> Option<Owner> {
     } else {
         rebase(&mut instances, current);
     }
+    Some((model, instances))
+}
+
+fn read(reader: &Reader, guid: u64) -> Option<Owner> {
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    if !object.spatial.tree
+        || object.transform?.parent.is_some()
+        || reader.world.children(guid).next().is_some()
+    {
+        return None;
+    }
+    let current = transform_rows(reader.world.world_pose(guid)?);
+    let (model, instances) = plants(reader, guid, current)?;
+    let [x, _, z, _] = current[3];
+    let [x0, z0, x1, z1] = reader
+        .routing
+        .as_ref()
+        .and_then(|r| r.extents)
+        .unwrap_or([0.; 4]);
+    let level = object
+        .location
+        .map_or(0, |l| if l.level == i32::MAX { 0 } else { l.level });
     Some(Owner {
         guid,
         bucket: (model, level, cell(x, x0, x1), cell(z, z0, z1)),

@@ -654,6 +654,11 @@ impl NativeObjects {
         Ok(handle)
     }
 
+    /// Handles that no object has, for the further scene nodes of one object.
+    pub fn reserve_scene_nodes(&mut self, count: u32) -> Option<u32> {
+        reserve_native_handles(count).ok()
+    }
+
     /// Record the scene receivers declared by an object's catalog entry.
     pub fn configure_dynamic_receivers(
         &mut self,

@@ -707,22 +707,36 @@ impl NativeObjects {
                     object.spatial.query_visible = visual.visibility.own();
                 }
             }
-            if appearance.material.is_some() {
-                // Saved models have already joined their scene. A detached
-                // creation needs an explicit entry or a successful manager add.
-                self.world.entity_mut(entity).insert(ModelDrawState {
-                    in_default_scene: !self.dynamic.contains_key(&handle),
-                    hidden: appearance.scene_hidden(),
-                    do_not_draw: appearance.visual.is_some_and(|v| v.do_not_draw),
-                    color: appearance
-                        .visual
-                        .map(|v| ModelColor::new(v.argb))
-                        .unwrap_or_default(),
-                    ..Default::default()
-                });
+            let tree = self
+                .world
+                .get::<super::NativeObjectState>(entity)
+                .is_some_and(|object| object.spatial.tree);
+            if appearance.material.is_some() || tree {
+                self.add_scene_node(handle, entity, &appearance);
             }
             self.world.entity_mut(entity).insert(appearance);
         }
+    }
+
+    /// A Model and a Tree each draw through one node of the scene.
+    fn add_scene_node(
+        &mut self,
+        handle: u32,
+        entity: bevy_ecs::entity::Entity,
+        appearance: &Appearance,
+    ) {
+        // Saved models have already joined their scene. A detached
+        // creation needs an explicit entry or a successful manager add.
+        self.world.entity_mut(entity).insert(ModelDrawState {
+            in_default_scene: !self.dynamic.contains_key(&handle),
+            hidden: appearance.scene_hidden(),
+            do_not_draw: appearance.visual.is_some_and(|v| v.do_not_draw),
+            color: appearance
+                .visual
+                .map(|v| ModelColor::new(v.argb))
+                .unwrap_or_default(),
+            ..Default::default()
+        });
     }
 
     pub fn update_appearance(&mut self, owner: u64, command: Command) -> Changes {
@@ -900,13 +914,22 @@ impl NativeObjects {
     }
 
     fn queue_model_action(&mut self, owner: u64, action: SceneAction) -> bool {
-        let Some(entity) = self
+        let Some((handle, entity)) = self
             .handle_for_guid(owner)
-            .and_then(|handle| self.entity_for_handle(handle))
-            .filter(|&entity| self.world.get::<ModelDrawState>(entity).is_some())
+            .and_then(|handle| Some((handle, self.entity_for_handle(handle)?)))
         else {
             return false;
         };
+        if self.world.get::<ModelDrawState>(entity).is_none() {
+            // The tree flag of a creation comes after its appearance, and a
+            // saved tree can have no VisualState at all.
+            if !self.get(handle).is_some_and(|object| object.spatial.tree) {
+                return false;
+            }
+            let appearance = self.world.get::<Appearance>(entity).copied();
+            let appearance = appearance.unwrap_or(Appearance::from_catalog(false, false));
+            self.add_scene_node(handle, entity, &appearance);
+        }
         self.material_messages
             .push_back(SceneMessage { entity, action });
         true
