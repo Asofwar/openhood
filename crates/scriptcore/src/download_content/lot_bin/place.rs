@@ -78,19 +78,23 @@ fn layers(
 }
 
 /// The stairs of the building name their objects, which have new numbers here.
-fn name_stairs(
-    edits: &mut Layers,
-    lot: u64,
-    fit: &Fit,
-    saved: &[u64],
-    created: &[u64],
-) -> Option<()> {
+/// A layer that cannot be rewritten stays as the library holds it, and a trace
+/// line names the reason: the rest of the lot does not depend on it.
+fn name_stairs(edits: &mut Layers, lot: u64, fit: &Fit, saved: &[u64], created: &[u64]) -> bool {
     let Some(Some(stairs)) = edits.get_mut(&key(MODULAR_STAIRS_TYPE, lot)) else {
-        return Some(());
+        return true;
     };
     let owner = |id| saved.iter().position(|&old| old == id).map(|i| created[i]);
-    *stairs = move_modular_stairs(stairs, owner, |point| fit.point(point)).ok()?;
-    Some(())
+    match move_modular_stairs(stairs, owner, |point| fit.point(point)) {
+        Ok(moved) => {
+            *stairs = moved;
+            true
+        }
+        Err(error) => {
+            eprintln!("LOT_FAIL check=stairs lot={lot:016X}: {error}");
+            false
+        }
+    }
 }
 
 pub(in crate::download_content) fn restore(
@@ -133,9 +137,8 @@ pub(in crate::download_content) fn restore(
         |item| fit.transform(&from, &to, item),
     )?;
     transfer.keys = script.global;
-    let next = name_stairs(&mut edits, lot, &fit, &saved_ids, &transfer.ids)
-        .and_then(|()| package.with_overlay(edits).ok());
-    let Some(next) = next else {
+    name_stairs(&mut edits, lot, &fit, &saved_ids, &transfer.ids);
+    let Ok(next) = package.with_overlay(edits) else {
         objects::cancel(created);
         return None;
     };
@@ -188,6 +191,34 @@ mod tests {
     use crate::route_search::world_lot::LotView;
     use anyhow::{ensure, Context, Result};
     use std::path::PathBuf;
+
+    #[test]
+    fn stairs_that_cannot_be_rewritten_stay_as_the_library_holds_them() {
+        let fit = Fit::new([20, 30], [20, 30], 2, 4).unwrap();
+        let stairs = |orientation: u32| {
+            let mut bytes: Vec<_> = [4u32, 1, 21].map(u32::to_le_bytes).concat();
+            bytes.extend([7; 2]);
+            bytes.extend(123u64.to_le_bytes());
+            bytes.extend(orientation.to_le_bytes());
+            // Two ends, no railing and no state.
+            bytes.extend([0; 32]);
+            bytes
+        };
+        let layer = key(MODULAR_STAIRS_TYPE, 5);
+        let named = |bytes: Vec<u8>, saved| {
+            let mut edits = BTreeMap::from([(layer, Some(bytes))]);
+            let named = name_stairs(&mut edits, 5, &fit, &[saved], &[900]);
+            (named, edits.remove(&layer).flatten().unwrap())
+        };
+        let (moved, bytes) = named(stairs(0), 123);
+        assert!(moved);
+        assert_eq!(bytes[14..22], 900u64.to_le_bytes());
+        // An object the lot does not list, and a diagonal flight.
+        assert_eq!(named(stairs(0), 124), (false, stairs(0)));
+        assert_eq!(named(stairs(1), 123), (false, stairs(1)));
+        let unknown = vec![99, 0, 0, 0];
+        assert_eq!(named(unknown.clone(), 123), (false, unknown));
+    }
 
     /// Every lot of the installed library on the first lots of a town that are
     /// large enough: the floors of the new building must be readable there and
@@ -251,7 +282,7 @@ mod tests {
                 let ids: Vec<_> = (1..=transfer.ids.len() as u64).collect();
                 let mut edits =
                     BTreeMap::from([(key(MODULAR_STAIRS_TYPE, lot), next_stairs.clone())]);
-                if name_stairs(&mut edits, lot, &fit, &transfer.ids, &ids).is_none() {
+                if !name_stairs(&mut edits, lot, &fit, &transfer.ids, &ids) {
                     broken.push(format!("{name}: stairs without an object"));
                 }
                 let mut outside = 0;

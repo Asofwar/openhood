@@ -12,7 +12,7 @@ pub(super) struct Fit {
 }
 
 impl Fit {
-    fn new(source: [u32; 2], target: [u32; 2], turn: u16, position: u16) -> Option<Self> {
+    pub fn new(source: [u32; 2], target: [u32; 2], turn: u16, position: u16) -> Option<Self> {
         if position > 8 || turn > 3 {
             return None;
         }
