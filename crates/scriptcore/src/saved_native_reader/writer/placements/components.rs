@@ -546,7 +546,16 @@ pub(super) fn encode(
                 let extra = live
                     .and_then(|p| p.transfer.as_deref())
                     .context("tree data not mounted")?;
-                bytes.extend(keys.index(look.and_then(|a| a.model_source))?.to_le_bytes());
+                let tree = live.and_then(|p| p.tree.as_deref());
+                let model = tree.map(|tree| Tgi {
+                    type_id: oh_formats::speedtree::SPT,
+                    ..tree.key
+                });
+                ensure!(
+                    model.is_some() || extra.plants.is_empty(),
+                    "unavailable tree model"
+                );
+                bytes.extend(keys.index(model)?.to_le_bytes());
                 bytes.extend((id as u32).to_le_bytes());
                 bytes.extend(u32::try_from(extra.plants.len())?.to_le_bytes());
                 for (columns, scale) in &extra.plants {
@@ -571,6 +580,7 @@ pub(super) fn encode(
 mod tests {
     use crate::resources::SteeringRefusal;
     use crate::saved_native_reader as reader;
+    use oh_world::native_objects::NativeObjectState;
 
     #[test]
     fn a_created_boat_is_written_with_the_row_its_rig_found() {
@@ -879,12 +889,112 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_created_tree_is_written_with_the_key_of_its_model() -> anyhow::Result<()> {
+        use oh_formats::lot::{self, PlantGroup, PlantInstance};
+        use oh_world::native_objects::{NativeObjects, NativeSpatialComponents};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let model = oh_dbpf::Tgi {
+            type_id: oh_formats::speedtree::SPT,
+            group: 2,
+            instance: 5,
+        };
+        let columns = [[1., 0., 0., 0.]; 4];
+        let group = PlantGroup {
+            model,
+            object_id_low: 9,
+            instances: vec![PlantInstance {
+                columns,
+                instance_factor: 0.5,
+            }],
+        };
+        let mut readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let live = reader.components.entry(9).or_default();
+        live.tree = Some(Box::new(reader::route_candidates::Tree::from_group(&group)));
+        live.transfer = Some(Box::new(reader::inventory::Extras {
+            plants: vec![(columns, 0.5)],
+            ..Default::default()
+        }));
+        let object = NativeObjectState {
+            guid: 9,
+            spatial: NativeSpatialComponents {
+                tree: true,
+                ..Default::default()
+            },
+            ..empty_object()
+        };
+        let mut keys = super::super::Keys::new(
+            &[],
+            lot::KeyTable {
+                keys: Default::default(),
+                tail: &[],
+            },
+        );
+        let parts = super::encode(
+            reader,
+            &mut super::Writer::default(),
+            &object,
+            None,
+            &mut keys,
+            &[(super::TREE, 0)].into(),
+        )?;
+        let (_, tree) = parts.iter().find(|(kind, _)| *kind == super::TREE).unwrap();
+        assert_eq!(tree[..2], keys.index(Some(model))?.to_le_bytes());
+        assert_ne!(keys.index(Some(model))?, keys.index(None)?);
+
+        // Plants without a model would be lost with the save.
+        reader.components.get_mut(&9).unwrap().tree = None;
+        let lost = super::encode(
+            reader,
+            &mut super::Writer::default(),
+            &object,
+            None,
+            &mut keys,
+            &[(super::TREE, 0)].into(),
+        );
+        assert_eq!(lost.unwrap_err().to_string(), "unavailable tree model");
+        Ok(())
+    }
+
+    fn empty_object() -> NativeObjectState {
+        NativeObjectState {
+            guid: 1,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        }
+    }
+
     /// Saving carries a component over, whatever its controllers are. Only the
     /// key of the rig follows the table of the lot.
     #[test]
     fn a_saved_animation_is_written_back_as_it_was() -> anyhow::Result<()> {
         use oh_formats::lot::{self, animation::AnimationState};
-        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeSpatialComponents};
+        use oh_world::native_objects::NativeObjects;
         let _guard = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -899,24 +1009,7 @@ mod tests {
         )?;
         let readers = reader::READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
-        let object = NativeObjectState {
-            guid: 1,
-            group: 1,
-            group_origin: [0.; 3],
-            group_heading: 0.,
-            destination_frame: None,
-            spatial: NativeSpatialComponents::default(),
-            lighting_dimmer: None,
-            sacs: false,
-            audio: false,
-            catalog: None,
-            preset: None,
-            visual: None,
-            slot_resource: None,
-            managed_record: None,
-            transform: None,
-            location: None,
-        };
+        let object = empty_object();
         let rig = oh_dbpf::Tgi {
             type_id: oh_formats::types::RIG,
             group: 0,
