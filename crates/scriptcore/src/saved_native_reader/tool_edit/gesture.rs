@@ -42,6 +42,21 @@ pub(crate) struct Gesture {
     pub(crate) single_sector: bool,
 }
 
+/// What an edit depends on. Two gestures of one tool with the same steps make
+/// the same edit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Steps {
+    /// X and Z of both ends in quarters of a tile.
+    ends: [i32; 4],
+    level: i32,
+    mode: u32,
+    modifiers: u32,
+    turn: i32,
+    /// Width and automatic railing.
+    stairs: (u32, bool),
+    single_sector: bool,
+}
+
 fn rectangle([a, b]: [[f32; 2]; 2], size: [u32; 2], diamond: bool) -> Vec<[u32; 2]> {
     let [[x0, z0], [x1, z1]] = [a, b].map(|p| p.map(|v| v.floor().max(0.) as u32));
     let (x0, x1) = (x0.min(x1), x0.max(x1).min(size[0].saturating_sub(1)));
@@ -257,11 +272,18 @@ impl Gesture {
         }))
     }
 
-    /// Two gestures with the same steps make the same edit.
-    pub(super) fn steps(&self) -> Result<[i32; 5]> {
+    pub(super) fn steps(&self) -> Result<Steps> {
         let (_, [a, b], level) = self.open()?;
         let step = |v: f32| (v * 4.).floor() as i32;
-        Ok([step(a[0]), step(a[1]), step(b[0]), step(b[1]), level])
+        Ok(Steps {
+            ends: [a[0], a[1], b[0], b[1]].map(step),
+            level,
+            mode: self.mode,
+            modifiers: self.modifiers,
+            turn: self.turn,
+            stairs: self.stairs,
+            single_sector: self.single_sector,
+        })
     }
 
     fn structure(&self) -> Result<Option<Change>> {

@@ -296,6 +296,76 @@ fn edited(package: &oh_dbpf::Package, lot: u64) -> Vec<(Tgi, Option<Vec<u8>>)> {
     .collect()
 }
 
+/// The flight under a pointer that stays where it is turns and widens with
+/// the keys, and it goes when the pointer leaves the lot for the sky. So does
+/// a room when the tool gets another mode.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_key_changes_the_shown_flight_and_the_sky_hides_it() {
+    use crate::{user_tools::input, windows::pick::point_at};
+    use tool_edit::preview;
+    const STAIRS: u32 = 16;
+    const DOWN: u32 = 0x5ece_0000;
+    let move_to = |at: [f32; 3]| {
+        let [x, y] = point_at(kind::FLOOR, 0, at);
+        input::mouse(2, x, y, 0, 0);
+    };
+    let take = |tool: u32| {
+        let key = lists::tool_default(tool).unwrap();
+        user_tools::generic_with_product(tool, key.instance, key.group, key.type_id, 0);
+    };
+    on_places(|places| {
+        scripts::family(Some(RICH));
+        let world = || {
+            let package = crate::save_resource_scope::active_package();
+            package.unwrap().unwrap()
+        };
+        let shown = |place: Place| {
+            let base = world();
+            preview::package(place.lot, &base).map(|shown| edited(&shown, place.lot))
+        };
+        let place = places.find(|&place| {
+            editing(place.lot, true);
+            take(STAIRS);
+            move_to(stand_on(place, [3.5, 3.5], 0).unwrap());
+            let fits = shown(place).is_some();
+            if !fits {
+                editing(place.lot, false);
+            }
+            fits
+        });
+        let place = place.expect("a place for a flight");
+        let mut seen = vec![shown(place).unwrap()];
+        for (name, key) in [
+            ("turned", 0x0255_2003),
+            ("wider", 0x0255_2000),
+            ("with a railing", 0x0255_2002),
+        ] {
+            input::trigger(DOWN, key);
+            let now = shown(place).unwrap_or_else(|| panic!("nothing is shown {name}"));
+            assert!(!seen.contains(&now), "the flight is not {name}");
+            seen.push(now);
+        }
+        // The pointer is on no surface that a frame has named.
+        input::mouse(2, 639., 479., 0, 0);
+        assert!(shown(place).is_none(), "a flight in the sky");
+
+        take(0);
+        input::mode(2);
+        let [from, to] = [[1., 1.], [5., 5.]].map(|at| stand_on(place, at, 0).unwrap());
+        move_to(from);
+        let [x, y] = point_at(kind::FLOOR, 0, from);
+        input::mouse(0, x, y, 1000, 0);
+        move_to(to);
+        assert!(shown(place).is_some(), "a room");
+        input::mode(0);
+        assert!(shown(place).is_none(), "the drag is over");
+
+        editing(place.lot, false);
+        crate::windows::pick::leave_scene();
+    });
+}
+
 /// While the button is down the scene has the very wall, floor or foundation
 /// that the release builds, and nothing else knows of it.
 #[test]

@@ -2,7 +2,8 @@
 //! viewport, never from the last pointer position of a different view.
 
 use super::{
-    brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Tool, EMPTY, MANAGER,
+    brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Settings, Tool, EMPTY,
+    MANAGER,
 };
 use crate::{saved_native_reader::wall_placement, scene_pick::kind};
 use anyhow::{bail, ensure, Context, Result};
@@ -112,20 +113,24 @@ impl Tool {
                 }
             }
         }
-        let start = capture.origin;
-        let path = if event == 1 {
-            capture.origin = None;
-            std::mem::take(&mut capture.path)
-        } else {
-            Vec::new()
-        };
-        Some(Action {
+        let mut action = self.action(brush);
+        if event == 1 {
+            self.capture.origin = None;
+            action.path = std::mem::take(&mut self.capture.path);
+        }
+        Some(action)
+    }
+
+    /// What the tool does where the pointer is.
+    fn action(&self, brush: Brush) -> Action {
+        let capture = &self.capture;
+        Action {
             choice: self.choice.clone(),
             mode: self.mode,
             modifiers: capture.modifiers,
-            hit,
-            start,
-            path,
+            hit: capture.last,
+            start: capture.origin,
+            path: Vec::new(),
             brush,
             turn: self.turn,
             dimensions: self.dimensions,
@@ -136,8 +141,29 @@ impl Tool {
             elapsed_ms: capture
                 .began
                 .map_or(0., |t| t.elapsed().as_secs_f32() * 1000.),
-        })
+        }
     }
+}
+
+/// Shows the gesture again after a key, a button of the panel or another mode
+/// has changed it under a pointer that stays where it is.
+pub(super) fn refresh() {
+    let action = {
+        let Ok(holder) = MANAGER.lock() else {
+            return;
+        };
+        let Some(manager) = holder.as_ref() else {
+            return;
+        };
+        let Some(tool) = manager.active.as_ref() else {
+            return;
+        };
+        let mut action = tool.action(Brush::default());
+        action.set(&manager.settings);
+        action
+    };
+    // A move of the pointer names no reason either.
+    let _ = action.show();
 }
 
 /// The surface that a press begins on.
@@ -201,11 +227,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
             .unwrap_or_default();
         let mut action = tool.pointer(event, hit, mask, drop, brush);
         if let Some(a) = &mut action {
-            a.single_sector = manager.settings.single_sector;
-            a.stairs = (
-                manager.settings.stairs_width.unwrap_or(1),
-                manager.settings.auto_railing,
-            );
+            a.set(&manager.settings);
         }
         action
     };
@@ -377,6 +399,11 @@ pub(super) fn raise(choice: &Arc<Choice>, up: bool) -> Result<()> {
 }
 
 impl Action {
+    fn set(&mut self, settings: &Settings) {
+        self.single_sector = settings.single_sector;
+        self.stairs = (settings.stairs_width.unwrap_or(1), settings.auto_railing);
+    }
+
     /// Whether the scene shows what the tool would do here. A flight of stairs
     /// follows the pointer before the press too.
     fn previews(&self, tool: u32) -> bool {
@@ -387,12 +414,29 @@ impl Action {
         }
     }
 
+    /// Shows the edit of the gesture, or the lot as it is when a release here
+    /// would make none.
+    fn show(&self) -> Result<()> {
+        let gesture = if self.previews(self.choice.id) {
+            self.gesture().map(Some)
+        } else {
+            Ok(None)
+        };
+        match gesture {
+            Ok(Some(gesture)) => tool_edit::preview::show(&gesture),
+            none => {
+                tool_edit::preview::clear();
+                none.map(|_| ())
+            }
+        }
+    }
+
     /// The error names why a press or release did nothing.
     fn run(&self, event: u32, drop: bool) -> Result<()> {
         match (event, self.choice.id) {
             (0, 11) => self.design()?,
-            (2, id) if self.previews(id) => tool_edit::preview::show(&self.gesture()?)?,
             (2, 4 | 19 | 20 | 28) => self.preview(),
+            (2, _) => self.show()?,
             (1, 4 | 19 | 20 | 28) => self.hand(drop)?,
             (1, 29) => {
                 let hit = self

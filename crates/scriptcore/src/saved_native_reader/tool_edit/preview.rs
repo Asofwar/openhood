@@ -4,15 +4,14 @@
 //! asked for the price and hear nothing of an edit that has yet to be made. See
 //! docs/scriptcore/UserToolCommands.md.
 
-use super::Gesture;
+use super::{gesture::Steps, Gesture};
 use crate::saved_native_reader::scene_media;
 use anyhow::Result;
 use oh_dbpf::Package;
 use std::sync::{Arc, Mutex};
 
 struct Preview {
-    steps: [i32; 5],
-    modifiers: u32,
+    steps: Steps,
     lot: u64,
     /// The lot that the edit starts from.
     base: Arc<Package>,
@@ -49,10 +48,7 @@ pub(crate) fn show(gesture: &Gesture) -> Result<()> {
     };
     let same = SHOWN.lock().is_ok_and(|shown| {
         shown.as_ref().is_some_and(|shown| {
-            shown.lot == lot
-                && shown.steps == steps
-                && shown.modifiers == gesture.modifiers
-                && Arc::ptr_eq(&shown.base, &base)
+            shown.lot == lot && shown.steps == steps && Arc::ptr_eq(&shown.base, &base)
         })
     });
     if same {
@@ -76,7 +72,6 @@ pub(crate) fn show(gesture: &Gesture) -> Result<()> {
     };
     let before = shown.replace(Preview {
         steps,
-        modifiers: gesture.modifiers,
         lot,
         base,
         edited,

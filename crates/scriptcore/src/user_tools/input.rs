@@ -408,6 +408,7 @@ fn create(choice: &Arc<Choice>, key: Tgi) -> Result<bool> {
 
 pub(crate) fn mode(mode: u32) {
     with_current(|tool| tool.set_mode(mode));
+    pointer::refresh();
 }
 
 pub(crate) fn generic(id: u32, first: f32, _second: f32, a: i32, b: i32) {
@@ -446,6 +447,7 @@ pub(crate) fn generic(id: u32, first: f32, _second: f32, a: i32, b: i32) {
         }
         (id == 115_495_535).then(|| tool.choice.clone())
     };
+    pointer::refresh();
     if let Some(choice) = delete {
         pointer::delete_held(&choice);
     }
@@ -507,6 +509,11 @@ pub(crate) fn trigger(action: u32, code: u32) {
     if !running() {
         return;
     }
+    command(action, code);
+    pointer::refresh();
+}
+
+fn command(action: u32, code: u32) {
     if action == DOWN {
         if let Some(id) = trigger_selection(code) {
             activate_default(id);
