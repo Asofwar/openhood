@@ -612,6 +612,43 @@ mod tests {
         Ok(())
     }
 
+    /// The rows of a burning object: flames in layer four, smoke, and the
+    /// additive group that only answers the cursor.
+    #[test]
+    fn a_fire_draws_its_flames_and_smoke_and_keeps_the_pickable_glow_out_of_sight() -> Result<()> {
+        extern "C" fn fire(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [11, 22, 33, 44];
+            let mut packet = ParticlePacketV2 {
+                base: sprite(&pixels),
+                velocity: [0.; 3],
+                velocity_stretch: 0.,
+                align_mode: 0,
+                emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+            };
+            for (mode, flags, layer, sort_offset) in [
+                (0xc4, 1, 4, 100.),
+                (0xc4, 1, 4, 200.),
+                (0xc0, 1, 0, 10.),
+                (0xc4, 0x81, 0, 300.),
+                (0xc4, 1, 0, f32::NAN),
+            ] {
+                packet.base.mode = mode;
+                packet.base.flags = flags;
+                packet.base.layer = layer;
+                packet.base.sort_offset = sort_offset;
+                visit(context, &packet);
+            }
+            5
+        }
+        let frame = Frame::read(Reader::V2(fire), 1, false, projection(), &|p, _| Some(p))?
+            .context("expected a fire")?;
+        let additive: Vec<_> = frame.sprites.iter().map(|s| s.additive).collect();
+        assert_eq!(additive, [true, true, false]);
+        assert_eq!((frame.masks.len(), frame.unsupported), (1, 1));
+        Ok(())
+    }
+
     #[test]
     fn v2_selects_the_camera_draw_by_orientation_and_material_across_images() -> Result<()> {
         extern "C" fn mixed(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {

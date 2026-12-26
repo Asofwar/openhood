@@ -975,16 +975,21 @@ fn visit_particle_frame(
 
 type DrawOrder = (u8, std::cmp::Reverse<u32>);
 
-/// Layers one and two each have their own queue before ordinary alpha.
-/// Within a queue the high nibble is the layer and distant draws go first.
-fn draw_order(layer: i16, center: [f32; 3], eye: [f32; 3]) -> DrawOrder {
+/// Layers one and two each have their own queue before ordinary alpha, layer
+/// four has the last one. Within a queue the high nibble is the layer and
+/// distant draws go first; an authored offset moves a group farther away.
+fn draw_order(layer: i16, offset: f32, center: [f32; 3], eye: [f32; 3]) -> DrawOrder {
     let pass = match layer {
         1 => 0,
         2 => 1,
+        4 => 3,
         _ => 2,
     };
     let [x, y, z] = std::array::from_fn(|i| center[i] - eye[i]);
-    let distance = (f64::from(x * x + z * z + y * y) * 100.) as u64;
+    // The game squares "distance plus offset" but starts from the square, so
+    // the product with the offset holds the squared distance twice.
+    let (square, offset) = (f64::from(x * x + z * z + y * y), f64::from(offset));
+    let distance = ((square + offset * (2. * square + offset)) * 100.) as i64;
     let key = ((layer as u32) << 28).wrapping_add(distance as u32);
     (pass, std::cmp::Reverse(key))
 }
@@ -1158,6 +1163,7 @@ fn snapshot_frame() -> Option<PublishedFrame> {
                     Arc::clone(source),
                     draw_order(
                         draw.layer,
+                        draw.sort_offset,
                         particle.sort_center,
                         reader.particle_scene.view?.eye,
                     ),
@@ -1213,8 +1219,21 @@ mod tests {
             (2, [0., 0., 7.], 7),
             (2, [0., 0., 7.], 8),
         ];
-        sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, *center, [0.; 3]));
+        sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, 0., *center, [0.; 3]));
         assert_eq!(sprites.map(|s| s.2), [5, 7, 8, 6, 3, 4, 1, 2]);
+    }
+
+    /// The parts of a fire at one place: smoke has offset 10, the two flame
+    /// groups of layer four 100 and 200. Flames come last, the inner after the outer.
+    #[test]
+    fn an_authored_offset_moves_a_group_back_and_layer_four_is_drawn_last() {
+        let at = |layer, offset| draw_order(layer, offset, [0., 0., 2.], [0.; 3]);
+        // 4 + 10 * (2 * 4 + 10) = 184, one hundred per unit.
+        assert_eq!(at(0, 10.), (2, std::cmp::Reverse(18_400)));
+        assert_eq!(at(0, -1.), (2, std::cmp::Reverse((-300_i32) as u32)));
+        let mut fire = [(4, 100.), (0, 0.), (4, 200.), (3, 0.), (0, 10.)];
+        fire.sort_by_key(|&(layer, offset)| at(layer, offset));
+        assert_eq!(fire, [(3, 0.), (0, 10.), (0, 0.), (4, 200.), (4, 100.)]);
     }
 
     #[test]

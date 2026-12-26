@@ -208,11 +208,11 @@ namespace OpenHood.Compat
         // begin later: pending names what the game waits for, null means none.
         // Where others of the type can begin meanwhile, own picks those of the event.
         internal static void Situations(LiveEvent run, string type, Action start, Func<string> pending,
-            Predicate<object> own = null)
+            Predicate<object> own = null, bool running = false)
         {
             var game = run.Game;
             var kind = game.Type(type);
-            var known = new HashSet<object>(LiveGame.Items(game.Get(AllSituations)));
+            var known = new HashSet<object>(running ? new List<object>() : LiveGame.Items(game.Get(AllSituations)));
             var seen = new List<object>();
             start();
             Func<List<object>> active = () =>
@@ -233,6 +233,16 @@ namespace OpenHood.Compat
                     return string.Join(", ", found.ConvertAll(item => Stage(game, item)).ToArray());
                 return seen.Count == 0 ? pending() : run.End("the last " + kind.Name + " is over");
             });
+        }
+
+        // Situations of the class in the argument that began earlier, for
+        // example before the session was saved.
+        internal static void Running(LiveEvent run)
+        {
+            var names = LiveGame.Items(run.Game.Get(AllSituations)).ConvertAll(item => item.GetType().Name);
+            Require(run, names.Count != 0, "no situation goes on");
+            string name = Choose(run, new HashSet<string>(names), null);
+            Situations(run, "Autonomy.Situation", () => { }, null, item => item.GetType().Name == name, true);
         }
 
         private static List<object> SelectMany(this List<List<object>> lists)

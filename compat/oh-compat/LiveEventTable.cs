@@ -26,6 +26,7 @@ namespace OpenHood.Compat
         private const string BuffNames = "ActorSystems.BuffNames";
         private const string Ufo = "Objects.Vehicles.CarUFO";
         private const string Invasion = Ufo + "+InvadeCommunityLot";
+        private const string Alarms = "Utilities.AlarmManager";
         private const string DateAndTime = "Utilities.DateAndTime";
         private const string Clock = "Utilities.SimClock";
         private const string Mermaids = "ActorSystems.NPCMermaidManager";
@@ -104,6 +105,8 @@ namespace OpenHood.Compat
             "Vector3", "Boolean");
         private static readonly LiveMember Repairable = LiveMember.Value(GameObject, "Repairable");
         private static readonly LiveMember Broken = LiveMember.Value("ObjectComponents.RepairableComponent", "Broken");
+        private static readonly LiveMember ByHandyman = LiveMember.Method("ObjectComponents.RepairableComponent",
+            "CanBeRepairedByHandyman");
         private static readonly LiveMember ForceBreak = LiveMember.Value(
             "ObjectComponents.RepairableComponent+DEBUG_ForceBreak", "Singleton");
         private static readonly LiveMember AddBuff = LiveMember.Method(Buffs, "AddElement",
@@ -156,6 +159,8 @@ namespace OpenHood.Compat
             { "tailgating", PartyOf("Tailgating", "Boolean") },
             { "victory", PartyOf("Victory", "Boolean") }
         };
+        private static readonly LiveMember NewHouseParty = LiveMember.Constructor("Situations.HouseParty",
+            "Core.Lot", Sim, "List<" + Description + ">", "OutfitCategories", DateAndTime);
         private static readonly LiveMember Protest = LiveMember.Value(
             "Situations.ImprovedProtestSituation+DEBUG_TriggerImprovedProtest", "Singleton");
         private static readonly LiveMember ParentsLeave = LiveMember.Value(
@@ -218,6 +223,12 @@ namespace OpenHood.Compat
         private static readonly LiveMember AgeUp = LiveMember.Value("Core.Cheats+TriggerAgeTransition", "Singleton");
         private static readonly LiveMember Age = LiveMember.Value(Description, "Age");
         private static readonly LiveMember Occupation = LiveMember.Value(Sim, "OccupationOrSchool");
+        private static readonly LiveMember Workplace = LiveMember.Method(Career, "FindClosestCareerLocation",
+            Description, "Careers.OccupationNames");
+        private static readonly LiveMember NewJob = LiveMember.Constructor("Careers.AcquireOccupationParameters",
+            "Careers.CareerLocation", "Boolean", "Boolean");
+        private static readonly LiveMember TakeJob = LiveMember.Method(Sim, "AcquireOccupation",
+            "Careers.AcquireOccupationParameters");
         private static readonly LiveMember EventsOf = LiveMember.Value(Career, "CareerEventManager");
         private static readonly LiveMember CareerEvent = LiveMember.Method(CareerEvents, "GetRandomCareerEvent");
         private static readonly LiveMember CareerOffer = LiveMember.Method(CareerEvents, "GetRandomOpportunityEvent");
@@ -232,6 +243,21 @@ namespace OpenHood.Compat
         private static readonly LiveMember ActiveOpportunities = LiveMember.Value("Opportunities.OpportunityManager",
             "List");
         private static readonly LiveMember OpportunityName = LiveMember.Value("Opportunities.Opportunity", "Guid");
+
+        // A later stage of an event that lasts for days.
+        private static readonly LiveMember TownAlarms = LiveMember.Value(Alarms, "Global");
+        private static readonly LiveMember AlarmsOfLot = LiveMember.Value("Core.Lot", "AlarmManager");
+        private static readonly LiveMember Timers = LiveMember.Value(Alarms, "mTimers");
+        private static readonly LiveMember CallBack = LiveMember.Value(Alarms + "+Timer", "CallBack");
+        private static readonly LiveMember RingsAt = LiveMember.Value(Alarms + "+Timer", "AlarmDateAndTime");
+        private static readonly LiveMember Ticks = LiveMember.Value(DateAndTime, "Ticks");
+        private static readonly LiveMember TimeLeft = LiveMember.Method(Alarms, "GetTimeLeft",
+            "Utilities.AlarmHandle", "Utilities.TimeUnit");
+        private static readonly LiveMember SetAlarm = LiveMember.Method(Alarms, "SetNewAlarmTime",
+            "Utilities.AlarmHandle", "Single", "Utilities.TimeUnit");
+        private static readonly LiveMember BuffOf = LiveMember.Method(Buffs, "GetElement", BuffNames);
+        private static readonly LiveMember BuffTime = LiveMember.Value("ActorSystems.BuffInstance", "mTimeoutCount");
+        private static readonly LiveMember BuffWaits = LiveMember.Value("ActorSystems.BuffInstance", "mTimeoutPaused");
 
         // 10. Objects.
         private static readonly LiveMember DebugInteractions = LiveMember.Method(GameObject, "AddDebugInteractions",
@@ -316,6 +342,8 @@ namespace OpenHood.Compat
                 LiveEventSteps.Interactions(run, "Core.VisitLot", () =>
                     LiveEventSteps.Interact(run, Visitor, Mailbox(run), LiveEventSteps.Selected(run)))),
             new LiveEventEntry("party", 6, "a host with enough guests, no other party of neighbours", Party),
+            new LiveEventEntry("house-party", 6, "a home lot and enough grown Sims of other homes in the world", HouseParty),
+            new LiveEventEntry("watch", 6, "a situation of this class that goes on already", LiveEventSteps.Running),
             new LiveEventEntry("protest", 6, "EP9", run => WithSelected(run, "EP9", Protest,
                 "Situations.ImprovedProtestSituation")),
             new LiveEventEntry("bar-brawl", 6, "EP3 and two grown Sims on one lot", BarBrawl),
@@ -336,10 +364,13 @@ namespace OpenHood.Compat
             new LiveEventEntry("kraken", 8, "EP10 and a boat over deep water", Kraken),
             new LiveEventEntry("mermaid", 8, "EP10 and a diving lot", Mermaid),
             new LiveEventEntry("shark", 8, "EP10 and a shark in the world: a diving lot with a diver", Shark),
+            new LiveEventEntry("alarm", 9, "an alarm of the game whose method has this name", RingAlarm),
+            new LiveEventEntry("buff-end", 9, "a moodlet of the selected Sim that ends by itself", EndBuff),
             new LiveEventEntry("illness", 9, "EP8 and a Sim that is no toddler, immune, vaccinated or sick lately", Illness),
             new LiveEventEntry("pregnancy", 9, "a man and a woman of the town, not in a university town", Pregnancy),
             new LiveEventEntry("birth", 9, "a pregnant Sim in the household", Birth),
             new LiveEventEntry("birthday", 9, "a Sim that ages, in the home town", Birthday),
+            new LiveEventEntry("job", 9, "a workplace in town and a Sim old enough for the work", Job),
             new LiveEventEntry("career-event", 9, "a career or school with an event for today", run =>
                 AtWork(run, CareerEvent, "career event")),
             new LiveEventEntry("career-opportunity", 9, "a career or school with an offer", run =>
@@ -566,7 +597,8 @@ namespace OpenHood.Compat
             foreach (object item in game.Objects(GameObject, LiveEventSteps.Id(run, LiveEventSteps.Home(run))))
             {
                 object repair = Named(item.GetType().Name, run.Argument) ? game.Get(Repairable, item) : null;
-                if (repair == null || game.Is(Broken, repair))
+                if (repair == null || game.Is(Broken, repair)
+                    || run.Argument == null && !(bool)game.Call(ByHandyman, repair))
                     continue;
                 LiveEventSteps.Interact(run, ForceBreak, item, actor);
                 string name = item.GetType().Name;
@@ -701,6 +733,28 @@ namespace OpenHood.Compat
                     : (bool)game.Call(NpcParty, null, at, "Everyday", "NpcParty");
                 LiveEventSteps.Require(run, started, "the game found no host with enough guests for " + kind);
             }, null);
+        }
+
+        // What the phone does after the player chose the guests: the party of
+        // the selected Sim begins in an hour, when the guests are called.
+        private static void HouseParty(LiveEvent run)
+        {
+            var game = run.Game;
+            object host = LiveEventSteps.Selected(run), lot = LiveEventSteps.Home(run);
+            int wanted = 6;
+            LiveEventSteps.Require(run, run.Argument == null || int.TryParse(run.Argument, NumberStyles.None,
+                CultureInfo.InvariantCulture, out wanted) && wanted > 0, "'" + run.Argument + "' is no number of guests");
+            var guests = LiveGame.Items(game.Get(LiveEventSteps.Actors)).FindAll(sim =>
+            {
+                object who = game.Description(sim), home = game.Get(LiveEventSteps.LotHome, sim);
+                return home != null && !ReferenceEquals(home, lot) && game.Is(IsHuman, who) && game.Is(YoungAdult, who);
+            });
+            LiveEventSteps.Require(run, guests.Count >= wanted, "only " + guests.Count + " such Sims are in the world");
+            var invited = (IList)Activator.CreateInstance(game.Type("List<" + Description + ">"));
+            foreach (object sim in guests.GetRange(0, wanted))
+                invited.Add(game.Description(sim));
+            LiveEventSteps.Situations(run, "Situations.HouseParty", () => game.Call(NewHouseParty, null, lot, host,
+                invited, "Everyday", game.Call(After, null, game.Call(Now, null), "Hours", 1f)), null);
         }
 
         private static void BarBrawl(LiveEvent run)
@@ -859,6 +913,63 @@ namespace OpenHood.Compat
             Dying(run, sim, run.Game.Description(sim));
         }
 
+        // The game's alarms have no names, so the method an alarm calls names
+        // it. The first one due rings within a minute.
+        private static void RingAlarm(LiveEvent run)
+        {
+            var game = run.Game;
+            var managers = LiveGame.Items(game.Get(AllLots)).ConvertAll(lot => game.Get(AlarmsOfLot, lot));
+            managers.Insert(0, game.Get(TownAlarms));
+            string wanted = LiveEventSteps.Plain(run.Argument ?? ""), name = null;
+            var names = new SortedDictionary<string, bool>();
+            var asked = new HashSet<object>();
+            object manager = null, handle = null;
+            long first = long.MaxValue;
+            foreach (object item in managers)
+            {
+                // A lot without alarms of its own gives those of the town.
+                if (item == null || !asked.Add(item))
+                    continue;
+                foreach (DictionaryEntry entry in (IDictionary)game.Get(Timers, item))
+                {
+                    // The game moves only the first time of an alarm.
+                    var times = LiveGame.Items(entry.Value);
+                    var call = times.Count == 0 ? null : game.Get(CallBack, times[0]) as Delegate;
+                    if (call == null)
+                        continue;
+                    names[call.Method.Name] = true;
+                    long due = (long)game.Get(Ticks, game.Get(RingsAt, times[0]));
+                    if (due >= first || wanted != LiveEventSteps.Plain(call.Method.Name)
+                        && wanted != LiveEventSteps.Plain(call.Method.DeclaringType.Name + call.Method.Name))
+                        continue;
+                    first = due;
+                    manager = item;
+                    handle = entry.Key;
+                    name = call.Method.DeclaringType.Name + "." + call.Method.Name;
+                }
+            }
+            LiveEventSteps.Require(run, manager != null, "no alarm calls " + (run.Argument ?? "nothing")
+                + "; the alarms call " + string.Join(", ", new List<string>(names.Keys).ToArray()));
+            float left = (float)game.Call(TimeLeft, manager, handle, "Minutes");
+            game.Call(SetAlarm, manager, handle, 0f, "Minutes");
+            run.Follow(null, () => run.End(name + " is called now, not in "
+                + left.ToString("0", CultureInfo.InvariantCulture) + " minutes"));
+        }
+
+        // The game takes the moodlet away with its next look at the times.
+        private static void EndBuff(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), buff = LiveEventSteps.Choose(run, BuffNames, null);
+            object item = game.Call(BuffOf, game.Get(LiveEventSteps.Buffs, sim), buff);
+            LiveEventSteps.Require(run, item != null, game.Name(sim) + " has no " + buff);
+            LiveEventSteps.Require(run, (float)game.Get(BuffTime, item) != -1f && !game.Is(BuffWaits, item),
+                buff + " has no end of its own now");
+            game.Set(BuffTime, item, 0f);
+            run.Follow(() => new[] { sim }, () => LiveEventSteps.IsDestroyed(run, sim) ? run.End("the Sim is gone")
+                : LiveEventSteps.Has(run, sim, buff) ? "has " + buff : run.End(buff + " is over"));
+        }
+
         private static void Illness(LiveEvent run)
         {
             LiveEventSteps.Pack(run, "EP8");
@@ -938,17 +1049,46 @@ namespace OpenHood.Compat
                 : run.End("was " + age + ", is " + game.Get(Age, who)));
         }
 
+        private static void Job(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run);
+            object work = LiveEventSteps.Choose(run, "Careers.OccupationNames", "Business");
+            object place = game.Call(Workplace, null, game.Description(sim), work);
+            LiveEventSteps.Require(run, place != null, "the town has no workplace for " + work);
+            LiveEventSteps.Require(run, (bool)game.Call(TakeJob, sim, game.Call(NewJob, null, place, false, false)),
+                "the game gives no such work");
+            run.Follow(() => new[] { sim }, () => run.End("works in " + work));
+        }
+
         private static void AtWork(LiveEvent run, LiveMember choose, string what)
         {
             var game = run.Game;
-            object sim = LiveEventSteps.Selected(run), career = game.Get(Occupation, sim);
-            LiveEventSteps.Require(run, game.Type(Career).IsInstanceOfType(career),
-                game.Name(sim) + " has no career or school of that kind");
-            object chosen = game.Call(choose, game.Get(EventsOf, career));
-            LiveEventSteps.Require(run, chosen != null,
-                career.GetType().Name + " has no " + what + " that is available now");
-            game.Call(RunCareerEvent, chosen, career);
-            run.Follow(() => new[] { sim }, () => run.End(career.GetType().Name + " ran " + chosen.GetType().Name));
+            object first = LiveEventSteps.Selected(run);
+            var family = game.Family;
+            family.Remove(first);
+            family.Insert(0, first);
+            string answer = null;
+            // The selected Sim, or the next of the household with such work.
+            foreach (object sim in family)
+            {
+                object career = game.Get(Occupation, sim);
+                if (!game.Type(Career).IsInstanceOfType(career))
+                {
+                    answer = answer ?? game.Name(sim) + " has no career or school of that kind";
+                    continue;
+                }
+                object chosen = game.Call(choose, game.Get(EventsOf, career));
+                if (chosen == null)
+                {
+                    answer = career.GetType().Name + " has no " + what + " that is available now";
+                    continue;
+                }
+                game.Call(RunCareerEvent, chosen, career);
+                run.Follow(() => new[] { sim }, () => run.End(career.GetType().Name + " ran " + chosen.GetType().Name));
+                return;
+            }
+            throw run.Refuse(answer);
         }
 
         private static List<string> Opportunities(LiveGame game, object sim)

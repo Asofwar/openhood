@@ -464,6 +464,67 @@ pub(super) mod tests {
         data
     }
 
+    /// A newborn Sim keeps the slot table of a grown one, whose rows name bones
+    /// that the rig of its age does not have.
+    #[test]
+    fn a_slot_whose_bone_the_rig_lacks_takes_its_record_frame() -> Result<()> {
+        use crate::saved_native_reader::{object_display_position, slot_links::attach_with_offset};
+        use oh_formats::types;
+        use oh_world::native_objects::{NativeParent, NativeTransform};
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rig_key = Tgi {
+            type_id: types::RIG,
+            ..SLOTS
+        };
+        // Row 10 names bone 3, and this rig has bones 2 and 4.
+        let mut bones = rig();
+        let last = bones.len() - 12;
+        assert_eq!(bones[last], 3);
+        bones[last] = 4;
+        let mut package = PackageWriter::new();
+        package.add(SLOTS, &table_with_flags(0), false)?;
+        package.add(rig_key, &bones, false)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(
+            Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let world = NativeObjects::from_saved([
+            owner(),
+            NativeObjectState {
+                guid: 12,
+                ..owner()
+            },
+        ])?;
+        let mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.animation_rigs.insert(11, (rig_key, false));
+        }
+        let local = NativeTransform {
+            position: [0., 2., 0.],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: 11,
+                slot_hash: 10,
+                flags: [0, 0],
+            }),
+        };
+        assert_eq!(attach_with_offset(12, local, false), 0);
+        // The owner's pose, the matrix of row 10 and two metres up.
+        assert_eq!(object_display_position(12), [6., 8., 29.]);
+        // Nothing moves the child, so no joint is followed.
+        let readers = READERS.lock().unwrap();
+        assert!(readers.active.as_ref().unwrap().slot_joints.is_empty());
+        drop(readers);
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn attached_child_tracks_the_animated_seat_until_detach() -> Result<()> {
         use crate::saved_native_reader::component_queries::{

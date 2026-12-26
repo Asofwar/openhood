@@ -245,6 +245,7 @@ impl PlacementSubject {
                 covers_floor: catalog.routing().covers_floor(),
                 plant: tree,
                 stood: Placement::read(reader, owner).map(Placement::octant),
+                overlap_code: (catalog.placement_masks & OWN_CODES == 0).then_some(0x11),
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
                 off_platforms,
@@ -732,6 +733,9 @@ pub(super) fn car_build_restriction(
     }
     Ok(())
 }
+
+/// Subcategories in whose way some objects are reported with another code.
+const OWN_CODES: u64 = 1 << 1 | 1 << 4 | 1 << 25;
 
 fn catalog_placement(profile: &objd::Object) -> CatalogPlacement {
     CatalogPlacement {
