@@ -2,7 +2,7 @@
 //! walls. The game waits for the walls of a lot before a household is played
 //! there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -59,9 +59,10 @@ fn no_lot_of_an_installed_world_waits_for_its_walls() -> Result<()> {
             Rebuilt::Whole(reason) => bail!("{:016X} is not rebuilt: {reason}", key.instance),
         }
         let again = lot.structure_issues().iter().filter(is_wall);
-        let named: Vec<_> = again.cloned().collect();
+        // It reads the openings twice, and names those that fail twice.
+        let named: BTreeSet<_> = again.collect();
         ensure!(
-            lot.wall_geometry_readiness() == walls && named == issues,
+            lot.wall_geometry_readiness() == walls && named == issues.iter().collect(),
             "{:016X} is {:?} after a rebuild: {named:?}, not {issues:?}",
             key.instance,
             lot.wall_geometry_readiness(),
