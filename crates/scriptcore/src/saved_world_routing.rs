@@ -805,6 +805,14 @@ impl SavedWorldRouting {
         }
     }
 
+    /// Read the stairs of a lot again, whose content was replaced.
+    #[cfg(native_stubs)]
+    pub(crate) fn renew_stairs(&mut self, package: &Package, lot: u64) {
+        self.stairs.retain(|key, _| key.0 != lot);
+        self.stairs
+            .extend(stairs::read_lots(package, |id| id == lot));
+    }
+
     /// Name a refusal that leaves the session running, once for each owner.
     pub(crate) fn refuse_once(&mut self, call: &'static str, owner: u64, reason: &str) {
         if self.refused.insert((call, owner)) {

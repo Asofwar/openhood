@@ -132,8 +132,7 @@ pub(super) fn ground_routing(bytes: &mut Vec<u8>) {
 /// frame, main entrance, costs and alternate endpoints of boundary portals.
 pub(crate) fn clear_geometry(bytes: &[u8]) -> Option<Vec<u8>> {
     let lot = oh_formats::lot_routing::parse(bytes).ok()?;
-    let read = |offset: usize| some_word(bytes, offset);
-    let placement_end = 16usize.checked_add(read(12)?)?;
+    let placement_end = 16usize.checked_add(some_word(bytes, 12)?)?;
     let mut output = bytes.get(..placement_end)?.to_vec();
     // The placement has the lower-level field immediately before the
     // terrain footprint base. Both now refer to ground.
@@ -143,26 +142,19 @@ pub(crate) fn clear_geometry(bytes: &[u8]) -> Option<Vec<u8>> {
     if (0..32).any(|level| lot.placement().terrain_footprints_ready(level)) {
         output.last_chunk_mut::<4>()?.fill(0);
     }
-    let mut offset = placement_end.checked_add(8)?;
-    output.extend(10u32.to_le_bytes());
-    output.extend(0u32.to_le_bytes());
-    let mut kept = 0u32;
-    for portal in lot.portal_costs().ok()? {
-        let variants = read(offset.checked_add(98)?)?.checked_mul(56)?;
-        let end = offset.checked_add(102)?.checked_add(variants)?;
-        if portal.owner as u16 == 0x1205 {
-            output.extend_from_slice(bytes.get(offset..end)?);
-            kept = kept.checked_add(1)?;
-        }
-        offset = end;
-    }
+    // An installed world keeps the records of its own version.
+    let (version, records) = lot.portal_records().ok()?;
+    let kept: Vec<_> = records
+        .into_iter()
+        .filter(|record| record.get(4..6) == Some(&0x1205u16.to_le_bytes()[..]))
+        .collect();
+    output.extend(version.to_le_bytes());
+    output.extend(u32::try_from(kept.len()).ok()?.to_le_bytes());
+    output.extend(kept.concat());
     let length = u32::try_from(output.len() - placement_end).ok()?;
     output
         .get_mut(16..20)?
         .copy_from_slice(&length.to_le_bytes());
-    output
-        .get_mut(placement_end + 4..placement_end + 8)?
-        .copy_from_slice(&kept.to_le_bytes());
     ground_routing(&mut output);
     Some(output)
 }

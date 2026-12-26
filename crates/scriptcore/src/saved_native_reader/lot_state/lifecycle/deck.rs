@@ -224,32 +224,42 @@ mod tests {
             class: 0,
             subtype: 0,
         };
-        let mut data = deck.routing(0.);
-        let end = 16 + u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-        let mut portals = words([10, 2]);
-        data[40..44].copy_from_slice(&3i32.to_le_bytes());
-        data[end - 8..end - 4].copy_from_slice(&11u32.to_le_bytes());
-        data[end - 4..end].copy_from_slice(&3u32.to_le_bytes());
-        for (owner, count) in [(0x0001_0002u64, 0u32), (0x0003_1205, 1)] {
-            let mut portal = vec![0; 102 + 56 * count as usize];
-            portal[4..12].copy_from_slice(&owner.to_le_bytes());
-            portal[98..102].copy_from_slice(&count.to_le_bytes());
-            portals.extend(portal);
+        let plain = deck.routing(0.);
+        // An installed world has older records: version 5 without variants, and
+        // up to version 9 a shorter one.
+        for (version, size) in [(10, 102), (9, 98), (5, 90)] {
+            let mut data = plain.clone();
+            let end = 16 + u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+            let mut portals = words([version, 2]);
+            data[40..44].copy_from_slice(&3i32.to_le_bytes());
+            data[end - 8..end - 4].copy_from_slice(&11u32.to_le_bytes());
+            data[end - 4..end].copy_from_slice(&3u32.to_le_bytes());
+            for (owner, count) in [
+                (0x0001_0002u64, 0u32),
+                (0x0003_1205, u32::from(version > 5)),
+            ] {
+                let mut portal = vec![0; size + 56 * count as usize];
+                portal[4..12].copy_from_slice(&owner.to_le_bytes());
+                if version > 5 {
+                    portal[size - 4..size].copy_from_slice(&count.to_le_bytes());
+                }
+                portals.extend(portal);
+            }
+            data[16..20].copy_from_slice(&(portals.len() as u32).to_le_bytes());
+            data.splice(end..end + 8, portals);
+            let cleaned = super::super::super::deck::clear_geometry(&data).unwrap();
+            let routing = oh_formats::lot_routing::parse(&cleaned)?;
+            assert_eq!(routing.placement().id(), 9);
+            assert_eq!(routing.placement().main_entrance(), 3);
+            assert_eq!(routing.placement().ground_material(), 11);
+            assert!(!routing.placement().terrain_footprints_ready(0));
+            assert_eq!(routing.placement().local_to_world([0.; 3]), deck.origin);
+            let costs = routing.portal_costs()?;
+            assert_eq!(costs.len(), 1);
+            assert_eq!(costs[0].owner, 0x0003_1205);
+            assert_eq!(routing.levels(&routing.geometry()?)?.len(), 1);
+            assert!(super::super::super::deck::clear_geometry(&data[..end]).is_none());
         }
-        data[16..20].copy_from_slice(&(portals.len() as u32).to_le_bytes());
-        data.splice(end..end + 8, portals);
-        let cleaned = super::super::super::deck::clear_geometry(&data).unwrap();
-        let routing = oh_formats::lot_routing::parse(&cleaned)?;
-        assert_eq!(routing.placement().id(), 9);
-        assert_eq!(routing.placement().main_entrance(), 3);
-        assert_eq!(routing.placement().ground_material(), 11);
-        assert!(!routing.placement().terrain_footprints_ready(0));
-        assert_eq!(routing.placement().local_to_world([0.; 3]), deck.origin);
-        let costs = routing.portal_costs()?;
-        assert_eq!(costs.len(), 1);
-        assert_eq!(costs[0].owner, 0x0003_1205);
-        assert_eq!(routing.levels(&routing.geometry()?)?.len(), 1);
-        assert!(super::super::super::deck::clear_geometry(&data[..end]).is_none());
         Ok(())
     }
 

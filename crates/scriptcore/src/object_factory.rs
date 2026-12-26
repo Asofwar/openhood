@@ -505,6 +505,8 @@ fn create_from_objk(
         (None, None) if has_script => return Ok(None),
         _ => {}
     }
+    // An import restores component properties from its own stream. Lighting has
+    // none there: it starts as the catalog makes it.
     let (mut model, receivers, mut components) = catalog_parts(
         object_key,
         overrides.realtime,
@@ -512,11 +514,6 @@ fn create_from_objk(
         overrides.rig,
     )
     .map_err(at("components"))?;
-    if reserved.is_some() {
-        // An import restores component properties from its own stream,
-        // and the Lighting properties there are not read.
-        model.lighting = None;
-    }
     // Transform implies Slot, and so does the property itself.
     if let Some(table) = overrides.slots {
         model.slots = Some(table);

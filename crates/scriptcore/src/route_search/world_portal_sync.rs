@@ -43,7 +43,11 @@ impl super::world::SavedSearchWorld<'_> {
                     current.main_entrance = lot.main_entrance;
                     continue;
                 }
-                if self.replay_lot(*id, lot, edits, changes)? {
+                let replayed = self.replay_lot(*id, lot, edits, changes);
+                if replayed.is_err() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                    eprintln!("PORTAL_FAIL lot={id:016X} stage={}", self.last_stage());
+                }
+                if replayed? {
                     current.main_entrance = lot.main_entrance;
                 }
                 // Building changes the lot again and again, so there the areas

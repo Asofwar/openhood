@@ -173,14 +173,16 @@ impl Fit {
         fit.rise.is_finite().then_some(fit)
     }
 
+    /// Takes the pose of an object from the frame of the source lot, in which
+    /// the content has it, to the target. The matrices of plants are in the
+    /// frame of the world that the source lot stood in.
     pub fn transform(
         self,
         from: &Description<'_>,
         to: &Description<'_>,
         state: &mut crate::saved_native_reader::inventory::State,
     ) {
-        let yaw = to.heading - from.heading + f32::from(self.turn) * std::f32::consts::FRAC_PI_2;
-        let (s, c) = yaw.sin_cos();
+        let placed = to.heading + f32::from(self.turn) * std::f32::consts::FRAC_PI_2;
         let (ds, dc) = to.heading.sin_cos();
         let [u, v] = self.point([0.0, 0.0]);
         let origin = [
@@ -188,28 +190,47 @@ impl Fit {
             to.origin[1] + self.rise,
             to.origin[2] + dc * v - ds * u,
         ];
-        let rotate = |[x, y, z]: [f32; 3]| [c * x + s * z, y, c * z - s * x];
-        let project = |p: [f32; 3]| {
-            let diff = rotate(std::array::from_fn(|i| p[i] - from.origin[i]));
-            std::array::from_fn(|i| diff[i] + origin[i])
-        };
         if let Some(pose) = state.pose.as_mut().filter(|pose| pose.parent.is_none()) {
-            pose.position = project(pose.position);
-            let [x, y, z, w] = pose.rotation;
-            let (a, b) = (yaw * 0.5).sin_cos();
-            pose.rotation = [b * x + a * z, b * y + a * w, b * z - a * x, b * w - a * y];
+            let point = rotate(placed, pose.position);
+            pose.position = std::array::from_fn(|i| point[i] + origin[i]);
+            pose.rotation = turn(placed, pose.rotation);
         }
+        let yaw = placed - from.heading;
         for (matrix, _) in &mut state.extra.plants {
             for (i, column) in matrix.iter_mut().enumerate() {
                 let point = [column[0], column[1], column[2]];
                 let result = if i == 3 {
-                    project(point)
+                    let point = rotate(yaw, std::array::from_fn(|i| point[i] - from.origin[i]));
+                    std::array::from_fn(|i| point[i] + origin[i])
                 } else {
-                    rotate(point)
+                    rotate(yaw, point)
                 };
                 column[..3].copy_from_slice(&result);
             }
         }
+    }
+}
+
+fn rotate(yaw: f32, [x, y, z]: [f32; 3]) -> [f32; 3] {
+    let (s, c) = yaw.sin_cos();
+    [c * x + s * z, y, c * z - s * x]
+}
+
+fn turn(yaw: f32, [x, y, z, w]: [f32; 4]) -> [f32; 4] {
+    let (a, b) = (yaw * 0.5).sin_cos();
+    [b * x + a * z, b * y + a * w, b * z - a * x, b * w - a * y]
+}
+
+/// Takes the pose of an object on `lot` to the frame of the lot, in which the
+/// content keeps it.
+pub(super) fn to_lot(
+    lot: &Description<'_>,
+    state: &mut crate::saved_native_reader::inventory::State,
+) {
+    if let Some(pose) = state.pose.as_mut().filter(|pose| pose.parent.is_none()) {
+        let point = std::array::from_fn(|i| pose.position[i] - lot.origin[i]);
+        pose.position = rotate(-lot.heading, point);
+        pose.rotation = turn(-lot.heading, pose.rotation);
     }
 }
 

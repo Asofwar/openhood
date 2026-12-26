@@ -205,11 +205,31 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
     reader.map_tag_lots.remove(&lot);
     reader.terrain_surfaces = Default::default();
     reader.query_revision = reader.query_revision.wrapping_add(1);
+    // The old building left its stairs and the shapes that routes go around.
+    if let (Some(routing), Ok(Some(package))) = (
+        reader.routing.as_mut(),
+        crate::save_resource_scope::active_package(),
+    ) {
+        routing.renew_stairs(&package, lot);
+    }
+    super::routes::built_lots::mark(reader, lot);
     let world = reader.handle;
     let pending = ids
         .iter()
         .map(|&guid| {
             reader.unmanaged.remove(&guid);
+            // The manager of the lot gives a root its floor and room, as it
+            // does for any other object it takes.
+            let root = reader.world.handle_for_guid(guid).and_then(|handle| {
+                reader
+                    .world
+                    .get(handle)?
+                    .transform
+                    .filter(|t| t.parent.is_none())
+            });
+            if let Some(pose) = root {
+                super::motion::locate_added(reader, guid, lot, pose.position);
+            }
             (
                 guid,
                 super::scene_entry::enter(reader, guid, "DownloadContent_ImportLotContentsImpl"),
