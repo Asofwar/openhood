@@ -3,6 +3,7 @@
 use super::Reader;
 use crate::route_plan::Unsupported;
 use oh_world::native_objects::vehicle::{RouteGroup, RouteMember};
+use oh_world::native_objects::NativeTransform;
 
 mod clip_speed;
 mod locomotion;
@@ -34,6 +35,37 @@ pub(super) fn displacement(key: oh_dbpf::Tgi) -> Option<[f32; 3]> {
     let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
     let clip = oh_formats::clip::parse_root_motion(&bytes).ok()?;
     clip_speed::displacement(&clip).ok()
+}
+
+/// The channels of a clip that carry whoever plays it.
+#[derive(Clone, Debug)]
+pub(super) struct RootMotion(std::sync::Arc<oh_formats::clip::Clip<'static>>);
+
+impl PartialEq for RootMotion {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl RootMotion {
+    /// `None` for a clip that stays in place.
+    pub(super) fn read(bytes: &[u8]) -> Option<Self> {
+        let clip = oh_formats::clip::parse_root_motion(bytes).ok()?;
+        let clip = oh_formats::clip::Clip { name: "", ..clip };
+        // A clip that cannot be measured now cannot be measured later either.
+        clip_speed::evaluate(&clip, false).ok()?;
+        (!clip.channels.is_empty()).then(|| Self(clip.into()))
+    }
+
+    /// The way between two instants of the clip, seen from the first one.
+    pub(super) fn between(&self, from: f32, to: f32, mirror: bool) -> Option<NativeTransform> {
+        let step = clip_speed::interval(&self.0, mirror, from, to).ok()?;
+        Some(NativeTransform {
+            position: step.position,
+            rotation: step.rotation,
+            parent: None,
+        })
+    }
 }
 
 const ROUTE_BACKWARDS: u32 = 1 << 2;

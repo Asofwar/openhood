@@ -10,6 +10,7 @@ use oh_formats::clip::{Event, EventKind};
 use oh_formats::lot::animation::TrackMotion;
 use oh_world::native_objects::{slot_rotation, NativeTransform};
 
+use crate::saved_native_reader::route_animation::RootMotion;
 use crate::saved_sacs::{
     ActiveClip, BoneLink, ClipAction, ClipEvent, EffectPlace, Listener, RoleAction,
 };
@@ -22,6 +23,7 @@ use super::{
 pub(crate) mod procedural;
 pub(crate) mod random;
 mod restore;
+mod root;
 pub(in crate::saved_native_reader) mod save;
 
 pub(in crate::saved_native_reader) use restore::{find_clip, resume};
@@ -129,8 +131,9 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
                     continue;
                 }
                 let offset = std::mem::take(&mut tracks.playback.movement);
-                if offset != [0.; 3] {
-                    offsets.push((owner, offset));
+                let carried = tracks.playback.take_way();
+                if offset != [0.; 3] || carried.is_some() {
+                    offsets.push((owner, offset, carried));
                 }
                 let count = tracks.take_finished();
                 let fired = tracks.take_clip_events(owner);
@@ -141,9 +144,12 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
         }
         // Apply after iterating the components so manager changes and
         // attached children see one complete movement for this owner.
-        for (owner, offset) in offsets {
-            if procedural::move_owner(reader, owner, offset).is_none() {
+        for (owner, offset, carried) in offsets {
+            if offset != [0.; 3] && procedural::move_owner(reader, owner, offset).is_none() {
                 super::super::record_unimplemented_in(reader, procedural::ENTRY);
+            }
+            if let Some(step) = carried {
+                root::carry(reader, owner, step);
             }
         }
         #[cfg(native_stubs)]
@@ -489,6 +495,7 @@ struct Actor {
     /// The last event a save had sent, or -1.
     sent: i32,
     procedural: Option<procedural::Motion>,
+    root: Option<RootMotion>,
     events: Option<PendingEvents>,
 }
 
@@ -522,6 +529,7 @@ impl Actor {
             interruptible: true,
             sent: -1,
             procedural: None,
+            root: bytes.as_deref().and_then(RootMotion::read),
             events,
         })
     }
@@ -649,6 +657,9 @@ pub(super) struct Playback {
     finished: usize,
     fired: Vec<ClipAction>,
     movement: [f32; 3],
+    /// The way the clips carried their owner since it was last placed, seen
+    /// from where it stands.
+    carried: Option<NativeTransform>,
 }
 
 impl Playback {
@@ -958,6 +969,7 @@ impl AnimationTracks {
             self.playback.remove(priority);
         }
         self.playback.movement = [0.; 3];
+        self.playback.carried = None;
     }
 
     // A frozen controller must not expire or promote a queued successor.
@@ -979,12 +991,15 @@ impl AnimationTracks {
             controller.advance()
         }
         self.bind_pose = false;
+        let mut steps = Vec::new();
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
                 continue;
             }
             if let Some(sequence) = track.random.as_mut() {
-                sequence.advance(seconds);
+                sequence.advance(seconds, |weight, step| {
+                    steps.push((priority, weight, step));
+                });
                 sequence.publish(&mut self.samples, priority);
                 if !sequence.drained() {
                     continue;
@@ -1030,6 +1045,10 @@ impl AnimationTracks {
                         *component += d;
                     }
                 }
+                let mirrored = track.sacs.as_ref().is_some_and(|ticket| ticket.mirrored);
+                if let Some(step) = actor.travel(delta, end, mirrored) {
+                    steps.push((priority, 1., step));
+                }
                 actor.seconds += delta;
                 actor.fire(&mut self.playback.fired);
                 if let Some(ticket) = track
@@ -1055,6 +1074,7 @@ impl AnimationTracks {
                 }
             }
         }
+        self.carry(&steps);
     }
 }
 
