@@ -265,8 +265,9 @@ pub(super) mod bridge {
     /// Saved keys name group 0 while the installed proxies sit in group 1,
     /// so a key without an exact match takes the proxy of its instance when
     /// all mounted copies share one key.
-    /// An object can name its model without a proxy. The engine then takes the
-    /// bounds of the proxy with the key of the model, if there is one.
+    /// An object can name its model without a proxy. The engine looks up the
+    /// proxy with the group and instance of any key it is given. Without one it
+    /// leaves the box alone, which is still the initial one of the component.
     /// A null key keeps the Model component's initial bounds. A failed mount
     /// or read is not cached, so a later query tries again.
     pub(in crate::saved_native_reader) fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
