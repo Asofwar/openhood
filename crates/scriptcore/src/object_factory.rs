@@ -600,11 +600,7 @@ fn create_from_objk(
     let materials = match drawn {
         Some(key) => catalog_materials(key).ok(),
         // No model has no variants, which is not the same as unread ones.
-        None => model_key.map(|_| CatalogMaterials {
-            materials: Default::default(),
-            geometry: Default::default(),
-            base_geometry: Default::default(),
-        }),
+        None => model_key.map(|_| no_variants()),
     };
     if let Some(materials) = materials {
         reader::bind_catalog_materials(object, materials);
@@ -827,6 +823,18 @@ pub(super) fn clip_exists(key: Tgi) -> Option<bool> {
     Some(installed || stored(key, crate::save_resource_scope::contains, player_vfs().ok()))
 }
 
+/// The sets of an object that draws no meshes.
+fn no_variants() -> CatalogMaterials {
+    CatalogMaterials {
+        materials: Default::default(),
+        geometry: Default::default(),
+        base_geometry: Default::default(),
+    }
+}
+
+/// The material and geometry sets of a model. A plant, a proxy that is not
+/// in the packages and one that names no model draw no meshes, so they have
+/// none: the scene of TS3W then has nothing to change and reports nothing.
 pub(super) fn read_model_bindings<'a>(
     visual: Tgi,
     read: impl Fn(Tgi) -> Result<Option<std::borrow::Cow<'a, [u8]>>>,
@@ -834,14 +842,21 @@ pub(super) fn read_model_bindings<'a>(
     let model = if visual.type_id == types::MODL {
         visual
     } else {
+        if visual.type_id == oh_formats::speedtree::SPT {
+            return Ok(no_variants());
+        }
         ensure!(
             visual.type_id == types::VPXY,
             "unsupported model resource {visual}"
         );
-        let data = read(visual)?.context("missing VPXY")?;
+        let Some(data) = read(visual)? else {
+            return Ok(no_variants());
+        };
         let links = objd::parse_vpxy(&data)?;
         let mut models = links.iter().filter(|link| link.type_id == types::MODL);
-        let model = *models.next().context("missing model")?;
+        let Some(&model) = models.next() else {
+            return Ok(no_variants());
+        };
         ensure!(models.next().is_none(), "ambiguous model");
         model
     };
@@ -961,6 +976,25 @@ fn model_resource(vfs: &oh_vfs::Vfs, visual: Tgi, type_id: u32) -> Result<Option
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A plant and an object whose proxy is in no package draw no meshes. A
+    /// script may still set a material on them; an unread model stays an error.
+    #[test]
+    fn an_object_that_draws_no_meshes_has_no_material_sets() -> Result<()> {
+        let key = |type_id| Tgi {
+            type_id,
+            group: 1,
+            instance: 7,
+        };
+        for kind in [types::VPXY, oh_formats::speedtree::SPT] {
+            let sets = read_model_bindings(key(kind), |_| Ok(None))?;
+            assert!(sets.materials.is_empty() && sets.geometry.is_empty());
+        }
+        let broken = |_| Ok(Some(std::borrow::Cow::Borrowed(&b"?"[..])));
+        assert!(read_model_bindings(key(types::VPXY), broken).is_err());
+        assert!(read_model_bindings(key(types::OBJD), |_| Ok(None)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_clip_only_in_the_players_packages_is_present() -> Result<()> {
