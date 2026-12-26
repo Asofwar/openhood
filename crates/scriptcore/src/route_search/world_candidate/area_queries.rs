@@ -149,22 +149,25 @@ impl SavedSearchWorld<'_> {
         })
     }
 
-    /// The product that stands on this edge, with its own record.
+    /// The product that stands on this edge.
     pub(crate) fn edge_product(
         &self,
         lot: u64,
         corners: [[i32; 2]; 2],
         level: i32,
-    ) -> Result<Option<(Tgi, Vec<u8>)>, Unsupported> {
+    ) -> Result<EdgeProduct, Unsupported> {
         let walls = self.lot_walls(lot)?;
         let Some(edge) = walls.edge(corners, level)? else {
-            return Ok(None);
+            return Ok(EdgeProduct::Bare);
         };
-        let key = walls.product(self.package, lot, edge).ok_or(Unsupported)?;
-        let data = crate::object_factory::saved_or_catalog(key)
-            .map_err(|_| Unsupported)?
-            .ok_or(Unsupported)?;
-        Ok(Some((key, data.to_vec())))
+        let Some(key) = walls.product(self.package, lot, edge) else {
+            return Ok(EdgeProduct::Unread);
+        };
+        Ok(match crate::object_factory::saved_or_catalog(key) {
+            Ok(Some(data)) => EdgeProduct::Known(key, data.to_vec()),
+            // The content that the wall is from can be gone.
+            _ => EdgeProduct::Unread,
+        })
     }
 
     /// The walls of a lot, read once for the whole search.
@@ -254,6 +257,15 @@ fn products(package: &Package, lot: u64) -> Option<HashMap<u32, Tgi>> {
     let product =
         |(edge, row): (u32, lot::WallEdgeAttributes)| Some((edge, *keys.get(&row.metadata)?));
     Some(attributes.into_iter().filter_map(product).collect())
+}
+
+/// What stands on one edge of the tile grid.
+pub(crate) enum EdgeProduct {
+    Bare,
+    /// With the product's own record.
+    Known(Tgi, Vec<u8>),
+    /// Something stands there, but its product cannot be read.
+    Unread,
 }
 
 /// What the wall graph holds under an area, with the segment's id.

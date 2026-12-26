@@ -9,7 +9,9 @@ use crate::{
     footprints::FootprintState,
     route_plan::Unsupported,
     route_search::{
-        planner::world_grid::bounds, world::SavedSearchWorld, world_candidate::Crossing,
+        planner::world_grid::bounds,
+        world::SavedSearchWorld,
+        world_candidate::{Crossing, EdgeProduct},
     },
     saved_native_reader::Reader,
 };
@@ -159,10 +161,13 @@ impl WallObject {
             return Ok(None);
         };
         for side in &sides.needed {
-            let Some((key, data)) = world.edge_product(lot, side.edge, level)? else {
-                return Ok(Some("no wall holds the object there"));
+            let fit = match world.edge_product(lot, side.edge, level)? {
+                EdgeProduct::Bare => return Ok(Some("no wall holds the object there")),
+                EdgeProduct::Known(key, data) => {
+                    Standing::read(key, &data).map_or(Fit::Fails, |wall| wall.fits(self.word))
+                }
+                EdgeProduct::Unread => Fit::Unknown("wall_product"),
             };
-            let fit = Standing::read(key, &data).map_or(Fit::Fails, |wall| wall.fits(self.word));
             match fit {
                 Fit::Holds if side.distance <= REACH => {}
                 Fit::Holds => return Ok(Some("the wall is out of the object's reach")),
