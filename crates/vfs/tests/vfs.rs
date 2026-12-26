@@ -821,7 +821,7 @@ fn an_unreadable_folder_of_mods_costs_only_its_own_packages() {
 }
 
 #[test]
-fn a_document_of_a_world_is_found_in_no_other_world() {
+fn documents_and_settings_of_a_world_are_found_in_no_other_world() {
     let temp = tempfile::tempdir().unwrap();
     let document = Tgi {
         type_id: 0x0333_406C,
@@ -836,6 +836,14 @@ fn a_document_of_a_world_is_found_in_no_other_world() {
         type_id: 0x00B2_D882,
         ..document
     };
+    let sky = Tgi {
+        group: 0x0076_A684,
+        ..picture
+    };
+    let settings = Tgi {
+        type_id: 0x1F88_6EAD,
+        ..document
+    };
     let base = temp.path().join("base.package");
     package(&base, &[(common, b"game", false)]);
     let world = temp.path().join("Town.world");
@@ -843,6 +851,8 @@ fn a_document_of_a_world_is_found_in_no_other_world() {
         &world,
         &[
             (picture, b"picture", false),
+            (sky, b"sky", false),
+            (settings, b"town", false),
             (document, b"town", false),
             (common, b"town", false),
         ],
@@ -853,7 +863,9 @@ fn a_document_of_a_world_is_found_in_no_other_world() {
     for cached in [false, true] {
         let vfs = Vfs::with_cache(sources.clone(), &index).unwrap();
         assert_eq!(vfs.cache_hit(), cached);
-        assert!(vfs.find(&document).is_none());
+        for key in [document, sky, settings] {
+            assert!(vfs.find(&key).is_none(), "{key}");
+        }
         assert_eq!(vfs.copy_count(&common).unwrap(), 1);
         let read = |key| vfs.read(&vfs.get(key).unwrap()).unwrap().into_owned();
         assert_eq!(read(&common), b"game");
