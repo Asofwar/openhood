@@ -386,7 +386,7 @@ struct MovedGround {
 #[cfg(native_stubs)]
 struct EditedPortals {
     /// `None` once a lot below the edits changed.
-    revisions: Option<[u64; 4]>,
+    revisions: Option<[u64; 5]>,
     portals: PortalTables,
     /// The edits that made them, to keep the lots that a change leaves alone.
     edits: super::geometry::AppliedEdits,

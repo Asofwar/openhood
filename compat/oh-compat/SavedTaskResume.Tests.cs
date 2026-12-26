@@ -636,9 +636,44 @@ public static class SavedTaskResumeTests
             Require(!woke, "ordinary sleep yields its permit");
             Require(ManagedTaskBridge.Wake(64) && ManagedTaskBridge.AdvanceTo(18) == 1 && woke,
                 "ordinary wake returns from the adapter");
+            VerifyPostLoadWait(sleep);
             VerifyThreadedChildRemoval(sleep, remove);
         }
         finally { current.SetValue(null, null); }
+    }
+
+    // An object that waits in PostLoad loses the rest of the call and its script.
+    private static void VerifyPostLoadWait(Action<uint> sleep)
+    {
+        var run = typeof(ManagedTaskBridge).GetMethod("RunInitialization", Statics);
+        ulong during = 0;
+        Require((bool)run.Invoke(null, new object[] { 165UL, (Action)(() => during = ManagedTaskBridge.CurrentTask()) })
+            && during == 165, "a PostLoad without a wait completes");
+        foreach (bool swallow in new[] { false, true })
+        {
+            bool entered = false, returned = false;
+            Action load = () =>
+            {
+                entered = true;
+                try { sleep(0); }
+                catch (Exception) { if (!swallow) throw; }
+                if (swallow)
+                    throw new InvalidOperationException("from the dropped remainder");
+                returned = true;
+            };
+            Require(!(bool)run.Invoke(null, new object[] { 166UL, load }) && entered && !returned,
+                "a PostLoad ends at its first wait");
+            typeof(ManagedTaskBridge).GetMethod("CheckFailures", Statics).Invoke(null, null);
+        }
+
+        var proxies = (IDictionary)scope.GetType().GetField("Proxies", Instance).GetValue(scope);
+        var lookup = typeof(BootTrace).GetMethod("FindBoundSavedProxy", Statics);
+        var proxy = new ScriptProxy { ExecuteType = 3 };
+        proxies.Add(166UL, proxy);
+        Require(ReferenceEquals(lookup.Invoke(null, new object[] { scope, 166UL }), proxy), "bound before PostLoad");
+        typeof(BootTrace).GetMethod("DropWaitingProxy", Statics).Invoke(null, new object[] { scope, 166UL });
+        Require(lookup.Invoke(null, new object[] { scope, 166UL }) == null && proxy.Disposals == 0,
+            "the proxy is dropped without its Dispose");
     }
 
     private static void VerifyThreadedChildRemoval(Action<uint> sleep, MethodInfo remove)

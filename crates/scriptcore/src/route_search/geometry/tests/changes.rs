@@ -826,3 +826,39 @@ impl crate::route_search::geometry::LotGeometry {
         found.unwrap().first().map(|&(_, owner)| owner)
     }
 }
+
+/// Only a lot that was saved before its ground was needed gets it so.
+#[test]
+#[cfg(native_stubs)]
+fn the_ground_of_a_lot_costs_what_its_materials_do() {
+    let mut fixture = Fixture::on_floor(0);
+    let floor = fixture.shape(7, 10, 0, 1.0, 0);
+    fixture.leaf(0x00ff_fff8, &[(floor, u64::MAX)]);
+    let mut lot = fixture.geometry();
+    let cost = |lot: &super::LotGeometry, x| {
+        let point = super::NodePoint {
+            x,
+            z: 0.75,
+            level: 0,
+        };
+        let cell = lot.cell(point, &PortalCheckCache::default());
+        let cell = cell.unwrap().unwrap();
+        (cell.class, cell.cost)
+    };
+    let saved = lot.clone();
+    lot.draw_ground(&crate::saved_world_routing::LotGround {
+        cost: 1.0,
+        patches: vec![crate::saved_world_routing::GroundPatch {
+            material: 13,
+            cost: 2.5,
+            contour: CONTOUR.to_vec(),
+        }],
+    });
+    assert_eq!([0.75, 1.4].map(|x| cost(&lot, x)), [(0, 2.5), (0, 1.0)]);
+    assert_eq!(cost(&saved, 0.75), (0, 1.0));
+    let id = lot.levels[0].entries.last().unwrap().geometry_id;
+    let shape = lot.register.shape(id).unwrap();
+    assert_eq!((shape.selector(), shape.options), (22, 13));
+    assert_eq!((shape.lot, shape.owner), (lot.placement.id(), 0x1605));
+    assert_eq!(lot.register.record(id).unwrap().kind, 9);
+}

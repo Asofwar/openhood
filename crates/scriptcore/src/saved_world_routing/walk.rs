@@ -354,6 +354,7 @@ pub(crate) mod tests {
             stale_shapes: Default::default(),
             misplaced: Default::default(),
             settled: Default::default(),
+            grounds: Default::default(),
             footings: Default::default(),
             removed_owners: Default::default(),
             refused: Default::default(),

@@ -1,7 +1,7 @@
 //! A finished sector supplies its product's material. Unfinished sectors
 //! use the water, puddle and terrain layers at the given world position.
 
-use std::ffi::c_void;
+use std::{borrow::Cow, ffi::c_void};
 
 use anyhow::{Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -74,12 +74,40 @@ pub(in crate::saved_native_reader) fn resolve(
         level,
         terrain_surface::Layers::Ground,
     )?;
+    Ok(Some(terrain_name(&terrain_types(package)?, index)?))
+}
+
+fn terrain_types(package: &Package) -> Result<Cow<'_, [u8]>> {
     let key = terrain_types_key();
-    let table = match resource(package, key)? {
-        Some(bytes) => bytes,
-        None => finishes::catalog_resource(key)?.context("missing terrain types")?,
-    };
-    Ok(Some(terrain_name(&table, index)?))
+    match resource(package, key)? {
+        Some(bytes) => Ok(bytes),
+        None => finishes::catalog_resource(key)?.context("missing terrain types"),
+    }
+}
+
+/// Route costs of the ground materials, in the order of the table. It names
+/// them in tenths, and one without a cost or beyond the table has 1.
+pub(super) fn terrain_costs(package: &Package) -> Result<Vec<f32>> {
+    costs(&terrain_types(package)?)
+}
+
+fn costs(bytes: &[u8]) -> Result<Vec<f32>> {
+    let xml = crate::resources::decode_xml_text(bytes)?;
+    let mut reader = XmlReader::from_str(&xml);
+    let mut costs = Vec::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"TerrainType" => {
+                let cost = match e.try_get_attribute("cost")? {
+                    Some(cost) => std::str::from_utf8(&cost.value)?.trim().parse::<f32>()? * 0.1,
+                    None => 1.,
+                };
+                costs.push(cost);
+            }
+            Event::Eof => return Ok(costs),
+            _ => {}
+        }
+    }
 }
 
 /// The material that the contours of a level give to a part, or what they
