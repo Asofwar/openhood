@@ -57,7 +57,7 @@ fn vehicle(areas: Vec<Area>) -> u64 {
 /// A created object whose shapes are refused, as its model cannot be read.
 fn unreadable(steering: Option<u32>, areas: Vec<Area>) -> u64 {
     let missing = Tgi {
-        type_id: types::MODL,
+        type_id: types::VPXY,
         group: 0,
         instance: 0xDEAD,
     };
@@ -250,6 +250,31 @@ fn an_object_put_down_in_play_closes_its_cells() {
         remove_object_from_manager(object);
         assert_eq!(free(package, THERE), Ok(true));
         assert_eq!(settled(object), None);
+    });
+}
+
+/// A lot of the library keeps the flags that the areas of an object had. A
+/// flight of stairs has more of them there than its resource has areas.
+#[test]
+fn an_object_of_a_library_lot_with_flags_of_other_areas_closes_its_cells() {
+    use crate::footprints::SavedFootprint;
+    with_floor(|package| {
+        let object = created(vec![area(6, 0)]);
+        let stored = ObjectFootprint::Saved(SavedFootprint {
+            registered: true,
+            angle: None,
+            resources: [Some(FOOTPRINT), None],
+            states: [vec![6, 6, 14], vec![2]],
+        });
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.footprints.insert(object, stored);
+        drop(readers);
+        set_object_position(object, HERE);
+        // The area of the resource lies beside its object.
+        let area = [HERE[0] + 0.5, HERE[1], HERE[2] + 0.45];
+        assert_eq!(free(package, area), Ok(false));
+        assert_eq!(free(package, THERE), Ok(true));
     });
 }
 

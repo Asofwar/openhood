@@ -482,11 +482,17 @@ impl ConnectivityWorld for LotPortalWorld<'_> {
             return Ok(true);
         }
         let grids = self.world.grids(lot.lot_id)?;
+        #[cfg(native_stubs)]
+        self.world.trace_stage("portals.rooms");
         tunnels::build_tunnels(
             lot,
             Some(grids.max_room()?),
             |p| grids.portal_area(p),
-            |updated| boundary::refresh(self, updated),
+            |updated| {
+                #[cfg(native_stubs)]
+                self.world.trace_stage("portals.edge");
+                boundary::refresh(self, updated)
+            },
         )
     }
 

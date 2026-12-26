@@ -45,7 +45,11 @@ impl super::world::SavedSearchWorld<'_> {
                 }
                 let replayed = self.replay_lot(*id, lot, edits, changes);
                 if replayed.is_err() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-                    eprintln!("PORTAL_FAIL lot={id:016X} stage={}", self.last_stage());
+                    let shape = crate::route_search::unreadable::suffix();
+                    eprintln!(
+                        "PORTAL_FAIL lot={id:016X} stage={}{shape}",
+                        self.last_stage()
+                    );
                 }
                 if replayed? {
                     current.main_entrance = lot.main_entrance;
@@ -91,14 +95,19 @@ impl super::world::SavedSearchWorld<'_> {
         edits: &PortalEdits,
         changes: &LotEdits,
     ) -> Result<bool, Unsupported> {
+        self.trace_stage("portals.changes");
         let structural = replay(lot, edits, changes, |node| {
-            self.grids(id)?.portal_area(node)
+            self.trace_stage("portals.grids");
+            let grids = self.grids(id)?;
+            self.trace_stage("portals.area");
+            grids.portal_area(node)
         })?;
         changes.entrance.apply(lot);
         if !changes.awaits_rebuild() {
             return Ok(false);
         }
         let view = self.lot_portals(id, None).ok_or(Unsupported)?;
+        self.trace_stage("portals.build");
         if !structural {
             view.refresh_entrance(lot)?;
         } else if !view.rebuild(lot)? {
