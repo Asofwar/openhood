@@ -116,7 +116,9 @@ impl Actor {
             return None;
         }
         let (mut from, mut left) = (self.seconds, delta);
-        let mut rounds = self.rounds.asked.checked_sub(self.rounds.played);
+        // None for a clip without end.
+        let mut rounds =
+            (self.rounds.asked != 0).then(|| self.rounds.asked.saturating_sub(self.rounds.played));
         let mut way = STILL;
         while left > 0. {
             let to = (from + left).min(end);

@@ -122,6 +122,24 @@ fn the_way_follows_the_speed_the_side_and_the_rounds_of_the_clip() {
     );
 }
 
+/// A clip without end from a save, which stood in the round `played`.
+#[test]
+fn a_clip_without_end_keeps_the_whole_step_over_each_repeat() {
+    for played in [0, 1, 7] {
+        let mut t = AnimationTracks::default();
+        let mut endless = carrying(1.);
+        endless.rounds.asked = 0;
+        endless.rounds.played = played;
+        t.play(4, endless);
+        t.advance(0.25);
+        // Half of this round, and half of the next.
+        t.advance(0.5);
+        t.advance(0.25);
+        let way = t.playback.take_way().unwrap();
+        assert_at(way, [1., 0., 3.], [0., 1., 0., 0.]);
+    }
+}
+
 #[test]
 fn a_clip_above_keeps_the_owner_in_place() {
     // Bones above hide the lower root, also with a pose that is only held.
