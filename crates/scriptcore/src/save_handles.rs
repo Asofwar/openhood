@@ -3255,6 +3255,7 @@ pub(crate) fn stage_native_world(
         .iter()
         .map(|group| (group.key.instance, (group.origin, group.heading)))
         .collect();
+    crate::download_content::continue_after(saved.objects.iter().map(|object| object.guid));
     let mut objects = native_states(&saved.objects, &groups, &lot_frames)?;
     if lot_footprints.len() == saved_lots.len() {
         clear_street_places(&mut objects, global_object_group, &lot_footprints);
