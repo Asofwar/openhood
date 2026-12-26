@@ -761,7 +761,20 @@ fn generated_portraits_share_pixels_across_masks_and_expire_with_the_model() -> 
             assert_ne!(id(get(&mut cache, &image)?), masked);
             cache.finish_frame();
             cache.finish_frame();
-            let _ = get(&mut cache, &image)?;
+            let drawn = id(get(&mut cache, &image)?);
+            assert_eq!(renders.get(), 5);
+            // The Sim changes clothes. The game asks for a new picture only
+            // with the next mood, and the window goes on showing this one.
+            cache.models[0].handle += 1;
+            cache.models[0].outfit.instance += 1;
+            cache.finish_frame();
+            assert_eq!(id(get(&mut cache, &image)?), drawn);
+            // Another picture of the old outfit cannot be made any more.
+            image.pose += 1;
+            assert!(matches!(
+                get(&mut cache, &image)?,
+                portraits::State::Unresolved
+            ));
             assert_eq!(renders.get(), 5);
             Ok(())
         })());

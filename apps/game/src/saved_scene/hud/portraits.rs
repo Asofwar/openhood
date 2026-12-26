@@ -35,7 +35,13 @@ impl Cache {
         render: impl FnOnce(Request) -> Result<Vec<u8>>,
     ) -> Result<State> {
         self.wanted.extend(subject(image));
-        let Some(request) = Request::new(image, &self.models) else {
+        // After a change of clothes no model wears what the picture shows, and
+        // the game keeps the picture until the mood of the Sim changes.
+        let drawn = || {
+            let same = |old: &&Request| Request::new(image, &[old.model()]) == Some(**old);
+            self.images.keys().find(same).copied()
+        };
+        let Some(request) = Request::new(image, &self.models).or_else(drawn) else {
             return Ok(State::Unresolved);
         };
         ensure!(
