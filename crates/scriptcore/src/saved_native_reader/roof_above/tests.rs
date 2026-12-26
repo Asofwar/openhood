@@ -344,9 +344,12 @@ fn a_kept_greenhouse_follows_every_change_of_the_lots_objects() -> Result<()> {
         });
     };
     assert_eq!(centre(), Some([1., 0., 1.]));
+    let inside = || crate::saved_native_reader::is_pos_inside_greenhouse([1., 0., 1.]);
+    assert_eq!(inside(), 1);
     // A saved one that changes its group, there and back.
     elsewhere(10, 0x99);
     assert_eq!(centre(), None);
+    assert_eq!(inside(), 0);
     elsewhere(10, ID);
     assert_eq!(centre(), Some([1., 0., 1.]));
 
