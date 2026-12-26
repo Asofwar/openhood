@@ -42,6 +42,7 @@ use crate::{
         world_portals::LotPortalWorld,
         SearchWorld,
     },
+    save_handles::room_grid,
     simulator_table::ObjectTable,
 };
 
@@ -79,16 +80,13 @@ pub(crate) fn at_position(id: u64, position: [f32; 3], definition: i32) -> i16 {
     }
     query("World_GetRoomIdAtPosOnLotImpl", id, |reader, package| {
         let lot = LotView::read(package, id).context("missing room lot")?;
-        let key = lot::rooms::definition_key(id, definition);
-        let Some(bytes) = resource(package, key)? else {
+        let dimensions = lot.grid_dimensions().ok().context("invalid lot size")?;
+        let Ok(bytes) = room_grid(package, id, definition, dimensions) else {
             return Ok(None);
         };
         let grid = lot::rooms::parse(&bytes)?;
         let [width, depth, _] = grid.dimensions();
-        ensure!(
-            lot.grid_dimensions().ok() == Some(grid.dimensions()),
-            "incompatible room grid"
-        );
+        ensure!(dimensions == grid.dimensions(), "incompatible room grid");
 
         let point = lot.local(position);
         let xz = [point.x, point.z];
@@ -299,11 +297,10 @@ impl<'a> Lot<'a> {
 
     fn grid(&self, definition: i32) -> Result<Cow<'a, [u8]>> {
         ensure!((0..4).contains(&definition), "invalid room definition");
-        let bytes = resource(
-            self.package,
-            lot::rooms::definition_key(self.id, definition),
-        )?
-        .context("missing room grid")?;
+        let [width, depth] = self.dimensions;
+        let levels = i64::from(self.levels[1]) - i64::from(self.levels[0]) + 1;
+        let dimensions = [width, depth, u32::try_from(levels)?];
+        let bytes = room_grid(self.package, self.id, definition, dimensions)?;
         let grid = lot::room_grid::parse(&bytes)?;
         ensure!(
             grid.size == self.dimensions

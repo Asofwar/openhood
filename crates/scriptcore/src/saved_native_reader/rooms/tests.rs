@@ -284,6 +284,29 @@ fn room_information_separates_sectors_from_tiles_and_uses_the_first_standard_roo
     assert_eq!(information::read(&lot, &features, 11, 0).unwrap(), [0; 24]);
 }
 
+/// The towns of the base game come from a time without platforms.
+#[test]
+fn a_lot_of_an_earlier_version_has_no_platform_rooms() {
+    let id = 0x77;
+    let lot = |version: u8| {
+        let lists = vec![version, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        crate::route_search::world_lot::tests::lot_package(0., [9, 0])
+            .with_overlay([(lot::rooms::classification_key(id), Some(lists))])
+            .unwrap()
+    };
+    let room = |package, tile, definition| {
+        crate::save_handles::room_at_lot_tile(package, id, tile, 0, definition).ok()
+    };
+    let old = lot(9);
+    assert_eq!(room(&old, [1, 1], 3), Some(0));
+    assert_eq!(room(&old, [2, 1], 3), Some(-1));
+    let platforms = Lot::read(&old, id).unwrap().grid(3).unwrap();
+    assert!(platforms[16..].iter().all(|&byte| byte == 0));
+    // The other grids are as old as the lots, and later lots have all four.
+    assert_eq!(room(&old, [1, 1], 2), None);
+    assert_eq!(room(&lot(13), [1, 1], 3), None);
+}
+
 /// Exercise construction data without mounting scripts or starting a world.
 #[test]
 #[ignore = "requires an installed game and OPENHOOD_TEST_ROUTE_WORLD"]
