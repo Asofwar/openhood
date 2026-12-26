@@ -720,8 +720,19 @@ public static class LiveEventsTests
     private static void VerifyInstalledMembers(string directory)
     {
         var assemblies = new List<Assembly>();
-        foreach (string name in new[] { "ScriptCore", "SimIFace", "UI", "Sims3GameplayObjects", "Sims3GameplaySystems" })
-            assemblies.Add(Assembly.LoadFrom(System.IO.Path.Combine(directory, name + ".dll")));
+        AppDomain.CurrentDomain.AssemblyResolve += (sender, wanted) =>
+        {
+            string name = new AssemblyName(wanted.Name).Name, file = System.IO.Path.Combine(directory, name + ".dll");
+            return assemblies.Find(assembly => assembly.GetName().Name == name)
+                ?? (System.IO.File.Exists(file) ? Assembly.LoadFrom(file) : null);
+        };
+        // As the game loads them: the queue of its alarms comes from this library.
+        var images = Array.ConvertAll(
+            new[] { "ScriptCore", "SimIFace", "UI", "Sims3GameplaySystems", "Sims3GameplayObjects" },
+            name => System.IO.File.ReadAllBytes(System.IO.Path.Combine(directory, name + ".dll")));
+        Array.ForEach(images, image => AssemblyRewriter.RegisterDependency(image));
+        foreach (byte[] image in images)
+            assemblies.Add(Assembly.Load(AssemblyRewriter.Rewrite(image)));
         var compat = typeof(BootTrace).Assembly;
         foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable", "LiveEventHousehold" })
             RuntimeHelpers.RunClassConstructor(compat.GetType("OpenHood.Compat." + name, true).TypeHandle);
