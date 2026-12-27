@@ -44,6 +44,12 @@ struct SlotPackage {
 pub type InstalledWorldPathV1 = unsafe extern "system" fn(*const u16, u32, *mut u16, u32) -> u32;
 /// The export with the ABI of [`InstalledWorldPathV1`].
 pub const INSTALLED_WORLD_PATH_V1: &[u8] = b"oh_installed_world_path_v1";
+/// Writes in UTF-16 one part of what the scripts asked to load last, and
+/// returns its length, or 0 when there is none: 0 the file name of an installed
+/// world, 1 the folder of a saved game, 2 the name of that game for the player.
+pub type RequestedWorldV1 = unsafe extern "system" fn(u32, *mut u16, u32) -> u32;
+/// The export with the ABI of [`RequestedWorldV1`].
+pub const REQUESTED_WORLD_V1: &[u8] = b"oh_requested_world_v1";
 
 /// The lot a session starts with and the world containing its geometry.
 pub struct SavedLotSelection {

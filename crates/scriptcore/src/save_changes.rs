@@ -224,9 +224,18 @@ mod usage {
 /// The store of this process, once it has been asked for.
 static USED: Mutex<Option<(PathBuf, fs::File)>> = Mutex::new(None);
 
+/// The folder with the saves of the original game. A program that starts in the
+/// main menu offers only its own saves, there and in the games opened from it.
+pub(crate) fn player_saves(variable: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if variable("OPENHOOD_BOOT_CHAIN").is_some() {
+        return None;
+    }
+    Some(variable("OPENHOOD_USER_DIR")?.join("Saves"))
+}
+
 impl Slots {
     fn load() -> Result<Self> {
-        let dir = |key| {
+        let dir = |key: &str| {
             std::env::var_os(key)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -240,7 +249,7 @@ impl Slots {
             *used = Some((root.clone(), file));
         }
         drop(used);
-        Self::open(dir("OPENHOOD_USER_DIR").map(|d| d.join("Saves")), root)
+        Self::open(player_saves(dir), root)
     }
 
     fn open(installed: Option<PathBuf>, root: PathBuf) -> Result<Self> {
@@ -978,11 +987,19 @@ fn is_slot(name: &str) -> bool {
 }
 
 pub(crate) fn slot_name(name: &OsStr) -> Option<std::borrow::Cow<'_, str>> {
-    let value = if crate::save_handles::configured_slot_matches(name) {
-        Path::new(name).file_name()?.to_str()?
-    } else {
-        name.to_str()?
-    };
+    if !crate::save_handles::configured_slot_matches(name) {
+        return slot_file(name.to_str()?);
+    }
+    // The main menu opens a revision of the store, whose folder does not carry
+    // the name of the save.
+    let opened = std::env::var("OPENHOOD_BOOT_SLOT").unwrap_or_default();
+    if opened.is_empty() {
+        return slot_file(Path::new(name).file_name()?.to_str()?);
+    }
+    slot_file(&opened).map(|name| name.into_owned().into())
+}
+
+fn slot_file(value: &str) -> Option<std::borrow::Cow<'_, str>> {
     if !component(value) {
         return None;
     }
@@ -1106,6 +1123,18 @@ pub(crate) fn publish_copy(source: &Path, root: &Path, world: &[u8]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_with_a_main_menu_offers_only_its_own_saves() {
+        let user = |name: &str| (name == "OPENHOOD_USER_DIR").then(|| PathBuf::from("user"));
+        assert_eq!(player_saves(user), Some(Path::new("user").join("Saves")));
+        let menu = |name: &str| {
+            ["OPENHOOD_USER_DIR", "OPENHOOD_BOOT_CHAIN"]
+                .contains(&name)
+                .then(|| PathBuf::from("user"))
+        };
+        assert_eq!(player_saves(menu), None);
+    }
 
     #[test]
     fn named_and_travel_revisions_commit_only_after_complete_writes() -> Result<()> {
