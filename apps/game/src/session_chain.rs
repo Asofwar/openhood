@@ -32,6 +32,9 @@ const TIMEOUT: &str = "OPENHOOD_BOOT_TIMEOUT_MS";
 const NEXT: &str = "next.json";
 const SHOWN: &str = "shown";
 const LEAVE: &str = "leave";
+const REFUSED: &str = "refused";
+/// Held in the folder of the saves by the program that plays there.
+const PLAYING: &str = "playing.lock";
 
 const POLL: Duration = Duration::from_millis(20);
 /// How long a process may take to close its window once another one shows.
@@ -108,6 +111,25 @@ impl Notes {
         }
     }
 
+    fn asks(&self) -> bool {
+        self.0.join(NEXT).exists()
+    }
+
+    /// What this process asked for did not open. It may ask again.
+    fn refuse(&self) -> Result<()> {
+        self.take_back()?;
+        fs::write(self.0.join(REFUSED), []).context("report the world that did not open")
+    }
+
+    /// Hears once that the requested world did not open.
+    pub(crate) fn take_refusal(&self) -> Result<bool> {
+        match fs::remove_file(self.0.join(REFUSED)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("read that the requested world did not open"),
+        }
+    }
+
     /// The window has shown the game.
     pub(crate) fn mark_shown(&self) -> Result<()> {
         fs::write(self.0.join(SHOWN), []).context("report the window of the game")
@@ -174,6 +196,14 @@ pub(crate) fn run() -> Result<()> {
         .tempdir()?;
     let scratch = scratch(|name| env::var_os(name))?;
     fs::create_dir_all(&scratch).with_context(|| format!("create {}", scratch.display()))?;
+    let Some(_playing) = only_program(&scratch)? else {
+        // Like the original, which ends without a word.
+        eprintln!(
+            "OpenHood already plays with the saves in {}",
+            scratch.display()
+        );
+        return Ok(());
+    };
     supervise(|next, number| {
         let notes = folder.path().join(number.to_string());
         fs::create_dir(&notes)?;
@@ -199,6 +229,25 @@ fn start(mut command: Command, notes: Notes) -> Result<Game> {
     Ok(Game { child, notes })
 }
 
+/// Marks the folder as played in, for as long as the file is open. The system
+/// closes it when the program ends in any way. `None` when another program has
+/// marked it.
+fn only_program(folder: &Path) -> Result<Option<fs::File>> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    const SHARING_VIOLATION: i32 = 32;
+    match options.open(folder.join(PLAYING)) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if cfg!(windows) && error.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
+        Err(error) => Err(error).context("mark the folder of the saves as in use"),
+    }
+}
+
 fn supervise(mut start: impl FnMut(&Next, u32) -> Result<Game>) -> Result<()> {
     let mut number = 1;
     let mut game = start(&Next::Menu, number)?;
@@ -208,14 +257,48 @@ fn supervise(mut start: impl FnMut(&Next, u32) -> Result<Game>) -> Result<()> {
         };
         number += 1;
         let mut following = start(&next, number)?;
-        while !following.notes.is_shown() && following.ended()?.is_none() {
-            if game.ended()?.is_some() && game.notes.next()?.is_none() {
-                return Ok(());
+        match wait_for_window(&mut following, &game.notes)? {
+            Opening::Shown => {
+                game.close()?;
+                game = following;
             }
-            thread::sleep(POLL);
+            // The player closed the old window, which ends now.
+            Opening::Cancelled => {}
+            Opening::Failed(status) => {
+                ensure!(
+                    next != Next::Menu && game.ended()?.is_none(),
+                    "the game process ended with {status}"
+                );
+                eprintln!("{next:?} did not open ({status}), the main menu goes on");
+                game.notes.refuse()?;
+            }
         }
-        game.close()?;
-        game = following;
+    }
+}
+
+/// How the start of the next process went.
+enum Opening {
+    Shown,
+    Cancelled,
+    /// The process ended without a window.
+    Failed(ExitStatus),
+}
+
+/// `asking` belongs to the process that asked for the following one.
+fn wait_for_window(following: &mut Game, asking: &Notes) -> Result<Opening> {
+    loop {
+        // In this order: a window can show just before the end.
+        let ended = following.ended()?;
+        if following.notes.is_shown() {
+            return Ok(Opening::Shown);
+        }
+        match ended {
+            // Closed before its first picture.
+            Some(status) if status.success() => return Ok(Opening::Shown),
+            _ if !asking.asks() => return Ok(Opening::Cancelled),
+            Some(status) => return Ok(Opening::Failed(status)),
+            None => thread::sleep(POLL),
+        }
     }
 }
 
@@ -326,6 +409,12 @@ mod tests {
                         thread::sleep(POLL);
                     }
                 }
+                "refused" => {
+                    while !notes.take_refusal()? {
+                        thread::sleep(POLL);
+                    }
+                    ensure!(!notes.asks(), "the refused request is still there");
+                }
                 "stay" => thread::sleep(Duration::from_secs(120)),
                 "pause" => thread::sleep(Duration::from_millis(300)),
                 "fail" => bail!("the town did not start"),
@@ -377,11 +466,42 @@ mod tests {
     }
 
     #[test]
-    fn a_town_that_does_not_start_is_reported_and_the_old_window_closes() {
-        let (result, started) = play(&["show save wait", "fail"]);
-        assert_eq!(started.len(), 2);
-        let error = result.expect_err("the failure of the town");
-        assert!(error.to_string().contains("the game process ended with"));
+    fn a_save_that_does_not_open_leads_back_to_the_same_menu() -> Result<()> {
+        // The menu hears of it, and the player chooses again.
+        let (result, started) = play(&["show save refused save wait", "pause fail", "show"]);
+        result?;
+        assert_eq!(started, [Next::Menu, save(), save()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_that_no_menu_can_tell_ends_the_program() {
+        for (plans, name) in [
+            (&["show menu wait", "fail"][..], "the menu itself fails"),
+            (&["show save wait", "show fail"], "the game stops later"),
+            (&["show save", "pause fail"], "the menu is gone"),
+        ] {
+            let (result, started) = play(plans);
+            assert_eq!(started.len(), 2, "{name}");
+            let error = result.expect_err(name);
+            assert!(
+                error.to_string().contains("the game process ended with"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_second_program_ends_while_the_first_plays_with_the_same_saves() -> Result<()> {
+        let (folder, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let first = only_program(folder.path())?;
+        assert!(first.is_some());
+        assert!(only_program(folder.path())?.is_none());
+        assert!(only_program(other.path())?.is_some());
+        drop(first);
+        assert!(only_program(folder.path())?.is_some());
+        Ok(())
     }
 
     #[test]

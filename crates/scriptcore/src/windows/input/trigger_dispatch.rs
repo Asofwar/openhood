@@ -96,12 +96,15 @@ impl Router<'_> {
             } => {
                 let field = lock(self.windows).editing_text().filter(|_| pressed);
                 if let Some(field) = field {
+                    let kept = text_edit::typing::keeps_key(self.windows, field, code);
                     text_edit::typing::key(self.windows, &text_edit::send, field, code, modifiers);
-                    // The window system types a character with this key.
-                    if code == 13 {
-                        self.type_text("\n", false);
+                    if kept {
+                        // The window system types a character with this key.
+                        if code == 13 {
+                            self.type_text("\n", false);
+                        }
+                        return;
                     }
-                    return;
                 }
                 if repeat {
                     return;
@@ -355,5 +358,55 @@ mod tests {
         // Giving the keyboard away accepts the text.
         router.focus(0, None);
         assert_eq!(commands.take(), [(field, 22, 3)]);
+    }
+
+    /// The map of the installed `OKCancelDialog` around a line of text.
+    #[test]
+    fn a_dialog_hears_enter_and_escape_through_its_line_of_text() {
+        const RETURN_STATE: u32 = 0x0ff1_1730;
+        let mut r = WindowRegistry::new();
+        let dialog = r.add_native(0, 1, false).unwrap();
+        r.windows.get_mut(&dialog).unwrap().events.extend([24, 25]);
+        let map = b"enter = 0x10\nescape = 0x11\ntab = 0x12\nup = 0x13\na = 0x14\nleft = 0x15";
+        let bindings = triggers::parse_test_map(map);
+        triggers::register(&mut r, dialog, 0, 18, true, Some(bindings)).unwrap();
+        let field = r.add_native(1, 2, false).unwrap();
+        let window = r.windows.get_mut(&field).unwrap();
+        window.class = TEXT_EDIT_CLASS;
+        window.attached = true;
+        r.input.focus_fixture(field);
+        let windows = Mutex::new(r);
+        let commands = RefCell::new(Vec::new());
+        let router = Router {
+            windows: &windows,
+            callback: &|event| {
+                commands.borrow_mut().push((event.kind, event.second));
+                0
+            },
+        };
+        let press = |code| {
+            for pressed in [1, 2, 0] {
+                queue_key(&windows, code, 0, pressed);
+            }
+            let queue = std::mem::take(&mut lock(&windows).input.queue);
+            for packet in queue {
+                router.dispatch(packet);
+            }
+            commands.take()
+        };
+        for (code, trigger) in [(13, 0x10), (27, 0x11), (9, 0x12), (38, 0x13)] {
+            assert_eq!(press(code), [(24, trigger), (25, trigger)], "key {code}");
+        }
+        // The field keeps the keys of typing and of the caret.
+        assert_eq!((press(65), press(37)), (vec![], vec![]));
+        // A text of several lines keeps Enter as well.
+        let state = PropertyValue::Unsigned(0x156);
+        lock(&windows)
+            .windows
+            .get_mut(&field)
+            .unwrap()
+            .properties
+            .insert(RETURN_STATE, state);
+        assert_eq!(press(13), []);
     }
 }

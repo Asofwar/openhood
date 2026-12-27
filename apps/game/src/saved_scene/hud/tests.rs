@@ -417,6 +417,59 @@ fn text_uses_the_published_metrics_and_is_transformed_with_the_window() -> Resul
     Ok(())
 }
 
+/// The radio buttons of the purchase dialog are 22 units wide and start their
+/// captions at 28.
+#[test]
+fn a_caption_that_may_overflow_is_drawn_beside_its_narrow_button() -> Result<()> {
+    extern "system" fn radio(sink: Option<UiFrameSinkV1>, ctx: *mut c_void) -> i32 {
+        let Some(sink) = sink else { return -1 };
+        for overflow in [0, 1, 2] {
+            let text = "Unfurnished";
+            let mut value = fixture(1);
+            value.size = [22.; 2];
+            value.corners = [[20., 20.], [42., 20.], [42., 42.], [20., 42.]];
+            value.text = text.as_ptr();
+            value.text_len = text.len();
+            value.font_pixels = 14.;
+            value.line_spacing = 16.;
+            value.text_color = u32::MAX;
+            value.text_border = [28., 0., 0., 0.];
+            value.horizontal_align = 4;
+            value.overflow = overflow;
+            value.clip = [0., 0., 160., 90.];
+            sink(ctx, &value);
+        }
+        3
+    }
+    extern "system" fn empty(_: u32, _: Option<UiImageSinkV1>, _: *mut c_void) -> i32 {
+        0
+    }
+    let mut layer = Layer::new(Source {
+        windows: radio,
+        images: empty,
+        ..Source::empty_fixture()
+    });
+    let output = paint(&egui::Context::default(), &mut layer)?;
+    let drawn: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) => Some((text.galley.mesh_bounds, shape.clip_rect)),
+            _ => None,
+        })
+        .collect();
+    // A clipped or shortened caption has no room at all.
+    let [(bounds, clip)] = drawn[..] else {
+        panic!("{} captions", drawn.len());
+    };
+    // The picture is twice as large as the layout.
+    assert!((bounds.left() - 96.).abs() < 3., "{bounds:?}");
+    assert!(bounds.width() > 100., "{bounds:?}");
+    assert!((bounds.center().y - 62.).abs() < 6., "{bounds:?}");
+    assert!(clip.contains_rect(bounds), "{clip:?}");
+    Ok(())
+}
+
 #[test]
 fn packaged_styles_share_faces_and_keep_the_fallback_order() -> Result<()> {
     use egui::FontFamily;

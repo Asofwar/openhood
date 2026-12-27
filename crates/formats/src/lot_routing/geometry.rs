@@ -53,6 +53,28 @@ pub enum GeometryData {
     },
 }
 
+/// What a new reference to an object shape holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reference {
+    /// Extra contour distance.
+    pub padding: f32,
+    /// Allowed path families and modifiers.
+    pub permissions: u64,
+    /// Whether to use the target's classification and cost.
+    pub inherit: bool,
+}
+
+impl Reference {
+    /// A reference for every path, with a class of its own.
+    pub fn open(padding: f32) -> Self {
+        Self {
+            padding,
+            permissions: u64::MAX,
+            inherit: false,
+        }
+    }
+}
+
 impl Geometry {
     /// Looks up a saved 1-based ID regardless of file order.
     pub fn record(&self, index: u32) -> Option<&GeometryRecord> {
@@ -136,13 +158,12 @@ impl Geometry {
     }
 
     /// A register of one object shape, as [`Geometry::direct`] makes it.
-    pub fn object(shape: ObjectShape, cost: f32, references: &[f32]) -> Self {
+    pub fn object(shape: ObjectShape, cost: f32, references: &[Reference]) -> Self {
         Self::direct(4, shape, cost, references)
     }
 
-    /// A register of one shape, which becomes record 1, and references to it
-    /// with their padding, open to every path.
-    pub fn direct(kind: u32, mut shape: ObjectShape, cost: f32, references: &[f32]) -> Self {
+    /// A register of one shape, which becomes record 1, and references to it.
+    pub fn direct(kind: u32, mut shape: ObjectShape, cost: f32, references: &[Reference]) -> Self {
         shape.index = 1;
         let owner = shape.owner;
         let mut records = vec![GeometryRecord {
@@ -157,14 +178,14 @@ impl Geometry {
                 bounds: None,
             },
         }];
-        records.extend(references.iter().map(|&padding| GeometryRecord {
+        records.extend(references.iter().map(|reference| GeometryRecord {
             kind: 1,
             proxy_target: Some(1),
             owner: Some(!owner),
             data: GeometryData::Proxy {
-                padding,
-                permissions: u64::MAX,
-                inherit: false,
+                padding: reference.padding,
+                permissions: reference.permissions,
+                inherit: reference.inherit,
             },
         }));
         let links = (2..).take(references.len()).collect();
