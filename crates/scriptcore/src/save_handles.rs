@@ -5229,6 +5229,20 @@ mod tests {
         Ok(())
     }
 
+    /// Every slot of the save, and a ring around every object, is a goal that
+    /// a script may give. A plan may find no route, but must have an answer. A
+    /// whole town takes 25 minutes without optimization.
+    #[test]
+    #[ignore = "requires a save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_plan_to_every_saved_object_has_an_answer() -> Result<()> {
+        let _mount = mount_p01()?;
+        let (statuses, refused) = crate::saved_native_reader::route_goal_replay::sweep();
+        println!("SWEEP statuses={statuses:?} refused={refused}");
+        assert!(statuses[&1] > 100, "{statuses:?}");
+        assert_eq!(refused, 0);
+        Ok(())
+    }
+
     /// The Sims of the save walk their routes in the body for a Sim in view.
     /// It needs a Sim's own model box, not the one of its catalog entry.
     #[test]

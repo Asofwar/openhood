@@ -478,6 +478,9 @@ pub(crate) struct Reader {
     /// Owners moved without carrying their shapes, for the trace only.
     #[cfg(native_stubs)]
     footprint_lag: HashMap<u64, motion::FootprintLag>,
+    /// The Locations of objects that stand beside the lot of their root.
+    #[cfg(native_stubs)]
+    beside: HashMap<u64, slot_links::beside::Beside>,
     #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
     // Only the initial segment has native save ordinals. Later slots belong to scripts.
@@ -1088,6 +1091,8 @@ impl SavedNativeReader {
             lanes: HashMap::new(),
             #[cfg(native_stubs)]
             footprint_lag: HashMap::new(),
+            #[cfg(native_stubs)]
+            beside: HashMap::new(),
             #[cfg(native_stubs)]
             spatial_guids,
             #[cfg(any(native_stubs, test))]
@@ -2988,6 +2993,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 #[cfg(native_stubs)]
                 reader.footprint_lag.remove(&object.guid);
                 #[cfg(native_stubs)]
+                reader.beside.remove(&object.guid);
+                #[cfg(native_stubs)]
                 created_sim::remove(reader, object.guid);
                 #[cfg(native_stubs)]
                 scene_entry::forget(reader, object.guid);
@@ -3081,6 +3088,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader.look_bindings.get_mut().remove(&guid);
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
+    reader.beside.remove(&guid);
     reader.tree_bounds.remove(&guid);
     reader.joined_managers.remove(&guid);
     reader.visual_bindings.remove(&guid);
@@ -3229,6 +3237,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
+    reader.beside.remove(&guid);
     reader.shape_poses.remove(&guid);
     reader.lanes.remove(&guid);
     reader.components.remove(&guid);
@@ -6136,6 +6145,12 @@ impl Reader {
             return self.own_location_fields(object, location);
         };
         let mut fields = self.own_location_fields(root, root_location)?;
+        #[cfg(native_stubs)]
+        if slot_links::beside::entry(self, object.guid, fields.lot)
+            == Some(slot_links::beside::Beside::NoLot)
+        {
+            return Some(SavedPlacedLocation::outside(i32::MAX));
+        }
         if fields.lot == 0 {
             // Leaving a lot resets the child's level. When both lot IDs
             // are already zero the child keeps its own level.

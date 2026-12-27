@@ -361,13 +361,13 @@ pub(super) fn first_shapes(
         None
     };
     if let Some([_, [_, top, _]]) = bounds {
-        let raised = crate::save_resource_scope::active_package()
+        let package = crate::save_resource_scope::active_package().ok().flatten();
+        let package = package.ok_or("no_floor")?;
+        let at = pose.position;
+        // Beside its lot an object may still have the height that it had there.
+        let raised = crate::save_handles::height_above_level_on_lot(&package, lot, at, level)
             .ok()
-            .flatten()
-            .and_then(|package| {
-                let at = pose.position;
-                crate::save_handles::height_above_level_on_lot(&package, lot, at, level).ok()
-            })
+            .or_else(|| super::slot_links::beside::height(reader, guid, lot))
             .ok_or("no_floor")?;
         let top = top + raised;
         options |= u8::from(top <= 1.54) << 1 | u8::from(top <= 1.9) << 2;

@@ -734,6 +734,16 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
 /// The lot and the level that the footprint of the object belongs to.
 #[cfg(native_stubs)]
 pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option<i32>) {
+    use super::slot_links::beside::{self, Beside};
+    let place = root_place(reader, guid);
+    match place.0.and_then(|lot| beside::entry(reader, guid, lot)) {
+        Some(Beside::NoLot) => (Some(0), Some(i32::MAX)),
+        _ => place,
+    }
+}
+
+#[cfg(native_stubs)]
+fn root_place(reader: &Reader, guid: u64) -> (Option<u64>, Option<i32>) {
     // An attached object is on the lot and level of its topmost parent, and
     // a move of that parent leaves its own cached placement behind.
     let root = reader
@@ -1568,7 +1578,7 @@ pub(super) fn place_children(reader: &mut Reader, root: u64) {
 }
 
 #[cfg(native_stubs)]
-fn leave_lot(reader: &mut Reader, guid: u64) {
+pub(super) fn leave_lot(reader: &mut Reader, guid: u64) {
     let world = &mut reader.world;
     let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
     let place = object.and_then(|object| Some((object.group, object.location?)));

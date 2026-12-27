@@ -167,6 +167,7 @@ impl Route<'_> {
     ) -> Result<u32, Unsupported> {
         let grid = world.grid()?.ok_or(Unsupported)?.cells;
         let region = u8::try_from(stops[i].key[1]).map_err(|_| Unsupported)?;
+        // The end at a shore keeps its zero point, as in the original.
         let mut run = SurfaceRun {
             points: [[0.; 2]; 2],
             cells: [0; 2],
