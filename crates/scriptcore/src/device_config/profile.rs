@@ -95,7 +95,7 @@ pub(super) fn write(name: &str, data: &[u8]) -> io::Result<()> {
 
 pub(crate) fn commit(apply: bool) {
     {
-        let state = super::state::state();
+        let mut state = super::state::state();
         let data = merged(
             read().as_deref().unwrap_or_default(),
             &state.profile_values(),
@@ -108,6 +108,7 @@ pub(crate) fn commit(apply: bool) {
             return;
         }
         *active().write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(data));
+        state.apply();
     }
     // Avoid holding the device lock when visiting scene services.
     crate::saved_native_reader::apply_device_profile();
@@ -128,5 +129,70 @@ mod tests {
         );
         assert_eq!(new,"[Other]\r\nmute = 5\r\n[OPTIONS]\r\nmute = 2\r\nresolution=123 456 60\r\n[X]\r\nmute=3\r\n");
         assert_eq!(merged("", &BTreeMap::new()), "[Options]\r\n");
+    }
+
+    const SESSION: &str = "OPENHOOD_TEST_REFLECTION_SESSION";
+
+    /// One run of the game: `first` is shown at the start, then the player
+    /// chooses `next` in the options window. Does nothing in an ordinary run.
+    #[test]
+    fn a_session_changes_the_reflections() {
+        let Ok(session) = std::env::var(SESSION) else {
+            return;
+        };
+        let (first, next) = session.split_once(' ').expect("two settings");
+        let [first, next] = [first, next].map(|n| n.parse::<u8>().expect("a setting"));
+        let shown = || u8::from(super::super::state::oh_mirror_reflections_v1() != 0);
+        assert_eq!(shown(), first);
+        let name = Some("GeneralReflections".into());
+        assert_eq!(super::super::state::set_option(name, next.into()), 1);
+        assert_eq!(shown(), first, "the option is not applied yet");
+        commit(true);
+        assert_eq!(shown(), next, "the option is applied");
+        commit(false);
+    }
+
+    #[test]
+    fn mirrors_follow_the_applied_option_now_and_after_a_restart() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("Game/Bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(
+            bin.join("GraphicsRules.sgr"),
+            "set ConfigGroup Config
+option GeneralReflections
+    setting 0
+        prop $ConfigGroup RenderReflectionsEnabled false
+    setting 1
+        prop $ConfigGroup RenderReflectionsEnabled true
+end
+setOption GeneralReflections 1
+",
+        )?;
+        let options = "[options]\ngeneralreflections = 0\n";
+        fs::write(root.path().join("Options.ini"), options)?;
+        for session in ["0 1", "1 0", "0 0"] {
+            let run = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "--nocapture"])
+                .arg("device_config::profile::tests::a_session_changes_the_reflections")
+                .env(SESSION, session)
+                .env("OPENHOOD_GAME_DIR", root.path())
+                .env("OPENHOOD_USER_DIR", root.path())
+                .env("OPENHOOD_BOOT_SCRATCH", root.path().join("scratch"))
+                .env_remove("OPENHOOD_BOOT_SAVE")
+                .output()?;
+            let text = String::from_utf8_lossy(&run.stdout);
+            anyhow::ensure!(
+                run.status.success() && text.contains("1 passed"),
+                "session {session}: {text}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+        // The profile of the player stays as it was.
+        assert_eq!(
+            fs::read_to_string(root.path().join("Options.ini"))?,
+            options
+        );
+        Ok(())
     }
 }

@@ -43,8 +43,11 @@ fn room() -> Mesh {
     }
 }
 
-/// The middle row of the picture that a camera in front of the glass sees.
-fn middle_row(curve: Option<f32>, probe_share: f32) -> Result<Vec<[u8; 4]>> {
+type Row = Vec<[u8; 4]>;
+
+/// The middle rows of two pictures: what a camera in front of the glass sees,
+/// and what one sees that looks straight at the wall from the glass.
+fn middle_rows(curve: Option<f32>, probe_share: f32) -> Result<[Row; 2]> {
     let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
@@ -71,16 +74,21 @@ fn middle_row(curve: Option<f32>, probe_share: f32) -> Result<Vec<[u8; 4]>> {
         surfaces: &surfaces,
         objects: None,
     };
-    let mut camera = CameraView::look_at([0., 0., 4.], [0.; 3], 1., [0.1, 50.])?;
-    if let Some(curve) = curve {
-        camera = camera.with_gamma_curve(GammaCurve::new([curve; 3])?);
-    }
+    let view = |eye, target| -> Result<CameraView> {
+        let camera = CameraView::look_at(eye, target, 1., [0.1, 50.])?;
+        Ok(match curve {
+            Some(curve) => camera.with_gamma_curve(GammaCurve::new([curve; 3])?),
+            None => camera,
+        })
+    };
+    let camera = view([0., 0., 4.], [0.; 3])?;
+    let direct_camera = view([0., 0., 0.5], [0., 0., 6.])?;
     let glass = MirrorGlass {
         center: Vec3::ZERO,
         normal: Vec3::Z,
         radius: 9.,
     };
-    let [picture, target] = [(); 2].map(|()| RenderTarget::new(&device, [SIDE; 2]));
+    let [picture, target, direct] = [(); 3].map(|()| RenderTarget::new(&device, [SIDE; 2]));
     let light = SceneLight {
         shadows: false,
         ..Default::default()
@@ -106,7 +114,21 @@ fn middle_row(curve: Option<f32>, probe_share: f32) -> Result<Vec<[u8; 4]>> {
         probe_share,
     };
     draw(&target, &camera, Some(mirror))?;
+    draw(&direct, &direct_camera, None)?;
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        anyhow::bail!("{error}");
+    }
+    Ok([
+        read_middle_row(&device, &queue, &target)?,
+        read_middle_row(&device, &queue, &direct)?,
+    ])
+}
 
+fn read_middle_row(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &RenderTarget,
+) -> Result<Row> {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(256 * SIDE),
@@ -128,9 +150,6 @@ fn middle_row(curve: Option<f32>, probe_share: f32) -> Result<Vec<[u8; 4]>> {
     encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., |mapped| mapped.unwrap());
     queue.submit([encoder.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely())?;
-    if let Some(error) = pollster::block_on(scope.pop()) {
-        anyhow::bail!("{error}");
-    }
     let row = (SIDE / 2 * 256) as usize;
     let bytes = buffer.slice(..).get_mapped_range()?;
     Ok(bytes[row..row + 4 * SIDE as usize]
@@ -143,17 +162,22 @@ fn middle_row(curve: Option<f32>, probe_share: f32) -> Result<Vec<[u8; 4]>> {
 #[ignore = "requires a local wgpu adapter"]
 fn a_mirror_shows_what_stands_behind_the_camera() -> Result<()> {
     for curve in [None, Some(1.)] {
-        let row = middle_row(curve, 0.)?;
+        let [row, direct] = middle_rows(curve, 0.)?;
         let [empty, .., wall] = row[..] else {
             unreachable!()
         };
         // The wall stands on the right, and nothing from behind the glass shows.
         assert!(wall[0] > 60 && wall[1] < 20 && wall[2] < 20, "{row:?}");
         assert!(empty[..3].iter().all(|&c| c < 80), "{row:?}");
-        // The curve is applied once: the glass shows the wall as a direct view does.
+        // The curve is applied once: the glass shows the wall and the empty
+        // side as a direct view does, with the sides swapped.
+        for (seen, plain) in [(wall, &direct[0]), (empty, &direct[SIDE as usize - 1])] {
+            let same = seen.iter().zip(plain).all(|(a, b)| a.abs_diff(*b) <= 2);
+            assert!(same, "{curve:?}: glass {row:?}, direct {direct:?}");
+        }
         assert!(row.iter().all(|pixel| pixel[3] == 255), "{row:?}");
     }
-    let probe = middle_row(None, 1.)?;
+    let [probe, _] = middle_rows(None, 1.)?;
     assert!(
         probe.iter().all(|pixel| *pixel == [0, 0, 255, 255]),
         "{probe:?}"

@@ -135,6 +135,7 @@ struct LiveSceneSources {
     debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
     present_recording: oh_scriptcore::recording_frame::PresentSceneV1,
     scene_settings: oh_scriptcore::ui_frame::GetSceneSettingsV1,
+    mirror_reflections: oh_scriptcore::ui_frame::MirrorReflectionsV1,
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
@@ -291,6 +292,13 @@ impl LiveSceneSources {
                 library.get::<oh_scriptcore::ui_frame::GetSceneSettingsV1>(b"oh_scene_settings_v1")
             }
             .context("find the live scene settings")?,
+            // SAFETY: this versioned export takes nothing and returns a flag.
+            mirror_reflections: *unsafe {
+                library.get::<oh_scriptcore::ui_frame::MirrorReflectionsV1>(
+                    oh_scriptcore::ui_frame::MIRROR_REFLECTIONS_SYMBOL_V1,
+                )
+            }
+            .context("find the reflections option")?,
             sims: sims::load(library)?,
             // SAFETY: the versioned symbol takes the node GUID and returns one float.
             pool_surface: *unsafe {
@@ -1546,15 +1554,6 @@ fn active_lot_high_lod(game: &Path) -> Result<bool> {
     )
 }
 
-/// The setting of the player, which is on without a profile.
-fn mirrors_show_the_scene(game: &Path) -> Result<bool> {
-    let Some(user) = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty()) else {
-        return Ok(true);
-    };
-    let shown = oh_assets::camera_profile::render_reflections_enabled(game, Path::new(&user))?;
-    Ok(shown.unwrap_or(true))
-}
-
 fn frame_light(
     live: bool,
     cached: &mut Option<bool>,
@@ -1627,8 +1626,6 @@ struct SavedSceneRenderer {
     unseen: bool,
     lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
     live_shadows: Option<bool>,
-    /// Whether the mirrors of the profile show the scene.
-    reflections: Option<bool>,
     /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
     active_lot_high_lod: Option<bool>,
     particles: particles::SceneParticles,
@@ -1684,7 +1681,6 @@ impl Rebuild for SavedSceneRenderer {
         self.bad_images = old.bad_images;
         self.portraits = Elsewhere::sharing(&self.device, &self.sim_colors)?;
         self.live_shadows = old.live_shadows;
-        self.reflections = old.reflections;
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
         self.last_view = old.last_view;
@@ -1745,7 +1741,6 @@ impl SavedSceneRenderer {
             unseen: false,
             lots: BTreeMap::new(),
             live_shadows: None,
-            reflections: None,
             active_lot_high_lod: None,
             particles: Default::default(),
             portraits,
@@ -2064,12 +2059,10 @@ impl SavedSceneRenderer {
         let cas = frame.is_some_and(|frame| frame.cas != 0);
         if cas {
             lot.set_focus_visibility(true);
-            lot.set_reflections(*self.reflections.get_or_insert_with(|| {
-                mirrors_show_the_scene(game).unwrap_or_else(|error| {
-                    eprintln!("Could not select the reflections of mirrors: {error:#}");
-                    true
-                })
-            }));
+            // The player can change the option while the room is shown.
+            lot.set_reflections(
+                live.is_some_and(|(sources, _)| (sources.mirror_reflections)() != 0),
+            );
         }
         let mut viewport = self
             .window

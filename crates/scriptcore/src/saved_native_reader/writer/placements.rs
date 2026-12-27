@@ -645,7 +645,7 @@ mod tests {
     /// Every lamp the original saved comes back out byte for byte. It holds
     /// the light resource its model names, unless a script replaced the model.
     #[test]
-    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SCRATCH"]
     fn the_lamps_of_the_original_save_are_written_as_they_were() -> Result<()> {
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
         let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path))?;
