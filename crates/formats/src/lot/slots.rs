@@ -27,6 +27,14 @@ pub struct StaticSlot {
 }
 
 impl StaticSlot {
+    /// The adjustment alone, which a child on an animated bone takes in the
+    /// frame of that bone. The bone already carries the recorded matrix.
+    pub fn adjustment(&self) -> Option<[[f32; 4]; 3]> {
+        self.offset?;
+        let matrix = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        Some(Self { matrix, ..*self }.frame())
+    }
+
     /// The frame of the slot in its owner: the recorded matrix, which the
     /// adjustment turns about X, Y and Z of the owner and then moves.
     pub fn frame(&self) -> [[f32; 4]; 3] {
@@ -89,11 +97,14 @@ impl SlotTable {
     }
 
     /// Puts the slots that float on the water at `height`, the height of the
-    /// water in the frame of the owner. They then are slots like any other.
+    /// water in the frame of the owner, wherever an adjustment moves them. They
+    /// then are slots like any other.
     pub fn float(&mut self, height: f32) {
         for slot in &mut self.containment {
             if let Some(flags) = slot.flags.as_mut().filter(|flags| **flags & ON_WATER != 0) {
                 *flags &= !ON_WATER;
+                slot.matrix = slot.frame();
+                slot.offset = None;
                 slot.matrix[1][3] = height;
             }
         }
@@ -128,13 +139,15 @@ impl SlotTable {
     }
 
     /// The slot an attachment by name uses: the first row with the name in
-    /// any of the five tables, each of which gives its static frame.
+    /// any of the five tables, each of which gives its static
+    /// [`frame`](StaticSlot::frame). Rows on the water have one only after
+    /// [`Self::float`].
     pub fn attachment_slot(&self, name: u32) -> Result<Option<&StaticSlot>, Error> {
         match self.named_slot(name) {
             // Bit 30 of a containment row only selects the link kind the
             // native world receives; the attached pose does not read it.
-            Some(slot) if slot.offset.is_some() || slot.flags.unwrap_or(0) & ON_WATER != 0 => {
-                Err(Error::Invalid("unsupported attachment slot adjustment"))
+            Some(slot) if slot.flags.unwrap_or(0) & ON_WATER != 0 => {
+                Err(Error::Invalid("attachment slot without a water height"))
             }
             slot => Ok(slot),
         }
@@ -373,6 +386,32 @@ mod tests {
         }
     }
 
+    /// The height of the water comes after the adjustment, which may turn and
+    /// move the slot before.
+    #[test]
+    fn an_adjusted_slot_on_the_water_keeps_the_height_of_the_water() {
+        let mut chunk = b"RSLT".to_vec();
+        for word in [4u32, 0, 1, 0, 0, 0, 33, 0, ON_WATER] {
+            chunk.extend_from_slice(&word.to_le_bytes());
+        }
+        for value in FIRST_MATRIX.into_iter().flatten() {
+            chunk.extend_from_slice(&value.to_le_bytes());
+        }
+        for word in [1u32, 0] {
+            chunk.extend_from_slice(&word.to_le_bytes());
+        }
+        for value in [10f32, 20., 30., 0., 0., 0.] {
+            chunk.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut table = parse_slot_table(&rcol(&chunk)).unwrap();
+        let mut wanted = table.named_slot(33).unwrap().frame();
+        assert_ne!(wanted, FIRST_MATRIX);
+        wanted[1][3] = 7.;
+        table.float(7.);
+        let slot = table.attachment_slot(33).unwrap().unwrap();
+        assert_eq!((slot.frame(), slot.adjustment()), (wanted, None));
+    }
+
     #[test]
     fn accepts_an_empty_routing_table() {
         let mut chunk = b"RSLT".to_vec();
@@ -475,7 +514,7 @@ mod tests {
         let last = slots.named_slot(23).unwrap();
         assert_eq!(last.bone_hash, 7);
         assert_eq!(last.offset, Some(values));
-        assert!(slots.attachment_slot(23).is_err());
+        assert_eq!(slots.attachment_slot(23).unwrap(), Some(last));
         // The same payload as routing, without the final table's two extra floats.
         chunk[8..12].copy_from_slice(&1u32.to_le_bytes());
         chunk[24..28].copy_from_slice(&0u32.to_le_bytes());
