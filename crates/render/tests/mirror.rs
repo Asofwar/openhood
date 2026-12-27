@@ -152,10 +152,7 @@ fn read_middle_row(
     device.poll(wgpu::PollType::wait_indefinitely())?;
     let row = (SIDE / 2 * 256) as usize;
     let bytes = buffer.slice(..).get_mapped_range()?;
-    Ok(bytes[row..row + 4 * SIDE as usize]
-        .chunks_exact(4)
-        .map(|pixel| pixel.try_into().expect("four channels"))
-        .collect())
+    Ok(bytemuck::cast_slice(&bytes[row..row + 4 * SIDE as usize]).to_vec())
 }
 
 #[test]
