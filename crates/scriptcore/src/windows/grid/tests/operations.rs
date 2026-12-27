@@ -122,6 +122,8 @@ fn deleting_tracks_moves_cell_payloads_but_preserves_unrelated_track_metadata() 
     assert_eq!(run(GRID_DELETE_ROWS, 1, -1, 0, 0.).0, Some(false));
     assert_eq!(run(GRID_DELETE_ROWS, 1, 0, 0, 0.).0, Some(true));
     assert_eq!(run(GRID_GET_CELL_WINDOW, 0, 1, 0, 0.).3, child);
+    // The script releases the window that it was given.
+    assert_eq!(lock(&f.windows).windows[&child].script_refs, 1);
     assert_eq!(run(GRID_DELETE_ROWS, 1, 2, 0, 0.).0, Some(true));
     assert_eq!(lock(&f.windows).windows[&child].parent, None);
     assert_eq!(run(GRID_GET_EXTRA_DATA, 1, 1, 0, 3.).3, 17);

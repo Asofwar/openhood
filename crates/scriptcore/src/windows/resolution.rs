@@ -60,16 +60,7 @@ fn set_bounds(
         .get_mut(&handle)
         .is_some_and(|window| window.set_requested_area(area));
     if changed {
-        move_window(
-            windows,
-            &|event| {
-                if event.kind == AREA_CHANGE_MESSAGE {
-                    lock(windows).retain_event(event);
-                }
-                events(event);
-            },
-            handle,
-        );
+        move_window(windows, events, handle);
     }
 }
 
@@ -288,6 +279,7 @@ mod tests {
             );
             messages.borrow_mut().push(event.window);
         };
+        let callback = |event| post(&windows, event, callback);
         resize_with(&windows, &callback, 1600, 900);
         assert_eq!(messages.take(), order);
         resize_with(&windows, &callback, 1600, 900);

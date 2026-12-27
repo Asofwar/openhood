@@ -241,20 +241,34 @@ fn send_to_script(event: UiEvent) {
 
 fn script_reply(event: UiEvent) -> i32 {
     SCRIPT_EVENTS.get().map_or(0, |sink| {
-        sink(
-            event.window,
-            event.kind,
-            event.source,
-            event.destination,
-            event.argument,
-            event.second,
-            event.third,
-            event.area[0],
-            event.area[1],
-            event.area[2],
-            event.area[3],
-        )
+        post(&WINDOWS, event, |event| {
+            sink(
+                event.window,
+                event.kind,
+                event.source,
+                event.destination,
+                event.argument,
+                event.second,
+                event.third,
+                event.area[0],
+                event.area[1],
+                event.area[2],
+                event.area[3],
+            )
+        })
     })
+}
+
+/// The one way of an event to the script. Whatever the event is, the script
+/// releases the references taken here: without them a window that only the
+/// script holds would go with its layout.
+fn post<T>(
+    windows: &Mutex<WindowRegistry>,
+    event: UiEvent,
+    script: impl FnOnce(UiEvent) -> T,
+) -> T {
+    lock(windows).retain_event(event);
+    script(event)
 }
 
 struct Window {
@@ -5653,6 +5667,45 @@ mod tests {
         registry.release_result(retained);
         assert!(!registry.windows.contains_key(&retained));
         assert!(registry.destroy_layout(layout));
+        Ok(())
+    }
+
+    /// `CatalogProductFilter` keeps its cells in a list until all are made.
+    /// The collector may finalize their layouts before the first one gets
+    /// into the grid.
+    #[test]
+    fn a_control_held_only_by_its_script_outlives_its_layout() -> Result<()> {
+        let windows = Mutex::new(WindowRegistry::new());
+        // The script keeps the reference of its first wrapper of a window and
+        // returns those of all later lookups.
+        let wrapped = RefCell::new(BTreeSet::new());
+        let wrap = |handle| {
+            if handle != 0 && !wrapped.borrow_mut().insert(handle) {
+                lock(&windows).release_result(handle);
+            }
+        };
+        let script = |event: UiEvent| {
+            post(&windows, event, |event| {
+                wrap(event.source);
+                wrap(event.destination);
+                lock(&windows).release_result(event.window);
+            });
+        };
+        let layout = build_layout(&windows, &script, &parse_layout(LAYOUT)?, None).unwrap();
+        let cell = {
+            let mut registry = lock(&windows);
+            let result = registry.exported_window(layout, 1);
+            registry.retain_result(result)
+        };
+        wrap(cell);
+        assert!(lock(&windows).destroy_layout(layout));
+        assert!(lock(&windows).windows.contains_key(&cell));
+        add_child(&windows, &script, MAIN_WINDOW, cell);
+        assert!(lock(&windows).windows[&cell].attached);
+        grid::remove_child(&windows, &script, MAIN_WINDOW, cell);
+        assert_eq!(lock(&windows).windows[&cell].script_refs, 1);
+        lock(&windows).release_result(cell);
+        assert!(!lock(&windows).windows.contains_key(&cell));
         Ok(())
     }
 

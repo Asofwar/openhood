@@ -1858,12 +1858,13 @@ pub(super) fn grid_generic_with(
             registry.layout_text_cells(handle);
             Some(true)
         }
-        // A kind 1 cell returns its window.
+        // A kind 1 cell returns its window with a reference for the script.
         GRID_GET_CELL_WINDOW => match window.grid.cells.get(&(*first, *second)) {
             Some(Cell {
                 window: Some(cell), ..
             }) => {
                 *third = *cell;
+                registry.retain_result(Some(*third));
                 Some(true)
             }
             _ => Some(false),
