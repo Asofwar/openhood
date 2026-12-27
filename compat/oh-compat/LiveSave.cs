@@ -120,9 +120,17 @@ namespace OpenHood.Compat
                     .GetProperty("Instance", Static).GetValue(null, null);
                 object options = Get(responder, "OptionsModel");
                 if (string.IsNullOrEmpty((string)Get(options, "SaveName")))
-                    options.GetType().GetProperty("SaveName").SetValue(options, Path.GetFileName(id), null);
+                    options.GetType().GetProperty("SaveName").SetValue(options, SlotName(id), null);
                 return true;
             }
+        }
+
+        // The main menu opens a slot of the store by its revision, whose folder
+        // does not carry the name that the player gave.
+        private static string SlotName(string id)
+        {
+            string name = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SLOT");
+            return string.IsNullOrEmpty(name) ? Path.GetFileName(id) : name;
         }
 
         // A new game has no slot, and nobody answers here: it takes the name that
