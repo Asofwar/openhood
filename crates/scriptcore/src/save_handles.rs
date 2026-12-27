@@ -525,8 +525,21 @@ type StaticSlotMatrix = ((u64, u32, bool), [[f32; 4]; 3]);
 
 /// The static frames of the saved links. `resting_bone` gives the rest pose of
 /// a rig bone, for a bone that no slot of its owner follows.
+/// The height of the sea in the frame of every object that stands by itself.
+fn sea_from(objects: &[NativeObjectState], sea: Option<f32>) -> HashMap<u64, f32> {
+    let Some(sea) = sea else {
+        return HashMap::new();
+    };
+    objects
+        .iter()
+        .filter_map(|object| Some((object.guid, sea - object.world_transform()?.position[1])))
+        .collect()
+}
+
+/// `water` has the height of the sea in the frame of each parent.
 fn saved_static_slots(
     objects: &[SavedWorldObject],
+    water: &HashMap<u64, f32>,
     mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
     mut resting_bone: impl FnMut(Tgi, u32) -> Option<[[f32; 4]; 3]>,
 ) -> Vec<StaticSlotMatrix> {
@@ -560,11 +573,52 @@ fn saved_static_slots(
                 rows.and_then(|rows| Some(rows.bone_slot(name)?.matrix))
                     .or_else(|| resting_bone(*rigs.get(&parent)?, name))
             } else {
-                rows?.static_placement_matrix(name)
+                let rows = rows?;
+                rows.static_placement_matrix(name).or_else(|| {
+                    let mut rows = rows.clone();
+                    rows.float(*water.get(&parent)?);
+                    rows.static_placement_matrix(name)
+                })
             };
             matrix.map(|matrix| (link, matrix))
         })
         .collect()
+}
+
+fn slot_table(key: Tgi) -> Option<lot::SlotTable> {
+    crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
+}
+
+/// Frees every object that was saved in a slot its parent does not have. TS3W
+/// passes over such a link, so the object hangs on nothing and its local pose is
+/// that in the world.
+fn free_lost_children(
+    objects: &mut [NativeObjectState],
+    mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
+) {
+    let tables: HashMap<u64, Tgi> = objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.slot_resource?)))
+        .filter(|(_, key)| key.type_id == lot::RSLT_TYPE)
+        .collect();
+    let mut read = HashMap::new();
+    for object in objects {
+        let Some(transform) = object.transform.as_mut() else {
+            continue;
+        };
+        // A link to a rig bone goes by other rules.
+        let Some(parent) = transform.parent.filter(|parent| parent.flags[1] == 0) else {
+            continue;
+        };
+        let Some(&key) = tables.get(&parent.guid) else {
+            continue;
+        };
+        let table = read.entry(key).or_insert_with(|| load(key));
+        // An unread table tells nothing about its slots.
+        if matches!(table, Some(table) if !table.contains_name(parent.slot_hash)) {
+            transform.parent = None;
+        }
+    }
 }
 
 fn saved_resting_bone(rig: Tgi, bone: u32) -> Option<[[f32; 4]; 3]> {
@@ -688,21 +742,13 @@ fn saved_lot_point(
     })?;
     let desc = lot::parse_description(&bytes)?;
     let diving_lot = (desc.class, desc.subtype) == (1, Some(0x50));
-    if for_room {
-        let submerged_boundary = if desc.version >= 58 {
-            *desc
-                .tail
-                .get(9)
-                .context("truncated LDES floor boundary flag")?
-                != 0
-        } else {
-            false
-        };
-        ensure!(
-            !diving_lot && !submerged_boundary,
-            "unsupported water-aware room level selection"
-        );
-    }
+    let submerged = for_room
+        && desc.version >= 58
+        && *desc
+            .tail
+            .get(9)
+            .context("truncated LDES floor boundary flag")?
+            != 0;
     let lot = SavedLotFootprint {
         frame: NativeGroupFrame {
             origin: desc.origin,
@@ -738,7 +784,13 @@ fn saved_lot_point(
                 .context("missing terrain height at position")?,
         )
     };
-    let level = if for_room {
+    let level = if for_room && (diving_lot || submerged) {
+        // Open water raises the mark between level 0 and the level above it,
+        // except in a pool of a lot whose ground is under water.
+        let view = crate::route_search::world_lot::LotView::read(package, lot_id)
+            .context("missing lot description")?;
+        view.nearest_level(view.local(position), false).ok()
+    } else if for_room {
         heights.nearest_level([x, y, z], lowest, ground)
     } else {
         heights.level_at([x, y, z], lowest, ground)
@@ -2140,6 +2192,10 @@ fn wall_side([x0, z0]: [i32; 2], [x1, z1]: [i32; 2]) -> ([i32; 2], usize) {
 }
 
 /// Samples the ordered room pairs separated by the door's directed wall cutouts.
+///
+/// A pair with another mode than 0 is passed over; the tall stable doors have
+/// such pairs behind the ordinary ones. The original still counts them in the
+/// length of its array, and what it holds there was never written.
 pub(super) fn door_rooms_on_lot(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -2190,7 +2246,9 @@ pub(super) fn door_rooms_on_lot(
     };
     let mut pairs = Vec::with_capacity(cutouts.len().div_ceil(2) * 2);
     for (index, cutout) in cutouts.iter().step_by(2).enumerate() {
-        ensure!(cutout.mode == 0, "unsupported wall cutout mode");
+        if cutout.mode != 0 {
+            continue;
+        }
         let [start, end] =
             rotate_door_segment([cutout.start, cutout.end], pose.octant, index as u32);
         let [a, b] = [vertex(start)?, vertex(end)?];
@@ -2598,6 +2656,30 @@ fn clear_street_places(
         });
         if !on_lot {
             clear_lot_place(location);
+        }
+    }
+}
+
+/// Gives every Sim on a lot the point under it, as the loader of TS3W does.
+/// The saved one is off when the lot was turned after the world was saved.
+fn follow_sims(objects: &mut [NativeObjectState], footprints: &HashMap<u64, SavedLotFootprint>) {
+    for object in objects.iter_mut().filter(|object| object.spatial.sim) {
+        let Some(transform) = object.transform.filter(|t| t.parent.is_none()) else {
+            continue;
+        };
+        let Some(location) = object.location.as_mut() else {
+            continue;
+        };
+        if location.flags & 0x80 != 0 || location.level == i32::MAX {
+            continue;
+        }
+        // Two lots that share the point are told apart by their order later.
+        let Ok((_, _, point)) = saved_lot_at_position(footprints, transform.position, || None)
+        else {
+            continue;
+        };
+        if !is_saved_point(point, [location.x, location.z]) {
+            [location.x, location.z] = point;
         }
     }
 }
@@ -3325,7 +3407,9 @@ pub(crate) fn stage_native_world(
     let mut objects = native_states(&saved.objects, &groups, &lot_frames)?;
     if lot_footprints.len() == saved_lots.len() {
         clear_street_places(&mut objects, global_object_group, &lot_footprints);
+        follow_sims(&mut objects, &lot_footprints);
     }
+    free_lost_children(&mut objects, slot_table);
     let settled = SavedWorldRouting::settle_stairs(slot.active_world(), &mut objects);
     if settled != 0 {
         let _ = writeln!(
@@ -3333,11 +3417,10 @@ pub(crate) fn stage_native_world(
             "BOOT_STAGE\tMoved saved stairs to their bottom slots ({settled})"
         );
     }
-    let slots = saved_static_slots(
-        &saved.objects,
-        |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
-        saved_resting_bone,
-    );
+    let installed = slot.installed_base().unwrap_or(slot.active_world());
+    let sea = SavedWorldRouting::saved_sea_level(slot.active_world(), installed)?;
+    let water = sea_from(&objects, sea);
+    let slots = saved_static_slots(&saved.objects, &water, slot_table, saved_resting_bone);
     let mut world = NativeObjects::from_saved_with_links(objects, slots)?;
     restore_components(&mut world, &saved.objects);
     let restored_attachments = world
@@ -3736,6 +3819,81 @@ mod tests {
         );
         // An empty boundary table is common even on lots without a pool.
         assert_eq!(locate(&floored_lot(true, true)).unwrap(), ([0, 0], 1, 0));
+    }
+
+    #[test]
+    fn a_door_passes_over_the_cutouts_of_another_mode() {
+        let cutout = |start: f32, end: f32, mode| oh_formats::objd::DirectedWallCutout {
+            start: [start, -0.5],
+            end: [end, -0.5],
+            mode,
+            mask_key_index: 0,
+            mask: None,
+        };
+        let pair = |start, end, mode| [cutout(start, end, mode), cutout(end, start, mode)];
+        let pose = DoorRoomPose {
+            xz: [0.5, 0.5],
+            level: 0,
+            octant: 0,
+        };
+        let package = terrain_lot(0.0, None, 2, 0);
+        let rooms = |cutouts: &[_]| door_rooms_on_lot(&package, 0x77, pose, 0, cutouts).unwrap();
+        let [there, back] = [(-0.5, 0.5), (0.5, -0.5)];
+        let cutouts = [
+            pair(there.0, there.1, 0),
+            pair(there.0, there.1, 1),
+            pair(back.0, back.1, 0),
+        ];
+        assert_eq!(rooms(&cutouts.concat()), [2, 0, 0, 2]);
+    }
+
+    /// Floors at 5 and 8 in the world, the water at `water` above the lower one.
+    fn water_lot(water: f32, edit: impl FnOnce(&mut Vec<u8>)) -> oh_dbpf::Package {
+        let key = Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: 0x77,
+        };
+        let mut ldes = terrain_description([0, 1]);
+        edit(&mut ldes);
+        let edits = [(key, Some(ldes))];
+        terrain_lot(0.0, Some(water), 2, 0)
+            .with_overlay(edits)
+            .unwrap()
+    }
+
+    #[test]
+    fn open_water_moves_the_mark_between_the_lowest_two_levels() {
+        let level = |package: &oh_dbpf::Package, y| {
+            let (tile, level, room) =
+                lot_location_on_lot(package, 0x77, [0.5, y, 0.25], 0).unwrap();
+            assert_eq!((tile, room), ([0, 0], if level == 0 { 2 } else { 0 }));
+            assert_eq!(
+                room_at_lot_position(package, 0x77, [0.5, y, 0.25], 0).unwrap(),
+                room
+            );
+            level
+        };
+        // The description ends in 15 bytes of flags, the kind of the lot
+        // stands 20 bytes before them.
+        let flags = |ldes: &Vec<u8>| ldes.len() - 15;
+        // Halfway between the floors on land.
+        let land = water_lot(-1.0, |_| {});
+        assert_eq!([6.4, 6.6].map(|y| level(&land, y)), [0, 1]);
+        // Ground under water keeps a point to 0.375 below the upper floor.
+        let submerged = water_lot(1.0, |ldes| {
+            let at = flags(ldes) + 9;
+            ldes[at] = 1;
+        });
+        assert_eq!([6.6, 7.6, 7.7].map(|y| level(&submerged, y)), [0, 0, 1]);
+        // A diving lot asks no water surface, an ordinary one stays below it.
+        let point = 8.2;
+        assert_eq!(level(&water_lot(4.0, |_| {}), point), 0);
+        let diving = water_lot(4.0, |ldes| {
+            let at = flags(ldes) - 20;
+            ldes[at..at + 8].copy_from_slice(&[1, 0, 0, 0, 0x50, 0, 0, 0]);
+        });
+        assert_eq!(level(&diving, point), 1);
     }
 
     /// A copy of `terrain_lot` whose level 0 tile (0, 0) has fountain
@@ -5445,6 +5603,7 @@ mod tests {
             .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
         let matrices = saved_static_slots(
             &saved.objects,
+            &HashMap::new(),
             |key| {
                 load(key)
                     .ok()
@@ -5565,6 +5724,7 @@ mod tests {
         let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
         let frames: HashMap<_, _> = saved_static_slots(
             &saved.objects,
+            &HashMap::new(),
             |key| {
                 crate::slots::find_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
                     .ok()?
@@ -6414,6 +6574,215 @@ mod tests {
         for index in 1..5 {
             assert_eq!(objects[index].location, before[index].location);
         }
+    }
+
+    /// The figures are those of a resident of Roaring Heights, whose lot has
+    /// ten times the turn that it had when she was saved.
+    #[test]
+    fn a_sim_takes_the_point_under_it_on_a_lot_that_was_turned() {
+        let lot = SavedLotFootprint {
+            frame: NativeGroupFrame {
+                origin: [1447.0, 23.895_264, 1034.0],
+                heading: 0.000_872_664_7,
+            },
+            dimensions: [30, 30],
+            level_range: [0, 1],
+        };
+        let object = |guid, sim, flags| NativeObjectState {
+            guid,
+            group: 90,
+            group_origin: [0.0; 3],
+            group_heading: 0.0,
+            destination_frame: Some(NativeGroupFrame::default()),
+            spatial: NativeSpatialComponents {
+                sim,
+                ..Default::default()
+            },
+            sacs: false,
+            audio: false,
+            lighting_dimmer: None,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: Some(NativeTransform {
+                position: [1464.5, 23.899_029, 1063.5],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent: None,
+            }),
+            location: Some(NativeLocation {
+                flags,
+                x: 17.497_425,
+                z: 29.501_528,
+                level: 0,
+            }),
+        };
+        let mut objects = [
+            object(1, true, 2),
+            object(2, true, 0x82),
+            object(3, false, 2),
+        ];
+        let before = [objects[1].location, objects[2].location];
+        let lots = HashMap::from([(42, lot)]);
+        super::follow_sims(&mut objects, &lots);
+        let point = objects[0].location.map(|l| [l.x, l.z]).unwrap();
+        for (got, wanted) in std::iter::zip(point, [17.474_25, 29.515_26]) {
+            assert!((got - wanted).abs() < 0.001, "{point:?}");
+        }
+        assert_eq!([&objects[1], &objects[2]].map(|o| o.location), before);
+        let world = NativeObjects::from_saved(objects).unwrap();
+        let sim = world.get(world.handle_for_guid(1).unwrap()).unwrap();
+        let place = super::saved_place(sim, &world, 90, &lots, || None, |_| true);
+        assert_eq!(place.err(), None);
+    }
+
+    #[test]
+    fn a_saved_child_in_a_slot_on_the_water_has_a_pose() {
+        const SLOT: u32 = 5;
+        let key = Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 1,
+        };
+        let state = |guid, y, parent| NativeObjectState {
+            guid,
+            group: 90,
+            group_origin: [0.0; 3],
+            group_heading: 0.0,
+            destination_frame: Some(NativeGroupFrame::default()),
+            spatial: NativeSpatialComponents::default(),
+            sacs: false,
+            audio: false,
+            lighting_dimmer: None,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: Some(NativeTransform {
+                position: [1.0, y, 3.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent,
+            }),
+            location: None,
+        };
+        let link = NativeParent {
+            guid: 1,
+            slot_hash: SLOT,
+            flags: [1, 0],
+        };
+        let states = [state(1, 7.0, None), state(2, 0.0, Some(link))];
+        let recorded = || crate::saved_world_objects::tests::recorded(&[]).unwrap();
+        let post = SavedWorldObject {
+            guid: 1,
+            slots: Some(key),
+            ..recorded()
+        };
+        let boat = SavedWorldObject {
+            guid: 2,
+            transform: Some(lot::PlacementTransform {
+                position: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent: Some(lot::ParentSlot {
+                    object_id: 1,
+                    slot_hash: SLOT,
+                    flags: [1, 0],
+                }),
+            }),
+            ..recorded()
+        };
+        let saved = [post, boat];
+        let table = |_| {
+            let mut table = lot::SlotTable::default();
+            table.containment.push(lot::StaticSlot {
+                name_hash: SLOT,
+                bone_hash: 0,
+                flags: Some(0x0088_0008),
+                matrix: [[1., 0., 0., 9.], [0., 1., 0., 4.], [0., 0., 1., 0.]],
+                offset: None,
+            });
+            Some(table)
+        };
+        let place = |sea| {
+            let water = super::sea_from(&states, sea);
+            let slots = super::saved_static_slots(&saved, &water, table, |_, _| None);
+            NativeObjects::from_saved_with_links(states.clone(), slots)
+                .unwrap()
+                .world_pose(2)
+                .map(|pose| pose.position)
+        };
+        assert_eq!(place(Some(5.5)), Some([11.0, 5.5, 6.0]));
+        assert_eq!(place(None), None, "a world without water gives no height");
+    }
+
+    #[test]
+    fn a_child_in_a_slot_that_its_parent_lacks_hangs_on_nothing() {
+        const SLOT: u32 = 5;
+        let table = |name_hash| {
+            let mut table = lot::SlotTable::default();
+            table.containment.push(lot::StaticSlot {
+                name_hash,
+                bone_hash: 0,
+                flags: Some(1),
+                matrix: [[1., 0., 0., 9.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
+                offset: None,
+            });
+            table
+        };
+        let resource = |instance| Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance,
+        };
+        let object = |guid, parent: Option<(u64, bool)>, slots: u64| NativeObjectState {
+            guid,
+            group: 90,
+            group_origin: [0.0; 3],
+            group_heading: 0.0,
+            destination_frame: Some(NativeGroupFrame::default()),
+            spatial: NativeSpatialComponents::default(),
+            sacs: false,
+            audio: false,
+            lighting_dimmer: None,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: (slots != 0).then(|| resource(slots)),
+            managed_record: None,
+            transform: Some(NativeTransform {
+                position: [1.0, 2.0, 3.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                parent: parent.map(|(guid, bone)| NativeParent {
+                    guid,
+                    slot_hash: SLOT,
+                    flags: [1, u8::from(bone)],
+                }),
+            }),
+            location: None,
+        };
+        // Holders with the slot, without it and with a table that cannot be read.
+        let mut objects = [
+            object(1, None, 1),
+            object(2, None, 2),
+            object(3, None, 3),
+            object(11, Some((1, false)), 0),
+            object(12, Some((2, false)), 0),
+            object(13, Some((3, false)), 0),
+            object(14, Some((2, true)), 0),
+        ];
+        super::free_lost_children(&mut objects, |key| match key.instance {
+            1 => Some(table(SLOT)),
+            2 => Some(table(SLOT + 1)),
+            _ => None,
+        });
+        let holders = objects
+            .each_ref()
+            .map(|o| o.transform.unwrap().parent.map(|parent| parent.guid));
+        assert_eq!(holders[3..], [Some(1), None, Some(3), Some(2)]);
+        let world = NativeObjects::from_saved(objects).unwrap();
+        assert_eq!(world.world_pose(12).unwrap().position, [1.0, 2.0, 3.0]);
+        assert!(world.world_pose(13).is_none());
     }
 
     #[test]

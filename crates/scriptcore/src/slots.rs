@@ -840,6 +840,60 @@ mod tests {
     }
 
     #[test]
+    fn an_object_in_a_slot_on_the_water_stands_at_the_height_of_the_sea() -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, object_position, slot_links, stage_object, SavedNativeReader,
+            TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 3,
+        };
+        let mut writer = PackageWriter::new();
+        let bytes = adjusted_table(7, 0, [0, 1, 0], 0x0080_0000, None);
+        writer.add(key, &bytes, false)?;
+        let package = Package::from_bytes(writer.finish()?)?;
+        let _mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        routing.sea_level = Some(13.0);
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            Some(routing),
+        )?;
+        let stage = |slots| -> Result<u64> {
+            let class = Tgi {
+                type_id: oh_formats::types::OBJK,
+                ..key
+            };
+            let look = Appearance::from_catalog(false, false);
+            Ok(stage_object(class, None, Some(slots), None, true, look)?.guid)
+        };
+        let (post, boat) = (stage(Some(key))?, stage(None)?);
+        for (guid, x) in [(post, 4.0), (boat, 90.0)] {
+            assert_eq!(
+                add_object_to_managers(guid, 1, [x, 6.0, 2.0], [0.0, 0.0, 1.0]),
+                1
+            );
+        }
+        assert_eq!(slot_links::attach_to_slot(boat, post, 7, 1, 0), 0);
+        assert_eq!(object_position(boat), [4.0, 13.0, 2.0]);
+        assert!(reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn bone_slots_do_not_reapply_their_model_space_matrix() -> Result<()> {
         for row in [[0, 1, 0], [0, 0, 1]] {
             let bound = attachment_frame(&table(1, 3, row), 1)?.unwrap();

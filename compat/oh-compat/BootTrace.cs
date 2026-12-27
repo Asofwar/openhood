@@ -64,6 +64,8 @@ namespace OpenHood.Compat
             internal string FirstSavedPostLoadQuery;
             // A new game has no stacks to continue, and its clock stands until the world is entered.
             internal bool NewGame;
+            // The class of every script that a new game creates in its turn.
+            internal Dictionary<ulong, string> NewScripts;
             // The lot of the first frames of a new game, which has no household yet.
             internal ulong StartLot;
             // Objects of a new game whose script did not start, by class.
@@ -1236,7 +1238,7 @@ namespace OpenHood.Compat
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
             var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household,
-                NewGame = newScripts != null };
+                NewGame = newScripts != null, NewScripts = newScripts };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;
@@ -2051,7 +2053,17 @@ namespace OpenHood.Compat
             object proxy;
             lock (scope.Proxies)
             {
-                if (!scope.Proxies.TryGetValue(guid, out proxy) || !scope.RemovedSaved.Add(guid))
+                if (!scope.Proxies.TryGetValue(guid, out proxy))
+                {
+                    // An earlier script of a new game destroys an object before
+                    // its turn. The original then never creates its script.
+                    if (scope.NewScripts == null || !scope.NewScripts.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
+                        return 0;
+                    if (scope.Readiness != null)
+                        scope.Readiness.Remove(guid);
+                    return 1;
+                }
+                if (!scope.RemovedSaved.Add(guid))
                     return 0;
                 if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
                 {

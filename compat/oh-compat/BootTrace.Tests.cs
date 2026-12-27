@@ -1271,7 +1271,8 @@ public static class BootTraceTests
         var barrierType = boot.Assembly.GetType("OpenHood.Compat.WorldReadyBarrier", true);
         var barrier = Activator.CreateInstance(barrierType, true);
         scope.GetType().GetField("Readiness", instance).SetValue(scope, barrier);
-        var classes = new Dictionary<ulong, string> { { 30, "Throws" }, { 31, "Works" }, { 32, "Refuses" } };
+        var classes = new Dictionary<ulong, string> { { 30, "Throws" }, { 31, "Works" }, { 32, "Refuses" }, { 33, "Destroyed" } };
+        scope.GetType().GetField("NewScripts", instance).SetValue(scope, classes);
         barrierType.GetMethod("Block", instance).Invoke(barrier, null);
         foreach (ulong id in classes.Keys)
             barrierType.GetMethod("AddCreated", instance).Invoke(barrier, new object[] { id, true });
@@ -1282,12 +1283,16 @@ public static class BootTraceTests
         scopeField.SetValue(null, scope);
         try
         {
-            Require(!run(30) && run(7) && run(31) && !run(32), "only the working scripts start");
+            var remove = boot.GetMethod("RemoveSavedObjectProxy", statics);
+            Func<ulong, int> destroy = id => (int)remove.Invoke(null, new object[] { id });
+            Require(destroy(33) == 1 && destroy(33) == 0 && destroy(99) == 0,
+                "an object can be destroyed once before its script is created");
+            Require(!run(30) && run(7) && run(31) && !run(32) && !run(33), "only the working scripts start");
             Require(string.Join(",", NewScriptProxy.Calls.ToArray()) == "30 Throws,7 loaded,31 Works,32 Refuses",
                 "each object starts at its turn, a restored one through its post-load");
             Require(proxies.Count == 2 && proxies.ContainsKey(31), "a script that did not start leaves its object");
             var order = (ulong[])boot.GetMethod("WithoutFailedScripts", statics)
-                .Invoke(null, new object[] { scope, new ulong[] { 30, 7, 31, 32 } });
+                .Invoke(null, new object[] { scope, new ulong[] { 30, 7, 31, 32, 33 } });
             Require(order.Length == 2 && order[0] == 7 && order[1] == 31, "only started scripts are published");
             barrierType.GetMethod("CompletePublished", instance).Invoke(barrier, new object[] { order });
             Require((int)barrierType.GetProperty("Pending", instance).GetValue(barrier, null) == -1,

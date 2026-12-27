@@ -218,11 +218,13 @@ pub(crate) fn stage(
         state.managed_record = Some(NEW_SCRIPT_RECORD);
     }
     clear_street_places(&mut states, placed.global_group, &described.footprints);
-    let slots = saved_static_slots(
-        &placed.objects,
-        |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
-        saved_resting_bone,
+    follow_sims(&mut states, &described.footprints);
+    free_lost_children(&mut states, slot_table);
+    let water = sea_from(
+        &states,
+        SavedWorldRouting::saved_sea_level(package, package)?,
     );
+    let slots = saved_static_slots(&placed.objects, &water, slot_table, saved_resting_bone);
     let mut world = NativeObjects::from_saved_with_links(states, slots)?;
     restore_components(&mut world, &placed.objects);
 
