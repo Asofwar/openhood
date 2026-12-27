@@ -164,7 +164,12 @@ fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
         (5, 0.25, f32::MIN)
     );
     // No world has told its sky yet, or the last one is still there.
-    crate::clouds::read_sky(&crate::clouds::state_files(0, ""), |_| None, |_| None);
+    crate::clouds::read_sky(
+        Default::default(),
+        &crate::clouds::state_files(0, ""),
+        |_| None,
+        |_| None,
+    );
     assert!(!snapshot(id)?.environment.haze.known());
     let ini = |name: &str| {
         let far = if name.contains("Clear") { 4500 } else { 1000 };
@@ -174,7 +179,12 @@ fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
         }
         Some(text.into_bytes())
     };
-    crate::clouds::read_sky(&crate::clouds::state_files(0, ""), |_| None, ini);
+    crate::clouds::read_sky(
+        Default::default(),
+        &crate::clouds::state_files(0, ""),
+        |_| None,
+        ini,
+    );
     crate::clouds::start([1., 0., 0., 0., 0.], 8.);
     values[index::PRECIPITATION_FOG] = 0.4;
     assert!(weather::with(|settings| settings.set(&values)));
@@ -204,7 +214,12 @@ fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
         Some((tracks.map(track).concat() + fog).into_bytes())
     };
     assert!(!snapshot(id)?.environment.water.known());
-    crate::clouds::read_sky(&crate::clouds::state_files(0, ""), |_| None, day);
+    crate::clouds::read_sky(
+        Default::default(),
+        &crate::clouds::state_files(0, ""),
+        |_| None,
+        day,
+    );
     let water = snapshot(id)?.environment.water;
     assert!(water.known());
     assert_eq!(water.tint, [0.2, 0., 0.]);
@@ -212,6 +227,11 @@ fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
     let [now, next] = snapshot(id)?.environment.sky;
     assert_eq!((now.known, now.light), (1, [0.2, 0., 0.]));
     assert!(next.known == 1 && next.hour != now.hour);
-    crate::clouds::read_sky(&crate::clouds::state_files(0, ""), |_| None, |_| None);
+    crate::clouds::read_sky(
+        Default::default(),
+        &crate::clouds::state_files(0, ""),
+        |_| None,
+        |_| None,
+    );
     Ok(())
 }

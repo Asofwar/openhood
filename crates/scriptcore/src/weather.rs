@@ -190,6 +190,7 @@ pub(crate) fn frame(hours: f32, seconds: f32, sunrise: f32, sunset: f32) -> f32 
 }
 
 /// What the sky gives the scene at game hour `hour` of the mounted world.
+#[cfg(native_stubs)]
 pub(crate) fn sky(hour: f32, values: &[f32]) -> crate::clouds::Scene {
     let times =
         crate::save_resource_scope::sky_times().unwrap_or(crate::sky_time::SkyTimes::UNLOADED);
@@ -199,6 +200,8 @@ pub(crate) fn sky(hour: f32, values: &[f32]) -> crate::clouds::Scene {
         sunset: times.sunset + values[index::SUNSET_OFFSET],
         fog: values[index::FOG],
         falling: values[index::PRECIPITATION_FOG],
+        phase: crate::lunar_cycle::shown(),
+        seconds: crate::game_time::shader_seconds(),
     })
 }
 

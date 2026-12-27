@@ -197,6 +197,12 @@ pub(crate) fn phase() -> i32 {
     with(|moon| moon.phase(installed))
 }
 
+/// The phase in the sky, none without the pack.
+#[cfg(native_stubs)]
+pub(crate) fn shown() -> Option<i32> {
+    installed().then(phase)
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn days_until_full() -> i32 {
     with(|moon| moon.days_until_full())

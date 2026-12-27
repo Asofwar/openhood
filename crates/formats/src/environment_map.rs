@@ -25,6 +25,9 @@ pub enum Row {
     Water = 7,
     /// The reflection of the sun and the moon in the water.
     SunMoonReflection = 9,
+    /// The disc of the sun and the halo round it.
+    Sun = 12,
+    Halo = 14,
     SkyLight = 17,
     HorizonLight = 19,
     SkyDark = 21,
@@ -56,16 +59,31 @@ impl<'a> EnvironmentMap<'a> {
 
     /// The normalized RGB of a row at noon, up to 1.5.
     pub fn noon(self, row: Row) -> [f32; 3] {
-        self.color(row, HOURS / 2)
+        self.color(row as usize, HOURS / 2)
     }
 
     /// The hours of the day with the normalized RGB of a row, up to 1.5.
     pub fn day(self, row: Row) -> impl Iterator<Item = (f32, [f32; 3])> + 'a {
+        self.hours(row as usize)
+    }
+
+    /// The day of a tint of the lower (0) or the upper (1) cloud layer: away
+    /// from the sun and towards it, the same two at the horizon, the shadow.
+    pub fn cloud_day(
+        self,
+        layer: usize,
+        tint: usize,
+    ) -> impl Iterator<Item = (f32, [f32; 3])> + 'a {
+        debug_assert!(layer < 2 && tint < 5);
+        self.hours(27 + 11 * layer + 2 * tint)
+    }
+
+    fn hours(self, row: usize) -> impl Iterator<Item = (f32, [f32; 3])> + 'a {
         (0..HOURS).map(move |column| (column as f32 / 5., self.color(row, column)))
     }
 
-    fn color(self, row: Row, column: usize) -> [f32; 3] {
-        let at = HEADER + (row as usize * COLUMNS + column) * 4;
+    fn color(self, row: usize, column: usize) -> [f32; 3] {
+        let at = HEADER + (row * COLUMNS + column) * 4;
         [2, 1, 0].map(|channel| f32::from(self.0[at + channel]) / 255. * SCALE)
     }
 }
@@ -98,6 +116,15 @@ mod tests {
         assert_eq!(day.len(), 120);
         assert_eq!(day[60], (12., map.noon(Row::Water)));
         assert_eq!(day[119], (23.8, [0.; 3]));
+        // The upper clouds start five rows and a gap after the lower ones.
+        for (row, blue) in [(27, 51), (35, 102), (38, 153), (46, 204)] {
+            bytes[128 + row * 512 + 240] = blue;
+        }
+        let map = EnvironmentMap::parse(&bytes).unwrap();
+        let noon = |layer, tint| map.cloud_day(layer, tint).nth(60).unwrap().1[2];
+        for (layer, tint, blue) in [(0, 0, 0.3), (0, 4, 0.6), (1, 0, 0.9), (1, 4, 1.2)] {
+            assert!((noon(layer, tint) - blue).abs() < 1e-6, "{layer} {tint}");
+        }
         assert!(EnvironmentMap::parse(&bytes[..BYTES - 1]).is_none());
         bytes[88] = 24;
         assert!(EnvironmentMap::parse(&bytes).is_none());

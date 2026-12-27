@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 
 mod day;
-pub(crate) use day::{Moment, Scene};
+pub(crate) use day::{Moment, Place, Scene};
 
 /// Sky hours between two random cloudiness values, unless the sky settings
 /// say otherwise.
@@ -74,6 +74,8 @@ pub(crate) struct StateFiles {
     pub(crate) light_ini: String,
     /// `Sky_<state>Sea`: the shared colors of the water of such worlds.
     pub(crate) sea_ini: String,
+    /// `Sky_<state>1` and `2`: the shared two layers of clouds of such worlds.
+    pub(crate) cloud_inis: [String; 2],
 }
 
 /// The settings files of the five sky states for a world. The future world
@@ -94,6 +96,7 @@ pub(crate) fn state_files(world_mode: u32, prefix: &str) -> [StateFiles; 5] {
         sky_ini: format!("Sky_{}Sky", SKY_STATES[index]),
         light_ini: format!("Sky_{}Light", SKY_STATES[index]),
         sea_ini: format!("Sky_{}Sea", SKY_STATES[index]),
+        cloud_inis: [1, 2].map(|layer| format!("Sky_{}{layer}", SKY_STATES[index])),
     })
 }
 
@@ -322,11 +325,12 @@ static SKY: Mutex<Option<day::Sky>> = Mutex::new(None);
 /// A world mounted: reads the day under each of its sky states. `map` reads an
 /// environment map and `ini` a settings file, both by name.
 pub(crate) fn read_sky(
+    place: Place,
     files: &[StateFiles; 5],
     map: impl Fn(&str) -> Option<Vec<u8>>,
     ini: impl Fn(&str) -> Option<Vec<u8>>,
 ) {
-    let sky = day::Sky::read(files, map, ini);
+    let sky = day::Sky::read(place, files, map, ini);
     for error in sky.errors() {
         eprintln!("SKY_FAIL {error}");
     }
@@ -336,8 +340,8 @@ pub(crate) fn read_sky(
 /// What the sky gives the scene at this moment.
 pub(crate) fn scene(moment: Moment) -> Scene {
     let cloudiness = with(|clouds| clouds.shown);
-    let sky = SKY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    sky.as_ref()
+    let mut sky = SKY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    sky.as_mut()
         .map_or_else(Scene::default, |sky| sky.at(cloudiness, moment))
 }
 
@@ -470,7 +474,8 @@ mod tests {
                     .and_then(|entry| package.read(entry).ok().map(|bytes| bytes.into_owned()))
             };
             let loose = game.join("GameData/Shared/NonPackaged/Ini");
-            let sky = day::Sky::read(
+            let mut sky = day::Sky::read(
+                Place::Ordinary,
                 &files,
                 |name| read(ENVIRONMENT_TEXTURE_TYPE, name),
                 |name| {
@@ -480,7 +485,7 @@ mod tests {
             );
             assert_eq!(sky.errors(), [""; 0], "{}", world.display());
             // Every world is brighter at noon than at midnight.
-            let light = |hour| {
+            let mut light = |hour| {
                 let [now, _] = sky
                     .at(
                         0.,
@@ -492,6 +497,7 @@ mod tests {
                         },
                     )
                     .sky;
+                assert_eq!(now.dome.known, 1);
                 now.light
                     .iter()
                     .chain(now.zenith.iter().flatten())
