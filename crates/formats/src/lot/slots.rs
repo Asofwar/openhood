@@ -26,6 +26,36 @@ pub struct StaticSlot {
     pub offset: Option<[f32; 6]>,
 }
 
+impl StaticSlot {
+    /// The frame of the slot in its owner: the recorded matrix, which the
+    /// adjustment turns about X, Y and Z of the owner and then moves.
+    pub fn frame(&self) -> [[f32; 4]; 3] {
+        let Some([tx, ty, tz, rx, ry, rz]) = self.offset else {
+            return self.matrix;
+        };
+        let [(sx, cx), (sy, cy), (sz, cz)] = [rx, ry, rz].map(|angle| {
+            let (sin, cos) = f64::from(angle).sin_cos();
+            (sin as f32, cos as f32)
+        });
+        let turn = [
+            [cz * cy, cz * sx * sy - sz * cx, cz * cx * sy + sz * sx, tx],
+            [sz * cy, sz * sx * sy + cz * cx, sz * cx * sy - cz * sx, ty],
+            [-sy, cy * sx, cy * cx, tz],
+        ];
+        let [x, y, z] = self.matrix;
+        turn.map(|[a, b, c, t]| {
+            std::array::from_fn(|i| {
+                let turned = y[i] * b + x[i] * a + z[i] * c;
+                if i == 3 {
+                    turned + t
+                } else {
+                    turned
+                }
+            })
+        })
+    }
+}
+
 /// Parsed slot rows from an RSLT v4 resource.
 #[derive(Clone, Debug, Default)]
 pub struct SlotTable {
@@ -84,8 +114,7 @@ impl SlotTable {
 
     /// Resolves a static attachment using the runtime's routing-before-containment lookup.
     ///
-    /// Rows with an authored offset have no answer, and those on the water only
-    /// after [`Self::float`].
+    /// Rows on the water have an answer only after [`Self::float`].
     pub fn static_placement_matrix(&self, name: u32) -> Option<[[f32; 4]; 3]> {
         if name == 0 {
             return None;
@@ -95,7 +124,7 @@ impl SlotTable {
             .iter()
             .chain(&self.containment)
             .find(|slot| slot.name_hash == name)?;
-        (slot.offset.is_none() && slot.flags.unwrap_or(0) & ON_WATER == 0).then_some(slot.matrix)
+        (slot.flags.unwrap_or(0) & ON_WATER == 0).then(|| slot.frame())
     }
 
     /// The slot an attachment by name uses: the first row with the name in
@@ -228,6 +257,8 @@ fn read_rows(
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
     use super::*;
     use proptest::prelude::*;
 
@@ -321,8 +352,25 @@ mod tests {
         assert_eq!(slots.containment[0].matrix, SECOND_MATRIX);
         assert_eq!(slots.static_placement_matrix(14), Some(FIRST_MATRIX));
         // A same-name route with an offset still precedes the containment row.
-        assert_eq!(slots.static_placement_matrix(5), None);
+        assert_eq!(slots.routing[1].offset, Some([0.; 6]));
+        assert_eq!(slots.static_placement_matrix(5), Some(SECOND_MATRIX));
         assert_eq!(slots.static_placement_matrix(9), None);
+    }
+
+    /// Without the adjustment a saved object in such a slot has no place, and
+    /// every search around it is refused.
+    #[test]
+    fn an_adjusted_slot_places_its_child_where_the_adjustment_says() {
+        let mut table = parse_slot_table(&rcol(&mixed_block())).unwrap();
+        table.containment[0].name_hash = 6;
+        table.containment[0].offset = Some([10., 20., 30., 0., FRAC_PI_2, 0.]);
+        // The turn about Y takes +Z to +X and +X to -Z, after the move of the
+        // recorded matrix (1, 2, 3).
+        let expected = [[0., 0., 1., 13.], [0., 1., 0., 22.], [-1., 0., 0., 29.]];
+        let frame = table.static_placement_matrix(6).unwrap();
+        for (value, expected) in frame.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((value - expected).abs() < 1e-5, "{frame:?}");
+        }
     }
 
     #[test]

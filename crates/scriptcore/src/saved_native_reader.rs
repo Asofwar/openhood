@@ -7520,8 +7520,11 @@ fn range_query_candidates(
                 };
                 let current = object.and_then(|o| o.transform);
                 let saved = reader.world.saved_transform(guid);
+                let holder = current
+                    .and_then(|t| reader.world.handle_for_guid(t.parent?.guid))
+                    .and_then(|handle| reader.world.get(handle));
                 eprintln!(
-                    "QUERY_UNCERTAIN guid={guid:016X} answer={:?} indexed={} dynamic={:?} transform={:?} spatial={:?} record={record:?} parent={} saved_parent={} group={} saved_group={} local={:?} saved_local={:?} chain_gap={}",
+                    "QUERY_UNCERTAIN guid={guid:016X} answer={:?} indexed={} dynamic={:?} transform={:?} spatial={:?} record={record:?} parent={} saved_parent={} group={} saved_group={} local={:?} saved_local={:?} chain_gap={} link={:?} holder={:?}",
                     record.answer(center, radius),
                     reader.spatial_guids.contains(&guid),
                     reader.dynamic.get(&guid).map(|d| d.manager),
@@ -7535,6 +7538,8 @@ fn range_query_candidates(
                     saved.map(|t| (t.position, t.rotation)),
                     sight::chain_gap(reader, guid)
                         .map_or_else(|| "none".to_owned(), |gap| gap.to_string()),
+                    current.and_then(|t| t.parent).map(|p| (p.slot_hash, p.flags)),
+                    holder.map(|o| (o.catalog, o.slot_resource, o.transform.is_some())),
                 );
             }
         }

@@ -97,6 +97,38 @@ fn tiles(a: [f32; 2], b: [f32; 2]) -> Vec<[i32; 2]> {
     rows.flatten().collect()
 }
 
+/// The floors a flight into a basement goes through, whatever its run: the
+/// ground before its foot, and the first storey behind its head.
+fn basement_strips(flight: Flight, down: [f32; 2]) -> Result<Vec<(i32, Vec<[i32; 2]>)>> {
+    let Flight { from, to, .. } = flight;
+    if from.level < 0 || to.level >= 0 {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        from.level <= 1,
+        "a basement flight from storey {}",
+        from.level
+    );
+    let ends = [[from.x, from.z], [to.x, to.z]];
+    // A strip keeps the width of the flight.
+    let along = |end: usize, distance: f32| {
+        std::array::from_fn(|axis| {
+            if down[axis] == 0. {
+                ends[1 - end][axis]
+            } else {
+                ends[end][axis] + distance * down[axis]
+            }
+        })
+    };
+    let ground = tiles(along(1, -OPENING), ends[1]);
+    let storey = tiles(ends[0], along(0, OPENING));
+    let strips = [(0, ground), (1, storey)];
+    Ok(strips
+        .into_iter()
+        .filter(|&(level, _)| level <= from.level)
+        .collect())
+}
+
 impl Workspace {
     /// Closes the floor over a hidden flight, or opens it again.
     fn support(&mut self, flight: Flight, hide: bool) -> Result<()> {
@@ -111,19 +143,8 @@ impl Workspace {
             }
             self.set_support(&opening, from.level, hide)?;
         }
-        // A flight into a basement goes through the ground, whatever its run.
-        if from.level >= 0 && to.level < 0 {
-            ensure!(from.level == 0, "a basement flight over several levels");
-            let start = [0, 1].map(|axis| ends[1][axis] - OPENING * down[axis]);
-            // The strip keeps the width of the flight.
-            let start = [0, 1].map(|axis| {
-                if down[axis] == 0. {
-                    ends[0][axis]
-                } else {
-                    start[axis]
-                }
-            });
-            self.set_support(&tiles(start, ends[1]), 0, hide)?;
+        for (level, strip) in basement_strips(flight, down)? {
+            self.set_support(&strip, level, hide)?;
         }
         Ok(())
     }
@@ -163,5 +184,40 @@ impl Workspace {
             grid.sample(layer, x, z)
                 .is_some_and(|sectors| sectors.into_iter().any(styled))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lot::ModularStairPoint as Point;
+
+    /// A tomb of Egypt has flights from the first storey into the basement.
+    /// The state of such a flight was refused.
+    #[test]
+    fn a_flight_from_the_first_storey_opens_both_floors() {
+        let flight = |level| Flight {
+            from: Point {
+                x: 27.,
+                z: 32.,
+                level,
+            },
+            to: Point {
+                x: 32.,
+                z: 33.,
+                level: -1,
+            },
+            id: 1,
+            owner: 2,
+            orientation: 0,
+            state: None,
+        };
+        let row = |xs: std::ops::Range<i32>| xs.map(|x| [x, 32]).collect::<Vec<_>>();
+        let ground = (0, row(28..32));
+        let strips = |level| basement_strips(flight(level), [1., 0.]);
+        assert_eq!(strips(0).unwrap(), [ground.clone()]);
+        assert_eq!(strips(1).unwrap(), [ground, (1, row(27..31))]);
+        assert!(strips(-1).unwrap().is_empty());
+        assert!(strips(2).is_err());
     }
 }
