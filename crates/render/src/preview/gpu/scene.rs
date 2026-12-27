@@ -675,6 +675,9 @@ impl SceneRenderer {
         let pools: Vec<_> = (pools.into_iter())
             .map(|(batch, water)| (batch.mesh, water))
             .collect();
+        for (_, water) in &seas {
+            water.prepare(queue, camera, direction);
+        }
         let refract = !(effects.indicators.is_empty() && ghosts.is_empty() && pools.is_empty());
         {
             let mut pass = scene_pass(
@@ -712,9 +715,11 @@ impl SceneRenderer {
                 BatchPass::Material(
                     &self.resources.color,
                     bloom.map(|_| &self.resources.terrain_bloom),
-                    gamma
-                        .as_ref()
-                        .map(|_| (&self.resources.fullbright, &self.resources.interior)),
+                    // The rooms have their light maps with every curve and without one.
+                    Some((
+                        gamma.as_ref().map(|_| &self.resources.fullbright),
+                        &self.resources.interior,
+                    )),
                 ),
             );
             if let Some(plants) = plants {
@@ -1149,7 +1154,7 @@ enum BatchPass<'a> {
         &'a MaterialPipelines,
         Option<&'a TerrainBloomPipelines>,
         // FullBright and room light-map pipelines of the main color pass.
-        Option<(&'a RenderPipeline, &'a RenderPipeline)>,
+        Option<(Option<&'a RenderPipeline>, &'a RenderPipeline)>,
     ),
     Mirror {
         probe: Option<&'a GpuCube>,
@@ -1345,7 +1350,12 @@ mod tests {
     };
 
     /// A wall behind a pane, both over the whole picture. Returns its middle.
-    fn picture(light: [u8; 4], strength: f32, pane: Option<[f32; 4]>) -> Result<[u8; 4]> {
+    fn picture(
+        light: [u8; 4],
+        strength: f32,
+        pane: Option<[f32; 4]>,
+        curve: Option<GammaCurve>,
+    ) -> Result<[u8; 4]> {
         let gpu = wgpu::Instance::new(InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
@@ -1404,9 +1414,10 @@ mod tests {
                 individual_draws: false,
             }),
         };
-        // So large a coefficient leaves the values as they are.
-        let camera = CameraView::look_at([0., 0., 5.], [0.; 3], 1., [0.1, 50.])?
-            .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        let mut camera = CameraView::look_at([0., 0., 5.], [0.; 3], 1., [0.1, 50.])?;
+        if let Some(curve) = curve {
+            camera = camera.with_gamma_curve(curve);
+        }
         let target = RenderTarget::new(&device, [64; 2]);
         let light = SceneLight {
             toward_light: [0., 1., 0.],
@@ -1450,11 +1461,17 @@ mod tests {
                 .all(|&channel| (f32::from(channel) - expected).abs() <= 2.);
             assert!(close, "{pixel:?} instead of {expected}");
         };
-        near(picture([0, 0, 0, 255], 3., None)?, 0.25);
-        near(picture([51, 51, 51, 0], 3., None)?, 0.25 + 0.2 * 3.);
+        // So large a coefficient leaves the values as they are.
+        let raw = Some(GammaCurve::new([1e6; 3])?);
+        near(picture([0, 0, 0, 255], 3., None, raw)?, 0.25);
+        near(picture([51, 51, 51, 0], 3., None, raw)?, 0.25 + 0.2 * 3.);
         // A black pane of a quarter opacity leaves three quarters of the wall.
-        let shaded = picture([51, 51, 51, 0], 3., Some([0., 0., 0., 0.25]))?;
+        let shaded = picture([51, 51, 51, 0], 3., Some([0., 0., 0., 0.25]), raw)?;
         near(shaded, 0.85 * 0.75);
+        // The game has no curve in ordinary light, and the map lights the wall there too.
+        let encoded = |value: f32| value.powf(1. / 2.2);
+        near(picture([0, 0, 0, 255], 3., None, None)?, encoded(0.25));
+        near(picture([51, 51, 51, 0], 3., None, None)?, encoded(0.85));
         Ok(())
     }
 

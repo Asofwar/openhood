@@ -5,7 +5,7 @@ use oh_render::preview::{
     prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, Instance, InstanceBatch,
     InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
     SceneBatches, SceneInstances, SceneLight, SceneRenderer, SeaMaterialSource, SeaProfile,
-    StaticBatch,
+    StaticBatch, WaterLight,
 };
 
 const CORNERS: [[f32; 2]; 4] = [[-9., -9.], [9., -9.], [9., 9.], [-9., 9.]];
@@ -96,17 +96,26 @@ fn faded(blend: Blend, normal: [f32; 3], map: Option<[u8; 4]>, opacity: f32) -> 
         surfaces: &[],
         objects: Some(objects),
     };
-    stage.shot(&scene, [0., 0., 5.], [0.; 3])
+    stage.shot(&scene, [0., 0., 5.], [0.; 3], None)
 }
 
 impl Stage {
     /// The colour in the middle of the picture.
-    fn shot(&self, scene: &SceneBatches<'_>, eye: [f32; 3], target: [f32; 3]) -> Result<[f32; 3]> {
+    fn shot(
+        &self,
+        scene: &SceneBatches<'_>,
+        eye: [f32; 3],
+        target: [f32; 3],
+        water: Option<WaterLight>,
+    ) -> Result<[f32; 3]> {
         let (device, queue) = (&self.device, &self.queue);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         // So large a coefficient leaves the values as they are.
-        let view = CameraView::look_at(eye, target, 1., [0.1, 50.])?
+        let mut view = CameraView::look_at(eye, target, 1., [0.1, 50.])?
             .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        if let Some(water) = water {
+            view = view.with_water_light(water)?;
+        }
         let target = RenderTarget::new(device, [1; 2]);
         let light = SceneLight {
             shadows: false,
@@ -230,6 +239,16 @@ fn what_mixes_with_the_scene_fades_with_its_object() -> Result<()> {
 
 /// The ground of a pond seen from `eye`, `depth` below the water if there is any.
 fn pond(depth: Option<f32>, eye: [f32; 3]) -> Result<[f32; 3]> {
+    water(depth, eye, false, None)
+}
+
+/// The same for a pond or the sea in the light of an hour.
+fn water(
+    depth: Option<f32>,
+    eye: [f32; 3],
+    sea: bool,
+    light: Option<WaterLight>,
+) -> Result<[f32; 3]> {
     let stage = stage()?;
     let (device, queue, preview) = (&stage.device, &stage.queue, &stage.preview);
     let level = |y: f32, normal| Mesh {
@@ -246,7 +265,7 @@ fn pond(depth: Option<f32>, eye: [f32; 3]) -> Result<[f32; 3]> {
         mesh: &ground,
         parts: None,
     }];
-    let water;
+    let shown;
     if let Some(depth) = depth {
         let mesh = prepare_mesh(&level(0.1, [depth, 0., 0.]))?;
         let mut mesh = preview.upload(device, &mesh, &images, &[None])?;
@@ -268,10 +287,14 @@ fn pond(depth: Option<f32>, eye: [f32; 3]) -> Result<[f32; 3]> {
                 lot_wave_slopes: [0.1; 2],
             },
         };
-        preview.set_lot_water_surface((device, queue), &mut mesh, &source, 1 << 20)?;
-        water = mesh;
+        if sea {
+            preview.set_sea_surface((device, queue), &mut mesh, &source, 1 << 20)?;
+        } else {
+            preview.set_lot_water_surface((device, queue), &mut mesh, &source, 1 << 20)?;
+        }
+        shown = mesh;
         surfaces.push(StaticBatch {
-            mesh: &water,
+            mesh: &shown,
             parts: None,
         });
     }
@@ -279,7 +302,7 @@ fn pond(depth: Option<f32>, eye: [f32; 3]) -> Result<[f32; 3]> {
         surfaces: &surfaces,
         objects: None,
     };
-    stage.shot(&scene, eye, [0., 0.1, 0.])
+    stage.shot(&scene, eye, [0., 0.1, 0.], light)
 }
 
 #[test]
@@ -297,5 +320,34 @@ fn a_pond_shows_its_bed_from_above_and_the_sky_at_a_low_angle() -> Result<()> {
     );
     // At the very shore the water has no depth and cannot be seen.
     near(pond(Some(0.), low)?, dry);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_pond_and_the_sea_take_the_light_of_the_hour() -> Result<()> {
+    let low = [0., 1.1, 6.];
+    let hour = |horizon, toward_sun| WaterLight {
+        tint: horizon,
+        horizon: [horizon; 2],
+        toward_sun,
+        toward_light: [0., 1., 0.],
+        glint: [1.; 3],
+    };
+    for sea in [false, true] {
+        let shot = |light| water(Some(1.), low, sea, light);
+        let noon = shot(Some(hour([0.4; 3], [0., 1., 0.])))?;
+        let night = shot(Some(hour([0.02; 3], [0., -1., 0.])))?;
+        assert!(night[2] < noon[2] * 0.5, "{night:?} {noon:?}");
+        // The eye looks along -Z and sees the light side of the horizon there.
+        let sided = |toward_sun| {
+            shot(Some(WaterLight {
+                horizon: [[0.; 3], [0.6; 3]],
+                ..hour([0.; 3], toward_sun)
+            }))
+        };
+        let [facing, turned] = [sided([0., 0., -1.])?, sided([0., 0., 1.])?];
+        assert!(facing[2] > turned[2] + 0.1, "{facing:?} {turned:?}");
+    }
     Ok(())
 }

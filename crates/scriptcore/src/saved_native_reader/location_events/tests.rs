@@ -15,8 +15,8 @@ use oh_formats::{
     types,
 };
 use oh_world::native_objects::{
-    NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects, NativeParent,
-    NativeSpatialComponents, NativeTransform,
+    appearance::Appearance, NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects,
+    NativeParent, NativeSpatialComponents, NativeTransform,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -684,6 +684,166 @@ fn pose_at(x: f32) -> NativeTransform {
     }
 }
 
+/// Which objects the rooms of the lot are lit with.
+fn lit() -> Vec<u64> {
+    let lights = scene_entry::lights(LOT).unwrap();
+    lights.iter().map(|light| light.guid).collect()
+}
+
+const LITE: Tgi = Tgi {
+    type_id: 0x03B4_C61D,
+    group: 0,
+    instance: 9,
+};
+
+fn lamp(guid: u64) -> NativeObjectState {
+    NativeObjectState {
+        lighting_dimmer: Some(1.),
+        ..object(guid, None)
+    }
+}
+
+/// The streams of the lot name none of this.
+#[test]
+fn the_rooms_get_every_lamp_of_the_lot_as_it_is_now() -> anyhow::Result<()> {
+    use crate::saved_native_reader as native;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([lamp(1), lamp(2), object(3, None)])?;
+    with(|reader| reader.lites = vec![(2, LITE), (1, LITE)]);
+    assert_eq!(lit(), [2, 1], "in the order of the save");
+    let first = || {
+        let lights = scene_entry::lights(LOT).unwrap();
+        *lights.iter().find(|light| light.guid == 1).unwrap()
+    };
+    let saved = first();
+    assert_eq!((saved.lite_type, saved.lite_instance), (LITE.type_id, 9));
+    assert_eq!((saved.dimmer, saved.visible, saved.level), (1., 1, 0));
+    assert_eq!(saved.color, [-1.; 3], "the resource names the colour");
+    assert_eq!(saved.world[3], [0.5, 0., 0.25]);
+
+    native::set_light_dimmer(1, 0.);
+    assert_eq!(first().dimmer, 0.);
+    native::set_light_color(1, 0.5, 0.25, 1.);
+    assert_eq!(first().color, [0.5, 0.25, 1.]);
+    with(|reader| reader.world.set_saved_position(1, [1.5, 0., 0.25]));
+    assert_eq!(first().world[3], [1.5, 0., 0.25]);
+    with(|reader| reader.locations.insert(1, placed(LOT, 2, 4)));
+    assert_eq!(first().level, 2);
+    with(|reader| {
+        let world = &mut reader.world;
+        world.restore_appearance(1, Appearance::from_catalog(true, true));
+        world.set_object_visible(1, false);
+    });
+    assert_eq!(first().visible, 0);
+    with(|reader| reader.locations.insert(1, placed(OTHER, 0, 1)));
+    assert_eq!(lit(), [2]);
+    // A value that is no number must not reach the solver.
+    native::set_light_dimmer(2, f32::NAN);
+    assert!(lit().is_empty());
+    Ok(())
+}
+
+/// A room is lit again once its lamps rest, and a hand is never still.
+#[test]
+fn a_lamp_in_a_moving_hand_rests_as_long_as_its_holder_stands() -> anyhow::Result<()> {
+    use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut holder = object(2, None);
+    holder.spatial.slots = true;
+    let _mounted = mount([lamp(1), holder])?;
+    let hand = NativeParent {
+        guid: 2,
+        slot_hash: 1,
+        flags: [0, 1],
+    };
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(hand),
+    };
+    let lift = |up| [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., 0.]];
+    with(|reader| {
+        reader.lites = vec![(1, LITE)];
+        let looks = Appearance::from_catalog(true, true);
+        reader.world.restore_appearance(1, looks);
+        // The hand is shown one metre up and rests at two.
+        let attached = (reader.world).attach_with_record(1, local, lift(1.), lift(2.), false, true);
+        assert_eq!(attached, Some(SlotAttachment::Attached));
+    });
+    let place = || scene_entry::lights(LOT).unwrap()[0].world[3];
+    let rest = place();
+    let holder = |reader: &mut Reader| reader.world.world_pose(2).unwrap().position;
+    assert_eq!(rest[1], with(holder)[1] + 2.);
+    with(|reader| {
+        let moved = reader.world.update_slot_frame(1, hand, lift(3.));
+        assert_eq!(moved, Some(true));
+    });
+    assert_eq!(place(), rest);
+    with(|reader| reader.world.set_saved_position(2, [1.5, 0., 0.25]));
+    assert_eq!(place(), [1.5, 2., 0.25]);
+    Ok(())
+}
+
+/// A bought lamp is in no stream of the lot, and one in an inventory still is.
+#[test]
+fn a_bought_lamp_lights_its_lot_and_a_stowed_one_does_not() -> anyhow::Result<()> {
+    use crate::saved_native_reader as native;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([lamp(1)])?;
+    with(|reader| reader.lites = vec![(1, LITE)]);
+    let catalog = Tgi {
+        type_id: types::OBJD,
+        ..LITE
+    };
+    let model = native::CatalogModel {
+        visual: None,
+        slots: None,
+        footprint: None,
+        has_transform: true,
+        appearance: Appearance::from_catalog(true, true),
+        steering: None,
+        lighting: Some(true),
+    };
+    let bought = native::stage_catalog_object(catalog, model, Default::default())?;
+    let id = bought.guid;
+    let receivers = scene_entry::Receivers {
+        realtime: false,
+        sim_pose: false,
+        physics: false,
+        audio: false,
+        effect: false,
+        tree: false,
+        allow_hiding: true,
+        model_flags: 0,
+        lite: Some(LITE),
+    };
+    scene_entry::configure(bought, receivers)?;
+    let at = [1.5, 0., 0.25];
+    let added = native::add_object_to_managers(id, LOT, at, [0., 0., 1.]);
+    assert_eq!(added, 1);
+    with(|reader| reader.locations.insert(id, placed(LOT, 0, 3)));
+    assert_eq!(lit(), [1], "not before it is published");
+    assert!(native::publish_object(bought));
+    let pump = || {
+        with(|reader| {
+            reader.world.advance_material_blends(0.);
+            native::report_unmanaged(reader);
+        })
+    };
+    pump();
+    assert_eq!(lit(), [1, id]);
+    let lights = scene_entry::lights(LOT).unwrap();
+    assert_eq!((lights[1].world[3], lights[1].dimmer), (at, 1.));
+
+    native::remove_object_from_manager(id);
+    pump();
+    assert_eq!(lit(), [1]);
+    native::remove_object_from_manager(1);
+    pump();
+    assert!(lit().is_empty());
+    Ok(())
+}
+
 /// The scripts hear the pickup while the object is still on its lot. Later
 /// it stands on lot 0, where its portals are not found.
 #[test]
@@ -718,8 +878,10 @@ fn an_undone_purchase_takes_the_portals_away_and_a_redo_returns_them() -> anyhow
 #[test]
 fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
-    let _mounted = mount([object(1, None)])?;
+    let _mounted = mount([lamp(1)])?;
     start_hand();
+    with(|reader| reader.lites = vec![(1, LITE)]);
+    assert_eq!(lit(), [1]);
     // Without the first event the scripts take the return for a new purchase.
     assert!(tool_edit::record_delete(
         LOT,
@@ -730,10 +892,9 @@ fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
         false
     ));
     assert_eq!(hand_events(), [(32, 1, 0), (35, 1, 2), (40, 1, 0)]);
-    // The streams of the lot still list it, with its light.
-    assert_eq!(scene_entry::gone_objects(&[1]), Some(vec![1]));
+    assert!(lit().is_empty());
     tool_edit::change_history(false);
-    assert_eq!(scene_entry::gone_objects(&[1]), Some(vec![]));
+    assert_eq!(lit(), [1]);
     let returned = [
         (32, 1, 1),
         (39, 1, 0),

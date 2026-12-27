@@ -749,7 +749,7 @@ pub(super) fn catalog_parts(
         .then(|| steering_kind(objd::parse_objk_steering_instance(object_key)?))
         .transpose()?;
     let sacs = objd::objk_has_component(object_key, 0x3AE9_A8E7)?;
-    let receivers = reader::scene_entry::Receivers {
+    let mut receivers = reader::scene_entry::Receivers {
         realtime,
         sim_pose,
         physics: objd::objk_has_component(object_key, 0x1A8F_EB14)?,
@@ -763,6 +763,7 @@ pub(super) fn catalog_parts(
             2 if has_model => 1 << 30,
             _ => 0,
         },
+        lite: None,
     };
     // The visual state descriptor tests Effect, Model and Script.
     let has_visual = has_model
@@ -782,6 +783,7 @@ pub(super) fn catalog_parts(
         None => None,
     };
     let footprint = catalog_footprint(object_key, vpxy.as_deref())?;
+    receivers.lite = vpxy.as_deref().and_then(model_lite);
     // The OBJK list requests Animation, and so does a rig, from the creation
     // data or from the model: most catalog entries, books and newspapers among
     // them, leave the component out of the list. An explicit rig wins. A null
@@ -1007,6 +1009,12 @@ fn catalog_model_lighting(visual: Option<Tgi>) -> Option<bool> {
 fn model_lighting(vpxy: &[u8]) -> Option<bool> {
     let references = objd::parse_vpxy_references(vpxy).ok()?;
     Some(references.iter().any(|r| r.key.type_id == LITE))
+}
+
+fn model_lite(vpxy: &[u8]) -> Option<Tgi> {
+    let references = objd::parse_vpxy_references(vpxy).ok()?;
+    let mut keys = references.into_iter().map(|reference| reference.key);
+    keys.find(|key| key.type_id == LITE)
 }
 
 /// The placement and slot area resources of the Footprint component, or

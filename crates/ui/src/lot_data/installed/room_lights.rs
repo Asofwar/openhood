@@ -13,10 +13,10 @@ use oh_formats::lot::{ParentSlot, SlotTable, RSLT_TYPE};
 use oh_formats::{lights, rcol};
 use oh_vfs::Vfs;
 use oh_world::lot_lighting::RigLight;
-use oh_world::lot_lighting_job::LevelInput;
+use oh_world::lot_lighting_job::{LevelInput, LotLightingJob};
 use oh_world::lot_lighting_lights::{
-    fill_level, object_lights, object_occluders, pose_frame, BuildReport, Frame, LightObject,
-    LightingSun, PlacedLights,
+    applied_dimmer, fill_level, object_lights, object_occluders, pose_frame, BuildReport, Frame,
+    LightObject, LightingSun, PlacedLights,
 };
 
 /// What the Lighting component of a placed object stores.
@@ -549,12 +549,6 @@ impl RoomLights {
         installed_slots: impl FnMut(Tgi) -> Option<SlotTable>,
     ) -> RoomLightsReport {
         let mut report = RoomLightsReport::default();
-        let sun = LightingSun {
-            direction: [0.0, 1.0, 0.0],
-            color: [1.0; 3],
-            sky: None,
-            hour: 12.0,
-        };
         let mut cache = self.saved.clone();
         let solvers: BTreeSet<i32> = levels.iter().map(|l| l.level).collect();
         let mut placed = Vec::new();
@@ -591,14 +585,7 @@ impl RoomLights {
                     }
                 }
             };
-            let mut lookup = |key: Tgi| cache.entry(key).or_insert_with(|| installed(key)).clone();
-            let mut found = lookup(object.lite);
-            if found == Lookup::Missing {
-                if let Some(alt) = fallback_key(object.lite) {
-                    found = lookup(alt);
-                }
-            }
-            let lite = match &found {
+            let lite = match lite(&mut cache, object.lite, &mut installed) {
                 Lookup::Found(lite) => lite,
                 Lookup::Missing => {
                     report.missing += 1;
@@ -617,45 +604,183 @@ impl RoomLights {
                 report.no_solver += 1;
                 continue;
             }
-            let pose = pose_frame(rotation, position);
             let light_object = LightObject {
-                pose,
-                dimmer: object.dimmer,
+                pose: pose_frame(rotation, position),
+                dimmer: applied_dimmer(1.0, object.dimmer),
                 color: object.color,
                 visible: object.visible,
             };
-            let lights = object_lights(
-                &lite.lights,
+            report.objects += 1;
+            placed.push(place(
+                lite,
+                (object.native_id, level),
                 &light_object,
                 self.to_solver,
-                &sun,
                 &mut report.build,
-            );
-            let occluders = object_occluders(&lite.occluders(), pose, self.to_solver);
-            let p = self.to_solver;
-            let [x, _, z] = position;
-            let origin = [
-                (p[0][0] * x + p[3][0]) + p[2][0] * z,
-                (p[0][2] * x + p[3][2]) + p[2][2] * z,
-            ];
-            report.objects += 1;
-            placed.push(PlacedLights {
-                owner: Some(object.native_id),
-                level,
-                origin,
-                visible: object.visible,
-                lights,
-                occluders,
-            });
+            ));
         }
         for level in levels {
-            let filled = fill_level(level, sunny, &placed, &sun);
+            let filled = fill_level(level, sunny, &placed, &NOON);
             report.listed += filled.listed;
             report.windows_on += filled.windows_on;
             report.occluders += filled.occluders;
             report.undetermined_discs += filled.undetermined_discs;
         }
         report
+    }
+}
+
+/// The daylight of the windows is set in every frame.
+const NOON: LightingSun = LightingSun {
+    direction: [0.0, 1.0, 0.0],
+    color: [1.0; 3],
+    sky: None,
+    hour: 12.0,
+};
+
+/// Looks a light resource up, once more in the flipped group.
+fn lite(
+    cache: &mut BTreeMap<Tgi, Lookup>,
+    key: Tgi,
+    mut installed: impl FnMut(Tgi) -> Lookup,
+) -> &Lookup {
+    let mut missing =
+        |key: Tgi| *cache.entry(key).or_insert_with(|| installed(key)) == Lookup::Missing;
+    let other = fallback_key(key).filter(|_| missing(key));
+    let found = other.filter(|&other| !missing(other)).unwrap_or(key);
+    cache.entry(found).or_insert_with(|| installed(found))
+}
+
+/// The lights and occluders of one object where it stands.
+fn place(
+    lite: &lights::ObjectLights,
+    (owner, level): (u64, i32),
+    object: &LightObject,
+    to_solver: Frame,
+    report: &mut BuildReport,
+) -> PlacedLights {
+    let [x, _, z] = object.pose[3];
+    let p = to_solver;
+    PlacedLights {
+        owner: Some(owner),
+        level,
+        origin: [
+            (p[0][0] * x + p[3][0]) + p[2][0] * z,
+            (p[0][2] * x + p[3][2]) + p[2][2] * z,
+        ],
+        visible: object.visible,
+        lights: object_lights(&lite.lights, object, to_solver, &NOON, report),
+        occluders: object_occluders(&lite.occluders(), object.pose, to_solver),
+    }
+}
+
+/// An object with lights or occluders as the game has it now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveLight {
+    pub guid: u64,
+    /// Key of its light resource.
+    pub lite: Tgi,
+    /// Lot level.
+    pub level: i32,
+    /// Right, up, forward and translation columns in the world.
+    pub world: [[f32; 3]; 4],
+    pub dimmer: f32,
+    /// Replaces the colours of the resource unless a channel is below zero.
+    pub color: [f32; 3],
+    pub visible: bool,
+}
+
+/// Lists the lights of an open lot from the state of the game. The streams of
+/// the lot only tell how they were when it was saved.
+#[derive(Clone)]
+pub(in crate::lot_data) struct LiveLights {
+    lites: BTreeMap<Tgi, Lookup>,
+    to_solver: Frame,
+    sunny: BTreeSet<u32>,
+    /// The dimmer each object's lights have.
+    dimmers: BTreeMap<u64, f32>,
+    /// The state that the job lists, unless it still has the saved one.
+    shown: Option<Vec<LiveLight>>,
+}
+
+impl LiveLights {
+    pub(super) fn new(lights: &RoomLights, sunny: &BTreeSet<u32>) -> Self {
+        Self {
+            lites: lights.saved.clone(),
+            to_solver: lights.to_solver,
+            sunny: sunny.clone(),
+            dimmers: BTreeMap::new(),
+            shown: None,
+        }
+    }
+
+    /// Lists `now` in the rooms of `job`. Returns how many rooms have to be
+    /// solved for it, or `None` while nothing changed.
+    pub(in crate::lot_data) fn show(
+        &mut self,
+        now: &[LiveLight],
+        job: &mut LotLightingJob,
+        installed: impl FnMut(Tgi) -> Lookup,
+    ) -> Option<usize> {
+        if self.shown.as_deref() == Some(now) {
+            return None;
+        }
+        self.shown = Some(now.to_vec());
+        Some(self.list(job, installed))
+    }
+
+    /// Lists in the job of a rebuilt lot what the `old` one showed.
+    pub(in crate::lot_data) fn follow(
+        &mut self,
+        old: Self,
+        job: &mut LotLightingJob,
+        installed: impl FnMut(Tgi) -> Lookup,
+    ) {
+        self.dimmers = old.dimmers;
+        self.shown = old.shown;
+        if self.shown.is_some() {
+            self.list(job, installed);
+        }
+    }
+
+    fn list(
+        &mut self,
+        job: &mut LotLightingJob,
+        mut installed: impl FnMut(Tgi) -> Lookup,
+    ) -> usize {
+        let mut installed = |key| {
+            let found = installed(key);
+            if found == Lookup::Unreadable {
+                eprintln!("ROOM_LIGHTS unreadable={key}");
+            }
+            found
+        };
+        let before = std::mem::take(&mut self.dimmers);
+        let mut placed = Vec::new();
+        for light in self.shown.iter().flatten() {
+            let Lookup::Found(lite) = lite(&mut self.lites, light.lite, &mut installed) else {
+                continue;
+            };
+            let applied = before.get(&light.guid).copied().unwrap_or(1.0);
+            let dimmer = applied_dimmer(applied, light.dimmer);
+            self.dimmers.insert(light.guid, dimmer);
+            let object = LightObject {
+                pose: light.world,
+                dimmer,
+                color: Some(light.color),
+                visible: light.visible,
+            };
+            placed.push(place(
+                lite,
+                (light.guid, light.level),
+                &object,
+                self.to_solver,
+                &mut BuildReport::default(),
+            ));
+        }
+        job.relist(|level| {
+            fill_level(level, &self.sunny, &placed, &NOON);
+        })
     }
 }
 
@@ -820,6 +945,190 @@ mod tests {
         // The street of level 0 lists its light twice.
         assert_eq!(levels[0].lights[&0].len(), 2);
         assert_eq!(report.listed, 3);
+    }
+
+    fn live(guid: u64, x: f32) -> LiveLight {
+        LiveLight {
+            guid,
+            lite: key(1),
+            level: 0,
+            world: pose_frame([0.0, 0.0, 0.0, 1.0], [x, 1.0, 0.5]),
+            dimmer: 1.0,
+            color: [-1.0; 3],
+            visible: true,
+        }
+    }
+
+    /// Rooms 7 and 8 side by side, lit by the lamps 21 and 22 of the save.
+    fn open_lot() -> (LotLightingJob, LiveLights) {
+        let mut lamps = [placement(1, 0.5), placement(1, 1.5)];
+        lamps[0].native_id = 21;
+        lamps[1].native_id = 22;
+        let lights = RoomLights {
+            objects: lamps.to_vec(),
+            saved: BTreeMap::from([(key(1), Lookup::Found(bulb()))]),
+            to_solver: world_to_lot([0.0; 3], 0.0),
+            nodes: BTreeMap::new(),
+            saved_slots: BTreeMap::new(),
+        };
+        let mut levels = one_level([7, 8]);
+        lights.apply(&mut levels, &BTreeSet::new(), |_| Lookup::Missing, |_| None);
+        let detail = oh_world::lot_lighting::GLOBAL_DETAIL;
+        let mut job = LotLightingJob::new(levels, &BTreeSet::new(), 0, true, detail);
+        job.settle();
+        (job, LiveLights::new(&lights, &BTreeSet::new()))
+    }
+
+    #[test]
+    fn the_lamps_of_the_game_replace_those_of_the_save() {
+        let [first, second] = [live(21, 0.5), live(22, 1.5)];
+        let off = LiveLight {
+            dimmer: 0.0,
+            ..first
+        };
+        let red = LiveLight {
+            color: [1.0, 0.0, 0.0],
+            ..first
+        };
+        let hidden = LiveLight {
+            visible: false,
+            ..first
+        };
+        let upstairs = LiveLight { level: 3, ..first };
+        let bought = live(23, 1.25);
+        for (name, now, rooms) in [
+            ("as saved", vec![first, second], 0),
+            ("off", vec![off, second], 1),
+            ("colour", vec![red, second], 1),
+            ("hidden", vec![hidden, second], 1),
+            ("moved in the room", vec![live(21, 0.25), second], 1),
+            ("moved to the other room", vec![live(21, 1.25), second], 2),
+            ("moved off the level", vec![upstairs, second], 1),
+            ("bought", vec![first, second, bought], 1),
+            ("sold", vec![second], 1),
+        ] {
+            let (mut job, mut lamps) = open_lot();
+            let ambient = |job: &LotLightingJob| [7, 8].map(|room| job.room_ambient(0, room));
+            let before = ambient(&job);
+            let mut show = |now: &[LiveLight], job: &mut LotLightingJob| {
+                lamps.show(now, job, |_| Lookup::Missing)
+            };
+            assert_eq!(show(&now, &mut job), Some(rooms), "{name}");
+            assert_eq!(job.settled(), rooms == 0, "{name}");
+            assert_eq!(show(&now, &mut job), None, "{name}: the next frame");
+            job.settle();
+            assert_eq!(ambient(&job) == before, rooms == 0, "{name}");
+            // Back again, as an undo does it.
+            show(&[first, second], &mut job);
+            job.settle();
+            assert!(ambient(&job) == before, "{name}");
+        }
+    }
+
+    /// A house of 60 rooms with 400 lamps on four levels.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_a_frame_and_of_one_change() {
+        let cells: Vec<_> = (0..64 * 64)
+            .map(|at| {
+                let [x, z] = [at % 64, at / 64];
+                let indoors = (8..56).contains(&x) && (8..48).contains(&z);
+                Some(LightingCell {
+                    rooms: [if indoors { 1 + x / 8 + 8 * (z / 8) } else { 0 }; 4],
+                    masks: [0; 7],
+                    height: 0.0,
+                })
+            })
+            .collect();
+        let levels = (0..4).map(|level| LevelInput {
+            level,
+            size: [64, 64],
+            cells: cells.clone(),
+            ..one_level([0, 0]).remove(0)
+        });
+        let lights = RoomLights {
+            objects: Vec::new(),
+            saved: BTreeMap::from([(key(1), Lookup::Found(bulb()))]),
+            to_solver: world_to_lot([0.0; 3], 0.0),
+            nodes: BTreeMap::new(),
+            saved_slots: BTreeMap::new(),
+        };
+        let detail = oh_world::lot_lighting::GLOBAL_DETAIL;
+        let mut job = LotLightingJob::new(levels.collect(), &BTreeSet::new(), 0, true, detail);
+        let mut lamps = LiveLights::new(&lights, &BTreeSet::new());
+        let mut now: Vec<_> = (0..400)
+            .map(|at| {
+                let [x, z] = [8.5 + (at % 48) as f32, 8.5 + (at / 48 * 4) as f32];
+                LiveLight {
+                    level: at % 4,
+                    world: pose_frame([0.0, 0.0, 0.0, 1.0], [x, 2.0, z]),
+                    ..live(at as u64 + 1, 0.0)
+                }
+            })
+            .collect();
+        lamps.show(&now, &mut job, |_| Lookup::Missing);
+        job.settle();
+        let average = |name: &str, mut run: Box<dyn FnMut() + '_>| {
+            let begin = std::time::Instant::now();
+            (0..100).for_each(|_| run());
+            println!("{name}: {:?}", begin.elapsed() / 100);
+        };
+        average(
+            "unchanged frame",
+            Box::new(|| {
+                assert_eq!(lamps.show(&now, &mut job, |_| Lookup::Missing), None);
+                job.rest();
+                assert!(job.work().is_none());
+            }),
+        );
+        let begin = std::time::Instant::now();
+        now[0].dimmer = 0.0;
+        let rooms = lamps.show(&now, &mut job, |_| Lookup::Missing);
+        println!("one change, {rooms:?} rooms: {:?}", begin.elapsed());
+        (0..5).for_each(|_| job.rest());
+        let begin = std::time::Instant::now();
+        let mut work = job.work().unwrap();
+        println!("the copy for the thread: {:?}", begin.elapsed());
+        let begin = std::time::Instant::now();
+        work.settle();
+        println!("the solve on the thread: {:?}", begin.elapsed());
+        let begin = std::time::Instant::now();
+        job.adopt(work);
+        println!("taking it back: {:?}", begin.elapsed());
+    }
+
+    #[test]
+    fn a_dimmer_counts_its_step_from_the_light_that_is_on() {
+        let (mut job, mut lamps) = open_lot();
+        let mut show = |dimmer| {
+            let now = LiveLight {
+                dimmer,
+                ..live(21, 0.5)
+            };
+            lamps.show(&[now, live(22, 1.5)], &mut job, |_| Lookup::Missing)
+        };
+        assert_eq!(show(0.5), Some(1));
+        for small in [0.505, 0.509] {
+            assert_eq!(show(small), Some(0), "{small}");
+        }
+        assert_eq!(show(0.52), Some(1));
+        assert_eq!(show(1.0), Some(1));
+    }
+
+    #[test]
+    fn a_rebuilt_building_has_the_lamps_of_the_game() {
+        let (mut job, mut lamps) = open_lot();
+        let now = [live(22, 1.5), live(23, 0.25)];
+        lamps.show(&now, &mut job, |_| Lookup::Missing);
+        job.settle();
+        let (mut rebuilt, mut new) = open_lot();
+        new.follow(lamps, &mut rebuilt, |_| Lookup::Missing);
+        assert!(!rebuilt.settled());
+        rebuilt.settle();
+        for room in [7, 8] {
+            assert_eq!(rebuilt.room_ambient(0, room), job.room_ambient(0, room));
+        }
+        assert_eq!(new.show(&now, &mut rebuilt, |_| Lookup::Missing), None);
     }
 
     #[test]

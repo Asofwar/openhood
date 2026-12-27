@@ -184,6 +184,20 @@ fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
     assert!(weather::with(|settings| settings.set(&values)));
     assert_eq!(snapshot(id)?.environment.haze.distances[1], 1000.);
     weather::reset(0);
-    assert!(!snapshot(id)?.environment.precipitation.falls());
+    let shown = snapshot(id)?.environment;
+    assert!(!shown.precipitation.falls());
+    // The water gets its colors as soon as the sky of the world has them.
+    let day = |_: &str| {
+        let tracks = ["WaterColor", "SunMoonColor", "HorizonDark", "HorizonLight"];
+        let track = |track| format!("[{track}1]\nred=51\ngreen=0\nblue=0\ntimeOfDay=12\n");
+        Some(tracks.map(track).concat().into_bytes())
+    };
+    crate::clouds::read_water(&crate::clouds::state_files(0, ""), |_| None, |_| None);
+    assert!(!snapshot(id)?.environment.water.known());
+    crate::clouds::read_water(&crate::clouds::state_files(0, ""), |_| None, day);
+    let water = snapshot(id)?.environment.water;
+    assert!(water.known());
+    assert_eq!(water.tint, [0.2, 0., 0.]);
+    crate::clouds::read_water(&crate::clouds::state_files(0, ""), |_| None, |_| None);
     Ok(())
 }

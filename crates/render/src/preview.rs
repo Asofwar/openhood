@@ -22,7 +22,9 @@ pub use gpu::{
     WorldTerrainNormalMaps, WorldTerrainPaint, SHADOWLESS, SOLID,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
-pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};
+pub use view::{
+    CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum, WaterLight,
+};
 pub use wgpu;
 
 /// Interleaved position, surface normal and UV.

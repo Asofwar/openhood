@@ -144,6 +144,22 @@ impl TerrainFog {
     }
 }
 
+/// What the sky gives the water at the hour of the view, in the axes of the
+/// scene. A view without one shows the water in its authored colors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterLight {
+    /// The color of the sea itself.
+    pub tint: [f32; 3],
+    /// Horizon away from the sun and towards it.
+    pub horizon: [[f32; 3]; 2],
+    /// Toward the sun, below the horizon at night.
+    pub toward_sun: [f32; 3],
+    /// Toward the sun or the moon, whichever lights the world.
+    pub toward_light: [f32; 3],
+    /// The color of their reflection in a pool.
+    pub glint: [f32; 3],
+}
+
 /// Authored directional colors for the clear sky.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyGradient {
@@ -152,6 +168,24 @@ pub struct SkyGradient {
     minimum_y: Option<f32>,
     world_dome: Option<([f32; 3], f32)>,
     bloom_weight: f32,
+}
+
+impl WaterLight {
+    /// Checks the colors and normalizes the directions.
+    fn checked(mut self) -> Result<Self> {
+        let colors = [self.tint, self.horizon[0], self.horizon[1], self.glint];
+        ensure!(
+            (colors.iter().flatten()).all(|channel| channel.is_finite() && *channel >= 0.),
+            "invalid water color"
+        );
+        for direction in [&mut self.toward_sun, &mut self.toward_light] {
+            *direction = Vec3::from_array(*direction)
+                .try_normalize()
+                .context("invalid water light direction")?
+                .to_array();
+        }
+        Ok(self)
+    }
 }
 
 impl SkyGradient {
@@ -263,6 +297,7 @@ pub struct CameraView {
     gamma_curve: Option<GammaCurve>,
     bloom_high_resolution: Option<bool>,
     sun_color: Option<[f32; 3]>,
+    pub(super) water_light: Option<WaterLight>,
     pub(super) probe_light: [f32; 3],
     pub(super) fallback_sun: f32,
     pub(super) lot_tint: [f32; 4],
@@ -395,6 +430,7 @@ impl CameraView {
             gamma_curve: None,
             bloom_high_resolution: None,
             sun_color: None,
+            water_light: None,
             probe_light: [1., 0., 0.],
             fallback_sun: 1.,
             lot_tint: [1., 1., 1., 0.],
@@ -567,6 +603,12 @@ impl CameraView {
     pub fn with_sun_color(mut self, color: [f32; 3]) -> Self {
         self.sun_color = Some(color);
         self
+    }
+
+    /// Shows all water in the light of the hour.
+    pub fn with_water_light(mut self, light: WaterLight) -> Result<Self> {
+        self.water_light = Some(light.checked()?);
+        Ok(self)
     }
 
     /// Returns the directional light color, white unless the view supplies one.

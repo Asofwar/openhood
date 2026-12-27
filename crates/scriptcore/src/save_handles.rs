@@ -3107,6 +3107,9 @@ fn restore_components(world: &mut NativeObjects, objects: &[SavedWorldObject]) {
         if object.effect {
             world.mark_saved_effect(object.guid);
         }
+        if let Some(color) = object.lighting_color {
+            world.set_light_color(object.guid, color);
+        }
         if object.effect || object.sim_component {
             world.exclude_snow_scene(object.guid);
         }
@@ -3251,6 +3254,7 @@ fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Op
     let (sky_weights, sky_interval) =
         crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
     crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
+    crate::clouds::read_water(&sky_files, sky_map, sky_ini);
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(name, moon_day, world_mode);
 }

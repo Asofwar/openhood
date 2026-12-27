@@ -1,8 +1,8 @@
 //! Apply live lot state to the main and reflection passes. Neither the
 //! script callback nor a pointer into its data is retained here.
 use anyhow::Result;
-use glam::Vec3;
-use oh_render::preview::{CameraView, GammaCurve, PartLighting, SceneLight};
+use glam::{Quat, Vec3};
+use oh_render::preview::{CameraView, GammaCurve, PartLighting, SceneLight, WaterLight};
 use oh_world::lot_weather::{AreaFog, Environment, Haze, Snapshot};
 
 use super::{
@@ -174,6 +174,10 @@ impl OpenLot {
         {
             camera = camera.with_area_fog(planes, weight);
         }
+        let water = state.environment.water;
+        if water.known() {
+            camera = camera.with_water_light(water_light(&water, self.probe_yaw))?;
+        }
         if light.sunlight != 1. {
             let sun = camera.sun_color().map(|value| value * light.sunlight);
             camera = camera.with_sun_color(sun);
@@ -203,6 +207,18 @@ impl OpenLot {
                 light.sunlight,
                 [light.bloom_threshold, light.bloom_intensity],
             ))
+    }
+}
+
+/// The light of the water in the axes of a lot that is turned by `yaw`.
+fn water_light(world: &oh_world::lot_weather::WaterLight, yaw: f32) -> WaterLight {
+    let local = |direction| (Quat::from_rotation_y(-yaw) * Vec3::from_array(direction)).to_array();
+    WaterLight {
+        tint: world.tint,
+        horizon: world.horizon,
+        toward_sun: local(world.toward_sun),
+        toward_light: local(world.toward_light),
+        glint: world.glint,
     }
 }
 
@@ -240,6 +256,24 @@ mod tests {
             tinted(0.5, [0.75, 0.3, 0.4])(fog)?
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_turned_lot_sees_the_sun_of_the_world_over_its_water() {
+        let world = oh_world::lot_weather::WaterLight {
+            toward_sun: [1., 0., 0.],
+            toward_light: [0., 1., 0.],
+            tint: [0.1, 0.2, 0.3],
+            ..Default::default()
+        };
+        assert!(world.known() && !oh_world::lot_weather::WaterLight::default().known());
+        let turned = water_light(&world, std::f32::consts::FRAC_PI_2);
+        // The Z axis of such a lot points along the X axis of the world.
+        let sun = Vec3::from_array(turned.toward_sun);
+        assert!(sun.distance(Vec3::Z) < 1e-6, "{sun}");
+        let light = Vec3::from_array(turned.toward_light);
+        assert!(light.distance(Vec3::Y) < 1e-6, "{light}");
+        assert_eq!(turned.tint, world.tint);
     }
 
     #[test]

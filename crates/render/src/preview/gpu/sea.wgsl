@@ -4,6 +4,7 @@ struct SeaParameters {
     // Away from the sun and towards it.
     horizon_dark: vec4<f32>,
     horizon_light: vec4<f32>,
+    toward_sun: vec4<f32>,
     wave_and_depth: vec4<f32>,
     // Repeats per metre and steepness of the two wave layers of a pond.
     lot_wave_scales: vec4<f32>,
@@ -21,7 +22,7 @@ struct SeaVertex {
 }
 
 fn sea_horizon(ray: vec3<f32>) -> vec3<f32> {
-    let toward_sun = clamp(dot(sunlight.toward_light.xyz, ray), 0.0, 1.0);
+    let toward_sun = clamp(dot(sea.toward_sun.xyz, ray), 0.0, 1.0);
     return mix(sea.horizon_dark.rgb, sea.horizon_light.rgb, toward_sun);
 }
 
