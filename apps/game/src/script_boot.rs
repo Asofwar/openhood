@@ -13,10 +13,11 @@ use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 use crate::saved_scene::{
-    new_game_lot, requested_death, requested_events, requested_follow, requested_input,
-    requested_save, requested_speed, requested_weather, LiveDeath, LiveFollow, LiveInput,
-    LiveWeather, SavedSceneBinding, WindowDriver,
+    menu::MenuScene, new_game_lot, requested_death, requested_events, requested_follow,
+    requested_input, requested_save, requested_speed, requested_weather, LiveDeath, LiveFollow,
+    LiveInput, LiveWeather, SavedSceneBinding, Scripts, WindowDriver,
 };
+use crate::session_chain::{Next, Notes};
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
 pub(crate) const NO_DIALOGS: &str = "OPENHOOD_LIVE_NO_DIALOGS";
@@ -142,6 +143,9 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
         .map(PathBuf::from);
     let live = std::env::var_os("OPENHOOD_BOOT_LIVE").is_some_and(|value| value == "1");
     let world = std::env::var_os("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty());
+    if let Some(notes) = Notes::of_this_process().filter(|_| save.is_none() && world.is_none()) {
+        return run_menu(&mut host, &library, notes);
+    }
     let start = match (&save, &world) {
         (Some(save), _) => {
             Some(SavedLotSelection::open(save).context("select the saved household lot")?)
@@ -276,6 +280,74 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
     crate::automation_exit::finish(&library)
 }
 
+/// Shows the main menu of the game until it is left for a world or closed.
+fn run_menu(host: &mut ScriptHost, library: &Path, notes: Notes) -> Result<()> {
+    let requested = std::env::var_os("OPENHOOD_LIVE_INPUT");
+    let (input, warning) = requested_input(requested.as_deref(), false)?;
+    if let Some(warning) = warning {
+        stage(&warning)?;
+    }
+    let scene = MenuScene::attach(library)?;
+    stage("enter managed boot")?;
+    boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
+    let mut window = scene.live_window()?;
+    window.attended = input.is_none();
+    window.input = input;
+    stage("open the window for the main menu")?;
+    let mut menu = window.link(
+        Menu {
+            host,
+            scene: &scene,
+            asks: false,
+        },
+        notes,
+    );
+    window.run(None, &mut menu)?;
+    stage("the main menu was closed")?;
+    crate::automation_exit::finish(library)
+}
+
+/// The scripts of a session without a world.
+struct Menu<'a> {
+    host: &'a mut ScriptHost,
+    scene: &'a MenuScene,
+    asks: bool,
+}
+
+impl WindowDriver for Menu<'_> {
+    fn advance(&mut self, _speed: i32) -> Result<i64> {
+        self.asks = driver_count(self.host, "AdvanceMenuFrame", &[])? != 0;
+        Ok(0)
+    }
+
+    /// The menu has no game speed that a player could keep.
+    fn current_speed(&mut self) -> Result<i32> {
+        Ok(0)
+    }
+
+    fn selected_actor(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    fn ask_to_quit(&mut self) -> Result<()> {
+        self.host.ask_to_quit()
+    }
+}
+
+impl Scripts for Menu<'_> {
+    fn wanted(&mut self) -> Result<Option<Next>> {
+        self.asks.then(|| self.scene.requested()).transpose()
+    }
+}
+
+/// The scripts of a world. They can go back to the main menu.
+impl Scripts for &mut ScriptHost {
+    fn wanted(&mut self) -> Result<Option<Next>> {
+        let leaves = driver_count(self, "LiveSessionLeavesForMenu", &[])? != 0;
+        Ok(leaves.then_some(Next::Menu))
+    }
+}
+
 /// What the environment asks of a live session.
 struct Requests {
     /// A world without a save.
@@ -390,7 +462,13 @@ fn run_saved_session(
     let workload = if let Player::Script(play) = player {
         play(host, library)
     } else if let Some(window) = window {
-        window.run(output.map(|_| target_ticks), host)
+        match Notes::of_this_process().filter(|_| output.is_none()) {
+            Some(notes) => {
+                let mut linked = window.link(&mut *host, notes);
+                window.run(None, &mut linked)
+            }
+            None => window.run(output.map(|_| target_ticks), host),
+        }
     } else {
         driver_count(host, "RunSavedProfile", &[])
     };
