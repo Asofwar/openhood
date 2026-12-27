@@ -110,8 +110,12 @@ namespace OpenHood.Compat
         private static readonly LiveMember AreEnemies = LiveMember.Method(Relations, "AreEnemies");
         private static readonly LiveMember ChangeRelation = LiveMember.Method(Relations, "ForceChangeState",
             "Controller.LongTermRelationshipTypes");
-        private static readonly LiveMember OpenPortal = LiveMember.Method("Objects.Miscellaneous.TimePortal",
-            "TrySpawnTimePortal");
+        private const string Portal = "Objects.Miscellaneous.TimePortal";
+        private static readonly LiveMember MayOpen = LiveMember.Value(Portal, "CanRunIntroSpawn");
+        private static readonly LiveMember OpenPortal = LiveMember.Method(Portal, "TrySpawnTimePortal");
+        private static readonly LiveMember NamedObject = LiveMember.Method("GlobalFunctions", "CreateObjectOutOfWorld",
+            "String", "ProductVersion");
+        private static readonly LiveMember Summon = LiveMember.Value(Portal + "+SummonTimeTraveler", "Singleton");
 
         // The kind and the intensity: snow-heavy is a blizzard.
         internal static bool Storm(LiveEvent run, out object wanted)
@@ -269,9 +273,14 @@ namespace OpenHood.Compat
         private static object Put(LiveEvent run, ulong[] key)
         {
             var game = run.Game;
+            return Put(run, game.Call(NewObject, null, game.Call(NewKey, null, key[1], 0x319E4F1Du, (uint)key[0])));
+        }
+
+        private static object Put(LiveEvent run, object thing)
+        {
+            var game = run.Game;
             object search = game.Call(NewSearch, null, game.Get(Position, LiveEventTable.Mailbox(run)));
             game.Set(Room, search, 0);
-            object thing = game.Call(NewObject, null, game.Call(NewKey, null, key[1], 0x319E4F1Du, (uint)key[0]));
             LiveEventSteps.Require(run, game.Type(GameObject).IsInstanceOfType(thing), "the game made no such object");
             LiveEventSteps.Require(run, (bool)game.Call(Place, null, thing, search, true),
                 "no place for the object at the mailbox");
@@ -366,8 +375,31 @@ namespace OpenHood.Compat
         internal static void TimePortal(LiveEvent run)
         {
             LiveEventSteps.Pack(run, "EP11");
-            LiveEventSteps.Objects(run, "Objects.Miscellaneous.TimePortal", () => run.Game.Call(OpenPortal, null),
-                "the game opened no portal: the town has one or the first one may not come now");
+            LiveEventSteps.Require(run, HomePortal(run) == null, "the home lot has a time portal");
+            LiveEventSteps.Require(run, (bool)run.Game.Get(MayOpen), "the game does not let the first portal come yet:"
+                + " the introduction of the mascot is not over, a tutorial runs or this is no home town");
+            LiveEventSteps.Objects(run, Portal, () => run.Game.Call(OpenPortal, null),
+                "the game found no place for the portal and gave it to the household");
+        }
+
+        private static object HomePortal(LiveEvent run)
+        {
+            return new List<object>(run.Game.Objects(Portal, LiveEventSteps.Id(run, LiveEventSteps.Home(run))))
+                .Find(item => true);
+        }
+
+        // The game takes a request for the traveler only from a portal. Without
+        // one at home the game's own portal is put at the mailbox.
+        internal static void TimeTraveler(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP11");
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run), portal = HomePortal(run)
+                ?? Put(run, game.Call(NamedObject, null, "portal", "EP11")), opens = null;
+            LiveEventSteps.Situations(run, "Services.TimeTravelerSituation",
+                () => opens = LiveEventSteps.Interact(run, Summon, portal, sim),
+                () => LiveEventSteps.Entries(game, sim).Contains(opens) ? game.Name(sim) + " opens the portal"
+                    : run.End("nobody came"));
         }
     }
 }

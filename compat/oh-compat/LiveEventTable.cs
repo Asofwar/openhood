@@ -399,6 +399,7 @@ namespace OpenHood.Compat
             new LiveEventEntry("place", 10, "a mailbox at home with room beside it", LiveEventWorld.PlaceObject),
             new LiveEventEntry("evil-gnome-mail", 10, "EP8 and a household without an evil gnome", LiveEventWorld.EvilGnome),
             new LiveEventEntry("time-portal", 10, "EP11 and a town without a time portal", LiveEventWorld.TimePortal),
+            new LiveEventEntry("time-traveler", 10, "EP11 and a traveler who is not in town", LiveEventWorld.TimeTraveler),
             new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory),
             new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim),
             new LiveEventEntry("household", 13, "the choice of a household and a household of the town",
@@ -677,7 +678,8 @@ namespace OpenHood.Compat
                 game.Call(RequestService, service, lot, true, game.Guid(sim));
             }, () => (bool)game.Call(Requested, service, lot) ? kind + " is requested for the home lot"
                 : (bool)game.Call(Assigned, service, lot) ? kind + " has a Sim for the home lot"
-                : kind + " has neither a request nor a Sim for the home lot",
+                // Some services answer only under a condition of their own.
+                : run.End("the game took or kept no request for " + kind),
                 item => ReferenceEquals(game.Get(ServiceOf, item), service)
                     && ReferenceEquals(game.Get(SituationLot, item), lot));
         }

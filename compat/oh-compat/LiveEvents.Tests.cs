@@ -70,6 +70,7 @@ public static class LiveEventsTests
         VerifyAnotherDeath();
         VerifyExplosion();
         VerifyTemperature();
+        VerifyTimeTraveler();
         Console.WriteLine("Live events check passed.");
         return 0;
     }
@@ -619,6 +620,48 @@ public static class LiveEventsTests
         Queries.Objects.Clear();
     }
 
+    // The service of the time traveler answers to a portal only.
+    private static void VerifyTimeTraveler()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP11);
+        Queries.Objects.Clear();
+        object events = Request("service:Maid,time-traveler@2,time-portal@3");
+        ada.LotHome.Mailbox = new Mailbox(90) { Position = new Vector3 { x = 9 } };
+        Service.Add("Maid").Deaf = true;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Logged("EVENT_END 1 service:Maid after 0 game minutes: the game took or kept no request for Maid"),
+            "no state without an end");
+        Log.Clear();
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Sims3.Gameplay.GlobalFunctions.Made == "portal at 9 in room 0", "the game's portal at the mailbox");
+        RequireOnly("EVENT_START 2 time-traveler@2 in game minute 2: Ada Lane 0x0000000000000001 opens the portal");
+        var visit = new TimeTravelerSituation(null, ada.LotHome);
+        ada.InteractionQueue.InteractionList.Clear();
+        Observe(events, 3);
+        Simulator.RunTasks();
+        Require(Logged("EVENT_STATE 2 time-traveler@2 TimeTravelerSituation"), "the traveler is here");
+        Require(Logged("EVENT_REFUSED 3 time-portal@3 the home lot has a time portal"), "one portal is enough");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(visit);
+        Observe(events, 4);
+        Require(Logged("EVENT_END 2 time-traveler@2 after 2 game minutes"), "the end of the visit");
+        Queries.Objects.Clear();
+
+        events = Request("time-portal,time-traveler@2");
+        ada.LotHome.Mailbox = new Mailbox(90) { Position = new Vector3 { x = 9 } };
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 time-portal the game does not let the first portal come yet");
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Log.Clear();
+        ada.InteractionQueue.InteractionList.Clear();
+        Observe(events, 3);
+        Require(Logged("EVENT_END 2 time-traveler@2 after 1 game minutes: nobody came"), "a portal that did not open");
+        Queries.Objects.Clear();
+    }
+
     private static void VerifyTemperature()
     {
         object events = Request("temperature:heat,temperature:cold@2");
@@ -948,7 +991,7 @@ public static class LiveEventsTests
             "Situations.Party+PartyType/NpcParty", "Careers.OccupationNames/Business", "Interactions.InteractionPriorityLevel/UserDirected High",
             "Core.Terrain+TeleportMeHere", "Interfaces.IMagicGnomeEvil",
             "Objects.HobbiesSkills.ChemistryLab+DiscoverPotion", "Objects.HobbiesSkills.Inventing.InventionWorkbench+Invent",
-            "Objects.Miscellaneous.TimePortal", "PrecipitationIntensity/Light Moderate Heavy", "Weather/Snow RevivingSprinkle",
+            "Objects.Miscellaneous.TimePortal", "Services.TimeTravelerSituation", "PrecipitationIntensity/Light Moderate Heavy", "Weather/Snow RevivingSprinkle",
             "Seasons.SeasonsDebugFlag/TemperatureOverride", "Autonomy.CommodityKind/Temperature", "Roles.Role+RoleType/Deer Raccoon",
             "Skills.IsDetonatableResult/CanDetonate", "Controller.LongTermRelationshipTypes/Enemy",
             "ActorSystems.BuffNames/Frostbitten Sunburnt Suntanned OnFire",
@@ -1730,6 +1773,14 @@ namespace Sims3.Gameplay
             return made;
         }
 
+        public static Interfaces.IGameObject CreateObjectOutOfWorld(string name, ProductVersion pack)
+        {
+            Made = name;
+            var made = new Objects.Miscellaneous.TimePortal();
+            Queries.Objects.Add(made);
+            return made;
+        }
+
         public static bool PlaceAtGoodLocation(Interfaces.IGameObject made, World.FindGoodLocationParams where, bool destroy)
         {
             Made += " at " + where.Start + " in room " + where.RequiredRoomID;
@@ -1775,6 +1826,36 @@ namespace Sims3.Gameplay.Skills
         }
 
         public static bool DetonateObject(Abstracts.GameObject target) { return true; }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.Miscellaneous
+{
+    public sealed class TimePortal : Abstracts.GameObject
+    {
+        public TimePortal() : base(51) { }
+        public static bool CanRunIntroSpawn { get { return false; } }
+        public static void TrySpawnTimePortal() { }
+
+        private sealed class SummonTimeTraveler : Interactions.InteractionInstance
+        {
+            public static readonly Interactions.InteractionDefinition Singleton = new Definition();
+
+            private sealed class Definition : Interactions.InteractionDefinition
+            {
+                public Interactions.InteractionTestResult Test(ref Interactions.InteractionInstanceParameters parameters,
+                    ref Sims3.UI.GreyedOutTooltipCallback tooltip)
+                {
+                    return Interactions.InteractionTestResult.Pass;
+                }
+
+                public Interactions.InteractionInstance CreateInstanceFromParameters(
+                    ref Interactions.InteractionInstanceParameters parameters)
+                {
+                    return new SummonTimeTraveler();
+                }
+            }
+        }
     }
 }
 
@@ -1957,7 +2038,7 @@ namespace Sims3.Gameplay.Services
         public static readonly List<Service> AllServices = new List<Service>();
         public readonly List<string> Calls = new List<string>();
         public ServiceType ServiceType { get; private set; }
-        public bool IsRequested;
+        public bool IsRequested, Deaf;
         public string Error;
         public string ErrorAfterRequest;
 
@@ -1971,7 +2052,7 @@ namespace Sims3.Gameplay.Services
         public void MakeServiceRequest(Lot lot, bool active, ObjectGuid sim)
         {
             Calls.Add("lot " + lot.LotId + " " + active + " " + sim);
-            IsRequested = active;
+            IsRequested = active && !Deaf;
             Error = ErrorAfterRequest;
         }
 
@@ -1995,6 +2076,11 @@ namespace Sims3.Gameplay.Services
             Service = service;
             sAllSituations.Add(this);
         }
+    }
+
+    public sealed class TimeTravelerSituation : ServiceSituation
+    {
+        public TimeTravelerSituation(Service service, Lot lot) : base(service, lot) { }
     }
 
     public sealed class BurglarSituation : ServiceSituation
