@@ -18,13 +18,18 @@ pub(crate) fn refuse(owner: u64) -> Unsupported {
     Unsupported
 }
 
+/// The last such owner since [`clear`].
+pub(crate) fn owner() -> Option<u64> {
+    OWNER.get()
+}
+
 pub(crate) fn clear() {
     OWNER.set(None);
 }
 
 /// The trace field with the last such owner since [`clear`], if any.
 pub(crate) fn suffix() -> String {
-    OWNER.get().map_or_else(String::new, |owner| {
+    owner().map_or_else(String::new, |owner| {
         format!(" unreadable_shape={owner:016X}")
     })
 }

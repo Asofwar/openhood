@@ -82,6 +82,11 @@ pub(crate) struct SavedWorldObject {
     pub(crate) elevation: f32,
     pub(crate) spatial: NativeSpatialComponents,
     pub(crate) lighting_dimmer: Option<f32>,
+    /// The light resource and the colour of the saved Lighting component.
+    #[cfg(native_stubs)]
+    pub(crate) lite: Option<Tgi>,
+    #[cfg(native_stubs)]
+    pub(crate) lighting_color: Option<[f32; 3]>,
     pub(crate) sacs: bool,
     /// NOBJ indices of the drivers the saved SACS component lists.
     #[cfg(native_stubs)]
@@ -532,6 +537,10 @@ fn join_placement(
         #[cfg(native_stubs)]
         steering_flags: placement.steering_flags,
         lighting_dimmer: placement.lighting_dimmer,
+        #[cfg(native_stubs)]
+        lite: placement.lighting_ref.and_then(key),
+        #[cfg(native_stubs)]
+        lighting_color: placement.lighting_color,
         model_material: placement.model_material,
         #[cfg(native_stubs)]
         transfer,

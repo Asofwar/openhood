@@ -120,7 +120,7 @@ impl LightingSun {
 pub struct LightObject {
     /// Object pose: object space to world.
     pub pose: Frame,
-    /// Saved dimmer.
+    /// The dimmer as [`applied_dimmer`] keeps it.
     pub dimmer: f32,
     /// Saved colour override, used when every channel is at least zero.
     pub color: Option<V3>,
@@ -166,11 +166,11 @@ pub struct BuildReport {
     pub other: usize,
 }
 
-/// The dimmer a light keeps: changes of at most [`DIMMER_STEP`] from 1 are
-/// ignored.
-pub fn applied_dimmer(dimmer: f32) -> f32 {
-    if (1.0 - dimmer).abs() <= DIMMER_STEP {
-        1.0
+/// The dimmer a light keeps: a step of at most [`DIMMER_STEP`] away from the
+/// `applied` one is ignored. A light starts at 1.
+pub fn applied_dimmer(applied: f32, dimmer: f32) -> f32 {
+    if (applied - dimmer).abs() <= DIMMER_STEP {
+        applied
     } else {
         dimmer
     }
@@ -189,7 +189,7 @@ pub fn object_lights(
     let frame = compose(to_solver, object.pose);
     let point = |p: V3| transform(to_solver, transform(object.pose, p));
     let direction = |v: V3| rotate(to_solver, rotate(object.pose, v));
-    let dimmer = applied_dimmer(object.dimmer);
+    let dimmer = object.dimmer;
     let color = object.color.filter(|c| c.iter().all(|&v| v >= 0.0));
     let mut out = Vec::new();
     for record in records {
@@ -590,8 +590,11 @@ mod tests {
         assert_eq!(l.state.raw_color, [0.5; 3]);
         assert_eq!(l.light.gain, 1.5);
         // A dimmer within 0.01 of one leaves the light alone.
-        assert_eq!(applied_dimmer(1.005), 1.0);
-        assert_eq!(applied_dimmer(0.98), 0.98);
+        assert_eq!(applied_dimmer(1.0, 1.005), 1.0);
+        assert_eq!(applied_dimmer(1.0, 0.98), 0.98);
+        // The step counts from what the light has now, not from full light.
+        assert_eq!(applied_dimmer(0.5, 0.505), 0.5);
+        assert_eq!(applied_dimmer(0.5, 1.005), 1.005);
     }
 
     #[test]

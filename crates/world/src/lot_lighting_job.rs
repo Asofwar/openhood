@@ -65,6 +65,9 @@ enum Phase {
     Solving,
     /// A change in daylight still needs applying, even if the floor is hidden.
     Relighting,
+    /// A light or an occluder of the room changed. It is solved once nothing
+    /// changed for this many frames, so a lamp on the move costs no solves.
+    Resting(u32),
     /// Reached its target detail.
     Done,
 }
@@ -117,7 +120,7 @@ pub struct LotLightingJob {
     active: bool,
     global_detail: u32,
     /// Last light direction, sun colour and optional sky colours seen by the windows.
-    daylight: Option<(V3, V3, Option<[V3; 2]>)>,
+    daylight: Option<Daylight>,
     /// The installed NoLight rig used when nearby sources are dim.
     no_light: Vec<RigLight>,
     /// Rooms under fog of exploration.
@@ -125,10 +128,6 @@ pub struct LotLightingJob {
     effects: BTreeMap<u32, weather::Effect>,
     /// Dark lot rendering is on.
     dark_lot: bool,
-    /// The objects that light the rooms or stand in their light.
-    owners: Vec<u64>,
-    /// Owners that have left the lot since its streams were written.
-    gone: BTreeSet<u64>,
     levels: Vec<LevelJob>,
     /// Room lit messages `0x03FE5DFD` not yet delivered: level and room index.
     messages: Vec<(usize, usize, RoomLighting)>,
@@ -146,15 +145,6 @@ impl LotLightingJob {
         active: bool,
         global_detail: u32,
     ) -> Self {
-        let owners: BTreeSet<_> = levels
-            .iter()
-            .flat_map(|input| {
-                let lights = input.lights.values().flatten();
-                let clusters = input.clusters.values().flatten();
-                let lights = lights.filter_map(|light| light.state.owner);
-                lights.chain(clusters.filter_map(|cluster| cluster.owner))
-            })
-            .collect();
         let levels = levels
             .into_iter()
             .map(|input| LevelJob::new(input, sunny))
@@ -168,8 +158,6 @@ impl LotLightingJob {
             foggy: BTreeSet::new(),
             effects: BTreeMap::new(),
             dark_lot: false,
-            owners: owners.into_iter().collect(),
-            gone: BTreeSet::new(),
             levels,
             messages: Vec::new(),
         }
@@ -239,34 +227,62 @@ impl LotLightingJob {
         }
     }
 
-    /// The objects that [`Self::set_gone`] can take the light of.
-    pub fn owners(&self) -> &[u64] {
-        &self.owners
-    }
-
-    /// Names all owners whose object has left the lot. Their rooms are solved
-    /// without them, and again with them once an undone sale brings them back.
-    /// Returns whether the owners changed.
-    pub fn set_gone(&mut self, gone: &[u64]) -> bool {
-        let gone: BTreeSet<_> = gone.iter().copied().collect();
-        if self.gone == gone {
-            return false;
-        }
-        let changed: BTreeSet<_> = self.gone.symmetric_difference(&gone).copied().collect();
-        let changed = |owner: Option<u64>| owner.is_some_and(|id| changed.contains(&id));
+    /// Lists the lights and occluders of every level anew with `list`, which
+    /// gets the level without any. Only the rooms whose own lists changed are
+    /// solved again. Returns their number.
+    pub fn relist(&mut self, mut list: impl FnMut(&mut LevelInput)) -> usize {
+        let mut changed = 0;
         for LevelJob { input, rooms, .. } in &mut self.levels {
+            let old = Lists::take(input);
+            list(input);
+            if let Some(daylight) = self.daylight {
+                for light in input.lights.values_mut().flatten() {
+                    set_daylight(light, daylight);
+                }
+            }
             for room in rooms {
-                let lights = input.lights.get(&room.id).into_iter().flatten();
-                let clusters = input.clusters.get(&room.id).into_iter().flatten();
-                let mut owners = (lights.map(|light| light.state.owner))
-                    .chain(clusters.map(|cluster| cluster.owner));
-                if !matches!(room.phase, Phase::Waiting(_)) && owners.any(changed) {
-                    room.phase = Phase::Relighting;
+                if old.differ(input, room.id) {
+                    changed += 1;
+                    room.phase = match room.phase {
+                        Phase::Waiting(_) => Phase::Waiting(START_POLLS),
+                        _ => Phase::Resting(START_POLLS),
+                    };
                 }
             }
         }
-        self.gone = gone;
-        true
+        changed
+    }
+
+    /// Counts one drawn frame for the rooms that wait for their lamps to rest.
+    pub fn rest(&mut self) {
+        for room in self.levels.iter_mut().flat_map(|level| &mut level.rooms) {
+            if let Phase::Resting(frames) = &mut room.phase {
+                *frames = frames.saturating_sub(1);
+            }
+        }
+    }
+
+    /// A clone to solve elsewhere and to take back with [`Self::adopt`], or
+    /// none without work. Rooms whose lamps still move keep their light in it.
+    pub fn work(&mut self) -> Option<Self> {
+        let rooms = self.levels.iter_mut().flat_map(|level| &mut level.rooms);
+        let mut any = !self.messages.is_empty();
+        for room in rooms {
+            if room.phase == Phase::Resting(0) {
+                room.phase = Phase::Relighting;
+            }
+            any |= !matches!(room.phase, Phase::Done | Phase::Resting(_));
+        }
+        if !any {
+            return None;
+        }
+        let mut work = self.clone();
+        for room in work.levels.iter_mut().flat_map(|level| &mut level.rooms) {
+            if matches!(room.phase, Phase::Resting(_)) {
+                room.phase = Phase::Done;
+            }
+        }
+        Some(work)
     }
 
     /// Updates daylight on the existing window copies. Only rooms with a
@@ -282,24 +298,12 @@ impl LotLightingJob {
                 let Some(lights) = level.input.lights.get_mut(&room.id) else {
                     continue;
                 };
+                let mut changed = false;
                 for light in lights {
-                    let LightShape::Window(window, _) = &mut light.shape else {
-                        continue;
-                    };
-                    let sun = WindowSun::new(
-                        window.axes,
-                        direction,
-                        color,
-                        window.sun.tint,
-                        sky,
-                        window.circle,
-                    );
-                    if window.sun != sun {
-                        window.sun = sun;
-                        if !matches!(room.phase, Phase::Waiting(_)) {
-                            room.phase = Phase::Relighting;
-                        }
-                    }
+                    changed |= set_daylight(light, daylight);
+                }
+                if changed && !matches!(room.phase, Phase::Waiting(_) | Phase::Resting(_)) {
+                    room.phase = Phase::Relighting;
                 }
             }
         }
@@ -347,9 +351,11 @@ impl LotLightingJob {
                 }
                 let room = &mut self.levels[l].rooms[r];
                 match room.phase {
-                    Phase::Waiting(0) | Phase::Relighting => room.phase = Phase::Solving,
+                    Phase::Waiting(0) | Phase::Resting(0) | Phase::Relighting => {
+                        room.phase = Phase::Solving;
+                    }
                     Phase::Waiting(n) => room.phase = Phase::Waiting(n - 1),
-                    Phase::Solving | Phase::Done => {}
+                    Phase::Solving | Phase::Resting(_) | Phase::Done => {}
                 }
                 if self.levels[l].rooms[r].phase != Phase::Solving {
                     continue;
@@ -363,7 +369,7 @@ impl LotLightingJob {
                         .map_or(1., |effect| effect.gain),
                     dark_lot: self.dark_lot,
                 };
-                let result = self.levels[l].solve(r, detail, self.active, state, &self.gone);
+                let result = self.levels[l].solve(r, detail, self.active, state);
                 self.messages.push((l, r, result));
                 let (level, shown, active) = (self.levels[l].input.level, self.shown, self.active);
                 let room = &mut self.levels[l].rooms[r];
@@ -399,23 +405,34 @@ impl LotLightingJob {
     }
 
     /// Solves everything that is left. Takes long: not for the thread that
-    /// draws the frames, which gives a clone away and takes it back with
-    /// [`Self::adopt`].
+    /// draws the frames, which gives its [`Self::work`] away and takes it back
+    /// with [`Self::adopt`].
     pub fn settle(&mut self) {
         while !self.settled() {
+            self.rest();
             self.frame(Duration::MAX);
         }
     }
 
-    /// Takes the maps of a settled clone. Whatever changed here since it was
-    /// made is left to solve again.
+    /// Takes the maps of the settled [`Self::work`]. Whatever changed here since
+    /// it was made is left to solve again.
     pub fn adopt(&mut self, solved: Self) {
         let now = std::mem::replace(self, solved);
         if let Some((direction, color, sky)) = now.daylight {
             self.set_window_daylight(direction, color, sky);
         }
         self.set_dark_lot(now.dark_lot);
-        self.set_gone(&now.gone.into_iter().collect::<Vec<_>>());
+        for (level, now) in self.levels.iter_mut().zip(now.levels) {
+            let old = Lists::take(&mut level.input);
+            level.input = now.input;
+            for (room, now) in level.rooms.iter_mut().zip(now.rooms) {
+                if let Phase::Resting(_) = now.phase {
+                    room.phase = now.phase;
+                } else if old.differ(&level.input, room.id) {
+                    room.phase = Phase::Relighting;
+                }
+            }
+        }
         let gain = |effects: &BTreeMap<u32, weather::Effect>, room| {
             effects.get(&room).map_or(1., |effect| effect.gain)
         };
@@ -439,7 +456,6 @@ impl LotLightingJob {
             self.set_window_daylight(direction, color, sky);
         }
         self.set_dark_lot(old.dark_lot);
-        self.set_gone(&old.gone.into_iter().collect::<Vec<_>>());
         self.foggy = old.foggy;
         self.effects = old.effects;
         self.set_shown_level(old.shown);
@@ -638,6 +654,58 @@ impl LotLightingJob {
     }
 }
 
+/// The light direction, the sun colour and the optional sky colours.
+type Daylight = (V3, V3, Option<[V3; 2]>);
+
+/// Lights a window for the daylight. Returns whether it changed.
+fn set_daylight(light: &mut RoomLight, (direction, color, sky): Daylight) -> bool {
+    let LightShape::Window(window, _) = &mut light.shape else {
+        return false;
+    };
+    let tint = window.sun.tint;
+    let sun = WindowSun::new(window.axes, direction, color, tint, sky, window.circle);
+    let changed = window.sun != sun;
+    window.sun = sun;
+    changed
+}
+
+/// The lights and occluders of a level by room.
+struct Lists {
+    lights: BTreeMap<u32, Vec<RoomLight>>,
+    occluders: Vec<ObjectOccluder>,
+    clusters: BTreeMap<u32, Vec<OccluderCluster>>,
+}
+
+impl Lists {
+    fn take(input: &mut LevelInput) -> Self {
+        Self {
+            lights: std::mem::take(&mut input.lights),
+            occluders: std::mem::take(&mut input.occluders),
+            clusters: std::mem::take(&mut input.clusters),
+        }
+    }
+
+    /// Whether `room` has other lights or occluders in `new`. A cluster names
+    /// its occluders by their place in the level, which others move.
+    fn differ(&self, new: &LevelInput, room: u32) -> bool {
+        fn listed<'a>(
+            clusters: &BTreeMap<u32, Vec<OccluderCluster>>,
+            occluders: &'a [ObjectOccluder],
+            room: u32,
+        ) -> Vec<(Option<u64>, Vec<&'a ObjectOccluder>)> {
+            let clusters = clusters.get(&room).into_iter().flatten();
+            let members = |cluster: &OccluderCluster| {
+                let members = cluster.members.iter().map(|&member| &occluders[member]);
+                (cluster.owner, members.collect())
+            };
+            clusters.map(members).collect()
+        }
+        self.lights.get(&room) != new.lights.get(&room)
+            || listed(&self.clusters, &self.occluders, room)
+                != listed(&new.clusters, &new.occluders, room)
+    }
+}
+
 /// Room state the ambient reads besides the lights.
 #[derive(Clone, Copy, Debug)]
 struct AmbientState {
@@ -738,7 +806,6 @@ impl LevelJob {
         detail: usize,
         active: bool,
         state: AmbientState,
-        gone: &BTreeSet<u64>,
     ) -> RoomLighting {
         let (id, sunny) = (self.rooms[r].id, self.rooms[r].sunny);
         let [w, d] = self.input.size;
@@ -799,19 +866,9 @@ impl LevelJob {
             }
         }
         count_junctions(&mut walls);
-        let stands = |owner: Option<u64>| !owner.is_some_and(|owner| gone.contains(&owner));
-        let lights = self.input.lights.get(&id).into_iter().flatten();
-        let lights: Vec<_> = lights
-            .filter(|light| stands(light.state.owner))
-            .copied()
-            .collect();
-        let lights = lights.as_slice();
-        let clusters = self.input.clusters.get(&id).into_iter().flatten();
-        let clusters: Vec<_> = clusters
-            .filter(|cluster| stands(cluster.owner))
-            .cloned()
-            .collect();
-        let clusters = clusters.as_slice();
+        let lights = self.input.lights.get(&id).map_or(&[][..], Vec::as_slice);
+        let clusters = self.input.clusters.get(&id);
+        let clusters = clusters.map_or(&[][..], Vec::as_slice);
         mark_near_cells(
             &mut self.floor,
             [w, d],
@@ -1237,92 +1294,214 @@ mod tests {
         assert!(job.applied_detail(1, 5) > coarse);
     }
 
-    /// The streams of the lot keep a lamp that scripts destroyed or that was
-    /// sold, so the job has to hear of it.
-    #[test]
-    fn a_lamp_that_is_gone_takes_its_light_along_until_it_is_back() {
+    fn lamp(owner: u64, room: u32, dimmer: f32, tint: V3) -> (u32, RoomLight) {
         use crate::lot_lighting::{Light, LightState};
-        let lamp = |owner| RoomLight {
+        let light = RoomLight {
             light: Light {
                 position: [1., 2., 1.],
                 intensity: 20.,
-                gain: 1.,
-                color: [1.; 3],
+                gain: dimmer,
+                color: tint.map(|v| v * dimmer),
             },
             state: LightState {
                 owner: Some(owner),
-                ..LightState::new(3, [1.; 3], true)
+                ..LightState::new(3, tint, true)
             },
             shape: LightShape::BareBulb,
         };
-        let job = |lamps: &[u64], tables: &[u64]| {
-            let [mut input, other] = [level(0, [3; 4]), level(1, [5; 4])];
-            let lamps: Vec<_> = lamps.iter().map(|&owner| lamp(owner)).collect();
-            input.lights = BTreeMap::from([(3, lamps)]);
-            for &owner in tables {
-                let table = ObjectOccluder::rect(
-                    [1., 1., 1.],
-                    [0., 1., 0.],
-                    [1., 0., 0.],
-                    [0., 0., 1.],
-                    0.,
-                    input.matrix,
-                );
-                input.occluders.push(table);
-                let members = vec![input.occluders.len() - 1];
-                let cluster = OccluderCluster {
-                    owner: Some(owner),
-                    ..OccluderCluster::new(&input.occluders, members)
-                };
-                input.clusters.entry(3).or_default().push(cluster);
-            }
-            LotLightingJob::new(vec![input, other], &BTreeSet::new(), 0, true, GLOBAL_DETAIL)
-        };
-        let picture = |job: &LotLightingJob| {
-            // The views read the maps of the walls, the floors and the ceilings.
-            let maps: Vec<_> = (0..3).map(|k| job.texture(0, 2, k).0.to_vec()).collect();
-            (maps, job.room_ambient(0, 3))
-        };
-        let settled = |mut job: LotLightingJob| {
-            job.settle();
-            picture(&job)
-        };
-        let whole = settled(job(&[11, 12], &[13]));
-        let mut open = job(&[11, 12], &[13]);
-        assert_eq!(open.owners(), [11, 12, 13]);
-        open.settle();
-        let elsewhere = open.generation(1);
-        for (gone, lamps, tables) in [
-            (&[11][..], &[12][..], &[13][..]),
-            (&[13], &[11, 12], &[]),
-            (&[11, 12, 13], &[], &[]),
-        ] {
-            open.set_gone(gone);
-            assert!(!open.settled());
-            open.settle();
-            assert!(picture(&open) == settled(job(lamps, tables)), "{gone:?}");
-            assert!(picture(&open) != whole, "{gone:?}");
-            open.set_gone(gone);
-            assert!(open.settled(), "the same list is no work");
+        (room, light)
+    }
+
+    /// Lists `lamps` and a table for each of `tables` on level 0.
+    fn furnish(input: &mut LevelInput, lamps: &[(u32, RoomLight)], tables: &[u64]) {
+        if input.level != 0 {
+            return;
         }
-        // The rebuilt building of an edit reads the same streams.
-        let mut rebuilt = job(&[11, 12], &[13]);
+        for &(room, light) in lamps {
+            input.lights.entry(room).or_default().push(light);
+        }
+        for &owner in tables {
+            let (up, x, z) = ([0., 1., 0.], [1., 0., 0.], [0., 0., 1.]);
+            let table = ObjectOccluder::rect([1., 1., 1.], up, x, z, 0., input.matrix);
+            input.occluders.push(table);
+            let cluster = OccluderCluster {
+                owner: Some(owner),
+                ..OccluderCluster::new(&input.occluders, vec![input.occluders.len() - 1])
+            };
+            input.clusters.entry(3).or_default().push(cluster);
+        }
+    }
+
+    /// Rooms 3 and 4 side by side below room 5.
+    fn furnished(lamps: &[(u32, RoomLight)], tables: &[u64]) -> LotLightingJob {
+        let mut input = level(0, [3, 3, 4, 4]);
+        for (cell, room) in input.cells.iter_mut().flatten().zip([3, 4, 3, 4]) {
+            cell.rooms = [room; 4];
+        }
+        furnish(&mut input, lamps, tables);
+        let levels = vec![input, level(1, [5; 4])];
+        LotLightingJob::new(levels, &BTreeSet::new(), 0, true, GLOBAL_DETAIL)
+    }
+
+    /// All that the views read of level 0.
+    fn picture(job: &LotLightingJob) -> impl PartialEq + std::fmt::Debug {
+        let maps: Vec<_> = (0..3).map(|k| job.texture(0, 2, k).0.to_vec()).collect();
+        (maps, job.room_ambient(0, 3), job.room_ambient(0, 4))
+    }
+
+    /// Draws frames until nothing is left to do. Returns how many of them had
+    /// a room to solve.
+    fn draw(job: &mut LotLightingJob) -> usize {
+        let mut solves = 0;
+        while !job.settled() {
+            job.rest();
+            if let Some(mut work) = job.work() {
+                solves += 1;
+                work.settle();
+                job.adopt(work);
+            }
+        }
+        solves
+    }
+
+    const WHITE: V3 = [1.; 3];
+
+    #[test]
+    fn every_change_of_a_lamp_or_a_table_solves_its_rooms_and_no_other() {
+        let whole = [lamp(11, 3, 1., WHITE), lamp(12, 3, 1., WHITE)];
+        let second = whole[1];
+        let start = || {
+            let mut job = furnished(&whole, &[13]);
+            draw(&mut job);
+            job
+        };
+        let cases: [(&str, Vec<_>, &[u64], &[u32]); 8] = [
+            ("off", vec![lamp(11, 3, 0., WHITE), second], &[13], &[3]),
+            ("dimmer", vec![lamp(11, 3, 0.5, WHITE), second], &[13], &[3]),
+            (
+                "colour",
+                vec![lamp(11, 3, 1., [1., 0., 0.]), second],
+                &[13],
+                &[3],
+            ),
+            (
+                "next room",
+                vec![lamp(11, 4, 1., WHITE), second],
+                &[13],
+                &[3, 4],
+            ),
+            (
+                "bought",
+                [&whole[..], &[lamp(14, 4, 1., WHITE)]].concat(),
+                &[13],
+                &[4],
+            ),
+            ("sold", vec![second], &[13], &[3]),
+            ("table sold", whole.to_vec(), &[], &[3]),
+            ("same", whole.to_vec(), &[13], &[]),
+        ];
+        for (name, lamps, tables, rooms) in cases {
+            let mut job = start();
+            let before = picture(&job);
+            let maps = job.generation(1);
+            let changed = job.relist(|input| furnish(input, &lamps, tables));
+            let waiting: Vec<_> = (job.levels.iter().flat_map(|level| &level.rooms))
+                .filter(|room| room.phase != Phase::Done)
+                .map(|room| room.id)
+                .collect();
+            assert_eq!(waiting, rooms, "{name}");
+            assert_eq!(changed, rooms.len(), "{name}");
+            draw(&mut job);
+            let mut fresh = furnished(&lamps, tables);
+            draw(&mut fresh);
+            assert!(picture(&job) == picture(&fresh), "{name}");
+            assert_eq!(picture(&job) == before, rooms.is_empty(), "{name}");
+            assert_eq!(job.generation(1), maps, "{name}: another storey");
+            // Back, as an undo does it.
+            job.relist(|input| furnish(input, &whole, &[13]));
+            draw(&mut job);
+            assert!(picture(&job) == before, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_lamp_on_the_move_is_solved_once_it_rests() {
+        let mut job = furnished(&[lamp(11, 3, 1., WHITE)], &[]);
+        draw(&mut job);
+        let before = picture(&job);
+        for step in 1..20 {
+            let moved = [lamp(11, 3, 1. - step as f32 / 40., WHITE)];
+            job.relist(|input| furnish(input, &moved, &[]));
+            job.rest();
+            assert!(job.work().is_none(), "step {step}");
+        }
+        assert!(picture(&job) == before, "the old light stays meanwhile");
+        for _ in 0..START_POLLS - 2 {
+            job.rest();
+            assert!(job.work().is_none());
+        }
+        assert_eq!(draw(&mut job), 1);
+        assert!(picture(&job) != before);
+    }
+
+    #[test]
+    fn a_change_while_a_clone_is_solved_is_solved_afterwards() {
+        let [off, red] = [lamp(11, 3, 0., WHITE), lamp(11, 3, 1., [1., 0., 0.])];
+        let mut wanted = furnished(&[red], &[]);
+        draw(&mut wanted);
+        for rests in [0, START_POLLS + 1] {
+            let mut job = furnished(&[lamp(11, 3, 1., WHITE)], &[]);
+            draw(&mut job);
+            job.relist(|input| furnish(input, &[off], &[]));
+            (0..START_POLLS).for_each(|_| job.rest());
+            let mut work = job.work().expect("the lamp went off");
+            job.relist(|input| furnish(input, &[red], &[]));
+            (0..rests).for_each(|_| job.rest());
+            work.settle();
+            job.adopt(work);
+            assert!(!job.settled(), "{rests}");
+            draw(&mut job);
+            assert!(picture(&job) == picture(&wanted), "{rests}");
+        }
+        // The first light of a lot, too.
+        let mut job = furnished(&[off], &[]);
+        let mut work = job.work().unwrap();
+        job.relist(|input| furnish(input, &[red], &[]));
+        work.settle();
+        job.adopt(work);
+        draw(&mut job);
+        assert!(picture(&job) == picture(&wanted));
+    }
+
+    #[test]
+    fn a_rebuilt_building_keeps_the_light_of_the_storeys_with_the_same_lamps() {
+        let off = [lamp(11, 3, 0., WHITE)];
+        let mut open = furnished(&[lamp(11, 3, 1., WHITE)], &[]);
+        draw(&mut open);
+        open.relist(|input| furnish(input, &off, &[]));
+        draw(&mut open);
+        // The streams still have the lamp as it was saved.
+        let mut rebuilt = furnished(&[lamp(11, 3, 1., WHITE)], &[]);
+        rebuilt.relist(|input| furnish(input, &off, &[]));
         rebuilt.follow(open.clone());
-        rebuilt.settle();
+        assert!(rebuilt.settled());
         assert!(picture(&rebuilt) == picture(&open));
-        // A sale while a clone was solved is solved afterwards.
-        let mut solved = job(&[11, 12], &[13]);
-        solved.settle();
-        open.adopt(solved);
-        assert!(!open.settled());
-        open.settle();
-        assert!(picture(&open) == picture(&rebuilt));
-        // Undo.
-        open.set_gone(&[]);
-        open.settle();
-        assert!(picture(&open) == whole);
-        rebuilt.set_gone(&[]);
-        assert_eq!(rebuilt.generation(1), elsewhere, "other rooms stay");
+    }
+
+    #[test]
+    fn a_new_window_gets_the_daylight_of_the_others() {
+        let sky = Some([[1., 0., 0.]; 2]);
+        let mut job = window_job();
+        job.set_window_daylight([0., 1., 0.], WHITE, sky);
+        job.settle();
+        let lights = window_job().levels.remove(0).input.lights;
+        let changed = job.relist(|input| {
+            if input.level == 0 {
+                input.lights.clone_from(&lights);
+            }
+        });
+        assert_eq!(changed, 0, "the same window under the same sky");
+        assert!(job.settled());
     }
 
     #[test]
@@ -1430,7 +1609,6 @@ mod tests {
                 gain: 1.,
                 dark_lot: false,
             },
-            &BTreeSet::new(),
         );
         let near: Vec<bool> = job
             .floor

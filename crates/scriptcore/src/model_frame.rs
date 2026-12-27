@@ -61,6 +61,50 @@ pub struct SlotModelV1 {
 pub type SlotModelSinkV1 = extern "system" fn(*mut c_void, *const SlotModelV1);
 pub type VisitSlotModelsV1 = extern "system" fn(u64, Option<SlotModelSinkV1>, *mut c_void) -> i32;
 
+/// An object that lights the rooms of a lot or stands in their light.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LotLightV1 {
+    pub guid: u64,
+    pub lite_instance: u64,
+    pub lite_type: u32,
+    pub lite_group: u32,
+    pub level: i32,
+    pub visible: u32,
+    /// Right, up, forward and translation columns.
+    pub world: [[f32; 3]; 4],
+    pub dimmer: f32,
+    /// Below zero in a channel: the light resource names the colours.
+    pub color: [f32; 3],
+}
+
+pub type LotLightSinkV1 = extern "system" fn(*mut c_void, *const LotLightV1);
+pub type VisitLotLightsV1 = extern "system" fn(u64, Option<LotLightSinkV1>, *mut c_void) -> i32;
+
+/// Every call is a complete snapshot for the lot, in an order that stays.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_lot_lights_v1(
+    lot: u64,
+    sink: Option<LotLightSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(sink) = sink.filter(|_| lot != 0) else {
+        return -1;
+    };
+    let Some(lights) = crate::saved_native_reader::scene_entry::lights(lot) else {
+        return -1;
+    };
+    let Ok(count) = i32::try_from(lights.len()) else {
+        return -1;
+    };
+    for light in &lights {
+        sink(context, light);
+    }
+    count
+}
+
 /// Shader clock and optional rate override for one resident ParticleJet owner.
 /// A zero enable flag selects the authored material, even after a previous edit.
 #[repr(C)]

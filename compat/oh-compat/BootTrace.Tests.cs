@@ -146,6 +146,7 @@ public static class BootTraceTests
         VerifySavedWorldActivation();
         VerifySavedWorldNotifications();
         VerifyQuitNotification();
+        VerifyFailedWorldNotification();
         VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
@@ -279,6 +280,16 @@ public static class BootTraceTests
         Require(notify != null, "the host can tell the game that its window is closed");
         notify.Invoke(null, new object[] { typeof(World) });
         Require(World.QuitNotifications == 1, "the game hears of the closed window once");
+        Require(Rejects(notify, new object[] { typeof(InvalidSaveNotification) }), "a missing handler is reported");
+    }
+
+    // The menu's scripts hear that a save or a town did not open, and show their message.
+    private static void VerifyFailedWorldNotification()
+    {
+        var notify = typeof(BootTrace).GetMethod("NotifyWorldFailed", BindingFlags.Static | BindingFlags.NonPublic);
+        Require(notify != null, "the host can tell the game that a world did not open");
+        notify.Invoke(null, new object[] { typeof(World) });
+        Require(World.FailureNotifications == 1, "the game hears of the failed world once");
         Require(Rejects(notify, new object[] { typeof(InvalidSaveNotification) }), "a missing handler is reported");
     }
 
@@ -1389,7 +1400,7 @@ namespace Sims3.SimIFace
         public static ObjectGuid GlobalObjectManagerId { get; set; }
         internal static Action<ulong, bool> LotAdded;
         internal static int CompletionNotifications;
-        internal static int QuitNotifications;
+        internal static int QuitNotifications, FailureNotifications;
 
         private static void OnQuitApp()
         {
@@ -1439,6 +1450,8 @@ namespace Sims3.SimIFace
         {
             LotLoadEvents += lotId + " bounds ";
         }
+
+        private static void OnWorldLoadFailed() { ++FailureNotifications; }
 
         internal static bool ThrowOnWorldLoad;
 

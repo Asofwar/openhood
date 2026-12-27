@@ -252,6 +252,11 @@ pub(super) fn from_package<T>(
     read(&data)
 }
 
+/// Whether the file is content that the game's launcher installed.
+pub(crate) fn has_manifest(path: &std::path::Path) -> bool {
+    Package::open(path).is_ok_and(|db| db.entries().iter().any(|r| r.tgi == MANIFEST))
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) active: BTreeMap<Id, Cached>,

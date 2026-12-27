@@ -89,6 +89,7 @@ fn plan(reader: &Reader, package: &Package, route: &mut SavedRoute) -> Attempt {
         route.goal_ordinal(),
         &mut NativeRandom::new(1),
         Some(&PortalCalls::new(5)),
+        reader.routes.trace.is_some(),
         |search| route.replan_from_position([2., 1., 1.], Ok(None), search),
     )
 }
@@ -174,6 +175,7 @@ pub(super) fn check(reader: &mut Reader, handle: u32, target: u64) {
     assert!(route.is_loop());
     let slot = reader.object_handles[&handle];
     let previous = reader.payloads[slot].replace(SavedPayload::Route(Box::new(route).into()));
+    refusals::tests::mounted(reader, &package, handle, target);
     // X moves one metre toward the goal. The terrain fixes the start at Y=1.
     let from_point = run_plan(
         reader,

@@ -52,16 +52,21 @@ impl std::fmt::Display for SegmentRefusal {
         match self {
             Self::NonFinite => f.write_str("non_finite"),
             Self::UnknownOwner { owner, site } => {
-                let file = site.file().replace('\\', "/");
-                let file = file
-                    .rsplit_once("/src/")
-                    .map_or(file.as_str(), |(_, path)| path);
-                write!(f, "stale_owner:{owner:016X}@{file}:{}", site.line())
+                write!(f, "stale_owner:{owner:016X}@{}", place(site))
             }
             Self::Height([x, z]) => write!(f, "height:{x},{z}"),
             Self::Other => f.write_str("other"),
         }
     }
+}
+
+/// A source line without the path of the build.
+fn place(site: &Location<'_>) -> String {
+    let file = site.file().replace('\\', "/");
+    let file = file
+        .rsplit_once("/src/")
+        .map_or(file.as_str(), |(_, path)| path);
+    format!("{file}:{}", site.line())
 }
 
 /// Owner of a direct shape, also used by its references.
@@ -301,6 +306,11 @@ impl WorldBlockers {
 
     pub(crate) fn resolved(&mut self, source: u64) {
         self.stale.remove(&source);
+    }
+
+    /// Where the shapes of an owner that has none now were invalidated.
+    pub(crate) fn lost_at(&self, owner: u64) -> Option<String> {
+        self.stale.get(&owner).map(|unknown| place(unknown.site))
     }
 
     /// The lowest owner whose shapes are invalidated, not yet registered

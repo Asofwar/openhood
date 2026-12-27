@@ -147,6 +147,7 @@ impl GpuMesh {
         self.sea_surface = Some(SeaSurface {
             binding: material.binding.clone(),
             kind: WaterKind::Pool(material.view.clone()),
+            colors: None,
         });
     }
 }
@@ -165,16 +166,16 @@ impl View<'_> {
     fn uniform(&self) -> Uniform {
         let flag = |on: bool| f32::from(u8::from(on));
         let [sin, cos] = self.yaw;
-        let sun = self.toward_sun;
+        let light = self.camera.water_light;
+        let sun = light.map_or(self.toward_sun, |light| light.toward_light.into());
+        let glint = light.map_or(self.camera.sun_color(), |light| light.glint);
         let toward_sun = Vec3::new(cos * sun.x + sin * sun.z, sun.y, cos * sun.z - sin * sun.x);
         Uniform {
             eye: Vec3::from_array(self.camera.eye())
                 .extend(self.seconds)
                 .to_array(),
             toward_sun: toward_sun.extend(flag(self.linear)).to_array(),
-            sun_color: Vec3::from_array(self.camera.sun_color())
-                .extend(0.)
-                .to_array(),
+            sun_color: Vec3::from_array(glint).extend(0.).to_array(),
             yaw_bloom: [sin, cos, flag(self.bloom), 0.],
         }
     }

@@ -68,6 +68,29 @@ impl Haze {
     }
 }
 
+/// What the sky gives the water at this hour. Directions are in the axes of
+/// the world. All zero while the sky is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct WaterLight {
+    /// The color of the sea itself.
+    pub tint: [f32; 3],
+    /// Horizon color away from the sun and towards it.
+    pub horizon: [[f32; 3]; 2],
+    /// Toward the sun, below the horizon at night.
+    pub toward_sun: [f32; 3],
+    /// Toward the sun or the moon, whichever lights the world.
+    pub toward_light: [f32; 3],
+    /// The color of their reflection.
+    pub glint: [f32; 3],
+}
+
+impl WaterLight {
+    pub fn known(&self) -> bool {
+        self.toward_sun != [0.; 3]
+    }
+}
+
 /// Fixed-size data for a live lot. Indoor and outdoor visibility are
 /// independent. The renderer also receives the normal active/focus gates.
 #[repr(C)]
@@ -89,6 +112,7 @@ pub struct Environment {
     pub foliage_color: f32,
     pub precipitation: Precipitation,
     pub haze: Haze,
+    pub water: WaterLight,
 }
 
 impl Default for Environment {
@@ -110,6 +134,7 @@ impl Default for Environment {
             foliage_color: 0.,
             precipitation: Precipitation::default(),
             haze: Haze::default(),
+            water: WaterLight::default(),
         }
     }
 }

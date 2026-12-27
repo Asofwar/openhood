@@ -491,6 +491,8 @@ pub struct OpenLot {
     origin: Option<rebuild::Origin>,
     wall_geometry: LotDetailStatus,
     lot_lighting: Option<room_light::RoomLight>,
+    /// Lists the lamps of the game in [`Self::lot_lighting`].
+    lamps: Option<installed::room_lights::LiveLights>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
     lot_lighting_lowest_level: i32,
     /// Signed display level restored when no floor is explicitly opened.
@@ -1454,6 +1456,7 @@ fn prepare_open_lot(
         interior_lightmaps::LightmapRooms::new(&furnished.room_surfaces),
     );
     let (wall_geometry, lighting) = (furnished.wall_geometry, furnished.lighting.take());
+    let lamps = furnished.lamps.take();
     let (lowest_level, display_level) = (furnished.lowest_level, furnished.display_level);
     let (build, finishes_live) = installed_lot_instance
         .map(|_| furnished.buildings(textures, images))
@@ -1490,6 +1493,7 @@ fn prepare_open_lot(
         structures,
         wall_geometry,
         lot_lighting: lighting.map(room_light::RoomLight::new),
+        lamps,
         lot_lighting_lowest_level: lowest_level,
         lot_lighting_display_level: display_level,
         interior_lightmaps,
@@ -2046,6 +2050,7 @@ mod precipitation;
 mod room_light;
 mod terrain_update;
 mod weather;
+pub use super::installed::LiveLight;
 pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
@@ -2269,15 +2274,14 @@ impl OpenLot {
         }
     }
 
-    /// The objects that light the rooms or stand in their light.
-    pub fn light_owners(&self) -> &[u64] {
-        (self.lot_lighting.as_ref()).map_or(&[], |job| job.owners())
-    }
-
-    /// Lights the rooms without the owners whose object has left the lot.
-    /// Returns whether the owners changed.
-    pub fn set_gone_lights(&mut self, owners: &[u64]) -> bool {
-        (self.lot_lighting.as_mut()).is_some_and(|job| job.set_gone(owners))
+    /// Lights the rooms with the lamps as the game has them now, all of them in
+    /// each call. Returns the number of rooms to solve for a change.
+    pub fn set_lights(&mut self, lights: &[LiveLight]) -> Option<usize> {
+        let (job, lamps) = (self.lot_lighting.as_mut()?, self.lamps.as_mut()?);
+        let vfs = self.assets.vfs();
+        lamps.show(lights, job, |key| {
+            installed::room_lights::installed_lights(vfs, key)
+        })
     }
 
     /// Reports whether the selected lot's room lighting has been built.
