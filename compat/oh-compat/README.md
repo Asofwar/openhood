@@ -22,6 +22,8 @@
 `null` даёт нулевой указатель. Rust читает массив по запросу обработчика
 до возврата в Mono. После вызова адаптер освобождает выделенный буфер.
 
+`SavedObjectRows` раздаёт объектам сохранения их записи в графе скриптов. Объект без скрипта или с ошибкой скрипта сохранение не срывает. [Правила](../../docs/scriptcore/LoadSaveManager.md#запись-слота-и-мира)
+
 ## Сборка и синтетическая проверка в Windows
 
 В PowerShell из корня репозитория укажите локальную папку Mono через `OPENHOOD_MONO_DIR` и путь к `Mono.Cecil.dll` через `OPENHOOD_CECIL_DLL`. Для Cecil подходит библиотека из поставки Mono или сборка `lib/net40` из пакета 0.11.1. [Пакет Mono.Cecil](https://www.nuget.org/packages/Mono.Cecil/0.11.1) · [Лицензия MIT](https://github.com/jbevain/cecil/blob/0.11.1/LICENSE.txt)
@@ -46,7 +48,7 @@ $sources = @(
     'RouteLockBridge.cs', 'RouteQueryBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'ScriptFailures.cs', 'ScriptRestarts.cs', 'LiveState.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
-    'SavedTaskStack.cs', 'SavedTaskLayout.cs', 'MethodReplacement.cs', 'ReplacementGate.cs',
+    'SavedTaskStack.cs', 'SavedTaskLayout.cs', 'SavedObjectRows.cs', 'MethodReplacement.cs', 'ReplacementGate.cs',
     'ReplacementValues.cs', 'ReplacementCatalog.cs', 'ReplacementBench.cs', 'ParserReplacements.cs',
     'ScoringFunctionsReplacement.cs', 'ReplacementCache.cs', 'MarkedMethods.cs', 'ScriptServices.cs', 'RewriteState.cs'
 ) | ForEach-Object { (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $_)).Path }
@@ -60,7 +62,7 @@ rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -platform:x86 -target:
 if ($LASTEXITCODE -ne 0) { throw 'oh-vp6 build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveSave.Tests.cs', 'LiveCamera.Tests.cs', 'LiveEvents.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveSave.Tests.cs', 'SavedObjectRows.Tests.cs', 'LiveCamera.Tests.cs', 'LiveEvents.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

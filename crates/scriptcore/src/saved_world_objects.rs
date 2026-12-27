@@ -10,6 +10,9 @@ use oh_formats::lot::{self, KeyTable, Placement, PlacementTransform};
 use oh_formats::save_objects::{SavedClass, SavedObjects};
 use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 
+#[cfg(native_stubs)]
+use crate::save_handles::new_game::NewScript;
+
 pub(crate) mod deferred_scripts;
 #[cfg(native_stubs)]
 pub(crate) mod first_save;
@@ -28,6 +31,8 @@ pub(crate) fn placement_order(package: &Package) -> Result<Vec<u64>> {
     Ok(manager_order::read(package)?.placements)
 }
 
+/// Record number of a script that the graph does not hold.
+const NO_RECORD: u32 = u32::MAX;
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
 pub(crate) const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
@@ -179,6 +184,26 @@ impl SavedWorldObjects {
                 task_stack_index: script.task_stack_index,
             })
         })
+    }
+
+    /// The objects that were saved without their script. The original makes a
+    /// new one of the class that the placement names.
+    #[cfg(native_stubs)]
+    pub(crate) fn scripts_to_create(&self) -> Vec<NewScript> {
+        let mut bindings_before = 0;
+        let mut missing = Vec::new();
+        for object in &self.objects {
+            if object.script.is_some() {
+                bindings_before += 1;
+            } else if let Some(class) = object.script_class.as_deref().filter(|c| !c.is_empty()) {
+                missing.push(NewScript {
+                    guid: object.guid,
+                    class: class.into(),
+                    bindings_before,
+                });
+            }
+        }
+        missing
     }
 
     #[cfg(native_stubs)]
@@ -437,7 +462,8 @@ fn read_resource<'a>(
     Ok(bytes)
 }
 
-/// The managed record that the Script component of a placement names.
+/// The managed record that the Script component of a placement names, or
+/// `None` for an object that was saved without its script.
 fn saved_script(
     graph: &SavedObjects<'_>,
     classes: &[SavedClass<'_>],
@@ -450,6 +476,9 @@ fn saved_script(
         );
         return Ok(None);
     };
+    if script.managed_record == NO_RECORD {
+        return Ok(None);
+    }
     ensure!(
         script.task_stack_index >= -1,
         "saved task-stack slot is out of range"
@@ -747,6 +776,57 @@ pub(crate) mod tests {
             &key_bytes(),
             key_group,
         )
+    }
+
+    /// The bytes of a world with objects of one class and the records of
+    /// their scripts. The graph has only record 2 for them.
+    #[cfg(native_stubs)]
+    pub(crate) fn world_bytes(objects: &[(u64, u32)]) -> Result<Vec<u8>> {
+        let guids: Vec<_> = objects.iter().map(|(guid, _)| *guid).collect();
+        let mut placements = placement_bytes(CLASS, &guids, &[]);
+        let link = [CLASS.as_bytes(), &[1, 2, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let mut at = 0;
+        for (_, record) in objects {
+            let found = placements[at..]
+                .windows(link.len())
+                .position(|bytes| bytes == link);
+            at += found.context("no script link")? + link.len();
+            if *record != 2 {
+                placements[at - 8..at - 4].copy_from_slice(&record.to_le_bytes());
+                placements[at - 4..at].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+        }
+        let world = package_of(&placements, &key_bytes(), LOT_KEYS_GROUP)?;
+        let mut writer = PackageWriter::new();
+        for entry in world.entries() {
+            writer.add(entry.tgi, &world.read(entry)?, false)?;
+        }
+        writer.add(crate::save_slot::SAVE_OBJECTS_KEY, &graph_bytes(), false)?;
+        Ok(writer.finish()?)
+    }
+
+    /// A save keeps such an object, and the game makes its script again.
+    #[cfg(native_stubs)]
+    #[test]
+    fn an_object_saved_without_its_script_gets_a_new_one() -> Result<()> {
+        let bytes = world_bytes(&[
+            (OBJECT, NO_RECORD),
+            (OBJECT + 1, 2),
+            (OBJECT + 2, NO_RECORD),
+        ])?;
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let saved = parse(&Package::from_bytes(bytes)?, &graph)?;
+        let bound: Vec<_> = saved.script_bindings().map(|row| row.guid).collect();
+        assert_eq!(bound, [OBJECT + 1]);
+        let made: Vec<_> = saved
+            .scripts_to_create()
+            .into_iter()
+            .map(|new| (new.guid, new.class.into_string(), new.bindings_before))
+            .collect();
+        let class = CLASS.to_owned();
+        assert_eq!(made, [(OBJECT, class.clone(), 0), (OBJECT + 2, class, 1)]);
+        Ok(())
     }
 
     /// The saved object whose record lists these components besides Script

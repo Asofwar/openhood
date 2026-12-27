@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use oh_world::native_objects::NEW_SCRIPT_RECORD;
+use oh_world::native_objects::{NativeObjectState, NEW_SCRIPT_RECORD};
 
 use super::*;
 use crate::saved_world_objects::{
@@ -213,11 +213,7 @@ pub(crate) fn stage(
         placed.objects[script.object].script_class = script.class.as_deref().map(Into::into);
     }
     let mut states = native_states(&placed.objects, &placed.frames, &described.frames)?;
-    // The object has its script from the start, though the game makes it later.
-    let created: std::collections::HashSet<_> = to_create.iter().map(|new| new.guid).collect();
-    for state in states.iter_mut().filter(|s| created.contains(&s.guid)) {
-        state.managed_record = Some(NEW_SCRIPT_RECORD);
-    }
+    expect_scripts(&mut states, &to_create);
     clear_street_places(&mut states, placed.global_group, &described.footprints);
     follow_sims(&mut states, &described.footprints);
     free_lost_children(&mut states, slot_table);
@@ -301,6 +297,14 @@ pub(crate) fn stage(
         unlisted,
         located,
     })
+}
+
+/// Marks the objects whose script the game makes later as scripted from the start.
+pub(crate) fn expect_scripts(states: &mut [NativeObjectState], scripts: &[NewScript]) {
+    let created: std::collections::HashSet<_> = scripts.iter().map(|new| new.guid).collect();
+    for state in states.iter_mut().filter(|s| created.contains(&s.guid)) {
+        state.managed_record = Some(NEW_SCRIPT_RECORD);
+    }
 }
 
 /// The scripts that the game creates, each with its place among the restored.

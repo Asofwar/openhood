@@ -355,6 +355,12 @@ fn script(class: &str, allow_update: bool) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The class in the data of a Script component from [`script`].
+pub(super) fn script_class(data: &[u8]) -> Option<&str> {
+    let (length, name) = data.get(4..)?.split_first_chunk::<4>()?;
+    std::str::from_utf8(name.get(..u32::from_le_bytes(*length) as usize)?).ok()
+}
+
 pub(super) fn encode(
     reader: &Reader,
     writer: &mut Writer,
