@@ -8,6 +8,12 @@ use crate::route_search::{
 };
 
 const CLEARANCE: f32 = 0.25;
+/// The selector of a contour that counts for one follower alone.
+#[cfg(native_stubs)]
+const PRIVATE_SELECTOR: i8 = 25;
+/// The primary option of a traveller that gets over low shapes.
+#[cfg(native_stubs)]
+const FLIER: u64 = 1 << 49;
 
 impl SailWorld for SavedSearchWorld<'_> {
     fn sail_lot(&self, at: PlanPoint) -> Result<Option<(u64, bool)>, Unsupported> {
@@ -54,7 +60,7 @@ impl SailWorld for SavedSearchWorld<'_> {
                 params.path_type,
                 |[x, z]| Ok(self.terrain_height(x, z, 0)? > self.water_height()),
             )?;
-            return outside_clear(&hits);
+            return outside_clear(&hits, |owner| self.outside_blocks(routing, owner));
         }
         Err(Unsupported)
     }
@@ -90,13 +96,55 @@ fn lot_clear(
 
 /// The world owner register only includes direct registrations on lot 0.
 /// Crossing the lot boundary adds a shape to the spatial index alone.
-/// The saved index carries no class information for live registrations.
+/// An owner that is not known to block leaves the answer unknown, unless
+/// another one blocks.
 #[cfg(any(native_stubs, test))]
-fn outside_clear(hits: &[(u64, u64)]) -> Result<bool, Unsupported> {
-    if hits.iter().any(|&(lot, _)| lot == 0) {
-        return Err(Unsupported);
+fn outside_clear(
+    hits: &[(u64, u64)],
+    blocks: impl Fn(u64) -> Result<bool, Unsupported>,
+) -> Result<bool, Unsupported> {
+    let mut clear = Ok(true);
+    for &(_, owner) in hits.iter().filter(|&&(lot, _)| lot == 0) {
+        match blocks(owner) {
+            Ok(true) => return Ok(false),
+            Ok(false) => {}
+            Err(unsupported) => clear = Err(unsupported),
+        }
     }
-    Ok(true)
+    clear
+}
+
+#[cfg(native_stubs)]
+impl SavedSearchWorld<'_> {
+    /// Whether a shape registered outside every lot stops this traveller. It
+    /// is as solid there as on a lot. Two options of the shape let someone
+    /// pass: a flier gets over a low one, and everyone over one that is both
+    /// marked in its Location component and not too high.
+    fn outside_blocks(
+        &self,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+        owner: u64,
+    ) -> Result<bool, Unsupported> {
+        let (sim, selector) = routing.blockers.exterior_info(owner).ok_or(Unsupported)?;
+        // A contour for one follower has a class that never stops anyone.
+        if selector == PRIVATE_SELECTOR {
+            return Ok(false);
+        }
+        let object = self
+            .objects
+            .handle_for_guid(owner)
+            .and_then(|handle| self.objects.get(handle))
+            .ok_or(Unsupported)?;
+        let marked = object.location.is_some_and(|l| l.flags & 0x2000 != 0);
+        if !marked && self.filter.options[0] & FLIER == 0 {
+            return Ok(true);
+        }
+        // Every Sim is low enough. The height of others is not measured here.
+        match sim {
+            true => Ok(false),
+            false => Err(crate::route_search::unreadable::refuse(owner)),
+        }
+    }
 }
 
 #[cfg(test)]
