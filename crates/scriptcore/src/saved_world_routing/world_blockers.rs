@@ -697,6 +697,7 @@ mod tests {
                 selector: 0,
                 options: 0,
                 owner_kind: ShapeOwner::Object,
+                water: None,
             };
             first.outlines[0] = square(x);
             first

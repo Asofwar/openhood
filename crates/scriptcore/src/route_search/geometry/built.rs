@@ -14,7 +14,9 @@ use std::{
 
 use super::{Level, LotGeometry};
 use contours::{cut, patched, walls, Contour, Tiles, JOINT, LEDGE, WHOLE};
-use oh_formats::lot_routing::{Geometry, GeometryData, LevelGeometryRef, ObjectShape, ShapeGroup};
+use oh_formats::lot_routing::{
+    Geometry, GeometryData, LevelGeometryRef, ObjectShape, Reference, ShapeGroup,
+};
 
 use grids::Built;
 
@@ -237,7 +239,7 @@ impl LotGeometry {
         };
         let record = if kind.category == WALL { 10 } else { 6 };
         let cost = if kind.category == STEEP { 11. } else { 1. };
-        let fresh = Geometry::direct(record, shape, cost, &[MARGIN]);
+        let fresh = Geometry::direct(record, shape, cost, &[Reference::open(MARGIN)]);
         let id = Arc::make_mut(&mut self.register).append(&fresh) + 1;
         let found = self.levels.iter().position(|item| item.floor == level);
         let index = found.unwrap_or_else(|| {

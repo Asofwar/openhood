@@ -20,6 +20,8 @@ use types::XML;
 
 use crate::name_guid_lookup::NameGuidLookup;
 use crate::save_resource_scope;
+#[cfg(native_stubs)]
+use crate::saved_world_routing::WATER_BODIES;
 use crate::sim_builder::user_outfits;
 use oh_vfs::{GameInstall, Vfs};
 
@@ -325,6 +327,36 @@ fn species_rect(
         slot.copy_from_slice(&value.to_le_bytes());
     }
     bytes
+}
+
+/// Widths of the bodies that keep their distance from objects in water. `None`
+/// without the product that has them, an error when the installed definitions
+/// do not tell them.
+#[cfg(native_stubs)]
+pub(crate) fn water_bodies() -> Option<Result<[f32; 5], ()>> {
+    #[cfg(test)]
+    if let Some(widths) = TEST_WATER_BODIES.get() {
+        return widths;
+    }
+    if installed_product_flags() & 0x4_0000 == 0 {
+        return None;
+    }
+    let definitions = XML_RESOURCES.get().and_then(routing_dimensions);
+    let mut widths = [0.0; 5];
+    for (width, (flags, _)) in widths.iter_mut().zip(WATER_BODIES) {
+        match definitions.and_then(|definitions| definitions.sides(flags)) {
+            Some([_, _, side, _]) => *width = side,
+            None => return Some(Err(())),
+        }
+    }
+    Some(Ok(widths))
+}
+
+#[cfg(all(test, native_stubs))]
+thread_local! {
+    /// Takes the place of the answer of [`water_bodies`] when set.
+    pub(crate) static TEST_WATER_BODIES: std::cell::Cell<Option<Option<Result<[f32; 5], ()>>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Returns the products detected when the local installation was mounted.

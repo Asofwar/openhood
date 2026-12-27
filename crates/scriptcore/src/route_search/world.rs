@@ -287,6 +287,31 @@ impl SearchCache {
         Some(level == 0 && view.submerged || level == 1 && view.special)
     }
 
+    /// Whether the ground floor at a world point lies below the sea. A lot may
+    /// have raised it above the sea bed. `None` when it cannot be read.
+    #[cfg(native_stubs)]
+    pub(crate) fn below_sea(
+        &self,
+        terrain: &super::height::terrain::Terrain,
+        extents: Option<[f32; 4]>,
+        sea: f32,
+        [x, z]: [f32; 2],
+    ) -> Option<bool> {
+        let data = self.0.get()?.as_ref()?;
+        let origin = extents.map_or([0., 0.], |[x, z, _, _]| [x, z]);
+        let cells = data
+            .cells
+            .get_or_init(|| super::height::LotCells::new(&data.lots, origin));
+        for index in cells.near([x, z]) {
+            let view = &data.lots[index];
+            let floor = view.routing_floor(view.local([x, 0., z]), 0, false).ok()?;
+            if !super::height::missing(floor) {
+                return Some(floor < sea);
+            }
+        }
+        Some((terrain.height(x, z).ok()? as f32) < sea)
+    }
+
     /// The level of the lot nearest to a world position, without the floor
     /// test. The outer `None` means that the lot's view is not read yet.
     #[cfg(native_stubs)]
@@ -313,15 +338,6 @@ impl SearchCache {
             let ids = routing.lots.iter().map(|lot| lot.id());
             self.0
                 .get_or_init(|| SavedLots::read_mounted(&package, ids, routing));
-        }
-    }
-
-    /// Puts the ground of every lot under the sea.
-    #[cfg(all(test, native_stubs))]
-    pub(crate) fn submerge(&mut self) {
-        let lots = self.0.get_mut().and_then(Option::as_mut).expect("lots");
-        for view in Arc::get_mut(&mut lots.lots).expect("lots in use") {
-            view.submerged = true;
         }
     }
 

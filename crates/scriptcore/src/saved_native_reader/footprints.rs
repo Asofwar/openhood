@@ -324,7 +324,6 @@ pub(super) fn first_shapes(
         None => None,
     };
     let mut levels = state.shape_levels();
-    let bare = levels.is_empty();
     levels.extend(contour.map(|(_, level)| level));
     levels.sort_unstable();
     levels.dedup();
@@ -336,23 +335,7 @@ pub(super) fn first_shapes(
         .handle_for_guid(guid)
         .and_then(|handle| reader.world.get(handle))
         .ok_or("no_object")?;
-    let routing = reader.routing.as_ref().ok_or("no_routing")?;
-    let [x, _, z] = pose.position;
-    // With Island Paradise the original adds references for swimmers and
-    // boats where the ground of such a lot lies below the sea. A contour
-    // alone is registered without them, as around a Sim.
-    if !bare && crate::resources::installed_product_flags() & 0x4_0000 != 0 {
-        let cache = &reader.routes.cache;
-        cache.fill(routing, || {
-            crate::save_resource_scope::active_package().ok().flatten()
-        });
-        let sea = routing.sea_level.unwrap_or(-100.);
-        if cache.reaches_water(lot, level).ok_or("no_lot_view")?
-            && routing.terrain.height(x, z).map_err(|_| "no_ground")? < f64::from(sea)
-        {
-            return Err("water");
-        }
-    }
+    let water = water_bodies(reader, pose, lot, level)?;
     let (selector, mut options) = catalog_shape(object);
     let bounds = if object.spatial.model {
         super::placement::mounted::model_bounds(reader, object).map_err(|_| "no_box")?
@@ -390,9 +373,43 @@ pub(super) fn first_shapes(
             selector,
             options: options | u8::from(marked) << 3,
             owner_kind: crate::route_search::planner::world_blockers::ShapeOwner::Object,
+            water,
         }
     };
     Ok(levels.into_iter().map(shape).collect())
+}
+
+/// The widths of the bodies that a shape on a lot has references for. With
+/// Island Paradise the original adds references for swimmers and boats to
+/// every shape, also to a contour, on a lot in the sea where the ground floor
+/// lies below the sea level. A lot may have raised that floor. A place that
+/// cannot be read counts as dry, an error means unknown widths.
+pub(super) fn water_bodies(
+    reader: &super::Reader,
+    pose: NativeWorldPose,
+    lot: u64,
+    level: i32,
+) -> Result<Option<[f32; 5]>, &'static str> {
+    let Some(bodies) = crate::resources::water_bodies() else {
+        return Ok(None);
+    };
+    let wet = || {
+        let routing = reader.routing.as_ref()?;
+        let sea = routing.sea_level?;
+        let cache = &reader.routes.cache;
+        cache.fill(routing, || {
+            crate::save_resource_scope::active_package().ok().flatten()
+        });
+        let [x, _, z] = pose.position;
+        Some(
+            cache.reaches_water(lot, level)?
+                && cache.below_sea(&routing.terrain, routing.extents, sea, [x, z])?,
+        )
+    };
+    match wet() {
+        Some(true) => bodies.map(Some).map_err(|()| "water"),
+        _ => Ok(None),
+    }
 }
 
 fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
