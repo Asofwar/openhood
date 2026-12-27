@@ -21,7 +21,7 @@ const VISUAL: u32 = 0x50b3_d17c;
 const SLOTS: u32 = 0x2ef1_e401;
 const ANIMATION: u32 = 0xee17_c6ad;
 const SIM: u32 = 0x2270_6efa;
-const LIGHT: u32 = 0xda6c_50fd;
+pub(super) const LIGHT: u32 = 0xda6c_50fd;
 pub(super) const FOOTPRINT: u32 = 0xc807_312a;
 const PHYSICS: u32 = 0x1a8f_eb14;
 const TREE: u32 = 0xc602_cd31;
@@ -392,6 +392,7 @@ pub(super) fn encode(
         (STEERING, obj.spatial.steering),
         (EFFECT, obj.spatial.effect),
         (TREE, obj.spatial.tree),
+        (LIGHT, obj.lighting_dimmer.is_some()),
     ];
     for (kind, needed) in add {
         if needed && !parts.iter().any(|(tag, _)| *tag == kind) {
@@ -483,11 +484,17 @@ pub(super) fn encode(
                 }
             }
             LIGHT => {
-                if moved {
+                if bytes.is_empty() {
+                    let lite = dynamic.and_then(|d| d.lite);
+                    bytes.extend(keys.index(lite)?.to_le_bytes());
+                } else if moved {
                     remap(bytes, 0, &original.keys, keys)?;
                 }
                 if let Some(value) = obj.lighting_dimmer {
-                    bytes[2..6].copy_from_slice(&value.to_le_bytes());
+                    let color = reader.world.light_color(id).unwrap_or([-1.; 3]);
+                    let values = [value, color[0], color[1], color[2]];
+                    bytes.truncate(2);
+                    bytes.extend(values.into_iter().flat_map(f32::to_le_bytes));
                 }
             }
             ANIMATION => {
@@ -965,6 +972,103 @@ mod tests {
             &[(super::TREE, 0)].into(),
         );
         assert_eq!(lost.unwrap_err().to_string(), "unavailable tree model");
+        Ok(())
+    }
+
+    /// A lamp bought in play stores its light resource, brightness and colour,
+    /// and one of the save the colour a script gave it since.
+    #[test]
+    fn a_lamp_is_written_with_its_resource_brightness_and_colour() -> anyhow::Result<()> {
+        use oh_formats::lot;
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lite = |instance| oh_dbpf::Tgi {
+            type_id: 0x03b4_c61d,
+            group: 0,
+            instance,
+        };
+        const SAVED: u64 = 1;
+        let mut world = NativeObjects::from_saved([NativeObjectState {
+            lighting_dimmer: Some(1.),
+            ..empty_object()
+        }])?;
+        world.set_light_color(SAVED, [0.5; 3]);
+        let _mounted = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let model = reader::CatalogModel {
+            visual: None,
+            slots: None,
+            footprint: None,
+            has_transform: false,
+            appearance: Appearance::from_catalog(false, false),
+            steering: None,
+            lighting: Some(true),
+        };
+        let bought = reader::stage_catalog_object(lite(1), model, Default::default())?;
+        let receivers = reader::scene_entry::Receivers {
+            realtime: false,
+            sim_pose: false,
+            physics: false,
+            audio: false,
+            effect: false,
+            tree: false,
+            allow_hiding: true,
+            model_flags: 0,
+            lite: Some(lite(9)),
+        };
+        reader::scene_entry::configure(bought, receivers)?;
+        let table = |keys| lot::KeyTable { keys, tail: &[] };
+        let written = |guid, original: Option<Vec<u8>>| -> anyhow::Result<_> {
+            let readers = reader::READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let object = reader.world.handle_for_guid(guid);
+            let object = object.and_then(|handle| reader.world.get(handle)).unwrap();
+            // The saved lamp comes from a container with a table of its own.
+            let source = std::sync::Arc::new([(3, lite(8))].into());
+            let original = original.map(|bytes| super::SourceRow {
+                alternate: None,
+                keys: source,
+                parts: vec![(super::LIGHT, bytes)],
+                script: None,
+                sequence: 0,
+            });
+            let mut keys = super::Keys::new(&[], table([(0, lite(1))].into()));
+            let versions = [(super::LIGHT, 2), (super::LOCATION, 4)].into();
+            let mut writer = super::Writer::default();
+            let parts = super::encode(reader, &mut writer, object, original, &mut keys, &versions)?;
+            let part = parts.into_iter().find(|(kind, _)| *kind == super::LIGHT);
+            let bytes = part.map(|(_, bytes)| bytes).unwrap_or_default();
+            let word = |at| f32::from_le_bytes(std::array::from_fn(|i| bytes[at + i]));
+            anyhow::ensure!(bytes.len() == 18, "{} bytes", bytes.len());
+            let ordinal = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let key = keys.by_key.iter().find(|(_, id)| **id == ordinal);
+            Ok((*key.unwrap().0, [2, 6, 10, 14].map(word)))
+        };
+        // Without a colour from a script the light resource names it.
+        assert_eq!(written(bought.guid, None)?, (lite(9), [1., -1., -1., -1.]));
+        reader::set_light_color(bought.guid, 1., 0.25, 0.);
+        reader::set_light_dimmer(bought.guid, 0.5);
+        assert_eq!(written(bought.guid, None)?, (lite(9), [0.5, 1., 0.25, 0.]));
+
+        let mut stored = vec![3, 0];
+        stored.extend(
+            [1_f32, 0.5, 0.5, 0.5]
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+        let saved = || written(SAVED, Some(stored.clone()));
+        assert_eq!(saved()?, (lite(8), [1., 0.5, 0.5, 0.5]));
+        reader::set_light_color(SAVED, 0., 0.25, 1.);
+        assert_eq!(saved()?, (lite(8), [1., 0., 0.25, 1.]));
         Ok(())
     }
 

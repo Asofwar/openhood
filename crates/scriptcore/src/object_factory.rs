@@ -1872,6 +1872,44 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The rooms light a bought lamp with this resource, and the save names it.
+    #[test]
+    fn a_created_lamp_takes_its_light_resource_from_the_model() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let (lamp, plain, light) = (key(types::VPXY, 15), key(types::VPXY, 16), key(LITE, 17));
+        let vpxy = |reference: Tgi| {
+            let mut body = vec![1, 1, 0, 0, 0, 0, 2];
+            body.resize(body.len() + 29, 0);
+            let mut data = b"VPXY".to_vec();
+            for word in [4, 4 + body.len() as u32, 20] {
+                data.extend(word.to_le_bytes());
+            }
+            data.extend(body);
+            for word in [1, reference.type_id, 0, reference.instance as u32, 0] {
+                data.extend(word.to_le_bytes());
+            }
+            data
+        };
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(lamp, &vpxy(light), false)?;
+        writer.add(plain, &vpxy(key(types::MODL, 7)), false)?;
+        let package = oh_dbpf::Package::from_bytes(writer.finish()?)?;
+        let _mount = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        for (model, expected) in [(lamp, Some(light)), (plain, None)] {
+            let objk = objk_naming(&[], "modelKey", model);
+            let receivers = catalog_parts(&objk, false, false, None)?.1;
+            assert_eq!(receivers.lite, expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn catalog_lighting_comes_from_the_objk_list_or_a_lite_in_the_model() -> Result<()> {
         // An OBJK with no properties and the given component list.

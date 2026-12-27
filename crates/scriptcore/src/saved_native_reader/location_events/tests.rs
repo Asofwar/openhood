@@ -743,6 +743,28 @@ fn the_rooms_get_every_lamp_of_the_lot_as_it_is_now() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Without it the rooms of a loaded save would stay dark.
+#[test]
+fn the_light_resource_of_a_saved_lamp_comes_from_its_placement() -> anyhow::Result<()> {
+    let mut light = vec![2, 0];
+    light.extend(
+        [1_f32, -1., -1., -1.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    let light = (0xda6c_50fd, 2, &light[..]);
+    let saved = crate::saved_world_objects::tests::recorded(&[light])?;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let id = saved.guid;
+    let mounted = mount([lamp(id)])?;
+    assert!(lit().is_empty());
+    mounted.set_components(&[saved])?;
+    assert_eq!(lit(), [id]);
+    let lights = scene_entry::lights(LOT).unwrap();
+    assert_eq!(lights[0].lite_instance, 0x1_0000_0002);
+    Ok(())
+}
+
 /// A room is lit again once its lamps rest, and a hand is never still.
 #[test]
 fn a_lamp_in_a_moving_hand_rests_as_long_as_its_holder_stands() -> anyhow::Result<()> {
