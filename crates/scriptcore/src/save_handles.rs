@@ -3107,6 +3107,9 @@ fn restore_components(world: &mut NativeObjects, objects: &[SavedWorldObject]) {
         if object.effect {
             world.mark_saved_effect(object.guid);
         }
+        if let Some(color) = object.lighting_color {
+            world.set_light_color(object.guid, color);
+        }
         if object.effect || object.sim_component {
             world.exclude_snow_scene(object.guid);
         }
@@ -3251,6 +3254,7 @@ fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Op
     let (sky_weights, sky_interval) =
         crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
     crate::clouds::read_haze(&sky_files, sky_map, sky_ini);
+    crate::clouds::read_water(&sky_files, sky_map, sky_ini);
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(name, moon_day, world_mode);
 }
@@ -5225,6 +5229,20 @@ mod tests {
                 assert_eq!(status, 1, "{follower:016X} beside {door:016X}");
             }
         }
+        Ok(())
+    }
+
+    /// Every slot of the save, and a ring around every object, is a goal that
+    /// a script may give. A plan may find no route, but must have an answer. A
+    /// whole town takes 25 minutes without optimization.
+    #[test]
+    #[ignore = "requires a save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_plan_to_every_saved_object_has_an_answer() -> Result<()> {
+        let _mount = mount_p01()?;
+        let (statuses, refused) = crate::saved_native_reader::route_goal_replay::sweep();
+        println!("SWEEP statuses={statuses:?} refused={refused}");
+        assert!(statuses[&1] > 100, "{statuses:?}");
+        assert_eq!(refused, 0);
         Ok(())
     }
 

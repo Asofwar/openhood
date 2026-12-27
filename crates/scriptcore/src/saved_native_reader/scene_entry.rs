@@ -1,11 +1,14 @@
 //! Default-scene registration shared by explicit entry and manager addition.
 
-use anyhow::{anyhow, ensure, Context, Result};
+use std::collections::HashMap;
 
-use oh_world::native_objects::appearance::TRANSPARENT;
+use anyhow::{anyhow, ensure, Context, Result};
+use oh_dbpf::Tgi;
+
+use oh_world::native_objects::{appearance::TRANSPARENT, NativeTransform};
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
-use crate::model_frame::{CreatedModelV1, CreatedModelV4, SlotModelV1};
+use crate::model_frame::{CreatedModelV1, CreatedModelV4, LotLightV1, SlotModelV1};
 
 pub(crate) struct Receivers {
     pub(crate) realtime: bool,
@@ -17,6 +20,8 @@ pub(crate) struct Receivers {
     pub(crate) allow_hiding: bool,
     /// The kind the OBJK gives the Model component: see `modes`.
     pub(crate) model_flags: u32,
+    /// The light resource that the model names.
+    pub(crate) lite: Option<oh_dbpf::Tgi>,
 }
 
 /// The Model receiver is already known from the staged appearance.
@@ -56,6 +61,7 @@ pub(super) fn configure_in(
         "scene receiver reservation changed"
     );
     dynamic.disallow_hiding = !receivers.allow_hiding;
+    dynamic.lite = receivers.lite;
     if let Some(components) = reader.components.get_mut(&object.guid) {
         components.apply_animation_options(receivers.realtime, receivers.sim_pose);
     }
@@ -227,15 +233,145 @@ fn is_gone(reader: &Reader, guid: u64) -> bool {
     reader.world.handle_for_guid(guid).is_none() || reader.tool_history.removed.contains(&guid)
 }
 
-/// The placements whose object is gone. The rooms lose the light of those,
-/// but not of a lamp whose model is only hidden from the view.
-pub(crate) fn gone_objects(owners: &[u64]) -> Option<Vec<u64>> {
-    let readers = READERS.lock().ok()?;
-    let Some(reader) = &readers.active else {
+/// Everything on the lot that lights its rooms or stands in their light, as it
+/// is now. The files of the lot only have the state of the save.
+pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
+    // The transform of an object in the hand is still the one it was taken from.
+    let held = crate::user_tools::input::preview_target();
+    let mut readers = READERS.lock().ok()?;
+    let Some(reader) = &mut readers.active else {
         return Some(Vec::new());
     };
-    let owners = owners.iter().copied();
-    Some(owners.filter(|&guid| is_gone(reader, guid)).collect())
+    keep_lot_lites(reader, lot);
+    let reader = &*reader;
+    let mut created: Vec<_> = (reader.dynamic.iter())
+        .filter_map(|(&guid, object)| {
+            let lite = object.lite?;
+            Some((reader.world.handle_for_guid(guid)?, guid, lite))
+        })
+        .collect();
+    created.sort_unstable();
+    let created = created.into_iter().map(|(_, guid, lite)| (guid, lite));
+    let saved = reader.lot_lites.1.get(&lot).map_or(&[][..], Vec::as_slice);
+    // One in the hand may come from another lot.
+    let brought = held.and_then(|(_, held, _)| {
+        let is_held = |(guid, _): &&(u64, Tgi)| *guid == held;
+        let brought = reader.lites.iter().find(is_held)?;
+        (!saved.contains(brought)).then_some(*brought)
+    });
+    let rows = saved.iter().copied().chain(brought).chain(created);
+    let rows = rows.filter_map(|(guid, lite)| {
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        let dynamic = reader.dynamic.get(&guid);
+        if reader.tool_history.removed.contains(&guid) || dynamic.is_some_and(|d| !d.published) {
+            return None;
+        }
+        let held = held.filter(|(_, id, _)| *id == guid && !reader.hand.hides(guid));
+        let (level, world) = if let Some((owner, _, pose)) = held {
+            if owner != lot {
+                return None;
+            }
+            (preview_floor(reader, guid, lot, &pose).0, axes(&pose))
+        } else {
+            let saved = || (object.group, object.location.map_or(0, |at| at.level));
+            let (on, level) = match location(reader, guid) {
+                Some(at) => (at.lot, at.level),
+                None if dynamic.is_none() => saved(),
+                None => return None,
+            };
+            // Without a model, leaving the manager is what takes it off the scene.
+            let there = match reader.world.model_draw_state(guid) {
+                Some(node) => node.in_default_scene,
+                None => !reader.unmanaged.contains_key(&guid),
+            };
+            if on != lot || !there {
+                return None;
+            }
+            // The light hears of a new place from the Transform alone, never from
+            // a step of the animation. Otherwise the things a Sim holds would
+            // keep the room from its rest.
+            let pose = reader.world.transform_pose(guid)?;
+            (
+                level,
+                [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+            )
+        };
+        Some(LotLightV1 {
+            guid,
+            lite_instance: lite.instance,
+            lite_type: lite.type_id,
+            lite_group: lite.group,
+            level,
+            visible: u32::from(!reader.world.object_hidden(guid)),
+            world,
+            dimmer: object.lighting_dimmer?,
+            color: reader.world.light_color(guid)?,
+        })
+    });
+    let finite = |row: &LotLightV1| {
+        let mut values = row
+            .world
+            .iter()
+            .flatten()
+            .chain(&row.color)
+            .chain([&row.dimmer]);
+        values.all(|value| value.is_finite())
+    };
+    Some(rows.filter(finite).collect())
+}
+
+/// The town has thousands of lights and this is asked in every frame, so the
+/// lot of each is looked up again only after an object changed its place.
+fn keep_lot_lites(reader: &mut Reader, lot: u64) {
+    let revision = reader.locations.revision();
+    if reader.lot_lites.0 != revision {
+        reader.lot_lites = (revision, HashMap::new());
+    }
+    if reader.lot_lites.1.contains_key(&lot) {
+        return;
+    }
+    let there = |&&(guid, _): &&(u64, Tgi)| {
+        let on = match reader.locations.get(&guid) {
+            Some(at) => Some(at.lot),
+            None => {
+                let object = reader.world.handle_for_guid(guid);
+                object
+                    .and_then(|handle| reader.world.get(handle))
+                    .map(|object| object.group)
+            }
+        };
+        on == Some(lot)
+    };
+    let lites = reader.lites.iter().filter(there).copied().collect();
+    reader.lot_lites.1.insert(lot, lites);
+}
+
+fn axes(pose: &NativeTransform) -> [[f32; 3]; 4] {
+    let axis = |v| oh_world::native_objects::rotate_vector(pose.rotation, v);
+    [
+        axis([1., 0., 0.]),
+        axis([0., 1., 0.]),
+        axis([0., 0., 1.]),
+        pose.position,
+    ]
+}
+
+/// The level and the room under an object in the hand.
+fn preview_floor(
+    reader: &Reader,
+    guid: u64,
+    lot: u64,
+    pose: &NativeTransform,
+) -> (i32, Option<i16>) {
+    pose.parent
+        .and_then(|parent| location(reader, parent.guid))
+        .map(|l| (l.level, l.room))
+        .or_else(|| {
+            crate::save_handles::dynamic_floor_location(lot, pose.position)
+                .map(|(_, l)| (l.level, l.room))
+        })
+        .or_else(|| location(reader, guid).map(|l| (l.level, l.room)))
+        .unwrap_or((0, None))
 }
 
 /// The saved models a view of the lot leaves out: hidden ones and those whose
@@ -460,23 +596,8 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                     if dynamic.is_some_and(|d| !d.published) || reader.hand.hides(guid) {
                         return None;
                     }
-                    let axis = |v| oh_world::native_objects::rotate_vector(pose.rotation, v);
-                    let world = [
-                        axis([1., 0., 0.]),
-                        axis([0., 1., 0.]),
-                        axis([0., 0., 1.]),
-                        pose.position,
-                    ];
-                    let (level, room) = pose
-                        .parent
-                        .and_then(|parent| location(reader, parent.guid))
-                        .map(|l| (l.level, l.room))
-                        .or_else(|| {
-                            crate::save_handles::dynamic_floor_location(lot, pose.position)
-                                .map(|(_, l)| (l.level, l.room))
-                        })
-                        .or_else(|| location(reader, guid).map(|l| (l.level, l.room)))
-                        .unwrap_or((0, None));
+                    let (level, room) = preview_floor(reader, guid, lot, &pose);
+                    let world = axes(&pose);
                     (world, level, i32::from(room.unwrap_or(-1)))
                 } else {
                     let (level, room) = draw_floor(reader, guid, lot)?;
@@ -618,6 +739,7 @@ mod tests {
                 tree: false,
                 allow_hiding: true,
                 model_flags,
+                lite: None,
             },
         )?;
         Ok(object)
@@ -830,6 +952,7 @@ mod tests {
             tree: true,
             allow_hiding: true,
             model_flags: 0,
+            lite: None,
         };
         configure(tree, receivers)?;
         assert!(reader::publish_object(tree));
@@ -1660,10 +1783,8 @@ mod tests {
         )?;
         assert!(reader::begin_initialization(mounted.handle()));
         assert!(suppressed_models(&[guid]).unwrap().is_empty());
-        assert!(gone_objects(&[guid]).unwrap().is_empty());
         assert!(reader::destroy_saved(guid)?.is_some());
         assert_eq!(suppressed_models(&[guid]).unwrap(), [guid]);
-        assert_eq!(gone_objects(&[guid]).unwrap(), [guid]);
         Ok(())
     }
 

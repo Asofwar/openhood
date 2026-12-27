@@ -515,6 +515,42 @@ fn transforms_compose_in_procedure_order_about_the_actual_centre() {
     assert!((local[1] - point[1]).abs() < 0.0001);
 }
 
+/// Scripts hide and show a rotated window. That starts effects, but this
+/// procedure has none to start.
+#[test]
+fn a_static_rotation_outlasts_a_change_of_visibility() {
+    let mut registry = WindowRegistry::new();
+    registry.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0.0, 0.0, 640.0, 480.0]);
+    let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+    let rotation = [(0x4f2c_0101, "0"), (0x4f2c_0102, "1"), (0x4f2c_0103, "-90")]
+        .iter()
+        .fold(LayoutProc::new(Some(STATIC_ROTATE)), |rotation, field| {
+            rotation.with_property(field.0, field.1)
+        });
+    registry.set_procedures(window, &[rotation]);
+    let entry = registry.windows.get_mut(&window).unwrap();
+    entry.properties.insert(
+        AREA_PROPERTY,
+        PropertyValue::Rect([88.0, -10.0, 115.0, 85.0]),
+    );
+    let windows = Mutex::new(registry);
+    let events = |_: UiEvent| {};
+    add_child(&windows, &events, MAIN_WINDOW, window);
+    // The column falls to the right: its foot, the first step, is at the left.
+    let top = || {
+        let [x, y] = lock(&windows)
+            .window_to_screen(window, [13.5, 0.0])
+            .unwrap();
+        (x.round(), y.round())
+    };
+    assert_eq!(top(), (149.0, 38.0));
+    for visible in [false, true] {
+        grid::change_flag(&windows, &events, window, 1, visible);
+        advance_with(&windows, &events, Instant::now());
+        assert_eq!(top(), (149.0, 38.0), "visible {visible}");
+    }
+}
+
 #[test]
 fn rotate_about_y_uses_depth_to_project_the_inverse_onto_the_window() {
     let (mut registry, window, handles) = window_with(&[ROTATE]);

@@ -1696,9 +1696,8 @@ impl OwnAreas {
         Ok(())
     }
 
-    /// Other objects, Sims and the world index under the area. The code of
-    /// an object failure stays unnamed until the candidate order of all
-    /// three sources is known.
+    /// The objects on the tiles of the area, then the Sims around it. The
+    /// first one in the way ends the test, and the report names it.
     fn objects(
         &self,
         verdict: &mut Verdict,
@@ -1739,13 +1738,17 @@ impl OwnAreas {
             }),
             ..test.skip()
         };
-        // The report names the first body of the lists of the tiles, whose
-        // order is not known here, so only a lone one has a name.
         let mut named = false;
         let hits = world.area_placement_hits(test.lot, shape, at, test.others(), skip, ignore);
         match hits {
-            Ok(hits) => {
+            Ok(mut hits) => {
+                // Without the order only a lone object has a name.
+                let ordered =
+                    hits.len() < 2 || world.sort_by_tiles(test.lot, shape, at, &mut hits).is_ok();
                 for id in hits {
+                    if named && ordered {
+                        break;
+                    }
                     let helper = test.has(PLATFORM_WALLS);
                     let other = other_object(
                         world,
@@ -1796,11 +1799,11 @@ impl OwnAreas {
             }
             Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
         }
-        if self.raised() {
+        // A Sim has no active areas, so the tiles do not give it. All of them
+        // come after the objects, from a search around the tiles.
+        if named || self.raised() {
             return Ok(());
         }
-        // Sims come from the tiles under the area and from the world index
-        // around them. Both reach any body that overlaps the area.
         let disc = sim_disc(shape, lot.dimensions()).ok_or(Unsupported);
         let disc = answered("area_sim_disc", disc, || detail(""))?;
         let query = SimQuery::new(lot, shape, disc, at);

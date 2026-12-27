@@ -14,7 +14,7 @@ const NOON: f32 = 12.;
 const KEYS: u32 = 24;
 
 /// The brightest horizon the scene takes.
-const BRIGHTEST: f32 = 8.;
+pub(super) const BRIGHTEST: f32 = 8.;
 
 /// One sky state at noon.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,7 +33,9 @@ pub(crate) fn read(
     ini: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> [Result<Noon, String>; 5] {
     let track = |name: &str, bytes: &[u8], prefix, keys, defaults| {
-        noon(bytes, prefix, keys, defaults).ok_or_else(|| format!("{name} has no {prefix}"))
+        keys_of(bytes, prefix, keys, defaults)
+            .and_then(|keys| at(&keys, NOON))
+            .ok_or_else(|| format!("{name} has no {prefix}"))
     };
     let distances = |name: &str| {
         let bytes = ini(name).ok_or_else(|| format!("{name} is missing"))?;
@@ -120,14 +122,14 @@ fn map_horizon(map: &[u8]) -> Option<[[f32; 3]; 2]> {
     Some([Row::HorizonDark, Row::HorizonLight].map(|row| map.noon(row)))
 }
 
-/// The value of a track at noon: straight between two keys, and the nearest
-/// key outside of them. A key without a time ends the track.
-fn noon(
+/// The hours of a track and their values, in order. A key without a time ends
+/// the track.
+pub(super) fn keys_of(
     bytes: &[u8],
     prefix: &str,
     names: [&str; 3],
     defaults: [Option<f32>; 3],
-) -> Option<[f32; 3]> {
+) -> Option<Vec<(f32, [f32; 3])>> {
     let text = String::from_utf8_lossy(bytes);
     let mut keys = Vec::new();
     for ordinal in 1..=KEYS {
@@ -142,13 +144,18 @@ fn noon(
         keys.push((time, key));
     }
     keys.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-    let after = keys.iter().position(|&(time, _)| time >= NOON);
-    match after {
+    Some(keys)
+}
+
+/// The value of a track at an hour: straight between two keys, and the nearest
+/// key outside of them. The day does not close over midnight.
+pub(super) fn at(keys: &[(f32, [f32; 3])], hour: f32) -> Option<[f32; 3]> {
+    match keys.iter().position(|&(time, _)| time >= hour) {
         None => keys.last().map(|&(_, key)| key),
         Some(0) => Some(keys[0].1),
         Some(index) => {
             let [(from, a), (to, b)] = [keys[index - 1], keys[index]];
-            let part = (NOON - from) / (to - from);
+            let part = (hour - from) / (to - from);
             Some(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part))
         }
     }

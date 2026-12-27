@@ -131,6 +131,9 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_load_status", ExactSpelling = true)]
         private static extern int WorldLoadStatus();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_load_forget_v1", ExactSpelling = true)]
+        private static extern void ForgetWorldLoad();
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "LoadSaveManager_CreateLoadSaveFileInfo_Impl",
             CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern uint CreateLoadSaveFileInfo([MarshalAs(UnmanagedType.LPWStr)] string slot);
@@ -390,9 +393,27 @@ namespace OpenHood.Compat
             DeliverStartupEvents(TakeNativeEvents());
             MenuInterfaceFrame();
             int world = WorldLoadStatus();
-            if (world < 0)
-                throw new InvalidOperationException("Unable to open the requested world package.");
-            return world;
+            if (world >= 0)
+                return world;
+            RequestedWorldFailed();
+            return 0;
+        }
+
+        /// <summary>
+        /// Tells the scripts of the main menu that the world they asked for did not open.
+        /// They show their own message and go back to the menu.
+        /// </summary>
+        public static void RequestedWorldFailed()
+        {
+            ForgetWorldLoad();
+            Stage("the requested world did not open, the game returns to its menu");
+            NotifyWorldFailed(Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true));
+        }
+
+        private static void NotifyWorldFailed(Type world)
+        {
+            MethodInfo handler = SavedWorldNotification(world, "OnWorldLoadFailed", Type.EmptyTypes);
+            WorldEventBridge.Notify(8, () => handler.Invoke(null, null));
         }
 
         /// <summary>

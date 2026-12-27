@@ -189,7 +189,7 @@ impl RadialScore {
 /// The original generator treats `-1` as a request to seed once from
 /// `rdtsc | 1` on the first draw, so candidate order varies between runs.
 /// OpenHood takes an explicit seed.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct NativeRandom {
     state: [u32; 624],
     next: usize,

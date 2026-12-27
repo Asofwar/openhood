@@ -259,6 +259,15 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
         let high = super::footprints::is_high(contour);
         (points, contour.level_offset, high)
     });
+    // The original registers a footprint without a level on level 0.
+    let level = level.map(|level| if level == i32::MAX { 0 } else { level });
+    let after = reader.world.transform_pose(guid);
+    let water = match (&contour, after, lot, level) {
+        (Some(_), Some(after), Some(lot @ 1..), Some(level)) => {
+            super::footprints::water_bodies(reader, after, lot, level)
+        }
+        _ => Ok(None),
+    };
     let Some(routing) = reader.routing.as_mut() else {
         return;
     };
@@ -269,9 +278,8 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
             routing.register_sim_contour_in_world(guid, points, high)
         }
         (Some((Some(points), Some(offset), high)), Some(lot), Some(level)) => {
-            // The original registers a footprint without a level on level 0.
-            let level = if level == i32::MAX { 0 } else { level };
-            routing.register_sim_contour(guid, (lot, level), offset, points, high)
+            let water = water.ok().flatten();
+            routing.register_sim_contour(guid, (lot, level), offset, points, high, water)
         }
         _ => Err("no_place"),
     };
@@ -279,44 +287,10 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
         // An unknown place must not leave the contour at the former one.
         let _ = routing.clear_sim_contour(guid);
     }
-    let products = crate::resources::installed_product_flags();
-    let note = match placed {
-        Ok(()) => (lot != Some(0)
-            && routing.has_owner(guid)
-            && over_sea(reader, guid, lot, level, products))
-        .then_some("sea_references"),
-        Err(cause) => Some(cause),
-    };
-    if let Some(cause) = note {
+    // Without the references for swimmers and boats the contour still stands.
+    if let Some(cause) = placed.err().or(water.err()) {
         trace_contour(reader, guid, cause);
     }
-}
-
-/// With Island Paradise the original adds references for swimmers and boats
-/// to a shape on a lot over the sea. They are not built, so such a contour
-/// has only its ordinary one.
-#[cfg(native_stubs)]
-pub(super) fn over_sea(
-    reader: &Reader,
-    guid: u64,
-    lot: Option<u64>,
-    level: Option<i32>,
-    products: u32,
-) -> bool {
-    let known = || {
-        if products & 0x4_0000 == 0 {
-            return None;
-        }
-        let routing = reader.routing.as_ref()?;
-        reader.routes.cache.fill(routing, || {
-            crate::save_resource_scope::active_package().ok().flatten()
-        });
-        let sea = f64::from(routing.sea_level?);
-        let water = reader.routes.cache.reaches_water(lot?, level?)?;
-        let [x, _, z] = reader.world.transform_pose(guid)?.position;
-        Some(water && routing.terrain.height(x, z).ok()? < sea)
-    };
-    known() == Some(true)
 }
 
 /// Names what the routing tables lack of an owner's contour.
@@ -411,13 +385,6 @@ pub(super) fn contour_changed(reader: &mut Reader, guid: u64, anywhere: bool, ha
         }
     }
     place_shapes(reader, guid, anywhere);
-    if contoured {
-        let (lot, level) = standing_place(reader, guid);
-        let products = crate::resources::installed_product_flags();
-        if lot != Some(0) && over_sea(reader, guid, lot, level, products) {
-            trace_contour(reader, guid, "sea_references");
-        }
-    }
 }
 
 /// Registers the footprint of an object together with the contour of a
@@ -734,6 +701,16 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
 /// The lot and the level that the footprint of the object belongs to.
 #[cfg(native_stubs)]
 pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option<i32>) {
+    use super::slot_links::beside::{self, Beside};
+    let place = root_place(reader, guid);
+    match place.0.and_then(|lot| beside::entry(reader, guid, lot)) {
+        Some(Beside::NoLot) => (Some(0), Some(i32::MAX)),
+        _ => place,
+    }
+}
+
+#[cfg(native_stubs)]
+fn root_place(reader: &Reader, guid: u64) -> (Option<u64>, Option<i32>) {
     // An attached object is on the lot and level of its topmost parent, and
     // a move of that parent leaves its own cached placement behind.
     let root = reader
@@ -949,8 +926,15 @@ fn shape_reach(
             .fold(0.0, farthest),
         (None, None) => return None,
     };
-    let padding = routing.largest_padding(guid)?;
+    let mut padding = routing.largest_padding(guid)?;
+    // The shape that is missing may have references for boats.
     let [x, _, z] = after.position;
+    let sea = routing.sea_level.map(f64::from);
+    if crate::resources::water_bodies().is_some()
+        && sea.is_some_and(|sea| !routing.terrain.height(x, z).is_ok_and(|bed| bed >= sea))
+    {
+        padding = padding.max(crate::saved_world_routing::WIDEST_WATER_PADDING);
+    }
     // A lot widens a shape by whole squares, so by a diagonal at most.
     let lot = radius + padding * std::f32::consts::SQRT_2;
     let world = radius + crate::route_search::planner::world_blockers::widest_contour(padding);
@@ -1568,7 +1552,7 @@ pub(super) fn place_children(reader: &mut Reader, root: u64) {
 }
 
 #[cfg(native_stubs)]
-fn leave_lot(reader: &mut Reader, guid: u64) {
+pub(super) fn leave_lot(reader: &mut Reader, guid: u64) {
     let world = &mut reader.world;
     let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
     let place = object.and_then(|object| Some((object.group, object.location?)));

@@ -42,7 +42,7 @@ impl SurfaceSample {
     }
 }
 
-fn missing(height: f32) -> bool {
+pub(super) fn missing(height: f32) -> bool {
     (height - NO_HEIGHT).abs() <= 1. / 65536.
 }
 

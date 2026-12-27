@@ -9,7 +9,7 @@ use oh_world::lot_lighting::{cell_rooms, LightingCell, LightingRoof};
 use oh_world::lot_lighting_job::LevelInput;
 
 use super::resource;
-use super::room_lights::{self, RoomLights};
+use super::room_lights::{self, LiveLights, RoomLights};
 use super::wall_lighting::{self, WallLighting};
 use crate::lot_data::structures::RoomSurfaces;
 
@@ -35,6 +35,12 @@ impl RoomLighting {
     /// Sets the lot's lit objects.
     pub(in crate::lot_data) fn set_lights(&mut self, lights: RoomLights) {
         self.lights = Some(lights);
+    }
+
+    /// Lists the lights again while the lot is open.
+    pub(in crate::lot_data) fn live(&self) -> Option<LiveLights> {
+        let lights = self.lights.as_ref()?;
+        Some(LiveLights::new(lights, &self.sunny))
     }
 
     /// Writes the wall graph's walls into the solver cells, resolving each

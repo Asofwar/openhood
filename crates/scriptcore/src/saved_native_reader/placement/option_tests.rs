@@ -1259,11 +1259,11 @@ fn a_sim_on_the_area_is_left_to_managed_code() {
 }
 
 /// The report names a Sim or an object in the way of an own area. A unicorn
-/// beside the turning place of a horse once ended a live session. Which of
-/// several bodies comes first is not known, and nor is the code of some
-/// pairs of catalogs.
+/// beside the turning place of a horse once ended a live session. An object
+/// comes before every Sim. Which of several Sims comes first is not known,
+/// and nor is the code of some pairs of catalogs.
 #[test]
-fn the_report_names_the_only_body_on_the_area() {
+fn the_report_names_an_object_before_a_sim_on_the_area() {
     use crate::saved_native_reader::set_object_position;
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
     const FAR: [f32; 3] = [9., 5., 6.];
@@ -1278,6 +1278,7 @@ fn the_report_names_the_only_body_on_the_area() {
         (&[], true, 1),
         (&[], true, MASKS),
         (&[7], true, 0),
+        (&[7, 9], true, 0),
     ] {
         let mut catalog = catalog_definition(0x1a, &[0, 0, 0, 0x1c, 0, 0]);
         // Before the build categories, seven words and two keys.
@@ -1298,10 +1299,53 @@ fn the_report_names_the_only_body_on_the_area() {
             let answer = reported_answer(jig, FREE_SPOT, 0.);
             let wanted = match (sims, other) {
                 (&[sim], None) => named(0x10, sim),
-                (&[], Some(other)) if masks != MASKS => named(0x11, other),
+                (_, Some(other)) if masks != MASKS => named(0x11, other),
                 _ => none.clone(),
             };
             assert_eq!(answer, wanted, "{sims:?} {object} {masks:#x}");
+        });
+    }
+}
+
+/// Of two objects in the way the report names the one on the earlier tile,
+/// row after row, and on one tile the one that was put there first.
+#[test]
+fn the_report_names_the_first_of_two_objects_on_the_area() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    // The area reaches from the middle of tile (0, 1) to that of (1, 2).
+    const SPOT: [f32; 3] = [1., 5., 2.];
+    // Tiles of the two, and whether the second one is set down last.
+    for (tiles, last, first) in [
+        ([[0., 1.], [1., 1.]], true, 0),
+        ([[1., 1.], [0., 1.]], true, 1),
+        ([[1., 1.], [0., 2.]], true, 0),
+        ([[0., 2.], [1., 1.]], true, 1),
+        ([[0., 1.], [0., 1.]], true, 0),
+        ([[0., 1.], [0., 1.]], false, 1),
+    ] {
+        let scene = Scene {
+            sim: [9., 5., 6.],
+            replaced: vec![(JIG_MODEL, catalog_definition(0x1a, &[0, 0, 0, 0x1c, 0, 0]))],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
+            crate::saved_native_reader::set_object_position(9, [9., 5., 6.]);
+            let jig = jig(JIG_MODEL);
+            let objects = tiles.map(|tile| scripted_neighbour(FREE_MODEL, tile, 0.45));
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                let mut order = objects;
+                if !last {
+                    order.reverse();
+                }
+                for id in order {
+                    reader.list_again(id);
+                }
+            }
+            let wanted = (0, Some(vec![0x11]), Some(vec![objects[first]]));
+            assert_eq!(reported_answer(jig, SPOT, 0.), wanted, "{tiles:?} {last}");
         });
     }
 }

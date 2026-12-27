@@ -87,7 +87,66 @@ fn selected_lot_footprints_are_rechecked_with_the_filter_and_follower() {
 
 #[test]
 fn off_lot_lookups_do_not_expand_lot_owners_as_world_objects() {
-    assert_eq!(outside_clear(&[]), Ok(true));
-    assert_eq!(outside_clear(&[(77, 1), (99, 2)]), Ok(true));
-    assert_eq!(outside_clear(&[(77, 1), (0, 3)]), Err(Unsupported));
+    let clear = |hits: &[_]| {
+        outside_clear(hits, |owner| match owner {
+            3 => Ok(true),
+            4 => Ok(false),
+            _ => Err(Unsupported),
+        })
+    };
+    assert_eq!(clear(&[]), Ok(true));
+    assert_eq!(clear(&[(77, 1), (99, 2)]), Ok(true));
+    assert_eq!(clear(&[(77, 1), (0, 3)]), Ok(false));
+    assert_eq!(clear(&[(77, 1), (0, 4)]), Ok(true));
+    // One that is not known does not hide one that blocks.
+    assert_eq!(clear(&[(0, 5), (0, 4)]), Err(Unsupported));
+    assert_eq!(clear(&[(0, 5), (0, 3)]), Ok(false));
+}
+
+/// Boats meet each other and the swimmers on the open sea.
+#[cfg(native_stubs)]
+#[test]
+fn a_registration_on_the_open_sea_stops_a_boat() {
+    const BOAT: u64 = 0x374a_0054_0000_0001;
+    const SIM: u64 = 0x374a_0054_0000_0002;
+    let package = lot_package(0.0, [0; 2]);
+    let saved = |guid, flags| {
+        let mut object = crate::route_search::world::tests::object(guid, [8., 0., 0.5], Some(0));
+        object.location.as_mut().unwrap().flags = flags;
+        object
+    };
+    let open = |flags, options, sim, follower| {
+        let owner = if sim { SIM } else { BOAT };
+        let objects = NativeObjects::from_saved([saved(owner, flags)]).unwrap();
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        let square = vec![[7.5, 0.], [8.5, 0.], [8.5, 1.], [7.5, 1.]];
+        let selector = if sim { 20 } else { 1 };
+        assert!(routing.register_exterior(owner, sim, selector, vec![square]));
+        routing.grid.width = 3;
+        routing.grid.height = 1;
+        routing.grid.cells = vec![[7, 4], [7, 2], [7, 0]];
+        let mut world =
+            SavedSearchWorld::new(&objects, &package, [0x77], Some(1.0), &|_, _| Some(0.0))
+                .unwrap();
+        world.routing = Some(&routing);
+        world.filter.options[0] = options;
+        let sea = PlanPoint {
+            x: 8.,
+            z: 0.25,
+            level: 0,
+        };
+        let params = PlanParams {
+            path_type: BOAT_PATH,
+            follower,
+            ..Default::default()
+        };
+        world.sail_open(sea, None, &params)
+    };
+    assert_eq!(open(0, 0, false, 5), Ok(false));
+    assert_eq!(open(0, 0, true, 5), Ok(false));
+    assert_eq!(open(0, 0, false, BOAT), Ok(true));
+    // Low shapes let fliers pass, and everyone when marked so.
+    assert_eq!(open(0x2000, 0, true, 5), Ok(true));
+    assert_eq!(open(0, 1 << 49, true, 5), Ok(true));
+    assert_eq!(open(0x2000, 0, false, 5), Err(Unsupported));
 }

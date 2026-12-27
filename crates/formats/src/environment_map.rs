@@ -10,7 +10,8 @@ pub const GROUP: u32 = 0x0076_A684;
 const HEADER: usize = 128;
 const COLUMNS: usize = 128;
 const BYTES: usize = HEADER + 64 * COLUMNS * 4;
-const NOON_COLUMN: usize = 60;
+/// One color every 0.2 hours of the day.
+const HOURS: usize = 120;
 /// The brightest color of a map.
 const SCALE: f32 = 1.5;
 
@@ -18,6 +19,8 @@ const SCALE: f32 = 1.5;
 #[derive(Clone, Copy, Debug)]
 pub enum Row {
     Water = 7,
+    /// The reflection of the sun and the moon in the water.
+    SunMoonReflection = 9,
     HorizonLight = 19,
     HorizonDark = 23,
 }
@@ -47,7 +50,16 @@ impl<'a> EnvironmentMap<'a> {
 
     /// The normalized RGB of a row at noon, up to 1.5.
     pub fn noon(self, row: Row) -> [f32; 3] {
-        let at = HEADER + (row as usize * COLUMNS + NOON_COLUMN) * 4;
+        self.color(row, HOURS / 2)
+    }
+
+    /// The hours of the day with the normalized RGB of a row, up to 1.5.
+    pub fn day(self, row: Row) -> impl Iterator<Item = (f32, [f32; 3])> + 'a {
+        (0..HOURS).map(move |column| (column as f32 / 5., self.color(row, column)))
+    }
+
+    fn color(self, row: Row, column: usize) -> [f32; 3] {
+        let at = HEADER + (row as usize * COLUMNS + column) * 4;
         [2, 1, 0].map(|channel| f32::from(self.0[at + channel]) / 255. * SCALE)
     }
 }
@@ -76,6 +88,10 @@ mod tests {
         let [red, green, blue] = map.noon(Row::Water);
         assert!((red - 0.3).abs() < 1e-6 && green == 0. && blue == 1.5);
         assert_eq!(map.noon(Row::HorizonDark), [0.; 3]);
+        let day: Vec<_> = map.day(Row::Water).collect();
+        assert_eq!(day.len(), 120);
+        assert_eq!(day[60], (12., map.noon(Row::Water)));
+        assert_eq!(day[119], (23.8, [0.; 3]));
         assert!(EnvironmentMap::parse(&bytes[..BYTES - 1]).is_none());
         bytes[88] = 24;
         assert!(EnvironmentMap::parse(&bytes).is_none());

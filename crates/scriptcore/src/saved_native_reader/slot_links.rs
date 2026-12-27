@@ -7,6 +7,8 @@ use super::{Reader, SavedPlacedLocation};
 #[cfg(native_stubs)]
 mod attach;
 #[cfg(native_stubs)]
+pub(super) mod beside;
+#[cfg(native_stubs)]
 mod clearance;
 #[cfg(native_stubs)]
 pub(super) use clearance::tool_slots;
@@ -136,6 +138,7 @@ pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Resul
     use anyhow::Context;
 
     let bases = super::motion::shape_bases(reader, owner);
+    let former = beside::before_release(reader, owner);
     // The children get no new pose here, so each keeps the Location that it
     // had with its parent.
     let mut places: std::collections::HashMap<_, _> = reader
@@ -153,6 +156,7 @@ pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Resul
     for guid in children {
         propagate(reader, guid, places.remove(&guid), false);
     }
+    beside::after_release(reader, former);
     let below = bases.into_iter().filter(|&(id, _)| id != owner).collect();
     super::motion::register_again(reader, below);
     Ok(())
@@ -229,6 +233,10 @@ fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>
     let seasons = false;
     let mut pending = vec![(guid, true, Some(blocked))];
     while let Some((id, location_changed, parent_snow)) = pending.pop() {
+        #[cfg(native_stubs)]
+        if location_changed {
+            reader.beside.remove(&id);
+        }
         let has_location = location_changed
             && reader
                 .world

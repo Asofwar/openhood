@@ -766,6 +766,7 @@ fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) 
     let blocked = reader.world.snow_blocked(parent).unwrap_or(false);
     super::propagate(reader, child, placed, blocked);
     follow_holder(reader, child);
+    super::beside::after_attach(reader, child);
     if let Some(joint) = joint {
         reader.slot_joints.insert(child, joint);
     }
