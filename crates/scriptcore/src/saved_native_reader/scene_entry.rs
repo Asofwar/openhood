@@ -66,6 +66,9 @@ pub(super) fn configure_in(
             .get_or_insert_with(Default::default)
             .model_flags = receivers.model_flags;
     }
+    if receivers.tree {
+        super::lot_state::trees::create(reader, object.guid);
+    }
     Ok(())
 }
 
