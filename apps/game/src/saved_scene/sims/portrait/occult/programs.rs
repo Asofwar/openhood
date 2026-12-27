@@ -79,6 +79,20 @@ fn surface(hash: u32) -> Option<PortraitSurface> {
     .find_map(|(name, kind)| (name_hash(name) == hash).then_some(kind))
 }
 
+/// The pixel program of the pass that follows a technique, zero for none. The
+/// coat of a pet is drawn in layers. Its passes carry the settings of the layer
+/// before the programs, and the other techniques of a coat only prepare masks.
+fn pixel_slot(block: &[u8], tech: usize, kind: PortraitSurface) -> Option<usize> {
+    const LAYER: u32 = 16;
+    const LAYER_SETTINGS: usize = 20;
+    let slot = match (kind, word(block, tech + 20)?) {
+        (PortraitSurface::GhostFur, LAYER) => word(block, tech + 28 + LAYER_SETTINGS)?,
+        (PortraitSurface::GhostFur, _) => 0,
+        _ => word(block, tech + 28)?,
+    };
+    Some(slot as usize)
+}
+
 fn parse(data: &[u8]) -> Option<Programs> {
     let (shaders, db) = oh_formats::shader_constants::links(data)?;
     let db = db.strip_prefix(b"SMDB")?;
@@ -139,7 +153,7 @@ fn parse(data: &[u8]) -> Option<Programs> {
             if block.get(tech + 12..tech + 16)? != b"PASS" {
                 continue;
             }
-            let Some(slot) = (word(block, tech + 28)? as usize).checked_sub(1) else {
+            let Some(slot) = pixel_slot(block, tech, kind)?.checked_sub(1) else {
                 continue;
             };
             let Some(program) = shaders
@@ -159,6 +173,27 @@ fn parse(data: &[u8]) -> Option<Programs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coat_takes_the_program_of_its_layers_and_no_mask() {
+        let pass = |kind: u32, words: &[u32]| {
+            let mut bytes = b"TECH".to_vec();
+            bytes.extend([7u32, 1].into_iter().flat_map(u32::to_le_bytes));
+            bytes.extend(b"PASS");
+            bytes.extend([0, kind].into_iter().flat_map(u32::to_le_bytes));
+            bytes.extend(words.iter().copied().flat_map(u32::to_le_bytes));
+            bytes
+        };
+        let mask = pass(0, &[11, 12]);
+        let layer = pass(16, &[0, 0, 0, 0, 0, 21, 22]);
+        let main = pass(24, &[1, 0, 0, 0, 2, 31, 32]);
+        let coat = PortraitSurface::GhostFur;
+        assert_eq!(pixel_slot(&mask, 0, coat), Some(0));
+        assert_eq!(pixel_slot(&main, 0, coat), Some(0));
+        assert_eq!(pixel_slot(&layer, 0, coat), Some(22));
+        assert_eq!(pixel_slot(&layer[..50], 0, coat), None);
+        assert_eq!(pixel_slot(&mask, 0, PortraitSurface::Skin), Some(12));
+    }
 
     #[test]
     fn named_mixed_radix_options_do_not_depend_on_position_or_alignment() {

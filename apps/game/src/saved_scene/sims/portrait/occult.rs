@@ -5,6 +5,8 @@ use oh_render::preview::{prepare_texture, GhostSurface, PortraitProgram, Portrai
 use oh_scriptcore::thumbnail_frame::ghost;
 use oh_ui::lot_data::installed::portrait_lights;
 
+#[cfg(test)]
+mod installed;
 mod programs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -119,7 +121,10 @@ impl<'a> Style<'a> {
                 program.set_constant(9, material.colors[1]);
                 // LightingTweaks.w scales the cubemap. The private CAS
                 // probe is already authored at the desired exposure.
-                if kind == PortraitSurface::GhostHorse {
+                if matches!(
+                    kind,
+                    PortraitSurface::GhostHorse | PortraitSurface::GhostFur
+                ) {
                     program.set_constant(10, material.tint);
                     program.set_constant(11, [0., 0., 0., 1.]);
                 } else {
