@@ -771,16 +771,18 @@ pub struct TerrainLayer {
     pub coverage_count: u32,
 }
 
-/// Terrain layer references and the uninterpreted words that follow them.
+/// Terrain layer references and the values that follow them.
 #[derive(Debug)]
 pub struct TerrainLayers {
-    /// 12 or 13 in world files, 14 in saved neighborhoods.
+    /// 12, 13 or 14 in world files, 14 in saved neighborhoods.
     pub version: u32,
     pub layers: Vec<TerrainLayer>,
     /// The first and last words after the records, present in all three versions.
     pub trailer: [u32; 2],
-    /// The word version 14 inserts between the trailer words.
-    pub saved_word: Option<u32>,
+    /// Version 14 keeps line segments between the trailer words. The original
+    /// rebuilds them from the ground of a submerged lot for older versions.
+    /// Each end is a tile corner: x, z and level.
+    pub segments: Vec<[[u8; 3]; 2]>,
 }
 
 /// Reads the terrain texture list stored with a lot in a world or a save.
@@ -802,11 +804,13 @@ pub fn parse_terrain_layers(bytes: &[u8]) -> Result<TerrainLayers, Error> {
         });
     }
     let first = reader.word()?;
-    let saved_word = if version == 14 {
-        Some(reader.word()?)
-    } else {
-        None
-    };
+    let mut segments = Vec::new();
+    if version == 14 {
+        let mut pairs = table(&mut reader, 8, "lot terrain segments")?;
+        while !pairs.remaining().is_empty() {
+            segments.push([lot_corner(pairs.word()?), lot_corner(pairs.word()?)]);
+        }
+    }
     let trailer = [first, reader.word()?];
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("lot terrain layer trailer"));
@@ -815,8 +819,13 @@ pub fn parse_terrain_layers(bytes: &[u8]) -> Result<TerrainLayers, Error> {
         version,
         layers,
         trailer,
-        saved_word,
+        segments,
     })
+}
+
+/// Unpacks a tile corner. The original keeps the low byte of each field.
+fn lot_corner(word: u32) -> [u8; 3] {
+    [word as u8, (word >> 12) as u8, (word >> 24) as u8]
 }
 
 const SOLID_MASK_BLOCK: u16 = 0x8000;
