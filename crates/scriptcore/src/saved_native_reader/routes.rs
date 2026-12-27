@@ -391,7 +391,7 @@ fn run_plan(
     };
     let due = refused.then(|| {
         let mut refusals = reader.routes.refusals.borrow_mut();
-        refusals.count(entry, refused_stage)
+        refusals.count(entry, refused_stage, attempt.unreadable)
     });
     if let Some(count) = due.flatten() {
         let mut line = refusals::line(reader, request, &route, refused_stage, count);

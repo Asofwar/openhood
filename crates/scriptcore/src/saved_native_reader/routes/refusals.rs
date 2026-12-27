@@ -12,29 +12,52 @@ use super::{follower_pose, Attempt, Reader, Request, SavedRoute};
 
 /// How often each cause ended a plan of each entry.
 #[derive(Default)]
-pub(super) struct Refusals(std::collections::BTreeMap<(&'static str, &'static str), u32>);
+pub(super) struct Refusals(std::collections::BTreeMap<(&'static str, &'static str), Cause>);
+
+#[derive(Default)]
+struct Cause {
+    count: u32,
+    /// The owners of unreadable shapes that a line has named.
+    owners: Vec<u64>,
+}
 
 impl Refusals {
     /// The first calls of one cause are written one by one.
     const FIRST: u32 = 8;
+    /// So many owners of unreadable shapes get a line of their own.
+    const OWNERS: usize = 32;
 
     /// Counts a refusal. The count comes back when its line is due: for the
-    /// first calls of a cause, then each time their number has doubled.
-    pub(super) fn count(&mut self, entry: &'static str, stage: &'static str) -> Option<u32> {
-        let count = self.0.entry((entry, stage)).or_default();
-        *count = count.saturating_add(1);
-        (*count <= Self::FIRST || count.is_power_of_two()).then_some(*count)
+    /// first calls of a cause, then each time their number has doubled, and
+    /// for the first call that the unreadable shape of a further `owner` ends.
+    pub(super) fn count(
+        &mut self,
+        entry: &'static str,
+        stage: &'static str,
+        owner: Option<u64>,
+    ) -> Option<u32> {
+        let cause = self.0.entry((entry, stage)).or_default();
+        cause.count = cause.count.saturating_add(1);
+        let count = cause.count;
+        let further = owner
+            .filter(|owner| cause.owners.len() < Self::OWNERS && !cause.owners.contains(owner));
+        cause.owners.extend(further);
+        (further.is_some() || count <= Self::FIRST || count.is_power_of_two()).then_some(count)
     }
 
     #[cfg(test)]
     pub(super) fn total(&self) -> usize {
-        self.0.values().map(|&count| count as usize).sum()
+        self.0.values().map(|cause| cause.count as usize).sum()
     }
 }
 
 /// Writes the line of a refusal that ended before a search.
 pub(super) fn early(reader: &Reader, entry: &'static str, stage: &'static str, details: &str) {
-    let count = reader.routes.refusals.borrow_mut().count(entry, stage);
+    let count = reader
+        .routes
+        .refusals
+        .borrow_mut()
+        .count(entry, stage, None);
     if let Some(count) = count {
         write(format!(
             "ROUTE_REFUSED entry={entry} count={count} stage={stage}{details}"
@@ -153,7 +176,7 @@ pub(super) mod tests {
         let mut refusals = Refusals::default();
         let mut due = |entry, stage, calls| {
             (0..calls)
-                .filter_map(|_| refusals.count(entry, stage))
+                .filter_map(|_| refusals.count(entry, stage, None))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -163,6 +186,17 @@ pub(super) mod tests {
         // Another cause and another entry have their own first calls.
         assert_eq!(due("Route_Plan", "path.graph", 1), [1]);
         assert_eq!(due("Route_Replan", "path.segment", 1), [1]);
+    }
+
+    #[test]
+    fn a_further_unreadable_owner_has_a_line_of_its_own() {
+        let mut refusals = Refusals::default();
+        let mut due = |owner| refusals.count("Route_Plan", "path.segment", Some(owner));
+        assert_eq!((0..100).filter_map(|_| due(1)).count(), 11);
+        assert_eq!(due(2), Some(101));
+        assert_eq!(due(2), None);
+        // Their number is limited too.
+        assert_eq!((3..100).filter_map(due).count(), 30);
     }
 
     /// The route of the mounted test while an object nobody can place has lost

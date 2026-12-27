@@ -645,26 +645,45 @@ fn an_object_in_a_slot_on_the_lot_closes_the_cells_around_its_holder() {
     });
 }
 
-/// A plant that goes on without its planter, as on a bulldozed lot, takes its
-/// place in the slot for its place in the world, and its fruit goes along. No
-/// lot has a floor there, and the original leaves their Location as it was,
-/// with the lot and the height above its floor.
-#[test]
-fn what_hung_on_a_destroyed_object_keeps_the_height_of_its_shape() {
+fn hang(child: u64, guid: u64, position: [f32; 3]) {
     use crate::saved_native_reader::slot_links::attach_with_offset;
     use oh_world::native_objects::{NativeParent, NativeTransform};
-    let hang = |child, guid, position| {
-        let local = NativeTransform {
-            position,
-            rotation: [0., 0., 0., 1.],
-            parent: Some(NativeParent {
-                guid,
-                slot_hash: 45,
-                flags: [0; 2],
-            }),
-        };
-        assert_eq!(attach_with_offset(child, local, false), 0);
+    let local = NativeTransform {
+        position,
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid,
+            slot_hash: 45,
+            flags: [0; 2],
+        }),
     };
+    assert_eq!(attach_with_offset(child, local, false), 0);
+}
+
+/// A plant that lost its planter and stands beside the lot, `height` above
+/// the floor that it had there.
+fn plant_beside_the_lot(height: f32) -> u64 {
+    let planter = options::slot_holder(None);
+    set_object_position(planter, [HERE[0] + 1., HERE[1], HERE[2]]);
+    let plant = options::slot_holder(None);
+    hang(plant, planter, [-1., height, 0.]);
+    let destroyed = crate::saved_native_reader::destroy_dynamic(planter);
+    assert_eq!(destroyed, Some(true));
+    plant
+}
+
+fn is_stale(object: u64) -> bool {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.stale_shapes().contains(&object)
+}
+
+/// A plant that goes on without its planter, as on a bulldozed lot, takes its
+/// place in the slot for its place in the world, and its fruit goes along. No
+/// lot has a floor there, and the original does not compute their Location
+/// again: it keeps the lot and the height above its floor.
+#[test]
+fn what_hung_on_a_destroyed_object_keeps_the_height_of_its_shape() {
     with_floor(|package| {
         for (lift, options) in [(0., 6), (0.7, 4), (1.5, 0)] {
             let planter = options::slot_holder(None);
@@ -684,14 +703,64 @@ fn what_hung_on_a_destroyed_object_keeps_the_height_of_its_shape() {
             assert_eq!(left.shape().unwrap().options, options, "{lift}");
             // Nothing is unknown, neither there nor where they were.
             assert_eq!(free(package, HERE), Ok(true));
-            let readers = READERS.lock().unwrap();
-            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
-            assert!(!routing.stale_shapes().contains(&fruit), "{lift}");
+            assert!(!is_stale(fruit), "{lift}");
+
+            // The height is kept, not the shape: a tall model ends high.
+            set_model_box(fruit, [[-0.1, 0., -0.1], [0.1, 3., 0.1]]);
+            for shown in [false, true] {
+                let mut readers = READERS.lock().unwrap();
+                footprints::set_registered(readers.active.as_mut().unwrap(), fruit, shown);
+            }
+            assert_eq!(settled(fruit).unwrap().shape().unwrap().options, 0);
         }
     });
 }
 
-/// Without a former shape on that lot nothing tells the height.
+/// Such a plant bears fruit again. Beyond the edge of the world the original
+/// gives a new fruit the lot and the height of the plant. Its own place in
+/// the slot changes nothing.
+#[test]
+fn new_fruit_beyond_the_world_takes_the_height_of_its_plant() {
+    with_floor(|_| {
+        for (height, options) in [(0., 6), (0.7, 4), (1.5, 0)] {
+            let plant = plant_beside_the_lot(height);
+            let fruit = created(vec![area(6, 0)]);
+            hang(fruit, plant, [0., 0.4, 0.]);
+            let left = settled(fruit).expect("a shape beside the lot");
+            assert_eq!((left.lot, left.level), (LOT, 0));
+            assert_eq!(left.shape().unwrap().options, options, "{height}");
+            assert!(!is_stale(fruit), "{height}");
+        }
+    });
+}
+
+/// Within the world, but on no lot, the Location of a new fruit names none,
+/// and a footprint without a lot is registered nowhere.
+#[test]
+fn new_fruit_within_the_world_has_no_lot_and_no_shape() {
+    use crate::saved_native_reader::object_lot_id;
+    with_floor(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.extents = Some([-4., -4., 16., 16.]);
+        }
+        let plant = plant_beside_the_lot(0.);
+        assert_eq!(object_lot_id(plant), LOT);
+        let fruit = created(vec![area(6, 0)]);
+        hang(fruit, plant, [0., 0.4, 0.]);
+        assert!(!is_stale(fruit));
+        assert_eq!(settled(fruit), None);
+        assert_eq!(object_lot_id(fruit), 0);
+
+        // With its plant back on the lot it is there too.
+        set_object_position(plant, HERE);
+        assert_eq!(object_lot_id(fruit), LOT);
+        assert_eq!(settled(fruit).unwrap().lot, LOT);
+    });
+}
+
+/// Nothing tells the height of an object that never stood on that lot.
 #[test]
 fn an_object_that_first_registers_beside_its_lot_is_refused() {
     use crate::saved_native_reader::SavedPlacedLocation;

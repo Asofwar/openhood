@@ -305,9 +305,6 @@ fn catalog_shape(object: &oh_world::native_objects::NativeObjectState) -> (i8, u
     })
 }
 
-/// The shape options that tell how high above its floor an object ends.
-const HEIGHT_OPTIONS: u8 = 6;
-
 /// What the shapes of a created object at `pose` are built from, one for each
 /// floor with an area that takes part in routing. The `contour` of a script is
 /// such an area too. An error when the original's shape is not established.
@@ -367,23 +364,13 @@ pub(super) fn first_shapes(
         let package = crate::save_resource_scope::active_package().ok().flatten();
         let package = package.ok_or("no_floor")?;
         let at = pose.position;
-        options |= match crate::save_handles::height_above_level_on_lot(&package, lot, at, level) {
-            Ok(raised) => {
-                let top = top + raised;
-                u8::from(top <= 1.54) << 1 | u8::from(top <= 1.9) << 2
-            }
-            // Beside its lot an object keeps the height that it had there, as
-            // the fruit of a plant whose planter was destroyed with the
-            // building. The present shape was built with that height.
-            Err(_) => crate::save_handles::lot_frame_holds(&package, lot, at)
-                .ok()
-                .filter(|held| !held)
-                .and_then(|_| routing.settled().get(&guid))
-                .filter(|former| former.lot == lot)
-                .and_then(|former| former.geometry.object_shapes().next())
-                .map(|shape| shape.options & HEIGHT_OPTIONS)
-                .ok_or("no_floor")?,
-        };
+        // Beside its lot an object may still have the height that it had there.
+        let raised = crate::save_handles::height_above_level_on_lot(&package, lot, at, level)
+            .ok()
+            .or_else(|| super::slot_links::beside::height(reader, guid, lot))
+            .ok_or("no_floor")?;
+        let top = top + raised;
+        options |= u8::from(top <= 1.54) << 1 | u8::from(top <= 1.9) << 2;
     }
     let copies = frames(reader, guid);
     let shape = |level_offset| {
