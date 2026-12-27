@@ -32,9 +32,9 @@ mod walk;
 mod world_blockers;
 #[cfg(all(native_stubs, test))]
 pub(crate) use settled::private_key;
-#[cfg(native_stubs)]
-pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
+#[cfg(native_stubs)]
+pub(crate) use settled::{FirstShape, WATER_BODIES, WIDEST_WATER_PADDING};
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
 pub(crate) use walk::tests::fixture as routing_fixture;

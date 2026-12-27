@@ -217,10 +217,15 @@ pub(super) fn open_ground() -> Vec<(Tgi, Vec<u8>)> {
 }
 
 fn with_floor(run: impl FnOnce(&Package)) {
+    with_changed_floor(Vec::new(), run);
+}
+
+/// The same scene with other resources of the lot.
+fn with_changed_floor(changed: Vec<(Tgi, Vec<u8>)>, run: impl FnOnce(&Package)) {
     let scene = Scene {
         generated: true,
         unshaped: true,
-        replaced: open_ground(),
+        replaced: open_ground().into_iter().chain(changed).collect(),
         ..Scene::default()
     };
     with_lot_scene([0., 5., 0., 0.], false, &scene, |package| {
@@ -231,6 +236,60 @@ fn with_floor(run: impl FnOnce(&Package)) {
         }
         run(package);
     });
+}
+
+/// The description of the lot with the flag of a lot in the sea.
+fn submerged() -> Vec<(Tgi, Vec<u8>)> {
+    let (package, _) = package([0., 5., 0., 0.], false, &Scene::default());
+    let mut entries = package.entries().iter();
+    let entry = entries.find(|e| e.tgi.type_id == types::LDES).unwrap();
+    let mut desc = package.read(entry).unwrap().into_owned();
+    let tail = lot::parse_description(&desc).unwrap().tail.len();
+    let at = desc.len() - tail + 9;
+    desc[at] = 1;
+    vec![(entry.tgi, desc)]
+}
+
+/// World height of the ground floor there.
+const LOT_FLOOR: f32 = HERE[1];
+
+/// Widths of the bodies that keep off an object in the sea.
+const BODIES: [f32; 5] = [2., 0.9, 1.1, 1.5, 1.3];
+
+/// Puts the sea level so far above the ground floor of the lot at `HERE`.
+fn sea_over_floor(by: f32) {
+    let mut readers = READERS.lock().unwrap();
+    let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+    let bed = routing.terrain.height(HERE[0], HERE[2]).unwrap() as f32;
+    // The lot has raised its floor above the bed of the world.
+    assert!(bed + 1. < LOT_FLOOR, "bed at {bed}");
+    routing.sea_level = Some(LOT_FLOOR + by);
+}
+
+/// Boats and swimmers keep their distance from an object in the sea.
+#[test]
+fn an_object_in_water_has_references_for_boats_and_swimmers() {
+    use crate::resources::TEST_WATER_BODIES;
+    let references = |deep: bool, bodies| {
+        sea_over_floor(if deep { 0.5 } else { -0.5 });
+        TEST_WATER_BODIES.set(Some(bodies));
+        let object = created(vec![area(6, 0)]);
+        set_object_position(object, HERE);
+        let shapes = settled(object);
+        remove_object_from_manager(object);
+        TEST_WATER_BODIES.set(None);
+        shapes.map(|shapes| shapes.geometry.proxies(1).unwrap().len())
+    };
+    with_changed_floor(submerged(), |package| {
+        assert_eq!(references(false, Some(Ok(BODIES))), Some(1));
+        assert_eq!(references(true, Some(Ok(BODIES))), Some(10));
+        // Without Island Paradise, and with definitions that do not tell the
+        // widths.
+        assert_eq!(references(true, None), Some(1));
+        assert_eq!(references(true, Some(Err(()))), None);
+        assert_eq!(free(package, HERE), Ok(true));
+    });
+    with_floor(|_| assert_eq!(references(true, Some(Ok(BODIES))), Some(1)));
 }
 
 #[test]
@@ -1289,42 +1348,27 @@ fn a_destroyed_created_sim_takes_its_contours_along() {
     });
 }
 
-/// The references for swimmers and boats are missing there, but the contour
-/// itself is not.
+/// A Sim over the sea keeps boats and swimmers off like an object.
 #[test]
-fn a_contour_over_the_sea_has_its_ordinary_shape() {
-    use crate::saved_native_reader::motion::over_sea;
+fn a_contour_over_the_sea_has_references_for_boats_and_swimmers() {
+    use crate::resources::TEST_WATER_BODIES;
 
-    const ISLAND_PARADISE: u32 = 0x4_0000;
-    with_floor(|_| {
-        let dry = sim_with_contours(HERE);
-        let ordinary = settled(dry).unwrap();
-        let asked = |products| {
-            let readers = READERS.lock().unwrap();
-            over_sea(
-                readers.active.as_ref().unwrap(),
-                dry,
-                Some(LOT),
-                Some(0),
-                products,
-            )
-        };
-        assert!(!asked(ISLAND_PARADISE));
-        {
-            let mut readers = READERS.lock().unwrap();
-            let reader = readers.active.as_mut().unwrap();
-            reader.routing.as_mut().unwrap().sea_level = Some(100.);
-            reader.routes.cache.submerge();
-        }
-        assert!(asked(ISLAND_PARADISE));
-        assert!(!asked(0));
-        let wet = sim_with_contours(HERE);
-        let found = settled(wet).unwrap();
-        assert_eq!(
-            found.shape().unwrap().groups,
-            ordinary.shape().unwrap().groups
-        );
-        assert_eq!(found.entries, ordinary.entries);
+    let around = |bodies| {
+        TEST_WATER_BODIES.set(Some(bodies));
+        let shapes = settled(sim_with_contours(HERE)).unwrap();
+        TEST_WATER_BODIES.set(None);
+        let references = shapes.geometry.proxies(1).unwrap().len();
+        (references, shapes.shape().unwrap().groups.clone())
+    };
+    with_changed_floor(submerged(), |_| {
+        sea_over_floor(-0.5);
+        let (references, contour) = around(Some(Ok(BODIES)));
+        assert_eq!(references, 1);
+        sea_over_floor(0.5);
+        assert_eq!(around(Some(Ok(BODIES))), (10, contour.clone()));
+        assert_eq!(around(None), (1, contour.clone()));
+        // Unknown widths leave the contour itself.
+        assert_eq!(around(Some(Err(()))), (1, contour));
         let readers = READERS.lock().unwrap();
         assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
     });
