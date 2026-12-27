@@ -132,6 +132,7 @@ fn create_model(transform: bool, audio: bool) -> Result<u64> {
             tree: false,
             allow_hiding: true,
             model_flags: 0,
+            lite: None,
         },
     )?;
     assert!(publish_object(object));

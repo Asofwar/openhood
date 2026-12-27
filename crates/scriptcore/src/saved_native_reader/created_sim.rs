@@ -288,6 +288,7 @@ mod tests {
                 tree: false,
                 allow_hiding: true,
                 model_flags: 0,
+                lite: None,
                 sim_pose: false,
                 realtime: false,
             },

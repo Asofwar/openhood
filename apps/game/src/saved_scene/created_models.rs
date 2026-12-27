@@ -4,9 +4,9 @@ use std::ffi::c_void;
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_scriptcore::model_frame::{
-    CreatedModelV4, SlotModelV1, VisitModelFrameV4, VisitSlotModelsV1,
+    CreatedModelV4, LotLightV1, SlotModelV1, VisitLotLightsV1, VisitModelFrameV4, VisitSlotModelsV1,
 };
-use oh_ui::lot_data::viewer::{CreatedModel, SlotModel};
+use oh_ui::lot_data::viewer::{CreatedModel, LiveLight, SlotModel};
 
 pub(super) fn load(library: &libloading::Library) -> Result<VisitModelFrameV4> {
     // SAFETY: the saved-world library owns this typed export for the whole frame loop.
@@ -47,6 +47,45 @@ extern "system" fn collect_slot(context: *mut c_void, node: *const SlotModelV1) 
         level: node.level,
         argb: node.argb,
         shader_seconds: node.shader_seconds,
+    });
+}
+
+pub(super) fn load_lights(library: &libloading::Library) -> Result<VisitLotLightsV1> {
+    // SAFETY: The visitor has the same lifetime as the other frame exports.
+    let visit = unsafe { library.get::<VisitLotLightsV1>(b"oh_saved_visit_lot_lights_v1") }
+        .context("find the visitor of the lot lights")?;
+    Ok(*visit)
+}
+
+pub(super) fn read_lights(visit: VisitLotLightsV1, lot: u64) -> Result<Vec<LiveLight>> {
+    let mut lights = Vec::<LiveLight>::new();
+    let count = visit(
+        lot,
+        Some(collect_light),
+        (&mut lights as *mut Vec<_>).cast(),
+    );
+    ensure!(
+        usize::try_from(count).ok() == Some(lights.len()),
+        "lot lights unavailable or incomplete"
+    );
+    Ok(lights)
+}
+
+extern "system" fn collect_light(context: *mut c_void, light: *const LotLightV1) {
+    // SAFETY: read_lights owns the vector. The pointer is valid until this callback returns.
+    let (lights, light) = unsafe { (&mut *context.cast::<Vec<LiveLight>>(), *light) };
+    lights.push(LiveLight {
+        guid: light.guid,
+        lite: Tgi {
+            type_id: light.lite_type,
+            group: light.lite_group,
+            instance: light.lite_instance,
+        },
+        level: light.level,
+        world: light.world,
+        dimmer: light.dimmer,
+        color: light.color,
+        visible: light.visible != 0,
     });
 }
 

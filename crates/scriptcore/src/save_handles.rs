@@ -3025,6 +3025,9 @@ fn restore_components(world: &mut NativeObjects, objects: &[SavedWorldObject]) {
         if object.effect {
             world.mark_saved_effect(object.guid);
         }
+        if let Some(color) = object.lighting_color {
+            world.set_light_color(object.guid, color);
+        }
         if object.effect || object.sim_component {
             world.exclude_snow_scene(object.guid);
         }

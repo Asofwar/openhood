@@ -140,6 +140,7 @@ struct LiveSceneSources {
     created_models: oh_scriptcore::model_frame::VisitModelFrameV4,
     tool_model: extern "system" fn() -> u64,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
+    lot_lights: oh_scriptcore::model_frame::VisitLotLightsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
     floor_marks: VisitFloorMarksV1,
     particles: particles::Source,
@@ -317,6 +318,7 @@ impl LiveSceneSources {
             tool_model: *unsafe { library.get(b"oh_saved_tool_model_v1") }
                 .context("find the held object query")?,
             slot_models: created_models::load_slots(library)?,
+            lot_lights: created_models::load_lights(library)?,
             particle_jet,
             floor_marks,
             particles,
@@ -2134,10 +2136,9 @@ impl SavedSceneRenderer {
         lot.set_faded_models(&faded);
         lot.set_geometry_states(&geometry);
         if let Some((sources, _)) = live {
-            let gone = sources.materials.gone(lot.light_owners())?;
-            if lot.set_gone_lights(&gone) {
-                let owners = lot.light_owners().len();
-                eprintln!("ROOM_LIGHTS gone={} of={owners}", gone.len());
+            let lights = created_models::read_lights(sources.lot_lights, lot_id)?;
+            if let Some(rooms) = lot.set_lights(&lights) {
+                eprintln!("ROOM_LIGHTS lights={} rooms={rooms}", lights.len());
             }
         }
         let jet_rate = |guid| {

@@ -383,6 +383,9 @@ pub(crate) struct Reader {
     rugs: footsteps::Rugs,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
+    /// The saved objects with a light resource, in the order of the save.
+    #[cfg(native_stubs)]
+    lites: Vec<(u64, Tgi)>,
     /// Native objects that remain alive after losing their script binding.
     #[cfg(native_stubs)]
     disabled_scripts: HashSet<u64>,
@@ -1021,6 +1024,8 @@ impl SavedNativeReader {
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
+            lites: Vec::new(),
+            #[cfg(native_stubs)]
             disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]
             joined_managers: HashMap::new(),
@@ -1245,6 +1250,11 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.components = components;
         reader.tree_bounds = tree_bounds;
+        #[cfg(native_stubs)]
+        {
+            let lites = objects.iter();
+            reader.lites = lites.filter_map(|o| Some((o.guid, o.lite?))).collect();
+        }
         reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())
     }
@@ -2632,6 +2642,8 @@ struct DynamicObject {
     published: bool,
     /// The creation path established whether the object has Lighting.
     lighting_known: bool,
+    #[cfg(native_stubs)]
+    lite: Option<Tgi>,
     #[cfg(native_stubs)]
     script: Option<CreatedScript>,
     #[cfg(native_stubs)]
