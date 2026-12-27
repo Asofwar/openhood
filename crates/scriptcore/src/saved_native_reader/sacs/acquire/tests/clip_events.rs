@@ -580,3 +580,63 @@ fn installed_death_graph_sends_the_ghost_event_once() -> Result<()> {
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())
 }
+
+/// A Sim who reads in a chair puts the book away on event 100 of the last
+/// state. Only the clip of the book has it, so the book needs Animation.
+#[test]
+#[ignore = "requires the installed catalog, JAZZ and animation packages"]
+fn installed_book_tells_a_seated_reader_to_put_it_away() -> Result<()> {
+    use oh_formats::{objd, types};
+    const READ: Tgi = Tgi {
+        type_id: GRAPH_TYPE,
+        group: 0,
+        instance: 0x67ba_5a19_c785_1a6a,
+    };
+    const BOOK: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0x3a6,
+    };
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    close(acquire_on_host());
+    let read = |key| crate::object_factory::saved_or_catalog(key)?.context("not installed");
+    let link = objd::model_link(&read(BOOK)?)?.context("no OBJK")?;
+    let (model, _, animation) =
+        crate::object_factory::catalog_parts(&read(link)?, false, false, None)?;
+    let book = reader::stage_catalog_object(BOOK, model, animation)?.guid;
+
+    let graph = Arc::new(parse_graph_definitions(&read(READ)?)?);
+    let handle = acquire_driver_with(HOST, READ, -2, |_| Ok(Some(graph)));
+    let name = oh_formats::audio_tuning::name_hash;
+    let queue = connect(|_| ());
+    with_driver(handle, |driver| {
+        driver.set_actor(name("x"), HOST);
+        driver.set_actor(name("book"), book);
+        for parameter in ["isSitting", "inInventory"] {
+            driver.set_param(name(parameter), name("yes"));
+        }
+        driver.attach_queue(retain(queue));
+    });
+    sacs::enter_sacs_state(handle, name("x"), name("Enter"));
+    let mut heard = Vec::new();
+    for state in ["ReadBook", "Exit"] {
+        listen(handle, SCRIPT, 100, PERSISTENT);
+        let target = name(state);
+        assert_eq!(
+            sacs::request_state(handle, name("x"), target, 0x40, 0, 0, 0),
+            0
+        );
+        for _ in 0..300 {
+            sacs::update_sacs();
+            play(1. / 30.);
+        }
+        heard.push(drain(queue));
+    }
+    assert_eq!(heard, [vec![], vec![(SCRIPT, 100)]]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}

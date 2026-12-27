@@ -415,7 +415,7 @@ pub(crate) struct Reader {
     /// When an object last entered the tile lists of its lot, for those that
     /// did after the save was read.
     #[cfg(native_stubs)]
-    listed: HashMap<u64, u64>,
+    pub(crate) listed: HashMap<u64, u64>,
     /// How often [`Self::list_again`] ran.
     #[cfg(native_stubs)]
     listings: u64,
@@ -3605,9 +3605,9 @@ fn lot_among(
 }
 
 /// `World_IsPosInsideGreenhouseImpl` tests a circle on the lot under the point
-/// (`Lot+0x31C`). Its centre follows the last object added to the lot whose
-/// catalog entry has bit 17 of the secondary OBJD flags. Without such an object
-/// the result is false.
+/// (`Lot+0x31C`), the one that keeps snow and rain off. Its centre follows the
+/// last object added to the lot whose catalog entry has bit 17 of the secondary
+/// OBJD flags. Without such an object the result is false.
 #[cfg(native_stubs)]
 pub(crate) fn is_pos_inside_greenhouse(position: [f32; 3]) -> i8 {
     let classify = || -> Option<bool> {
@@ -3620,29 +3620,7 @@ pub(crate) fn is_pos_inside_greenhouse(position: [f32; 3]) -> i8 {
             0,
             position,
         )?;
-        if lot == reader.global_object_group {
-            return Some(false);
-        }
-        let mut greenhouses = 0;
-        for object in reader.world.iter() {
-            let on_lot = if reader.dynamic.contains_key(&object.guid) {
-                reader.dynamic[&object.guid].manager == Some(lot)
-            } else {
-                object.group == lot
-            };
-            if !on_lot {
-                continue;
-            }
-            let catalog = object.catalog?;
-            if catalog.type_id != oh_formats::types::OBJD {
-                continue;
-            }
-            let bytes = crate::object_factory::saved_or_catalog(catalog).ok()??;
-            if oh_formats::objd::catalog_marks_greenhouse(&bytes).ok()? {
-                greenhouses += 1;
-            }
-        }
-        (greenhouses == 0).then_some(false)
+        Some(lot != reader.global_object_group && snow::in_greenhouse(reader, lot, position))
     };
     classify().map_or_else(
         || {

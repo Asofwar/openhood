@@ -318,6 +318,28 @@ public static class LiveStateTests
         Require(BootTrace.LiveSessionEnded() == 1, "the main menu ends the session");
         Finish();
 
+        // Only the way to the menu opens it. A game that quits must not come back.
+        foreach (var way in new Dictionary<GameState, long>
+        {
+            { GameState.LeaveInWorld, 1 }, { GameState.MainMenu, 1 },
+            { GameState.InWorldToQuit, 0 }, { GameState.Quit, 0 }
+        })
+        {
+            Register(false);
+            Prepare();
+            Require(BootTrace.LiveSessionLeavesForMenu() == 0, "a running game goes nowhere");
+            var state = way.Key;
+            nextFrame = () =>
+            {
+                GameStates.Main = state;
+                GameStates.Sub = InWorldState.SubState.None;
+            };
+            BootTrace.AdvanceSavedFrame(-1);
+            Require(BootTrace.LiveSessionEnded() == 1 && BootTrace.LiveSessionLeavesForMenu() == way.Value,
+                "the way of " + state);
+            Finish();
+        }
+
         // The frame driver runs its step in an editor mode. A measurement does not.
         foreach (var editor in Editors)
         {
@@ -588,7 +610,7 @@ namespace Sims3.Gameplay
         }
     }
 
-    public enum GameState { Startup, ToMainMenu, MainMenu, ToInWorld, InWorld }
+    public enum GameState { Startup, ToMainMenu, MainMenu, ToInWorld, InWorld, LeaveInWorld, InWorldToQuit, Quit }
 
     public sealed class InWorldState
     {

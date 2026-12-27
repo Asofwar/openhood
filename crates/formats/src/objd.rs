@@ -198,7 +198,9 @@ fn floor_mask_size_and_offset_follow_catalog_version() {
 /// One directed wall cutout segment in catalog coordinates.
 ///
 /// TS3W reads the fifth word as a mode, not as a level offset: the cutout applies on
-/// the object's own level. Every row in the installed catalogs has mode 0.
+/// the object's own level. Four doors of the installed catalogs, those of the
+/// stables, repeat their rows with mode 1 behind those with mode 0. All other rows
+/// have mode 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectedWallCutout {
     pub start: [f32; 2],

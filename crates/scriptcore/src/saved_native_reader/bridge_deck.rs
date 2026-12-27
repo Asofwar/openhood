@@ -5,7 +5,7 @@
 //! the saved spline, unless the spline keeps its shape. The three slots also
 //! give the profile of the deck.
 
-use super::Reader;
+use super::{Reader, OUTSIDE_WORLD_HEIGHT};
 use crate::{
     route_plan::Unsupported,
     route_search::height::bridge::{deck_height, footprint_holds, routing_slots},
@@ -33,6 +33,10 @@ pub(super) fn height(
         return Ok(None);
     };
     let ground = ground().ok_or(Unsupported)?;
+    // A bridge at the border of the world reaches over it, its height does not.
+    if ground == OUTSIDE_WORLD_HEIGHT {
+        return Ok(Some(ground));
+    }
     // A bridge without a profile has the surface below it as its deck, which
     // is the sea where that is higher than the ground.
     let deck = bridge.slots.and_then(|slots| deck_height(slots, point));

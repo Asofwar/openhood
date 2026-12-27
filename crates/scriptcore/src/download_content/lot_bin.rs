@@ -3,6 +3,8 @@
 //! Exporting a lot preserves the original scratch content until deletion.
 
 mod block;
+#[cfg(test)]
+mod design_tests;
 mod fit;
 mod header;
 mod layers;

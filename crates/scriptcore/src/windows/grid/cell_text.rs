@@ -99,18 +99,15 @@ impl WindowRegistry {
     }
 }
 
+/// The drawing pass lays out each grid that a new size, a scroll or a new cell
+/// has made stale, whatever its cells hold.
 pub(in crate::windows) fn refresh_dirty(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) {
     let dirty: Vec<_> = {
         let r = lock(windows);
         r.windows
             .iter()
             .filter_map(|(&h, w)| {
-                (w.class == GRID_CLASS
-                    && !w.factory
-                    && w.attached
-                    && w.loaded_state
-                    && (r.grid_text.contains_key(&h) || w.grid.cells.values().any(Cell::paints)))
-                .then_some(h)
+                (w.class == GRID_CLASS && !w.factory && w.attached && w.loaded_state).then_some(h)
             })
             .collect()
     };
@@ -221,6 +218,38 @@ mod tests {
         assert_eq!(r.grid_text[&grid][&(0, 0)].area, None);
         let area = r.grid_text[&grid][&(0, row)].area.unwrap();
         assert_eq!(area[1], r.client_area(grid).unwrap()[1] - 2.);
+    }
+
+    /// The list of towns in the main menu: filled in a grid of one row, made
+    /// larger, then scrolled.
+    #[test]
+    fn a_resized_or_scrolled_grid_of_windows_is_laid_out_with_the_next_frame() {
+        let mut r = WindowRegistry::new();
+        let (grid, _) = r.create(GRID_CLASS).unwrap();
+        let entries: Vec<_> = (0..5).map(|_| r.create(TEXT_CLASS).unwrap().0).collect();
+        let windows = Mutex::new(r);
+        let events = |_: UiEvent| {};
+        add_child(&windows, &events, MAIN_WINDOW, grid);
+        store_area(&windows, &events, grid, [0., 0., 240., 20.]);
+        for (row, &entry) in (0..).zip(&entries) {
+            set_cell_window(&windows, &events, grid, 0, row, entry, true);
+        }
+        refresh(&windows, &events, grid);
+        let shown = || {
+            let r = lock(&windows);
+            (0..entries.len())
+                .filter(|&row| r.windows[&entries[row]].flags & 1 != 0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(), [0]);
+
+        store_area(&windows, &events, grid, [0., 0., 240., 60.]);
+        refresh_dirty(&windows, &events);
+        assert_eq!(shown(), [0, 1, 2]);
+
+        scroll_cells(&windows, &events, grid, 1, 2).unwrap();
+        refresh_dirty(&windows, &events);
+        assert_eq!(shown(), [2, 3, 4]);
     }
 
     #[test]

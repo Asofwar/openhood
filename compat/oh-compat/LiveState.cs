@@ -63,6 +63,17 @@ namespace OpenHood.Compat
             get { return isFollowed(); }
         }
 
+        // True once the scripts are on their way from the world to the main menu.
+        // They save before that. A game that quits goes through other states.
+        internal bool LeavesForMenu
+        {
+            get
+            {
+                string main = MainState(gameplay);
+                return main == "LeaveInWorld" || main == "ToMainMenu" || main == "MainMenu";
+            }
+        }
+
         // The world keeps its scene and calendar in these sub states, and the
         // game returns from them to live mode by itself. The town is one of
         // them because Create a Sim can be entered from it and returns there.

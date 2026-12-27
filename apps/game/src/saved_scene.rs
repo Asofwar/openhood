@@ -69,6 +69,7 @@ mod lot_rebuild;
 mod lot_thumbnail;
 mod materials;
 mod media;
+pub(super) mod menu;
 mod particles;
 mod photo;
 mod photo_queue;
@@ -87,7 +88,7 @@ use sims::portrait::elsewhere::Elsewhere;
 pub(super) use window::{
     interventions, requested_death, requested_events, requested_follow, requested_input,
     requested_save, requested_speed, requested_weather, LiveDeath, LiveFollow, LiveInput,
-    LiveWeather, LiveWindow, WindowDriver,
+    LiveWeather, LiveWindow, Scripts, WindowDriver,
 };
 
 type SubmissionMarker = extern "system" fn(u8);

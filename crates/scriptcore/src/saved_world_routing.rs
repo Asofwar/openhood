@@ -1064,6 +1064,14 @@ impl SavedWorldRouting {
         )
     }
 
+    /// The height of the sea, or `None` in a world without the water resource.
+    pub(crate) fn saved_sea_level(saved: &Package, installed: &Package) -> Result<Option<f32>> {
+        match resource(saved, installed, world_water::TYPE_ID) {
+            Ok(bytes) => Ok(Some(world_water::parse(&bytes)?.sea_level)),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Reads the world in `saved`, taking what it lacks from `installed`.
     pub(crate) fn open_packages(
         saved: &Package,
@@ -1097,10 +1105,7 @@ impl SavedWorldRouting {
         let extents = load(WORLD_DESCRIPTION)
             .ok()
             .and_then(|bytes| world_extents(&bytes, heightmap.spacing()));
-        let sea_level = match load(world_water::TYPE_ID) {
-            Ok(bytes) => Some(world_water::parse(&bytes)?.sea_level),
-            Err(_) => None,
-        };
+        let sea_level = Self::saved_sea_level(saved, installed)?;
         let ponds = ponds(saved, installed)?;
         let roads = match load(world_roads::TYPE_ID) {
             Ok(bytes) => Some(crate::road_network::Roads::new(world_roads::parse(&bytes)?)),

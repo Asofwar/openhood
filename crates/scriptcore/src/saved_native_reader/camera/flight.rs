@@ -178,6 +178,14 @@ pub(crate) fn index() -> u32 {
 }
 
 impl Flight {
+    #[cfg(test)]
+    pub(super) fn of(paths: &[u8]) -> Self {
+        Self {
+            paths: parse(paths),
+            ..Self::default()
+        }
+    }
+
     fn begin(&self, requested: u32, current: Option<Key>) -> Option<Path> {
         let index = if self.paths.contains_key(&requested) {
             requested
