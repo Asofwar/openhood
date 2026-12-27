@@ -20,7 +20,7 @@ pub(in crate::lot_data) struct PreparedSea {
     pub surface_y: f32,
 }
 
-/// Loads the installed version-three sea description and reconstructs its surface.
+/// Loads the installed sea description and reconstructs its surface.
 /// Mixed patches are clipped against the source grid at metre resolution.
 pub(in crate::lot_data) fn load(
     world: &Path,
@@ -389,5 +389,32 @@ mod tests {
             .vertices
             .iter()
             .all(|v| { (0.5..=1.5).contains(&v.uv[0]) && (0.5..=1.5).contains(&v.uv[1]) }));
+    }
+
+    /// Prints how much of a world the sea covers.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with the installed worlds"]
+    fn every_installed_world_gives_its_sea() -> Result<()> {
+        let mut count = 0;
+        for path in super::super::installed_worlds()?.2 {
+            let start = std::time::Instant::now();
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let sea = load(&path, [0.; 3], 0.).with_context(|| name.clone())?;
+            assert!(sea.surface_y.is_finite(), "{name}");
+            let vertices = &sea.mesh.vertices;
+            let inside = vertices
+                .iter()
+                .filter(|v| v.uv.iter().all(|&at| at > 0. && at < 2048.));
+            eprintln!(
+                "{name}: sea {} m, {} vertices, {} inside, {:.1?}",
+                sea.surface_y,
+                vertices.len(),
+                inside.count(),
+                start.elapsed()
+            );
+            count += 1;
+        }
+        assert!(count > 1);
+        Ok(())
     }
 }

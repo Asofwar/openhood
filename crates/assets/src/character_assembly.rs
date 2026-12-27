@@ -11,6 +11,7 @@ use oh_formats::{casp, geom, objd, rcol, types};
 use oh_vfs::Vfs;
 
 use crate::{
+    cas_catalog,
     character::{CharacterSpec, PartSelection},
     AssetRef, AssetServer, AssetState, Handle, LoadedAsset,
 };
@@ -250,7 +251,7 @@ fn decode_part(vfs: &Vfs, key: Tgi) -> Result<LoadedAsset<Part>> {
         .find(&key)
         .with_context(|| format!("missing CASP {key}"))?;
     let bytes = vfs.read(&resource)?;
-    let source = casp::parse(&bytes)?;
+    let source = cas_catalog::load(vfs, key, &bytes)?;
     let mut part = Part {
         category: source.category,
         applicability: source.applicability,

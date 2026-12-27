@@ -145,6 +145,7 @@ public static class BootTraceTests
         VerifyWorldReadyBarrier();
         VerifySavedWorldActivation();
         VerifySavedWorldNotifications();
+        VerifyQuitNotification();
         VerifySavedStackAttachment();
         VerifySavedQuery();
         VerifyCreatedProxyRegistration();
@@ -269,6 +270,16 @@ public static class BootTraceTests
         Require(World.CompletionNotifications == 4, "each handler ran once");
         Require(Rejects(typeof(BootTrace).GetMethod("NotifySavedWorld", statics),
             new object[] { typeof(InvalidSaveNotification), 10u, new object[] { 3u } }), "a missing handler still stops the load");
+    }
+
+    // The close button of the window reaches the game as the event of the original engine.
+    private static void VerifyQuitNotification()
+    {
+        var notify = typeof(BootTrace).GetMethod("NotifyQuit", BindingFlags.Static | BindingFlags.NonPublic);
+        Require(notify != null, "the host can tell the game that its window is closed");
+        notify.Invoke(null, new object[] { typeof(World) });
+        Require(World.QuitNotifications == 1, "the game hears of the closed window once");
+        Require(Rejects(notify, new object[] { typeof(InvalidSaveNotification) }), "a missing handler is reported");
     }
 
     private static class InvalidSaveNotification
@@ -1378,6 +1389,12 @@ namespace Sims3.SimIFace
         public static ObjectGuid GlobalObjectManagerId { get; set; }
         internal static Action<ulong, bool> LotAdded;
         internal static int CompletionNotifications;
+        internal static int QuitNotifications;
+
+        private static void OnQuitApp()
+        {
+            ++QuitNotifications;
+        }
 
         internal static Action<string> ObjectEvent;
 

@@ -101,7 +101,7 @@ impl Workspace {
         let after = decks(raw, POOL, &mut kinds)?;
         let fountains = decks(raw, BUILT_FOUNTAIN, &mut kinds)?;
         self.drop_broken_curves(&[&after, &fountains])?;
-        let before = match bytes(&self.package, deck)? {
+        let before = match self.saved(deck)? {
             Some(raw) => decks(&raw, POOL, &mut kinds)?,
             None => BTreeMap::new(),
         };
@@ -187,6 +187,139 @@ impl Workspace {
             floor: level,
             product,
         });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, sync::Arc};
+
+    use super::{
+        super::{price::RETURNED, Stream},
+        *,
+    };
+    use crate::{
+        route_search::height::foundation::Deck, save_resource_scope,
+        saved_native_reader::TEST_WORLD,
+    };
+    use lot::floors::DeckFoundationLayer;
+    use oh_dbpf::Package;
+
+    /// A park of Sunset Valley with a pool, whose description is older than the
+    /// foundation layers of basements.
+    const PARK: u64 = 0x0908_0021_70D5_7180;
+
+    /// `OPENHOOD_TEST_EDITS` takes the streams of the edit for the renderer's
+    /// `a_pool_of_the_editor_is_drawn_on_its_storey`.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn a_pool_upstairs_on_an_old_lot_keeps_its_level() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        let _world = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("no game")?;
+        let world = "GameData/Shared/NonPackaged/Worlds/Sunset Valley.world";
+        let package = Arc::new(Package::open(Path::new(&game).join(world))?);
+        let stream = |type_id| {
+            let instance = PARK;
+            let key = Tgi {
+                type_id,
+                group: 0,
+                instance,
+            };
+            bytes(&package, key)?.context("no stream")
+        };
+        let desc = stream(types::LDES)?;
+        let desc = lot::parse_description(&desc)?;
+        assert_eq!((desc.version, desc.level_range), (32, [-1, 3]));
+        let plot = stream(types::LOT_LOCATION)?;
+        let plot = oh_formats::lot_routing::parse(&plot)?.placement();
+        let vfs = crate::resources::player_vfs()?;
+        let mut foundations = vfs.iter_type(catalog_foundation::TYPE);
+        let product = foundations.find(|entry| {
+            let data = vfs.read(entry);
+            data.is_ok_and(|data| catalog_foundation::kind(&data) == Ok(POOL))
+        });
+        let product = product.context("no pool")?.tgi();
+
+        let key = deck_foundation_key(PARK);
+        let stock = bytes(&package, key)?.context("no foundations")?;
+        let count = |layer: u32, raw: &[u8]| -> Result<usize> {
+            let decks = decks(raw, POOL, &mut Kinds::default())?;
+            Ok(decks.get(&layer).map_or(0, BTreeMap::len))
+        };
+        let old = count(0, &stock)?;
+        assert!(old > 0);
+
+        let mut work = Workspace::over(package.clone(), plot)?;
+        let level = work.water_level(1)?;
+        let block = |[x, z]: [u32; 2], side: u32| {
+            (0..side * side).map(move |at| [x + at / side, z + at % side])
+        };
+        let flat = |&at: &[u32; 2]| {
+            let mut points = block(at, 4).map(|point| point.map(|n| n as f32));
+            let first = points.next().unwrap();
+            [level, level + 1].iter().all(|&level| {
+                let height = |point| work.point(point, level).unwrap()[1];
+                points.clone().all(|point| height(point) == height(first))
+            })
+        };
+        let [width, depth] = desc.dimensions;
+        let mut corners = (0..width - 3).flat_map(|x| (0..depth - 3).map(move |z| [x, z]));
+        let corner = corners.find(flat).context("no flat place")?;
+        let tiles: Vec<_> = block(corner, 3).collect();
+        for &tile in &tiles {
+            work.deck(tile, level, 15, Some(product))?;
+        }
+        let change = work.finish()?.context("nothing changed")?;
+        let edit = change.streams.iter().find(|edit| edit.key == key);
+        let edit = edit.context("no new foundations")?;
+        // Undo puts back the very stream of the world.
+        assert_eq!(edit.before.as_ref(), Some(&stock));
+        let layers = DeckFoundationLayer::parse(&edit.after)?.dimensions()[2];
+        assert_eq!(layers, 5);
+        assert_eq!([count(0, &edit.after)?, count(1, &edit.after)?], [old, 36]);
+
+        // Only the new tiles are paid for.
+        let _mount = save_resource_scope::mount_saved_world(package.clone(), None, None)?;
+        let foundation = |key: Tgi| f32::from(u8::from(key.type_id == catalog_foundation::TYPE));
+        assert_eq!(change.price(RETURNED, &foundation)?, 9.);
+
+        // The scripts find both pools on their levels.
+        let staged = change.staged(&package)?;
+        let deck = Deck::read(
+            &staged,
+            PARK,
+            desc.dimensions,
+            desc.level_range,
+            desc.version,
+        );
+        for tile in tiles.iter().map(|tile| tile.map(|at| at as i32)) {
+            let kinds = [-1, 0, 1].map(|level| deck.material(tile, level).unwrap());
+            assert_eq!(kinds, [None, Some(POOL), None]);
+        }
+        // Another edit starts from the layers of the first one.
+        let mut work = Workspace::over(staged, plot)?;
+        for &tile in &tiles {
+            work.deck(tile, level, 15, None)?;
+        }
+        let removal = work.finish()?.context("nothing changed")?;
+        let edit = removal.streams.iter().find(|edit| edit.key == key);
+        let after = &edit.context("no new foundations")?.after;
+        assert_eq!([count(0, after)?, count(1, after)?], [old, 0]);
+
+        if let Some(directory) = std::env::var_os("OPENHOOD_TEST_EDITS") {
+            for Stream { key, after, .. } in &change.streams {
+                let [kind, group] = [key.type_id, key.group];
+                let name = format!("01_{kind:08X}_{group:08X}_{PARK:016X}");
+                std::fs::write(Path::new(&directory).join(name), after)?;
+            }
+        }
         Ok(())
     }
 }

@@ -1,7 +1,33 @@
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{casp, objd, types};
 use oh_vfs::Vfs;
+
+/// The group bit of custom content, which also marks the parts of a patch.
+const CUSTOM: u32 = 0x0100_0000;
+
+/// Reads a CAS part as the game does. A part of custom content is refused as a
+/// whole when a model, texture or bone delta of its key table is in no package.
+/// The game replaces none of these keys: a patched part that names them under
+/// the custom group stays out, and the store's part of the same number remains.
+pub fn load<'a>(vfs: &Vfs, key: Tgi, bytes: &'a [u8]) -> Result<casp::CasPart<'a>> {
+    let part = casp::parse(bytes)?;
+    if key.group & CUSTOM != 0 {
+        let missing = part.keys.iter().find(|key| {
+            matches!(
+                key.type_id,
+                types::VPXY | types::TXTC | types::DDS | types::BONE_DELTA
+            ) && key.instance != 0
+                && vfs.find(key).is_none()
+        });
+        ensure!(
+            missing.is_none(),
+            "custom part {key} needs {}, which is in no package",
+            missing.map(Tgi::to_string).unwrap_or_default()
+        );
+    }
+    Ok(part)
+}
 
 /// Counts of validated resource indices, grouped by availability.
 #[derive(Debug, Default)]
@@ -39,7 +65,7 @@ pub struct PartSummary {
     pub visual_errors: usize,
 }
 
-/// One indexed part with a summary or the reason it could not be parsed.
+/// One indexed part with a summary or the reason the game would not load it.
 #[derive(Debug)]
 pub struct Entry {
     pub key: Tgi,
@@ -54,7 +80,7 @@ pub fn parts(vfs: &Vfs) -> impl Iterator<Item = Entry> + '_ {
         let mut version = None;
         let result = vfs.read(&resource).and_then(|bytes| {
             version = bytes.first_chunk::<4>().copied().map(u32::from_le_bytes);
-            let part = casp::parse(&bytes)?;
+            let part = load(vfs, key, &bytes)?;
             Ok(summarize(vfs, &part))
         });
         Entry {
@@ -120,4 +146,70 @@ fn summarize(vfs: &Vfs, part: &casp::CasPart<'_>) -> PartSummary {
         }
     }
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_dbpf::PackageWriter;
+    use oh_vfs::Source;
+
+    const fn key(type_id: u32, group: u32, instance: u64) -> Tgi {
+        Tgi {
+            type_id,
+            group,
+            instance,
+        }
+    }
+
+    /// A part with no slots in use, only a key table.
+    fn part(keys: &[Tgi]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut body = vec![0; 4 + 1 + 4 + 1 + 16]; // No presets, no name.
+        body.extend([255; 6]);
+        body.extend([0; 4 + 8]);
+        data.extend(18u32.to_le_bytes());
+        data.extend((body.len() as u32).to_le_bytes());
+        data.extend(body);
+        data.push(keys.len() as u8);
+        for key in keys {
+            data.extend(key.instance.to_le_bytes());
+            data.extend(key.group.to_le_bytes());
+            data.extend(key.type_id.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn a_custom_part_loads_only_with_all_its_models_textures_and_bone_deltas() {
+        const PLAIN: Tgi = key(types::CASP, 0, 1);
+        const PATCHED: Tgi = key(types::CASP, CUSTOM, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.package");
+        let mut package = PackageWriter::new();
+        // The store has the model under its own group, and a second one that
+        // only the paired key reaches.
+        let stored = key(types::VPXY, 1, 0x1bd_26e0);
+        let paired = key(types::VPXY, 0x0800_0001, 0x0800_0007);
+        for key in [stored, paired] {
+            package.add(key, b"model", false).unwrap();
+        }
+        std::fs::write(&path, package.finish().unwrap()).unwrap();
+        let vfs = Vfs::with_cache(vec![Source::new(path, 0)], &dir.path().join("index")).unwrap();
+        let loads = |part_key, table: &[Tgi]| load(&vfs, part_key, &part(table)).is_ok();
+
+        let renamed = key(types::VPXY, CUSTOM | 1, stored.instance);
+        assert!(!loads(PATCHED, &[stored, renamed]));
+        let error = load(&vfs, PATCHED, &part(&[renamed])).unwrap_err();
+        assert!(error.to_string().contains(&renamed.to_string()), "{error}");
+        for type_id in [types::VPXY, types::TXTC, types::DDS, types::BONE_DELTA] {
+            assert!(!loads(PATCHED, &[key(type_id, 0, 9)]), "{type_id:08X}");
+            assert!(loads(PATCHED, &[key(type_id, 0, 0)]), "an empty reference");
+        }
+
+        assert!(loads(PATCHED, &[stored, key(types::VPXY, 1, 7)]));
+        // Other types may be absent, and an ordinary part may lack anything.
+        assert!(loads(PATCHED, &[key(types::BLEND_INFO, 0, 9)]));
+        assert!(loads(PLAIN, &[renamed]));
+    }
 }

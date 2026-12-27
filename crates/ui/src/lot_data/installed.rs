@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glam::{Mat3, Quat, Vec3, Vec4};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{catalog_wall, character_materials::Recipe, lot, objd, types};
+use oh_formats::{catalog_wall, character_materials::Recipe, lot, objd, types, world_water};
 use oh_world::lot::{
     AssetKey, FloorSpec, GridRect, LevelSpec, LotSpec, MaterialSpec, ObjectSpec, TerrainLayer,
     TerrainSpec, WallSpec,
@@ -30,6 +30,7 @@ pub(super) mod roofs;
 pub(super) mod room_lights;
 pub use room_lights::{custom_head_lights, pie_menu_lights, portrait_lights};
 pub(super) use wall_lighting::classes as wall_classes;
+pub(super) mod lot_pools;
 mod lot_water;
 mod rooms;
 pub(super) mod sea_material;
@@ -39,6 +40,7 @@ mod stilts;
 pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
 mod wall_lighting;
+mod water_settings;
 pub mod world_ground;
 pub(super) mod world_mesh;
 
@@ -47,11 +49,30 @@ pub(super) fn clear_noon_direction(world: &Path, heading: f32) -> Result<[f32; 3
     daylight::clear_noon(&root, heading)
 }
 
-pub(super) fn clear_noon_world(world: &Path) -> Result<(PathBuf, Package)> {
-    let root = std::env::var_os("OPENHOOD_GAME_DIR")
+/// The directory of the installed game, for its loose files.
+pub(super) fn game_root() -> Result<PathBuf> {
+    std::env::var_os("OPENHOOD_GAME_DIR")
         .filter(|path| !path.is_empty())
-        .context("set OPENHOOD_GAME_DIR for the installed clear-noon light")?;
-    let root = PathBuf::from(root);
+        .map(PathBuf::from)
+        .context("set OPENHOOD_GAME_DIR for the light and water settings of the installed game")
+}
+
+/// The worlds of the installed game and its packs.
+#[cfg(test)]
+fn installed_worlds() -> Result<(PathBuf, Vec<oh_vfs::Source>, Vec<PathBuf>)> {
+    let root = game_root()?;
+    let sources = oh_vfs::GameInstall::discover(&root)?.sources().to_vec();
+    let worlds = (sources.iter().map(|source| source.path().to_path_buf()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "world")
+        })
+        .collect();
+    Ok((root, sources, worlds))
+}
+
+pub(super) fn clear_noon_world(world: &Path) -> Result<(PathBuf, Package)> {
+    let root = game_root()?;
     let expected = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
     let expected = expected
         .canonicalize()
@@ -75,26 +96,18 @@ pub(super) fn clear_noon_world(world: &Path) -> Result<(PathBuf, Package)> {
 }
 
 pub(super) fn sea_level(package: &Package) -> Result<f32> {
-    let data = resource(
-        package,
-        Tgi {
-            type_id: 0xb074_ace6,
-            group: 0,
-            instance: 1,
-        },
-    )?;
-    let header: [u8; 6] = data
-        .get(..6)
-        .context("truncated sea level resource")?
-        .try_into()?;
-    let [version_lo, version_hi, a, b, c, d] = header;
+    let key = Tgi {
+        type_id: world_water::TYPE_ID,
+        group: 0,
+        instance: 1,
+    };
+    let water = world_water::parse(&resource(package, key)?)?;
     ensure!(
-        u16::from_le_bytes([version_lo, version_hi]) == 3,
+        matches!(water.version, 3 | 4),
         "unsupported sea level resource version"
     );
-    let height = f32::from_le_bytes([a, b, c, d]);
-    ensure!(height.is_finite(), "nonfinite sea level");
-    Ok(height)
+    ensure!(water.sea_level.is_finite(), "nonfinite sea level");
+    Ok(water.sea_level)
 }
 
 /// Parts of a residential lot that can be loaded without running game code.
@@ -125,6 +138,7 @@ pub(super) struct CatalogParts {
     pub world_ground: Option<world_ground::WorldGround>,
     /// The pond of the lot, laid out like the sea surface.
     pub water: Option<oh_render::preview::PreparedMesh>,
+    pub pools: lot_pools::Pools,
     pub object_appearance: ObjectAppearance,
     pub stairs: stairs::Stairs,
     pub finishes: finishes::Bindings,
@@ -261,6 +275,11 @@ pub(super) fn read_lot_edit(
         lot_water::load(&package, &descriptor, &heights, key.instance).unwrap_or_else(|error| {
             issues.push(format!("Lot water: {error:#}"));
             None
+        });
+    let pools =
+        lot_pools::read(&package, &descriptor, &heights, key.instance).unwrap_or_else(|error| {
+            issues.push(format!("Pool water: {error:#}"));
+            Default::default()
         });
     let mut other_floor_heights = BTreeMap::new();
     let terrain_openings = match read_other_floors(
@@ -445,6 +464,7 @@ pub(super) fn read_lot_edit(
             wall_geometry,
             world_ground,
             water,
+            pools,
             object_appearance: object_recipes,
             stairs,
             finishes,

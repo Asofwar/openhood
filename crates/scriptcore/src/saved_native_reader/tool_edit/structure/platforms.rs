@@ -173,7 +173,7 @@ impl Workspace {
         };
         let mut kinds = Kinds::default();
         let after = decks(after, catalog::FOUNTAIN, &mut kinds)?;
-        let before = match bytes(&self.package, deck)? {
+        let before = match self.saved(deck)? {
             Some(raw) => decks(&raw, catalog::FOUNTAIN, &mut kinds)?,
             None => BTreeMap::new(),
         };

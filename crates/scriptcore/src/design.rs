@@ -35,9 +35,13 @@ pub(crate) use images::{preview, update_preview};
 use images::{Image, Swatches};
 pub(crate) use materials::{
     build_buy_preset, forget, image_bytes, inline_design, material_subsort, material_xml,
-    object_preset, object_textures, reset_object_texture, set_material_subsort, set_object_preset,
+    object_preset, object_textures, reset_object_texture, reset_object_texture_once,
+    set_material_subsort, set_object_preset, Drawn,
 };
 use programs::Programs;
+
+#[cfg(test)]
+pub(crate) use materials::preset_picture;
 
 const EMPTY: Tgi = Tgi {
     type_id: 0,

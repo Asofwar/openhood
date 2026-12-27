@@ -1,0 +1,83 @@
+//! The environment map of a sky state: the colors of a world by the hour.
+//!
+//! 64 rows of 128 BGRA pixels behind a DDS header. A row holds one color of
+//! the sky every 0.2 hours from midnight.
+
+/// Texture type and group of the maps in a world, named `WorldEnvt_<state>`.
+pub const TYPE: u32 = 0x00B2_D882;
+pub const GROUP: u32 = 0x0076_A684;
+
+const HEADER: usize = 128;
+const COLUMNS: usize = 128;
+const BYTES: usize = HEADER + 64 * COLUMNS * 4;
+const NOON_COLUMN: usize = 60;
+/// The brightest color of a map.
+const SCALE: f32 = 1.5;
+
+/// The rows that OpenHood reads.
+#[derive(Clone, Copy, Debug)]
+pub enum Row {
+    Water = 7,
+    HorizonLight = 19,
+    HorizonDark = 23,
+}
+
+/// A checked environment map.
+#[derive(Clone, Copy, Debug)]
+pub struct EnvironmentMap<'a>(&'a [u8]);
+
+impl<'a> EnvironmentMap<'a> {
+    /// `None` when the bytes are not a map of the known layout.
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        let expected = [
+            (0, 0x2053_4444),
+            (12, 64),
+            (16, 128),
+            (84, 0),
+            (88, 32),
+            (92, 0x00FF_0000),
+            (96, 0x0000_FF00),
+            (100, 0x0000_00FF),
+        ];
+        let known =
+            bytes.len() >= BYTES && expected.iter().all(|&(at, value)| word(at) == Some(value));
+        known.then_some(Self(bytes))
+    }
+
+    /// The normalized RGB of a row at noon, up to 1.5.
+    pub fn noon(self, row: Row) -> [f32; 3] {
+        let at = HEADER + (row as usize * COLUMNS + NOON_COLUMN) * 4;
+        [2, 1, 0].map(|channel| f32::from(self.0[at + channel]) / 255. * SCALE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_gives_its_color_at_noon() {
+        let mut bytes = vec![0; BYTES];
+        for (at, value) in [
+            (0, 0x2053_4444_u32),
+            (12, 64),
+            (16, 128),
+            (88, 32),
+            (92, 0x00FF_0000),
+            (96, 0x0000_FF00),
+            (100, 0x0000_00FF),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let noon = 128 + (7 * 128 + 60) * 4;
+        bytes[noon..noon + 3].copy_from_slice(&[255, 0, 51]);
+        let map = EnvironmentMap::parse(&bytes).unwrap();
+        let [red, green, blue] = map.noon(Row::Water);
+        assert!((red - 0.3).abs() < 1e-6 && green == 0. && blue == 1.5);
+        assert_eq!(map.noon(Row::HorizonDark), [0.; 3]);
+        assert!(EnvironmentMap::parse(&bytes[..BYTES - 1]).is_none());
+        bytes[88] = 24;
+        assert!(EnvironmentMap::parse(&bytes).is_none());
+    }
+}

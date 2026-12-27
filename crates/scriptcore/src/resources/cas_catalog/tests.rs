@@ -216,3 +216,100 @@ fn installed_catalog_resolves_the_live_pet_parts() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_patched_part_without_its_model_leaves_the_part_of_the_store() -> anyhow::Result<()> {
+    use crate::resources::tests::casp;
+    let temp = tempfile::tempdir()?;
+    let package = |name: &str, rows: &[(Tgi, Vec<u8>)]| -> anyhow::Result<oh_vfs::Source> {
+        let mut writer = oh_dbpf::PackageWriter::new();
+        for (key, bytes) in rows {
+            writer.add(*key, bytes, false)?;
+        }
+        let path = temp.path().join(name);
+        std::fs::write(&path, writer.finish()?)?;
+        Ok(oh_vfs::Source::new(path, 0))
+    };
+    let model = |group, instance| Tgi {
+        type_id: types::VPXY,
+        group,
+        instance,
+    };
+    let patched = |instance| Tgi {
+        group: 0x0100_0000,
+        ..key(instance)
+    };
+    let row = |key, model| (key, casp(0x1048, &[model, key]));
+    let sources = vec![
+        package(
+            "store.package",
+            &[
+                row(key(1), model(1, 0x51)),
+                row(key(2), model(1, 0x52)),
+                (model(1, 0x51), b"model".to_vec()),
+                (model(1, 0x52), b"model".to_vec()),
+            ],
+        )?,
+        package(
+            "patch.package",
+            &[
+                row(patched(1), model(0x0100_0001, 0x51)),
+                row(patched(2), model(1, 0x52)),
+            ],
+        )?,
+    ];
+    let vfs = Vfs::with_cache(sources, &temp.path().join("index"))?;
+    let catalog = Catalog::read(&vfs, 1);
+    let known = [key(1), key(2), patched(1), patched(2)].map(|key| catalog.lookup(key).is_some());
+    assert_eq!(known, [true, true, false, true]);
+    assert_eq!(catalog.parts.len(), 3, "searches see three parts");
+    Ok(())
+}
+
+/// Every part that was found before is still found with the same record. Only
+/// custom parts that lack a resource are left out.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SCRATCH"]
+fn installed_parts_keep_their_records_except_patched_ones_without_a_model() -> anyhow::Result<()> {
+    use oh_formats::casp::{self, Role};
+    let vfs = player_vfs()?;
+    let catalog = Catalog::read(vfs, u32::MAX);
+    let (mut same, mut custom, mut refused, mut twins) = (0, 0, 0, 0);
+    let (mut clothing, mut without_model) = (0, 0);
+    for row in vfs.type_by_precedence(types::CASP) {
+        let key = row.tgi();
+        let Ok(bytes) = vfs.read(&row) else { continue };
+        let Ok(part) = casp::parse(&bytes) else {
+            continue;
+        };
+        let is_custom = key.group & 0x0100_0000 != 0;
+        custom += usize::from(is_custom);
+        if load(vfs, key, &bytes).is_ok() {
+            assert_eq!(
+                catalog.lookup(key),
+                Some(cas_part_record(key, &part)),
+                "{key}"
+            );
+            same += 1;
+            continue;
+        }
+        assert!(is_custom, "{key} was left out");
+        assert_eq!(catalog.lookup(key), None, "{key}");
+        refused += 1;
+        clothing += usize::from((4..=7).contains(&part.category.0));
+        without_model += usize::from(part.links.iter().any(|link| {
+            link.role == Role::Visual && link.target.is_some_and(|key| vfs.find(&key).is_none())
+        }));
+        let store = Tgi {
+            group: key.group & !0x0100_0000,
+            ..key
+        };
+        twins += usize::from(catalog.lookup(store).is_some());
+    }
+    eprintln!(
+        "PARTS kept={same} custom={custom} refused={refused} clothing={clothing} \
+         without_model={without_model} store_part_remains={twins}"
+    );
+    assert!(same > 0);
+    Ok(())
+}

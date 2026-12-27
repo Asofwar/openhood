@@ -9,7 +9,10 @@ use oh_vfs::Vfs;
 
 use crate::route_search::planner::job::JobRandom;
 use crate::simulator_table::ObjectTable;
-use oh_assets::cas_defaults::{Defaults, Kind};
+use oh_assets::{
+    cas_catalog::load,
+    cas_defaults::{Defaults, Kind},
+};
 
 use super::{cas_part_record, installed_product_flags, managed_key_bytes, player_vfs};
 
@@ -61,16 +64,26 @@ fn product_enabled(group: u32, products: u32) -> bool {
 impl Catalog {
     fn read(vfs: &Vfs, products: u32) -> Self {
         let rows = vfs.type_by_precedence(types::CASP);
-        Self::build(rows.into_iter().filter_map(|row| {
+        let mut refused = Vec::new();
+        let catalog = Self::build(rows.into_iter().filter_map(|row| {
             let key = row.tgi();
             if !product_enabled(key.group, products) {
                 return None;
             }
             let (_, source) = vfs.source(&row)?;
             let bytes = vfs.read(&row).ok()?;
-            let record = cas_part_record(key, Some(&bytes));
-            (record[..4] != [0; 4]).then_some((key, source == "DCCache", record))
-        }))
+            match load(vfs, key, &bytes) {
+                Ok(part) => Some((key, source == "DCCache", cas_part_record(key, &part))),
+                Err(error) => {
+                    refused.push(error);
+                    None
+                }
+            }
+        }));
+        if let Some(first) = refused.first() {
+            eprintln!("CAS_PARTS_REFUSED count={} first={first:#}", refused.len());
+        }
+        catalog
     }
 
     fn build(rows: impl Iterator<Item = (Tgi, bool, [u8; 72])>) -> Self {

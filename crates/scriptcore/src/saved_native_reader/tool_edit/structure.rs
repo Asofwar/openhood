@@ -13,6 +13,7 @@ mod walls;
 
 use super::{Reader, READERS};
 use crate::{
+    route_search::height::foundation::deck_bytes,
     save_resource_scope,
     saved_native_reader::{motion, record_unimplemented_in, routes::built_lots},
     user_tools::funds,
@@ -318,6 +319,8 @@ pub(super) struct Workspace {
     pub(super) plot: LotPlacement,
     pub(super) size: [u32; 2],
     pub(super) levels: [i32; 2],
+    /// Version of the lot descriptor, which no edit changes.
+    version: u16,
     heights: Vec<u8>,
     keys: BTreeMap<Tgi, u16>,
     key_data: Vec<u8>,
@@ -349,6 +352,11 @@ impl Workspace {
                     .copied()
             })
             .context("missing active lot transform")?;
+        Self::over(package, plot)
+    }
+
+    fn over(package: Arc<Package>, plot: LotPlacement) -> Result<Self> {
+        let id = plot.id();
         let key = |type_id| Tgi {
             type_id,
             group: 0,
@@ -380,6 +388,7 @@ impl Workspace {
             plot,
             size: desc.dimensions,
             levels: desc.level_range,
+            version: desc.version,
             heights,
             keys,
             key_data,
@@ -466,9 +475,23 @@ impl Workspace {
             .context("point outside lot levels")
     }
 
+    /// The stream before the edit. The foundations have a layer for each level
+    /// here, which those of an old lot get with their first edit.
+    fn saved(&self, key: Tgi) -> Result<Option<Vec<u8>>> {
+        let raw = bytes(&self.package, key)?;
+        if key != lot::floors::deck_foundation_key(self.lot) {
+            return Ok(raw);
+        }
+        raw.map(|raw| {
+            Ok(deck_bytes(raw.into(), self.size, self.levels, self.version)?.into_owned())
+        })
+        .transpose()
+    }
+
     fn stream(&mut self, key: Tgi) -> Result<&mut Vec<u8>> {
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.streams.entry(key) {
-            entry.insert(bytes(&self.package, key)?.context("missing lot stream")?);
+        if !self.streams.contains_key(&key) {
+            let saved = self.saved(key)?.context("missing lot stream")?;
+            self.streams.insert(key, saved);
         }
         self.streams
             .get_mut(&key)
@@ -486,11 +509,11 @@ impl Workspace {
         self.finish_platforms()?;
         if !self.key_additions.is_empty() {
             let key = self.key(types::LOT_KEYS, 0);
-            let mut table = self.key_data;
+            let mut table = std::mem::take(&mut self.key_data);
             let count = u32::try_from(self.old_count + self.key_additions.len())?;
             table[3..7].copy_from_slice(&count.to_le_bytes());
             let tail = table.split_off(7 + 18 * self.old_count);
-            for (asset, index) in self.key_additions {
+            for (asset, index) in std::mem::take(&mut self.key_additions) {
                 table.extend(asset.type_id.to_le_bytes());
                 table.extend(asset.group.to_le_bytes());
                 table.extend(asset.instance.to_le_bytes());
@@ -500,9 +523,10 @@ impl Workspace {
             self.streams.insert(key, table);
         }
         let mut streams = Vec::new();
-        for (key, after) in self.streams {
-            let before = bytes(&self.package, key)?;
-            if before.as_ref() != Some(&after) {
+        for (key, after) in std::mem::take(&mut self.streams) {
+            let saved = self.saved(key)?;
+            if saved.as_ref() != Some(&after) {
+                let before = bytes(&self.package, key)?;
                 streams.push(Stream { key, before, after });
             }
         }

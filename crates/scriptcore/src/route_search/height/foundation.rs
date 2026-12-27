@@ -36,8 +36,9 @@ fn legacy_pool() -> Result<Option<i32>> {
     Ok(*PRODUCT.get_or_init(|| product))
 }
 
-/// Normalize the grid in memory only. Older descriptors count the deck
-/// layers from ground, even when other grids already include basements.
+/// Brings the grid to one layer for each level. An older lot counts the layers
+/// from ground, even when its other grids already include basements, until an
+/// edit writes the grid that this returns.
 pub(crate) fn deck_bytes(
     bytes: Cow<'_, [u8]>,
     size: [u32; 2],
@@ -60,19 +61,17 @@ fn align(
     let [width, depth, stored] = DeckFoundationLayer::parse(&bytes)?.dimensions();
     ensure!([width, depth] == size, "deck footprint does not match LDES");
     let count = u32::try_from(i64::from(high) - i64::from(low) + 1)?;
-    if version >= 40 {
-        ensure!(stored == count, "deck foundation layer does not match LDES");
+    // A grid from ground has no layers for the basements.
+    if stored == count {
         return Ok(bytes);
     }
+    ensure!(version < 40, "deck foundation layer does not match LDES");
     ensure!(
         (i32::from(i8::MIN)..=0).contains(&low)
             && (0..=i32::from(i8::MAX)).contains(&high)
             && stored > high as u32,
         "incomplete legacy deck"
     );
-    if low == 0 && stored == count {
-        return Ok(bytes);
-    }
     let stride = (bytes.len() - HEADER) / stored as usize;
     let retained = HEADER + (high as usize + 1) * stride;
     let mut data = bytes.into_owned();

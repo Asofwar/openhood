@@ -42,6 +42,7 @@ pub struct LotRebuild {
     placed: Placed,
     lighting: Option<LotLightingJob>,
     pond: Option<pond::Pond>,
+    pools: pools::Shown,
 }
 
 /// The texture of a terrain layer, the size of its mask and the mask.
@@ -75,6 +76,8 @@ pub struct RebuiltBuilding {
     paint: Option<TerrainPaintGpu>,
     /// Unless the pond is still the same.
     water: Option<pond::NewWater>,
+    /// Unless the pools are still the same.
+    pools: Option<pools::NewPools>,
     floor_holes: Vec<bool>,
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
@@ -178,6 +181,12 @@ impl LotRebuild {
                 Err(error) => issues.push(format!("Lot water: {error:#}")),
             }
         }
+        let pools = (self.pools)
+            .follow(&parts.pools, (device, queue), preview, vfs)
+            .unwrap_or_else(|error| {
+                issues.push(format!("Pool water: {error:#}"));
+                None
+            });
         ensure_wanted(stop)?;
         let mut furnished = Furnished::new(parts, &mut lot, vfs, &mut issues);
         let recipes = std::mem::take(&mut furnished.appearance.recipes);
@@ -289,6 +298,7 @@ impl LotRebuild {
             lot: saved,
             paint,
             water,
+            pools,
             floor_holes,
             structures,
             wall_geometry,
@@ -335,6 +345,7 @@ impl OpenLot {
                 .as_ref()
                 .map(|job| LotLightingJob::clone(job)),
             pond: self.pond.clone(),
+            pools: self.pools.shown.clone(),
         })
     }
 
@@ -350,6 +361,9 @@ impl OpenLot {
         }
         if let Some(water) = new.water {
             self.replace_water(water);
+        }
+        if let Some(pools) = new.pools {
+            self.pools.replace(pools);
         }
         let saved = lot.objects.len();
         self.object_gpu.reserve_instances(device, saved)?;

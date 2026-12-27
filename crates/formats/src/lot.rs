@@ -79,7 +79,7 @@ impl From<rcol::Error> for Error {
 }
 
 /// The stable fields of an LDES version whose layout has been confirmed.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Description<'a> {
     pub version: u16,
     pub origin: [f32; 3],

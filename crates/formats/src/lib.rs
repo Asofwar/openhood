@@ -30,6 +30,8 @@ pub mod clip;
 pub mod clr;
 /// Compound CAS blend presets and their ordered weighted references.
 pub mod compound_blend;
+/// Colors of the sky, the water and the light of a world by the hour.
+pub mod environment_map;
 /// Object footprint areas and slot areas.
 pub mod footprint;
 /// Character geometry, skinning attributes and local material bindings.

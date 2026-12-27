@@ -43,15 +43,20 @@ pub(in crate::lot_data) fn load(
         .transpose()
 }
 
+/// World XZ of a point of the lot, which the ripples of its water follow.
+pub(super) fn world_xz([x0, _, z0]: [f32; 3], heading: f32, [x, z]: [f32; 2]) -> [f32; 2] {
+    let (sin, cos) = heading.sin_cos();
+    [x0 + cos * x + sin * z, z0 - sin * x + cos * z]
+}
+
 /// A triangle has water when any of its corners stands above the floor. The
 /// ground itself hides the part that runs into the shore.
 fn surface(
     [columns, rows]: [u32; 2],
     corner: impl Fn([u32; 2]) -> Result<[f32; 2]>,
-    [origin_x, _, origin_z]: [f32; 3],
+    origin: [f32; 3],
     heading: f32,
 ) -> Result<Mesh> {
-    let (sin, cos) = heading.sin_cos();
     let mut mesh = Mesh::default();
     for z in 0..rows.saturating_sub(1) {
         for x in 0..columns.saturating_sub(1) {
@@ -71,8 +76,7 @@ fn surface(
                     let [x, z] = [x as f32, z as f32];
                     mesh.positions.push([x, water, z]);
                     mesh.normals.push([water - floor, 0., 0.]);
-                    mesh.uvs
-                        .push([origin_x + cos * x + sin * z, origin_z - sin * x + cos * z]);
+                    mesh.uvs.push(world_xz(origin, heading, [x, z]));
                 }
                 mesh.indices.extend([base, base + 1, base + 2]);
             }

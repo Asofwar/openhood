@@ -1,4 +1,4 @@
-//! Installed clear-noon inputs for the sea surface.
+//! Installed clear-noon inputs for the surfaces of the sea and of ponds.
 
 use std::path::Path;
 
@@ -8,7 +8,7 @@ use oh_formats::{texture, types};
 use oh_render::preview::{PixelLayout, PreparedCube, PreparedTexture};
 use oh_vfs::Vfs;
 
-use super::daylight;
+use super::water_settings::{self, WaterSettings};
 use crate::viewer_data::load_sky_reflection_placeholder;
 
 const WAVE_KEY: Tgi = Tgi {
@@ -26,14 +26,18 @@ pub(in crate::lot_data) struct PreparedSeaMaterial {
     pub waves: Vec<PreparedTexture>,
     pub reflection: PreparedCube,
     pub water_color: [f32; 3],
+    /// Horizon away from the sun and towards it.
+    pub horizon: [[f32; 3]; 2],
     pub shore_depth_start: f32,
     pub shore_depth_end: f32,
+    pub pond_scales: [f32; 4],
+    pub pond_slopes: [f32; 2],
     pub bytes: u64,
 }
 
-/// Loads sea inputs after the caller verifies the installed clear-noon world profile.
+/// Loads the water of an installed world under a clear sky at noon.
 pub(in crate::lot_data) fn load(
-    root: &Path,
+    (root, world): (&Path, &Path),
     vfs: &Vfs,
     max_dimension: u32,
     budget: u64,
@@ -45,11 +49,13 @@ pub(in crate::lot_data) fn load(
     );
     ensure!(budget >= bytes, "sea textures exceed the payload budget");
 
-    let path = root.join("GameData/Shared/NonPackaged/Ini/Sea.ini");
-    let sea = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let [shore_depth_start, shore_depth_end] =
-        shore_depths(&sea).with_context(|| format!("parse {}", path.display()))?;
-    let water_color = daylight::clear_noon_water_color(root)?;
+    let WaterSettings {
+        water_color,
+        horizon,
+        shore: [shore_depth_start, shore_depth_end],
+        pond_scales,
+        pond_slopes,
+    } = water_settings::load(world, vfs, root)?;
     let resource = vfs.get(&WAVE_KEY).context("missing seaWaterSigned DDS")?;
     let raw = vfs.read(&resource).context("read seaWaterSigned DDS")?;
     let waves = wave_mips(&raw).context("parse seaWaterSigned DDS")?;
@@ -68,8 +74,11 @@ pub(in crate::lot_data) fn load(
         waves,
         reflection,
         water_color,
+        horizon,
         shore_depth_start,
         shore_depth_end,
+        pond_scales,
+        pond_slopes,
         bytes,
     })
 }
@@ -105,44 +114,6 @@ fn wave_mips(data: &[u8]) -> Result<Vec<PreparedTexture>> {
             })
         })
         .collect()
-}
-
-fn shore_depths(source: &str) -> Result<[f32; 2]> {
-    let mut in_sea = false;
-    let mut values = [None, None];
-    for raw in source.trim_start_matches('\u{feff}').lines() {
-        let line = raw.split(';').next().unwrap_or("").trim();
-        if let Some(section) = line
-            .strip_prefix('[')
-            .and_then(|label| label.strip_suffix(']'))
-        {
-            in_sea = section.trim() == "MiscSeaParams";
-        } else if in_sea {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let depth = match key.trim() {
-                "ShoreDepthStart" => &mut values[0],
-                "ShoreDepthEnd" => &mut values[1],
-                _ => continue,
-            };
-            ensure!(depth.is_none(), "duplicate Sea.ini key {}", key.trim());
-            *depth = Some(
-                value
-                    .trim()
-                    .parse::<f32>()
-                    .with_context(|| format!("invalid Sea.ini key {}", key.trim()))?,
-            );
-        }
-    }
-    let [Some(start), Some(end)] = values else {
-        anyhow::bail!("missing Sea.ini shore depth keys");
-    };
-    ensure!(
-        start.is_finite() && end.is_finite() && end >= 0. && start > end,
-        "invalid Sea.ini shore depth interval"
-    );
-    Ok([start, end])
 }
 
 #[cfg(test)]
@@ -186,31 +157,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_unambiguous_shore_depths_in_the_sea_section() -> Result<()> {
-        let ini = "[Other]\nShoreDepthStart=99\n[MiscSeaParams] \n\
-                   ShoreDepthStart = 2.5; comment\nShoreDepthEnd = 0.5;\n\
-                   [Another]\nShoreDepthEnd=99";
-        assert_eq!(shore_depths(ini)?, [2.5, 0.5]);
-        let section = "[MiscSeaParams]\n";
-        for keys in [
-            "ShoreDepthStart=2",
-            "ShoreDepthStart=2\nShoreDepthStart=3\nShoreDepthEnd=0",
-            "ShoreDepthStart=NaN\nShoreDepthEnd=0",
-            "ShoreDepthStart=0\nShoreDepthEnd=2",
-            "ShoreDepthStart=2\nShoreDepthEnd=-1",
-        ] {
-            assert!(shore_depths(&format!("{section}{keys}")).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with installed sea resources"]
     fn installed_sea_material_preserves_authored_waves_and_shore_profile() -> Result<()> {
         let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
         let install = oh_vfs::GameInstall::discover(Path::new(&root))?;
         let vfs = Vfs::new(install.sources().to_vec())?;
-        let material = load(Path::new(&root), &vfs, SIDE, 2_446_668)?;
+        let root = Path::new(&root);
+        let world = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let material = load((root, &world), &vfs, SIDE, 2_446_668)?;
         assert_eq!(material.bytes, 2_446_668);
         assert_eq!(material.water_color, [10. / 255., 25. / 255., 40. / 255.]);
         assert_eq!(
@@ -222,7 +176,7 @@ mod tests {
         for (level, wave) in material.waves.iter().enumerate() {
             assert_eq!(wave.data.as_slice(), image.mips()[level].data());
         }
-        assert!(load(Path::new(&root), &vfs, SIDE, 2_446_667).is_err());
+        assert!(load((root, &world), &vfs, SIDE, 2_446_667).is_err());
         Ok(())
     }
 }
