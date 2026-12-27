@@ -8,6 +8,7 @@ mod posts;
 pub(crate) mod price;
 mod roof;
 mod rooms;
+pub(in crate::saved_native_reader) mod stair_state;
 mod stairs;
 mod walls;
 
@@ -321,6 +322,8 @@ pub(super) struct Workspace {
     pub(super) levels: [i32; 2],
     /// Version of the lot descriptor, which no edit changes.
     version: u16,
+    /// Whether the lot is open to the tools of Build and Buy mode.
+    buildable: bool,
     heights: Vec<u8>,
     keys: BTreeMap<Tgi, u16>,
     key_data: Vec<u8>,
@@ -352,9 +355,12 @@ impl Workspace {
                     .copied()
             })
             .context("missing active lot transform")?;
-        Self::over(package, plot)
+        let work = Self::over(package, plot)?;
+        ensure!(work.buildable, "lot does not permit build/buy");
+        Ok(work)
     }
 
+    /// The same for a script, which also edits lots closed to the player.
     fn over(package: Arc<Package>, plot: LotPlacement) -> Result<Self> {
         let id = plot.id();
         let key = |type_id| Tgi {
@@ -364,7 +370,6 @@ impl Workspace {
         };
         let raw = bytes(&package, key(types::LDES))?.context("missing lot descriptor")?;
         let desc = lot::parse_description(&raw)?;
-        ensure!(desc.build_buy_enabled, "lot does not permit build/buy");
         let heights =
             bytes(&package, lot::floors::height_grid_key(id))?.context("missing elevations")?;
         let dims = lot::floors::HeightGrid::parse(&heights)?.dimensions();
@@ -389,6 +394,7 @@ impl Workspace {
             size: desc.dimensions,
             levels: desc.level_range,
             version: desc.version,
+            buildable: desc.build_buy_enabled,
             heights,
             keys,
             key_data,

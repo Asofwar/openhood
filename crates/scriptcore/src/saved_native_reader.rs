@@ -5537,18 +5537,14 @@ pub(crate) fn change_stair_state(lot: u64, stair: u64, enabled: i8) {
         return;
     }
     #[cfg(native_stubs)]
-    if let Some(placement) = reader
-        .routing
-        .as_ref()
-        .and_then(|world| world.modular_stair(lot, stair))
-    {
-        if placement.change_state_is_noop(enabled != 0) {
-            return;
-        }
+    match tool_edit::structure::stair_state::change(reader, lot, stair, enabled != 0) {
+        Ok(()) => return,
+        Err(error) => eprintln!(
+            "World_ChangeStairStateImpl: {error:#}, lot {lot:016X} stair {stair:016X} state {enabled}"
+        ),
     }
     #[cfg(not(native_stubs))]
     let _ = (stair, enabled);
-    // Effective changes also update Build/Buy and the staircase's dependent geometry.
     let count = reader
         .unimplemented
         .entry("World_ChangeStairStateImpl")

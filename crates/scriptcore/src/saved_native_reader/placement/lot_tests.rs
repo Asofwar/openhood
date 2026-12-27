@@ -45,6 +45,8 @@ mod refusals;
 mod sight;
 #[path = "special_lot_tests.rs"]
 mod special_lot;
+#[path = "stair_state_tests.rs"]
+mod stair_state;
 #[path = "grid_tests.rs"]
 mod tool_grid;
 

@@ -72,7 +72,9 @@ pub(super) fn read(
     }
     let room_data = resource(package, lot::rooms::resource_key(lot.instance))?;
     let rooms = lot::rooms::parse(&room_data)?;
-    for group in groups {
+    // A hidden flight stays in the table without being drawn.
+    let hidden = |group: &ModularStairGroup| group.placement.state == Some(true);
+    for group in groups.into_iter().filter(|group| !hidden(group)) {
         match flight(&group, spec, lowest, heights, &rooms) {
             Ok(flight) => stairs.flights.push(flight),
             Err(error) => issues.push(format!("Stair {}: {error:#}", group.placement.id)),

@@ -215,3 +215,40 @@ fn interior_trim_uses_only_edges_without_a_wall() -> Result<()> {
     assert!(build(group(2, [4., 4.1]), 0, &spec).is_err());
     Ok(())
 }
+
+/// A tomb hides its stairs until a Sim finds the lever. Read as an ordinary
+/// flight, the first case would be drawn like the other two.
+#[test]
+fn a_hidden_flight_is_not_drawn() -> Result<()> {
+    let words = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let spec = courtyard();
+    let mut heights = words(&[1, 9, 9, 2]);
+    heights.extend([0_f32; 81].map(f32::to_le_bytes).concat());
+    heights.extend([0.75_f32; 81].map(f32::to_le_bytes).concat());
+    let heights = lot::parse_height_grid(&heights)?;
+    let mut rooms = words(&[1, 8, 8, 2]);
+    rooms.resize(rooms.len() + 8 * 8 * 8 * 2, 0);
+    let lot = key(types::LDES, 5);
+    for (state, drawn) in [(Some(1), 0), (Some(0), 1), (None, 1)] {
+        let mut table = words(&[6, 1, 14]);
+        table.extend([0; 8]);
+        table.extend(123_u64.to_le_bytes());
+        let [from, to] = [[5_f32, 5.], [6., 4.]].map(|p| p.map(f32::to_bits));
+        table.extend(words(&[0, from[0], from[1], 1, to[0], to[1], 0, 0]));
+        table.extend(words(&[u32::from(state.is_some())]));
+        if let Some(state) = state {
+            table.extend(14_u32.to_le_bytes());
+            table.push(state);
+        }
+        let mut writer = oh_dbpf::PackageWriter::new();
+        let stairs = lot::companion_key(lot, lot::MODULAR_STAIRS_TYPE);
+        writer.add(stairs, &table, false)?;
+        writer.add(lot::rooms::resource_key(lot.instance), &rooms, false)?;
+        let package = Package::from_bytes(writer.finish()?)?;
+        let mut issues = Vec::new();
+        let stairs = read(&package, lot, &spec, &heights, 0, &mut issues)?;
+        assert_eq!(issues, Vec::<String>::new());
+        assert_eq!(stairs.flights.len(), drawn, "state {state:?}");
+    }
+    Ok(())
+}
