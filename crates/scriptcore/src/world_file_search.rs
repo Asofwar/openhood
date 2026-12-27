@@ -91,14 +91,15 @@ fn append_names(
     Ok(())
 }
 
+/// `user` is the player's folder, or the folder of the player's saves when
+/// `mode` asks for those.
 fn scan(mode: u32, root: Option<&Path>, user: Option<&Path>) -> Result<Search> {
     let mut names = Vec::new();
     let saves = mode != 0;
     if saves {
-        if let Some(user) = user {
-            let directory = user.join("Saves");
-            append_names(&mut names, &directory, "sims3", false)?;
-            append_names(&mut names, &directory, "sims3", true)?;
+        if let Some(directory) = user {
+            append_names(&mut names, directory, "sims3", false)?;
+            append_names(&mut names, directory, "sims3", true)?;
         }
     } else {
         let root = root.context("set OPENHOOD_GAME_DIR")?;
@@ -122,13 +123,17 @@ fn searches() -> MutexGuard<'static, Searches> {
 }
 
 pub(crate) fn create(mode: u32) -> u32 {
-    let path = |key| {
+    let path = |key: &str| {
         env::var_os(key)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
     };
     let root = path("OPENHOOD_GAME_DIR");
-    let user = path("OPENHOOD_USER_DIR");
+    let user = if mode == 0 {
+        path("OPENHOOD_USER_DIR")
+    } else {
+        crate::save_changes::player_saves(path)
+    };
     match scan(mode, root.as_deref(), user.as_deref()) {
         Ok(mut search) => {
             if search.saves {
@@ -238,14 +243,13 @@ mod tests {
     #[test]
     fn all_positive_selectors_yield_save_files_then_save_directories() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let user = tmp.path();
-        let saves = user.join("Saves");
+        let saves = tmp.path().join("Saves");
         file(&saves, "Zeta.sims3")?;
         file(&saves.join("Alpha.SIMS3"), "Nested.sims3")?;
         fs::create_dir(saves.join("Alpha.SIMS3.backup"))?;
         let mut searches = Searches::default();
         for mode in [1, u32::MAX] {
-            let handle = searches.insert(scan(mode, None, Some(user))?);
+            let handle = searches.insert(scan(mode, None, Some(&saves))?);
             assert_eq!(searches.current(handle), None);
             for name in ["Zeta.sims3", "Alpha.SIMS3"] {
                 assert!(searches.move_next(handle));

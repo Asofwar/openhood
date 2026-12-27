@@ -245,7 +245,10 @@ pub(crate) fn destroy(guid: u64) {
     let remove_proxy = match removed {
         Ok(Some(removed)) => removed,
         refused => {
-            if refused.is_err() {
+            if let Err(error) = &refused {
+                if reader::sacs::query_trace() {
+                    eprintln!("DESTROY_FAIL object={guid:016X} error=\"{error:#}\"");
+                }
                 reader::record_unimplemented("Simulator_DestroyObjectImpl");
             }
             if announced {

@@ -64,6 +64,8 @@ namespace OpenHood.Compat
             internal string FirstSavedPostLoadQuery;
             // A new game has no stacks to continue, and its clock stands until the world is entered.
             internal bool NewGame;
+            // The class of every script that a new game creates in its turn.
+            internal Dictionary<ulong, string> NewScripts;
             // The lot of the first frames of a new game, which has no household yet.
             internal ulong StartLot;
             // Objects of a new game whose script did not start, by class.
@@ -359,6 +361,40 @@ namespace OpenHood.Compat
             return SavedProfileWorkload.Ended ? 1 : 0;
         }
 
+        /// <summary>Returns 1 when the game that left the live scene goes to its main menu.</summary>
+        public static long LiveSessionLeavesForMenu()
+        {
+            return SavedProfileWorkload.LeavesForMenu ? 1 : 0;
+        }
+
+        private static LiveClock menuClock;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_menu_frame_v1", ExactSpelling = true)]
+        private static extern void MenuInterfaceFrame();
+
+        /// <summary>
+        /// Runs one frame of a session without a world, which shows the game's main menu.
+        /// Returns 1 once its scripts want an installed world, 2 for a saved game, else 0.
+        /// </summary>
+        public static long AdvanceMenuFrame()
+        {
+            if (menuClock == null)
+            {
+                menuClock = new LiveClock();
+                ManagedTaskBridge.KeepPlaying(true);
+            }
+            menuClock.Dispatch();
+            ManagedTaskBridge.VerifySimClock();
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            DeliverStartupEvents(TakeNativeEvents());
+            MenuInterfaceFrame();
+            int world = WorldLoadStatus();
+            if (world < 0)
+                throw new InvalidOperationException("Unable to open the requested world package.");
+            return world;
+        }
+
         /// <summary>
         /// Tells the game that the player closes its window. Its scripts ask about the unsaved
         /// progress and leave the world, or they stay in it.
@@ -623,7 +659,6 @@ namespace OpenHood.Compat
             Stage("bind the managed simulation clock to scheduler ticks");
             ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true),
                 scriptCore.GetType("ScriptCore.Simulator", true));
-            bool startupSent = false;
             int startupTimeout = ManagedTaskBridge.StartupTimeoutMillis();
             var clock = Stopwatch.StartNew();
             for (long tick = 0; tick < StartupTicks; )
@@ -655,13 +690,7 @@ namespace OpenHood.Compat
                         + InitialTickDispatchLimit + " worker permits). See the native trace.");
                 }
                 byte events = TakeNativeEvents();
-                if ((events & StartupComplete) != 0 && !startupSent)
-                {
-                    WorldEventBridge.Notify(0, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp"));
-                    startupSent = true;
-                }
-                if ((events & EnterNotInWorld) != 0)
-                    WorldEventBridge.Notify(1, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld"));
+                DeliverStartupEvents(events);
                 tick = NextStartupTick(tick, events);
             }
 
@@ -672,6 +701,23 @@ namespace OpenHood.Compat
                     "The selected world was not requested within the startup trace horizon.");
             }
             return new byte[0];
+        }
+
+        private static bool startupSent;
+
+        // The events of a program that has no world: at its start and in its main menu.
+        private static void DeliverStartupEvents(byte events)
+        {
+            if ((events & (StartupComplete | EnterNotInWorld)) == 0)
+                return;
+            Assembly simInterface = Assembly.Load("SimIFace");
+            if ((events & StartupComplete) != 0 && !startupSent)
+            {
+                WorldEventBridge.Notify(0, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp"));
+                startupSent = true;
+            }
+            if ((events & EnterNotInWorld) != 0)
+                WorldEventBridge.Notify(1, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld"));
         }
 
         // A loader can yield once per group of initializers. The next permit
@@ -1236,7 +1282,7 @@ namespace OpenHood.Compat
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
             var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household,
-                NewGame = newScripts != null };
+                NewGame = newScripts != null, NewScripts = newScripts };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;
@@ -2051,7 +2097,17 @@ namespace OpenHood.Compat
             object proxy;
             lock (scope.Proxies)
             {
-                if (!scope.Proxies.TryGetValue(guid, out proxy) || !scope.RemovedSaved.Add(guid))
+                if (!scope.Proxies.TryGetValue(guid, out proxy))
+                {
+                    // An earlier script of a new game destroys an object before
+                    // its turn. The original then never creates its script.
+                    if (scope.NewScripts == null || !scope.NewScripts.ContainsKey(guid) || !scope.RemovedSaved.Add(guid))
+                        return 0;
+                    if (scope.Readiness != null)
+                        scope.Readiness.Remove(guid);
+                    return 1;
+                }
+                if (!scope.RemovedSaved.Add(guid))
                     return 0;
                 if (scope.Promoted != null && scope.Promoted.ContainsKey(guid))
                 {

@@ -382,7 +382,7 @@ fn terrain_layers_preserve_texture_order() {
     assert_eq!(header.layers[0].texture_ref, 21);
     assert_eq!(header.layers[1].coverage_count, 20);
     assert_eq!(header.trailer, [u32::MAX, 2]);
-    assert_eq!(header.saved_word, None);
+    assert!(header.segments.is_empty());
     for end in 0..bytes.len() {
         assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
     }
@@ -405,7 +405,7 @@ fn version_13_terrain_layers_keep_two_trailer_words_even_when_empty() {
         words(&mut bytes, &[u32::MAX, count]);
         let parsed = lot::parse_terrain_layers(&bytes).unwrap();
         assert_eq!(parsed.version, 13);
-        assert_eq!(parsed.saved_word, None);
+        assert!(parsed.segments.is_empty());
         assert_eq!(parsed.trailer, [u32::MAX, count]);
         assert_eq!(
             parsed
@@ -436,7 +436,7 @@ fn unknown_terrain_layer_versions_reject_an_otherwise_valid_header() {
 }
 
 #[test]
-fn saved_terrain_layers_insert_one_word_between_the_trailer_words() {
+fn version_14_terrain_layers_keep_segments_between_the_trailer_words() {
     let mut bytes = Vec::new();
     words(&mut bytes, &[14, 1]);
     bytes.extend(7u16.to_le_bytes());
@@ -446,11 +446,25 @@ fn saved_terrain_layers_insert_one_word_between_the_trailer_words() {
     assert_eq!(header.layers.len(), 1);
     assert_eq!(header.layers[0].texture_ref, 7);
     assert_eq!(header.trailer, [3, 1]);
-    assert_eq!(header.saved_word, Some(0));
+    assert!(header.segments.is_empty());
     for end in 0..bytes.len() {
         assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
     }
-    // Neither world version can carry the extra word from a save.
+    let mut lined = bytes[..18].to_vec();
+    words(
+        &mut lined,
+        &[2, 0x0001_1000, 0x0001_0001, 0x0102_803f, 0x0102_9040, 1],
+    );
+    let header = lot::parse_terrain_layers(&lined).unwrap();
+    assert_eq!(header.trailer, [3, 1]);
+    assert_eq!(
+        header.segments,
+        [[[0, 17, 0], [1, 16, 0]], [[63, 40, 1], [64, 41, 1]]]
+    );
+    for end in 0..lined.len() {
+        assert!(lot::parse_terrain_layers(&lined[..end]).is_err());
+    }
+    // The older versions have no room for a segment count.
     bytes[0] = 12;
     assert!(lot::parse_terrain_layers(&bytes).is_err());
     bytes[0] = 13;

@@ -152,6 +152,8 @@ struct ActiveTask {
 struct NativeTasks {
     runtime: TaskRuntime,
     pending: Mutex<BTreeMap<u64, Pending>>,
+    /// The thread of every worker between its first permit and its end.
+    threads: Mutex<BTreeMap<u64, u32>>,
 }
 
 enum Pending {
@@ -165,7 +167,14 @@ impl NativeTasks {
         Self {
             runtime: TaskRuntime::new(0),
             pending: Mutex::new(BTreeMap::new()),
+            threads: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn threads(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, u32>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn register(&self, id: u64, permit: FirstPermit) -> Result<(), TaskRuntimeError> {
@@ -388,6 +397,7 @@ pub extern "system" fn oh_task_enter(id: u64) -> i32 {
                 };
                 match token.wait_for_start() {
                     Ok(Some(task)) => {
+                        tasks().threads().insert(id, thread_time::current());
                         *slot = Some(ActiveTask {
                             task,
                             granted: true,
@@ -487,6 +497,17 @@ pub extern "system" fn oh_task_wait_idle(milliseconds: u32) -> i32 {
     })
 }
 
+/// Processor time that the thread of a started worker has used, in units of
+/// 100 ns. Negative when the worker or its time is unknown. A thread that
+/// waits uses none, so the time tells work from a deadlock.
+#[no_mangle]
+pub extern "system" fn oh_task_worker_time(id: u64) -> i64 {
+    native(-1, || {
+        let thread = tasks().threads().get(&id).copied();
+        thread.and_then(thread_time::used).unwrap_or(-1)
+    })
+}
+
 /// Returns the current simulation tick or the reserved error value.
 #[no_mangle]
 pub extern "system" fn oh_task_now() -> u64 {
@@ -535,6 +556,7 @@ pub extern "system" fn oh_task_finish() -> i32 {
                 let Some(active) = slot.take() else {
                     return 0;
                 };
+                tasks().threads().remove(&active.task.id());
                 if active.granted {
                     status(active.task.finish().map(|()| true))
                 } else {
@@ -835,11 +857,102 @@ pub extern "system" fn oh_task_current() -> u64 {
     })
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod thread_time {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{
+            GetCurrentThreadId, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        },
+    };
+
+    pub(super) fn current() -> u32 {
+        // SAFETY: the call has no preconditions.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    /// Kernel and user time of a live thread.
+    pub(super) fn used(thread: u32) -> Option<i64> {
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is checked, used for one query into live
+        // locals and closed once.
+        let read = unsafe {
+            let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread);
+            if handle.is_null() {
+                return None;
+            }
+            let read = GetThreadTimes(handle, created, exited, kernel, user);
+            CloseHandle(handle);
+            read
+        };
+        let ticks = |t: FILETIME| i64::from(t.dwHighDateTime) << 32 | i64::from(t.dwLowDateTime);
+        (read != 0).then(|| ticks(times[2]) + ticks(times[3]))
+    }
+}
+
+/// The game runs on Windows only. Elsewhere a worker has the hang limit alone.
+#[cfg(not(windows))]
+mod thread_time {
+    pub(super) fn current() -> u32 {
+        0
+    }
+    pub(super) fn used(_: u32) -> Option<i64> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     static NATIVE: Mutex<()> = Mutex::new(());
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_time_grows_with_work_and_stands_still_in_a_wait() {
+        let _guard = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const ID: u64 = 0x1_0000_00b0;
+        let tick = oh_task_now();
+        assert_eq!(oh_task_worker_time(ID), -1);
+        assert_eq!(oh_task_register_idle(ID), 1);
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (waits, waiting) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            assert_eq!(oh_task_enter(ID), 1);
+            while stopped.try_recv().is_err() {
+                std::hint::spin_loop();
+            }
+            waits.send(()).unwrap();
+            released.recv().unwrap();
+            assert_eq!(oh_task_finish(), 1);
+        });
+        assert_eq!(oh_task_begin_pass(), 1);
+        assert_eq!(oh_task_dispatch(tick), ID);
+        // The clock of a thread moves in steps of a scheduler tick.
+        assert_eq!(oh_task_wait_idle(200), 0);
+        let first = oh_task_worker_time(ID);
+        assert_eq!(oh_task_wait_idle(200), 0);
+        let second = oh_task_worker_time(ID);
+        assert!(0 <= first && first < second, "{first} {second}");
+
+        stop.send(()).unwrap();
+        waiting.recv().unwrap();
+        assert_eq!(oh_task_wait_idle(50), 0);
+        let blocked = oh_task_worker_time(ID);
+        assert_eq!(oh_task_wait_idle(200), 0);
+        assert_eq!(oh_task_worker_time(ID), blocked);
+
+        release.send(()).unwrap();
+        assert_eq!(oh_task_wait_idle(5000), 1);
+        worker.join().unwrap();
+        assert_eq!(oh_task_worker_time(ID), -1);
+    }
 
     #[test]
     fn idle_task_waits_for_each_pass_at_a_frozen_simulation_tick() {

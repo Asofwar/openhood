@@ -60,6 +60,28 @@ fn game_exposes_the_authored_neighborhood_and_checks_edit_arguments() -> std::io
 }
 
 #[test]
+fn a_start_without_arguments_opens_the_main_menu_of_a_known_installation() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let scratch = temp.path().join("scratch");
+    let output = Command::new(env!("CARGO_BIN_EXE_openhood"))
+        .env("OPENHOOD_GAME_DIR", temp.path())
+        .env("OPENHOOD_BOOT_SCRATCH", &scratch)
+        // A world in the environment is for the starts with an argument.
+        .env("OPENHOOD_BOOT_WORLD", "Sunset Valley.world")
+        .env_remove("OPENHOOD_NATIVE_LIBRARY")
+        .output()?;
+    assert!(!output.status.success(), "{output:?}");
+    let started = String::from_utf8_lossy(&output.stdout);
+    assert!(started.contains("GAME_PROCESS\t1\tMenu"), "{started}");
+    assert!(!started.contains("GAME_PROCESS\t2"), "{started}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("set OPENHOOD_NATIVE_LIBRARY"), "{error}");
+    assert!(error.contains("the game process ended with"), "{error}");
+    assert!(scratch.is_dir());
+    Ok(())
+}
+
+#[test]
 fn script_boot_reports_configuration_failure_without_opening_the_game() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let directory = temp.path().join("boot");

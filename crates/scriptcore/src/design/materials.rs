@@ -8,7 +8,7 @@ use oh_assets::compositor::Raster;
 use oh_dbpf::Tgi;
 use oh_formats::{objd, types};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
@@ -138,7 +138,11 @@ struct Store {
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Default::default);
 
 fn store() -> MutexGuard<'static, Store> {
-    STORE.lock().unwrap_or_else(PoisonError::into_inner)
+    lock(&STORE)
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(super) fn reset() {
@@ -172,12 +176,13 @@ pub(super) fn apply_object(guid: u64, material: Material) -> bool {
 pub(crate) fn object_preset(guid: u64) -> Option<Vec<u16>> {
     let key = world::preset_key(guid)?;
     if let Some(data) = world::inline(guid, key) {
-        if let Some(xml) = embedded(&data) {
-            return Some(xml);
-        }
-        return objd::design_xml(&data).ok();
+        return preset_xml(&data);
     }
     material_xml(key)
+}
+
+fn preset_xml(data: &[u8]) -> Option<Vec<u16>> {
+    embedded(data).or_else(|| objd::design_xml(data).ok())
 }
 
 /// A Model inline preset uses external keys instead of a private key table.
@@ -246,7 +251,62 @@ pub(crate) fn set_object_preset(guid: u64, xml: Option<Vec<u16>>) {
     world::install(guid, Some(key), Some(data), None);
 }
 
+/// The pictures of the designs that several objects of one lot share.
+#[derive(Default)]
+pub(crate) struct Drawn(BTreeMap<Vec<u16>, Option<Arc<Texture>>>);
+
+impl Drawn {
+    /// Draws every design of `presets` once, on all processors. One picture
+    /// takes a tenth of a second and a lot can have a hundred of them.
+    pub(crate) fn ahead(presets: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        let designs: BTreeSet<_> = presets.into_iter().filter_map(|p| preset_xml(&p)).collect();
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let threads = threads.min(designs.len());
+        let (waiting, drawn) = (Mutex::new(designs.into_iter()), Mutex::new(BTreeMap::new()));
+        let next = || lock(&waiting).next();
+        let work = || {
+            while let Some(xml) = next() {
+                let picture = Programs::from_xml(&xml).and_then(|programs| {
+                    let program = programs.channels.get(&DIFFUSE)?;
+                    programs.render(program)
+                });
+                lock(&drawn).insert(xml, picture);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(work);
+            }
+            // The caller works too: its own time shows that the task is not stuck.
+            work();
+        });
+        Self(drawn.into_inner().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn picture(
+        &mut self,
+        xml: Vec<u16>,
+        draw: impl FnOnce() -> Option<Arc<Texture>>,
+    ) -> Option<Arc<Texture>> {
+        self.0.entry(xml).or_insert_with(draw).clone()
+    }
+}
+
+/// The size and the pixels of the picture for the preset `data`.
+#[cfg(test)]
+pub(crate) fn preset_picture(data: &[u8], drawn: &mut Drawn) -> Option<([u32; 2], Vec<u8>)> {
+    let xml = preset_xml(data)?;
+    let programs = Programs::from_xml(&xml)?;
+    let picture = drawn.picture(xml, || programs.render(programs.channels.get(&DIFFUSE)?))?;
+    Some((picture.raster.size, picture.raster.data.clone()))
+}
+
 pub(crate) fn reset_object_texture(guid: u64) -> bool {
+    reset_object_texture_once(guid, &mut Drawn::default())
+}
+
+/// Like [`reset_object_texture`], but a design in `drawn` is not drawn again.
+pub(crate) fn reset_object_texture_once(guid: u64, drawn: &mut Drawn) -> bool {
     if !world::has_model(guid) {
         return false;
     }
@@ -260,11 +320,10 @@ pub(crate) fn reset_object_texture(guid: u64) -> bool {
     let Some(programs) = Programs::from_xml(&xml) else {
         return false;
     };
-    let Some(image) = programs
-        .channels
-        .get(&DIFFUSE)
-        .and_then(|program| programs.render(program))
-    else {
+    let Some(image) = drawn.picture(xml, || {
+        let program = programs.channels.get(&DIFFUSE)?;
+        programs.render(program)
+    }) else {
         return false;
     };
     if !world::replace_channels(guid, preset, programs.transfer()) {
@@ -358,6 +417,35 @@ pub(crate) fn image_bytes(key: Tgi) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_design_that_objects_share_is_drawn_once() {
+        let mut drawn = Drawn::default();
+        let mut asked = Vec::new();
+        let picture = |instance| {
+            Some(Arc::new(Texture {
+                key: Tgi {
+                    type_id: types::IMAG_PNG,
+                    group: 0,
+                    instance,
+                },
+                raster: Raster {
+                    size: [1; 2],
+                    data: vec![0; 4],
+                },
+            }))
+        };
+        for (design, own) in [(5, 1), (6, 2), (5, 3), (7, 4), (7, 5)] {
+            let shown = drawn.picture(vec![design], || {
+                asked.push(own);
+                // The third design cannot be drawn, and nobody tries again.
+                picture(own).filter(|_| design != 7)
+            });
+            let shown = shown.map(|texture| texture.key.instance);
+            assert_eq!(shown, [Some(1), Some(2), None][usize::from(design - 5)]);
+        }
+        assert_eq!(asked, [1, 2, 4]);
+    }
 
     #[test]
     fn model_preserves_legacy_envelopes_and_local_reference_order() {
