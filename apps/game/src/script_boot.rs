@@ -280,6 +280,11 @@ fn run_driven(headless: Option<Play>) -> Result<()> {
     crate::automation_exit::finish(&library)
 }
 
+/// Whether the game answers its own dialogs, because nobody else would.
+fn no_dialogs() -> bool {
+    dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()).0
+}
+
 /// Shows the main menu of the game until it is left for a world or closed.
 fn run_menu(host: &mut ScriptHost, library: &Path, notes: Notes) -> Result<()> {
     let requested = std::env::var_os("OPENHOOD_LIVE_INPUT");
@@ -291,7 +296,7 @@ fn run_menu(host: &mut ScriptHost, library: &Path, notes: Notes) -> Result<()> {
     stage("enter managed boot")?;
     boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
     let mut window = scene.live_window()?;
-    window.attended = input.is_none();
+    window.attended = input.is_none() && !no_dialogs();
     window.input = input;
     stage("open the window for the main menu")?;
     let mut menu = window.link(
@@ -303,6 +308,7 @@ fn run_menu(host: &mut ScriptHost, library: &Path, notes: Notes) -> Result<()> {
         notes,
     );
     window.run(None, &mut menu)?;
+    menu.closed()?;
     stage("the main menu was closed")?;
     crate::automation_exit::finish(library)
 }
@@ -338,6 +344,13 @@ impl Scripts for Menu<'_> {
     fn wanted(&mut self) -> Result<Option<Next>> {
         self.asks.then(|| self.scene.requested()).transpose()
     }
+
+    fn refused(&mut self) -> Result<()> {
+        self.host
+            .invoke_static(BOOT_TRACE, "RequestedWorldFailed", &[])
+            .context("tell the game that its world did not open")?;
+        Ok(())
+    }
 }
 
 /// The scripts of a world. They can go back to the main menu.
@@ -345,6 +358,10 @@ impl Scripts for &mut ScriptHost {
     fn wanted(&mut self) -> Result<Option<Next>> {
         let leaves = driver_count(self, "LiveSessionLeavesForMenu", &[])? != 0;
         Ok(leaves.then_some(Next::Menu))
+    }
+
+    fn refused(&mut self) -> Result<()> {
+        anyhow::bail!("a world that was left cannot go on")
     }
 }
 
@@ -433,8 +450,7 @@ fn run_saved_session(
         let mut window = scene.live_window()?;
         window.keep_speed = *keep_speed;
         // Nobody answers a dialog of an unattended session.
-        let dialogs_off = dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()).0;
-        window.attended = input.is_none() && !dialogs_off;
+        window.attended = input.is_none() && !no_dialogs();
         window.input = input.take();
         Some(window)
     } else {
@@ -465,7 +481,10 @@ fn run_saved_session(
         match Notes::of_this_process().filter(|_| output.is_none()) {
             Some(notes) => {
                 let mut linked = window.link(&mut *host, notes);
-                window.run(None, &mut linked)
+                window.run(None, &mut linked).and_then(|ticks| {
+                    linked.closed()?;
+                    Ok(ticks)
+                })
             }
             None => window.run(output.map(|_| target_ticks), host),
         }
@@ -486,7 +505,7 @@ fn run_saved_session(
         frames: frames?,
         task_dispatches: finish?,
         elapsed_wall_ns,
-        dialogs_off: dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()).0,
+        dialogs_off: no_dialogs(),
         photos_without_picture,
         photos_missed,
         frames_undrawn: crate::saved_scene::undrawn_frames(),
