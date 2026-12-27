@@ -194,7 +194,10 @@ pub(crate) fn trees_through_build_mode(lot: u64) -> [(usize, usize, usize); 3] {
         .unwrap()
         .pending_adds_started = true;
     let before = count();
+    let reads = &crate::saved_native_reader::plant_bounds::TEMPLATE_READS;
+    reads.set(0);
     trees::cluster(lot, false);
+    println!("{} plant templates read to split", reads.get());
     let split = count();
     trees::cluster(lot, true);
     [before, split, count()]

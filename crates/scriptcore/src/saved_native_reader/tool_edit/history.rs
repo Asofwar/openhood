@@ -29,10 +29,8 @@ pub(in crate::saved_native_reader) struct History {
     redo: Vec<Command>,
     /// Paid by the commands, but not yet a whole unit of money.
     change: f64,
-    // The source lot still holds the original positions. These sets describe
-    // the live scene and deliberately survive flushing either command queue.
-    // A saved tree that others joined counts as relocated too.
-    pub(in crate::saved_native_reader) relocated: BTreeSet<u64>,
+    // The source lot still holds the removed objects. This set describes the
+    // live scene and deliberately survives flushing either command queue.
     pub(in crate::saved_native_reader) removed: BTreeSet<u64>,
 }
 
@@ -757,8 +755,7 @@ pub(crate) fn replace(old: u64, new: u64) {
         return;
     };
     let history = &mut reader.tool_history;
-    if history.relocated.remove(&old) {
-        history.relocated.insert(new);
+    if reader.world.is_displaced(old) {
         history.removed.insert(old);
     }
     if history.removed.contains(&old) && reader.unmanaged.contains_key(&new) {
@@ -1045,16 +1042,6 @@ pub(in crate::saved_native_reader) fn placed(
                     stowed: false,
                 }
             } else {
-                let mut stack = vec![id];
-                let mut seen = BTreeSet::new();
-                while let Some(owner) = stack.pop() {
-                    if seen.insert(owner) {
-                        if !reader.dynamic.contains_key(&owner) {
-                            reader.tool_history.relocated.insert(owner);
-                        }
-                        stack.extend(reader.world.children(owner).map(|c| c.guid));
-                    }
-                }
                 Command::Move {
                     lot,
                     id,

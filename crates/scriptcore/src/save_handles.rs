@@ -4563,7 +4563,8 @@ mod tests {
         assert!(split.0 > before.0);
         // Every tree that was split stays in the scene.
         assert!(split.2 > split.0 - before.0);
-        assert_eq!((before.2, joined.2), (0, split.2));
+        // Two things of the lot have their rows in the table of the town.
+        assert_eq!((before.2, joined.2), (2, split.2));
         assert!(joined.0 < split.0);
         assert_eq!([before.1, split.1, joined.1], [0; 3]);
         Ok(())

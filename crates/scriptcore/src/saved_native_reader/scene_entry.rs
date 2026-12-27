@@ -151,12 +151,12 @@ pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocatio
     if let Some(placed) = reader.locations.get(&guid) {
         return Some(placed);
     }
-    let dynamic = reader.dynamic.get(&guid)?;
     let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
     if object.transform.is_some_and(|t| t.parent.is_some()) {
         let root = super::location_root(reader, object)?;
         return reader.locations.get(&root.guid);
     }
+    let dynamic = reader.dynamic.get(&guid)?;
     let (position, placed) = dynamic.scene_floor.as_ref()?;
     (*position == reader.world.world_pose(guid)?.position).then_some(placed)
 }
@@ -231,6 +231,32 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
 /// the lot list it for as long as the lot is open.
 fn is_gone(reader: &Reader, guid: u64) -> bool {
     reader.world.handle_for_guid(guid).is_none() || reader.tool_history.removed.contains(&guid)
+}
+
+/// Whether a saved object is elsewhere than on the lot whose table has its
+/// row. That lot draws it no more, the lot it is on now does.
+fn left_its_lot(reader: &Reader, guid: u64) -> bool {
+    let group = reader.world.saved_group(guid);
+    reader.world.is_displaced(guid)
+        && !reader.cas_scene.camera()
+        && group != Some(reader.global_object_group)
+        && location(reader, guid).is_some_and(|at| Some(at.lot) != group)
+}
+
+/// The table of a lot can lack the row of an object that stands on it: one
+/// that a script has made for a slot stays with the manager that took it, and
+/// the save keeps it there. Such an object is shown from its live state.
+pub(super) fn find_rows_elsewhere(reader: &mut Reader) {
+    let elsewhere: Vec<_> = (reader.world.iter())
+        .filter(|object| !object.spatial.sim && (object.spatial.model || object.spatial.tree))
+        .map(|object| (object.guid, object.group))
+        .filter(|&(guid, group)| {
+            location(reader, guid).is_some_and(|at| at.lot != 0 && at.lot != group)
+        })
+        .collect();
+    for (guid, _) in elsewhere {
+        reader.world.displace(guid);
+    }
 }
 
 /// Everything on the lot that lights its rooms or stands in their light, as it
@@ -375,7 +401,7 @@ fn preview_floor(
 }
 
 /// The saved models a view of the lot leaves out: hidden ones and those whose
-/// object is gone.
+/// object is gone or on another lot.
 pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
     let readers = READERS.lock().ok()?;
     let Some(reader) = &readers.active else {
@@ -385,7 +411,9 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
         owners
             .iter()
             .copied()
-            .filter(|&guid| is_gone(reader, guid) || !model_visible(reader, guid))
+            .filter(|&guid| {
+                is_gone(reader, guid) || left_its_lot(reader, guid) || !model_visible(reader, guid)
+            })
             .collect(),
     )
 }
@@ -498,10 +526,10 @@ fn number_plants(reader: &mut Reader) -> Option<()> {
         let count = plants.map_or(0, |extras| extras.plants.len());
         u32::try_from(count.saturating_sub(1)).unwrap_or(u32::MAX)
     };
-    let grown: Vec<_> = (reader.dynamic.keys())
-        .chain(&reader.tool_history.relocated)
-        .filter(|&&guid| reader.world.handle_for_guid(guid).is_some())
-        .filter_map(|&guid| {
+    let grown: Vec<_> = (reader.dynamic.keys().copied())
+        .chain(reader.world.displaced())
+        .filter(|&guid| reader.world.handle_for_guid(guid).is_some())
+        .filter_map(|guid| {
             let count = extra(reader, guid);
             let known = reader.plant_nodes.get(&guid).map_or(0, |&(_, count)| count);
             (count > known).then_some((guid, count))
@@ -562,17 +590,13 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
     let mut nodes = reader
         .dynamic
         .keys()
-        .chain(
-            reader
-                .tool_history
-                .relocated
-                .iter()
-                .filter(|id| !reader.dynamic.contains_key(*id)),
-        )
         .copied()
-        .chain(preview.map(|(_, id, ..)| id).filter(|id| {
-            !reader.dynamic.contains_key(id) && !reader.tool_history.relocated.contains(id)
-        }))
+        .chain(reader.world.displaced())
+        .chain(
+            preview
+                .map(|(_, id, ..)| id)
+                .filter(|id| !reader.dynamic.contains_key(id) && !reader.world.is_displaced(*id)),
+        )
         .filter_map(|guid| {
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;
@@ -589,6 +613,10 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                 false => reader.world.saved_model_source(guid)?,
             };
             let dynamic = reader.dynamic.get(&guid);
+            // [`slot_models`] has the saved things on a Sim without a Location.
+            if dynamic.is_none() && object.location.is_none() {
+                return None;
+            }
             let (world, level, room) =
                 if let Some((_, _, pose)) = preview.filter(|(_, id, ..)| *id == guid) {
                     // A newly bought model is already published but has not entered

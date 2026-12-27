@@ -1225,6 +1225,62 @@ fn keeps_manager(object: &super::NativeObjectState, into_world: bool) -> Option<
     }
 }
 
+/// An object that was hung on a holder goes over to the manager of the holder
+/// and takes along what hangs on it. A holder in no manager leaves the choice
+/// to the place of the object. The Location has followed the holder already.
+#[cfg(native_stubs)]
+pub(super) fn join_holder(reader: &mut Reader, guid: u64, holder: u64) {
+    let destination = |reader: &Reader| {
+        let state = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        if state.spatial.sim || state.location.is_none() {
+            return None;
+        }
+        let global = reader.global_object_group;
+        let mut manager = super::manager_of_object(reader, holder)?;
+        if manager == 0 {
+            let routing = reader.routing.as_ref();
+            let position = reader.world.transform_pose(guid)?.position;
+            manager = manager_for_position(global, &reader.lot_ids, routing, 0, position)?;
+        }
+        if state.spatial.steering {
+            manager = match state.spatial.steering_kind {
+                1 | 4 | 5 => global,
+                _ if keeps_manager(state, manager == global)? => return None,
+                _ => manager,
+            };
+        }
+        (manager != 0).then_some(manager)
+    };
+    let Some(manager) = destination(reader) else {
+        return;
+    };
+    let Some(children) = joining_children(reader, guid, manager) else {
+        return;
+    };
+    let held = super::manager_of_object(reader, guid);
+    if held == Some(0) {
+        // Entering a manager would also be what brings it into the scene.
+        super::placement::trace("attach", || {
+            format!("object={guid:016X} reason=no_manager holder={holder:016X}")
+        });
+        return;
+    }
+    let own = (held != Some(manager)).then_some(guid);
+    for id in own.into_iter().chain(children) {
+        let object = (reader.world.handle_for_guid(id)).and_then(|handle| reader.world.get(handle));
+        let Some(location) = object.and_then(|object| object.location) else {
+            continue;
+        };
+        if !reader.dynamic.contains_key(&id) {
+            if reader.world.set_placement(id, manager, location).is_some() {
+                super::lot_roster::transfer_saved(reader, id, manager);
+            }
+        } else if !super::lot_roster::transfer_created(reader, id, manager) {
+            super::record_unimplemented_in(reader, "Slots_AttachToSlotImpl");
+        }
+    }
+}
+
 #[cfg(native_stubs)]
 pub(super) fn set_position(
     reader: &mut Reader,

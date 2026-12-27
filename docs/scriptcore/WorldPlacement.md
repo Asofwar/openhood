@@ -1048,7 +1048,9 @@ OpenHood проверяет собственные области у любог�
 `area_pool_table`, `whole_wall`, `area_exterior`, `whole_grid`,
 `whole_slot`, `whole_diagonal`, `whole_shared_wall`, `whole_post`,
 `whole_ceiling`, `whole_floor`, `whole_lots`, `whole_platform`. Высоту
-места, которую посчитать нельзя, называет `place_height`.
+места, которую посчитать нельзя, называет `place_height`. Соседнее растение,
+шаблон которого не прочитан, проверка места пропускает и называет строкой
+`stage=neighbour_plant … reason=template`.
 
 Пример из P01: у двухместного узла сцены похищения три активные области
 6 × 6 м с маской пересечений `0x8`: две «воздушные» `0x40` со смещением

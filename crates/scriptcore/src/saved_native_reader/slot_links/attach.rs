@@ -758,7 +758,7 @@ pub(in crate::saved_native_reader) fn attach(
     Ok(status_code(status))
 }
 
-fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) {
+pub(super) fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) {
     let placed = reader
         .locations
         .get(&parent)
@@ -767,6 +767,7 @@ fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) 
     super::propagate(reader, child, placed, blocked);
     follow_holder(reader, child);
     super::beside::after_attach(reader, child);
+    super::super::motion::join_holder(reader, child, parent);
     if let Some(joint) = joint {
         reader.slot_joints.insert(child, joint);
     }
