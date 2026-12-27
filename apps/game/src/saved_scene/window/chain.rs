@@ -9,6 +9,9 @@ use crate::session_chain::{Next, Notes};
 pub(crate) trait Scripts: WindowDriver {
     /// What they asked for, once their steps have come to it.
     fn wanted(&mut self) -> Result<Option<Next>>;
+
+    /// What they asked for did not open, and nothing replaces their window.
+    fn refused(&mut self) -> Result<()>;
 }
 
 /// Runs the steps of a window until another window replaces it.
@@ -38,6 +41,15 @@ impl<S: Scripts> Linked<S> {
         }
     }
 
+    /// Ends the link of a closed window. Unless another window has replaced it,
+    /// nobody waits any more for what the scripts asked for.
+    pub(crate) fn closed(self) -> Result<()> {
+        if self.waits && !self.notes.is_released() {
+            self.notes.take_back()?;
+        }
+        Ok(())
+    }
+
     /// Gives a step without a scene its frame. A main menu has only the game's
     /// interface. A world that the game has left keeps its last picture.
     fn complete_frame(&mut self) {
@@ -58,6 +70,11 @@ impl<S: Scripts> WindowDriver for Linked<S> {
         if self.steps == 2 {
             // The window starts a step after it has drawn the one before.
             self.notes.mark_shown()?;
+        }
+        if self.waits && !self.closed && self.notes.take_refusal()? {
+            println!("BOOT_STAGE\tthe game hears that its world did not open");
+            self.waits = false;
+            self.scripts.refused()?;
         }
         let ticks = self.scripts.advance(speed)?;
         if !self.waits {
@@ -109,6 +126,7 @@ mod tests {
         next: Option<Next>,
         surface: Surface,
         asked: u32,
+        refusals: u32,
     }
 
     impl WindowDriver for Played {
@@ -140,7 +158,15 @@ mod tests {
 
     impl Scripts for Played {
         fn wanted(&mut self) -> Result<Option<Next>> {
-            Ok(self.next.clone().filter(|_| self.steps >= 3))
+            Ok(self
+                .next
+                .clone()
+                .filter(|_| self.steps >= 3 && self.refusals == 0))
+        }
+
+        fn refused(&mut self) -> Result<()> {
+            self.refusals += 1;
+            Ok(())
         }
     }
 
@@ -152,6 +178,7 @@ mod tests {
             next,
             surface: surface.clone(),
             asked: 0,
+            refusals: 0,
         };
         let notes = Notes::in_folder(folder.path());
         Ok((Linked::new(scripts, notes, surface), folder))
@@ -205,6 +232,45 @@ mod tests {
         game.ask_to_quit()?;
         assert_eq!(game.scripts.asked, 1);
         assert!(game.ended()? && !folder.path().join("next.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_menu_goes_on_with_its_player_after_a_save_that_does_not_open() -> Result<()> {
+        let save = Next::Save("store/version-3/data.sims3".into(), "Family.sims3".into());
+        let (mut menu, folder) = linked(0, Some(save))?;
+        for _ in 0..3 {
+            menu.advance(-1)?;
+        }
+        std::fs::remove_file(folder.path().join("next.json"))?;
+        std::fs::write(folder.path().join("refused"), [])?;
+        for _ in 0..2 {
+            menu.advance(-1)?;
+            assert_eq!(menu.scripts.refusals, 1, "the scripts hear of it once");
+        }
+        assert!(!menu.ended()?);
+        // The close button reaches the scripts again.
+        menu.ask_to_quit()?;
+        assert_eq!(menu.scripts.asked, 1);
+        Ok(())
+    }
+
+    /// The `close` of an input script, and a window without a player.
+    #[test]
+    fn a_window_that_closes_without_a_question_takes_the_request_back() -> Result<()> {
+        for replaced in [false, true] {
+            let (mut game, folder) = linked(7, Some(Next::Menu))?;
+            for _ in 0..3 {
+                game.advance(-1)?;
+            }
+            let note = folder.path().join("next.json");
+            assert!(note.exists());
+            if replaced {
+                std::fs::write(folder.path().join("leave"), [])?;
+            }
+            game.closed()?;
+            assert_eq!(note.exists(), replaced);
+        }
         Ok(())
     }
 

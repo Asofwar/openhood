@@ -55,7 +55,10 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
     store(None);
     #[cfg(native_stubs)]
     if let Some(slot) = selected_save(name) {
-        store(Some(Ok(LoadRequest::SelectedSave(slot))));
+        if let Err(error) = &slot {
+            let _ = writeln!(io::stderr().lock(), "Cannot open the save: {error:#}");
+        }
+        store(Some(slot.map(LoadRequest::SelectedSave)));
         return;
     }
     let outcome = catch_unwind(|| index_world(name.to_str().unwrap_or_default()))
@@ -105,15 +108,15 @@ fn configured(name: &str) -> bool {
 }
 
 #[cfg(native_stubs)]
-fn selected_save(name: &std::ffi::OsStr) -> Option<Slot> {
+fn selected_save(name: &std::ffi::OsStr) -> Option<Result<Slot>> {
     let is_slot = Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("sims3"));
     let path = is_slot.then(|| crate::save_changes::resolve(name))??;
-    Some(Slot {
+    Some(crate::save_changes::modernize(path).map(|path| Slot {
         path,
         name: crate::save_changes::slot_name(name).map_or_else(String::new, Into::into),
-    })
+    }))
 }
 
 impl LoadRequest {
@@ -253,6 +256,13 @@ pub extern "system" fn oh_world_load_status() -> i32 {
         Some(Ok(LoadRequest::SelectedSave(_))) => 2,
         Some(Err(_)) => -1,
     }
+}
+
+/// Forgets a request whose world did not open, so that the scripts can ask for
+/// the same one again.
+#[no_mangle]
+pub extern "system" fn oh_world_load_forget_v1() {
+    store(None);
 }
 
 fn current_file_name() -> Result<Option<String>> {
@@ -516,7 +526,7 @@ mod tests {
         request(std::ffi::OsStr::new(""));
         assert_eq!(oh_world_load_status(), -1);
         assert_eq!(current_file_name()?, None);
-        store(None);
+        oh_world_load_forget_v1();
         assert_eq!(oh_world_load_status(), 0);
         assert_eq!(current_file_name()?, None);
         Ok(())
