@@ -10,6 +10,12 @@ pub fn render_shadows_enabled(game: &Path, user: &Path) -> Result<Option<bool>> 
     selected_flag(game, user, "RenderShadowsEnabled")
 }
 
+/// Reads whether mirrors show the scene in the selected profile. Otherwise they
+/// have only the environment probe. A missing profile leaves the caller's setting.
+pub fn render_reflections_enabled(game: &Path, user: &Path) -> Result<Option<bool>> {
+    selected_flag(game, user, "RenderReflectionsEnabled")
+}
+
 /// Reads whether the selected profile draws the active lot's objects with
 /// their most detailed LOD at any distance (`ForceActiveLotObjectsToHighLOD`).
 /// A missing profile or property leaves the caller's setting intact.
@@ -202,6 +208,32 @@ end
         assert_eq!(speed("[options]\nmaxactivelots = 1\n")?, Some(1.5));
         assert_eq!(speed("[options]\nmaxactivelots = 6\n")?, Some(24.));
         assert_eq!(speed("[options]\nmaxactivelots = 5\n")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_reflection_setting_selects_whether_mirrors_show_the_scene() -> Result<()> {
+        let rules = "
+seti Off 0
+seti Low 1
+option GeneralReflections
+    setting $Off
+        prop $ConfigGroup RenderReflectionsEnabled false
+    setting $Low
+        prop $ConfigGroup RenderReflectionsEnabled true
+end
+";
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("Game/Bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(bin.join("GraphicsRules.sgr"), rules)?;
+        let shown = |setting: u32| {
+            let options = format!("[options]\ngeneralreflections = {setting}\n");
+            fs::write(root.path().join("Options.ini"), options)?;
+            render_reflections_enabled(root.path(), root.path())
+        };
+        assert_eq!(shown(0)?, Some(false));
+        assert_eq!(shown(1)?, Some(true));
         Ok(())
     }
 

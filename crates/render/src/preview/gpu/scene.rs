@@ -23,6 +23,8 @@ pub(super) use ghosts::Ghost;
 pub use ghosts::{GhostFrame, GhostMaterial, GhostSurface};
 mod indicator;
 pub use indicator::IndicatorDraw;
+mod mirror;
+pub use mirror::{mirror_view, MirrorGlass, SceneMirror};
 mod particles;
 pub use particles::{
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
@@ -173,6 +175,8 @@ pub struct SceneEffects<'a> {
     pub water_seconds: f32,
     /// Grown plants, also drawn into the shadow cascades.
     pub plants: Option<PlantInstances<'a>>,
+    /// The mirror whose picture is ready for this view.
+    pub mirror: Option<SceneMirror<'a>>,
 }
 
 /// Draws authored surfaces and object instances with a common directional light.
@@ -183,6 +187,7 @@ pub struct SceneRenderer {
     resources: Resources,
     terrain_shadow: Mutex<()>,
     refraction: Mutex<Option<Refraction>>,
+    mirror: std::sync::OnceLock<mirror::MirrorPass>,
 }
 
 /// The passes over a snapshot of the scene. Each is made on its first use.
@@ -212,6 +217,7 @@ impl SceneRenderer {
             resources: Resources::new(device, preview, settings.resolution),
             terrain_shadow: Mutex::new(()),
             refraction: Mutex::new(None),
+            mirror: Default::default(),
         })
     }
 
@@ -661,7 +667,12 @@ impl SceneRenderer {
         });
         let color = gamma
             .as_deref()
+            .filter(|_| !camera.for_mirror)
             .map_or(&target.color, gamma::GammaBlit::source);
+        let mirror = effects.mirror.as_ref().map(|mirror| {
+            let pass = (self.mirror).get_or_init(|| mirror::MirrorPass::new(device, preview));
+            (pass, pass.bind(device, queue, mirror))
+        });
         let ghosts: Vec<_> = scene
             .surfaces
             .iter()
@@ -737,6 +748,15 @@ impl SceneRenderer {
                     preserve_alpha: bloom.is_some(),
                 },
             );
+            if let Some((glass, picture)) = &mirror {
+                let probe = probe.and_then(SceneProbe::captured_cube);
+                let mirrors = BatchPass::SceneMirror {
+                    probe,
+                    glass,
+                    picture,
+                };
+                draw_batches(preview, &mut pass, scene, mirrors);
+            }
             if !effects.burnt.is_empty() {
                 pass.set_pipeline(&self.resources.burnt);
                 pass.set_bind_group(0, &preview.view, &[]);
@@ -871,7 +891,7 @@ impl SceneRenderer {
         if let Some(particles) = effects.particles {
             particles.draw_mosaics(device, &mut encoder, color, camera);
         }
-        if let Some(gamma) = gamma {
+        if let Some(gamma) = gamma.filter(|_| !camera.for_mirror) {
             gamma.draw(device, &mut encoder, &target.color, bloom);
         }
         let earlier_timing = prepared.as_mut().and_then(|shadow| shadow.timing.take());
@@ -1160,6 +1180,11 @@ enum BatchPass<'a> {
         probe: Option<&'a GpuCube>,
         preserve_alpha: bool,
     },
+    SceneMirror {
+        probe: Option<&'a GpuCube>,
+        glass: &'a mirror::MirrorPass,
+        picture: &'a BindGroup,
+    },
 }
 
 fn draw_sim(
@@ -1232,6 +1257,11 @@ fn draw_batches_with_casters(
                 probe,
                 preserve_alpha,
             } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
+            BatchPass::SceneMirror {
+                probe,
+                glass,
+                picture,
+            } => glass.draw(preview, pass, (mesh, parts, instances), (probe, picture)),
         };
     // Shadow maps keep what the main pass draws in a pass of its own.
     let depth_only =
