@@ -534,7 +534,6 @@ public static class LiveEventsTests
             && Logged("EVENT_REFUSED 3 job:criminal@3 the game gives no such work; needs "), "take a job");
     }
 
-    // The game's clock stands in the editor: each frame shows the same minute.
     // The kind and the intensity of the weather reach the game together.
     private static void VerifyStorm()
     {
@@ -574,15 +573,19 @@ public static class LiveEventsTests
     {
         GameUtils.Packs.Add(ProductVersion.EP7);
         Queries.Objects.Clear();
-        object events = Request("accident:chemistry");
+        object events = Request("accident:chemistry,accident:chemistry@2");
         ada.LotHome.Mailbox = new Mailbox(90) { Position = new Vector3 { x = 9 } };
         Observe(events, 1);
         Simulator.RunTasks();
         RequireOnly("EVENT_START 1 accident:chemistry in game minute 1: Ada Lane 0x0000000000000001 runs DiscoverPotion");
         Require(Sims3.Gameplay.GlobalFunctions.Made == "319E4F1D:38000000:98A49D at 9 in room 0", "the catalog's laboratory");
         Require(ChemistryLab.Chance == 1000, "the potion fails for certain");
-        ada.InteractionQueue.InteractionList.Clear();
         Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Logged("EVENT_REFUSED 2 accident:chemistry@2 the accident before it has not ended"),
+            "a second accident does not take the forced chance for the game's own");
+        ada.InteractionQueue.InteractionList.Clear();
+        Observe(events, 3);
         Require(ChemistryLab.Chance == 2 && Logged("EVENT_END 1 "), "the tuning of the game is back");
         Queries.Objects.Clear();
     }
@@ -681,6 +684,7 @@ public static class LiveEventsTests
         Sims3.Gameplay.Utilities.SimClock.Time.Ticks = 0;
     }
 
+    // The game's clock stands in the editor: each frame shows the same minute.
     private static void VerifyEditor()
     {
         object events = Request("cas:edit-30");

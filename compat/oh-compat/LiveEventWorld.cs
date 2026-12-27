@@ -298,22 +298,26 @@ namespace OpenHood.Compat
             object sim = LiveEventSteps.Selected(run);
             LiveEventSteps.Require(run, kind != "inventing" || !game.Is(Expects, game.Description(sim)),
                 "the game keeps a pregnant Sim out of this fire");
+            LiveMember chance = lab ? MixFails : kind == "inventing" ? InventFire : InventShock;
+            object own = game.Get(chance);
+            int certain = lab ? 1000 : 1000000;
+            // An accident that still runs holds the chance. Its value is not the game's own.
+            LiveEventSteps.Require(run, lab ? !own.Equals(certain) : !Array.Exists((int[])own, item => item == certain),
+                "the accident before it has not ended");
             string type = lab ? Lab : Bench;
             object thing = new List<object>(game.Objects(type, LiveEventSteps.Id(run, LiveEventSteps.Home(run))))
                 .Find(item => true) ?? Put(run, Things[lab ? "chemistry-lab" : "workbench"]);
             if (!lab)
                 game.Call(AddScrap, null, sim, 10, false);
-            LiveMember chance = lab ? MixFails : kind == "inventing" ? InventFire : InventShock;
-            object own = game.Get(chance);
             LiveEventSteps.Interactions(run, type + (lab ? "+DiscoverPotion" : "+Invent"), () =>
             {
                 LiveEventSteps.Interact(run, lab ? Mix : Invent, thing, sim);
-                object forced = 1000;
+                object forced = certain;
                 if (!lab)
                 {
                     var tickets = (int[])((int[])own).Clone();
                     for (int i = 0; i < tickets.Length; i++)
-                        tickets[i] = 1000000;
+                        tickets[i] = certain;
                     forced = tickets;
                 }
                 game.Set(chance, null, forced);
