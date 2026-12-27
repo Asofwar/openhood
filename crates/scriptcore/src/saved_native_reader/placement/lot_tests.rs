@@ -49,6 +49,8 @@ mod special_lot;
 mod stair_state;
 #[path = "grid_tests.rs"]
 mod tool_grid;
+#[path = "unshaped_deck_tests.rs"]
+mod unshaped_decks;
 
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {

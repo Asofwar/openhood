@@ -48,6 +48,7 @@ use crate::{
         world::RouteFilter,
     },
     save_resource_scope::{active_package, install_lot},
+    saved_world_routing::SavedWorldRouting,
 };
 
 const LIST_ROW: usize = 14;
@@ -968,6 +969,43 @@ pub(super) fn lots(reader: &Reader) -> Result<Vec<u64>> {
         }
     }
     Ok(found)
+}
+
+/// The owner has obstacles by its saved words, but no shape that shows where
+/// they are.
+fn is_unshaped(reader: &Reader, owner: u64) -> bool {
+    let saved = reader.footprints.get(&owner);
+    let shaped = |routing: &SavedWorldRouting| routing.has_lot_shape(owner);
+    matches!(saved, Some(ObjectFootprint::Saved(saved)) if saved.routes())
+        && !reader.routing.as_ref().is_some_and(shaped)
+}
+
+/// Builds the areas of the owners on a lot that came without a shape. Their
+/// passages stay as the world has them. Returns whether there was such an owner.
+pub(super) fn shape(reader: &mut Reader, lot: u64) -> Result<bool> {
+    let package = active_package()?.context("no mounted world")?;
+    let mut changed = false;
+    for list in List::ALL {
+        let rows = listed(&package, lot, list)?;
+        if !rows.iter().any(|row| is_unshaped(reader, row.1)) {
+            continue;
+        }
+        for deck in decks(&package, lot, list)? {
+            let owner = row_of(reader, &rows, &deck).map(|at| rows[at].1);
+            let Some(owner) = owner.filter(|&owner| is_unshaped(reader, owner)) else {
+                continue;
+            };
+            match areas(reader, lot, owner, &deck) {
+                Ok(state) => {
+                    set_areas(reader, owner, state);
+                    changed = true;
+                }
+                // The others can still get theirs.
+                Err(error) => eprintln!("Cannot build the areas of {owner:016X}: {error:#}"),
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// Lists the owners of a lot that an earlier OpenHood placed from the library
