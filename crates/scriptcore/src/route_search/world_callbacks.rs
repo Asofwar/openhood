@@ -160,6 +160,15 @@ impl PortalCalls {
             && self.guesses.borrow().is_empty()
     }
 
+    /// The answers of this call from the first question on, for a repeat of
+    /// a finished pass.
+    pub(crate) fn again(&self) -> Self {
+        Self {
+            answers: self.answers.clone(),
+            ..Self::new(self.timestamp)
+        }
+    }
+
     /// Why a pass that waits for no answer is still not finished.
     pub(crate) fn refusal(&self) -> &'static str {
         let consumed = &self.answers[..self.next.get()];

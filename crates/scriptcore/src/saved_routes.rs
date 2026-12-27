@@ -85,6 +85,7 @@ pub(crate) struct SavedRoute {
 /// All route fields a replan may write. The managed portal event must
 /// never observe the partial result of the pass that requested it.
 #[cfg(native_stubs)]
+#[derive(Clone)]
 pub(crate) struct PlanSnapshot {
     plan: PlanState,
     words: [u32; 3],
