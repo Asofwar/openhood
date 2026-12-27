@@ -3063,4 +3063,49 @@ mod tests {
         refresh_stale(&fixture.windows, &|_| *sent.borrow_mut() += 1);
         assert_eq!(sent.into_inner(), 0);
     }
+
+    /// Rows of no size never fill the grid, so counting them stops at the
+    /// limit. The frames that follow leave the grid alone until it changes.
+    #[test]
+    fn a_grid_that_cannot_be_measured_is_tried_once_for_every_change() {
+        let fixture = fixture([0.0, 0.0, 300.0, 200.0]);
+        set_field(
+            &fixture,
+            GRID_FLAGS_PROPERTY,
+            PropertyValue::Unsigned(GRID_DEFAULT_FLAGS | GRID_DRAW_PAST_LAST_ROW),
+        );
+        let row_height = |height| {
+            set_field(
+                &fixture,
+                GRID_DEFAULT_ROW_HEIGHT_PROPERTY,
+                PropertyValue::Float(height),
+            );
+        };
+        row_height(0.0);
+        let events = |_: UiEvent| {};
+        // Whether the next frame counts the rows again.
+        let measured = || {
+            lock(&fixture.windows)
+                .grid_mut(fixture.grid)
+                .unwrap()
+                .visible[1] = -1.0;
+            refresh_stale(&fixture.windows, &events);
+            lock(&fixture.windows).windows[&fixture.grid].grid.visible[1] != -1.0
+        };
+        assert!(measured());
+        assert!(!measured());
+
+        mark_dirty(&fixture.windows, &events, fixture.grid);
+        assert!(measured());
+        assert!(!measured());
+
+        row_height(20.0);
+        mark_dirty(&fixture.windows, &events, fixture.grid);
+        assert!(measured());
+        // The gutters leave 190 of the 200 units to rows of 20.
+        assert_eq!(
+            lock(&fixture.windows).windows[&fixture.grid].grid.visible[1],
+            9.5
+        );
+    }
 }
