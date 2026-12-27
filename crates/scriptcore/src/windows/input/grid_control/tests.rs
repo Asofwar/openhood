@@ -319,5 +319,15 @@ fn installed_catalogue_fills_every_cell_and_a_click_reaches_the_script() {
             lock(&windows).windows[&cells[4]].state_word().unwrap() & 10,
             10
         );
+        // The bar of the script scrolls by a row. The next frame shows it.
+        let top = |cell| lock(&windows).windows[&cell].actual.unwrap()[1];
+        let (first, second) = (top(cells[0]), top(cells[3]));
+        run(grid::GRID_SCROLL_UNITS_V, [54, 0, 0], 0.).unwrap();
+        grid::refresh_stale(&windows, &events);
+        let r = lock(&windows);
+        assert_eq!(r.windows[&cells[3]].actual.unwrap()[1], first);
+        assert_eq!(r.windows[&cells[6]].actual.unwrap()[1], second);
+        let shown = |i: usize| r.windows[&cells[i]].flags & 1 != 0;
+        assert!(!shown(0) && shown(3) && shown(6), "item {item:#x}");
     }
 }

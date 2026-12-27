@@ -157,15 +157,11 @@ pub(super) fn command(
 }
 
 impl Router<'_> {
-    /// The recipient and both non-null wrappers each own a separate reference.
     /// The managed callback can release, detach or replace its target.
     fn script(&self, event: UiEvent) -> Option<i32> {
-        let mut r = lock(self.windows);
-        if !r.registered(event.window, event.kind) {
+        if !lock(self.windows).registered(event.window, event.kind) {
             return None;
         }
-        r.retain_event(event);
-        drop(r);
         Some((self.callback)(event))
     }
 
