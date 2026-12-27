@@ -6,7 +6,8 @@ use crate::{
     route_search::world::SavedSearchWorld,
     saved_native_reader::{
         footprints::{self, ObjectFootprint},
-        manager_for_position, remove_object_from_manager, set_object_position, slot_links,
+        manager_for_position, object_position, remove_object_from_manager, set_object_position,
+        slot_links,
     },
     saved_world_routing::Settled,
 };
@@ -216,10 +217,15 @@ pub(super) fn open_ground() -> Vec<(Tgi, Vec<u8>)> {
 }
 
 fn with_floor(run: impl FnOnce(&Package)) {
+    with_changed_floor(Vec::new(), run);
+}
+
+/// The same scene with other resources of the lot.
+fn with_changed_floor(changed: Vec<(Tgi, Vec<u8>)>, run: impl FnOnce(&Package)) {
     let scene = Scene {
         generated: true,
         unshaped: true,
-        replaced: open_ground(),
+        replaced: open_ground().into_iter().chain(changed).collect(),
         ..Scene::default()
     };
     with_lot_scene([0., 5., 0., 0.], false, &scene, |package| {
@@ -230,6 +236,60 @@ fn with_floor(run: impl FnOnce(&Package)) {
         }
         run(package);
     });
+}
+
+/// The description of the lot with the flag of a lot in the sea.
+fn submerged() -> Vec<(Tgi, Vec<u8>)> {
+    let (package, _) = package([0., 5., 0., 0.], false, &Scene::default());
+    let mut entries = package.entries().iter();
+    let entry = entries.find(|e| e.tgi.type_id == types::LDES).unwrap();
+    let mut desc = package.read(entry).unwrap().into_owned();
+    let tail = lot::parse_description(&desc).unwrap().tail.len();
+    let at = desc.len() - tail + 9;
+    desc[at] = 1;
+    vec![(entry.tgi, desc)]
+}
+
+/// World height of the ground floor there.
+const LOT_FLOOR: f32 = HERE[1];
+
+/// Widths of the bodies that keep off an object in the sea.
+const BODIES: [f32; 5] = [2., 0.9, 1.1, 1.5, 1.3];
+
+/// Puts the sea level so far above the ground floor of the lot at `HERE`.
+fn sea_over_floor(by: f32) {
+    let mut readers = READERS.lock().unwrap();
+    let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+    let bed = routing.terrain.height(HERE[0], HERE[2]).unwrap() as f32;
+    // The lot has raised its floor above the bed of the world.
+    assert!(bed + 1. < LOT_FLOOR, "bed at {bed}");
+    routing.sea_level = Some(LOT_FLOOR + by);
+}
+
+/// Boats and swimmers keep their distance from an object in the sea.
+#[test]
+fn an_object_in_water_has_references_for_boats_and_swimmers() {
+    use crate::resources::TEST_WATER_BODIES;
+    let references = |deep: bool, bodies| {
+        sea_over_floor(if deep { 0.5 } else { -0.5 });
+        TEST_WATER_BODIES.set(Some(bodies));
+        let object = created(vec![area(6, 0)]);
+        set_object_position(object, HERE);
+        let shapes = settled(object);
+        remove_object_from_manager(object);
+        TEST_WATER_BODIES.set(None);
+        shapes.map(|shapes| shapes.geometry.proxies(1).unwrap().len())
+    };
+    with_changed_floor(submerged(), |package| {
+        assert_eq!(references(false, Some(Ok(BODIES))), Some(1));
+        assert_eq!(references(true, Some(Ok(BODIES))), Some(10));
+        // Without Island Paradise, and with definitions that do not tell the
+        // widths.
+        assert_eq!(references(true, None), Some(1));
+        assert_eq!(references(true, Some(Err(()))), None);
+        assert_eq!(free(package, HERE), Ok(true));
+    });
+    with_floor(|_| assert_eq!(references(true, Some(Ok(BODIES))), Some(1)));
 }
 
 #[test]
@@ -641,6 +701,146 @@ fn an_object_in_a_slot_on_the_lot_closes_the_cells_around_its_holder() {
         assert_eq!(settled(object), None);
         assert_eq!(free(package, THERE), Ok(true));
         assert_eq!(free(package, HERE), Ok(true));
+    });
+}
+
+fn hang(child: u64, guid: u64, position: [f32; 3]) {
+    use crate::saved_native_reader::slot_links::attach_with_offset;
+    use oh_world::native_objects::{NativeParent, NativeTransform};
+    let local = NativeTransform {
+        position,
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid,
+            slot_hash: 45,
+            flags: [0; 2],
+        }),
+    };
+    assert_eq!(attach_with_offset(child, local, false), 0);
+}
+
+/// A plant that lost its planter and stands beside the lot, `height` above
+/// the floor that it had there.
+fn plant_beside_the_lot(height: f32) -> u64 {
+    let planter = options::slot_holder(None);
+    set_object_position(planter, [HERE[0] + 1., HERE[1], HERE[2]]);
+    let plant = options::slot_holder(None);
+    hang(plant, planter, [-1., height, 0.]);
+    let destroyed = crate::saved_native_reader::destroy_dynamic(planter);
+    assert_eq!(destroyed, Some(true));
+    plant
+}
+
+fn is_stale(object: u64) -> bool {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.stale_shapes().contains(&object)
+}
+
+/// A plant that goes on without its planter, as on a bulldozed lot, takes its
+/// place in the slot for its place in the world, and its fruit goes along. No
+/// lot has a floor there, and the original does not compute their Location
+/// again: it keeps the lot and the height above its floor.
+#[test]
+fn what_hung_on_a_destroyed_object_keeps_the_height_of_its_shape() {
+    with_floor(|package| {
+        for (lift, options) in [(0., 6), (0.7, 4), (1.5, 0)] {
+            let planter = options::slot_holder(None);
+            set_object_position(planter, [HERE[0] + 1., HERE[1], HERE[2]]);
+            let plant = options::slot_holder(None);
+            hang(plant, planter, [-1., 0., 0.]);
+            let fruit = created(vec![area(6, 0)]);
+            hang(fruit, plant, [0., lift, 0.]);
+            let hanging = settled(fruit).unwrap();
+            assert_eq!(hanging.shape().unwrap().options, options, "{lift}");
+
+            let destroyed = crate::saved_native_reader::destroy_dynamic(planter);
+            assert_eq!(destroyed, Some(true));
+            assert!(object_position(fruit)[0] < -0.3);
+            let left = settled(fruit).expect("a shape beside the lot");
+            assert_eq!((left.lot, left.level), (LOT, 0));
+            assert_eq!(left.shape().unwrap().options, options, "{lift}");
+            // Nothing is unknown, neither there nor where they were.
+            assert_eq!(free(package, HERE), Ok(true));
+            assert!(!is_stale(fruit), "{lift}");
+
+            // The height is kept, not the shape: a tall model ends high.
+            set_model_box(fruit, [[-0.1, 0., -0.1], [0.1, 3., 0.1]]);
+            for shown in [false, true] {
+                let mut readers = READERS.lock().unwrap();
+                footprints::set_registered(readers.active.as_mut().unwrap(), fruit, shown);
+            }
+            assert_eq!(settled(fruit).unwrap().shape().unwrap().options, 0);
+        }
+    });
+}
+
+/// Such a plant bears fruit again. Beyond the edge of the world the original
+/// gives a new fruit the lot and the height of the plant. Its own place in
+/// the slot changes nothing.
+#[test]
+fn new_fruit_beyond_the_world_takes_the_height_of_its_plant() {
+    with_floor(|_| {
+        for (height, options) in [(0., 6), (0.7, 4), (1.5, 0)] {
+            let plant = plant_beside_the_lot(height);
+            let fruit = created(vec![area(6, 0)]);
+            hang(fruit, plant, [0., 0.4, 0.]);
+            let left = settled(fruit).expect("a shape beside the lot");
+            assert_eq!((left.lot, left.level), (LOT, 0));
+            assert_eq!(left.shape().unwrap().options, options, "{height}");
+            assert!(!is_stale(fruit), "{height}");
+        }
+    });
+}
+
+/// Within the world, but on no lot, the Location of a new fruit names none,
+/// and a footprint without a lot is registered nowhere.
+#[test]
+fn new_fruit_within_the_world_has_no_lot_and_no_shape() {
+    use crate::saved_native_reader::object_lot_id;
+    with_floor(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.extents = Some([-4., -4., 16., 16.]);
+        }
+        let plant = plant_beside_the_lot(0.);
+        assert_eq!(object_lot_id(plant), LOT);
+        let fruit = created(vec![area(6, 0)]);
+        hang(fruit, plant, [0., 0.4, 0.]);
+        assert!(!is_stale(fruit));
+        assert_eq!(settled(fruit), None);
+        assert_eq!(object_lot_id(fruit), 0);
+
+        // With its plant back on the lot it is there too.
+        set_object_position(plant, HERE);
+        assert_eq!(object_lot_id(fruit), LOT);
+        assert_eq!(settled(fruit).unwrap().lot, LOT);
+    });
+}
+
+/// Nothing tells the height of an object that never stood on that lot.
+#[test]
+fn an_object_that_first_registers_beside_its_lot_is_refused() {
+    use crate::saved_native_reader::SavedPlacedLocation;
+    with_floor(|_| {
+        let object = created(vec![area(6, 0)]);
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let placed = SavedPlacedLocation {
+            lot: LOT,
+            level: 0,
+            room: None,
+        };
+        reader.locations.insert(object, placed);
+        reader.world.set_dynamic_position(
+            reader.world.handle_for_guid(object).unwrap(),
+            [-50., 5., -50.],
+        );
+        crate::saved_native_reader::motion::place_created(reader, object);
+        let routing = reader.routing.as_ref().unwrap();
+        assert!(routing.stale_shapes().contains(&object));
+        assert!(!routing.settled().contains_key(&object));
     });
 }
 
@@ -1148,42 +1348,27 @@ fn a_destroyed_created_sim_takes_its_contours_along() {
     });
 }
 
-/// The references for swimmers and boats are missing there, but the contour
-/// itself is not.
+/// A Sim over the sea keeps boats and swimmers off like an object.
 #[test]
-fn a_contour_over_the_sea_has_its_ordinary_shape() {
-    use crate::saved_native_reader::motion::over_sea;
+fn a_contour_over_the_sea_has_references_for_boats_and_swimmers() {
+    use crate::resources::TEST_WATER_BODIES;
 
-    const ISLAND_PARADISE: u32 = 0x4_0000;
-    with_floor(|_| {
-        let dry = sim_with_contours(HERE);
-        let ordinary = settled(dry).unwrap();
-        let asked = |products| {
-            let readers = READERS.lock().unwrap();
-            over_sea(
-                readers.active.as_ref().unwrap(),
-                dry,
-                Some(LOT),
-                Some(0),
-                products,
-            )
-        };
-        assert!(!asked(ISLAND_PARADISE));
-        {
-            let mut readers = READERS.lock().unwrap();
-            let reader = readers.active.as_mut().unwrap();
-            reader.routing.as_mut().unwrap().sea_level = Some(100.);
-            reader.routes.cache.submerge();
-        }
-        assert!(asked(ISLAND_PARADISE));
-        assert!(!asked(0));
-        let wet = sim_with_contours(HERE);
-        let found = settled(wet).unwrap();
-        assert_eq!(
-            found.shape().unwrap().groups,
-            ordinary.shape().unwrap().groups
-        );
-        assert_eq!(found.entries, ordinary.entries);
+    let around = |bodies| {
+        TEST_WATER_BODIES.set(Some(bodies));
+        let shapes = settled(sim_with_contours(HERE)).unwrap();
+        TEST_WATER_BODIES.set(None);
+        let references = shapes.geometry.proxies(1).unwrap().len();
+        (references, shapes.shape().unwrap().groups.clone())
+    };
+    with_changed_floor(submerged(), |_| {
+        sea_over_floor(-0.5);
+        let (references, contour) = around(Some(Ok(BODIES)));
+        assert_eq!(references, 1);
+        sea_over_floor(0.5);
+        assert_eq!(around(Some(Ok(BODIES))), (10, contour.clone()));
+        assert_eq!(around(None), (1, contour.clone()));
+        // Unknown widths leave the contour itself.
+        assert_eq!(around(Some(Err(()))), (1, contour));
         let readers = READERS.lock().unwrap();
         assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
     });

@@ -39,6 +39,7 @@ pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;
 pub(crate) mod portal_fill;
+mod refusals;
 pub(super) mod slot_portals;
 
 /// Tracing must never wait for a reader while recording a native call.
@@ -118,6 +119,8 @@ pub(super) struct State {
     /// Plans without a route by the object that asked, for the hourly trace.
     refused_plans: RefCell<BTreeMap<u64, u32>>,
     trace: Option<Trace>,
+    /// Plans that could not be answered, by cause; reported without a trace.
+    refusals: RefCell<refusals::Refusals>,
     /// Engine fallbacks taken instead of stopping, by stage; reported without a trace.
     fallbacks: RefCell<BTreeMap<&'static str, u64>>,
     /// Kinds of Sims (style, age, gender, species) and stair directions
@@ -153,6 +156,7 @@ impl State {
             completed: 0,
             refused_plans: RefCell::default(),
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
+            refusals: RefCell::default(),
             fallbacks: RefCell::default(),
             unanimated_stairs: Default::default(),
             refused: Default::default(),
@@ -189,6 +193,8 @@ struct Attempt {
     outcome: Outcome,
     stage: &'static str,
     plan_trace: String,
+    /// The owner of the shape that a refused search could not read.
+    unreadable: Option<u64>,
 }
 
 impl Attempt {
@@ -197,6 +203,7 @@ impl Attempt {
             outcome: Err(Unsupported),
             stage,
             plan_trace: String::new(),
+            unreadable: None,
         }
     }
 
@@ -206,6 +213,7 @@ impl Attempt {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search(
     reader: &Reader,
     package: Option<&Package>,
@@ -213,13 +221,15 @@ fn search(
     goal: Option<usize>,
     random: &mut NativeRandom,
     calls: Option<&PortalCalls>,
+    traced: bool,
     run: impl FnOnce(&mut TsRouteSearch<'_, SavedSearchWorld<'_>>) -> Outcome,
 ) -> Attempt {
     crate::native_profile::stages("route.world", || {
-        search_world(reader, package, filter, goal, random, calls, run)
+        search_world(reader, package, filter, goal, random, calls, traced, run)
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_world(
     reader: &Reader,
     package: Option<&Package>,
@@ -227,6 +237,7 @@ fn search_world(
     goal: Option<usize>,
     random: &mut NativeRandom,
     calls: Option<&PortalCalls>,
+    traced: bool,
     run: impl FnOnce(&mut TsRouteSearch<'_, SavedSearchWorld<'_>>) -> Outcome,
 ) -> Attempt {
     let Some(package) = package else {
@@ -261,13 +272,14 @@ fn search_world(
             .adjustment
             .replace(reader.routes.goal_locations.borrow().get(&ordinal).cloned());
     }
-    world.plan_trace = reader.routes.trace.as_ref().map(|_| RefCell::default());
+    world.plan_trace = traced.then(RefCell::default);
     unreadable::clear();
     let outcome = run(&mut TsRouteSearch {
         world: &world,
         random,
     });
     let stage = world.last_stage();
+    let unreadable = outcome.err().and_then(|_| unreadable::owner());
     // Probes and interrupted callback passes only observe committed edits.
     if calls.is_some_and(PortalCalls::finished) {
         if let (Some(ordinal), Some(value)) = (goal, world.adjustment.into_inner()) {
@@ -289,6 +301,7 @@ fn search_world(
         outcome,
         stage,
         plan_trace,
+        unreadable,
     }
 }
 
@@ -326,20 +339,29 @@ fn run_plan(
         if reader.routes.trace.is_some() {
             let _ = writeln!(std::io::stderr(), "ROUTE_CALL entry={entry} handle={handle:08X} slot=unknown status=2 unsupported=true stage=handle");
         }
+        let kind = if slot.is_some() {
+            "no_route"
+        } else {
+            "unknown"
+        };
+        let details = format!(" handle={handle:08X} payload={kind}");
+        refusals::early(reader, entry, "handle", &details);
         return Err(Unsupported);
     };
-    let mut route = route.try_borrow_mut().map_err(|_| Unsupported)?;
+    let Ok(mut route) = route.try_borrow_mut() else {
+        refusals::early(
+            reader,
+            entry,
+            "route.busy",
+            &format!(" handle={handle:08X}"),
+        );
+        return Err(Unsupported);
+    };
     let follower = follower_pose(&reader.world, &reader.dynamic, route.follower());
     let previous = route.snapshot();
     let mut random = reader.routes.random.borrow().clone();
-    let mut attempt = search(
-        reader,
-        package,
-        route.filter_copy(),
-        route.goal_ordinal(),
-        &mut random,
-        Some(calls),
-        |search| match request {
+    let run = |route: &mut SavedRoute, search: &mut TsRouteSearch<'_, SavedSearchWorld<'_>>| {
+        match request {
             Request::Plan => route.plan(follower, search),
             Request::PlanFromPoint(point) => {
                 let start = search.world.plan_from_point_start(point)?;
@@ -349,8 +371,57 @@ fn run_plan(
             Request::ReplanFromPosition(start) => {
                 route.replan_from_position(start, follower, search)
             }
-        },
+        }
+    };
+    let mut attempt = search(
+        reader,
+        package,
+        route.filter_copy(),
+        route.goal_ordinal(),
+        &mut random,
+        Some(calls),
+        reader.routes.trace.is_some(),
+        |search| run(&mut route, search),
     );
+    let refused = attempt.outcome.is_err() && calls.pending().is_none();
+    let refused_stage = if calls.finished() {
+        attempt.stage
+    } else {
+        calls.refusal()
+    };
+    let due = refused.then(|| {
+        let mut refusals = reader.routes.refusals.borrow_mut();
+        refusals.count(entry, refused_stage, attempt.unreadable)
+    });
+    if let Some(count) = due.flatten() {
+        let mut line = refusals::line(reader, request, &route, refused_stage, count);
+        if reader.routes.trace.is_some() || !calls.finished() {
+            line += &attempt.plan_trace;
+        } else {
+            // The same search again, with the answers the scripts gave. What
+            // it writes to the route and its goal is dropped.
+            let after = route.snapshot();
+            let goals = reader.routes.goal_locations.borrow().clone();
+            route.restore(previous.clone());
+            let second = search(
+                reader,
+                package,
+                route.filter_copy(),
+                route.goal_ordinal(),
+                &mut reader.routes.random.borrow().clone(),
+                Some(&calls.again()),
+                true,
+                |search| run(&mut route, search),
+            );
+            route.restore(after);
+            reader.routes.goal_locations.replace(goals);
+            line += &refusals::repeated(&attempt, &second);
+        }
+        if let Some(owner) = attempt.unreadable {
+            line += &refusals::lost_shape(reader, owner);
+        }
+        refusals::write(line);
+    }
     if calls.finished() {
         *reader.routes.random.borrow_mut() = random;
     } else {
@@ -427,6 +498,8 @@ fn ask_portals<T>(
         let current = (reader.handle, stamp(reader));
         if owner.is_some_and(|id| id != current) {
             if owner.is_some_and(|(id, _)| id == reader.handle) {
+                // Scripts asked about a door planned another route meanwhile.
+                refusals::early(reader, entry, "plan.superseded", "");
                 super::record_unimplemented_in(reader, entry);
             }
             return None;
@@ -628,6 +701,7 @@ pub(super) fn summarize(reader: &Reader) {
             route.goal_ordinal(),
             &mut random,
             None,
+            true,
             |search| route.probe(follower, search),
         );
         let _ = writeln!(
@@ -723,6 +797,7 @@ pub(super) mod tests {
                 Some(17),
                 &mut NativeRandom::new(1),
                 calls,
+                false,
                 |search| {
                     assert_eq!(&search.world.goal_location(&goal, None)?, expected);
                     assert_eq!(search.world.goal_location(&goal, Some(target))?, moved);
@@ -959,6 +1034,7 @@ pub(super) mod tests {
                     outcome: Ok(replan_unavailable()),
                     stage: "start.level",
                     plan_trace: String::new(),
+                    unreadable: None,
                 },
             );
         }

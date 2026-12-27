@@ -12,7 +12,10 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use crate::resources::{task_string, PRODUCT_PACKS};
+use crate::{
+    download_content::packages::has_manifest,
+    resources::{task_string, PRODUCT_PACKS},
+};
 
 const WORLD_DIR: &str = "GameData/Shared/NonPackaged/Worlds";
 const ENTRY_LIMIT: usize = 0x10_0000;
@@ -108,7 +111,16 @@ fn scan(mode: u32, root: Option<&Path>, user: Option<&Path>) -> Result<Search> {
             append_names(&mut names, &root.join(pack).join(WORLD_DIR), "world", false)?;
         }
         if let Some(user) = user {
-            append_names(&mut names, &user.join("InstalledWorlds"), "world", false)?;
+            let folder = user.join("InstalledWorlds");
+            let installed = names.len();
+            append_names(&mut names, &folder, "world", false)?;
+            // The original knows a town of this folder by its manifest. One
+            // without it is the copy of a town that is listed already.
+            let mut index = 0;
+            names.retain(|name| {
+                index += 1;
+                index <= installed || has_manifest(&folder.join(name))
+            });
         }
     }
     Ok(Search {
@@ -194,7 +206,20 @@ mod tests {
         file(&root.join("EP10").join(WORLD_DIR), "Late.WORLD")?;
         file(&root.join("EP2").join(WORLD_DIR), "Base.world")?;
         file(&root.join("SP1").join(WORLD_DIR), "Pack.world")?;
-        file(&user.join("InstalledWorlds"), "Город 🌍.world")?;
+        let store = user.join("InstalledWorlds");
+        let town = |name: &str, type_id| -> Result<()> {
+            let mut package = oh_dbpf::PackageWriter::new();
+            let key = oh_dbpf::Tgi {
+                type_id,
+                group: 0,
+                instance: 0,
+            };
+            package.add(key, b"<manifest/>", false)?;
+            Ok(fs::write(store.join(name), package.finish()?)?)
+        };
+        file(&store, "Broken.world")?;
+        town("Base.world", 0x0333_406c)?;
+        town("Город 🌍.world", 0x73e9_3eeb)?;
         let worlds = scan(0, Some(root), Some(&user))?;
         assert_eq!(
             worlds.names,
