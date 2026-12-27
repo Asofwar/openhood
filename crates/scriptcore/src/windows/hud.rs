@@ -508,7 +508,12 @@ fn walk_windows(
             pointer.filter(|_| window.flags & 1 != 0 && parent.map_or(true, |p| p.pointer_children))
         {
             let inside = layer.contains(&ancestors, screen, p);
-            if inside && window.flags & 0x10 == 0 {
+            let passes = || {
+                registry
+                    .screen_to_window(handle, p)
+                    .is_some_and(|(_, local)| registry.passes_grid_margin(handle, local))
+            };
+            if inside && window.flags & 0x10 == 0 && !passes() {
                 hover = handle;
             }
             layer.pointer_children = window.flags & 0x1000 == 0 && (!clip || inside);

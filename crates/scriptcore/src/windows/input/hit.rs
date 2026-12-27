@@ -75,8 +75,32 @@ impl Router<'_> {
         let [l, t, right, bottom] = w.actual?;
         let inside = valid
             && (0.0..=right - l).contains(&local[0])
-            && (0.0..=bottom - t).contains(&local[1]);
+            && (0.0..=bottom - t).contains(&local[1])
+            && !r.passes_grid_margin(handle, local);
         Some((w.flags, local, inside))
+    }
+}
+
+impl WindowRegistry {
+    /// Drawing a grid narrows its clip to the client area, and a window below
+    /// a clipping ancestor takes the pointer only within its clip. So the
+    /// margins of such a grid leave the pointer to the windows behind it, as
+    /// the arrows of `ItemGrid`. Without a clipping ancestor a grid keeps its
+    /// whole area.
+    pub(in crate::windows) fn passes_grid_margin(&self, handle: u32, point: [f32; 2]) -> bool {
+        let Some(grid) = self.grid_window(handle) else {
+            return false;
+        };
+        let mut parent = grid.parent.and_then(|p| self.windows.get(&p));
+        while let Some(window) = parent {
+            if window.flags & CLIP != 0 {
+                return self.client_area(handle).is_some_and(|[l, t, r, b]| {
+                    !(l..=r).contains(&point[0]) || !(t..=b).contains(&point[1])
+                });
+            }
+            parent = window.parent.and_then(|p| self.windows.get(&p));
+        }
+        false
     }
 }
 

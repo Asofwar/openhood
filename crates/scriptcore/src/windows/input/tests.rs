@@ -865,6 +865,38 @@ fn hit_rejection_keeps_the_lower_window_eligible_and_honours_clipping() {
     assert_eq!(router.hit([40., 50.]), Some(b));
 }
 
+/// The down arrow of an `ItemGrid` lies in the lower margin of its grid and
+/// behind it.
+#[test]
+fn a_clipped_grid_leaves_the_pointer_in_its_margins_to_the_window_behind() {
+    let (windows, parent, arrow) = panel();
+    let grid = {
+        let mut r = lock(&windows);
+        let grid = child(&mut r, parent, GRID_CLASS, [0., 0., 100., 100.]);
+        r.windows.get_mut(&grid).unwrap().properties.insert(
+            GRID_GUTTERS_PROPERTY,
+            PropertyValue::Rect([0., 10., 0., 60.]),
+        );
+        grid
+    };
+    let callback = |_| 0;
+    let router = Router {
+        windows: &windows,
+        callback: &callback,
+    };
+    let hits = |point| {
+        let shown = hud::window_at(&lock(&windows), point);
+        (router.hit(point), shown)
+    };
+    // The arrow covers y 30 to 70, the cells end at 40.
+    let both = |handle| (Some(handle), Some(handle));
+    assert_eq!(hits([40., 50.]), both(grid));
+    lock(&windows).windows.get_mut(&parent).unwrap().flags |= 0x400;
+    assert_eq!(hits([40., 50.]), both(arrow));
+    assert_eq!(hits([40., 35.]), both(grid));
+    assert_eq!(hits([5., 5.]), both(parent));
+}
+
 #[test]
 fn button_only_capture_keeps_hover_free_and_notifies_the_previous_owner() {
     let (windows, parent, b) = panel();
