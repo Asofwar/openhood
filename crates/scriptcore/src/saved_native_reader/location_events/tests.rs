@@ -743,6 +743,47 @@ fn the_rooms_get_every_lamp_of_the_lot_as_it_is_now() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A room is lit again once its lamps rest, and a hand is never still.
+#[test]
+fn a_lamp_in_a_moving_hand_rests_as_long_as_its_holder_stands() -> anyhow::Result<()> {
+    use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut holder = object(2, None);
+    holder.spatial.slots = true;
+    let _mounted = mount([lamp(1), holder])?;
+    let hand = NativeParent {
+        guid: 2,
+        slot_hash: 1,
+        flags: [0, 1],
+    };
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(hand),
+    };
+    let lift = |up| [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., 0.]];
+    with(|reader| {
+        reader.lites = vec![(1, LITE)];
+        let looks = Appearance::from_catalog(true, true);
+        reader.world.restore_appearance(1, looks);
+        // The hand is shown one metre up and rests at two.
+        let attached = (reader.world).attach_with_record(1, local, lift(1.), lift(2.), false, true);
+        assert_eq!(attached, Some(SlotAttachment::Attached));
+    });
+    let place = || scene_entry::lights(LOT).unwrap()[0].world[3];
+    let rest = place();
+    let holder = |reader: &mut Reader| reader.world.world_pose(2).unwrap().position;
+    assert_eq!(rest[1], with(holder)[1] + 2.);
+    with(|reader| {
+        let moved = reader.world.update_slot_frame(1, hand, lift(3.));
+        assert_eq!(moved, Some(true));
+    });
+    assert_eq!(place(), rest);
+    with(|reader| reader.world.set_saved_position(2, [1.5, 0., 0.25]));
+    assert_eq!(place(), [1.5, 2., 0.25]);
+    Ok(())
+}
+
 /// A bought lamp is in no stream of the lot, and one in an inventory still is.
 #[test]
 fn a_bought_lamp_lights_its_lot_and_a_stowed_one_does_not() -> anyhow::Result<()> {

@@ -386,6 +386,9 @@ pub(crate) struct Reader {
     /// The saved objects with a light resource, in the order of the save.
     #[cfg(native_stubs)]
     lites: Vec<(u64, Tgi)>,
+    /// Those of `lites` on each lot asked for, at a revision of `locations`.
+    #[cfg(native_stubs)]
+    lot_lites: (u64, HashMap<u64, Vec<(u64, Tgi)>>),
     /// Native objects that remain alive after losing their script binding.
     #[cfg(native_stubs)]
     disabled_scripts: HashSet<u64>,
@@ -1026,6 +1029,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             lites: Vec::new(),
             #[cfg(native_stubs)]
+            lot_lites: Default::default(),
+            #[cfg(native_stubs)]
             disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]
             joined_managers: HashMap::new(),
@@ -1254,6 +1259,7 @@ impl SavedNativeReader {
         {
             let lites = objects.iter();
             reader.lites = lites.filter_map(|o| Some((o.guid, o.lite?))).collect();
+            reader.lot_lites = Default::default();
         }
         reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())

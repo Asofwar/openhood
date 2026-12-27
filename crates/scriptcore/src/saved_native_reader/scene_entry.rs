@@ -1,6 +1,9 @@
 //! Default-scene registration shared by explicit entry and manager addition.
 
+use std::collections::HashMap;
+
 use anyhow::{anyhow, ensure, Context, Result};
+use oh_dbpf::Tgi;
 
 use oh_world::native_objects::{appearance::TRANSPARENT, NativeTransform};
 
@@ -232,18 +235,28 @@ fn is_gone(reader: &Reader, guid: u64) -> bool {
 pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
     // The transform of an object in the hand is still the one it was taken from.
     let held = crate::user_tools::input::preview_target();
-    let readers = READERS.lock().ok()?;
-    let Some(reader) = &readers.active else {
+    let mut readers = READERS.lock().ok()?;
+    let Some(reader) = &mut readers.active else {
         return Some(Vec::new());
     };
+    keep_lot_lites(reader, lot);
+    let reader = &*reader;
     let mut created: Vec<_> = (reader.dynamic.iter())
         .filter_map(|(&guid, object)| {
-            Some((reader.world.handle_for_guid(guid)?, guid, object.lite?))
+            let lite = object.lite?;
+            Some((reader.world.handle_for_guid(guid)?, guid, lite))
         })
         .collect();
     created.sort_unstable();
     let created = created.into_iter().map(|(_, guid, lite)| (guid, lite));
-    let rows = (reader.lites.iter().copied()).chain(created);
+    let saved = reader.lot_lites.1.get(&lot).map_or(&[][..], Vec::as_slice);
+    // One in the hand may come from another lot.
+    let brought = held.and_then(|(_, held, _)| {
+        let is_held = |(guid, _): &&(u64, Tgi)| *guid == held;
+        let brought = reader.lites.iter().find(is_held)?;
+        (!saved.contains(brought)).then_some(*brought)
+    });
+    let rows = saved.iter().copied().chain(brought).chain(created);
     let rows = rows.filter_map(|(guid, lite)| {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         let dynamic = reader.dynamic.get(&guid);
@@ -271,7 +284,10 @@ pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
             if on != lot || !there {
                 return None;
             }
-            let pose = reader.world.world_pose(guid)?;
+            // The light hears of a new place from the Transform alone, never from
+            // a step of the animation. Otherwise the things a Sim holds would
+            // keep the room from its rest.
+            let pose = reader.world.transform_pose(guid)?;
             (
                 level,
                 [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
@@ -299,6 +315,32 @@ pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
         values.all(|value| value.is_finite())
     };
     Some(rows.filter(finite).collect())
+}
+
+/// The town has thousands of lights and this is asked in every frame, so the
+/// lot of each is looked up again only after an object changed its place.
+fn keep_lot_lites(reader: &mut Reader, lot: u64) {
+    let revision = reader.locations.revision();
+    if reader.lot_lites.0 != revision {
+        reader.lot_lites = (revision, HashMap::new());
+    }
+    if reader.lot_lites.1.contains_key(&lot) {
+        return;
+    }
+    let there = |&&(guid, _): &&(u64, Tgi)| {
+        let on = match reader.locations.get(&guid) {
+            Some(at) => Some(at.lot),
+            None => {
+                let object = reader.world.handle_for_guid(guid);
+                object
+                    .and_then(|handle| reader.world.get(handle))
+                    .map(|object| object.group)
+            }
+        };
+        on == Some(lot)
+    };
+    let lites = reader.lites.iter().filter(there).copied().collect();
+    reader.lot_lites.1.insert(lot, lites);
 }
 
 fn axes(pose: &NativeTransform) -> [[f32; 3]; 4] {
