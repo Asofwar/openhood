@@ -26,6 +26,8 @@ pub(super) struct ReflectionClock {
     begun: Option<SkyLight>,
     /// The hour of the last capture and that at which it was finished.
     last: Option<(f32, f32)>,
+    /// The scene has changed since: the next capture is for now.
+    stale: bool,
 }
 
 /// Hours from one hour of the day to the next `to`.
@@ -38,14 +40,17 @@ impl ReflectionClock {
         (self.now, self.next) = (now, next);
     }
 
-    /// Takes the reflection of the scene as it is now.
+    /// Takes the reflection of the scene as it is now. Until it is there the
+    /// last captures go on as they were.
     pub(super) fn restart(&mut self) {
-        self.last = None;
-        self.begun = None;
+        self.stale = true;
     }
 
     /// The sky the next capture is for, while none is needed nothing.
     fn due(&self) -> Option<SkyLight> {
+        if self.stale {
+            return Some(self.now);
+        }
         if self.begun.is_some() {
             return None;
         }
@@ -69,7 +74,8 @@ impl ReflectionClock {
 
     /// A capture starts, again if another one was running.
     pub(super) fn begin(&mut self) -> Option<SkyLight> {
-        self.begun = self.begun.take().or_else(|| self.due());
+        self.begun = self.due().or(self.begun);
+        self.stale = false;
         self.begun
     }
 
@@ -281,6 +287,38 @@ mod tests {
         clock.set([sky(12.), sky(14.)]);
         clock.restart();
         assert_eq!(clock.due().map(|sky| sky.hour), Some(12.));
+    }
+
+    #[test]
+    fn a_changed_scene_is_taken_for_now_without_a_jump_to_a_later_hour() {
+        let mut clock = ReflectionClock::default();
+        clock.set([sky(9.), sky(13.)]);
+        clock.begin();
+        clock.arrived();
+        clock.begin();
+        clock.arrived();
+        clock.set([sky(10.), sky(14.)]);
+        assert_eq!(clock.weight(), 0.25);
+        clock.restart();
+        assert!(clock.until_due().is_zero());
+        assert_eq!(clock.weight(), 0.25);
+        // It may wait for its models meanwhile.
+        for _ in 0..2 {
+            assert_eq!(clock.begin().map(|sky| sky.hour), Some(10.));
+            assert_eq!(clock.weight(), 0.25);
+        }
+        clock.arrived();
+        assert_eq!(clock.weight(), 1.);
+        assert_eq!(clock.begin().map(|sky| sky.hour), Some(14.));
+
+        // The capture for later is on its way from the GPU when the scene
+        // changes again. It comes in at its own hour, and the new one follows.
+        clock.restart();
+        clock.arrived();
+        assert_eq!(clock.weight(), 0.);
+        assert_eq!(clock.begin().map(|sky| sky.hour), Some(10.));
+        clock.arrived();
+        assert_eq!(clock.weight(), 1.);
     }
 
     #[test]

@@ -370,10 +370,14 @@ impl SceneProbe {
     }
 
     /// Checks readback without waiting and publishes a new cube only after filtering succeeds.
+    ///
+    /// `arrived` is asked when a capture is finished: how much it shows at
+    /// first against the one before it, as in [`Self::set_capture_blend`].
     pub fn poll(
         &mut self,
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
+        arrived: impl FnOnce() -> f32,
     ) -> Result<bool> {
         if self.refilter.take_due(Instant::now()) {
             let filter = self.diffuse_filter;
@@ -419,7 +423,7 @@ impl SceneProbe {
         };
         self.captures.rotate_left(1);
         self.captures[1] = Some(capture);
-        self.blend = u8::MAX;
+        self.set_capture_blend(arrived());
         self.shown = None;
         self.refilter = Refilter::default();
         self.show((device, queue), preview)?;
@@ -488,14 +492,15 @@ impl Capture {
     }
 }
 
-/// Two cubes of one size, `weight` of 255 of the second one.
+/// Two cubes of one size, `weight` of 255 of the second one. The original
+/// divides by 256, which makes a blended cube up to one level darker.
 fn blend(before: &PreparedCube, last: &PreparedCube, weight: u8) -> PreparedCube {
     let mut cube = last.clone();
     let [old, new] = [u8::MAX - weight, weight].map(u16::from);
     let mips = (cube.faces.iter_mut().flatten()).zip(before.faces.iter().flatten());
     for (mip, before) in mips {
         for (byte, &before) in mip.data.iter_mut().zip(&before.data) {
-            *byte = ((u16::from(before) * old + u16::from(*byte) * new) / 255) as u8;
+            *byte = ((u16::from(before) * old + u16::from(*byte) * new) >> 8) as u8;
         }
     }
     cube
@@ -739,14 +744,14 @@ mod tests {
         let light = SceneLight::default();
         // Without a capture there is nothing to filter yet.
         probe.set_diffuse_filter([0.1, 0.5]);
-        assert!(!probe.poll(gpu, &preview)?);
+        assert!(!probe.poll(gpu, &preview, || 1.)?);
         assert!(!probe.has_captured_exterior_diffuse());
         renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
         // A change during the capture is part of its result.
         probe.set_diffuse_filter([0.2, 0.5]);
         assert!(probe.is_pending());
         device.poll(PollType::wait_indefinitely())?;
-        assert!(probe.poll(gpu, &preview)?);
+        assert!(probe.poll(gpu, &preview, || 1.)?);
         let first = probe.diffuse_cube().cloned();
         // A fade filters now and then, and its last value counts.
         let mut cubes = vec![first];
@@ -754,7 +759,7 @@ mod tests {
             let faded = f32::from(frame.min(30)) / 30.;
             probe.set_diffuse_filter([0.2 + 0.6 * faded, 0.5]);
             std::thread::sleep(Duration::from_millis(10));
-            assert!(!probe.poll(gpu, &preview)?);
+            assert!(!probe.poll(gpu, &preview, || 1.)?);
             assert!(!probe.is_pending());
             let cube = probe.diffuse_cube().cloned();
             if cubes.last() != Some(&cube) {
@@ -812,7 +817,7 @@ mod tests {
             });
             renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
             device.poll(PollType::wait_indefinitely())?;
-            assert!(probe.poll(gpu, &preview)?);
+            assert!(probe.poll(gpu, &preview, || 1.)?);
             let last = probe.captures[1].as_ref().context("no capture")?;
             let brightest = last.pixels[4].iter().map(|pixel| pixel[0]).max();
             anyhow::Ok((brightest, probe.diffuse_cube().cloned()))
@@ -828,13 +833,22 @@ mod tests {
         let mut shown = Vec::new();
         for step in 0..100_u8 {
             probe.set_capture_blend(f32::from(step) / 1000.);
-            assert!(!probe.poll(gpu, &preview)?);
+            assert!(!probe.poll(gpu, &preview, || 1.)?);
             let cube = probe.diffuse_cube().cloned();
             if shown.last() != Some(&cube) {
                 shown.push(cube);
             }
         }
         assert_eq!(shown.len(), 7);
+        // One for a later hour does not show in any frame before its weight.
+        renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
+        device.poll(PollType::wait_indefinitely())?;
+        assert!(probe.poll(gpu, &preview, || 0.)?);
+        assert_eq!(probe.shown, Some(0));
+        let cube = probe.diffuse_cube().cloned();
+        probe.set_capture_blend(0.);
+        assert!(!probe.poll(gpu, &preview, || 1.)?);
+        assert_eq!(probe.diffuse_cube().cloned(), cube, "uploaded twice");
         Ok(())
     }
 
@@ -851,10 +865,10 @@ mod tests {
             }),
         };
         let mixed = |weight| blend(&cube(200), &cube(100), weight).faces[3][0].data[0];
-        assert_eq!([0, 51, 255].map(mixed), [200, 180, 100]);
+        assert_eq!([0, 52, 128, 252].map(mixed), [199, 178, 149, 100]);
         assert_eq!(
             blend(&cube(1), &cube(2), 8).faces[0][0].data[1..],
-            [0, 255, 255]
+            [0, 254, 254]
         );
     }
 
@@ -883,7 +897,7 @@ mod tests {
         let pixels = |probe: &mut SceneProbe| {
             device.poll(PollType::wait_indefinitely())?;
             let pixels = probe.read_faces()?;
-            assert!(probe.poll((&device, &queue), &preview)?);
+            assert!(probe.poll((&device, &queue), &preview, || 1.)?);
             anyhow::Ok(pixels)
         };
         let [mut once, mut spread] = [(); 2].map(|()| SceneProbe::new(&device, &preview, 16));

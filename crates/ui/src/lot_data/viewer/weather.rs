@@ -150,10 +150,7 @@ impl OpenLot {
                 .target
                 .set_diffuse_filter([env.lighting.probe_saturation, env.lighting.probe_intensity]);
             if shows_other_parts(&old, &env) {
-                probe.requested_at = None;
-                if let Some(clock) = &mut probe.clock {
-                    clock.restart();
-                }
+                probe.scene_changed();
             }
         }
         self.weather.glow.follow(&env.sky[0], Instant::now());

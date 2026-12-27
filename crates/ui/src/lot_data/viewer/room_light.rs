@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use oh_world::lot_lighting_job::LotLightingJob;
+use oh_world::lot_lighting_lights::{LightingSun, WindowSteps};
 
 /// The pause after a thread that did not start: every attempt copies the light.
 const RETRY: Duration = Duration::from_secs(1);
@@ -19,6 +20,9 @@ type Solve = Box<dyn FnOnce() + Send>;
 pub(super) struct RoomLight {
     /// The light on screen, with the changes that are still to be solved.
     shown: LotLightingJob,
+    /// The daylight that `shown` has. It goes with the job, so that a new one
+    /// takes the light of the hour in its first frame.
+    windows: WindowSteps,
     solving: Option<(Receiver<LotLightingJob>, JoinHandle<()>)>,
     /// When the last thread did not start, which is told once.
     refused: Option<Instant>,
@@ -41,9 +45,24 @@ impl RoomLight {
     pub(super) fn new(shown: LotLightingJob) -> Self {
         Self {
             shown,
+            windows: WindowSteps::default(),
             solving: None,
             refused: None,
         }
+    }
+
+    /// Gives the windows the light of the hour once it has visibly changed.
+    /// Runs once in a frame.
+    pub(super) fn follow_sun(&mut self, sun: &LightingSun) {
+        if self.windows.take(sun) {
+            self.shown
+                .set_window_daylight(sun.direction, sun.color, sun.sky);
+        }
+    }
+
+    /// Whether the windows ever took the light of an hour.
+    pub(super) fn follows_sun(&self) -> bool {
+        self.windows.started()
     }
 
     /// Takes a finished light and starts on the changes since. Runs once in a

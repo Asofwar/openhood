@@ -115,7 +115,7 @@ fn exterior_probe_captures_offscreen_geometry_above_the_camera() -> anyhow::Resu
         light,
     )?);
     device.poll(wgpu::PollType::wait_indefinitely())?;
-    assert!(probe.poll((&device, &queue), &preview)?);
+    assert!(probe.poll((&device, &queue), &preview, || 1.)?);
     assert!(!probe.is_pending());
     assert!(probe.is_ready());
     renderer.draw_with_probe(
@@ -149,7 +149,7 @@ fn exterior_probe_captures_offscreen_geometry_above_the_camera() -> anyhow::Resu
         "the prior filtered probe remains ready during a refresh"
     );
     device.poll(wgpu::PollType::wait_indefinitely())?;
-    assert!(probe.poll((&device, &queue), &preview)?);
+    assert!(probe.poll((&device, &queue), &preview, || 1.)?);
     if let Some(error) = pollster::block_on(validation.pop()) {
         return Err(error.into());
     }
@@ -240,7 +240,7 @@ fn exterior_probe_keeps_raw_midtone_rgb_separate_from_camera_gamma() -> anyhow::
             light
         )?);
         device.poll(wgpu::PollType::wait_indefinitely())?;
-        assert!(probe.poll(gpu, &preview)?);
+        assert!(probe.poll(gpu, &preview, || 1.)?);
         renderer.draw_with_probe(
             gpu,
             &preview,
@@ -331,7 +331,7 @@ fn exterior_probe_reflects_the_configured_sky_by_cube_face() -> anyhow::Result<(
             light,
         )?);
         device.poll(wgpu::PollType::wait_indefinitely())?;
-        assert!(probe.poll(gpu, &preview)?);
+        assert!(probe.poll(gpu, &preview, || 1.)?);
         Ok(())
     };
     let reflect = |probe: &SceneProbe, mesh| -> anyhow::Result<[u8; 4]> {

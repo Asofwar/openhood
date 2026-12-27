@@ -30,7 +30,6 @@ use oh_render::{
 use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 use oh_world::lot_detail::Status as LotDetailStatus;
-use oh_world::lot_lighting_lights::WindowSteps;
 
 use super::{
     demo, installed,
@@ -183,6 +182,14 @@ impl WorldTerrainSelection {
 }
 
 impl ExteriorProbe {
+    /// The reflection no longer shows the scene: it is taken again at once.
+    fn scene_changed(&mut self) {
+        self.requested_at = None;
+        if let Some(clock) = &mut self.clock {
+            clock.restart();
+        }
+    }
+
     fn until_capture(&self) -> Duration {
         if self.capture.is_some() {
             return Duration::ZERO;
@@ -485,7 +492,6 @@ pub struct OpenLot {
     /// The lot is on screen, not one beside it.
     watched: bool,
     profile_bloom: Option<bool>,
-    window_steps: WindowSteps,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
@@ -1494,7 +1500,6 @@ fn prepare_open_lot(
         minspec_shaders,
         watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
-        window_steps: WindowSteps::default(),
         neighborhood_lods,
         saved_exterior,
         world_terrain_selection,
@@ -2315,10 +2320,8 @@ impl OpenLot {
                 .unwrap_or(self.lot_lighting_display_level);
             job.set_shown_level(shown);
             if let Some(sun) = self.weather.window_sun(self.probe_yaw) {
-                if self.window_steps.take(&sun) {
-                    job.set_window_daylight(sun.direction, sun.color, sun.sky);
-                }
-            } else if !self.window_steps.started() {
+                job.follow_sun(&sun);
+            } else if !job.follows_sun() {
                 let direction = Vec3::from_array(options.light.toward_light)
                     .try_normalize()
                     .context("invalid room sunlight direction")?;
@@ -3072,13 +3075,14 @@ impl OpenLot {
             if let Some(clock) = &probe.clock {
                 probe.target.set_capture_blend(clock.weight());
             }
-            match probe.target.poll(gpu, preview) {
-                Ok(done) => {
-                    if let Some(clock) = probe.clock.as_mut().filter(|_| done) {
-                        clock.arrived();
-                        probe.target.set_capture_blend(clock.weight());
-                    }
-                }
+            let polled = probe.target.poll(gpu, preview, || {
+                probe.clock.as_mut().map_or(1., |clock| {
+                    clock.arrived();
+                    clock.weight()
+                })
+            });
+            match polled {
+                Ok(_) => {}
                 Err(error) => {
                     if let Some(clock) = &mut probe.clock {
                         clock.failed();

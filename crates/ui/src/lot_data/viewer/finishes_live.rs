@@ -252,7 +252,7 @@ impl OpenLot {
         *stairs = building.stairs(&rows);
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.design_stairs().clone_from(stairs);
-            probe.requested_at = None;
+            probe.scene_changed();
         }
         keep_surfaces(&mut rows);
         if building.active == rows && (!rebuilt || rows.is_empty()) {
