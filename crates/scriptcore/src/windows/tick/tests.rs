@@ -12,9 +12,14 @@ fn subscribe(windows: &Mutex<WindowRegistry>, handle: u32, enabled: bool) {
     lock(windows).set_registration(handle, TICK, enabled);
 }
 
+/// One pass with a script behind the sender of events.
+fn listen(windows: &Mutex<WindowRegistry>, script: impl Fn(UiEvent)) {
+    dispatch(windows, &|event| post(windows, event, &script));
+}
+
 fn delivered(windows: &Mutex<WindowRegistry>) -> Vec<u32> {
     let handles = RefCell::new(Vec::new());
-    dispatch(windows, &|event| {
+    listen(windows, |event| {
         let mut registry = windows.try_lock().expect("callbacks are reentrant");
         handles.borrow_mut().push(event.window);
         registry.release_result(event.destination);
@@ -35,7 +40,7 @@ fn a_tick_owns_the_handler_and_destination_until_the_script_releases_them() {
     subscribe(&windows, handle, true);
     subscribe(&windows, handle, true);
     let calls = Cell::new(0);
-    dispatch(&windows, &|event| {
+    listen(&windows, |event| {
         calls.set(calls.get() + 1);
         assert_eq!(
             event,
@@ -173,7 +178,7 @@ fn a_callback_can_remove_a_later_listener_and_add_a_new_one_in_the_same_pass() {
     subscribe(&windows, first, true);
     subscribe(&windows, second, true);
     let calls = RefCell::new(Vec::new());
-    dispatch(&windows, &|event| {
+    listen(&windows, |event| {
         calls.borrow_mut().push(event.window);
         if event.window == first {
             subscribe(&windows, second, false);
@@ -202,7 +207,7 @@ fn five_frames_can_retire_a_layout_without_advancing_simulation_time() {
     subscribe(&windows, handle, true);
     let remaining = Cell::new(5);
     for _ in 0..7 {
-        dispatch(&windows, &|event| {
+        listen(&windows, |event| {
             lock(&windows).release_result(event.destination);
             remaining.set(remaining.get() - 1);
             if remaining.get() == 0 {

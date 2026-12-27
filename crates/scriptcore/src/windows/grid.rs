@@ -1342,6 +1342,31 @@ fn refresh_inner(
     placed.map(|()| true)
 }
 
+/// Lay out every grid that a scroll, a new cell or a new size left stale. The
+/// tick of a TS3W grid does the same for a set stale byte, whatever the cells
+/// hold, so a script that only scrolls needs no `Refresh`.
+pub(super) fn refresh_stale(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) {
+    let stale: Vec<_> = lock(windows)
+        .windows
+        .iter()
+        .filter(|(_, w)| w.class == GRID_CLASS && !w.factory && w.attached && w.loaded_state)
+        .map(|(&grid, _)| grid)
+        .collect();
+    for grid in stale {
+        if refresh(windows, events, grid).is_some() {
+            continue;
+        }
+        // The same input would fail again in every frame. The next change
+        // marks the grid once more.
+        if let Some(window) = lock(windows).windows.get_mut(&grid) {
+            window.loaded_state = false;
+        }
+        if crate::saved_native_reader::sacs::query_trace() {
+            eprintln!("GRID_LAYOUT handle={grid:#x} skipped");
+        }
+    }
+}
+
 /// Slot `0xE4` matches a selected column (rule 0), row (1) or exact cell (2).
 /// Other rules select nothing.
 pub(super) fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
@@ -1833,12 +1858,13 @@ pub(super) fn grid_generic_with(
             registry.layout_text_cells(handle);
             Some(true)
         }
-        // A kind 1 cell returns its window.
+        // A kind 1 cell returns its window with a reference for the script.
         GRID_GET_CELL_WINDOW => match window.grid.cells.get(&(*first, *second)) {
             Some(Cell {
                 window: Some(cell), ..
             }) => {
                 *third = *cell;
+                registry.retain_result(Some(*third));
                 Some(true)
             }
             _ => Some(false),
@@ -2982,5 +3008,104 @@ mod tests {
         );
         assert_eq!(run(GRID_SCROLL_UNITS_V, 3), Some(true));
         assert_eq!(first_visible(&fixture), [0, 3]);
+    }
+
+    /// `ItemGrid` answers its bar with `ScrollUnits` alone. The frame that
+    /// follows moves the cells.
+    #[test]
+    fn the_next_frame_moves_the_cell_windows_of_a_scrolled_grid() {
+        let fixture = fixture([0.0, 0.0, 300.0, 200.0]);
+        for (property, value) in [
+            (GRID_COLUMN_COUNT_PROPERTY, PropertyValue::Signed(1)),
+            (GRID_ROW_COUNT_PROPERTY, PropertyValue::Signed(8)),
+            (
+                GRID_FLAGS_PROPERTY,
+                PropertyValue::Unsigned(0x0200_0000 | GRID_SMOOTH_SCROLLING),
+            ),
+        ] {
+            set_field(&fixture, property, value);
+        }
+        let events = |_: UiEvent| {};
+        let cells: Vec<_> = (0..8)
+            .map(|row| {
+                let cell = cell_window(&fixture.windows, [40.0, 90.0]);
+                call(&fixture, &events, GRID_SET_CELL_WINDOW, 0, row, cell, 1.0);
+                cell
+            })
+            .collect();
+        refresh_stale(&fixture.windows, &events);
+        let shown = || {
+            let r = lock(&fixture.windows);
+            let shown = |(row, cell)| {
+                let window = &r.windows[cell];
+                (window.flags & 1 != 0).then(|| (row, window.actual.unwrap()[1]))
+            };
+            cells
+                .iter()
+                .enumerate()
+                .filter_map(shown)
+                .collect::<Vec<_>>()
+        };
+        let before = shown();
+        // Rows are as high as their cells with the gutters.
+        assert_eq!(before.len(), 3, "{before:?}");
+        assert_eq!(before[1].1 - before[0].1, 92.0);
+        let top = before[0].1;
+        for (units, rows) in [(30, 0), (246, 3), (-276, 0)] {
+            call(&fixture, &events, GRID_SCROLL_UNITS_V, units, 0, 0, 0.0);
+            refresh_stale(&fixture.windows, &events);
+            let offset = lock(&fixture.windows).windows[&fixture.grid].grid.offset[1];
+            assert_eq!(shown()[0], (rows, top + offset), "after {units}");
+        }
+        assert_eq!(shown(), before);
+        // A grid that is laid out sends nothing in the next frame.
+        let sent = RefCell::new(0);
+        refresh_stale(&fixture.windows, &|_| *sent.borrow_mut() += 1);
+        assert_eq!(sent.into_inner(), 0);
+    }
+
+    /// Rows of no size never fill the grid, so counting them stops at the
+    /// limit. The frames that follow leave the grid alone until it changes.
+    #[test]
+    fn a_grid_that_cannot_be_measured_is_tried_once_for_every_change() {
+        let fixture = fixture([0.0, 0.0, 300.0, 200.0]);
+        set_field(
+            &fixture,
+            GRID_FLAGS_PROPERTY,
+            PropertyValue::Unsigned(GRID_DEFAULT_FLAGS | GRID_DRAW_PAST_LAST_ROW),
+        );
+        let row_height = |height| {
+            set_field(
+                &fixture,
+                GRID_DEFAULT_ROW_HEIGHT_PROPERTY,
+                PropertyValue::Float(height),
+            );
+        };
+        row_height(0.0);
+        let events = |_: UiEvent| {};
+        // Whether the next frame counts the rows again.
+        let measured = || {
+            lock(&fixture.windows)
+                .grid_mut(fixture.grid)
+                .unwrap()
+                .visible[1] = -1.0;
+            refresh_stale(&fixture.windows, &events);
+            lock(&fixture.windows).windows[&fixture.grid].grid.visible[1] != -1.0
+        };
+        assert!(measured());
+        assert!(!measured());
+
+        mark_dirty(&fixture.windows, &events, fixture.grid);
+        assert!(measured());
+        assert!(!measured());
+
+        row_height(20.0);
+        mark_dirty(&fixture.windows, &events, fixture.grid);
+        assert!(measured());
+        // The gutters leave 190 of the 200 units to rows of 20.
+        assert_eq!(
+            lock(&fixture.windows).windows[&fixture.grid].grid.visible[1],
+            9.5
+        );
     }
 }
