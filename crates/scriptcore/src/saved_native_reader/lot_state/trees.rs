@@ -6,7 +6,7 @@ use super::super::{
     location_events::{finish_removed, pending_destruction, restore_survivors},
     lot_roster, manager_of_object, object_clone, plant_bounds,
     route_candidates::Tree,
-    transform_rows, Reader, SavedPlacedLocation, READERS,
+    scene_entry, transform_rows, Reader, SavedPlacedLocation, READERS,
 };
 use crate::save_handles::LotRooms;
 use oh_dbpf::Tgi;
@@ -384,7 +384,14 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
         for single in &created {
             place(reader, lot, single, rooms)?
         }
+        let draw = reader.world.model_draw_state(owner.guid);
+        let shown = draw.is_some_and(|draw| draw.in_default_scene);
         let proxy = retire(reader, owner.guid)?;
+        // A clone is in no scene until its maker adds it. A tree has no sound
+        // that would have to go on.
+        for single in created.iter().filter(|_| shown) {
+            let _ = scene_entry::enter(reader, single.guid, ENTRY);
+        }
         super::worth::invalidate(reader, lot);
         Some(proxy)
     };

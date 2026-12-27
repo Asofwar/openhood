@@ -158,8 +158,9 @@ pub(crate) fn buy_and_draw(lot: u64) -> [i64; 2] {
 
 /// Entering build mode splits the groups of trees on the lot and leaving it
 /// joins them again. Returns the trees before, in between and after, each
-/// with the number of objects that the radius query cannot decide.
-pub(crate) fn trees_through_build_mode(lot: u64) -> [(usize, usize); 3] {
+/// with the number of objects that the radius query cannot decide and of the
+/// plants that the files of the lot do not have and the scene draws.
+pub(crate) fn trees_through_build_mode(lot: u64) -> [(usize, usize, usize); 3] {
     use crate::saved_native_reader::{lot_state::trees, range_query_candidates, QueryKind};
     let count = || {
         let readers = READERS.lock().unwrap();
@@ -178,7 +179,12 @@ pub(crate) fn trees_through_build_mode(lot: u64) -> [(usize, usize); 3] {
             let found = range_query_candidates(place, 10., QueryKind::Collect).unwrap();
             open.extend(found.uncertain);
         }
-        (places.len(), open.len())
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        world.advance_material_blends(0.);
+        drop(readers);
+        let nodes = crate::saved_native_reader::scene_entry::frame(lot).unwrap();
+        (places.len(), open.len(), nodes.len())
     };
     READERS
         .lock()
