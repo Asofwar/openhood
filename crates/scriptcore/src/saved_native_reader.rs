@@ -383,6 +383,12 @@ pub(crate) struct Reader {
     rugs: footsteps::Rugs,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
+    /// The saved objects with a light resource, in the order of the save.
+    #[cfg(native_stubs)]
+    lites: Vec<(u64, Tgi)>,
+    /// Those of `lites` on each lot asked for, at a revision of `locations`.
+    #[cfg(native_stubs)]
+    lot_lites: (u64, HashMap<u64, Vec<(u64, Tgi)>>),
     /// Native objects that remain alive after losing their script binding.
     #[cfg(native_stubs)]
     disabled_scripts: HashSet<u64>,
@@ -409,7 +415,7 @@ pub(crate) struct Reader {
     /// When an object last entered the tile lists of its lot, for those that
     /// did after the save was read.
     #[cfg(native_stubs)]
-    listed: HashMap<u64, u64>,
+    pub(crate) listed: HashMap<u64, u64>,
     /// How often [`Self::list_again`] ran.
     #[cfg(native_stubs)]
     listings: u64,
@@ -472,6 +478,9 @@ pub(crate) struct Reader {
     /// Owners moved without carrying their shapes, for the trace only.
     #[cfg(native_stubs)]
     footprint_lag: HashMap<u64, motion::FootprintLag>,
+    /// The Locations of objects that stand beside the lot of their root.
+    #[cfg(native_stubs)]
+    beside: HashMap<u64, slot_links::beside::Beside>,
     #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
     // Only the initial segment has native save ordinals. Later slots belong to scripts.
@@ -1021,6 +1030,10 @@ impl SavedNativeReader {
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
+            lites: Vec::new(),
+            #[cfg(native_stubs)]
+            lot_lites: Default::default(),
+            #[cfg(native_stubs)]
             disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]
             joined_managers: HashMap::new(),
@@ -1078,6 +1091,8 @@ impl SavedNativeReader {
             lanes: HashMap::new(),
             #[cfg(native_stubs)]
             footprint_lag: HashMap::new(),
+            #[cfg(native_stubs)]
+            beside: HashMap::new(),
             #[cfg(native_stubs)]
             spatial_guids,
             #[cfg(any(native_stubs, test))]
@@ -1245,6 +1260,12 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.components = components;
         reader.tree_bounds = tree_bounds;
+        #[cfg(native_stubs)]
+        {
+            let lites = objects.iter();
+            reader.lites = lites.filter_map(|o| Some((o.guid, o.lite?))).collect();
+            reader.lot_lites = Default::default();
+        }
         reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())
     }
@@ -2633,6 +2654,8 @@ struct DynamicObject {
     /// The creation path established whether the object has Lighting.
     lighting_known: bool,
     #[cfg(native_stubs)]
+    lite: Option<Tgi>,
+    #[cfg(native_stubs)]
     script: Option<CreatedScript>,
     #[cfg(native_stubs)]
     manager: Option<u64>,
@@ -2970,6 +2993,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 #[cfg(native_stubs)]
                 reader.footprint_lag.remove(&object.guid);
                 #[cfg(native_stubs)]
+                reader.beside.remove(&object.guid);
+                #[cfg(native_stubs)]
                 created_sim::remove(reader, object.guid);
                 #[cfg(native_stubs)]
                 scene_entry::forget(reader, object.guid);
@@ -3063,6 +3088,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader.look_bindings.get_mut().remove(&guid);
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
+    reader.beside.remove(&guid);
     reader.tree_bounds.remove(&guid);
     reader.joined_managers.remove(&guid);
     reader.visual_bindings.remove(&guid);
@@ -3211,6 +3237,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
+    reader.beside.remove(&guid);
     reader.shape_poses.remove(&guid);
     reader.lanes.remove(&guid);
     reader.components.remove(&guid);
@@ -6114,6 +6141,12 @@ impl Reader {
             return self.own_location_fields(object, location);
         };
         let mut fields = self.own_location_fields(root, root_location)?;
+        #[cfg(native_stubs)]
+        if slot_links::beside::entry(self, object.guid, fields.lot)
+            == Some(slot_links::beside::Beside::NoLot)
+        {
+            return Some(SavedPlacedLocation::outside(i32::MAX));
+        }
         if fields.lot == 0 {
             // Leaving a lot resets the child's level. When both lot IDs
             // are already zero the child keeps its own level.

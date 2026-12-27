@@ -46,8 +46,8 @@ impl RoomLight {
         }
     }
 
-    /// Takes a finished light and starts on the changes since. The light of
-    /// the lot on screen keeps the normal priority.
+    /// Takes a finished light and starts on the changes since. Runs once in a
+    /// frame. The light of the lot on screen keeps the normal priority.
     pub(super) fn advance(&mut self, watched: bool) -> Result<()> {
         self.advance_with(watched, |solve| {
             std::thread::Builder::new()
@@ -61,6 +61,7 @@ impl RoomLight {
         watched: bool,
         start: impl FnOnce(Solve) -> std::io::Result<JoinHandle<()>>,
     ) -> Result<()> {
+        self.shown.rest();
         if let Some((solving, thread)) = &self.solving {
             match solving.try_recv() {
                 Ok(solved) => self.shown.adopt(solved),
@@ -76,13 +77,12 @@ impl RoomLight {
             }
             self.solving = None;
         }
-        if self.shown.settled() {
-            return Ok(());
-        }
         if self.refused.is_some_and(|at| at.elapsed() < RETRY) {
             return Ok(());
         }
-        let mut job = self.shown.clone();
+        let Some(mut job) = self.shown.work() else {
+            return Ok(());
+        };
         let (sender, solving) = mpsc::channel();
         let started = start(Box::new(move || {
             if watched {

@@ -4,7 +4,7 @@ use thiserror::Error;
 
 mod geometry;
 mod levels;
-pub use geometry::{Geometry, GeometryData, GeometryRecord, ObjectShape, ShapeGroup};
+pub use geometry::{Geometry, GeometryData, GeometryRecord, ObjectShape, Reference, ShapeGroup};
 pub use levels::{LevelGeometryRef, LevelMaskLeaf, LevelMaskNode, LevelMaskRef, RoutingLevel};
 
 const HEADER_SIZE: usize = 16;

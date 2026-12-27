@@ -41,6 +41,7 @@ pub struct LotRebuild {
     paint: Option<TerrainPaintGpu>,
     placed: Placed,
     lighting: Option<LotLightingJob>,
+    lamps: Option<installed::room_lights::LiveLights>,
     pond: Option<pond::Pond>,
     pools: pools::Shown,
 }
@@ -82,6 +83,7 @@ pub struct RebuiltBuilding {
     structures: Option<(Structures, GpuMesh)>,
     wall_geometry: LotDetailStatus,
     lighting: Option<LotLightingJob>,
+    lamps: Option<installed::room_lights::LiveLights>,
     lowest_level: i32,
     display_level: i32,
     interior_lightmaps: interior_lightmaps::UploadedLightmaps,
@@ -213,7 +215,13 @@ impl LotRebuild {
         let interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&furnished.room_surfaces),
         );
+        let mut lamps = furnished.lamps.take();
         let lighting = furnished.lighting.take().map(|mut job| {
+            if let (Some(new), Some(old)) = (&mut lamps, self.lamps) {
+                new.follow(old, &mut job, |key| {
+                    installed::room_lights::installed_lights(vfs, key)
+                });
+            }
             if let Some(old) = self.lighting {
                 job.follow(old);
             }
@@ -303,6 +311,7 @@ impl LotRebuild {
             structures,
             wall_geometry,
             lighting,
+            lamps,
             lowest_level,
             display_level,
             interior_lightmaps,
@@ -344,6 +353,7 @@ impl OpenLot {
                 .lot_lighting
                 .as_ref()
                 .map(|job| LotLightingJob::clone(job)),
+            lamps: self.lamps.clone(),
             pond: self.pond.clone(),
             pools: self.pools.shown.clone(),
         })
@@ -378,6 +388,7 @@ impl OpenLot {
         self.structures = new.structures;
         self.wall_geometry = new.wall_geometry;
         self.lot_lighting = new.lighting.map(room_light::RoomLight::new);
+        self.lamps = new.lamps;
         self.lot_lighting_lowest_level = new.lowest_level;
         self.lot_lighting_display_level = new.display_level;
         self.interior_lightmaps = new.interior_lightmaps;

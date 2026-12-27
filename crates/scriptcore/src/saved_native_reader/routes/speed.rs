@@ -296,7 +296,7 @@ pub(crate) fn time_sim_stops(others: u64) -> [(f64, f64); 4] {
             .to_vec()
     };
     let stop = |routing: &mut crate::saved_world_routing::SavedWorldRouting, guid| {
-        let placed = routing.register_sim_contour(guid, (lot, 0), 0, around(guid), true);
+        let placed = routing.register_sim_contour(guid, (lot, 0), 0, around(guid), true, None);
         placed.expect("a contour");
     };
     for guid in FIRST..FIRST + others + 1 {

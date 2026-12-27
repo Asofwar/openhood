@@ -262,6 +262,10 @@ impl WindowRegistry {
         for msg in messages {
             for id in window.effect_ids() {
                 let effect = &self.effects.objects[&id];
+                // StaticRotate only answers the matrix message.
+                if effect.fields.class == STATIC_ROTATE {
+                    continue;
+                }
                 let trigger = effect.fields.trigger;
                 let end = match (msg.kind, trigger) {
                     (ATTACHED_FOLLOW_UP_MESSAGE, 0..=3) | (STATE_MESSAGE, 10 | 11) => {

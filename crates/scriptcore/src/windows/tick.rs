@@ -81,7 +81,7 @@ fn dispatch(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) {
     let mut cursor = 0;
     let mut sent = BTreeSet::new();
     loop {
-        let mut registry = lock(windows);
+        let registry = lock(windows);
         let Some((&slot, &handle)) = registry.ticks.listeners.range((cursor + 1)..).next() else {
             break;
         };
@@ -89,16 +89,12 @@ fn dispatch(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) {
         if !sent.insert(handle) {
             continue;
         }
-        // ProcessEventCallback releases the recipient in its finally block.
-        // The destination wrapper owns a second, independent reference.
-        let window = registry.retain_result(Some(handle));
-        let destination = registry.retain_result(Some(handle));
         drop(registry);
         events(UiEvent {
-            window,
+            window: handle,
             kind: TICK,
             source: 0,
-            destination,
+            destination: handle,
             argument: 0,
             second: 0,
             third: 0,

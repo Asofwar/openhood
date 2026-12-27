@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ObjectShape, ShapeGroup};
+use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ObjectShape, Reference, ShapeGroup};
 
 use super::{world_blockers::OwnerShapes, LotShapeSpaces, Outline, SavedWorldRouting};
 use crate::route_search::planner::world_blockers::ShapeOwner;
@@ -110,6 +110,31 @@ const FLOORS: std::ops::RangeInclusive<i32> = -4..=12;
 /// Contour distance of the reference that every ordinary object shape has.
 pub(crate) const REFERENCE_PADDING: f32 = 0.123;
 
+/// Contour distances and paths of the references that keep boats and swimmers
+/// away from an object in water. These count as the object itself.
+const WATER_REFERENCES: [(f32, u64); 4] = [
+    (5.0, 0x804_0000_0780),
+    (7.0, 0x8_0000_0780),
+    (WIDEST_WATER_PADDING, 0x10_0000_0780),
+    (5.0, 0x600_0000_0780),
+];
+
+/// The largest contour distance of an object in water.
+pub(crate) const WIDEST_WATER_PADDING: f32 = 9.5;
+
+/// Species and ages whose body widens a reference of their own, and the paths
+/// that the reference is for.
+pub(crate) const WATER_BODIES: [(u32, u64); 5] = [
+    (0xe00, 0x1_0000_0780),
+    (0x4620, 0x180_0000_0780),
+    (0xd00, 0xc000_0780),
+    (0x4500, 0x40_0000_0780),
+    (0xf00, 0x2_0000_0780),
+];
+
+/// Contour distance around such a body.
+const BODY_CLEARANCE: f32 = 0.25;
+
 /// What the original reads from an object and its footprint to build the
 /// shape for one floor. The saved shapes of ordinary objects, which the same
 /// code of the game built, have these values and no others.
@@ -121,6 +146,8 @@ pub(crate) struct FirstShape {
     pub(crate) selector: i8,
     pub(crate) options: u8,
     pub(crate) owner_kind: ShapeOwner,
+    /// Widths of the [`WATER_BODIES`], for an object that stands in water.
+    pub(crate) water: Option<[f32; 5]>,
 }
 
 impl FirstShape {
@@ -137,25 +164,44 @@ impl FirstShape {
             selector: 20,
             options: 6,
             owner_kind: ShapeOwner::Sim,
+            water: None,
         }
     }
 
     fn build(self, owner: u64, lot: u64, on: i32) -> (Geometry, Vec<LevelGeometryRef>) {
-        // A shape with areas of the second group has no reference to it.
-        let references: &[f32] = if self.outlines[1].is_empty() {
-            &[REFERENCE_PADDING]
-        } else {
-            &[]
-        };
-        let padded = !references.is_empty();
+        // A shape with areas of the second group has no ordinary reference.
+        let padded = self.outlines[1].is_empty();
+        let ordinary = padded.then(|| Reference::open(REFERENCE_PADDING));
+        let in_water = self.water.into_iter().flat_map(|widths| {
+            let fixed = WATER_REFERENCES.map(|(padding, permissions)| Reference {
+                padding,
+                permissions,
+                inherit: true,
+            });
+            let bodies = WATER_BODIES.iter().zip(widths);
+            let bodies = bodies.map(|(&(_, permissions), width)| Reference {
+                padding: width + BODY_CLEARANCE,
+                permissions,
+                inherit: false,
+            });
+            fixed.into_iter().chain(bodies)
+        });
+        let references: Vec<_> = ordinary.into_iter().chain(in_water).collect();
         let groups = self.outlines.map(ShapeGroup::new);
         let mut entries = Vec::new();
-        for (id, kind) in [(1, 0), (2, 0x400)].into_iter().take(1 + references.len()) {
+        let targets = std::iter::once(None).chain(references.iter().map(Some));
+        for (id, reference) in (1..).zip(targets) {
             for (part, group) in (0..).zip(&groups) {
                 let filled = if group.contours.is_empty() { 0 } else { 0x200 };
+                // A reference without a class of its own for this part. One
+                // that inherits has the class of the object there.
+                let free = reference.is_some_and(|reference| match reference.inherit {
+                    true => part == 1,
+                    false => reference.permissions == u64::MAX,
+                });
                 entries.push(LevelGeometryRef {
                     geometry_id: id,
-                    metadata: part | kind | filled,
+                    metadata: part | u32::from(free) << 10 | filled,
                 });
             }
         }
@@ -178,7 +224,7 @@ impl FirstShape {
             options: self.options,
             groups: groups.into(),
         };
-        (Geometry::object(shape, cost, references), entries)
+        (Geometry::object(shape, cost, &references), entries)
     }
 }
 
@@ -389,8 +435,9 @@ impl SavedWorldRouting {
     }
 
     /// Registers the contour around a Sim, in world XZ, where the Sim stands,
-    /// in place of every other shape of that Sim. After an error the Sim has
-    /// no shape.
+    /// in place of every other shape of that Sim. `water` has the widths of
+    /// the [`WATER_BODIES`] for a Sim over the sea. After an error the Sim
+    /// has no shape.
     #[track_caller]
     #[cfg(native_stubs)]
     pub(crate) fn register_sim_contour(
@@ -400,10 +447,12 @@ impl SavedWorldRouting {
         level_offset: i8,
         contour: Vec<[f32; 2]>,
         high: bool,
+        water: Option<[f32; 5]>,
     ) -> Result<(), &'static str> {
         self.clear_sim_contour(owner)?;
         self.removed_owners.remove(&owner);
-        let first = FirstShape::around_sim(vec![contour], level_offset, high);
+        let mut first = FirstShape::around_sim(vec![contour], level_offset, high);
+        first.water = water;
         let registered = self.register_created(owner, place, vec![first]);
         if registered.is_err() {
             self.remove_owner_shapes(owner);
@@ -536,8 +585,8 @@ impl SavedWorldRouting {
 mod tests {
     use super::*;
     use crate::route_search::planner::world_blockers::tests::placement_data;
-    #[cfg(native_stubs)]
     use oh_formats::lot_routing::GeometryData;
+    use std::collections::BTreeSet;
 
     /// The fixture's lot, whose floor names a second record of the shape's
     /// reference, with `padding`, that the shape itself does not list.
@@ -562,6 +611,187 @@ mod tests {
             metadata: 1025,
         });
         Ok(spaces)
+    }
+
+    /// The references to the first shape in their order, and the entries of the
+    /// shape (0) and its references (from 1) for each part.
+    type Registered = (Vec<GeometryData>, BTreeSet<(usize, u32)>);
+
+    fn registered<'a>(
+        geometry: &Geometry,
+        index: u32,
+        entries: impl Iterator<Item = &'a LevelGeometryRef>,
+    ) -> Registered {
+        let ids = geometry.proxies(index).unwrap();
+        let data = ids.iter().map(|&id| geometry.record(id).unwrap().data);
+        let entries = entries.filter_map(|entry| {
+            let id = entry.geometry_id;
+            let at = ids.iter().position(|&known| known == id).map(|at| at + 1);
+            let at = at.or((id == index).then_some(0))?;
+            Some((at, entry.metadata))
+        });
+        (data.collect(), entries.collect())
+    }
+
+    /// Object 08F30055C1BB06D0 of Isla Paradiso, a lot in the sea.
+    #[test]
+    fn an_object_in_water_has_the_references_that_the_original_saved() {
+        let first = FirstShape {
+            outlines: [
+                vec![vec![[0.5, 0.5], [1.5, 0.5], [1.5, 1.5]]],
+                vec![],
+                vec![],
+            ],
+            level_offset: 0,
+            selector: 1,
+            options: 0,
+            owner_kind: ShapeOwner::Object,
+            water: Some([2.041, 0.9235, 1.174, 1.5755, 1.362]),
+        };
+        let (geometry, entries) = first.build(9, 5, 0);
+        let (references, entries) = registered(&geometry, 1, entries.iter());
+        let expected = [
+            (0.123, u64::MAX, false),
+            (5., 0x804_0000_0780, true),
+            (7., 0x8_0000_0780, true),
+            (9.5, 0x10_0000_0780, true),
+            (5., 0x600_0000_0780, true),
+            (2.291, 0x1_0000_0780, false),
+            (1.1735001, 0x180_0000_0780, false),
+            (1.424, 0xc000_0780, false),
+            (1.8255, 0x40_0000_0780, false),
+            (1.612, 0x2_0000_0780, false),
+        ];
+        let expected = expected.map(|(padding, permissions, inherit)| GeometryData::Proxy {
+            padding,
+            permissions,
+            inherit,
+        });
+        assert_eq!(references, expected);
+        let mut parts = vec![(0, [0x200, 1, 2]), (1, [0x600, 0x401, 0x402])];
+        parts.extend((2..=5).map(|at| (at, [0x200, 0x401, 2])));
+        parts.extend((6..=10).map(|at| (at, [0x200, 1, 2])));
+        let parts = parts
+            .into_iter()
+            .flat_map(|(at, parts)| parts.map(|part| (at, part)));
+        assert_eq!(entries, parts.collect());
+    }
+
+    /// Every object of the world, most of them on land.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with Island Paradise"]
+    fn the_objects_of_isla_paradiso_have_the_references_that_the_original_saved(
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use oh_dbpf::Tgi;
+        use oh_formats::{lot, lot_routing, types, world_heightmap, world_water};
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let bodies = crate::resources::water_bodies().context("no Island Paradise")?;
+        let bodies = bodies.ok().context("no species definitions")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let worlds = "EP10/GameData/Shared/NonPackaged/Worlds/IslaParadiso.world";
+        let package = oh_dbpf::Package::open(std::path::Path::new(&game).join(worlds))?;
+        let all = |kind| {
+            let entries = package.entries().iter();
+            entries.filter(move |entry| entry.tgi.type_id == kind)
+        };
+        let load = |kind| {
+            let entry = all(kind).find(|e| e.tgi.group == 0 && e.tgi.instance == 1);
+            let entry = entry.with_context(|| format!("missing {kind:08X}"))?;
+            package.read(entry).context("unreadable")
+        };
+        // A base world lacks the managed groups that a save joins these with.
+        let mut objects = HashMap::new();
+        for entry in all(types::LOT_OBJECTS).filter(|entry| entry.tgi.group == 0) {
+            let keys = Tgi {
+                type_id: types::LOT_KEYS,
+                group: crate::saved_world_objects::LOT_KEYS_GROUP,
+                ..entry.tgi
+            };
+            let keys = package.entries().iter().find(|entry| entry.tgi == keys);
+            let keys = package.read(keys.context("no placement keys")?)?;
+            let keys = lot::parse_key_table(&keys)?;
+            let placements = package.read(entry)?;
+            // An object of a group that cannot be read is unknown below.
+            let read = lot::parse_placements(&placements).and_then(|placements| {
+                placements.read_records(&keys, |placement| {
+                    objects.insert(placement.prefix.id, placement.transform);
+                })
+            });
+            if let Err(error) = read {
+                println!("{}: {error}", entry.tgi);
+            }
+        }
+        let heights = load(world_heightmap::TYPE_ID)?;
+        let heights = world_heightmap::WorldHeightmap::parse(&heights)?;
+        let terrain = crate::route_search::height::terrain::Terrain::read_named(
+            &package,
+            &package,
+            &heights,
+            Some("IslaParadiso"),
+        )?;
+        let sea = world_water::parse(&load(world_water::TYPE_ID)?)?.sea_level;
+        let lots = all(types::LOT_LOCATION).map(|entry| entry.tgi.instance);
+        let views = crate::route_search::world::SearchCache::of_lots(&package, lots);
+        let mut tally = std::collections::BTreeMap::<_, Vec<u64>>::new();
+        for entry in all(types::LOT_LOCATION) {
+            let bytes = package.read(entry)?;
+            let lot = lot_routing::parse(&bytes)?;
+            let geometry = lot.geometry()?;
+            let levels = lot.levels(&geometry)?;
+            for shape in geometry.object_shapes() {
+                let what = match objects.get(&shape.owner) {
+                    None => "unknown object",
+                    Some(None) => "no place",
+                    Some(Some(place)) if place.parent.is_some() => "attached",
+                    Some(Some(place)) => {
+                        let on = i32::from((shape.flags >> 16) as i8);
+                        let level = on - i32::from(shape.level_offset);
+                        let [x, _, z] = place.position;
+                        let below = views
+                            .below_sea(&terrain, None, sea, [x, z])
+                            .context("no ground")?;
+                        let reaches = views.reaches_water(shape.lot, level);
+                        let wet = below && reaches.context("no lot view")?;
+                        let mut groups = shape.groups.iter().map(|g| g.contours.clone());
+                        let first = FirstShape {
+                            outlines: std::array::from_fn(|_| groups.next().unwrap()),
+                            level_offset: shape.level_offset,
+                            selector: shape.selector(),
+                            options: shape.options,
+                            owner_kind: ShapeOwner::Object,
+                            water: wet.then_some(bodies),
+                        };
+                        let (built, entries) = first.build(shape.owner, shape.lot, on);
+                        let built = registered(&built, 1, entries.iter());
+                        let floors = levels.iter().flat_map(|level| &level.geometry);
+                        let saved = registered(&geometry, shape.index, floors);
+                        match (built == saved, wet) {
+                            (true, true) => "same in water",
+                            (true, false) => "same on land",
+                            (false, true) => "differs in water",
+                            (false, false) => "differs on land",
+                        }
+                    }
+                };
+                tally.entry(what).or_default().push(shape.owner);
+            }
+        }
+        let found = tally.iter().map(|(&what, owners)| (what, owners.len()));
+        let found: Vec<_> = found.collect();
+        println!("{found:?} {:x?}", tally.get("differs in water"));
+        // Those attached to another object have no place of their own there.
+        let expected = [
+            ("attached", 762),
+            ("same in water", 54),
+            ("same on land", 6660),
+        ];
+        assert_eq!(found, expected);
+        Ok(())
     }
 
     #[test]
@@ -596,7 +826,7 @@ mod tests {
         };
         let revisions = routing.shape_revisions();
         routing
-            .register_sim_contour(17, (5, 0), 0, square.to_vec(), true)
+            .register_sim_contour(17, (5, 0), 0, square.to_vec(), true, None)
             .map_err(anyhow::Error::msg)?;
         let (category, outline) = registered(&routing).expect("a registered contour");
         assert_eq!(category, 20);
@@ -611,7 +841,7 @@ mod tests {
         assert_eq!(registered(&routing), None);
         for (place, answer) in [((5, 13), Ok(())), ((9, 0), Err("other_lot"))] {
             assert_eq!(
-                routing.register_sim_contour(17, place, 0, square.to_vec(), true),
+                routing.register_sim_contour(17, place, 0, square.to_vec(), true, None),
                 answer
             );
             assert!(floors(&routing, 17).is_empty());
@@ -639,7 +869,7 @@ mod tests {
         let mut routing = SavedWorldRouting::shoreline_fixture()?;
         let mut place = |level, offset| {
             let placed =
-                routing.register_sim_contour(18, (5, level), offset, SQUARE.to_vec(), true);
+                routing.register_sim_contour(18, (5, level), offset, SQUARE.to_vec(), true, None);
             // Such a shape closes nothing, so nothing is connected anew.
             assert!(routing.dirty_lots.is_empty());
             assert_eq!(routing.blockers.outlines_for(Some(18)).count(), 0);
@@ -659,7 +889,7 @@ mod tests {
         routing.add_fixture_lot((9, 19), [31., 41.])?;
         let key = private_key(18);
         for (lot, corner) in [(5, [1., 1.]), (9, [0., 0.]), (5, [1., 1.])] {
-            let placed = routing.register_sim_contour(18, (lot, 0), 0, SQUARE.to_vec(), true);
+            let placed = routing.register_sim_contour(18, (lot, 0), 0, SQUARE.to_vec(), true, None);
             assert_eq!(placed, Ok(()));
             let placed = routing.register_private(18, Some((lot, 0)), SQUARE.to_vec(), 35.0);
             assert_eq!(placed, Ok(()));

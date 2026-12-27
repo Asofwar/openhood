@@ -28,7 +28,7 @@ pub(super) mod roads;
 mod roof_grid;
 pub(super) mod roofs;
 pub(super) mod room_lights;
-pub use room_lights::{custom_head_lights, pie_menu_lights, portrait_lights};
+pub use room_lights::{custom_head_lights, pie_menu_lights, portrait_lights, LiveLight};
 pub(super) use wall_lighting::classes as wall_classes;
 pub(super) mod lot_pools;
 mod lot_water;

@@ -12,6 +12,7 @@ pub(super) struct Furnished {
     pub(super) wall_heights: BTreeMap<u32, structures::WallHeights>,
     pub(super) wall_geometry: LotDetailStatus,
     pub(super) lighting: Option<LotLightingJob>,
+    pub(super) lamps: Option<installed::room_lights::LiveLights>,
     pub(super) lowest_level: i32,
     pub(super) display_level: i32,
     pub(super) terrain_openings: Vec<bool>,
@@ -31,6 +32,7 @@ impl Default for Furnished {
             wall_heights: BTreeMap::new(),
             wall_geometry: LotDetailStatus::Unknown,
             lighting: None,
+            lamps: None,
             lowest_level: 0,
             display_level: 0,
             terrain_openings: Vec::new(),
@@ -56,7 +58,7 @@ impl Furnished {
         let finishes = installed::apply_surface_finishes(lot, bindings, parts.ground_floors);
         let mut wall_heights = parts.wall_heights;
         let mut wall_geometry = parts.wall_geometry;
-        let mut lighting = None;
+        let (mut lighting, mut lamps) = (None, None);
         let mut room_surfaces = structures::RoomSurfaces::default();
         let mut roof_details = RoofDetails::default();
         let (fences, fence_issues) = fences.apply(lot, &mut wall_heights, vfs, &mut appearance);
@@ -67,6 +69,7 @@ impl Furnished {
         if let Some(rooms) = parts.rooms {
             rooms.assign(lot);
             let roofs = parts.roof.as_ref().map(|roof| roof.lighting_roofs(vfs));
+            lamps = rooms.lighting.live();
             let (levels, sunny, notes) = rooms.lighting.finish(Some(vfs), roofs.as_deref());
             issues.extend(notes);
             // The renderer starts at the lot's saved display level; the
@@ -137,6 +140,7 @@ impl Furnished {
             wall_heights,
             wall_geometry,
             lighting,
+            lamps,
             lowest_level: parts.lowest_level,
             display_level: parts.display_level,
             terrain_openings: parts.terrain_openings,

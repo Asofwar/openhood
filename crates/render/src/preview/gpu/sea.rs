@@ -1,11 +1,16 @@
 use anyhow::{ensure, Context, Result};
+use glam::Vec3;
 use wgpu::{util::DeviceExt, *};
 
 use super::world_terrain::{plan_colors, upload_rgba_texture, ColorArrayPlan};
 use super::{cube_texture_view, upload_srgb_cube_texture, vertex_layouts, GpuMesh, COLOR, DEPTH};
-use crate::preview::{PreparedCube, PreparedTexture};
+use crate::preview::{CameraView, PreparedCube, PreparedTexture};
 
-const PARAMETER_BYTES: usize = std::mem::size_of::<[[f32; 4]; 6]>();
+const PARAMETER_BYTES: usize = std::mem::size_of::<Parameters>();
+
+/// The tint, the horizon away from the sun and towards it, the direction of the
+/// sun, then what no hour changes.
+type Parameters = [[f32; 4]; 7];
 
 /// The environment maps of the worlds hold colors up to 1.5.
 const BRIGHTEST: f32 = 1.5;
@@ -89,6 +94,9 @@ impl SeaMaterialSource<'_> {
 pub(super) struct SeaSurface {
     pub(super) binding: BindGroup,
     pub(super) kind: WaterKind,
+    /// The authored parameters and where the shader reads those of the hour.
+    /// A pool has none.
+    pub(super) colors: Option<(Buffer, Parameters)>,
 }
 
 pub(super) enum WaterKind {
@@ -161,22 +169,24 @@ pub(super) fn upload(
     let [slope, fine_slope] = source.profile.lot_wave_slopes;
     let [u, v] = source.profile.wave_offset;
     let (sin, cos) = f64::from(source.profile.lot_heading).sin_cos();
+    let authored = [
+        [wr, wg, wb, sin as f32],
+        [dr, dg, db, cos as f32],
+        [lr, lg, lb, 0.],
+        [0.; 4],
+        [
+            u,
+            v,
+            source.profile.transparency_range,
+            source.profile.transparency_min,
+        ],
+        source.profile.lot_wave_scales,
+        [slope, fine_slope, 0., 0.],
+    ];
     let parameters = device.create_buffer_init(&util::BufferInitDescriptor {
-        label: Some("Clear-day sea material"),
-        contents: bytemuck::bytes_of(&[
-            [wr, wg, wb, sin as f32],
-            [dr, dg, db, cos as f32],
-            [lr, lg, lb, 0.],
-            [
-                u,
-                v,
-                source.profile.transparency_range,
-                source.profile.transparency_min,
-            ],
-            source.profile.lot_wave_scales,
-            [slope, fine_slope, 0., 0.],
-        ]),
-        usage: BufferUsages::UNIFORM,
+        label: Some("Sea material"),
+        contents: bytemuck::bytes_of(&authored),
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     });
     let sampler = |label, address| {
         device.create_sampler(&SamplerDescriptor {
@@ -204,7 +214,11 @@ pub(super) fn upload(
             entry(7, parameters.as_entire_binding()),
         ],
     });
-    Ok(SeaSurface { binding, kind })
+    Ok(SeaSurface {
+        binding,
+        kind,
+        colors: Some((parameters, authored)),
+    })
 }
 
 pub(super) fn pipeline(
@@ -255,6 +269,25 @@ pub(super) fn pipeline(
 }
 
 impl SeaSurface {
+    /// Gives the water the light of the view. Without one it keeps its authored
+    /// colors, lit from where the scene is.
+    pub(super) fn prepare(&self, queue: &Queue, camera: &CameraView, toward_light: Vec3) {
+        let Some((buffer, authored)) = &self.colors else {
+            return;
+        };
+        let mut parameters = *authored;
+        let mut toward_sun = toward_light.to_array();
+        if let Some(light) = camera.water_light {
+            let [dark, bright] = light.horizon;
+            for (slot, color) in parameters.iter_mut().zip([light.tint, dark, bright]) {
+                slot[..3].copy_from_slice(&color);
+            }
+            toward_sun = light.toward_sun;
+        }
+        parameters[3][..3].copy_from_slice(&toward_sun);
+        queue.write_buffer(buffer, 0, bytemuck::bytes_of(&parameters));
+    }
+
     pub(super) fn draw(&self, pass: &mut RenderPass<'_>, mesh: &GpuMesh, parts: Option<&[usize]>) {
         pass.set_bind_group(1, &self.binding, &[]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));

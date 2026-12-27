@@ -1178,6 +1178,58 @@ impl SavedSearchWorld<'_> {
         })
     }
 
+    /// Puts the objects in the order in which TS3W meets them under a polygon
+    /// on `level`: by the tiles under it, row after row, and on one tile by
+    /// the order in which they entered its list. `objects` comes in the order
+    /// of the registry, which is that of the save.
+    #[cfg(native_stubs)]
+    pub(crate) fn sort_by_tiles(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+        objects: &mut [u64],
+    ) -> Result<(), Unsupported> {
+        let under = self.grids(lot)?.tiles(bounds(polygon).ok_or(Unsupported)?);
+        let mut places = HashMap::new();
+        for &id in &*objects {
+            places.insert(id, self.first_tile(id, level, under)?);
+        }
+        let reader = self.reader.ok_or(Unsupported)?;
+        objects.sort_by_key(|id| (places[id], reader.listed.get(id)));
+        Ok(())
+    }
+
+    /// Row and column of the first of these tiles that lists the object.
+    #[cfg(native_stubs)]
+    fn first_tile(&self, id: u64, level: i32, under: Tiles) -> Result<[i32; 2], Unsupported> {
+        let state = self.objects.handle_for_guid(id);
+        let state = state.and_then(|handle| self.objects.get(handle));
+        let state = state.ok_or(Unsupported)?;
+        // The body of a boat without a Sim's component comes from a search
+        // around each tile, and an outline of a script lists its owner only
+        // from the next registration on. Neither is followed here.
+        if state.spatial.steering || self.objects.dynamic_footprint(id, false).is_some() {
+            return Err(Unsupported);
+        }
+        let location = state.location.ok_or(Unsupported)?;
+        let reader = self.reader.ok_or(Unsupported)?;
+        let own = crate::saved_native_reader::footprints::pair::state(reader, id)?;
+        let own = own.as_deref().ok_or(Unsupported)?;
+        let (angle, pivot) = self.area_frame(state, location, own.angle)?;
+        let place = |points: &[Point]| project(points, [location.x, location.z], angle, pivot);
+        let areas = own
+            .outlines_with_any(LISTING_AREAS)
+            .map(|(points, offset)| (place(points), i32::from(offset)));
+        let offset = level.wrapping_sub(location.level);
+        let tiles = self.listed_tiles(state, location, offset, place, areas)?;
+        let [x, z, end_x, end_z] = tiles.ok_or(Unsupported)?;
+        let [low_x, low_z, high_x, high_z] = under;
+        let first = [z.max(low_z), x.max(low_x)];
+        let inside = first[0] < end_z.min(high_z) && first[1] < end_x.min(high_x);
+        inside.then_some(first).ok_or(Unsupported)
+    }
+
     /// Whether a placed object and the tested one are of a kind that stacks,
     /// told by the flag words and build category 17, and stand in one pose.
     #[cfg(native_stubs)]

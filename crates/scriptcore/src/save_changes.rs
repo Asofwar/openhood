@@ -9,7 +9,7 @@ use std::{
     io::{self, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -159,41 +159,67 @@ fn remove(dir: &Path) {
     }
 }
 
+/// Repeats what another program hinders, until it lets go or time is up.
+fn patiently<T>(
+    patience: Duration,
+    hindrances: &[i32],
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        match attempt() {
+            Err(error)
+                if error
+                    .raw_os_error()
+                    .is_some_and(|code| hindrances.contains(&code))
+                    && start.elapsed() < patience =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+const ACCESS_DENIED: i32 = 5;
+const SHARING_VIOLATION: i32 = 32;
+/// How long another program may read or replace the index.
+const INDEX_PATIENCE: Duration = Duration::from_secs(1);
+
 /// The programs that use a store share one file in it for as long as they
 /// run. The system closes it when a program ends in any way.
 mod usage {
     use super::*;
 
     const FILE: &str = "in-use.lock";
-    const SHARING_VIOLATION: i32 = 32;
-    /// A deletion of another program takes less.
-    const PATIENCE: Duration = Duration::from_secs(30);
+    /// Held by the program that changes the store, for one change.
+    const CHANGE: &str = "change.lock";
 
-    fn open(root: &Path, share: u32) -> io::Result<fs::File> {
+    fn open(root: &Path, file: &str, share: u32) -> io::Result<fs::File> {
         fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .share_mode(share)
-            .open(root.join(FILE))
+            .open(root.join(file))
     }
 
     /// Joins the users of the store, after a deletion that is under way.
     pub(super) fn join(root: &Path) -> io::Result<fs::File> {
         const READ_WRITE_AND_DELETE: u32 = 7;
-        let start = Instant::now();
-        loop {
-            match open(root, READ_WRITE_AND_DELETE) {
-                Err(error)
-                    if error.raw_os_error() == Some(SHARING_VIOLATION)
-                        && start.elapsed() < PATIENCE =>
-                {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                result => return result,
-            }
-        }
+        /// A deletion of another program takes less.
+        const PATIENCE: Duration = Duration::from_secs(30);
+        patiently(PATIENCE, &[SHARING_VIOLATION], || {
+            open(root, FILE, READ_WRITE_AND_DELETE)
+        })
+    }
+
+    /// Keeps every other program from changing the store, after a change that
+    /// is under way. A whole save takes some seconds.
+    pub(super) fn change(root: &Path) -> io::Result<fs::File> {
+        const PATIENCE: Duration = Duration::from_secs(60);
+        patiently(PATIENCE, &[SHARING_VIOLATION], || open(root, CHANGE, 0))
     }
 
     /// Runs `delete` unless another program uses the store, and keeps
@@ -204,7 +230,7 @@ mod usage {
         delete: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         *held = None;
-        let result = match open(root, 0) {
+        let result = match open(root, FILE, 0) {
             Ok(lock) => {
                 let result = delete();
                 drop(lock);
@@ -233,15 +259,43 @@ pub(crate) fn player_saves(variable: impl Fn(&str) -> Option<PathBuf>) -> Option
     Some(variable("OPENHOOD_USER_DIR")?.join("Saves"))
 }
 
+fn configured_dir(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn store_root() -> Result<PathBuf> {
+    let scratch =
+        configured_dir("OPENHOOD_BOOT_SCRATCH").context("missing scratch for save changes")?;
+    Ok(scratch.join("saved-slots"))
+}
+
+/// The right to change the store. An index that is read under it stays true
+/// until the change is published, whatever other programs do meanwhile.
+struct Change {
+    // Released before the next thread of this process may go on.
+    _programs: fs::File,
+    _threads: MutexGuard<'static, ()>,
+}
+
+impl Change {
+    fn begin() -> Result<Self> {
+        let threads = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = store_root()?;
+        fs::create_dir_all(&root)?;
+        let programs = usage::change(&root)
+            .with_context(|| format!("another program keeps changing {}", root.display()))?;
+        Ok(Self {
+            _programs: programs,
+            _threads: threads,
+        })
+    }
+}
+
 impl Slots {
     fn load() -> Result<Self> {
-        let dir = |key: &str| {
-            std::env::var_os(key)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let scratch = dir("OPENHOOD_BOOT_SCRATCH").context("missing scratch for save changes")?;
-        let root = scratch.join("saved-slots");
+        let root = store_root()?;
         let mut used = USED.lock().unwrap_or_else(PoisonError::into_inner);
         if !matches!(&*used, Some((joined, _)) if *joined == root) {
             fs::create_dir_all(&root)?;
@@ -249,14 +303,20 @@ impl Slots {
             *used = Some((root.clone(), file));
         }
         drop(used);
-        Self::open(player_saves(dir), root)
+        Self::open(player_saves(configured_dir), root)
     }
 
     fn open(installed: Option<PathBuf>, root: PathBuf) -> Result<Self> {
         let entries = if kind(&root)?.is_some() {
             let index = root.join("slots.json");
             match kind(&index)? {
-                Some(false) => serde_json::from_slice(&fs::read(index)?)?,
+                Some(false) => {
+                    let text =
+                        patiently(INDEX_PATIENCE, &[ACCESS_DENIED, SHARING_VIOLATION], || {
+                            fs::read(&index)
+                        })?;
+                    serde_json::from_slice(&text)?
+                }
                 None => BTreeMap::new(),
                 Some(true) => anyhow::bail!("invalid slot index"),
             }
@@ -311,7 +371,7 @@ impl Slots {
 
     /// The working directory of a trip. A process that ended while
     /// `publish_slot` replaced it left the old copy beside the new one.
-    /// The caller holds `SERIAL`.
+    /// The caller holds a [`Change`].
     fn current(&self) -> Result<Option<PathBuf>> {
         let current = self.root.join(CURRENT);
         if let Some(is_dir) = kind(&current)? {
@@ -375,6 +435,18 @@ impl Slots {
             self.claim(to);
         }
         Ok(())
+    }
+
+    /// Gives the folder of an older build its extension. Fails without a change
+    /// while a program has a file in it open.
+    fn modernize(&self, old: &Path) -> Result<PathBuf> {
+        let new = old.with_extension("sims3");
+        // Another program may have been faster.
+        if kind(&new)?.is_none() {
+            self.relocate(old, &new)
+                .with_context(|| format!("rename {} of an older build", old.display()))?;
+        }
+        Ok(new)
     }
 
     /// Whether a killed process left this copy, which nobody added to.
@@ -535,7 +607,11 @@ impl Slots {
             out.flush()?;
             out.sync_all()?;
             drop(out);
-            fs::rename(&pending, self.root.join("slots.json"))?;
+            // Another program may be reading the index right now.
+            let index = self.root.join("slots.json");
+            patiently(INDEX_PATIENCE, &[ACCESS_DENIED, SHARING_VIOLATION], || {
+                fs::rename(&pending, &index)
+            })?;
             Ok(())
         })();
         if result.is_err() {
@@ -811,12 +887,12 @@ impl Slots {
 }
 
 fn run(operation: impl FnOnce(&mut Slots) -> Result<bool>) -> i8 {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    i8::from(
-        Slots::load()
-            .and_then(|mut s| operation(&mut s))
-            .unwrap_or(false),
-    )
+    let changed = Change::begin().and_then(|_change| {
+        // From here on the player may give a slot another content.
+        *SAVED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        operation(&mut Slots::load()?)
+    });
+    i8::from(changed.unwrap_or(false))
 }
 
 pub(crate) fn change(from: Option<OsString>, to: Option<OsString>, copy: bool) -> i8 {
@@ -858,8 +934,7 @@ pub(crate) fn finish_replacement(name: &OsStr, saved: bool) {
     if saved || key != name.to_lowercase() {
         return;
     }
-    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Err(error) = Slots::load().and_then(|mut slots| slots.undelete(key, entry)) {
+    if let Err(error) = Change::begin().and_then(|_change| Slots::load()?.undelete(key, entry)) {
         eprintln!("Cannot bring back the slot that the save should replace: {error:#}");
     }
 }
@@ -880,7 +955,7 @@ pub(crate) fn ep1(name: Option<OsString>, repair: bool) -> i8 {
 /// Only the private current-game directory is replaced. Keep a previous
 /// nonempty folder as a recovery copy, and restore it if creation fails.
 pub(crate) fn reset_current(guid: u64) -> Result<Option<(PathBuf, PathBuf)>> {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _change = Change::begin()?;
     reset_working_directory(&Slots::load()?, guid)
 }
 
@@ -1016,9 +1091,9 @@ pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
         if kind(&path)? == Some(true) {
             return Ok(Some(path));
         }
-        // A save of this process may be replacing it right now, and
-        // `current` would undo the first half of that.
-        let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        // A save may be replacing it right now, and `current` would undo the
+        // first half of that.
+        let _change = Change::begin()?;
         slots.current()
     })
 }
@@ -1058,9 +1133,29 @@ pub(crate) fn save_game(
     name: &OsStr,
     write: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let _change = Change::begin()?;
     let name = slot_name(name).context("invalid destination slot")?;
-    Slots::load()?.publish_from(source, &name, true, write)
+    let saved = Slots::load()?.publish_from(source, &name, true, write)?;
+    remember_saved(&name, &saved);
+    Ok(saved)
+}
+
+/// The last slot that this process saved, and where its files are.
+static SAVED: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+
+fn remember_saved(name: &str, slot: &Path) {
+    *SAVED.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((name.to_lowercase(), slot.to_owned()));
+}
+
+/// The path under which another process can open a save. An index of an older
+/// build names folders without the extension that everything else expects.
+pub(crate) fn modernize(path: PathBuf) -> Result<PathBuf> {
+    if !old_revision(&path) {
+        return Ok(path);
+    }
+    let _change = Change::begin()?;
+    Slots::load()?.modernize(&path)
 }
 
 /// The saves that this process opened. The lots of the scene are read from
@@ -1083,11 +1178,14 @@ pub(crate) fn discard_old_versions(source: &Path) {
     let mut in_use: Vec<_> = opened.iter().map(PathBuf::as_path).collect();
     in_use.push(source);
     in_use.extend(configured.as_deref().filter(|p| !p.as_os_str().is_empty()));
-    let deleted = Slots::load().and_then(|slots| {
+    let deleted = store_root().and_then(|root| {
         let mut used = USED.lock().unwrap_or_else(PoisonError::into_inner);
         let mut held = used.take().map(|(_, file)| file);
-        let result = usage::alone(&slots.root, &mut held, || slots.discard_unused(&in_use));
-        *used = held.map(|file| (slots.root.clone(), file));
+        let result = usage::alone(&root, &mut held, || {
+            // Read only now: a program that has just ended may have saved.
+            Slots::open(None, root.clone())?.discard_unused(&in_use)
+        });
+        *used = held.map(|file| (root, file));
         result
     });
     if let Err(error) = deleted {
@@ -1098,11 +1196,26 @@ pub(crate) fn discard_old_versions(source: &Path) {
 /// Metadata arrives after the world save. Preserve the world backup and
 /// publish a second private revision with the updated menu information.
 pub(crate) fn metadata(name: &OsStr, change: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let _change = Change::begin()?;
     let source = find(name, Slots::current).context("save metadata has no destination")?;
     let name = slot_name(name).context("invalid metadata slot")?;
-    Slots::load()?.publish_slot(&source, &name, false, change)?;
+    if replaced_by_another(&name, &source) {
+        eprintln!("Another program has saved {name} since, its menu information stays");
+        return Ok(());
+    }
+    let changed = Slots::load()?.publish_slot(&source, &name, false, change)?;
+    remember_saved(&name, &changed);
     Ok(())
+}
+
+/// Whether a slot no longer holds what this process saved last. The menu data
+/// of one game do not belong to the world of another.
+fn replaced_by_another(name: &str, slot: &Path) -> bool {
+    SAVED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(saved, path)| *saved == name.to_lowercase() && path != slot)
 }
 
 /// The file work of one game save and its menu data, below `root`.
@@ -1305,6 +1418,125 @@ mod tests {
         assert_eq!(fs::read(latest.join("world.nhd"))?, b"original");
         assert_eq!(fs::read(source.join("world.nhd"))?, b"original");
         Ok(())
+    }
+
+    const WRITER: &str = "save_changes::tests::a_program_that_saves";
+    /// The name of the writer that `a_program_that_saves` plays.
+    const WRITER_NAME: &str = "OPENHOOD_TEST_SAVE_WRITER";
+    const SAVES: usize = 12;
+
+    /// Plays the part of one of two programs for the test below.
+    #[test]
+    fn a_program_that_saves() -> Result<()> {
+        let Some(writer) = std::env::var_os(WRITER_NAME) else {
+            return Ok(());
+        };
+        let writer = writer.to_string_lossy();
+        let root = store_root()?;
+        fs::write(root.with_file_name(format!("{writer}.ready")), [])?;
+        let start = Instant::now();
+        while !root.with_file_name("go").exists() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(60),
+                "no second writer"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for number in 0..SAVES {
+            let own = format!("{writer} {number}.sims3");
+            for name in [&*own, "Shared.sims3"] {
+                let saved = save_game(Origin::New(&["world.nhd"]), OsStr::new(name), |dir| {
+                    fs::write(dir.join("world.nhd"), &own)?;
+                    // The world of a game takes longer than the index.
+                    std::thread::sleep(Duration::from_millis(5));
+                    Ok(())
+                })?;
+                metadata(OsStr::new(name), |dir| {
+                    Ok(fs::write(dir.join("menu"), &*writer)?)
+                })?;
+                discard_old_versions(&saved);
+            }
+            ensure!(resolve(OsStr::new(&own)).is_some(), "{own} is gone");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_programs_that_save_at_once_lose_no_slot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("saved-slots");
+        fs::create_dir(&root)?;
+        let writers = ["First", "Second"];
+        let mut programs = Vec::new();
+        for writer in writers {
+            let program = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", WRITER, "--nocapture"])
+                .env(WRITER_NAME, writer)
+                .env("OPENHOOD_BOOT_SCRATCH", tmp.path())
+                .env_remove("OPENHOOD_BOOT_SAVE")
+                .env_remove("OPENHOOD_USER_DIR")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            programs.push(program);
+        }
+        let start = Instant::now();
+        while !writers
+            .iter()
+            .all(|writer| tmp.path().join(format!("{writer}.ready")).exists())
+            && start.elapsed() < Duration::from_secs(60)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fs::write(tmp.path().join("go"), [])?;
+        for program in programs {
+            let output = program.wait_with_output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let slots = Slots::open(None, root)?;
+        for writer in writers {
+            for number in 0..SAVES {
+                let name = format!("{writer} {number}.sims3");
+                assert_eq!(world_of(&slots, &name)?, name.as_bytes());
+                let menu = slots.lookup(&name)?.context("missing slot")?.join("menu");
+                assert_eq!(fs::read(menu)?, writer.as_bytes());
+            }
+        }
+        // The last save and the one before it are both whole.
+        for name in ["Shared.sims3", "Shared.sims3.backup"] {
+            let slot = slots.lookup(name)?.with_context(|| format!("no {name}"))?;
+            let world = fs::read_to_string(slot.join("world.nhd"))?;
+            let menu = fs::read_to_string(slot.join("menu")).unwrap_or_default();
+            assert!(
+                world.starts_with(&menu),
+                "{world} has the menu data of {menu}"
+            );
+        }
+        Ok(())
+    }
+
+    /// An index of a build that did not name its folders like the original.
+    #[test]
+    fn a_slot_of_an_older_build_gets_the_folder_name_of_today() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, _) = store_with_an_old_version(tmp.path())?;
+        let new = slots.lookup("Live.sims3")?.context("a save")?;
+        let old = new.with_extension("");
+        fs::rename(&new, &old)?;
+        assert_eq!(slots.lookup("Live.sims3")?.as_deref(), Some(&*old));
+        // Nothing changes while a program still reads it.
+        let reader = fs::File::open(old.join("world.nhd"))?;
+        assert!(slots.modernize(&old).is_err());
+        assert_slots_whole(&slots)?;
+        drop(reader);
+        assert_eq!(slots.modernize(&old)?, new);
+        assert_eq!(slots.modernize(&old)?, new, "another program was faster");
+        assert_eq!(slots.lookup("Live.sims3")?, Some(new));
+        assert_slots_whole(&slots)
     }
 
     /// A store in which `Live` has a backup, with the first version that

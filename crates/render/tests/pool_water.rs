@@ -4,7 +4,7 @@ use oh_formats::rcol::Mesh;
 use oh_render::preview::{
     prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, PixelLayout,
     PoolMaterialSource, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneEffects, SceneLight, SceneRenderer, StaticBatch,
+    SceneEffects, SceneLight, SceneRenderer, StaticBatch, WaterLight,
 };
 
 const SIDE: u32 = 64;
@@ -61,6 +61,8 @@ struct Look {
     seconds: f32,
     /// The height of a grey ceiling, if any.
     lid: Option<f32>,
+    /// Where the light of the hour stands and how it glints, if known.
+    light: Option<([f32; 3], [f32; 3])>,
 }
 
 const ABOVE: Look = Look {
@@ -70,6 +72,7 @@ const ABOVE: Look = Look {
     steep: false,
     seconds: 0.,
     lid: None,
+    light: None,
 };
 
 impl Stage {
@@ -142,8 +145,17 @@ impl Stage {
             .map(|mesh| StaticBatch { mesh, parts: None })
             .collect();
         // So large a coefficient leaves the values as they are.
-        let view = CameraView::look_at(look.eye, [0.; 3], 1., [0.1, 50.])?
+        let mut view = CameraView::look_at(look.eye, [0.; 3], 1., [0.1, 50.])?
             .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        if let Some((toward_light, glint)) = look.light {
+            view = view.with_water_light(WaterLight {
+                tint: [0.; 3],
+                horizon: [[0.; 3]; 2],
+                toward_sun: [0., 1., 0.],
+                toward_light,
+                glint,
+            })?;
+        }
         let target = RenderTarget::new(device, [SIDE; 2]);
         let sky = self
             .preview
@@ -278,5 +290,25 @@ fn a_pool_mirrors_the_sky_at_a_low_angle_below_what_covers_it() -> Result<()> {
         ..covered
     };
     assert_eq!(differing(&stage.shot(covered)?, &stage.shot(bare)?), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_pool_glints_in_the_light_of_the_hour() -> Result<()> {
+    let stage = Stage::new()?;
+    let middle = |light| -> Result<[u8; 4]> {
+        let pixels = stage.shot(Look { light, ..ABOVE })?;
+        Ok(pixels[(SIDE / 2 * SIDE + SIDE / 2) as usize])
+    };
+    let up = [0., 1., 0.];
+    let sun = middle(None)?;
+    assert!(sun[2] > 200, "{sun:?}");
+    let evening = middle(Some((up, [0.; 3])))?;
+    assert!(evening[2] < 60, "{evening:?}");
+    let moon = middle(Some((up, [0., 0., 1.])))?;
+    assert!(moon[2] > 200, "{moon:?}");
+    let low = middle(Some(([1., 0.2, 0.], [1.; 3])))?;
+    assert!(low[2] < 60, "{low:?}");
     Ok(())
 }
