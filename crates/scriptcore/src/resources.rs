@@ -329,11 +329,15 @@ fn species_rect(
     bytes
 }
 
+/// Answer of [`water_bodies`].
+#[cfg(native_stubs)]
+type WaterBodies = Option<Result<[f32; 5], ()>>;
+
 /// Widths of the bodies that keep their distance from objects in water. `None`
 /// without the product that has them, an error when the installed definitions
 /// do not tell them.
 #[cfg(native_stubs)]
-pub(crate) fn water_bodies() -> Option<Result<[f32; 5], ()>> {
+pub(crate) fn water_bodies() -> WaterBodies {
     #[cfg(test)]
     if let Some(widths) = TEST_WATER_BODIES.get() {
         return widths;
@@ -355,7 +359,7 @@ pub(crate) fn water_bodies() -> Option<Result<[f32; 5], ()>> {
 #[cfg(all(test, native_stubs))]
 thread_local! {
     /// Takes the place of the answer of [`water_bodies`] when set.
-    pub(crate) static TEST_WATER_BODIES: std::cell::Cell<Option<Option<Result<[f32; 5], ()>>>> =
+    pub(crate) static TEST_WATER_BODIES: std::cell::Cell<Option<WaterBodies>> =
         const { std::cell::Cell::new(None) };
 }
 
