@@ -3079,9 +3079,13 @@ impl OpenLot {
                         probe.target.set_capture_blend(clock.weight());
                     }
                 }
-                Err(error) => self
-                    .structure_issues
-                    .push(format!("Exterior probe filter: {error:#}")),
+                Err(error) => {
+                    if let Some(clock) = &mut probe.clock {
+                        clock.failed();
+                    }
+                    self.structure_issues
+                        .push(format!("Exterior probe filter: {error:#}"));
+                }
             }
         }
         if let Some(probe) = self.exterior_probe.as_mut().filter(|probe| {
@@ -3204,6 +3208,9 @@ impl OpenLot {
                 self.structure_issues
                     .push(format!("Exterior reflection probe: {error:#}"));
                 probe.requested_at = Some(Instant::now());
+                if let Some(clock) = &mut probe.clock {
+                    clock.failed();
+                }
                 probe.objects.release_probe_resources();
             }
         }

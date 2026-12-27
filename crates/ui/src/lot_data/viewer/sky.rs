@@ -58,10 +58,12 @@ impl ReflectionClock {
         (hours(self.now.hour, hour) > FARTHEST).then_some(self.now)
     }
 
+    /// A capture that has begun but waits for its models is due as well.
     pub(super) fn until_due(&self) -> Duration {
-        match self.due() {
-            Some(_) => Duration::ZERO,
-            None => Duration::from_millis(100),
+        if self.begun.is_some() || self.due().is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(100)
         }
     }
 
@@ -75,6 +77,13 @@ impl ReflectionClock {
     pub(super) fn arrived(&mut self) {
         if let Some(sky) = self.begun.take() {
             self.last = Some((sky.hour, self.now.hour));
+        }
+    }
+
+    /// The running capture gave nothing. The next hour tries again.
+    pub(super) fn failed(&mut self) {
+        if let Some(sky) = self.begun.take() {
+            self.last = Some((sky.hour, sky.hour));
         }
     }
 
@@ -240,6 +249,22 @@ mod tests {
         clock.arrived();
         clock.set([sky(24.6), sky(27.)]);
         assert!((clock.weight() - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_capture_that_waits_for_its_models_stays_due_until_it_ends() {
+        let mut clock = ReflectionClock::default();
+        clock.set([sky(12.), sky(14.)]);
+        clock.begin();
+        assert!(clock.until_due().is_zero());
+        clock.arrived();
+        assert!(clock.until_due().is_zero());
+        clock.begin();
+        clock.failed();
+        assert!(!clock.until_due().is_zero());
+        assert_eq!(clock.weight(), 1.);
+        clock.set([sky(14.1), sky(16.)]);
+        assert!(clock.until_due().is_zero());
     }
 
     #[test]
