@@ -6,7 +6,8 @@ use crate::{
     route_search::world::SavedSearchWorld,
     saved_native_reader::{
         footprints::{self, ObjectFootprint},
-        manager_for_position, remove_object_from_manager, set_object_position, slot_links,
+        manager_for_position, object_position, remove_object_from_manager, set_object_position,
+        slot_links,
     },
     saved_world_routing::Settled,
 };
@@ -641,6 +642,77 @@ fn an_object_in_a_slot_on_the_lot_closes_the_cells_around_its_holder() {
         assert_eq!(settled(object), None);
         assert_eq!(free(package, THERE), Ok(true));
         assert_eq!(free(package, HERE), Ok(true));
+    });
+}
+
+/// A plant that goes on without its planter, as on a bulldozed lot, takes its
+/// place in the slot for its place in the world, and its fruit goes along. No
+/// lot has a floor there, and the original leaves their Location as it was,
+/// with the lot and the height above its floor.
+#[test]
+fn what_hung_on_a_destroyed_object_keeps_the_height_of_its_shape() {
+    use crate::saved_native_reader::slot_links::attach_with_offset;
+    use oh_world::native_objects::{NativeParent, NativeTransform};
+    let hang = |child, guid, position| {
+        let local = NativeTransform {
+            position,
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid,
+                slot_hash: 45,
+                flags: [0; 2],
+            }),
+        };
+        assert_eq!(attach_with_offset(child, local, false), 0);
+    };
+    with_floor(|package| {
+        for (lift, options) in [(0., 6), (0.7, 4), (1.5, 0)] {
+            let planter = options::slot_holder(None);
+            set_object_position(planter, [HERE[0] + 1., HERE[1], HERE[2]]);
+            let plant = options::slot_holder(None);
+            hang(plant, planter, [-1., 0., 0.]);
+            let fruit = created(vec![area(6, 0)]);
+            hang(fruit, plant, [0., lift, 0.]);
+            let hanging = settled(fruit).unwrap();
+            assert_eq!(hanging.shape().unwrap().options, options, "{lift}");
+
+            let destroyed = crate::saved_native_reader::destroy_dynamic(planter);
+            assert_eq!(destroyed, Some(true));
+            assert!(object_position(fruit)[0] < -0.3);
+            let left = settled(fruit).expect("a shape beside the lot");
+            assert_eq!((left.lot, left.level), (LOT, 0));
+            assert_eq!(left.shape().unwrap().options, options, "{lift}");
+            // Nothing is unknown, neither there nor where they were.
+            assert_eq!(free(package, HERE), Ok(true));
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            assert!(!routing.stale_shapes().contains(&fruit), "{lift}");
+        }
+    });
+}
+
+/// Without a former shape on that lot nothing tells the height.
+#[test]
+fn an_object_that_first_registers_beside_its_lot_is_refused() {
+    use crate::saved_native_reader::SavedPlacedLocation;
+    with_floor(|_| {
+        let object = created(vec![area(6, 0)]);
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let placed = SavedPlacedLocation {
+            lot: LOT,
+            level: 0,
+            room: None,
+        };
+        reader.locations.insert(object, placed);
+        reader.world.set_dynamic_position(
+            reader.world.handle_for_guid(object).unwrap(),
+            [-50., 5., -50.],
+        );
+        crate::saved_native_reader::motion::place_created(reader, object);
+        let routing = reader.routing.as_ref().unwrap();
+        assert!(routing.stale_shapes().contains(&object));
+        assert!(!routing.settled().contains_key(&object));
     });
 }
 
