@@ -409,7 +409,7 @@ pub(crate) struct Reader {
     /// When an object last entered the tile lists of its lot, for those that
     /// did after the save was read.
     #[cfg(native_stubs)]
-    listed: HashMap<u64, u64>,
+    pub(crate) listed: HashMap<u64, u64>,
     /// How often [`Self::list_again`] ran.
     #[cfg(native_stubs)]
     listings: u64,
