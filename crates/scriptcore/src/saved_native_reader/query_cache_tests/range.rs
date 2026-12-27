@@ -637,7 +637,10 @@ fn cross_group_slot_children() -> SavedNativeReader {
         query_visible: true,
         ..Default::default()
     };
-    let bare = NativeSpatialComponents::default();
+    let holder = NativeSpatialComponents {
+        slots: true,
+        ..Default::default()
+    };
     let in_group = |mut object: NativeObjectState, group| {
         object.group = group;
         object.visual = object.spatial.model.then_some(Tgi {
@@ -650,10 +653,10 @@ fn cross_group_slot_children() -> SavedNativeReader {
     let frame = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
     let mut world = NativeObjects::from_saved_with_slots(
         [
-            in_group(placed(0x30, [710., 1., 710.], bare, None), LOTS[0]),
+            in_group(placed(0x30, [710., 1., 710.], holder, None), LOTS[0]),
             in_group(placed(0x41, [720., 1., 720.], model, Some(0x40)), LOTS[1]),
             in_group(placed(0x31, [0., 0., 2.], model, Some(0x30)), GLOBAL),
-            in_group(placed(0x40, [10., 0., 10.], bare, None), GLOBAL),
+            in_group(placed(0x40, [10., 0., 10.], holder, None), GLOBAL),
         ],
         [((0x30, 1), frame), ((0x40, 1), frame)],
     )
@@ -734,6 +737,32 @@ fn a_moved_child_of_a_skipped_link_stays_open() {
         chain_gap_of(0x41).as_deref(),
         Some("skipped:0000000000000041->0000000000000040")
     );
+}
+
+/// The load skipped the saved link, and a clip then attached the child to the
+/// same slot once more. That once ended a session in Sunset Valley.
+#[test]
+fn a_child_attached_again_to_its_skipped_parent_counts_below_it() {
+    use oh_world::native_objects::SlotAttachment;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = cross_group_slot_children();
+    {
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        let handle = world.handle_for_guid(0x41).unwrap();
+        let mut local = world.get(handle).unwrap().transform.unwrap();
+        local.position = [0., 0., 2.];
+        let frame = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+        assert_eq!(
+            world.attach_with_record(0x41, local, frame, frame, false, true),
+            Some(SlotAttachment::Unchanged)
+        );
+    }
+    assert_eq!(chain_gap_of(0x41), None);
+    assert_eq!(confirmed_near([10., 1.5, 12.]), Some(vec![0x41]));
 }
 
 #[test]

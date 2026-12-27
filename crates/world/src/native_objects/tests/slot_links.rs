@@ -239,6 +239,39 @@ fn list_keeps_attachment_order_and_skips_other_slots_bones_and_grandchildren() -
     Ok(())
 }
 
+/// A clip attaches a saved child again just where it was. From then on its link
+/// is one of the running game.
+#[test]
+fn a_repeated_attachment_is_no_loaded_link() -> Result<()> {
+    use crate::native_objects::SlotAttachment::*;
+    let mut world = NativeObjects::from_saved_with_slots(
+        [owner(1), child(2, 1, SEAT, [1, 0]), owner(3)],
+        [((1, SEAT), SLOT)],
+    )?;
+    let known =
+        |world: &NativeObjects| (world.loaded_link(2).is_some(), world.attached_since_load(2));
+    let local = world
+        .get(world.handle_for_guid(2).unwrap())
+        .unwrap()
+        .transform
+        .unwrap();
+    assert_eq!(known(&world), (true, false));
+    // Without an offset the call writes nothing.
+    assert_eq!(
+        world.attach_to_slot(2, seat(1), SLOT, true),
+        Some(Unchanged)
+    );
+    assert_eq!(known(&world), (true, false), "nothing written");
+    assert_eq!(
+        world.attach_with_offset(2, local, SLOT, true),
+        Some(Unchanged)
+    );
+    assert_eq!(known(&world), (false, true), "the same place again");
+    assert_eq!(world.attach_to_slot(3, seat(2), SLOT, true), Some(Attached));
+    assert!(world.attached_since_load(3));
+    Ok(())
+}
+
 #[test]
 fn detach_releases_only_the_current_holder_and_preserves_descendants() -> Result<()> {
     let mut parent = owner(1);
