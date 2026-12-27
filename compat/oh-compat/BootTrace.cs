@@ -361,6 +361,40 @@ namespace OpenHood.Compat
             return SavedProfileWorkload.Ended ? 1 : 0;
         }
 
+        /// <summary>Returns 1 when the game that left the live scene goes to its main menu.</summary>
+        public static long LiveSessionLeavesForMenu()
+        {
+            return SavedProfileWorkload.LeavesForMenu ? 1 : 0;
+        }
+
+        private static LiveClock menuClock;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_menu_frame_v1", ExactSpelling = true)]
+        private static extern void MenuInterfaceFrame();
+
+        /// <summary>
+        /// Runs one frame of a session without a world, which shows the game's main menu.
+        /// Returns 1 once its scripts want an installed world, 2 for a saved game, else 0.
+        /// </summary>
+        public static long AdvanceMenuFrame()
+        {
+            if (menuClock == null)
+            {
+                menuClock = new LiveClock();
+                ManagedTaskBridge.KeepPlaying(true);
+            }
+            menuClock.Dispatch();
+            ManagedTaskBridge.VerifySimClock();
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            DeliverStartupEvents(TakeNativeEvents());
+            MenuInterfaceFrame();
+            int world = WorldLoadStatus();
+            if (world < 0)
+                throw new InvalidOperationException("Unable to open the requested world package.");
+            return world;
+        }
+
         /// <summary>
         /// Tells the game that the player closes its window. Its scripts ask about the unsaved
         /// progress and leave the world, or they stay in it.
@@ -625,7 +659,6 @@ namespace OpenHood.Compat
             Stage("bind the managed simulation clock to scheduler ticks");
             ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true),
                 scriptCore.GetType("ScriptCore.Simulator", true));
-            bool startupSent = false;
             int startupTimeout = ManagedTaskBridge.StartupTimeoutMillis();
             var clock = Stopwatch.StartNew();
             for (long tick = 0; tick < StartupTicks; )
@@ -657,13 +690,7 @@ namespace OpenHood.Compat
                         + InitialTickDispatchLimit + " worker permits). See the native trace.");
                 }
                 byte events = TakeNativeEvents();
-                if ((events & StartupComplete) != 0 && !startupSent)
-                {
-                    WorldEventBridge.Notify(0, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp"));
-                    startupSent = true;
-                }
-                if ((events & EnterNotInWorld) != 0)
-                    WorldEventBridge.Notify(1, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld"));
+                DeliverStartupEvents(events);
                 tick = NextStartupTick(tick, events);
             }
 
@@ -674,6 +701,23 @@ namespace OpenHood.Compat
                     "The selected world was not requested within the startup trace horizon.");
             }
             return new byte[0];
+        }
+
+        private static bool startupSent;
+
+        // The events of a program that has no world: at its start and in its main menu.
+        private static void DeliverStartupEvents(byte events)
+        {
+            if ((events & (StartupComplete | EnterNotInWorld)) == 0)
+                return;
+            Assembly simInterface = Assembly.Load("SimIFace");
+            if ((events & StartupComplete) != 0 && !startupSent)
+            {
+                WorldEventBridge.Notify(0, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp"));
+                startupSent = true;
+            }
+            if ((events & EnterNotInWorld) != 0)
+                WorldEventBridge.Notify(1, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld"));
         }
 
         // A loader can yield once per group of initializers. The next permit

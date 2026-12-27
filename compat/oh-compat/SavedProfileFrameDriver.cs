@@ -10,7 +10,7 @@ namespace OpenHood.Compat
     {
         private readonly ulong lotId;
         private readonly Func<bool> sceneReady;
-        private bool clockRunning;
+        private readonly LiveClock clock = new LiveClock();
         // One native scheduler step, which returns its dispatches. A fixture replaces it.
         private Func<int> schedule;
         internal long Frames { get; private set; }
@@ -25,7 +25,7 @@ namespace OpenHood.Compat
                 throw new ArgumentOutOfRangeException("lotId");
             this.lotId = lotId;
             this.sceneReady = sceneReady;
-            schedule = Schedule;
+            schedule = clock.Dispatch;
         }
 
         internal static Func<bool> BindLiveState(Assembly gameplay)
@@ -54,21 +54,6 @@ namespace OpenHood.Compat
             Dispatches = checked(Dispatches + dispatched);
         }
 
-        private int Schedule()
-        {
-            if (!clockRunning)
-            {
-                if (StartClock(checked((ulong)ManagedTaskBridge.Now())) != 1)
-                    throw new InvalidOperationException("Unable to start the saved-world game clock.");
-                clockRunning = true;
-            }
-
-            ulong horizon = NextFrame();
-            if (horizon > long.MaxValue)
-                throw new InvalidOperationException("Unable to advance the saved-world game clock.");
-            return ManagedTaskBridge.AdvanceTo((long)horizon);
-        }
-
         private void RequireScene()
         {
             if (!sceneReady())
@@ -78,21 +63,8 @@ namespace OpenHood.Compat
 
         public void Dispose()
         {
-            if (clockRunning)
-            {
-                StopClock();
-                clockRunning = false;
-            }
+            clock.Dispose();
         }
-
-        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_clock_start", ExactSpelling = true)]
-        private static extern int StartClock(ulong horizon);
-
-        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_clock_next_frame", ExactSpelling = true)]
-        private static extern ulong NextFrame();
-
-        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_clock_stop", ExactSpelling = true)]
-        private static extern void StopClock();
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_saved_produce_timed_frame", ExactSpelling = true)]
         private static extern ulong Render(ulong lot, float worldSeconds);

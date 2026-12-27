@@ -19,4 +19,7 @@ cargo run --locked --release -p openhood -- --load '.\courtyard.ohs'
 cargo run --locked --release -p openhood -- --tuning-install 'D:\Games\The Sims 3'
 ```
 
+Если задана `OPENHOOD_GAME_DIR`, запуск без аргументов открывает не этот участок, а
+[главное меню игры](scriptcore/LiveSession.md#главное-меню).
+
 [Правила симуляции семьи](behavior/courtyard-household.md) · [Формат сохранения](save-format.md)

@@ -234,6 +234,12 @@ namespace OpenHood.Compat
             get { return installed != null && installed.ended; }
         }
 
+        // Whether that game goes to its main menu.
+        internal static bool LeavesForMenu
+        {
+            get { return Ended && installed.state.LeavesForMenu; }
+        }
+
         internal static long Prepare()
         {
             var workload = installed;

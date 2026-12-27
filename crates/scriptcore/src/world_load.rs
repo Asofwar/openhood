@@ -32,7 +32,15 @@ pub(crate) struct WorldLots {
 
 enum LoadRequest {
     InstalledWorld(PathBuf),
-    SelectedSave,
+    SelectedSave(Slot),
+}
+
+/// A saved game that the scripts opened.
+struct Slot {
+    /// The folder that holds it now.
+    path: PathBuf,
+    /// The name it has for the player.
+    name: String,
 }
 
 /// The outcome of the most recent world request. Each request replaces it,
@@ -46,14 +54,8 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
     // finished stale world while this request is still resolving.
     store(None);
     #[cfg(native_stubs)]
-    let selected_save = Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("sims3"))
-        && crate::save_changes::resolve(name).is_some();
-    #[cfg(not(native_stubs))]
-    let selected_save = false;
-    if selected_save {
-        store(Some(Ok(LoadRequest::SelectedSave)));
+    if let Some(slot) = selected_save(name) {
+        store(Some(Ok(LoadRequest::SelectedSave(slot))));
         return;
     }
     let outcome = catch_unwind(|| index_world(name.to_str().unwrap_or_default()))
@@ -78,8 +80,7 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
         }
     }
     #[cfg(native_stubs)]
-    if outcome.is_ok() && !env::var_os("OPENHOOD_BOOT_WORLD").is_some_and(|name| !name.is_empty()) {
-        // Only the start of the program waits for an installed world so far.
+    if outcome.is_ok() && !waits_for_a_world(configured) {
         let _ = writeln!(
             io::stderr().lock(),
             "Cannot start a new game: a running session does not start installed worlds yet"
@@ -88,6 +89,73 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
     store(Some(
         outcome.map(|world| LoadRequest::InstalledWorld(world.path)),
     ));
+}
+
+/// Only the start of the program and its main menu open an installed world. A
+/// game that asks for one, for a journey, stays where it is.
+#[cfg(any(native_stubs, test))]
+fn waits_for_a_world(configured: impl Fn(&str) -> bool) -> bool {
+    let menu = configured("OPENHOOD_BOOT_CHAIN") && !configured("OPENHOOD_BOOT_SAVE");
+    menu || configured("OPENHOOD_BOOT_WORLD")
+}
+
+#[cfg(native_stubs)]
+fn configured(name: &str) -> bool {
+    env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(native_stubs)]
+fn selected_save(name: &std::ffi::OsStr) -> Option<Slot> {
+    let is_slot = Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sims3"));
+    let path = is_slot.then(|| crate::save_changes::resolve(name))??;
+    Some(Slot {
+        path,
+        name: crate::save_changes::slot_name(name).map_or_else(String::new, Into::into),
+    })
+}
+
+impl LoadRequest {
+    /// What another process needs to open the same world, see [`crate::RequestedWorldV1`].
+    fn part(&self, part: u32) -> Option<&str> {
+        match (self, part) {
+            (Self::InstalledWorld(path), 0) => path.file_name()?.to_str(),
+            (Self::SelectedSave(slot), 1) => slot.path.to_str(),
+            (Self::SelectedSave(slot), 2) => Some(&slot.name),
+            _ => None,
+        }
+    }
+}
+
+/// Names the world or the save that the scripts requested last.
+/// See [`crate::RequestedWorldV1`].
+///
+/// # Safety
+///
+/// `text` must point to `capacity` writable units for the duration of the call.
+#[cfg(native_stubs)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_requested_world_v1(
+    part: u32,
+    text: *mut u16,
+    capacity: u32,
+) -> u32 {
+    let units: Vec<u16> = match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(Ok(request)) => request
+            .part(part)
+            .unwrap_or_default()
+            .encode_utf16()
+            .collect(),
+        _ => return 0,
+    };
+    if text.is_null() || units.len() > capacity as usize {
+        return 0;
+    }
+    // SAFETY: the caller provides `capacity` writable units, and the new
+    // vector overlaps nothing.
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), text, units.len()) };
+    units.len() as u32
 }
 
 /// The lot whose frames a new game asks for until a household is played, or 0.
@@ -182,7 +250,7 @@ pub extern "system" fn oh_world_load_status() -> i32 {
     match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
         None => 0,
         Some(Ok(LoadRequest::InstalledWorld(_))) => 1,
-        Some(Ok(LoadRequest::SelectedSave)) => 2,
+        Some(Ok(LoadRequest::SelectedSave(_))) => 2,
         Some(Err(_)) => -1,
     }
 }
@@ -197,7 +265,7 @@ fn current_file_name() -> Result<Option<String>> {
                 .context("invalid world file name")?;
             Ok(Some(name.to_owned()))
         }
-        Some(Ok(LoadRequest::SelectedSave)) => {
+        Some(Ok(LoadRequest::SelectedSave(_))) => {
             drop(load);
             let name = crate::save_resource_scope::with_resource(
                 &save_metadata::WORLD_FILE_KEY,
@@ -387,6 +455,50 @@ fn absolute_key(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    fn slot() -> Slot {
+        Slot {
+            path: "store/version-7/data.sims3".into(),
+            name: "Моя семья.sims3".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_saved_game_refuses_a_world_even_when_the_main_menu_opened_it() {
+        for (set, waits) in [
+            (&["OPENHOOD_BOOT_CHAIN"][..], true),
+            (&["OPENHOOD_BOOT_CHAIN", "OPENHOOD_BOOT_WORLD"], true),
+            (&["OPENHOOD_BOOT_WORLD"], true),
+            (&["OPENHOOD_BOOT_CHAIN", "OPENHOOD_BOOT_SAVE"], false),
+            (&["OPENHOOD_BOOT_SAVE"], false),
+        ] {
+            assert_eq!(
+                waits_for_a_world(|name| set.contains(&name)),
+                waits,
+                "{set:?}"
+            );
+        }
+    }
+
+    /// The program starts again for the requested world, with these names.
+    #[test]
+    fn a_request_names_what_the_next_start_opens() {
+        let world = LoadRequest::InstalledWorld("folder/Sunset Valley.world".into());
+        let parts = |request: &LoadRequest| {
+            [0, 1, 2, 3].map(|part| request.part(part).map(ToOwned::to_owned))
+        };
+        assert_eq!(
+            parts(&world),
+            [Some("Sunset Valley.world".to_owned()), None, None, None]
+        );
+        // The folder of a revision does not carry the name of the save.
+        let slot = slot();
+        let (path, name) = (slot.path.display().to_string(), slot.name.clone());
+        assert_eq!(
+            parts(&LoadRequest::SelectedSave(slot)),
+            [None, Some(path), Some(name), None]
+        );
+    }
+
     #[test]
     fn a_later_request_replaces_the_previous_outcome() -> Result<()> {
         let _guard = crate::saved_native_reader::TEST_WORLD
@@ -397,7 +509,7 @@ mod tests {
         ))));
         assert_eq!(oh_world_load_status(), 1);
         assert_eq!(current_file_name()?.as_deref(), Some("First.World"));
-        store(Some(Ok(LoadRequest::SelectedSave)));
+        store(Some(Ok(LoadRequest::SelectedSave(slot()))));
         assert_eq!(oh_world_load_status(), 2);
         assert_eq!(current_file_name()?, None);
         // An invalid selection fails before any filesystem access.
@@ -436,7 +548,7 @@ mod tests {
         let _guard = crate::saved_native_reader::TEST_WORLD
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        store(Some(Ok(LoadRequest::SelectedSave)));
+        store(Some(Ok(LoadRequest::SelectedSave(slot()))));
         let name = "Тест 🌐.world";
         let units: Vec<_> = name.encode_utf16().chain([0]).collect();
         let mut header = vec![1, b'S', b'3', 0, 4, 0, 0, 0, 0];

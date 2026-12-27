@@ -8,6 +8,7 @@ mod process_memory;
 mod saved_scene;
 mod script_boot;
 mod script_boot_report;
+mod session_chain;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,7 +22,10 @@ use oh_vfs::{GameInstall, Vfs};
 const MORNING_MINUTE: u64 = 7 * 60 + 30;
 
 #[derive(Parser)]
-#[command(about = "Run OpenHood or inspect a managed game session")]
+#[command(
+    about = "Run OpenHood or inspect a managed game session",
+    after_help = "Without an option and with OPENHOOD_GAME_DIR set, the main menu of the game opens."
+)]
 struct Args {
     /// Resume a saved household instead of starting a new game.
     #[arg(long, value_name = "FILE", conflicts_with = "tuning_install")]
@@ -142,6 +146,10 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    let arguments = std::env::args_os().count().saturating_sub(1);
+    if session_chain::is_wanted(arguments, std::env::var_os("OPENHOOD_GAME_DIR")) {
+        return session_chain::run();
+    }
     let args = Args::parse_from(std::env::args_os().map(thumbnail_switch));
     if args.script_boot_trace {
         if let Some(world) = args.script_boot_world.as_deref() {

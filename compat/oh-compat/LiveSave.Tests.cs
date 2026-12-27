@@ -65,6 +65,13 @@ public static class LiveSaveTests
         Require(run() && Options.Name == "One.sims3" && Options.Saves == 0, "the opened slot has its name before a save");
         Options.Name = "Mine.sims3";
         Require(run() && Options.Name == "Mine.sims3", "a name that the game has set stays");
+        Environment.SetEnvironmentVariable("OPENHOOD_BOOT_SLOT", "Player.sims3");
+        try
+        {
+            Options.Reset();
+            Require(run() && Options.Name == "Player.sims3", "a slot of the main menu keeps the name of the player");
+        }
+        finally { Environment.SetEnvironmentVariable("OPENHOOD_BOOT_SLOT", null); }
         Sims3.SimIFace.LoadSaveFileInfo.Slot = null;
         try
         {

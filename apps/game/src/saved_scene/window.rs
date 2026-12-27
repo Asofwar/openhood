@@ -32,11 +32,14 @@ use oh_ui::{
     native::{ensure_viewport, lot_camera_input, paint_viewport},
 };
 
+use crate::session_chain::Notes;
+
 use super::{
     device::DeviceLoss, hud, sims::Focus, wgpu, CompletedSavedFrame, SavedCameraProjection,
     SavedCameraView, SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
 
+mod chain;
 mod death;
 mod event;
 mod follow;
@@ -46,6 +49,7 @@ mod speed;
 mod step;
 mod weather;
 
+pub(crate) use chain::{Linked, Scripts};
 pub(crate) use death::{interventions, requested as requested_death, LiveDeath};
 pub(crate) use event::requested as requested_events;
 pub(crate) use follow::{requested as requested_follow, LiveFollow};
@@ -607,6 +611,28 @@ pub(crate) trait WindowDriver {
     }
 }
 
+impl<D: WindowDriver + ?Sized> WindowDriver for &mut D {
+    fn advance(&mut self, speed: i32) -> Result<i64> {
+        (**self).advance(speed)
+    }
+
+    fn current_speed(&mut self) -> Result<i32> {
+        (**self).current_speed()
+    }
+
+    fn selected_actor(&mut self) -> Result<Option<u64>> {
+        (**self).selected_actor()
+    }
+
+    fn ask_to_quit(&mut self) -> Result<()> {
+        (**self).ask_to_quit()
+    }
+
+    fn ended(&mut self) -> Result<bool> {
+        (**self).ended()
+    }
+}
+
 /// The device that the render worker shares with one window.
 pub(super) struct Gpu {
     setup: WgpuSetupExisting,
@@ -744,6 +770,11 @@ impl LiveWindow {
             attended: false,
             placement: None,
         }
+    }
+
+    /// Lets `scripts` lead the player to the window of the next process.
+    pub(crate) fn link<S: Scripts>(&self, scripts: S, notes: Notes) -> Linked<S> {
+        Linked::new(scripts, notes, self.surface.clone())
     }
 
     /// Runs the window on a new thread and serves its simulation steps on
@@ -1158,8 +1189,13 @@ impl Session {
             event_loop_builder: Some(Box::new(event_loop_on_any_thread)),
             ..Default::default()
         };
+        let title = if self.surface.lot == 0 {
+            "OpenHood"
+        } else {
+            "OpenHood · Live"
+        };
         eframe::run_native(
-            "OpenHood · Live",
+            title,
             options,
             Box::new(|cc| {
                 let gpu = cc
@@ -1304,7 +1340,8 @@ impl<'a> LiveApp<'a> {
         }
         let seconds = self.session.finish_step(done)?;
         let minute = (seconds.rem_euclid(86_400.) / 60.) as u32;
-        if self.session.last_minute != Some(minute) {
+        // A main menu has no clock.
+        if self.session.surface.lot != 0 && self.session.last_minute != Some(minute) {
             self.session.last_minute = Some(minute);
             let mode = if self.session.target.is_some() {
                 "P01"
