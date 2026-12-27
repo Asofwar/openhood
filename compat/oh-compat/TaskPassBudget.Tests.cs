@@ -26,10 +26,7 @@ public static class TaskPassBudgetTests
             && TaskPassBudget.LivePassMillis() == TaskPassBudget.DefaultLivePassMillis
             && TaskPassBudget.LoadPassMillis() == TaskPassBudget.DefaultLoadPassMillis, "defaults");
 
-        Require(TaskPassBudget.WorkerWait(90000, 60000) == 60000, "a worker wait stops at the hang limit");
-        Require(TaskPassBudget.WorkerWait(400, 60000) == 400, "and at the rest of the pass");
-        Require(TaskPassBudget.WorkerWait(-3, 60000) == 0, "an exhausted pass does not wait");
-        Require(TaskPassBudget.WorkerWait(long.MaxValue, int.MaxValue) == int.MaxValue, "no overflow");
+        AwaitWorker();
 
         var profile = new TaskPassProfile();
         Require(profile.Summary() == "managed task passes 0, total 0 ms, longest 0 ms, slow 0", "empty profile");
@@ -46,6 +43,43 @@ public static class TaskPassBudgetTests
             && summary.Split(';').Length == TaskPassProfile.SlowPassCapacity + 1, "the slow pass list is bounded");
         Require(Throws(() => profile.Record("live", 0, 0, -1)), "negative duration");
         return 0;
+    }
+
+    // A worker that keeps its permit until `end`. It gets one millisecond of
+    // processor time per second until it blocks.
+    private static int Turn(long end, long blocked, bool measured, out long now, out string told)
+    {
+        long clock = 1000;
+        long start = clock;
+        var reports = new System.Text.StringBuilder();
+        int idle = TaskPassBudget.AwaitWorker(60000,
+            millis =>
+            {
+                clock += Math.Min((long)millis, start + end - clock);
+                return clock - start >= end ? 1 : 0;
+            },
+            () => measured ? Math.Min(clock - start, blocked) / 1000 : -1,
+            () => clock,
+            millis => reports.Append(millis).Append(' '));
+        now = clock - start;
+        told = reports.ToString();
+        return idle;
+    }
+
+    private static void AwaitWorker()
+    {
+        long now;
+        string told;
+        Require(Turn(400, 400, true, out now, out told) == 1 && now == 400 && told == "", "a short turn");
+        Require(Turn(200000, 200000, true, out now, out told) == 1 && now == 200000,
+            "a turn that works past the hang limit on a slow computer goes on");
+        Require(told == "60000 120000 180000 ", "and is reported once per hang limit");
+        Require(Turn(long.MaxValue / 2, 0, true, out now, out told) == 0 && now >= 60000 && now <= 65000,
+            "a worker that never works is reported after the hang limit");
+        Require(Turn(long.MaxValue / 2, 100000, true, out now, out told) == 0 && now >= 160000 && now <= 165000,
+            "and one that blocks later, a hang limit after its last work");
+        Require(Turn(long.MaxValue / 2, 0, false, out now, out told) == 0 && now == 60000,
+            "a worker without a measured time has the hang limit alone");
     }
 
     private static bool Throws(Action action)

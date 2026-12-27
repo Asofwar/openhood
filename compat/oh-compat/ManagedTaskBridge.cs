@@ -911,17 +911,17 @@ namespace OpenHood.Compat
             }
         }
 
-        // Load and activation passes may run one long world-loading task, so
-        // their worker wait is the pass budget. Live passes cap each worker by
-        // the hang limit to report a deadlock without waiting for the budget.
+        // A worker of a load or activation pass may wait long for the world, so
+        // there the pass budget is the hang limit too. Live passes have a short
+        // one to report a deadlock without waiting for the budget.
         private static int DispatchPass(long through, int dispatchLimit, int timeoutMillis, int hang,
             Func<bool> enteredLiveState, Stopwatch timer, ref int count)
         {
+            long excused = 0;
             while (count < dispatchLimit && (enteredLiveState == null || !enteredLiveState()))
             {
                 CheckFailures();
-                long remaining = timeoutMillis - timer.ElapsedMilliseconds;
-                if (remaining <= 0)
+                if (timer.ElapsedMilliseconds - excused >= timeoutMillis)
                     throw new TimeoutException("Managed schedule did not reach tick " + through
                         + " within its " + timeoutMillis + " ms pass budget.");
 
@@ -936,13 +936,15 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("Native scheduler rejected dispatch.");
                 }
 
-                remaining = timeoutMillis - timer.ElapsedMilliseconds;
-                uint wait = TaskPassBudget.WorkerWait(remaining, hang);
-                int idle = Native.WaitUntilIdle(wait);
+                long began = timer.ElapsedMilliseconds;
+                int idle = TaskPassBudget.AwaitWorker(hang, Native.WaitUntilIdle, () => Native.WorkerTime(id),
+                    () => timer.ElapsedMilliseconds,
+                    millis => BootTrace.Stage("Managed task " + id + " has been at work for " + millis + " ms"));
                 if (idle == 0)
-                    throw new TimeoutException("Managed task " + id + " did not release its permit within "
-                        + wait + " ms" + (hang < timeoutMillis && wait >= hang ? " (hang limit)." : " (pass budget)."));
+                    throw new TimeoutException("Managed task " + id + " neither worked nor released its permit for "
+                        + hang + " ms (hang limit).");
                 RequireSuccess(idle, "wait for worker");
+                excused += Math.Max(0, timer.ElapsedMilliseconds - began - TaskPassBudget.TurnChargeMillis);
                 BootTrace.RetireDestroyedWorkers();
                 // A threaded task's timer can expire later in this very pass.
                 RetireLegacyTasks(false);
@@ -1709,6 +1711,9 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_wait_idle", ExactSpelling = true)]
             internal static extern int WaitUntilIdle(uint timeoutMillis);
+
+            [DllImport(Module, EntryPoint = "oh_task_worker_time", ExactSpelling = true)]
+            internal static extern long WorkerTime(ulong id);
 
             [DllImport(Module, EntryPoint = "oh_task_now", ExactSpelling = true)]
             internal static extern ulong Now();
