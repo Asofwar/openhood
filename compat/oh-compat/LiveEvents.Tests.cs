@@ -11,7 +11,9 @@ using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Careers;
 using Sims3.Gameplay.Core;
+using Sims3.Gameplay.Objects.HobbiesSkills;
 using Sims3.Gameplay.Objects.Vehicles;
+using Sims3.Gameplay.PetSystems;
 using Sims3.Gameplay.Services;
 using Sims3.Gameplay.Situations;
 using Sims3.Gameplay.Utilities;
@@ -62,6 +64,12 @@ public static class LiveEventsTests
         VerifyAlarm();
         VerifyBuffEnd();
         VerifyWork();
+        VerifyStorm();
+        VerifyWildHorse();
+        VerifyAccident();
+        VerifyAnotherDeath();
+        VerifyExplosion();
+        VerifyTemperature();
         Console.WriteLine("Live events check passed.");
         return 0;
     }
@@ -526,6 +534,110 @@ public static class LiveEventsTests
     }
 
     // The game's clock stands in the editor: each frame shows the same minute.
+    // The kind and the intensity of the weather reach the game together.
+    private static void VerifyStorm()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP8);
+        Sims3.Gameplay.Seasons.SeasonsManager.CurrentWeather = Weather.Sunny;
+        object events = Request("weather:snow-heavy,weather:fog-heavy@2");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Sims3.Gameplay.Seasons.SeasonsManager.Forced == "Snow Heavy 3", "three hours of heavy snow");
+        RequireOnly("EVENT_START 1 weather:snow-heavy in game minute 1: the weather is Sunny, Snow is requested");
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Logged("EVENT_REFUSED 2 weather:fog-heavy@2 'fog-heavy' is unknown"), "only rain and snow have a strength");
+    }
+
+    // The game fills the pool of wild horses last, so an empty one is filled
+    // by the game's own creator, but only where the town may have them.
+    private static void VerifyWildHorse()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP5);
+        PetPoolConfig.Allowed = false;
+        object events = Request("wild-horse,wild-horse@2");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 wild-horse the game keeps no WildHorse in this town; needs EP5");
+        Require(PetPoolManager.Pool.Count == 0, "nothing is made for such a town");
+        PetPoolConfig.Allowed = true;
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 2 wild-horse@2 in game minute 2: it is in the world; participants Tarpan");
+        Require(PetPoolManager.Pool.Count == 1, "the horse belongs to the pool");
+    }
+
+    // The chance is the game's own again as soon as the Sim is done, and a
+    // home without a laboratory gets one.
+    private static void VerifyAccident()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP7);
+        Queries.Objects.Clear();
+        object events = Request("accident:chemistry");
+        ada.LotHome.Mailbox = new Mailbox(90) { Position = new Vector3 { x = 9 } };
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 accident:chemistry in game minute 1: Ada Lane 0x0000000000000001 runs DiscoverPotion");
+        Require(Sims3.Gameplay.GlobalFunctions.Made == "319E4F1D:38000000:98A49D at 9 in room 0", "the catalog's laboratory");
+        Require(ChemistryLab.Chance == 1000, "the potion fails for certain");
+        ada.InteractionQueue.InteractionList.Clear();
+        Observe(events, 2);
+        Require(ChemistryLab.Chance == 2 && Logged("EVENT_END 1 "), "the tuning of the game is back");
+        Queries.Objects.Clear();
+    }
+
+    private static void VerifyAnotherDeath()
+    {
+        object events = Request("death-other:old-age,death-other:old-age@2");
+        var lot = ada.LotCurrent = ada.LotHome;
+        var guest = new Sim("Bo Guest", 2) { LotHome = new Lot(8), LotCurrent = lot };
+        LotManager.Actors.Add(new Sim("Far Away", 3) { LotHome = new Lot(8), LotCurrent = new Lot(8) });
+        LotManager.Actors.Add(guest);
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(ada.Killed == null && guest.Killed == "OldAge", "the selected Sim lives on");
+        RequireOnly("EVENT_START 1 death-other:old-age in game minute 1: alive, KillSim is not in the queue; participants Bo Guest");
+        Observe(events, 2);
+        Simulator.RunTasks();
+        Require(Logged("EVENT_REFUSED 2 death-other:old-age@2 nobody else on the home lot can be killed now"),
+            "one Sim dies once");
+    }
+
+    private static void VerifyExplosion()
+    {
+        object events = Request("explosion:shower");
+        var shower = new Shower();
+        Queries.Objects.Clear();
+        Queries.Objects.AddRange(new object[] { new Chair(), shower });
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 explosion:shower in game minute 1: Shower 0x000000000000002A is about to explode");
+        shower.HasBeenDestroyed = true;
+        Observe(events, 2);
+        Require(Logged("EVENT_END 1 explosion:shower after 1 game minutes: Shower 0x000000000000002A is blown up"),
+            "the end of the object is the end of the event");
+        Queries.Objects.Clear();
+    }
+
+    private static void VerifyTemperature()
+    {
+        object events = Request("temperature:heat,temperature:cold@2");
+        ada.IsOutside = false;
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 temperature:heat no Sim of the household is outside; needs EP8");
+        ada.IsOutside = true;
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 2 temperature:cold@2 in game minute 2: the Sim is at -90 of 100; participants Ada Lane");
+        Require(Sims3.Gameplay.Seasons.SeasonsManager.Override == 0, "a frost");
+        Sims3.Gameplay.Utilities.SimClock.Time.Ticks += 360;
+        Observe(events, 3);
+        Require(Logged("EVENT_END 2 ") && Sims3.Gameplay.Seasons.SeasonsManager.Override == null,
+            "the town has its own temperature again");
+        Sims3.Gameplay.Utilities.SimClock.Time.Ticks = 0;
+    }
+
     private static void VerifyEditor()
     {
         object events = Request("cas:edit-30");
@@ -801,7 +913,7 @@ public static class LiveEventsTests
         foreach (byte[] image in images)
             assemblies.Add(Assembly.Load(AssemblyRewriter.Rewrite(image)));
         var compat = typeof(BootTrace).Assembly;
-        foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable", "LiveEventHousehold" })
+        foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable", "LiveEventWorld", "LiveEventHousehold" })
             RuntimeHelpers.RunClassConstructor(compat.GetType("OpenHood.Compat." + name, true).TypeHandle);
         object game = Activator.CreateInstance(compat.GetType("OpenHood.Compat.LiveGame", true), Any, null,
             new object[] { assemblies.ToArray(), null }, null);
@@ -834,7 +946,13 @@ public static class LiveEventsTests
             "ProductVersion/EP1 EP2 EP3 EP4 EP5 EP6 EP7 EP8 EP9 EP10 EP11", "Weather/Rain", "Season/Summer",
             "GameObjectHitType/Terrain", "Utilities.TimeUnit/Hours Minutes", "OutfitCategories/Everyday",
             "Situations.Party+PartyType/NpcParty", "Careers.OccupationNames/Business", "Interactions.InteractionPriorityLevel/UserDirected High",
-            "PetSystems.PetPoolType/StrayCat StrayDog WildHorse Unicorn", "ActorSystems.Origin/None",
+            "Core.Terrain+TeleportMeHere", "Interfaces.IMagicGnomeEvil",
+            "Objects.HobbiesSkills.ChemistryLab+DiscoverPotion", "Objects.HobbiesSkills.Inventing.InventionWorkbench+Invent",
+            "Objects.Miscellaneous.TimePortal", "PrecipitationIntensity/Light Moderate Heavy", "Weather/Snow RevivingSprinkle",
+            "Seasons.SeasonsDebugFlag/TemperatureOverride", "Autonomy.CommodityKind/Temperature", "Roles.Role+RoleType/Deer Raccoon",
+            "Skills.IsDetonatableResult/CanDetonate", "Controller.LongTermRelationshipTypes/Enemy",
+            "ActorSystems.BuffNames/Frostbitten Sunburnt Suntanned OnFire",
+            "PetSystems.PetPoolType/StrayCat StrayDog WildHorse Unicorn NPCDeer NPCRaccoon", "ActorSystems.Origin/None",
             "ActorSystems.BuffNames/Germy", "Services.ServiceType/Burglar Repoman FakeMetaAutonomy Magician", "Opportunities.OpportunityNames",
             "CAS.SimDescription+DeathType/None MummyCurse Meteor Thirst HauntingCurse Transmuted JellyBeanDeath Freeze Robot "
                 + "BluntForceTrauma Ranting Shark ScubaDrown MermaidDehydrated HumanStatue WateryGrave InvisibleSim FutureUrnstoneHologram "
@@ -923,12 +1041,27 @@ namespace Sims3.SimIFace
         public override string ToString() { return x.ToString(); }
     }
 
-    public enum ProductVersion { EP2, EP3, EP8, EP11 }
+    public enum ProductVersion { EP2, EP3, EP5, EP7, EP8, EP11 }
+    public enum Weather { Sunny, Rain, Snow, RevivingSprinkle }
+    public enum PrecipitationIntensity { None, Light, Moderate, Heavy }
+    public enum WorldType { Base }
+    public enum WorldName { AuroraSkies }
+
+    public struct ResourceKey
+    {
+        public readonly string Text;
+        public ResourceKey(ulong instance, uint type, uint group)
+        {
+            Text = type.ToString("X") + ":" + group.ToString("X") + ":" + instance.ToString("X");
+        }
+    }
 
     public static class GameUtils
     {
         public static readonly HashSet<ProductVersion> Packs = new HashSet<ProductVersion>();
         public static bool IsInstalled(ProductVersion pack) { return Packs.Contains(pack); }
+        public static WorldType GetCurrentWorldType() { return WorldType.Base; }
+        public static WorldName GetCurrentWorld() { return WorldName.AuroraSkies; }
     }
 
     public static class Queries
@@ -1020,6 +1153,13 @@ namespace Sims3.SimIFace
     {
         public static Predicate<ulong> Bare;
         public static bool LotIsEmpty(ulong lot) { return Bare(lot); }
+
+        public struct FindGoodLocationParams
+        {
+            public readonly Vector3 Start;
+            public int RequiredRoomID;
+            public FindGoodLocationParams(Vector3 start) { Start = start; RequiredRoomID = -1; }
+        }
     }
 }
 
@@ -1213,6 +1353,9 @@ namespace Sims3.Gameplay.Abstracts
         public bool StaysAfterEvict() { return Stays; }
         public Vector3 Position { get; set; }
         public bool IsOutside { get; set; }
+        public bool Charred { get; set; }
+        public Core.Lot LotCurrent { get; set; }
+        public void AddToWorld() { }
         public readonly ObjectComponents.RepairableComponent Repairable = new ObjectComponents.RepairableComponent();
     }
 }
@@ -1372,6 +1515,15 @@ namespace Sims3.Gameplay.Interactions
 
 namespace Sims3.Gameplay.Autonomy
 {
+    public enum CommodityKind { Temperature }
+
+    public sealed class Motives
+    {
+        private float temperature;
+        public float GetValue(CommodityKind kind) { return temperature; }
+        public void SetValue(CommodityKind kind, float value) { temperature = value; }
+    }
+
     public sealed class InteractionObjectPair
     {
         public InteractionObjectPair(Interactions.InteractionDefinition definition, Interfaces.IGameObject target)
@@ -1491,7 +1643,7 @@ namespace Sims3.Gameplay.Careers
 
 namespace Sims3.Gameplay.ActorSystems
 {
-    public enum BuffNames { Germy, OnFire }
+    public enum BuffNames { Germy, OnFire, Frostbitten, Sunburnt, Suntanned }
 
     public sealed class BuffInstance
     {
@@ -1516,6 +1668,13 @@ namespace Sims3.Gameplay.ActorSystems
     {
         public readonly List<Interactions.InteractionInstance> InteractionList =
             new List<Interactions.InteractionInstance>();
+
+        public bool Add(Interactions.InteractionInstance entry) { InteractionList.Add(entry); return true; }
+    }
+
+    public static class SimTemperature
+    {
+        public static bool IsFrozenSolid(Sim sim) { return false; }
     }
 }
 
@@ -1557,11 +1716,117 @@ namespace Sims3.Gameplay.StoryProgression
     }
 }
 
+namespace Sims3.Gameplay
+{
+    public static class GlobalFunctions
+    {
+        public static string Made;
+
+        public static Interfaces.IGameObject CreateObjectOutOfWorld(ResourceKey key)
+        {
+            Made = key.Text;
+            var made = new Objects.HobbiesSkills.ChemistryLab();
+            Queries.Objects.Add(made);
+            return made;
+        }
+
+        public static bool PlaceAtGoodLocation(Interfaces.IGameObject made, World.FindGoodLocationParams where, bool destroy)
+        {
+            Made += " at " + where.Start + " in room " + where.RequiredRoomID;
+            return true;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.PetSystems
+{
+    public enum PetPoolType { WildHorse }
+
+    public sealed class PetPoolConfig
+    {
+        public static bool Allowed;
+        public bool IsWorldAllowed(WorldType type, WorldName name) { return Allowed; }
+    }
+
+    public static class PetPoolManager
+    {
+        public static readonly List<SimDescription> Pool = new List<SimDescription>();
+        public static List<SimDescription> GetPetsByType(PetPoolType type) { return Pool.Count == 0 ? null : Pool; }
+        public static PetPoolConfig GetPetPoolConfig(PetPoolType type) { return new PetPoolConfig(); }
+        private static SimDescription CreatePetByType(PetPoolType type) { return new SimDescription { FullName = "Tarpan" }; }
+        public static bool AddPet(PetPoolType type, SimDescription pet) { Pool.Add(pet); return true; }
+    }
+
+    public static class WildHorses
+    {
+        public static void SpawnWildHorse(SimDescription horse) { new Sim(horse, 60); }
+    }
+}
+
+namespace Sims3.Gameplay.Skills
+{
+    public enum IsDetonatableResult { CanDetonate, CantDetonate }
+
+    public static class InventingSkill
+    {
+        public static IsDetonatableResult IsDetonateable(Abstracts.GameObject target)
+        {
+            return target.HasBeenDestroyed ? IsDetonatableResult.CantDetonate : IsDetonatableResult.CanDetonate;
+        }
+
+        public static bool DetonateObject(Abstracts.GameObject target) { return true; }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.HobbiesSkills
+{
+    public sealed class ChemistryLab : Abstracts.GameObject
+    {
+        public ChemistryLab() : base(50) { }
+        public static int Chance { get { return DiscoverPotion.kChanceForDiscoverFail; } }
+
+        private sealed class DiscoverPotion : Interactions.InteractionInstance
+        {
+            public static int kChanceForDiscoverFail = 2;
+            public static readonly Interactions.InteractionDefinition Singleton = new Definition();
+
+            private sealed class Definition : Interactions.InteractionDefinition
+            {
+                public Interactions.InteractionTestResult Test(ref Interactions.InteractionInstanceParameters parameters,
+                    ref Sims3.UI.GreyedOutTooltipCallback tooltip)
+                {
+                    return Interactions.InteractionTestResult.Pass;
+                }
+
+                public Interactions.InteractionInstance CreateInstanceFromParameters(
+                    ref Interactions.InteractionInstanceParameters parameters)
+                {
+                    return new DiscoverPotion();
+                }
+            }
+        }
+    }
+}
+
 namespace Sims3.Gameplay.Seasons
 {
+    public enum SeasonsDebugFlag { TemperatureOverride }
+
     public static class SeasonsManager
     {
+        public static string Forced;
+        public static float? Override;
+        public static bool DEBUG_EnabledNoInstantiate { get { return true; } }
+        public static Weather CurrentWeather { get; set; }
         public static bool CanSimBeStruckByLightning(Sim sim) { return true; }
+        public static void Debug_SetTemperatureOverride(float temperature) { Override = temperature; }
+        public static void Debug_AddFlags(SeasonsDebugFlag flag) { }
+        public static void Debug_RemoveFlags(SeasonsDebugFlag flag) { Override = null; }
+
+        public static void ForceRequestSnowWithIntensity(PrecipitationIntensity intensity, float hours)
+        {
+            Forced = "Snow " + intensity + " " + hours;
+        }
     }
 }
 
@@ -1573,9 +1838,12 @@ namespace Sims3.Gameplay.Actors
 
         public string Killed;
 
-        public Sim(string name, ulong id) : base(id)
+        public Sim(string name, ulong id) : this(new SimDescription { FullName = name }, id) { }
+
+        public Sim(SimDescription who, ulong id) : base(id)
         {
-            SimDescription = new SimDescription { FullName = name, CreatedSim = this };
+            SimDescription = who;
+            who.CreatedSim = this;
             InteractionQueue = new ActorSystems.InteractionQueue();
         }
 
@@ -1596,7 +1864,8 @@ namespace Sims3.Gameplay.Actors
         public Lot LotHome { get; set; }
         public OutfitCategories CurrentOutfitCategory { get; set; }
         public ActorSystems.InteractionQueue InteractionQueue { get; private set; }
-        public bool CanBeKilled() { return true; }
+        public bool CanBeKilled() { return Killed == null; }
+        public readonly Autonomy.Motives Motives = new Autonomy.Motives();
 
         public bool Kill(SimDescription.DeathType cause)
         {

@@ -325,16 +325,34 @@ namespace OpenHood.Compat
             new LiveEventEntry("weather", 2, "EP8 and a town with seasons", Weather),
             new LiveEventEntry("season", 2, "EP8 and a town with seasons", Season),
             new LiveEventEntry("lightning", 2, "EP8; the Sim must be outside without a roof", Lightning),
+            new LiveEventEntry("rainbow", 2, "EP8 and a town with seasons", run =>
+            {
+                HasSeasons(run);
+                LiveEventWorld.Rainbow(run);
+            }),
+            new LiveEventEntry("temperature", 2, "EP8, a town with seasons and a Sim of the household outside", run =>
+            {
+                HasSeasons(run);
+                LiveEventWorld.Temperature(run);
+            }),
+            new LiveEventEntry("outside", 2, "a mailbox at home and a Sim of the household indoors",
+                LiveEventWorld.GoOutside),
             new LiveEventEntry("holiday", 2, "EP8 and the home town", HolidayToday),
             new LiveEventEntry("trick-or-treat", 2, "EP8 and a child or teen of another household at home", TrickOrTreat),
             new LiveEventEntry("fire", 3, "the selected Sim on the home lot", StartFire),
             new LiveEventEntry("breakdown", 3, "an unbroken object on the home lot that can break", Breakdown),
-            new LiveEventEntry("electrocution", 3, "a Sim that can be killed", run => Die(run, "Electrocution")),
+            new LiveEventEntry("electrocution", 3, "a Sim that can be killed", run => Die(run, "Electrocution", LiveEventSteps.Selected(run))),
+            new LiveEventEntry("accident", 3, "EP7 for chemistry or EP2 for inventing, and room at the mailbox",
+                LiveEventWorld.Accident),
+            new LiveEventEntry("explosion", 3, "an object on the home lot that the game would detonate",
+                LiveEventWorld.Explosion),
             new LiveEventEntry("buff", 3, "a Sim that can have the moodlet", GiveBuff),
             new LiveEventEntry("burglar", 4, "no burglar on the way", run => Send(run, "Burglar")),
             new LiveEventEntry("repo-man", 4, "no repo man on the way", run => Send(run, "Repoman")),
             new LiveEventEntry("service", 4, "a service that is not on the way", run => Send(run, null)),
-            new LiveEventEntry("death", 5, "a Sim that can be killed", run => Die(run, null)),
+            new LiveEventEntry("death", 5, "a Sim that can be killed", run =>
+                Die(run, null, LiveEventSteps.Selected(run))),
+            new LiveEventEntry("death-other", 5, "another Sim on the home lot that can be killed", DieAnother),
             new LiveEventEntry("ghost", 5, "an urnstone or tombstone whose ghost is not out", RaiseGhost),
             new LiveEventEntry("welcome-wagon", 6, "the option for the welcome wagon", run =>
                 AtMailbox(run, WelcomeWagon, "Situations.WelcomeWagonSituation")),
@@ -350,7 +368,8 @@ namespace OpenHood.Compat
             new LiveEventEntry("parents-leave", 6, "EP4, the home town, and a teen with grown Sims in the household", run =>
                 WithSelected(run, "EP4", ParentsLeave, "Situations.ParentsLeavingTownSituation")),
             new LiveEventEntry("stray", 7, "EP5 and a stray that is not in the world", Stray),
-            new LiveEventEntry("wild-horse", 7, "EP5 and a wild horse that is not in the world", WildHorse),
+            new LiveEventEntry("wild-horse", 7, "EP5 and a town where wild horses live", WildHorse),
+            new LiveEventEntry("wildlife", 7, "EP5, a home lot and a town where the animal lives", LiveEventWorld.Wildlife),
             new LiveEventEntry("unicorn", 7, "EP5, the home town and a unicorn in its pool", Unicorn),
             new LiveEventEntry("minor-pet", 7, "EP5 and a spawner that is active at this hour", run =>
                 Spawn(run, "minorpet")),
@@ -377,6 +396,9 @@ namespace OpenHood.Compat
                 AtWork(run, CareerOffer, "opportunity")),
             new LiveEventEntry("opportunity", 9, "an opportunity the selected Sim may have", Opportunity),
             new LiveEventEntry("object", 10, "an object on the home lot with this debug interaction", ObjectEvent),
+            new LiveEventEntry("place", 10, "a mailbox at home with room beside it", LiveEventWorld.PlaceObject),
+            new LiveEventEntry("evil-gnome-mail", 10, "EP8 and a household without an evil gnome", LiveEventWorld.EvilGnome),
+            new LiveEventEntry("time-portal", 10, "EP11 and a town without a time portal", LiveEventWorld.TimePortal),
             new LiveEventEntry("story", 11, "a household or Sim the action fits", TownStory),
             new LiveEventEntry("cas", 12, "live mode; except for new, a Sim in an outfit the editor takes", EditSim),
             new LiveEventEntry("household", 13, "the choice of a household and a household of the town",
@@ -404,7 +426,7 @@ namespace OpenHood.Compat
         }
 
         // Most of the game's switches for a home lot are on its mailbox.
-        private static object Mailbox(LiveEvent run)
+        internal static object Mailbox(LiveEvent run)
         {
             object mailbox = run.Game.Call(MailboxOf, null, LiveEventSteps.Home(run));
             LiveEventSteps.Require(run, mailbox != null, "the home lot has no mailbox");
@@ -503,8 +525,12 @@ namespace OpenHood.Compat
         {
             HasSeasons(run);
             var game = run.Game;
-            object wanted = LiveEventSteps.Choose(run, "Weather", "Rain");
-            game.Call(ForceWeather, null, wanted, 3f);
+            object wanted;
+            if (!LiveEventWorld.Storm(run, out wanted))
+            {
+                wanted = LiveEventSteps.Choose(run, "Weather", "Rain");
+                game.Call(ForceWeather, null, wanted, 3f);
+            }
             bool seen = false;
             run.Follow(null, () =>
             {
@@ -611,7 +637,7 @@ namespace OpenHood.Compat
         }
 
         // Every word of the argument is in the name of the class.
-        private static bool Named(string type, string argument)
+        internal static bool Named(string type, string argument)
         {
             type = type.ToLowerInvariant();
             return argument == null || Array.TrueForAll(argument.ToLowerInvariant().Split('-', '_'), type.Contains);
@@ -657,10 +683,10 @@ namespace OpenHood.Compat
         }
 
         // The game offers each cause only with its expansion and to its kind of Sim.
-        private static void Die(LiveEvent run, string kind)
+        private static void Die(LiveEvent run, string kind, object sim)
         {
             var game = run.Game;
-            object sim = LiveEventSteps.Selected(run), who = game.Description(sim);
+            object who = game.Description(sim);
             string cause = kind ?? LiveEventSteps.Choose(run, DeathType, null).ToString();
             string pack = cause == "MummyCurse" ? "EP1" : cause == "Meteor" ? "EP2" : cause == "Thirst" ? "EP3"
                 : cause == "HumanStatue" || cause == "WateryGrave" ? "EP6" : cause == "HauntingCurse" || cause == "Transmuted" || cause == "JellyBeanDeath" ? "EP7"
@@ -681,6 +707,21 @@ namespace OpenHood.Compat
                 + LiveDeath.Refusal(game.Type(Sim).Assembly, sim));
             LiveEventSteps.Require(run, (bool)game.Call(Kill, sim, cause), "Sim.Kill(" + cause + ") returned False");
             Dying(run, sim, who);
+        }
+
+        // Several deaths of one session need several Sims. The household comes first.
+        private static void DieAnother(LiveEvent run)
+        {
+            var game = run.Game;
+            object first = LiveEventSteps.Selected(run), lot = LiveEventSteps.Home(run);
+            bool pet = (run.Argument ?? "").StartsWith("pet", StringComparison.OrdinalIgnoreCase);
+            var sims = game.Family;
+            sims.AddRange(LiveGame.Items(game.Get(LiveEventSteps.Actors)));
+            object other = sims.Find(sim => !ReferenceEquals(sim, first)
+                && ReferenceEquals(game.Get(LiveEventSteps.LotCurrent, sim), lot)
+                && game.Is(IsHuman, game.Description(sim)) != pet && (bool)game.Call(CanBeKilled, sim));
+            LiveEventSteps.Require(run, other != null, "nobody else on the home lot can be killed now");
+            Die(run, null, other);
         }
 
         private static void Dying(LiveEvent run, object sim, object who)
@@ -772,7 +813,7 @@ namespace OpenHood.Compat
         }
 
         // Animals wait in pools as descriptions without a Sim in the world.
-        private static object Waiting(LiveEvent run, string pool)
+        internal static object Waiting(LiveEvent run, string pool)
         {
             return LiveGame.Items(run.Game.Call(PetsOf, null, pool))
                 .Find(item => run.Game.Get(CreatedSim, item) == null);
@@ -793,14 +834,12 @@ namespace OpenHood.Compat
 
         private static void WildHorse(LiveEvent run)
         {
-            LiveEventSteps.Pack(run, "EP5");
-            object horse = Waiting(run, "WildHorse");
-            LiveEventSteps.Require(run, horse != null, "no wild horse waits in the town's pool");
+            object horse = LiveEventWorld.FromPool(run, "WildHorse");
             run.Game.Call(SpawnHorse, null, horse);
             InWorld(run, horse, "the horse is about to age, or no lot is good for it");
         }
 
-        private static void InWorld(LiveEvent run, object animal, string missing)
+        internal static void InWorld(LiveEvent run, object animal, string missing)
         {
             var game = run.Game;
             LiveEventSteps.Require(run, game.Get(CreatedSim, animal) != null, missing);
