@@ -10,6 +10,7 @@ struct SceneLight {
     terrain_fog_color: vec4<f32>,
     terrain_water_parameters: vec4<f32>,
     terrain_water_color: vec4<f32>,
+    // Presence flag, sine and cosine of the lot's yaw, glow of the night.
     diffuse_probe: vec4<f32>,
     raw_color: vec4<f32>,
     sun_color: vec4<f32>,
@@ -123,6 +124,8 @@ fn parcel_color(input: VertexOutput, rgb: vec3<f32>) -> vec3<f32> {
 
 // A fragment below this alpha is left out.
 var<private> cutout: f32 = 0.3;
+// Minus one in the mirrored views of a reflection capture.
+var<private> winding: f32 = 1.0;
 
 // Lights a main-pass surface with the exterior rig once the diffuse probe exists:
 // probe ambient plus the authored sun color times the cosine term.
@@ -130,7 +133,7 @@ fn shade_exterior_material(
     input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
     direct_subtraction: vec3<f32>,
 ) -> vec3<f32> {
-    let face_normal = cross(dpdy(input.world), dpdx(input.world));
+    let face_normal = winding * cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let lot_normal = select(-normal, normal, front);
     if color.a < cutout { discard; }
@@ -418,8 +421,19 @@ fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     if authored_material.alpha_test.z == 3.0 {
         return encode_scene_lighting(sample_object_color(input).rgb, 0.0);
     }
+    return shade_capture(input, sample_object_color(input), front);
+}
+
+// A capture for an hour of the day has its light, any other one that of a model.
+fn shade_capture(input: VertexOutput, color: vec4<f32>, front: bool) -> vec4<f32> {
     // Cubemap faces use left-handed views, which reverse winding on screen.
-    return shade_scene_material(input, sample_object_color(input), !front, 1.0, -1.0, 0.0);
+    if sunlight.diffuse_probe.x <= 0.0 {
+        return shade_scene_material(input, color, !front, 1.0, -1.0, 0.0);
+    }
+    winding = -1.0;
+    let lit = shade_exterior_material(input, color, !front, 1.0, vec3(0.0));
+    if input.world.y < input.waterline { discard; }
+    return encode_scene_lighting(lit, 0.0);
 }
 
 fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
@@ -437,12 +451,14 @@ fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility:
 @fragment
 fn shaded_baked_lot(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let albedo = textureSample(diffuse, diffuse_sampler, input.uv);
-    let occlusion = textureSample(material_aux, diffuse_sampler, input.uv).a;
+    // The color of this map is the light of windows and lamps at night.
+    let baked = textureSample(material_aux, diffuse_sampler, input.uv);
     let face_normal = select(-1.0, 1.0, front) * cross(dpdy(input.world), dpdx(input.world));
     let lot_normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     if albedo.a < 0.5 { discard; }
     let world_normal = rotate_y(lot_normal, sunlight.diffuse_probe.yz);
-    let lit = albedo.rgb * (0.5 + 0.5 * occlusion) * exterior_lighting(lot_normal, world_normal, 1.0);
+    let light = baked.rgb * sunlight.diffuse_probe.w + exterior_lighting(lot_normal, world_normal, 1.0);
+    let lit = albedo.rgb * (0.5 + 0.5 * baked.a) * light;
     return encode_scene_lighting(mix(parcel_color(input, lit), sunlight.terrain_fog_color.rgb, input.terrain_fog), 0.0);
 }
 
@@ -607,11 +623,16 @@ fn sample_far_world(
     let far_layer = world_paint.far_layers[index];
     let light_layer = world_paint.light_layers[index];
     var world_visibility = ordinary_visibility;
-    if use_far_light && light_layer != 0xffffffffu {
-        let alpha = textureSampleGrad(
+    var glow = vec3(0.0);
+    if light_layer != 0xffffffffu && (use_far_light || sunlight.diffuse_probe.w > 0.0) {
+        let light = textureSampleGrad(
             world_far_lights, world_composite_sampler, uv, light_layer, dx, dy,
-        ).a;
-        world_visibility = far_light_visibility(input.world, alpha, input.far_light_weight);
+        );
+        // The color of this map is the light of the street lamps at night.
+        glow = light.rgb * sunlight.diffuse_probe.w;
+        if use_far_light {
+            world_visibility = far_light_visibility(input.world, light.a, input.far_light_weight);
+        }
     }
     var color: vec3<f32>;
     if far_layer != 0xffffffffu {
@@ -630,7 +651,7 @@ fn sample_far_world(
             world_far_normals, world_composite_sampler, uv, normal_layer, dx, dy,
         );
         let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
-        mapped_lighting = vec4(lighting, 1.0);
+        mapped_lighting = vec4(lighting + glow, 1.0);
     }
     return WorldPaintSample(color, ordinary_visibility - world_visibility, mapped_lighting, true);
 }
@@ -776,9 +797,7 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
 
 @fragment
 fn shaded_terrain_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade_scene_material(
-        input, sample_terrain_paint(input, false, 1.0, false).color, !front, 1.0, -1.0, 0.0,
-    );
+    return shade_capture(input, sample_terrain_paint(input, false, 1.0, false).color, front);
 }
 
 // MeteorShadow uses the animated silhouette in light space at a fixed

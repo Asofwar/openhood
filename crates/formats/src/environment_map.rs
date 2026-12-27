@@ -18,10 +18,16 @@ const SCALE: f32 = 1.5;
 /// The rows that OpenHood reads.
 #[derive(Clone, Copy, Debug)]
 pub enum Row {
+    /// The light of the sun and the moon on the world.
+    SunMoonLight = 0,
+    AmbientSkyTop = 2,
+    AmbientSkyBottom = 4,
     Water = 7,
     /// The reflection of the sun and the moon in the water.
     SunMoonReflection = 9,
+    SkyLight = 17,
     HorizonLight = 19,
+    SkyDark = 21,
     HorizonDark = 23,
 }
 

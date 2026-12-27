@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
     Arc,
@@ -33,7 +34,6 @@ struct Face {
 }
 
 struct ExteriorDiffuse {
-    dome: [[f32; 3]; 2],
     fallback_bytes: u64,
     fallback_source: Option<PreparedCube>,
     fallback: Option<TextureView>,
@@ -63,10 +63,38 @@ pub struct SceneProbe {
     sky: Option<ExteriorSky>,
     raw_capture_color: bool,
     diffuse_filter: [f32; 2],
-    /// The unfiltered faces of the last capture.
-    captured: Option<[Vec<[u8; 4]>; FACE_COUNT]>,
+    /// The light the captures from now on are for.
+    light: CaptureLight,
+    /// The capture before the last one, as long as it still shows, and the last.
+    captures: [Option<Capture>; 2],
+    /// How much the last capture shows against the one before, of 255.
+    blend: u8,
+    /// The blend that is uploaded.
+    shown: Option<u8>,
     refilter: Refilter,
 }
+
+/// The light of the hour that a capture is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaptureLight {
+    /// Ambient light from above and below that the diffuse cube starts from.
+    pub dome: [[f32; 3]; 2],
+    /// Color of the sun or the moon. Without one the capture keeps the plain
+    /// white light of a model.
+    pub sun: Option<[f32; 3]>,
+}
+
+/// A finished capture and what is made of it.
+struct Capture {
+    /// The unfiltered faces.
+    pixels: [Vec<[u8; 4]>; FACE_COUNT],
+    dome: [[f32; 3]; 2],
+    specular: PreparedCube,
+    diffuse: Option<PreparedCube>,
+}
+
+/// The sky changes in steps of this many 255ths from one capture to the next.
+const BLEND_STEP: u8 = 4;
 
 /// When the last capture gets a changed filter.
 #[derive(Default)]
@@ -166,7 +194,10 @@ impl SceneProbe {
             sky: None,
             raw_capture_color: false,
             diffuse_filter: diffuse_probe::STOCK_FILTER,
-            captured: None,
+            light: CaptureLight::default(),
+            captures: [None, None],
+            blend: u8::MAX,
+            shown: None,
             refilter: Refilter::default(),
         })
     }
@@ -227,6 +258,30 @@ impl SceneProbe {
         });
     }
 
+    /// Replaces the gradient of a configured sky for the next capture.
+    pub fn set_capture_gradient(&mut self, gradient: SkyGradient) {
+        if let Some(sky) = &mut self.sky {
+            sky.gradient = gradient;
+        }
+    }
+
+    /// The light of the next capture. It must not change while one runs.
+    pub fn set_capture_light(&mut self, light: CaptureLight) {
+        self.light = light;
+    }
+
+    /// How much the last capture shows against the one before it, from zero
+    /// to one. The next [`Self::poll`] applies it.
+    pub fn set_capture_blend(&mut self, weight: f32) {
+        let steps = f32::from(u8::MAX / BLEND_STEP);
+        let step = (weight.clamp(0., 1.) * steps) as u8;
+        self.blend = if weight >= 1. {
+            u8::MAX
+        } else {
+            step * BLEND_STEP
+        };
+    }
+
     /// Reports whether the sky reference has been uploaded for a capture.
     pub fn has_capture_sky(&self) -> bool {
         self.sky.as_ref().is_some_and(|sky| sky.pass.is_some())
@@ -266,14 +321,12 @@ impl SceneProbe {
         fallback: PreparedCube,
     ) -> Result<()> {
         ensure!(
-            dome.iter()
-                .flatten()
-                .all(|value| (0.0..=1.0).contains(value)),
+            (dome.iter().flatten()).all(|value| value.is_finite() && *value >= 0.),
             "invalid exterior diffuse dome"
         );
         let fallback_bytes = prepared_cube_bytes(&fallback);
+        self.light.dome = dome;
         self.diffuse = Some(ExteriorDiffuse {
-            dome,
             fallback_bytes,
             fallback_source: Some(fallback),
             fallback: None,
@@ -323,12 +376,15 @@ impl SceneProbe {
         preview: &PreviewRenderer,
     ) -> Result<bool> {
         if self.refilter.take_due(Instant::now()) {
-            if let Some(pixels) = self.captured.take() {
-                let filtered = self.filter_diffuse((device, queue), &pixels);
-                self.captured = Some(pixels);
-                filtered?;
+            let filter = self.diffuse_filter;
+            for capture in self.captures.iter_mut().flatten() {
+                if capture.diffuse.is_some() {
+                    capture.filter(self.resolution, filter)?;
+                }
             }
+            self.shown = None;
         }
+        self.show((device, queue), preview)?;
         let Some(pending) = &self.pending else {
             return Ok(false);
         };
@@ -350,30 +406,52 @@ impl SceneProbe {
             });
         self.readback.unmap();
         let pixels = pixels?;
-        let prepared = probe_mips::prepare(pixels.clone(), self.resolution)?;
-        self.cube = Some(preview.upload_cube(device, queue, &prepared)?);
-        let filtered = self.filter_diffuse((device, queue), &pixels);
-        self.captured = Some(pixels);
+        let mut capture = Capture {
+            specular: probe_mips::prepare(pixels.clone(), self.resolution)?,
+            pixels,
+            dome: self.light.dome,
+            diffuse: None,
+        };
+        let filtered = if self.diffuse.is_some() {
+            capture.filter(self.resolution, self.diffuse_filter)
+        } else {
+            Ok(())
+        };
+        self.captures.rotate_left(1);
+        self.captures[1] = Some(capture);
+        self.blend = u8::MAX;
+        self.shown = None;
         self.refilter = Refilter::default();
+        self.show((device, queue), preview)?;
         filtered?;
         Ok(true)
     }
 
-    fn filter_diffuse(
+    /// Uploads the captures in their present blend unless it is shown already.
+    fn show(
         &mut self,
         (device, queue): (&Device, &Queue),
-        pixels: &[Vec<[u8; 4]>; FACE_COUNT],
+        preview: &PreviewRenderer,
     ) -> Result<()> {
-        let Some(state) = &mut self.diffuse else {
+        if self.shown == Some(self.blend) {
+            return Ok(());
+        }
+        let [before, Some(last)] = &self.captures else {
             return Ok(());
         };
-        let [top, bottom] = state.dome;
-        let cube =
-            diffuse_probe::prepare(pixels, self.resolution, top, bottom, self.diffuse_filter)
-                .context("filter exterior diffuse capture")?;
-        state.captured = Some(cube_texture_view(&upload_cube_texture(
-            device, queue, &cube,
-        )?));
+        self.shown = Some(self.blend);
+        let before = before.as_ref().filter(|_| self.blend < u8::MAX);
+        let specular = before.map(|before| blend(&before.specular, &last.specular, self.blend));
+        let specular = specular.as_ref().unwrap_or(&last.specular);
+        self.cube = Some(preview.upload_cube(device, queue, specular)?);
+        if let Some((state, cube)) = self.diffuse.as_mut().zip(last.diffuse.as_ref()) {
+            let blended = (before.and_then(|before| before.diffuse.as_ref()))
+                .map(|before| blend(before, cube, self.blend));
+            let cube = blended.as_ref().unwrap_or(cube);
+            state.captured = Some(cube_texture_view(&upload_cube_texture(
+                device, queue, cube,
+            )?));
+        }
         Ok(())
     }
 
@@ -398,6 +476,29 @@ impl SceneProbe {
         let diffuse = self.diffuse.as_ref()?;
         diffuse.captured.as_ref().or(diffuse.fallback.as_ref())
     }
+}
+
+impl Capture {
+    fn filter(&mut self, resolution: u32, filter: [f32; 2]) -> Result<()> {
+        let [top, bottom] = self.dome;
+        let cube = diffuse_probe::prepare(&self.pixels, resolution, top, bottom, filter)
+            .context("filter exterior diffuse capture")?;
+        self.diffuse = Some(cube);
+        Ok(())
+    }
+}
+
+/// Two cubes of one size, `weight` of 255 of the second one.
+fn blend(before: &PreparedCube, last: &PreparedCube, weight: u8) -> PreparedCube {
+    let mut cube = last.clone();
+    let [old, new] = [u8::MAX - weight, weight].map(u16::from);
+    let mips = (cube.faces.iter_mut().flatten()).zip(before.faces.iter().flatten());
+    for (mip, before) in mips {
+        for (byte, &before) in mip.data.iter_mut().zip(&before.data) {
+            *byte = ((u16::from(before) * old + u16::from(*byte) * new) / 255) as u8;
+        }
+    }
+    cube
 }
 
 fn prepared_cube_bytes(cube: &PreparedCube) -> u64 {
@@ -465,6 +566,9 @@ impl SceneRenderer {
             .try_normalize()
             .context("invalid light direction")?;
         prepare_batches(queue, scene)?;
+        // Until the first capture is done the reserve cube lights the scene.
+        let hour = probe.light.sun.zip(probe.diffuse_cube());
+        let (sin, cos) = probe_yaw.sin_cos();
         let params = LightParameters {
             projections: Default::default(),
             camera_depth: [0.0; 4],
@@ -477,9 +581,11 @@ impl SceneRenderer {
             terrain_fog_color: [0.; 4],
             terrain_water_parameters: [0.; 4],
             terrain_water_color: [0.; 4],
-            diffuse_probe: [0.; 4],
+            diffuse_probe: [u8::from(hour.is_some()) as f32, sin, cos, 0.],
             raw_color: [u8::from(probe.raw_capture_color) as f32, 0., 0., 0.],
-            sun_color: [1.; 4],
+            sun_color: Vec3::from_array(hour.map_or([1.; 3], |(sun, _)| sun))
+                .extend(1.)
+                .to_array(),
             probe_light: [1., 0., 0., 0.],
             lot_tint: [1., 1., 1., 0.],
             black_light: [[0.; 4]; 2],
@@ -488,6 +594,10 @@ impl SceneRenderer {
             &self.resources.lighting_buffer,
             0,
             bytemuck::bytes_of(&params),
+        );
+        let lighting = hour.map_or_else(
+            || Cow::Borrowed(&self.resources.lighting),
+            |(_, cube)| self.resources.lighting_for_scene(device, None, Some(cube)),
         );
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Exterior reflection face"),
@@ -518,7 +628,7 @@ impl SceneRenderer {
                 sky.draw_face(&mut pass, index, vertex_count);
             }
             pass.set_bind_group(0, &face.camera, &[]);
-            pass.set_bind_group(2, &self.resources.lighting, &[]);
+            pass.set_bind_group(2, lighting.as_ref(), &[]);
             draw_batches(
                 preview,
                 &mut pass,
@@ -654,6 +764,98 @@ mod tests {
         // The fade takes at least 300 ms, and slow sleeps only add steps.
         assert!((3..10).contains(&cubes.len()), "{} cubes", cubes.len());
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_capture_has_the_light_of_its_hour_and_fades_in_from_the_last_one() -> Result<()> {
+        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let pixel = |[r, g, b]: [u8; 3]| PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![r, g, b, 255],
+        };
+        let white = preview.upload_image(&device, &queue, &pixel([255; 3]));
+        let materials = preview.bind_images([&white]);
+        let mesh = preview.upload(&device, &quad(), &materials, &[Some(0); 2])?;
+        let surfaces = [StaticBatch {
+            mesh: &mesh,
+            parts: None,
+        }];
+        let scene = SceneBatches {
+            surfaces: &surfaces,
+            objects: None,
+        };
+        let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.1, 100.])?;
+        let light = SceneLight {
+            toward_light: [0., 0., -1.],
+            shadows: false,
+            timestamps: false,
+        };
+        let mut probe = SceneProbe::new(&device, &preview, 16)?;
+        let black = PreparedCube {
+            faces: std::array::from_fn(|_| vec![pixel([0; 3])]),
+        };
+        probe.configure_exterior_diffuse([[0.; 3]; 2], black)?;
+        probe.prepare_diffuse_fallback(gpu)?;
+        probe.set_raw_capture_color(true);
+        let mut capture = |sun, dome| {
+            probe.set_capture_light(CaptureLight {
+                dome,
+                sun: Some(sun),
+            });
+            renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
+            device.poll(PollType::wait_indefinitely())?;
+            assert!(probe.poll(gpu, &preview)?);
+            let last = probe.captures[1].as_ref().context("no capture")?;
+            let brightest = last.pixels[4].iter().map(|pixel| pixel[0]).max();
+            anyhow::Ok((brightest, probe.diffuse_cube().cloned()))
+        };
+        // The white quad has the color of the sun alone, no fixed ambient.
+        let (evening, first) = capture([0.8, 0., 0.], [[0.4; 3]; 2])?;
+        assert_eq!(evening, Some(204));
+        let (night, second) = capture([0.2, 0., 0.], [[0.; 3]; 2])?;
+        // The reflection in use, 0.4 and a little of the red, is its ambient.
+        assert!((153..175).contains(&night.unwrap_or_default()), "{night:?}");
+        assert_ne!(first, second);
+        // Between two steps nothing is uploaded.
+        let mut shown = Vec::new();
+        for step in 0..100_u8 {
+            probe.set_capture_blend(f32::from(step) / 1000.);
+            assert!(!probe.poll(gpu, &preview)?);
+            let cube = probe.diffuse_cube().cloned();
+            if shown.last() != Some(&cube) {
+                shown.push(cube);
+            }
+        }
+        assert_eq!(shown.len(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn two_captures_blend_byte_by_byte() {
+        let cube = |byte: u8| PreparedCube {
+            faces: std::array::from_fn(|_| {
+                vec![PreparedTexture {
+                    size: [1, 1],
+                    row_pitch: 4,
+                    layout: PixelLayout::Rgba8,
+                    data: vec![byte, 0, 255, 255],
+                }]
+            }),
+        };
+        let mixed = |weight| blend(&cube(200), &cube(100), weight).faces[3][0].data[0];
+        assert_eq!([0, 51, 255].map(mixed), [200, 180, 100]);
+        assert_eq!(
+            blend(&cube(1), &cube(2), 8).faces[0][0].data[1..],
+            [0, 255, 255]
+        );
     }
 
     #[test]
