@@ -8,9 +8,10 @@
 
 use std::sync::Mutex;
 
-use oh_world::lot_weather::Haze;
+use oh_world::lot_weather::{Haze, WaterLight};
 
 mod noon;
+mod water;
 
 /// Sky hours between two random cloudiness values, unless the sky settings
 /// say otherwise.
@@ -73,6 +74,8 @@ pub(crate) struct StateFiles {
     pub(crate) sky_ini: String,
     /// `Sky_<state>Light`: the shared light and fog of such worlds.
     pub(crate) light_ini: String,
+    /// `Sky_<state>Sea`: the shared colors of the water of such worlds.
+    pub(crate) sea_ini: String,
 }
 
 /// The settings files of the five sky states for a world. The future world
@@ -92,6 +95,7 @@ pub(crate) fn state_files(world_mode: u32, prefix: &str) -> [StateFiles; 5] {
         ),
         sky_ini: format!("Sky_{}Sky", SKY_STATES[index]),
         light_ini: format!("Sky_{}Light", SKY_STATES[index]),
+        sea_ini: format!("Sky_{}Sea", SKY_STATES[index]),
     })
 }
 
@@ -316,6 +320,34 @@ static CLOUDS: Mutex<Option<Clouds>> = Mutex::new(None);
 
 /// The sky states of the mounted world, none until one mounts.
 static NOON: Mutex<Option<[Result<noon::Noon, String>; 5]>> = Mutex::new(None);
+
+/// The day of the water under the clear sky of the mounted world.
+static WATER: Mutex<Option<water::Day>> = Mutex::new(None);
+
+/// A world mounted: reads the day of its water. No weather changes it here.
+pub(crate) fn read_water(
+    files: &[StateFiles; 5],
+    map: impl Fn(&str) -> Option<Vec<u8>>,
+    ini: impl Fn(&str) -> Option<Vec<u8>>,
+) {
+    let day = water::read(&files[0], map, ini)
+        .inspect_err(|error| eprintln!("SKY_WATER_FAIL {error}"))
+        .ok();
+    *WATER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = day;
+}
+
+/// What the sky gives the water at game hour `hours` of a day between the
+/// `sunrise` and `sunset` of the season.
+pub(crate) fn water(hours: f32, sunrise: f32, sunset: f32) -> WaterLight {
+    let day = WATER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (day.as_ref())
+        .and_then(|day| day.at(hours, sunrise, sunset))
+        .unwrap_or_default()
+}
 
 /// A world mounted: reads what each of its sky states does to the distance.
 /// `map` reads an environment map and `ini` a settings file, both by name.

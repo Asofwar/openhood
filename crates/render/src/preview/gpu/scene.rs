@@ -675,6 +675,9 @@ impl SceneRenderer {
         let pools: Vec<_> = (pools.into_iter())
             .map(|(batch, water)| (batch.mesh, water))
             .collect();
+        for (_, water) in &seas {
+            water.prepare(queue, camera, direction);
+        }
         let refract = !(effects.indicators.is_empty() && ghosts.is_empty() && pools.is_empty());
         {
             let mut pass = scene_pass(

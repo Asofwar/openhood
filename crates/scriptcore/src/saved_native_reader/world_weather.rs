@@ -386,6 +386,7 @@ pub(crate) fn snapshot(id: u64) -> Result<Snapshot> {
         foliage_color: values[index::FOLIAGE_COLOR],
         precipitation: precipitation(reader, &values),
         haze: crate::clouds::haze(values[index::FOG], values[index::PRECIPITATION_FOG]),
+        water: weather::water(hour, &values),
     };
     Ok(Snapshot {
         environment,
