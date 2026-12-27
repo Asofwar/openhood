@@ -203,6 +203,38 @@ mod tests {
         assert_eq!(area[1], r.client_area(grid).unwrap()[1] - 2.);
     }
 
+    /// The list of towns in the main menu: filled in a grid of one row, made
+    /// larger, then scrolled.
+    #[test]
+    fn a_resized_or_scrolled_grid_of_windows_is_laid_out_with_the_next_frame() {
+        let mut r = WindowRegistry::new();
+        let (grid, _) = r.create(GRID_CLASS).unwrap();
+        let entries: Vec<_> = (0..5).map(|_| r.create(TEXT_CLASS).unwrap().0).collect();
+        let windows = Mutex::new(r);
+        let events = |_: UiEvent| {};
+        add_child(&windows, &events, MAIN_WINDOW, grid);
+        store_area(&windows, &events, grid, [0., 0., 240., 20.]);
+        for (row, &entry) in (0..).zip(&entries) {
+            set_cell_window(&windows, &events, grid, 0, row, entry, true);
+        }
+        refresh(&windows, &events, grid);
+        let shown = || {
+            let r = lock(&windows);
+            (0..entries.len())
+                .filter(|&row| r.windows[&entries[row]].flags & 1 != 0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(), [0]);
+
+        store_area(&windows, &events, grid, [0., 0., 240., 60.]);
+        refresh_stale(&windows, &events);
+        assert_eq!(shown(), [0, 1, 2]);
+
+        scroll_cells(&windows, &events, grid, 1, 2).unwrap();
+        refresh_stale(&windows, &events);
+        assert_eq!(shown(), [2, 3, 4]);
+    }
+
     #[test]
     fn text_shares_coordinates_and_replacement_with_window_cells() {
         let mut r = WindowRegistry::new();

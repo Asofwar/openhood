@@ -99,6 +99,12 @@ impl Roads {
         mut footprint: impl FnMut(u64) -> Result<bool, Unsupported>,
     ) -> Result<Option<BridgeDeck>, Unsupported> {
         for bridge in self.network.bridges.iter().rev() {
+            // A spline that keeps its shape tells without the slots that the
+            // bridge is elsewhere.
+            let spline = self.network.spline(bridge.spline);
+            if spline.is_some_and(|s| s.flag_b && !Curve::new(s).in_box(point)) {
+                continue;
+            }
             if let Some(deck) = self.setup_bridge(bridge, &mut slots)? {
                 if deck.within(point, width, &mut footprint)? {
                     return Ok(Some(deck));
@@ -191,6 +197,17 @@ mod tests {
             locked.bridge_at([15., 0.], |_| Ok(Some(SLOTS)), |_| Err(Unsupported)),
             Ok(Some(SLOTS))
         );
+    }
+
+    #[test]
+    fn a_far_bridge_that_keeps_its_shape_needs_no_slots() {
+        let at = |locked, z| {
+            network(locked).bridge_at([15., z], |_| Err(Unsupported), |_| Err(Unsupported))
+        };
+        assert_eq!(at(true, 100.), Ok(None));
+        assert_eq!(at(true, 0.), Err(Unsupported));
+        // The slots move this one, so it may be anywhere.
+        assert_eq!(at(false, 100.), Err(Unsupported));
     }
 
     #[test]

@@ -904,3 +904,10 @@ fn button_only_capture_keeps_hover_free_and_notifies_the_previous_owner() {
         ]
     );
 }
+
+#[test]
+fn a_frame_without_a_lot_hands_over_the_queued_input() {
+    assert_eq!(oh_queue_ui_mouse_v1(pointer_at(MOVE, 0.5, 0.5)), 1);
+    crate::windows::oh_ui_menu_frame_v1();
+    assert!(lock(&WINDOWS).input.queue.is_empty());
+}

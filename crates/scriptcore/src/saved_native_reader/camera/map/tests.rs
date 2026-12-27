@@ -62,9 +62,73 @@ fn reader<T>(read: impl FnOnce(&mut Reader) -> T) -> T {
     read(READERS.lock().unwrap().active.as_mut().unwrap())
 }
 
-fn tick() {
-    reader(|r| r.scene_clock = Instant::now() - Duration::from_secs(2));
+fn frame(seconds: f32) {
+    reader(|r| r.scene_clock = Instant::now() - Duration::from_secs_f32(seconds));
     process_sound_completions();
+}
+
+/// A second in the longest steps that a camera takes.
+fn second() {
+    frame(0.5);
+    frame(0.5);
+}
+
+fn tick() {
+    second();
+    second();
+}
+
+/// Flies from one side of the town to the other and then up to the map, as the
+/// scripts do when a new game starts. Gives the eye, the target and the number
+/// of frames of the flight.
+fn entrance(seconds: f32) -> ([f32; 3], [f32; 3], usize) {
+    const PATH: &[u8] = b"[1_0]\nPosition=(-100,120,900)\nRotation=(-8,95,0)\nFOV=55
+[1_6]\nPosition=(400,200,950)\nRotation=(-20,103,0)\nFOV=55
+[1_13]\nPosition=(600,600,700)\nRotation=(-55,135,0)\nFOV=45";
+    let mut end = None;
+    mounted(|| {
+        scene(16.);
+        reader(|r| r.camera_controls.flight = camera::flight::Flight::of(PATH));
+        camera::flight::start(1, false);
+        assert_eq!(events(), [(2, 6, 0)]);
+        let mut frames = 0;
+        while reader(|r| r.camera_controller_type) == 6 {
+            assert_eq!(events(), []);
+            frame(seconds);
+            frames += 1;
+        }
+        // The scripts open the map when they hear of the end of the flight.
+        assert_eq!(events(), [(2, 1, 0), (1, 1, 0)]);
+        enable(1.);
+        while reader(|r| r.camera_transition.active()) {
+            frame(seconds);
+        }
+        assert!((camera::zoom() - 80.).abs() < 0.01);
+        end = Some((camera::position(), camera::target(), frames));
+    });
+    end.unwrap()
+}
+
+#[test]
+fn the_flight_over_the_town_ends_in_one_view_with_short_and_with_long_frames() {
+    let (eye, target, _) = entrance(1. / 60.);
+    for seconds in [0.1, 0.35, 0.5, 3., 48.] {
+        let (other_eye, other_target, _) = entrance(seconds);
+        for (a, b) in eye
+            .iter()
+            .chain(&target)
+            .zip(other_eye.iter().chain(&other_target))
+        {
+            assert!((a - b).abs() < 0.01, "{seconds}: {other_eye:?} {eye:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_frame_moves_the_camera_by_half_a_second_only() {
+    let (.., half) = entrance(0.5);
+    assert_eq!(half, 26);
+    assert_eq!(entrance(48.).2, half);
 }
 
 #[test]
@@ -102,7 +166,7 @@ fn guard_precedes_argument_validation_and_repeated_requests_leave_the_curve_runn
         assert_eq!(reader(|r| advance(r, 0.5)), None);
         assert_eq!(camera::zoom(), 71.);
         enable(42.);
-        tick();
+        frame(0.5);
         assert_eq!(camera::zoom(), 80.);
         assert!(reader(|r| r.camera_transition.active()));
         tick();
@@ -174,7 +238,7 @@ fn only_an_accepted_external_pose_discards_the_sky_centre_and_curve() {
         scene(8.);
         camera::set_position_and_target([0., -3., 4.], [0.; 3]);
         enable(1.);
-        tick();
+        second();
         assert_ne!(camera::lod_interest_position(), [0.; 3]);
         assert_eq!(camera::target(), [0.; 3]);
         let view = camera::view();
@@ -263,7 +327,7 @@ fn direct_zoom_can_cross_both_mode_boundaries_without_a_saved_return_pose() {
         assert_eq!(events(), [(4, 1, 0)]);
         lerp(79., -100., -100., 1.);
         assert_eq!(events(), [(3, 1, 1)]);
-        tick();
+        second();
         assert_eq!(camera::zoom(), 79.);
         tick();
         assert_eq!(camera::zoom(), 80.);

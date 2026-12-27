@@ -8,6 +8,8 @@ pub const RSLT_TYPE: u32 = 0xd304_4521;
 const SLOT_MATRIX_SIZE: usize = 48;
 const SLOT_TABLE: &str = "RSLT slot table";
 const SLOT_MATRIX: &str = "RSLT slot matrix";
+/// A containment slot with this flag floats on the water of the world.
+const ON_WATER: u32 = 0x0080_0000;
 
 /// A slot authored in an RSLT v4 resource.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,7 +27,7 @@ pub struct StaticSlot {
 }
 
 /// Parsed slot rows from an RSLT v4 resource.
-#[derive(Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SlotTable {
     /// The routing slots in serialized order.
     pub routing: Vec<StaticSlot>,
@@ -56,6 +58,17 @@ impl SlotTable {
             .find(|slot| slot.name_hash == name)
     }
 
+    /// Puts the slots that float on the water at `height`, the height of the
+    /// water in the frame of the owner. They then are slots like any other.
+    pub fn float(&mut self, height: f32) {
+        for slot in &mut self.containment {
+            if let Some(flags) = slot.flags.as_mut().filter(|flags| **flags & ON_WATER != 0) {
+                *flags &= !ON_WATER;
+                slot.matrix[1][3] = height;
+            }
+        }
+    }
+
     /// A bone selector searches slots with a joint binding. Routing slots
     /// carry a static matrix even when a bone hash is present in the file.
     pub fn bone_slot(&self, bone: u32) -> Option<&StaticSlot> {
@@ -71,7 +84,8 @@ impl SlotTable {
 
     /// Resolves a static attachment using the runtime's routing-before-containment lookup.
     ///
-    /// Rows requiring slot offsets or live floor geometry remain unsupported.
+    /// Rows with an authored offset have no answer, and those on the water only
+    /// after [`Self::float`].
     pub fn static_placement_matrix(&self, name: u32) -> Option<[[f32; 4]; 3]> {
         if name == 0 {
             return None;
@@ -81,7 +95,7 @@ impl SlotTable {
             .iter()
             .chain(&self.containment)
             .find(|slot| slot.name_hash == name)?;
-        (slot.offset.is_none() && slot.flags.unwrap_or(0) & 0x0080_0000 == 0).then_some(slot.matrix)
+        (slot.offset.is_none() && slot.flags.unwrap_or(0) & ON_WATER == 0).then_some(slot.matrix)
     }
 
     /// The slot an attachment by name uses: the first row with the name in
@@ -90,7 +104,7 @@ impl SlotTable {
         match self.named_slot(name) {
             // Bit 30 of a containment row only selects the link kind the
             // native world receives; the attached pose does not read it.
-            Some(slot) if slot.offset.is_some() || slot.flags.unwrap_or(0) & 0x0080_0000 != 0 => {
+            Some(slot) if slot.offset.is_some() || slot.flags.unwrap_or(0) & ON_WATER != 0 => {
                 Err(Error::Invalid("unsupported attachment slot adjustment"))
             }
             slot => Ok(slot),
@@ -261,6 +275,19 @@ mod tests {
         }
         chunk.extend_from_slice(&0u32.to_le_bytes());
         chunk
+    }
+
+    #[test]
+    fn a_slot_on_the_water_takes_the_height_of_the_water() {
+        let mut table = parse_slot_table(&rcol(&mixed_block())).unwrap();
+        // The second row has the flag.
+        assert_eq!(table.static_placement_matrix(9), None);
+        table.float(-1.5);
+        let mut floating = FIRST_MATRIX;
+        floating[1][3] = -1.5;
+        assert_eq!(table.static_placement_matrix(9), Some(floating));
+        assert_eq!(table.attachment_slot(9).unwrap().unwrap().matrix, floating);
+        assert_eq!(table.containment[0].matrix, SECOND_MATRIX);
     }
 
     #[test]

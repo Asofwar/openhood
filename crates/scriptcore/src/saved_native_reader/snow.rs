@@ -89,7 +89,7 @@ fn snowy() -> bool {
 
 pub(super) use super::roof_above::greenhouse_center;
 
-fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
+pub(super) fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
     greenhouse_center(reader, lot).is_some_and(|[cx, _, cz]| {
         (x - cx).powi(2) + (z - cz).powi(2) < GREENHOUSE_RADIUS * GREENHOUSE_RADIUS
     })

@@ -669,10 +669,18 @@ pub(in crate::saved_native_reader) fn attach(
     let Some(key) = owner.slot_resource else {
         return Ok(MISSING_SLOT);
     };
-    let Some(table) = crate::slots::find_slot_resource(key, |bytes| Ok(parse_slot_table(bytes)?))?
+    let Some(mut table) =
+        crate::slots::find_slot_resource(key, |bytes| Ok(parse_slot_table(bytes)?))?
     else {
         return Ok(MISSING_SLOT);
     };
+    let sea = reader
+        .routing
+        .as_ref()
+        .and_then(|routing| routing.sea_level);
+    if let (Some(sea), Some(owner)) = (sea, world.transform_pose(parent)) {
+        table.float(sea - owner.position[1]);
+    }
     let Some(slot) = table.named_slot(name) else {
         return Ok(MISSING_SLOT);
     };
@@ -719,8 +727,9 @@ pub(in crate::saved_native_reader) fn attach(
     let bases = super::super::motion::shape_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
     // The body composes the slot's static frame, not the joint's pose.
-    // `attachment_slot` refused rows with an authored adjustment or a
-    // height correction, so the static frame is the whole record frame.
+    // `attachment_slot` refused rows with an authored adjustment, and a row
+    // on the water has its height, so the static frame is the whole record
+    // frame.
     let status = match (offset, &joint) {
         (offset, Some(_)) => {
             let identity = NativeTransform {

@@ -211,6 +211,14 @@ pub(crate) fn advance_ui_frame() {
     effects::advance_ui_frame();
 }
 
+/// Runs the UI frame of a session without a world. The frame of a lot does it
+/// for all other sessions.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_ui_menu_frame_v1() {
+    advance_ui_frame();
+}
+
 /// Roots the bridge to `Sims3.UI.UIManager.ProcessEventCallback`. Native
 /// events require a live script UI object. The headless host starts posting
 /// events once the bridge is rooted.
