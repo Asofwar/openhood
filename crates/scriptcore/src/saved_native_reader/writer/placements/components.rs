@@ -2,8 +2,8 @@
 //! data. Moving a placement between managers also moves its local key references.
 use super::{Id, Keys, Ordinals, Reader, SourceRow, Writer, SCRIPT};
 use crate::saved_native_reader::{
-    component_queries::playback::save::Owner, footprints::ObjectFootprint, map_tag,
-    INITIAL_MODEL_BOUNDS, RUNNING_LOCATION,
+    component_queries::playback::save::Owner, footprints::ObjectFootprint, lot_state::trees,
+    map_tag, INITIAL_MODEL_BOUNDS, RUNNING_LOCATION,
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -329,6 +329,23 @@ fn model(
     Ok(data)
 }
 
+/// Writes the plants of a tree as they stand now after the key and the object
+/// of its row. An owner without plants keeps the row it has.
+fn stand(reader: &Reader, id: u64, row: &mut Vec<u8>) -> Result<()> {
+    const HEAD: usize = 6;
+    let plants = trees::standing(reader, id).unwrap_or_default();
+    if plants.is_empty() && row.len() > HEAD {
+        return Ok(());
+    }
+    row.truncate(HEAD);
+    row.extend(u32::try_from(plants.len())?.to_le_bytes());
+    for (columns, size) in &plants {
+        let values = columns.iter().flatten().chain([size]);
+        row.extend(values.copied().flat_map(f32::to_le_bytes));
+    }
+    Ok(())
+}
+
 fn script(class: &str, allow_update: bool) -> Result<Vec<u8>> {
     let mut data = 6u32.to_le_bytes().to_vec();
     data.extend(u32::try_from(class.len())?.to_le_bytes());
@@ -564,18 +581,19 @@ pub(super) fn encode(
                 );
                 bytes.extend(keys.index(model)?.to_le_bytes());
                 bytes.extend((id as u32).to_le_bytes());
-                bytes.extend(u32::try_from(extra.plants.len())?.to_le_bytes());
-                for (columns, scale) in &extra.plants {
-                    bytes.extend(columns.iter().flatten().copied().flat_map(f32::to_le_bytes));
-                    bytes.extend(scale.to_le_bytes());
-                }
+                stand(reader, id, bytes)?;
             }
             EFFECT if bytes.is_empty() => {
                 bytes.extend(keys.index(None)?.to_le_bytes());
                 bytes.extend(0u32.to_be_bytes());
             }
-            TREE | EFFECT if moved => {
-                remap(bytes, 0, &original.keys, keys)?;
+            TREE | EFFECT => {
+                if moved {
+                    remap(bytes, 0, &original.keys, keys)?;
+                }
+                if *kind == TREE {
+                    stand(reader, id, bytes)?;
+                }
             }
             _ => {}
         }
@@ -1069,6 +1087,107 @@ mod tests {
         assert_eq!(saved()?, (lite(8), [1., 0.5, 0.5, 0.5]));
         reader::set_light_color(SAVED, 0., 0.25, 1.);
         assert_eq!(saved()?, (lite(8), [1., 0., 0.25, 1.]));
+        Ok(())
+    }
+
+    /// The rows of a tree hold where its plants stand when the game is saved,
+    /// not where they stood when it was loaded or bought.
+    #[test]
+    fn a_tree_is_written_where_it_stands() -> anyhow::Result<()> {
+        use oh_formats::lot::KeyTable;
+        use oh_world::native_objects::{NativeObjects, NativeSpatialComponents, NativeTransform};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let object = NativeObjectState {
+            guid: 9,
+            spatial: NativeSpatialComponents {
+                tree: true,
+                ..Default::default()
+            },
+            transform: Some(NativeTransform {
+                position: [4., 1., 5.],
+                rotation: [0., 0., 0., 1.],
+                parent: None,
+            }),
+            destination_frame: Some(Default::default()),
+            ..empty_object()
+        };
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([object.clone()])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let model = oh_dbpf::Tgi {
+            type_id: oh_formats::speedtree::SPT,
+            group: 2,
+            instance: 5,
+        };
+        let stand = |x: f32| {
+            let axis = |i| std::array::from_fn(|j| f32::from(u8::from(i == j)));
+            [axis(0), axis(1), axis(2), [x, 1., 5., 1.]]
+        };
+        // The row of a file, with a key that this test does not look at.
+        let row = |plants: &[(f32, f32)]| {
+            let mut row = vec![7, 0, 9, 0, 0, 0];
+            row.extend((plants.len() as u32).to_le_bytes());
+            for &(x, size) in plants {
+                let values = stand(x).into_iter().flatten().chain([size]);
+                row.extend(values.flat_map(f32::to_le_bytes));
+            }
+            row
+        };
+        let mut readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let mut written = |plants: &[(f32, f32)], old: Option<Vec<u8>>| {
+            let live = reader.components.entry(9).or_default();
+            live.transfer = Some(Box::new(reader::inventory::Extras {
+                plants: plants.iter().map(|&(x, size)| (stand(x), size)).collect(),
+                ..Default::default()
+            }));
+            let group = oh_formats::lot::PlantGroup {
+                model,
+                object_id_low: 9,
+                instances: vec![],
+            };
+            live.tree = Some(Box::new(reader::route_candidates::Tree::from_group(&group)));
+            let table = KeyTable {
+                keys: Default::default(),
+                tail: &[],
+            };
+            let mut keys = super::super::Keys::new(&[], table);
+            let original = old.map(|bytes| super::SourceRow {
+                alternate: None,
+                keys: keys.input.clone(),
+                parts: vec![(super::TREE, bytes)],
+                script: None,
+                sequence: 0,
+            });
+            let versions = [(super::TREE, 0), (super::TRANSFORM, 0)].into();
+            let mut writer = super::Writer::default();
+            let parts =
+                super::encode(reader, &mut writer, &object, original, &mut keys, &versions)?;
+            let tree = parts.into_iter().find(|(kind, _)| *kind == super::TREE);
+            anyhow::Ok(tree.unwrap().1)
+        };
+
+        let bought = written(&[(0., 0.5)], None)?;
+        assert_eq!(bought[2..], row(&[(4., 0.5)])[2..]);
+        // The two plants of a saved tree move together.
+        let moved = written(&[(1., 0.5), (3., 2.)], Some(row(&[(1., 0.5), (3., 2.)])))?;
+        assert_eq!(moved, row(&[(4., 0.5), (6., 2.)]));
+        // Another tree joined this one, which stays where it was.
+        let joined = written(&[(4., 0.5), (8., 1.)], Some(row(&[(4., 0.5)])))?;
+        assert_eq!(joined, row(&[(4., 0.5), (8., 1.)]));
+        // The axes of an owner that did not move round differently.
+        let kept = [(4.0001, 0.5)];
+        assert_eq!(written(&kept, Some(row(&kept)))?, row(&kept));
+        // A row without plants or with ones that cannot be read stays.
+        assert_eq!(written(&[], Some(row(&[(4., 1.)])))?, row(&[(4., 1.)]));
         Ok(())
     }
 

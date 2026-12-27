@@ -61,6 +61,9 @@ pub(crate) fn snapshot(id: u64) -> Option<State> {
             .cloned()
             .unwrap_or_default(),
     };
+    if let Some(plants) = super::lot_state::trees::standing(reader, id) {
+        state.extra.plants = plants;
+    }
     let resources = match reader.footprints.get(&id) {
         Some(ObjectFootprint::Saved(v)) => {
             state.footprint = Some((v.registered, v.states.clone()));
@@ -145,7 +148,11 @@ pub(crate) fn install(id: u64, mut saved: State, replaced: bool) -> Option<()> {
         saved.extra.compositors.clear();
         saved.extra.inline.clear();
     }
-    if let Some(model) = plant.filter(|_| saved.tree) {
+    // A stream without plants leaves the one of the new object.
+    if saved.extra.plants.is_empty() {
+        let own = reader.components.get(&id).and_then(|c| c.transfer.as_ref());
+        saved.extra.plants = own.map_or_else(Vec::new, |own| own.plants.clone());
+    } else if let Some(model) = plant.filter(|_| saved.tree) {
         let plants = PlantGroup {
             model,
             object_id_low: id as u32,

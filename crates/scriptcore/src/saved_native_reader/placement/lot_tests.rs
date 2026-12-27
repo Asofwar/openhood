@@ -773,6 +773,15 @@ fn model_request(key: Tgi) -> mounted::Request {
 
 /// A created object, with the Footprint component when it has resource keys.
 fn footprint_request(key: Tgi, footprint: Option<[Option<Tgi>; 2]>) -> mounted::Request {
+    component_request(key, footprint, true)
+}
+
+/// As [`footprint_request`], with or without the Model component.
+fn component_request(
+    key: Tgi,
+    footprint: Option<[Option<Tgi>; 2]>,
+    model: bool,
+) -> mounted::Request {
     use crate::saved_native_reader::{
         add_object_to_managers, publish_object, stage_object, DETACHED_POSITION,
     };
@@ -783,7 +792,7 @@ fn footprint_request(key: Tgi, footprint: Option<[Option<Tgi>; 2]>) -> mounted::
         None,
         footprint,
         true,
-        Appearance::from_catalog(true, true),
+        Appearance::from_catalog(model, true),
     )
     .unwrap();
     assert!(publish_object(object));
