@@ -189,15 +189,17 @@ pub(crate) fn frame(hours: f32, seconds: f32, sunrise: f32, sunset: f32) -> f32 
     crate::clouds::with(|clouds| clouds.update(sky, seconds, values[index::CLOUDINESS_TARGET]))
 }
 
-/// What the sky gives the water at game hour `hour` of the mounted world.
-pub(crate) fn water(hour: f32, values: &[f32]) -> oh_world::lot_weather::WaterLight {
+/// What the sky gives the scene at game hour `hour` of the mounted world.
+pub(crate) fn sky(hour: f32, values: &[f32]) -> crate::clouds::Scene {
     let times =
         crate::save_resource_scope::sky_times().unwrap_or(crate::sky_time::SkyTimes::UNLOADED);
-    crate::clouds::water(
+    crate::clouds::scene(crate::clouds::Moment {
         hour,
-        times.sunrise + values[index::SUNRISE_OFFSET],
-        times.sunset + values[index::SUNSET_OFFSET],
-    )
+        sunrise: times.sunrise + values[index::SUNRISE_OFFSET],
+        sunset: times.sunset + values[index::SUNSET_OFFSET],
+        fog: values[index::FOG],
+        falling: values[index::PRECIPITATION_FOG],
+    })
 }
 
 /// `WeatherControl_SetSettings` with the buffer the compat layer builds

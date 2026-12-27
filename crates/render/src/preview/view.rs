@@ -193,10 +193,7 @@ impl SkyGradient {
     /// Creates a gradient in horizon dark, horizon light, sky dark, sky light order.
     pub fn new(colors: [[f32; 3]; 4], toward_sun: [f32; 3]) -> Result<Self> {
         ensure!(
-            colors
-                .iter()
-                .flatten()
-                .all(|value| (0.0..=1.0).contains(value)),
+            (colors.iter().flatten()).all(|value| value.is_finite() && *value >= 0.),
             "invalid sky gradient color"
         );
         let toward_sun = Vec3::from_array(toward_sun)
@@ -308,6 +305,7 @@ pub struct CameraView {
     pub(super) area_fog: bool,
     /// The picture feeds another view, which applies the curve and the bloom.
     pub(super) for_mirror: bool,
+    pub(super) night_glow: f32,
 }
 
 impl CameraView {
@@ -442,6 +440,7 @@ impl CameraView {
             bloom_ramp: [-1.; 2],
             area_fog: false,
             for_mirror: false,
+            night_glow: 0.,
         }
     }
 
@@ -646,6 +645,12 @@ impl CameraView {
     /// Requires a gamma curve. High resolution doubles the second scratch target.
     pub fn with_bloom(mut self, high_resolution: bool) -> Self {
         self.bloom_high_resolution = Some(high_resolution);
+        self
+    }
+
+    /// How much street lamps and the windows of far houses glow, up to one.
+    pub fn with_night_glow(mut self, glow: f32) -> Self {
+        self.night_glow = glow.clamp(0., 1.);
         self
     }
 

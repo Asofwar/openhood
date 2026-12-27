@@ -92,7 +92,7 @@ impl OpenLot {
             self.objects.clear_saved_placements();
             if let Some(probe) = &mut self.exterior_probe {
                 probe.objects.clear_saved_placements();
-                probe.requested_at = None;
+                probe.scene_changed();
             }
             self.structures = None;
             self.weather.changed_structure();
@@ -143,7 +143,7 @@ impl OpenLot {
             self.structure_issues.extend(cuts.issues);
             if let Some(probe) = &mut self.exterior_probe {
                 probe.objects.set_gates(cuts.gates.clone());
-                probe.requested_at = None;
+                probe.scene_changed();
             }
             self.objects.set_gates(cuts.gates);
         }

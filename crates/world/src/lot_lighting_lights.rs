@@ -115,6 +115,53 @@ impl LightingSun {
     }
 }
 
+/// Decides when the rooms take the light of their windows anew, which costs a
+/// solve of each: by day once it has visibly changed, in the night not at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowSteps {
+    /// Whether it was night, and the direction and color the rooms have.
+    taken: Option<(bool, V3, V3)>,
+    frames: u8,
+}
+
+impl WindowSteps {
+    /// The daylight is looked at in every tenth frame.
+    const FRAMES: u8 = 10;
+    /// Change of all color channels together that shows.
+    const COLOR: f32 = 0.3;
+    /// Cosine of the turn that shows.
+    const TURN: f32 = 0.939;
+
+    /// Whether the rooms ever took a daylight.
+    pub fn started(&self) -> bool {
+        self.taken.is_some()
+    }
+
+    /// Counts a frame. Returns whether the rooms take this light now.
+    pub fn take(&mut self, sun: &LightingSun) -> bool {
+        let night = sun.night();
+        self.frames = (self.frames + 1) % Self::FRAMES;
+        let take = match self.taken {
+            Some((was_night, direction, color)) if was_night == night => {
+                let change: f32 = color
+                    .iter()
+                    .zip(sun.color)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum();
+                let turn: f32 = (direction.iter().zip(sun.direction))
+                    .map(|(a, b)| a * b)
+                    .sum();
+                !night && self.frames == 0 && (change > Self::COLOR || turn < Self::TURN)
+            }
+            _ => true,
+        };
+        if take {
+            self.taken = Some((night, sun.direction, sun.color));
+        }
+        take
+    }
+}
+
 /// An object with a Lighting component as the room lists read it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightObject {
@@ -539,6 +586,29 @@ mod tests {
             sky: None,
             hour: 12.0,
         }
+    }
+
+    #[test]
+    fn windows_light_their_rooms_anew_in_visible_steps_and_not_at_night() {
+        let sun = |hour: f32, red: f32, turn: f32| LightingSun {
+            direction: [turn.sin(), turn.cos(), 0.],
+            color: [red, 0., 0.],
+            sky: None,
+            hour,
+        };
+        let mut steps = WindowSteps::default();
+        assert!(!steps.started() && steps.take(&sun(12., 1., 0.)) && steps.started());
+        // How many of thirty frames solve the rooms.
+        let mut solves = |hour, red, turn| {
+            let sun = sun(hour, red, turn);
+            (0..30).filter(|_| steps.take(&sun)).count()
+        };
+        assert_eq!(solves(13., 0.75, 0.3), 0);
+        assert_eq!(solves(14., 0.65, 0.3), 1);
+        assert_eq!(solves(15., 0.65, 0.7), 1);
+        assert_eq!(solves(18.1, 0.65, 0.7), 1);
+        assert_eq!(solves(2., 0., 3.), 0);
+        assert_eq!(solves(6., 0.65, 0.7), 1);
     }
 
     #[test]

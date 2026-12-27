@@ -91,6 +91,34 @@ impl WaterLight {
     }
 }
 
+/// The sky of one moment and its light on everything outdoors. Directions are
+/// in the axes of the world, colors may exceed one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct SkyLight {
+    /// Zero while the sky of this world is unknown.
+    pub known: u8,
+    /// One while the moon and not the sun lights the world. Street lamps and
+    /// the windows of far houses glow then.
+    pub night: u8,
+    /// Game hour of this sky.
+    pub hour: f32,
+    /// Color of the sun or the moon on surfaces.
+    pub light: [f32; 3],
+    /// Toward the sun or the moon, whichever lights the world.
+    pub toward_light: [f32; 3],
+    /// Toward the sun, below the horizon at night.
+    pub toward_sun: [f32; 3],
+    /// Horizon color away from the sun and towards it.
+    pub horizon: [[f32; 3]; 2],
+    /// Color high above the horizon, away from the sun and towards it.
+    pub zenith: [[f32; 3]; 2],
+    /// Ambient light from above and from below.
+    pub ambient: [[f32; 3]; 2],
+    /// How much the sky itself blooms.
+    pub bloom: f32,
+}
+
 /// Fixed-size data for a live lot. Indoor and outdoor visibility are
 /// independent. The renderer also receives the normal active/focus gates.
 #[repr(C)]
@@ -113,6 +141,8 @@ pub struct Environment {
     pub precipitation: Precipitation,
     pub haze: Haze,
     pub water: WaterLight,
+    /// The sky now and at the next hour the outdoor reflection is taken for.
+    pub sky: [SkyLight; 2],
 }
 
 impl Default for Environment {
@@ -135,6 +165,7 @@ impl Default for Environment {
             precipitation: Precipitation::default(),
             haze: Haze::default(),
             water: WaterLight::default(),
+            sky: [SkyLight::default(); 2],
         }
     }
 }

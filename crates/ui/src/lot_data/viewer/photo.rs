@@ -101,13 +101,17 @@ impl OpenLot {
         target: &RenderTarget,
         view: &PhotoView,
     ) -> Result<()> {
-        let camera = self.photo_camera(view)?;
+        let camera = self.weather_camera(self.photo_camera(view)?)?;
+        let mut light = SceneLight::default();
+        if let Some(toward) = self.toward_light() {
+            light.toward_light = toward;
+        }
         let options = LotFrameOptions {
             view: view
                 .level
                 .map_or(BuildingView::Exterior, BuildingView::Cutaway),
             roofs: RoofVisibility::ExteriorOnly,
-            light: SceneLight::default(),
+            light,
         };
         // Preserve the pending cursor and the live camera's texture leases,
         // LOD decisions and cutaway focus even if the photo cannot be drawn.
