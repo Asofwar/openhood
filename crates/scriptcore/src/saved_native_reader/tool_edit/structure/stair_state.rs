@@ -215,7 +215,7 @@ mod tests {
         let row = |xs: std::ops::Range<i32>| xs.map(|x| [x, 32]).collect::<Vec<_>>();
         let ground = (0, row(28..32));
         let strips = |level| basement_strips(flight(level), [1., 0.]);
-        assert_eq!(strips(0).unwrap(), [ground.clone()]);
+        assert_eq!(strips(0).unwrap(), std::slice::from_ref(&ground));
         assert_eq!(strips(1).unwrap(), [ground, (1, row(27..31))]);
         assert!(strips(-1).unwrap().is_empty());
         assert!(strips(2).is_err());
