@@ -143,6 +143,25 @@ impl DrawPlan {
             }
         }
     }
+
+    /// The batches to draw, blended ones from far to near, and how many they are.
+    /// After them come those that only take clicks.
+    fn into_batches(self) -> (Vec<(BatchKey, Range<u32>, f32)>, usize) {
+        let mut fading = self.fading;
+        fading.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+        let mut batches: Vec<_> = (self.batches.into_iter())
+            .map(|(key, instances)| (key, instances, 1.))
+            .collect();
+        batches.extend(fading.into_iter().map(|object| {
+            let instances = object.instance..object.instance + 1;
+            (object.key, instances, object.opacity)
+        }));
+        let drawn = batches.len();
+        // The cursor passes over what is transparent, so these are not.
+        let clicks = self.pick_only.into_iter();
+        batches.extend(clicks.map(|(key, instances)| (key, instances, 1.)));
+        (batches, drawn)
+    }
 }
 
 struct CachePlan<'a> {
@@ -762,31 +781,13 @@ impl LotObjectGpu {
 
     fn finish_draw<'a>(
         &'a self,
-        plan: DrawPlan,
+        mut plan: DrawPlan,
         transforms: &'a [Instance],
     ) -> PreparedObjectDraw<'a> {
-        let DrawPlan {
-            batches,
-            mut fading,
-            pictures: _,
-            pick_only,
-            mut stats,
-        } = plan;
-        // Blended objects go from far to near.
-        fading.sort_by(|a, b| b.distance.total_cmp(&a.distance));
-        let fading = fading.into_iter().map(|object| {
-            let instances = object.instance..object.instance + 1;
-            (object.key, instances, object.opacity)
-        });
-        let drawn = batches.len() + fading.len();
-        let pick_only = pick_only
-            .into_iter()
-            .map(|(key, instances)| (key, instances, 0.));
+        let mut stats = std::mem::take(&mut plan.stats);
+        let (batches, drawn) = plan.into_batches();
         let batches: Vec<_> = batches
             .into_iter()
-            .map(|(key, instances)| (key, instances, 1.))
-            .chain(fading)
-            .chain(pick_only)
             .map(|(key, instances, opacity)| InstanceBatch {
                 mesh: &self.meshes[&key].0,
                 instances,
@@ -1219,14 +1220,18 @@ mod tests {
                 .iter()
                 .map(|tree| (tree.instance, tree.opacity))
                 .collect();
-            let clicks: Vec<_> = plan.pick_only.into_iter().map(|(_, range)| range).collect();
-            assert_eq!(plan.batches.into_values().next(), Some(0..1));
+            assert_eq!(plan.batches.values().next(), Some(&(0..1)));
+            let (batches, drawn) = plan.into_batches();
+            let clicks: Vec<_> = batches[drawn..]
+                .iter()
+                .map(|(_, range, opacity)| (range.clone(), *opacity))
+                .collect();
             (fading, clicks)
         };
         // The picture behind a grown plant only takes clicks.
         let (fading, clicks) = plan(&[]);
         assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4), (5, 0.4)]);
-        assert_eq!((clicks.len(), &clicks[0]), (1, &(4..5)));
+        assert_eq!(clicks, [(4..5, 1.)]);
         // Without room for the triangles the pictures are back in the same frame.
         let (fading, clicks) = plan(&[9, 10]);
         assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4), (4, 1.), (5, 0.8)]);
