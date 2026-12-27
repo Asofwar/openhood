@@ -58,12 +58,19 @@ fn surface(change: Change, shader: u32) -> Option<PortraitSurface> {
     None
 }
 
-pub(super) struct Style {
+pub(super) struct Style<'a> {
     pub state: u32,
-    pub shaders: Vec<u32>,
+    pub shaders: &'a [u32],
 }
 
-impl Style {
+impl<'a> Style<'a> {
+    pub(super) fn ghost(kind: u16, shaders: &'a [u32]) -> Self {
+        Self {
+            state: u32::from(kind) | 1 << 16,
+            shaders,
+        }
+    }
+
     pub(super) fn apply(
         &self,
         mesh: &mut GpuMesh,

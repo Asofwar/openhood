@@ -196,7 +196,7 @@ impl Elsewhere {
     }
 
     pub(in crate::saved_scene) fn portrait(
-        &self,
+        &mut self,
         request: Request,
         vfs: &Vfs,
         gpu: Gpu<'_>,
@@ -204,14 +204,12 @@ impl Elsewhere {
     ) -> Result<Vec<u8>> {
         let (actor, mesh) = self
             .actors
-            .get(&request.model.handle)
+            .get_mut(&request.model.handle)
             .filter(|(a, _)| a.guid == request.model.guid && a.outfit == request.model.outfit)
             .context("portrait model is no longer resident")?;
         let pipelines = self.pipelines.as_ref().context("missing Sim pipelines")?;
         let (view, skin) = Scene::prepared(actor, pipelines, vfs, request.frame(), gpu, None)?;
-        let target = RenderTarget::new(gpu.0, request.extent);
-        preview.draw_portrait(gpu.0, gpu.1, &target, mesh, &skin, &view)?;
-        readback(gpu, &target)
+        draw(&request, actor, mesh, (&view, &skin), vfs, gpu, preview)
     }
 }
 

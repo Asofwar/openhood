@@ -299,6 +299,13 @@ impl PreviewRenderer {
     }
 }
 
+impl GpuMesh {
+    /// Gives every part its own material back in portraits.
+    pub fn clear_portrait_effects(&mut self) {
+        self.portrait.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

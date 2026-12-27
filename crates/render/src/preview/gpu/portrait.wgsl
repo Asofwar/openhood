@@ -102,5 +102,7 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
             r[dst & 7u] = select(r[dst & 7u], v, mask);
         }
     }
-    return vec4(encode_lighting(color.rgb).rgb, saturate(color.a));
+    // The programs write how much a surface glows into alpha, most of them
+    // none. A portrait needs its shape there.
+    return vec4(encode_lighting(color.rgb).rgb, 1.);
 }
