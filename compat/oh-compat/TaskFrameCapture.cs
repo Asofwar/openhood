@@ -196,10 +196,8 @@ namespace OpenHood.Compat
             if (Sleep(method))
                 return new[] { "sleep" };
             string name = method.Name.Substring(method.Name.LastIndexOf('.') + 1);
-            // Nearly every caller takes the short PlayReaction, which starts a task of its own and never
-            // waits. The longer ones can wait for the end of the gesture.
             if (name == "ctor" || name == "cctor" || name == "RestoreSavedTaskContext"
-                || (quiet.IsMatch(name) && !(name == "PlayReaction" && method.Parameters.Count > 2)))
+                || (quiet.IsMatch(name) && !Gesture(method)))
                 return new string[0];
             string direct = method.DeclaringType.GetElementType().FullName + "::" + method.Name + "/"
                 + method.Parameters.Count;
@@ -241,7 +239,7 @@ namespace OpenHood.Compat
                     var target = op.Operand as MethodReference;
                     if (target == null)
                         continue;
-                    if (Calls(op) && self.Length != 0)
+                    if (Calls(op) && self.Length != 0 && !StartsOnly(op))
                         foreach (string name in Names(target, op.OpCode == OpCodes.Callvirt))
                             Reach(name, self);
                     else if (op.OpCode == OpCodes.Newobj && op.Previous != null
@@ -261,12 +259,20 @@ namespace OpenHood.Compat
             found.UnionWith(to);
         }
 
-        // A method that waits in a gesture is captured, but the gesture alone makes no caller of it wait.
-        // The game plays gestures in so many places that following them by name would reach ToString, and
-        // with it the writer of a save, which would then take three times as long.
-        private static bool Gesture(string name)
+        // A gesture of the overlay, whose third argument says whether the caller waits for its end. The
+        // other methods with this name queue an action and never wait.
+        private static bool Gesture(MethodReference method)
         {
-            return name.Contains("PlayReaction/");
+            return method.Name == "PlayReaction" && method.Parameters.Count > 2
+                && method.Parameters[2].ParameterType.MetadataType == MetadataType.Boolean;
+        }
+
+        // Most callers do not wait. Following them by name would reach ToString, and with it the writer
+        // of a save, which would then take three times as long.
+        private static bool StartsOnly(Instruction op)
+        {
+            var target = (MethodReference)op.Operand;
+            return Gesture(target) && target.Parameters.Count == 3 && op.Previous.OpCode == OpCodes.Ldc_I4_0;
         }
 
         // Walk back from every sleep to the calls that can reach it. An implementation may come in
@@ -297,7 +303,7 @@ namespace OpenHood.Compat
                 HashSet<string> reached;
                 string wait = next.Dequeue();
                 if (callers.TryGetValue(wait, out reached))
-                    foreach (string name in reached.Where(name => (!Gesture(wait) || Gesture(name)) && seen.Add(name)))
+                    foreach (string name in reached.Where(name => seen.Add(name)))
                     {
                         waiting.Add(name);
                         next.Enqueue(name);
@@ -407,7 +413,7 @@ namespace OpenHood.Compat
             bool changed = false;
             foreach (var method in Bodies(module).Where(method => !method.IsConstructor))
             {
-                var calls = new HashSet<Instruction>(method.Body.Instructions.Where(op => Calls(op)
+                var calls = new HashSet<Instruction>(method.Body.Instructions.Where(op => Calls(op) && !StartsOnly(op)
                     && Names((MethodReference)op.Operand, op.OpCode == OpCodes.Callvirt).Any(waiting.Contains)));
                 if (calls.Count != 0)
                     changed |= Instrument(method, calls, image);

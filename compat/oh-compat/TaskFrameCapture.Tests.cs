@@ -211,18 +211,17 @@ public sealed class QueryAct : Act
 [Serializable]
 public sealed class GestureAct : Act
 {
-    private bool PlayReaction(int kind, bool wait, object done)
+    private bool PlayReaction(int kind, object at, bool wait, object done)
     {
         if (wait) Sims3.SimIFace.Simulator.Sleep(20);
         return wait;
     }
-    private bool PlayReaction(int kind, bool wait) { return PlayReaction(kind, wait, null); }
-    public bool Greet() { return PlayReaction(1, false); }
-    private bool Cheer() { return PlayReaction(1, true, null); }
-    public bool Celebrate() { return Cheer(); }
+    private bool PlayReaction(int kind, object at, bool wait) { return PlayReaction(kind, at, wait, null); }
+    public bool Greet() { return PlayReaction(1, null, false); }
+    private bool Cheer() { return PlayReaction(1, null, true); }
     public override bool Run()
     {
-        bool played = PlayReaction(1, true, null);
+        bool played = Cheer();
         Log += "g";
         return played;
     }
@@ -831,7 +830,7 @@ public static class TaskFrameCaptureTests
                     && ((MethodReference)i.Operand).DeclaringType.Name == "TaskFrameCapture");
             Require(captured("Cheer"), "a gesture that can wait");
             Require(!captured("Greet"), "the short form that most of the game calls stays as it was");
-            Require(!captured("Celebrate"), "a gesture alone does not spread the capture to its callers");
+            Require(captured("Run"), "and its caller, which waits with it");
             foreach (var import in methods.Where(m => m.IsPInvokeImpl))
                 Require(import.Parameters.Count(p => p.MarshalInfo is CustomMarshalInfo) == 1, "opaque context or method");
             Require(methods.Single(m => m.Name == "GetTaskContext").Body.Instructions.Any(i => i.OpCode == OpCodes.Stobj),
