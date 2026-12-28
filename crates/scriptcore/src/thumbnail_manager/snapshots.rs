@@ -144,7 +144,7 @@ fn queue(owner: Arc<Package>, views: Vec<View>, send: mpsc::Sender<bool>, wait: 
     if wait {
         preparation::submit(requests, finish)
     } else {
-        preparation::enqueue(requests, finish)
+        preparation::enqueue(requests, false, finish)
     }
 }
 

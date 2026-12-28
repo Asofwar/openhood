@@ -223,7 +223,7 @@ fn step() -> i32 {
         job
     };
     if let Some(request) = job.first().copied().and_then(preparation_request) {
-        preparation::enqueue(vec![request], move |scenes| {
+        preparation::enqueue(vec![request], false, move |scenes| {
             finish(&batch, job, |target| {
                 render::outfit(target, scenes.first()?)
             });

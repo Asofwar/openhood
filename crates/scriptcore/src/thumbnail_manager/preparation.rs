@@ -53,6 +53,8 @@ impl Request {
 
 type Completion = Box<dyn FnOnce(Vec<Scene>) + Send>;
 struct Batch {
+    /// The picture takes the place of one that the player already sees.
+    urgent: bool,
     requests: VecDeque<Request>,
     results: Vec<Scene>,
     finish: Completion,
@@ -64,6 +66,23 @@ struct Queue {
     active: Option<Scene>,
     driving: bool,
     serial: u64,
+}
+
+impl Queue {
+    /// An urgent batch goes before those that wait, but not into the one that
+    /// is under way, nor before an earlier urgent one.
+    fn push(&mut self, batch: Batch) {
+        let begun =
+            self.active.is_some() || self.batches.front().is_some_and(|b| !b.results.is_empty());
+        let place = if batch.urgent {
+            let waiting = self.batches.iter().skip(usize::from(begun));
+            let ahead = waiting.take_while(|other| other.urgent).count();
+            (usize::from(begun) + ahead).min(self.batches.len())
+        } else {
+            self.batches.len()
+        };
+        self.batches.insert(place, batch);
+    }
 }
 
 fn lock() -> MutexGuard<'static, Queue> {
@@ -81,14 +100,19 @@ pub(crate) fn reset() {
 }
 
 pub(crate) fn submit(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
-    enqueue(requests, finish);
+    enqueue(requests, false, finish);
     advance()
 }
 
 /// A fire-and-forget request starts at a simulation boundary, after the
-/// managed caller has regained control.
-pub(crate) fn enqueue(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
-    lock().batches.push_back(Batch {
+/// managed caller has regained control. An urgent one goes before the others.
+pub(crate) fn enqueue(
+    requests: Vec<Request>,
+    urgent: bool,
+    finish: impl FnOnce(Vec<Scene>) + Send + 'static,
+) {
+    lock().push(Batch {
+        urgent,
         requests: requests.into(),
         results: Vec::new(),
         finish: Box::new(finish),
@@ -252,4 +276,39 @@ pub(crate) fn advance() {
         }
     }
     state.driving = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_urgent_portrait_goes_before_a_list_but_not_into_a_begun_batch() {
+        let outfit = Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 1,
+        };
+        let batch = |size, urgent| Batch {
+            urgent,
+            requests: [Request::outfit(outfit, 0, size)].into(),
+            results: Vec::new(),
+            finish: Box::new(drop),
+        };
+        let order = |queue: &Queue| -> Vec<i32> {
+            let sizes = |batch: &Batch| batch.requests.iter().map(|r| r.size).next();
+            queue.batches.iter().filter_map(sizes).collect()
+        };
+        let mut queue = Queue::default();
+        for (size, urgent) in [(1, false), (2, false), (10, true), (11, true), (3, false)] {
+            queue.push(batch(size, urgent));
+        }
+        assert_eq!(order(&queue), [10, 11, 1, 2, 3]);
+        queue.active = Some(Scene::default());
+        queue.push(batch(12, true));
+        assert_eq!(order(&queue), [10, 11, 12, 1, 2, 3]);
+        queue.batches.drain(..3);
+        queue.push(batch(13, true));
+        assert_eq!(order(&queue), [1, 13, 2, 3]);
+    }
 }
