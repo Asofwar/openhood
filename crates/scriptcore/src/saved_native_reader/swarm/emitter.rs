@@ -33,7 +33,7 @@ use super::surface::{
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
 /// The heading of a model particle that has not been drawn yet.
-const NO_HEADING: f32 = -999.;
+pub(super) const NO_HEADING: f32 = -999.;
 
 const BURST: u32 = 1 << 0;
 const MAINTAIN: u32 = 1 << 1;
@@ -111,8 +111,10 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
         !e.rate.is_empty() && e.rate_period > 0. && e.rate_period.is_finite(),
         "invalid particle rate"
     );
+    // A drawn life below zero ends on the first step.
+    let [short, long] = e.lifetime;
     ensure!(
-        e.lifetime[0] >= 0. && e.lifetime[1].is_finite() && e.lifetime[1] >= e.lifetime[0],
+        short.is_finite() && long.is_finite() && long >= short.max(0.),
         "invalid particle lifetime"
     );
     ensure!(
@@ -580,7 +582,8 @@ impl Emitter {
         }
         if e.flags & MODEL_PARTICLES != 0 && e.extra_float > 0. && (2..=4).contains(&e.align_mode) {
             for particle in &mut self.particles {
-                particle.heading = smoothed_heading(e, particle);
+                let h = frame_heading(&velocity_frame(e.align_mode, particle.velocity));
+                particle.heading = smoothed_heading(h, particle.heading, e.extra_float);
             }
         }
         self.previous = Some(origin);
@@ -1391,19 +1394,22 @@ fn world_vector(frame: &Frame, v: [f32; 3]) -> [f32; 3] {
     frame.pose.map(|row| -x * row[0] + z * row[1] + y * row[2])
 }
 
+/// Turns a rendered position about the vertical axis of its component by its
+/// height, or by its distance from the axis when `radial`.
+pub(super) fn screw(rate: f32, radial: bool, p: &mut [f32; 3], origin: [f32; 3]) {
+    if rate == 0. {
+        return;
+    }
+    let [dx, dy, dz] = std::array::from_fn(|i| p[i] - origin[i]);
+    let reach = if radial { dx.hypot(dy) } else { dz };
+    let (s, c) = (rate * reach).sin_cos();
+    p[0] = dx * c - dy * s + origin[0];
+    p[1] = dx * s + dy * c + origin[1];
+}
+
 /// Offsets the rendered position with screw and wiggle motion.
 fn displaced(e: &ParticleRecord, mut p: [f32; 3], origin: [f32; 3], clock: f64) -> [f32; 3] {
-    if e.screw_rate != 0. {
-        let (dx, dy, dz) = (p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]);
-        let reach = if e.flags & RADIAL_SCREW != 0 {
-            dx.hypot(dy)
-        } else {
-            dz
-        };
-        let (s, c) = (e.screw_rate * reach).sin_cos();
-        p[0] = dx * c - dy * s + origin[0];
-        p[1] = dx * s + dy * c + origin[1];
-    }
+    screw(e.screw_rate, e.flags & RADIAL_SCREW != 0, &mut p, origin);
     if !e.environment.wiggles.is_empty() {
         let time = (f64::from(e.rate_period) * clock) as f32;
         let d: [f32; 3] = std::array::from_fn(|i| p[i] - origin[i]);
@@ -1475,12 +1481,14 @@ fn emitter_axes(e: &ParticleRecord, frame: &Frame) -> [[f32; 3]; 2] {
     })
 }
 
-/// A velocity-aligned model eases its heading a fifteenth of the way towards
-/// the target per update, divided by the authored lag.
-fn smoothed_heading(e: &ParticleRecord, particle: &Particle) -> f32 {
-    let rows = velocity_frame(e.align_mode, particle.velocity);
-    let h = fast_atan2(rows[0][1], rows[0][0]) / std::f32::consts::TAU;
-    let mut previous = particle.heading;
+/// The heading of a velocity frame, in turns.
+pub(super) fn frame_heading(rows: &[[f32; 3]; 3]) -> f32 {
+    fast_atan2(rows[0][1], rows[0][0]) / std::f32::consts::TAU
+}
+
+/// A velocity-aligned particle eases its heading a fifteenth of the way
+/// towards the target `h` per update, divided by the authored lag.
+pub(super) fn smoothed_heading(h: f32, mut previous: f32, lag: f32) -> f32 {
     if previous == NO_HEADING {
         return h;
     }
@@ -1489,7 +1497,7 @@ fn smoothed_heading(e: &ParticleRecord, particle: &Particle) -> f32 {
     } else if h > previous + 0.5 {
         previous += 1.;
     }
-    previous + (h - previous) / e.extra_float / 15.
+    previous + (h - previous) / lag / 15.
 }
 
 /// Builds the world transform for one model particle.
@@ -1504,7 +1512,7 @@ fn model_pose(
     if (2..=4).contains(&e.align_mode) {
         rows = velocity_frame(e.align_mode, particle.velocity);
         if e.extra_float > 0. && particle.heading != NO_HEADING {
-            let h = fast_atan2(rows[0][1], rows[0][0]) / std::f32::consts::TAU;
+            let h = frame_heading(&rows);
             let (s, c) = ((particle.heading - h) * std::f32::consts::TAU).sin_cos();
             let [x, y, z] = rows;
             rows = [
@@ -1935,6 +1943,27 @@ pub(super) mod tests {
             run(&mut e, &[0.1, 0.5, 0.5, 0.5])?,
             [(3, true), (0, true), (3, true), (0, false)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_life_drawn_below_zero_ends_at_birth() -> Result<()> {
+        let mut r = row(BURST);
+        (r.emitter.lifetime, r.emitter.rate) = ([-1., 1.], vec![100.]);
+        r.emitter.rate_cycles = 1;
+        let mut e = emitter(r)?;
+        e.start(&mut ParticleRandom::new(1));
+        run(&mut e, &[0.001])?;
+        assert!(
+            (30..70).contains(&e.particles.len()),
+            "{}",
+            e.particles.len()
+        );
+        assert!(e.particles.iter().all(|p| p.lifetime > 0.));
+
+        let mut r = row(BURST);
+        r.emitter.lifetime = [-2., -1.];
+        assert!(emitter(r).is_err());
         Ok(())
     }
 

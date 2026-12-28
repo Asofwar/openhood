@@ -12,6 +12,7 @@ use oh_audio::ObjectSounds;
 use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, PathPoint, RandomWalk};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
+use super::emitter::{frame_heading, screw, smoothed_heading, NO_HEADING};
 use super::graph::{compose, Graph, Host, View};
 use super::surface::{
     place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
@@ -38,6 +39,7 @@ const TRACTOR: u64 = 1 << 25;
 const FOLLOW_PATH: u64 = 1 << 26;
 const KILL_ON_CYCLE: u64 = 1 << 30;
 const CLAMP_TO_CYCLE: u64 = 1 << 31;
+const RADIAL_SCREW: u64 = 1 << 32;
 const SUPPORTED: u64 = BURST
     | MAINTAIN
     | HOLD_LAST_CYCLE
@@ -54,7 +56,8 @@ const SUPPORTED: u64 = BURST
     | TRACTOR
     | FOLLOW_PATH
     | KILL_ON_CYCLE
-    | CLAMP_TO_CYCLE;
+    | CLAMP_TO_CYCLE
+    | RADIAL_SCREW;
 /// Flags that select the substepped integrator.
 const DETAILED_MOTION: u64 = SURFACES | (1 << 13) | PARTICLE_WALKS | ATTRACTOR | TRACTOR;
 
@@ -74,9 +77,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     ensure!(
         m.wind == 0.
             && m.gravity == 0.
-            && m.screw_rate == 0.
             && m.bank == 0.
-            && m.align_damping <= 0.
             && (m.path.is_empty() || m.flags & (FOLLOW_PATH | TRACTOR) != 0)
             && env.wiggles.is_empty()
             && env.bloom[0] == 0
@@ -253,6 +254,8 @@ struct Particle {
     lifetime: f32,
     /// Turns about the local up axis; `None` when the frame follows velocity.
     heading: Option<f32>,
+    /// Heading that lags behind the velocity, in turns.
+    lagging: f32,
     /// Multiplies the pitch, roll and heading curves of the row.
     turn: f32,
     position: [f32; 3],
@@ -846,6 +849,7 @@ impl Meta {
             age: 0.,
             lifetime,
             heading,
+            lagging: NO_HEADING,
             turn,
             position,
             velocity,
@@ -1101,7 +1105,8 @@ impl Meta {
             let Some(child) = particle.child.as_mut() else {
                 continue;
             };
-            if child.graph.is_live() {
+            // A newborn visual has no live part before its first update.
+            if child.graph.is_running() || child.graph.is_live() {
                 let phase = particle.age / particle.lifetime;
                 let mut size = sample(&m.size, phase, 1.) * particle.size * self.size;
                 if size == 0. {
@@ -1109,7 +1114,17 @@ impl Meta {
                 }
                 let rows = match particle.heading {
                     Some(turns) => heading_frame(turns),
-                    None => velocity_frame(m.align_mode, particle.velocity),
+                    None => {
+                        let rows = velocity_frame(m.align_mode, particle.velocity);
+                        if m.align_damping > 0. {
+                            let h = frame_heading(&rows);
+                            particle.lagging =
+                                smoothed_heading(h, particle.lagging, m.align_damping);
+                            turn_frame(rows, [0., 0., particle.lagging - h])
+                        } else {
+                            rows
+                        }
+                    }
                 };
                 let turned =
                     |curve: &[f32], offset: f32| sample(curve, phase, 0.) * particle.turn + offset;
@@ -1122,10 +1137,14 @@ impl Meta {
                         turned(&m.heading, heading),
                     ],
                 );
+                let mut position = particle.position;
+                let origin = frame.local.map(|row| row[3]);
+                let radial = m.flags & RADIAL_SCREW != 0;
+                screw(m.screw_rate, radial, &mut position, origin);
                 let transform = std::array::from_fn(|i| {
                     std::array::from_fn(|j| {
                         if j == 3 {
-                            particle.position[i]
+                            position[i]
                         } else {
                             rows[j][i] * size
                         }
@@ -1637,16 +1656,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Images of the axes of the only child in the Swarm basis, halfway
-    /// through its life.
+    /// The axes of the only child of a row, halfway through its life.
     fn turned(mut m: Metaparticle, frame: &Frame) -> Result<[[f32; 3]; 3]> {
-        let mut host = host();
-        let mut sprites = super::super::emitter::tests::row(0);
-        sprites.emitter.rate = vec![20.];
-        host.effects.insert(
-            "child".into(),
-            super::super::emitter::tests::visual(sprites),
-        );
+        let mut host = drawn_child();
         (m.flags, m.rate, m.rate_cycles) = (BURST, vec![1.], 1);
         m.emit.lifetime = [2.; 2];
         let mut meta = meta(m, &mut host)?;
@@ -1655,10 +1667,27 @@ pub(super) mod tests {
         meta.advance(0.01, frame, VIEW, &mut rng, &mut mixer, &mut host)?;
         meta.particles[0].age = 1.;
         meta.update_children(0., frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        axes(&meta)
+    }
+
+    /// Images of the axes of the first child in the Swarm basis.
+    fn axes(meta: &Meta) -> Result<[[f32; 3]; 3]> {
         let child = meta.particles[0].child.as_ref().context("a child")?;
         // The change of basis is its own inverse.
         let pose = super::super::graph::from_swarm(child.pose);
         Ok(std::array::from_fn(|axis| pose.map(|row| row[axis])))
+    }
+
+    /// A child visual with sprites, so that it stays alive and is placed.
+    fn drawn_child() -> TestHost {
+        let mut host = host();
+        let mut sprites = super::super::emitter::tests::row(0);
+        sprites.emitter.rate = vec![20.];
+        host.effects.insert(
+            "child".into(),
+            super::super::emitter::tests::visual(sprites),
+        );
+        host
     }
 
     fn assert_axes(axes: [[f32; 3]; 3], expected: [[f32; 3]; 3]) {
@@ -1700,6 +1729,51 @@ pub(super) mod tests {
         let turns = 0.25 + 0.2 * (1. + 0.25);
         let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
         assert_axes(turned(m, &frame)?, [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_with_lag_follows_a_turn_of_its_flight_a_step_at_a_time() -> Result<()> {
+        let mut host = drawn_child();
+        let mut m = row(BURST, "child");
+        (m.rate, m.rate_cycles, m.align_mode) = (vec![1.], 1, 2);
+        (m.align_damping, m.emit.lifetime) = (0.2, [10.; 2]);
+        (m.emit.direction, m.emit.speed) = ([[1., 0., 0.]; 2], [1.; 2]);
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_axes(axes(&meta)?, [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+        // A flight across the old one: a third of the quarter turn is taken.
+        meta.particles[0].velocity = [0., 1., 0.];
+        meta.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        let (s, c) = (std::f32::consts::FRAC_PI_2 / 3.).sin_cos();
+        assert_axes(axes(&meta)?, [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_screw_turns_a_child_about_the_axis_of_its_component() -> Result<()> {
+        let place = |flags: u64, volume: [f32; 3]| -> Result<[f32; 3]> {
+            let mut host = drawn_child();
+            let mut m = row(BURST | flags, "child");
+            (m.rate, m.rate_cycles) = (vec![1.], 1);
+            (m.emit.volume, m.emit.torus_width) = ([volume; 2], None);
+            m.screw_rate = std::f32::consts::FRAC_PI_4;
+            let mut meta = meta(m, &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            meta.start(&mut rng);
+            meta.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            let child = meta.particles[0].child.as_ref().context("a child")?;
+            Ok(super::super::graph::from_swarm(child.pose).map(|row| row[3]))
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| {
+            let far = a.iter().zip(b).any(|(a, b)| (a - b).abs() > 1e-4);
+            assert!(!far, "{a:?} is not {b:?}");
+        };
+        // Two units up are a quarter turn; so are two units from the axis.
+        near(place(0, [1., 0., 2.])?, [0., 1., 2.]);
+        near(place(RADIAL_SCREW, [2., 0., 5.])?, [0., 2., 5.]);
         Ok(())
     }
 
