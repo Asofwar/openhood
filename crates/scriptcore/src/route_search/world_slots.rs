@@ -15,7 +15,6 @@ use oh_formats::{lot::StaticSlot, objd};
 #[cfg(native_stubs)]
 use super::world_portal_sync::CurrentLot;
 use super::{
-    goal_slot::transform_row,
     planner::{portal_cost::PortalObject, portal_search::NodePoint},
     world::SavedSearchWorld,
     world_lot::LotView,
@@ -249,23 +248,8 @@ fn snap<'a>(
 }
 
 pub(crate) fn local_matrix(slot: &StaticSlot) -> Matrix {
-    let [x, y, z] = slot.matrix;
-    let rows: Matrix = std::array::from_fn(|i| [x[i], y[i], z[i], f32::from(i == 3)]);
-    let Some([tx, ty, tz, rx, ry, rz]) = slot.offset else {
-        return rows;
-    };
-    // Rotate row vectors about X, Y and Z, then translate in object space.
-    let [(sx, cx), (sy, cy), (sz, cz)] = [rx, ry, rz].map(|angle| {
-        let (sin, cos) = f64::from(angle).sin_cos();
-        (sin as f32, cos as f32)
-    });
-    let adjustment = [
-        [cz * cy, sz * cy, -sy, 0.0],
-        [cz * sx * sy - sz * cx, sz * sx * sy + cz * cx, cy * sx, 0.0],
-        [cz * cx * sy + sz * sx, sz * cx * sy - cz * sx, cy * cx, 0.0],
-        [tx, ty, tz, 1.0],
-    ];
-    rows.map(|row| transform_row(row, &adjustment))
+    let [x, y, z] = slot.frame();
+    std::array::from_fn(|i| [x[i], y[i], z[i], f32::from(i == 3)])
 }
 
 #[cfg(test)]

@@ -52,7 +52,7 @@ impl Path {
     }
 }
 
-fn axes(orientation: u32) -> Option<[[f32; 2]; 2]> {
+pub(super) fn axes(orientation: u32) -> Option<[[f32; 2]; 2]> {
     let across = match orientation {
         0 => [0., -1.],
         2 => [-1., 0.],
@@ -158,7 +158,7 @@ fn encode(
     Ok(data)
 }
 
-fn tail_offset(groups: &[Group], bytes: &[u8]) -> Result<usize> {
+pub(super) fn tail_offset(groups: &[Group], bytes: &[u8]) -> Result<usize> {
     let version = u32::from_le_bytes(bytes[..4].try_into()?);
     let prefix = if version >= 5 { 12 } else { 6 };
     Ok(8 + groups

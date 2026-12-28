@@ -106,6 +106,7 @@ pub(crate) fn start(
             "Water routing of the new game unavailable: {error:#}"
         );
     }
+    reader.shape_decks();
     // No world lock is held across managed reentry.
     let status = save_stream_bridge::read_new_game(&stream, &reader, &layers, &to_create)?;
     let managed = (status == save_stream_bridge::WORLD_PREPARED).then(|| ManagedSaveLease(handle));
