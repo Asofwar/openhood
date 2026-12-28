@@ -19,6 +19,7 @@ namespace OpenHood.Compat
         private const string Skills = "Skills.SkillManager";
         private const string Search = "World+FindGoodLocationParams";
         private const string DeepPlace = "FindGoodLocationOnWorldAtCustomDepth";
+        private const int CameraLooks = 8;
 
         // A place to dive and what the game asks of a diver.
         private static readonly LiveMember Middle = LiveMember.Method("Core.Lot", "GetCenterPosition");
@@ -170,9 +171,25 @@ namespace OpenHood.Compat
                     return;
             // A driver could bring the boat to deep water, an empty one is put there.
             object empty = boats.Find(item => game.Get(Driver, item) == null);
-            if (empty != null && ToDeepWater(run, empty) && Attacks(run, empty, " in the deep water it was put on"))
+            if (empty != null && ToDeepWater(run, empty))
+            {
+                AttackInView(run, empty);
                 return;
+            }
             throw run.Refuse("no deep water was found for any of " + boats.Count + " boats");
+        }
+
+        // The attack is over in three game minutes, so the camera gets there first.
+        private static void AttackInView(LiveEvent run, object boat)
+        {
+            int looks = 0;
+            run.Follow(() => new[] { boat }, () =>
+            {
+                if (++looks == CameraLooks)
+                    run.InTask(() => LiveEventSteps.Require(run,
+                        Attacks(run, boat, " in the deep water it was put on"), "the deep water is not free any more"));
+                return "the boat waits in deep water";
+            });
         }
 
         // The game says nothing when it finds no place for the attack. A boat
