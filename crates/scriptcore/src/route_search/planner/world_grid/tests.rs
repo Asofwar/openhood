@@ -544,3 +544,27 @@ fn publishes_from_saved_sources_only_after_successful_preparation() -> anyhow::R
     assert!(grid.shores.is_empty());
     Ok(())
 }
+
+/// The original closes three places of Egypt by its own numbers. The first is
+/// smaller than two cells.
+#[test]
+fn egypt_closes_the_water_of_three_places() {
+    let extent = [0., 0., 2048., 2048.];
+    let closed = |name| {
+        let mut grid = grid(513, vec![[128, 0]; 513 * 512]);
+        grid.exclude_places(name, extent);
+        let points = [
+            [670., 1015.],
+            [1870., 1190.],
+            [1910., 1165.],
+            [1890., 1150.],
+            [700., 1015.],
+        ];
+        points.map(|[x, z]: [f32; 2]| {
+            let cell = (z / 4.) as usize * 513 + (x / 4.) as usize;
+            grid.cells[cell][0] == 0
+        })
+    };
+    assert_eq!(closed(0x0859_db48), [true, true, true, false, false]);
+    assert_eq!(closed(0x0859_db4c), [false; 5]);
+}

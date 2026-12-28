@@ -429,6 +429,33 @@ fn rebuilt_contours_replace_the_cached_bounds() {
     }
 }
 
+/// The margins are those of a reference that reaches out of a lot.
+#[cfg(native_stubs)]
+#[test]
+fn a_world_shape_over_the_sea_keeps_each_path_at_its_distance() {
+    let mut world = WorldBlockers::new([0., 0., 512., 512.]).unwrap();
+    const BOAT: u32 = 0x4101;
+    let boat = path_type_mask(BOAT);
+    let water = super::WaterLinks {
+        references: vec![(5., boat)],
+        padded: true,
+    };
+    let shape = vec![square(100., 100., 20.)];
+    world
+        .add_exterior(17, (false, 1), 0, shape, &water)
+        .unwrap();
+    let blocked = |x: f32, follower, path, above| {
+        world.point_blocked([x, 110.], &[], follower, path, |_| Ok(above))
+    };
+    // The box ends the reference: its 5 m and 0.75 m for a boat.
+    assert_eq!(blocked(94.3, 8, BOAT, false), Ok(true));
+    assert_eq!(blocked(94.2, 8, BOAT, false), Ok(false));
+    assert_eq!(blocked(94.3, 8, BOAT, true), Ok(false));
+    assert_eq!(blocked(94.3, 17, BOAT, false), Ok(false));
+    assert_eq!(blocked(94.3, 8, 0x101, false), Ok(false));
+    assert_eq!(blocked(110., 8, 0x101, true), Ok(true));
+}
+
 #[test]
 fn the_outside_owner_must_be_registered_outside_the_lot() {
     let mut world = registry(example());

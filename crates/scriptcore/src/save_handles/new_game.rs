@@ -100,6 +100,7 @@ pub(crate) fn start(
     save_resource_scope::set_world_name_key(facts.title);
     crate::saved_native_reader::camera::flight::load(handle, &package, None);
     crate::saved_native_reader::world_weather::load_profiles(handle, &package, None);
+    crate::saved_native_reader::lot_state::tuning::load(handle, &package, None);
     if let Err(error) = reader.initialize_grid(&package, identity) {
         let _ = writeln!(
             io::stderr().lock(),
@@ -397,6 +398,20 @@ mod tests {
                     continue;
                 }
             };
+            let mounted = Arc::new(oh_dbpf::Package::open(&path)?);
+            let identity = Some(crate::world_name::for_world(&mounted, &name)?);
+            let _mount = save_resource_scope::mount_saved_world(mounted.clone(), identity, None)?;
+            // Without the grid every route of the world is refused.
+            let grid = world.reader.initialize_grid(&mounted, identity);
+            grid.with_context(|| format!("water routes of {name}"))?;
+            world.reader.shape_decks();
+            // The stairs of a test world have other areas than words.
+            let unknown = crate::saved_native_reader::placement::tests::unanswered_areas();
+            let stairs = 0x6C11_0021_FBCB_6AC0;
+            assert!(
+                unknown.iter().all(|&id| id == stairs),
+                "{name} {unknown:X?}"
+            );
             let [present, absent, unknown] = component_queries::count_animations();
             assert_eq!(present + absent + unknown, world.reader.object_count());
             println!(

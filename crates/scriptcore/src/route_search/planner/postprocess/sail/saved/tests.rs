@@ -121,7 +121,8 @@ fn a_registration_on_the_open_sea_stops_a_boat() {
         let mut routing = crate::saved_world_routing::routing_fixture(0, false);
         let square = vec![[7.5, 0.], [8.5, 0.], [8.5, 1.], [7.5, 1.]];
         let selector = if sim { 20 } else { 1 };
-        assert!(routing.register_exterior(owner, sim, selector, vec![square]));
+        let dry = Default::default();
+        assert!(routing.register_exterior(owner, (sim, selector), vec![square], &dry));
         routing.grid.width = 3;
         routing.grid.height = 1;
         routing.grid.cells = vec![[7, 4], [7, 2], [7, 0]];

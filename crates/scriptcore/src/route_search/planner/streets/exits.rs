@@ -30,6 +30,7 @@ struct Rejected {
     missing: usize,
     interior: usize,
     disabled: usize,
+    vertex: usize,
     blocked: usize,
     water: usize,
     degree: usize,
@@ -88,7 +89,13 @@ impl Gather<'_> {
                 continue;
             }
             let key = [(packed & 0x3fff) as u16, ((packed >> 14) & 0x3ff) as u16];
-            let node = waypoint(graph, key).inspect_err(|_| failed("path.exits.vertex"))?;
+            // An installed town has exits to vertices that their tile lacks.
+            // The original reads past the table there, so such an exit leads
+            // nowhere.
+            let Ok(node) = waypoint(graph, key) else {
+                rejected.vertex += 1;
+                continue;
+            };
             let disabled = self
                 .map
                 .refreshed_exit(key[0], key[1])
@@ -175,7 +182,7 @@ impl Gather<'_> {
                 trace.borrow_mut(),
                 concat!(
                     " exits_{}=total:{},roots:{},refreshed:{},missing:{},interior:{},",
-                    "disabled:{},blocked:{},water:{},degree:{},closed:{},unreachable:{},",
+                    "disabled:{},vertex:{},blocked:{},water:{},degree:{},closed:{},unreachable:{},",
                     "occupied:{},accepted:{},components:{},reached_components:{},",
                     "open_roots:{},open_components:{},open_reached:{},",
                     "component_zero:{},reached_zero:{},open_zero:{}"
@@ -187,6 +194,7 @@ impl Gather<'_> {
                 rejected.missing,
                 rejected.interior,
                 rejected.disabled,
+                rejected.vertex,
                 rejected.blocked,
                 rejected.water,
                 rejected.degree,
@@ -429,27 +437,22 @@ mod tests {
             reachable: &BTreeSet::from([2]),
             trace: None,
         };
-        for (source, reason) in [
-            "path.exits.vertex",
-            "path.exits.water",
-            "path.exits.root",
-            "path.exits.vacancy",
-        ]
-        .into_iter()
-        .enumerate()
+        for (source, reason) in ["path.exits.water", "path.exits.root", "path.exits.vacancy"]
+            .into_iter()
+            .enumerate()
         {
             let stage = std::cell::Cell::new(None);
             let result = query.collect(
                 &graph,
-                &[portal(u32::from(source == 0), 5, 2., 3.)],
+                &[portal(0, 5, 2., 3.)],
                 |_| {
-                    if source == 1 {
+                    if source == 0 {
                         Err(Unsupported)
                     } else {
                         Ok(true)
                     }
                 },
-                |_| if source == 2 { Err(Unsupported) } else { Ok(2) },
+                |_| if source == 1 { Err(Unsupported) } else { Ok(2) },
                 |_| Err(Unsupported),
                 |name| stage.set(Some(name)),
             );
@@ -471,6 +474,8 @@ mod tests {
             portal(1, 0, 1., 1.),
             portal(0, 0, 1., 1.),
         ];
+        // The graph has no such vertex.
+        portals.push(portal(3, 0, 5., 1.));
         portals.extend((5..10).map(|i| portal(2, 0, i as f32, 1.)));
         let log = std::cell::RefCell::new(String::new());
         let mut map = LotConnectivity::default();
@@ -492,8 +497,8 @@ mod tests {
                 |p| Ok(p.ends[0].x != 5.),
                 |i| {
                     Ok(match i {
-                        6 => u16::MAX,
-                        7 => 3,
+                        7 => u16::MAX,
+                        8 => 3,
                         _ => 2,
                     })
                 },
@@ -502,14 +507,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(answer.exits.len(), 1);
-            assert_eq!(answer.exits[0].portal, 9);
+            assert_eq!(answer.exits[0].portal, 10);
             assert_eq!(log.borrow().is_empty(), !enabled);
         }
         assert_eq!(
             &*log.borrow(),
             concat!(
-            " exits_goal=total:10,roots:1,refreshed:0,missing:1,interior:1,disabled:1,blocked:1,",
-            "water:1,degree:1,closed:1,unreachable:1,occupied:1,accepted:1,",
+            " exits_goal=total:11,roots:1,refreshed:0,missing:1,interior:1,disabled:1,vertex:1,",
+            "blocked:1,water:1,degree:1,closed:1,unreachable:1,occupied:1,accepted:1,",
             "components:3,reached_components:1,open_roots:2,open_components:1,open_reached:1,",
             "component_zero:1,reached_zero:0,open_zero:0"
         )

@@ -6,6 +6,8 @@ use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ObjectShape, Reference
 
 use super::{world_blockers::OwnerShapes, LotShapeSpaces, Outline, SavedWorldRouting};
 use crate::route_search::planner::world_blockers::ShapeOwner;
+#[cfg(native_stubs)]
+use crate::route_search::planner::world_blockers::WaterLinks;
 
 /// The size and ground level of a lot, which decide what of its shapes the
 /// world sees.
@@ -135,6 +137,29 @@ pub(crate) const WATER_BODIES: [(u32, u64); 5] = [
 /// Contour distance around such a body.
 const BODY_CLEARANCE: f32 = 0.25;
 
+/// What the references to a shape in water are for, given the widths of the
+/// [`WATER_BODIES`]. The flag tells whether they count as the object itself.
+fn water_references(widths: [f32; 5]) -> impl Iterator<Item = (f32, u64, bool)> {
+    let fixed = WATER_REFERENCES.map(|(padding, permissions)| (padding, permissions, true));
+    let bodies = WATER_BODIES.iter().zip(widths);
+    let bodies =
+        bodies.map(|(&(_, permissions), width)| (width + BODY_CLEARANCE, permissions, false));
+    fixed.into_iter().chain(bodies)
+}
+
+/// The references that a shape outside every lot has over the sea, where the
+/// original builds it like one on a lot.
+#[cfg(native_stubs)]
+pub(crate) fn water_links(widths: Option<[f32; 5]>, padded: bool) -> WaterLinks {
+    let references = widths.into_iter().flat_map(water_references);
+    WaterLinks {
+        references: references
+            .map(|(padding, paths, _)| (padding, paths))
+            .collect(),
+        padded,
+    }
+}
+
 /// What the original reads from an object and its footprint to build the
 /// shape for one floor. The saved shapes of ordinary objects, which the same
 /// code of the game built, have these values and no others.
@@ -172,19 +197,11 @@ impl FirstShape {
         // A shape with areas of the second group has no ordinary reference.
         let padded = self.outlines[1].is_empty();
         let ordinary = padded.then(|| Reference::open(REFERENCE_PADDING));
-        let in_water = self.water.into_iter().flat_map(|widths| {
-            let fixed = WATER_REFERENCES.map(|(padding, permissions)| Reference {
-                padding,
-                permissions,
-                inherit: true,
-            });
-            let bodies = WATER_BODIES.iter().zip(widths);
-            let bodies = bodies.map(|(&(_, permissions), width)| Reference {
-                padding: width + BODY_CLEARANCE,
-                permissions,
-                inherit: false,
-            });
-            fixed.into_iter().chain(bodies)
+        let in_water = self.water.into_iter().flat_map(water_references);
+        let in_water = in_water.map(|(padding, permissions, inherit)| Reference {
+            padding,
+            permissions,
+            inherit,
         });
         let references: Vec<_> = ordinary.into_iter().chain(in_water).collect();
         let groups = self.outlines.map(ShapeGroup::new);
@@ -460,7 +477,8 @@ impl SavedWorldRouting {
         registered
     }
 
-    /// Registers the contour around a Sim outside every lot.
+    /// Registers the contour around a Sim outside every lot. `water` as for
+    /// [`Self::register_sim_contour`].
     #[track_caller]
     #[cfg(native_stubs)]
     pub(crate) fn register_sim_contour_in_world(
@@ -468,12 +486,14 @@ impl SavedWorldRouting {
         owner: u64,
         contour: Vec<[f32; 2]>,
         high: bool,
+        water: Option<[f32; 5]>,
     ) -> Result<(), &'static str> {
         self.clear_sim_contour(owner)?;
         self.removed_owners.remove(&owner);
         // The world takes the first group of a shape only.
         let contours = if high { vec![contour] } else { Vec::new() };
-        if !self.register_exterior(owner, true, 20, contours) {
+        let water = water_links(water, high);
+        if !self.register_exterior(owner, (true, 20), contours, &water) {
             self.remove_owner_shapes(owner);
             return Err("exterior_register");
         }
@@ -915,7 +935,7 @@ mod tests {
     fn a_contour_outside_every_lot_leaves_with_its_sim() -> anyhow::Result<()> {
         let mut routing = SavedWorldRouting::shoreline_fixture()?;
         for (high, outlines) in [(true, true), (false, false)] {
-            let placed = routing.register_sim_contour_in_world(18, SQUARE.to_vec(), high);
+            let placed = routing.register_sim_contour_in_world(18, SQUARE.to_vec(), high, None);
             assert_eq!(placed, Ok(()));
             assert_eq!(routing.blockers.exterior_info(18), Some((true, 20)));
             let found = routing.blockers.outlines_for(Some(18)).count();

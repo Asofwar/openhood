@@ -6,6 +6,8 @@ use anyhow::{anyhow, Context, Result};
 use oh_world::native_objects::{DynamicContour, DynamicFootprintKind, NativeWorldPose};
 
 use super::{ChangeLog, SavedNativeReader, READERS};
+#[cfg(native_stubs)]
+use crate::route_search::planner::world_blockers::WaterLinks;
 use crate::{
     footprints::{self, FootprintState, SavedFootprint},
     record_native_call,
@@ -274,11 +276,12 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             let pose = reader.world.transform_pose(guid)?;
             let contour = object_contour(reader, guid);
             let polygons = exterior_polygons(state, pose, frames(reader, guid), contour);
+            let water = world_links(state, world_water(reader, guid));
             let nav = reader.routing.as_mut()?;
             if nav.owner_removed(guid) {
                 return Some(());
             }
-            nav.register_exterior(guid, sim, selector, polygons)
+            nav.register_exterior(guid, (sim, selector), polygons, &water)
                 .then_some(())
         },
     );
@@ -335,7 +338,7 @@ pub(super) fn first_shapes(
         .handle_for_guid(guid)
         .and_then(|handle| reader.world.get(handle))
         .ok_or("no_object")?;
-    let water = water_bodies(reader, pose, lot, level)?;
+    let water = water_bodies(reader, pose, Some((lot, level)))?;
     let (selector, mut options) = catalog_shape(object);
     let bounds = if object.spatial.model {
         super::placement::mounted::model_bounds(reader, object).map_err(|_| "no_box")?
@@ -379,16 +382,16 @@ pub(super) fn first_shapes(
     Ok(levels.into_iter().map(shape).collect())
 }
 
-/// The widths of the bodies that a shape on a lot has references for. With
-/// Island Paradise the original adds references for swimmers and boats to
-/// every shape, also to a contour, on a lot in the sea where the ground floor
-/// lies below the sea level. A lot may have raised that floor. A place that
-/// cannot be read counts as dry, an error means unknown widths.
+/// The widths of the bodies that a shape has references for. With Island
+/// Paradise the original adds references for swimmers and boats to every
+/// shape, also to a contour, where the ground floor lies below the sea level.
+/// On a `lot` that takes a lot in the sea, which may have raised that floor;
+/// outside every lot any place over the sea does. A place that cannot be read
+/// counts as dry, an error means unknown widths.
 pub(super) fn water_bodies(
     reader: &super::Reader,
     pose: NativeWorldPose,
-    lot: u64,
-    level: i32,
+    lot: Option<(u64, i32)>,
 ) -> Result<Option<[f32; 5]>, &'static str> {
     let Some(bodies) = crate::resources::water_bodies() else {
         return Ok(None);
@@ -401,15 +404,34 @@ pub(super) fn water_bodies(
             crate::save_resource_scope::active_package().ok().flatten()
         });
         let [x, _, z] = pose.position;
-        Some(
-            cache.reaches_water(lot, level)?
-                && cache.below_sea(&routing.terrain, routing.extents, sea, [x, z])?,
-        )
+        let reaches = lot.map_or(Some(true), |(lot, level)| cache.reaches_water(lot, level));
+        Some(reaches? && cache.below_sea(&routing.terrain, routing.extents, sea, [x, z])?)
     };
     match wet() {
         Some(true) => bodies.map(Some).map_err(|()| "water"),
         _ => Ok(None),
     }
+}
+
+/// [`water_bodies`] for the shape of an owner outside every lot. Unknown
+/// widths leave the shape without the references.
+#[cfg(native_stubs)]
+pub(super) fn world_water(reader: &super::Reader, guid: u64) -> Option<[f32; 5]> {
+    let pose = reader.world.transform_pose(guid)?;
+    let widths = water_bodies(reader, pose, None);
+    if let Err(cause) = widths {
+        super::motion::trace_contour(reader, guid, cause);
+    }
+    widths.ok().flatten()
+}
+
+/// The references of the shape that a footprint has outside every lot.
+#[cfg(native_stubs)]
+fn world_links(state: &FootprintState, widths: Option<[f32; 5]>) -> WaterLinks {
+    let second = |&level: &i8| !state.shape_outlines(false, level)[1].is_empty();
+    // A shape in the world joins all floors of the footprint.
+    let padded = widths.is_some() && !state.shape_levels().iter().any(second);
+    crate::saved_world_routing::water_links(widths, padded)
 }
 
 fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
@@ -483,9 +505,11 @@ pub(super) fn register_moved_exterior(
     state: &FootprintState,
     pose: NativeWorldPose,
     copies: &[PlantFrame],
+    water: Option<[f32; 5]>,
 ) -> bool {
     let polygons = exterior_polygons(state, pose, copies, None);
-    routing.register_exterior(guid, sim, selector, polygons)
+    let water = world_links(state, water);
+    routing.register_exterior(guid, (sim, selector), polygons, &water)
 }
 
 /// Registers the footprint outside every lot, with the contour of a script.
@@ -504,6 +528,7 @@ pub(super) fn register_exterior_contour(
     let pose = world.transform_pose(guid).ok_or("no_pose")?;
     let contour = object_contour(reader, guid);
     let polygons = exterior_polygons(state, pose, frames(reader, guid), contour);
+    let water = world_links(state, world_water(reader, guid));
     let routing = reader.routing.as_mut().ok_or("no_routing")?;
     // Its shapes on a lot go first.
     if routing.has_saved_shape(guid) {
@@ -512,7 +537,7 @@ pub(super) fn register_exterior_contour(
         routing.withdraw_created(guid);
     }
     routing
-        .register_exterior(guid, false, selector, polygons)
+        .register_exterior(guid, (false, selector), polygons, &water)
         .then_some(())
         .ok_or("exterior_register")
 }
@@ -616,6 +641,9 @@ fn with_loaded<R>(
     apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
 ) -> Option<R> {
     let created = reader.dynamic.contains_key(&guid) || super::motion::builds_shape(reader, guid);
+    let routing = reader.routing.as_ref();
+    let exterior = routing.and_then(|routing| routing.blockers.exterior_info(guid));
+    let water = exterior.and_then(|_| world_water(reader, guid));
     let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
         return None;
     };
@@ -624,10 +652,6 @@ fn with_loaded<R>(
         .get(&guid)
         .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
         .unwrap_or_default();
-    let exterior = reader
-        .routing
-        .as_ref()
-        .and_then(|nav| nav.blockers.exterior_info(guid));
     let world = &reader.world;
     let sim = world
         .handle_for_guid(guid)
@@ -639,6 +663,7 @@ fn with_loaded<R>(
         ShapeContext {
             copies,
             exterior,
+            water,
             contour,
             routing: reader.routing.as_mut(),
             pose: reader.world.transform_pose(guid),
@@ -822,6 +847,8 @@ pub(super) struct ShapeContext<'a> {
     pub(super) revision: &'a mut u64,
     pub(super) changes: &'a mut ChangeLog,
     pub(super) exterior: Option<(bool, i8)>,
+    /// [`world_water`] of its shape outside every lot.
+    pub(super) water: Option<[f32; 5]>,
     /// As [`object_contour`] tells.
     pub(super) contour: Option<&'a DynamicContour>,
     pub(super) copies: &'a [PlantFrame],
@@ -852,13 +879,13 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
     let Some(routing) = context.routing else {
         return;
     };
-    if let Some((sim, selector)) = context.exterior {
+    if let Some(kind) = context.exterior {
         if let Some(pose) = context.pose {
             routing.register_exterior(
                 guid,
-                sim,
-                selector,
+                kind,
                 exterior_polygons(state, pose, context.copies, context.contour),
+                &world_links(state, context.water),
             );
         } else {
             routing.suspend_shapes(guid, None, None);
@@ -1208,7 +1235,12 @@ mod tests {
 
         with_routing(&|routing| {
             let square = vec![[0., 0.], [1., 0.], [1., 1.]];
-            assert!(routing.register_exterior(object.guid, false, 1, vec![square]));
+            assert!(routing.register_exterior(
+                object.guid,
+                (false, 1),
+                vec![square],
+                &WaterLinks::default()
+            ));
             routing.mark_shapes_stale(object.guid);
         });
         change(object.guid, Add(0, 5));

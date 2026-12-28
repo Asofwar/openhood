@@ -1374,6 +1374,60 @@ fn a_contour_over_the_sea_has_references_for_boats_and_swimmers() {
     });
 }
 
+/// Outside every lot the sea begins at the bed of the world.
+#[test]
+fn a_shape_on_the_open_sea_has_references_for_boats_and_swimmers() {
+    use crate::resources::TEST_WATER_BODIES;
+    use crate::route_search::planner::world_blockers::WorldBlockers;
+    use crate::saved_native_reader::change_dynamic_footprint;
+    use oh_world::native_objects::DynamicFootprintKind::Discourage;
+
+    const AT: [f32; 3] = [32., 0., 32.];
+    let registered = |sim: bool, sea: f32, bodies| {
+        TEST_WATER_BODIES.set(Some(bodies));
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            let world = [0., 0., 128., 128.];
+            routing.extents = Some(world);
+            routing.blockers = WorldBlockers::new(world).unwrap();
+            let bed = routing.terrain.height(AT[0], AT[2]).unwrap() as f32;
+            routing.sea_level = Some(bed + sea);
+        }
+        let owner = if sim {
+            sim_with_contours(HERE)
+        } else {
+            created(vec![area(6, 0)])
+        };
+        set_object_position(owner, AT);
+        let high = Discourage {
+            high_impassable: true,
+            placement: false,
+        };
+        let points = [[31.5, 31.5], [32.5, 31.5], [32.5, 32.5], [31.5, 32.5]];
+        let points = points.map(|[x, z]| [x, 0., z]).to_vec();
+        assert!(change_dynamic_footprint(owner, high, Some((points, true))));
+        TEST_WATER_BODIES.set(None);
+        let readers = READERS.lock().unwrap();
+        let blockers = &readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let outlines = blockers.blockers.outlines_for(Some(owner));
+        let mut paths: Vec<_> = outlines.map(|(lot, _, paths, _)| (lot, paths)).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        assert!(paths.iter().all(|&(lot, _)| lot == 0));
+        paths.len()
+    };
+    with_floor(|_| {
+        for sim in [true, false] {
+            assert_eq!(registered(sim, 0.5, Some(Ok(BODIES))), 10, "{sim}");
+            assert_eq!(registered(sim, -0.5, Some(Ok(BODIES))), 1, "{sim}");
+            assert_eq!(registered(sim, 0.5, None), 1, "{sim}");
+            // Unknown widths leave the shape itself.
+            assert_eq!(registered(sim, 0.5, Some(Err(()))), 1, "{sim}");
+        }
+    });
+}
+
 /// What the objects saved without a shape get where they stand, and what
 /// they would get with every routing area on.
 #[test]

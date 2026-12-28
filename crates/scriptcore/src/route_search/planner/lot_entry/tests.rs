@@ -71,7 +71,10 @@ impl LotEntryWorld for World {
 
     fn entry_keys(&self, lot: u64, path_type: u32) -> Result<Vec<Waypoint>, Unsupported> {
         assert_eq!((lot, path_type), (self.lot.id, PARAMS.path_type));
-        Ok((0..self.graph.nodes.len() as u16).map(|i| [0, i]).collect())
+        // A lot can name a vertex that its tile does not have.
+        Ok((0..=self.graph.nodes.len() as u16)
+            .map(|i| [0, i])
+            .collect())
     }
 
     fn entry_plan(

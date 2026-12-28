@@ -8,6 +8,28 @@ const LOT_EPSILON: f32 = 0.01;
 const LOT_MARGIN: f32 = 0.25;
 const BOAT_MARGIN: f32 = 0.75;
 
+/// References that keep swimmers and boats away from a shape over the sea.
+#[cfg(native_stubs)]
+#[derive(Clone, Default)]
+pub(crate) struct WaterLinks {
+    /// The contour distance and the paths of each.
+    pub(crate) references: Vec<(f32, u64)>,
+    /// The shape has no areas of the second group, so that its box takes the
+    /// distance of a reference as well.
+    pub(crate) padded: bool,
+}
+
+/// What a shape and the references to it share in the world.
+struct Direct<'a> {
+    lot: u64,
+    source: u64,
+    selector: i8,
+    subject: u64,
+    owner_kind: ShapeOwner,
+    bounds: Bounds,
+    contours: &'a [Vec<Point>],
+}
+
 fn expand_bounds([x, z, right, bottom]: Bounds, by: f32) -> Bounds {
     [x - by, z - by, right + by, bottom + by]
 }
@@ -100,6 +122,7 @@ impl WorldBlockers {
     /// A direct world shape is already in world coordinates. Only geometry
     /// crossing from a lot into the world gets the extra lot-edge margin.
     /// A `subject` other than 0 is the only follower that meets the shape.
+    /// The references get the same margins as those of a lot shape.
     #[cfg(native_stubs)]
     pub(crate) fn add_exterior(
         &mut self,
@@ -107,12 +130,33 @@ impl WorldBlockers {
         (sim, selector): (bool, i8),
         subject: u64,
         contours: Vec<Vec<Point>>,
+        water: &WaterLinks,
     ) -> Result<(), Unsupported> {
         if owner == 0 {
             return Err(Unsupported);
         }
         if !contours.iter().all(Vec::is_empty) {
             let bounds = bounds_of(&contours)?;
+            let owner_kind = if subject != 0 {
+                // One follower meets it, so it is no object to the grid.
+                ShapeOwner::Other
+            } else if sim {
+                ShapeOwner::Sim
+            } else {
+                ShapeOwner::Object
+            };
+            let direct = Direct {
+                lot: 0,
+                source: owner,
+                selector,
+                subject,
+                owner_kind,
+                bounds,
+                contours: &contours,
+            };
+            for &(padding, mask) in &water.references {
+                self.insert_reference(&direct, mask, padding, water.padded)?;
+            }
             self.insert(Blocker {
                 lot: 0,
                 source: owner,
@@ -120,14 +164,7 @@ impl WorldBlockers {
                 mask: u64::MAX,
                 subject,
                 selector,
-                owner_kind: if subject != 0 {
-                    // One follower meets it, so it is no object to the grid.
-                    ShapeOwner::Other
-                } else if sim {
-                    ShapeOwner::Sim
-                } else {
-                    ShapeOwner::Object
-                },
+                owner_kind,
                 bounds,
                 contours,
             });
@@ -227,39 +264,69 @@ impl WorldBlockers {
         } else {
             ShapeOwner::Other
         };
-        let mut register = |key, mask, padding, margin: f32, distance: f32| {
-            let mut contours = world.clone();
-            for outline in &mut contours {
-                contour::expand(outline, distance)?;
-            }
-            self.insert(Blocker {
-                key,
-                source: shape.owner,
-                selector: shape.selector(),
-                mask,
-                lot: placement.id(),
-                subject,
-                owner_kind,
-                bounds: expand_bounds(expand_bounds(bounds, padding), margin),
-                contours,
-            });
-            Ok::<(), Unsupported>(())
+        let direct = Direct {
+            lot: placement.id(),
+            source: shape.owner,
+            selector: shape.selector(),
+            subject,
+            owner_kind,
+            bounds,
+            contours: &world,
         };
-        register(shape.owner, u64::MAX, clearance, LOT_MARGIN, LOT_MARGIN)?;
+        let boxed = expand_bounds(expand_bounds(bounds, clearance), LOT_MARGIN);
+        self.insert_expanded(&direct, (shape.owner, u64::MAX), boxed, LOT_MARGIN)?;
         for (mask, padding) in proxies {
-            let margin = if mask != u64::MAX && (mask >> 32) & 0xe1c != 0 {
-                BOAT_MARGIN
-            } else {
-                0.0
-            };
-            let distance = if mask == u64::MAX {
-                0.0
-            } else {
-                padding + LOT_MARGIN + margin
-            };
-            let padding = if clearance_enabled { padding } else { 0.0 };
-            register(!shape.owner, mask, padding, margin, distance)?;
+            self.insert_reference(&direct, mask, padding, clearance_enabled)?;
         }
+        Ok(())
+    }
+
+    /// Registers a reference to a shape. `padded` widens its box by the
+    /// distance of the reference.
+    fn insert_reference(
+        &mut self,
+        direct: &Direct<'_>,
+        mask: u64,
+        padding: f32,
+        padded: bool,
+    ) -> Result<(), Unsupported> {
+        let margin = if mask != u64::MAX && (mask >> 32) & 0xe1c != 0 {
+            BOAT_MARGIN
+        } else {
+            0.0
+        };
+        let distance = if mask == u64::MAX {
+            0.0
+        } else {
+            padding + LOT_MARGIN + margin
+        };
+        let padding = if padded { padding } else { 0.0 };
+        let bounds = expand_bounds(expand_bounds(direct.bounds, padding), margin);
+        self.insert_expanded(direct, (!direct.source, mask), bounds, distance)
+    }
+
+    fn insert_expanded(
+        &mut self,
+        direct: &Direct<'_>,
+        (key, mask): (u64, u64),
+        bounds: Bounds,
+        distance: f32,
+    ) -> Result<(), Unsupported> {
+        let mut contours = direct.contours.to_vec();
+        for outline in &mut contours {
+            contour::expand(outline, distance)?;
+        }
+        self.insert(Blocker {
+            lot: direct.lot,
+            source: direct.source,
+            key,
+            mask,
+            subject: direct.subject,
+            owner_kind: direct.owner_kind,
+            selector: direct.selector,
+            bounds,
+            contours,
+        });
         Ok(())
     }
 }

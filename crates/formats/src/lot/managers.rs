@@ -11,9 +11,57 @@ pub const POOLS_TYPE: u32 = 0x065b_8b38;
 /// Chimney stacks keyed by lot instance, group zero.
 pub const CHIMNEYS_TYPE: u32 = 0x04f6_6bcc;
 
+/// The opaque key of a stack and its members from the hearth to the cap.
+type ChimneyRow<T> = ([u8; 4], Vec<T>);
+
 /// Version 1 stores a u32 count at offset 4. Each row has an opaque u32
 /// stack key, a u8 member count and that many little-endian object GUIDs.
 pub fn chimney_stacks(bytes: &[u8]) -> Result<Vec<Vec<u64>>, Error> {
+    let rows = chimney_rows(bytes, u64::from_le_bytes)?;
+    Ok(rows.into_iter().map(|(_, stack)| stack).collect())
+}
+
+/// The chimneys of a library lot name an object by its place in the ID list of
+/// that lot. This gives the list of a world, where `ids` are the new objects.
+/// A member outside the list is left out, and its stack stays.
+pub fn place_chimneys(bytes: &[u8], ids: &[u64]) -> Result<Vec<u8>, Error> {
+    let id = |place: i32| ids.get(usize::try_from(place).ok()?).copied();
+    let rows = chimney_rows(bytes, i32::from_le_bytes)?
+        .into_iter()
+        .map(|(key, stack)| (key, stack.into_iter().filter_map(id).collect()));
+    Ok(write_chimneys(rows.collect(), u64::to_le_bytes))
+}
+
+/// The reverse of [`place_chimneys`]: an object that `ids` lacks becomes -1.
+pub fn library_chimneys(bytes: &[u8], ids: &[u64]) -> Result<Vec<u8>, Error> {
+    let place = |id| {
+        let place = ids.iter().position(|&known| known == id);
+        place.and_then(|at| i32::try_from(at).ok()).unwrap_or(-1)
+    };
+    let rows = chimney_rows(bytes, u64::from_le_bytes)?
+        .into_iter()
+        .map(|(key, stack)| (key, stack.into_iter().map(place).collect()));
+    Ok(write_chimneys(rows.collect(), i32::to_le_bytes))
+}
+
+fn write_chimneys<T: Copy, const N: usize>(
+    rows: Vec<ChimneyRow<T>>,
+    bytes: fn(T) -> [u8; N],
+) -> Vec<u8> {
+    let mut out = [1, rows.len() as u32].map(u32::to_le_bytes).concat();
+    for (key, stack) in rows {
+        out.extend(key);
+        // The rows come from a list that counts its members in a byte.
+        out.push(stack.len() as u8);
+        out.extend(stack.into_iter().flat_map(bytes));
+    }
+    out
+}
+
+fn chimney_rows<T, const N: usize>(
+    bytes: &[u8],
+    member: fn([u8; N]) -> T,
+) -> Result<Vec<ChimneyRow<T>>, Error> {
     let mut reader = Reader::new(bytes, "chimney manager");
     let version = reader.word()?;
     if version != 1 {
@@ -28,15 +76,15 @@ pub fn chimney_stacks(bytes: &[u8]) -> Result<Vec<Vec<u64>>, Error> {
     }
     let mut stacks = Vec::new();
     for _ in 0..count {
-        reader.skip(4)?;
+        let key = reader.array()?;
         let members = usize::from(reader.array::<1>()?[0]);
-        if members > reader.remaining().len() / 8 {
+        if members > reader.remaining().len() / N {
             return Err(Error::Invalid("chimney member count"));
         }
         let stack = (0..members)
-            .map(|_| reader.array().map(u64::from_le_bytes))
+            .map(|_| reader.array().map(member))
             .collect::<Result<Vec<_>, _>>()?;
-        stacks.push(stack);
+        stacks.push((key, stack));
     }
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("trailing chimney data"));
@@ -184,6 +232,30 @@ mod tests {
         }
         bytes.push(0);
         assert!(chimney_stacks(&bytes).is_err());
+    }
+
+    #[test]
+    fn the_chimneys_of_a_library_lot_name_the_places_of_its_objects() {
+        let list = |stacks: &[&[i32]]| {
+            let mut bytes = [1, stacks.len() as u32].map(u32::to_le_bytes).concat();
+            for stack in stacks {
+                bytes.extend([4, 3, 2, 1, stack.len() as u8]);
+                bytes.extend(stack.iter().flat_map(|place| place.to_le_bytes()));
+            }
+            bytes
+        };
+        let library = list(&[&[2, 0, -1, 3], &[], &[1]]);
+        assert!(chimney_stacks(&library).is_err());
+        let placed = place_chimneys(&library, &[70, 80, 90]).unwrap();
+        assert_eq!(
+            chimney_stacks(&placed).unwrap(),
+            [vec![90, 70], vec![], vec![80]]
+        );
+        assert_eq!(placed[8..12], [4, 3, 2, 1], "the key of a stack");
+        let back = library_chimneys(&placed, &[80, 90]).unwrap();
+        assert_eq!(back, list(&[&[1, -1], &[], &[0]]));
+        assert!(place_chimneys(&placed, &[70]).is_err());
+        assert!(place_chimneys(&library[..library.len() - 1], &[70]).is_err());
     }
 
     #[test]

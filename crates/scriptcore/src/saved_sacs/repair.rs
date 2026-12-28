@@ -53,8 +53,8 @@ pub(crate) fn fit(saved: &mut Driver, graph: &GraphDefinitions) -> Vec<String> {
         }
         // Without a place and a goal the actor goes to a state it still knows.
         if lost_place {
-            let [_, _, looped, _, returning, pending] = actor.states;
-            actor.states[3] = [looped, pending, returning]
+            let [_, _, looped, _, returning, target] = actor.states;
+            actor.states[3] = [looped, target, returning]
                 .into_iter()
                 .find(|state| *state != 0)
                 .unwrap_or_default();

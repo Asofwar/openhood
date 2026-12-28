@@ -6,7 +6,11 @@ use crate::{
     route_search::{
         height::foundation::TEST_KINDS, world::SavedSearchWorld, world_candidate::OtherAreas,
     },
-    saved_native_reader::{footprints::ObjectFootprint, routes::edited_lots, SavedPlacedLocation},
+    saved_native_reader::{
+        footprints::ObjectFootprint,
+        routes::{deck_owners, edited_lots},
+        SavedPlacedLocation,
+    },
 };
 use oh_formats::{catalog_foundation, lot::managers};
 
@@ -92,5 +96,33 @@ fn a_deck_without_a_saved_shape_gets_the_areas_that_the_original_builds() {
         let reader = readers.active.as_ref().unwrap();
         let state = reader.footprints.get(&OWNER);
         assert!(matches!(state, Some(ObjectFootprint::Loaded(_))));
+    });
+}
+
+/// No generator of the original comes to such a helper, so its words follow the
+/// areas of its resource. One in Moonlight Falls refused every search on its lot.
+#[test]
+fn a_helper_that_no_list_names_keeps_the_areas_of_its_resource() {
+    with_lot_scene([0., 5., 0., 0.], false, &Scene::default(), |_| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let mut shape = |words: Vec<u32>| {
+            let saved = SavedFootprint {
+                registered: true,
+                angle: Some(0.),
+                resources: [Some(FOOTPRINT), None],
+                states: [words, vec![]],
+            };
+            let saved = ObjectFootprint::Saved(saved);
+            reader.footprints.insert(OWNER, saved);
+            let shaped = deck_owners::shape_unnamed(reader, OWNER).unwrap();
+            let state = match reader.footprints.get(&OWNER) {
+                Some(ObjectFootprint::Loaded(state)) => Some(state.area_states()),
+                _ => None,
+            };
+            (shaped, state)
+        };
+        assert_eq!(shape(vec![1, 1]), (false, None));
+        assert_eq!(shape(vec![1, 6, 6]), (true, Some([vec![7], vec![]])));
     });
 }

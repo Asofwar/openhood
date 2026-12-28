@@ -425,7 +425,7 @@ fn independent_tracks_depend_on_the_machine_and_the_actual_state_of_the_other_ac
     let DriverSource::Saved(saved) = &mut driver.source else {
         unreachable!()
     };
-    saved.actors[0].states = [0, 0, 0, 3, 0, 0];
+    saved.actors[0].states = [0, 0, 0, 0, 0, 3];
     assert!(!driver.can_control(23, 22));
     driver.actors.insert(
         22,
@@ -2649,8 +2649,8 @@ fn installed_idle_loops_let_go_of_a_sim_that_is_asked_elsewhere() -> Result<()> 
     Ok(())
 }
 
-/// Role 22 as a save holds it: current, last played, loop, target, returning
-/// and pending state, then the control word and the flags of the target.
+/// Role 22 as a save holds it: current, last played, loop, pending, returning
+/// and target state, then the control word and the flags of the target.
 fn restored(states: [u32; 6], control: u32, flags: u32) -> SavedDriver {
     let mut driver = fixture();
     subscribe(&mut driver);
@@ -2672,8 +2672,9 @@ fn a_load_sets_every_restored_role_in_motion() {
         driver
     };
     // On the way to a target, with and without the next edge chosen.
-    for pending in [2, 0] {
-        let mut driver = resumed([1, 1, 0, 3, 3, pending], 0, NORMAL);
+    // An older build wrote the target before that edge.
+    for [pending, target] in [[2, 3], [0, 3], [3, 2], [3, 0]] {
+        let mut driver = resumed([1, 1, 0, pending, 3, target], 0, NORMAL);
         let mut out = Frame::default();
         assert!(driver.needs_update());
         assert_eq!(step(&mut driver, &mut out), []);
@@ -2707,15 +2708,49 @@ fn a_load_sets_every_restored_role_in_motion() {
     assert!(!driver.needs_update());
 }
 
+/// State 1 leads to 2 only, and 3 lies behind it.
+#[test]
+fn a_load_tells_the_word_order_of_older_builds() {
+    let queue = [(5, NORMAL)];
+    for (words, flags, queue, expected) in [
+        // As the game and OpenHood write them.
+        ([2, 3], NORMAL, &[][..], [2, 3]),
+        ([0, 3], NORMAL, &[], [0, 3]),
+        ([0, 2], NORMAL, &[], [0, 2]),
+        ([0, 2], 0, &queue, [0, 2]),
+        ([2, 0], 0, &[], [2, 0]),
+        ([2, 0], NORMAL, &[], [2, 0]),
+        ([1, 0], NORMAL, &[], [1, 0]),
+        // As older builds wrote them.
+        ([3, 2], NORMAL, &[], [2, 3]),
+        ([3, 0], NORMAL, &[], [0, 3]),
+        ([2, 0], NORMAL, &queue, [0, 2]),
+        ([0, 2], 0, &[], [2, 0]),
+    ] {
+        let mut driver = restored([1, 1, 0, words[0], 1, words[1]], 0, flags);
+        let DriverSource::Saved(saved) = &mut driver.source else {
+            unreachable!()
+        };
+        saved.actors[0].queued_states = queue.to_vec();
+        let role = driver.playback(22);
+        let target = role.destination.map_or(0, |request| request.state);
+        assert_eq!(
+            [role.pending, target],
+            expected,
+            "{words:?} {flags} {queue:?}"
+        );
+    }
+}
+
 #[test]
 fn a_load_leaves_a_role_that_waits_or_stands_nowhere_alone() {
     let mut out = Frame::default();
-    let mut paused = restored([1, 1, 0, 3, 3, 2], 6, NORMAL);
+    let mut paused = restored([1, 1, 0, 2, 3, 3], 6, NORMAL);
     paused.resume_restored(&mut |_| None);
     assert!(!paused.needs_update());
     assert!(paused.set_paused(22, false));
     assert!(paused.needs_update());
-    let mut bridged = restored([1, 1, 0, 3, 3, 2], 5, NORMAL | WAIT_BRIDGE);
+    let mut bridged = restored([1, 1, 0, 2, 3, 3], 5, NORMAL | WAIT_BRIDGE);
     bridged.resume_restored(&mut |_| None);
     // No clip of this session can end the wait: only the answer does.
     assert!(!bridged.needs_update());
@@ -2732,11 +2767,62 @@ fn a_load_leaves_a_role_that_waits_or_stands_nowhere_alone() {
     assert!(!idle.needs_update());
 }
 
+/// The Sims of a test world are saved before their first state, with only the
+/// state they enter next: no target and no state to return to.
+#[test]
+fn a_role_saved_before_its_first_state_takes_a_request() {
+    let mut driver = restored([0, 0, 0, 1, 0, 0], 0, NORMAL);
+    driver.resume_restored(&mut |_| None);
+    #[cfg(native_stubs)]
+    {
+        let saved = driver.persisted(|_| None).unwrap();
+        assert_eq!(saved.actors[0].states, [0, 0, 0, 1, 0, 0]);
+    }
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 3, NORMAL, &mut out), 0);
+    for _ in 0..4 {
+        step(&mut driver, &mut out);
+    }
+    assert_eq!(driver.actors[&22].current, 3);
+}
+
+/// Older builds wrote the first entry in the place of the target.
+#[test]
+fn a_first_entry_of_an_older_build_goes_on_after_a_load() {
+    for (states, entered, target) in [
+        // Nothing but the entry.
+        ([0, 0, 0, 0, 0, 1], 1, 0),
+        // The entry and its own target, in either order.
+        ([0, 0, 0, 1, 1, 1], 1, 1),
+        // A request that replaced this target, as older builds and as the
+        // game write it.
+        ([0, 0, 0, 3, 3, 1], 1, 3),
+        ([0, 0, 0, 1, 3, 3], 1, 3),
+        // A target that is played once is no state to return to.
+        ([0, 0, 0, 3, 3, 5], 3, 5),
+    ] {
+        let mut driver = restored(states, 0, NORMAL);
+        let role = driver.playback(22);
+        let destination = role.destination.map_or(0, |request| request.state);
+        assert_eq!((role.pending, destination), (entered, target), "{states:?}");
+        driver.resume_restored(&mut |_| None);
+        let mut out = Frame::default();
+        let last = if target == 5 { 5 } else { 3 };
+        assert_eq!(driver.request(22, last, NORMAL, &mut out), 0);
+        let mut entered_last = false;
+        for _ in 0..4 {
+            step(&mut driver, &mut out);
+            entered_last |= driver.actors[&22].current == last;
+        }
+        assert!(entered_last, "{states:?}");
+    }
+}
+
 /// The save of a role that waits for clip 40 with another clip beside it.
 #[cfg(native_stubs)]
 fn saved_in_a_clip(counter: u32, flags: [u8; 2]) -> SavedDriver {
     use oh_formats::save_native::sacs::Layer;
-    let mut driver = restored([1, 1, 0, 3, 3, 2], 1, NORMAL);
+    let mut driver = restored([1, 1, 0, 2, 3, 3], 1, NORMAL);
     let DriverSource::Saved(saved) = &mut driver.source else {
         unreachable!()
     };

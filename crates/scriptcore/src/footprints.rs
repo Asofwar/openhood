@@ -584,6 +584,20 @@ pub(crate) fn load_from(
     ))
 }
 
+/// [`load_from`] for an object that no generator comes to, though its saved
+/// words are those of generated areas. As their count is not that of the
+/// resource, the game takes the areas of the resource with their own flags.
+#[cfg(native_stubs)]
+pub(crate) fn load_ungenerated(
+    files: &Files,
+    mut saved: SavedFootprint,
+) -> anyhow::Result<Option<FootprintState>> {
+    let [placement, _] = files.read([saved.resources[0], None])?;
+    let areas = placement.iter().flat_map(|resource| &resource.areas);
+    saved.states[0] = areas.map(|area| area.flags).collect();
+    load_from(files, saved)
+}
+
 /// Builds the state of a component created with an object from its OBJK keys.
 #[cfg(native_stubs)]
 pub(crate) fn load_created(resources: [Option<Tgi>; 2]) -> anyhow::Result<Option<FootprintState>> {
