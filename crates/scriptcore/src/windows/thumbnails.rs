@@ -665,18 +665,21 @@ pub(super) fn finish(targets: Vec<(u32, usize)>, state: State) {
 
 pub(crate) fn process_thumbnails() {
     let mut completed = queue().drain();
-    for (targets, state) in &mut completed {
+    completed.retain(|(targets, state)| {
         if matches!(state, State::NeedsRender) {
-            if let Some(rendered) = super::image_services::complete_cas(targets) {
-                *state = rendered;
-            } else if !super::image_services::request_product(targets) {
+            if super::image_services::request_cas(targets) {
+                return false;
+            }
+            if !super::image_services::request_product(targets) {
                 super::image_services::request_outfit(targets);
             }
         }
-    }
+        true
+    });
     if !completed.is_empty() {
         lock(&WINDOWS).publish_thumbnails(completed);
     }
+    super::image_services::draw_cas();
     super::image_services::draw_product();
 }
 

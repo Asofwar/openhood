@@ -1,7 +1,7 @@
 //! Resolve published CAS icons first. On a miss, dress a detached installed
 //! outfit and send an owned SIMO to the portrait renderer. The sample never
 //! becomes a live actor, a script-visible outfit or a package resource.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::{lock, thumbnails, Arc, ImageObject, Mutex, OnceLock, PoisonError, Tgi, WINDOWS};
 use crate::{
@@ -14,6 +14,8 @@ use oh_formats::{
     sim_presets::{self, BuilderOutfit, BuilderPart, Outfit, OutfitPart, OutfitXml},
     types,
 };
+
+mod tattoo;
 
 const EMPTY: Tgi = Tgi {
     type_id: 0,
@@ -134,8 +136,33 @@ fn conflicts(slot: u32, replace: u32) -> bool {
     slot == replace || matches!((slot, replace), (4, 5 | 6) | (5 | 6, 4))
 }
 
-/// The outfit that shows a part, and the camera for its picture.
-fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<(Outfit, i32)> {
+/// Body types of a part whose picture shows no body.
+const TATTOOS: [u32; 2] = [33, 34];
+
+/// The scripts name a preset by its number, and the numbers of a part can come
+/// in any order. Without a number the first preset is shown.
+fn preset_xml<'a>(presets: &[casp::Preset<'a>], number: i32) -> Option<&'a [u8]> {
+    let mut presets = presets.iter();
+    let found = if number > 0 {
+        presets.find(|preset| u32::try_from(number) == Ok(preset.marker))
+    } else {
+        let first = presets.next();
+        if first.is_none() {
+            return Some(&[]);
+        }
+        first
+    };
+    found.map(|preset| preset.xml_utf16le)
+}
+
+/// The picture of a part, in the colors of `design` or else of its preset.
+fn draw_part(
+    source: Tgi,
+    preset: i32,
+    [age_gender, body_type]: [u32; 2],
+    design: Option<Vec<u8>>,
+    extent: [u32; 2],
+) -> Option<Vec<u8>> {
     let key = Tgi {
         group: source.group & 0xff00_0000,
         ..source
@@ -147,6 +174,15 @@ fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<
     } else {
         body_type
     };
+    let xml = match design {
+        Some(xml) => xml,
+        None => preset_xml(&part.presets, preset)?.to_vec(),
+    };
+    if TATTOOS.contains(&body) {
+        if let Some(png) = tattoo::picture(&xml, extent) {
+            return Some(png);
+        }
+    }
     let flags = if age_gender & 0xff7f != 0 {
         age_gender
     } else {
@@ -163,14 +199,6 @@ fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<
         }
     }
     let index = sample.parts.len();
-    let xml = if part.presets.is_empty() && preset <= 0 {
-        Vec::new()
-    } else {
-        part.presets
-            .get(preset.max(0) as usize)?
-            .xml_utf16le
-            .to_vec()
-    };
     sample.parts.push(OutfitPart {
         key: Some(key),
         category: Some(body),
@@ -183,7 +211,7 @@ fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<
     });
     let product = (key.group >> 27) + 1;
     let camera = cas_camera(body, part.clothing_flags, product)?;
-    Some((sample, camera))
+    draw(source, &sample, camera, extent)
 }
 
 fn encode(sample: &Outfit) -> Option<Vec<u8>> {
@@ -271,8 +299,7 @@ pub(crate) fn render_cas(
     extent: [u32; 2],
     age_gender: u32,
 ) -> Option<Vec<u8>> {
-    let (sample, camera) = dressed(source, preset, age_gender, 0)?;
-    draw(source, &sample, camera, extent)
+    draw_part(source, preset, [age_gender, 0], None, extent)
 }
 
 /// Render an exported material on the selected CAS part without modifying
@@ -281,15 +308,62 @@ pub(crate) fn render_cas_design(source: Tgi, xml: &[u16], extent: [u32; 2]) -> O
     if source.type_id != types::CASP || xml.is_empty() || extent.contains(&0) {
         return None;
     }
-    let (mut sample, camera) = dressed(source, 0, 0, 0)?;
-    let selected = sample.xml.last_mut()?;
-    selected.xml_utf16le = xml.iter().copied().flat_map(u16::to_le_bytes).collect();
-    draw(source, &sample, camera, extent)
+    let xml = xml.iter().copied().flat_map(u16::to_le_bytes).collect();
+    draw_part(source, 0, [0, 0], Some(xml), extent)
+}
+
+type Targets = Vec<(u32, usize)>;
+
+/// Pictures of parts that no package holds.
+static WAITING: Mutex<VecDeque<Targets>> = Mutex::new(VecDeque::new());
+
+/// Takes a picture of a part for `draw_cas`, or refuses one of anything else.
+pub(in crate::windows) fn request_cas(targets: &[(u32, usize)]) -> bool {
+    let part = {
+        let registry = lock(&WINDOWS);
+        targets.iter().any(|(handle, _)| {
+            matches!(
+                registry.images.get(handle).map(|image| &image.source),
+                Some(ImageObject::Thumbnail(image)) if image.request.source.type_id == types::CASP
+            )
+        })
+    };
+    if part {
+        WAITING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(targets.to_vec());
+    }
+    part
+}
+
+/// Draws one waiting picture. A drawn part can take most of a second, and the
+/// input of the player waits for the end of the pass.
+pub(in crate::windows) fn draw_cas() {
+    if let Some((targets, state)) = draw_next(&WAITING, |targets| complete_cas(targets)) {
+        thumbnails::finish(targets, state);
+    }
+}
+
+/// Goes past the pictures that `draw` declines, their images are released.
+fn draw_next<T, R>(
+    waiting: &Mutex<VecDeque<T>>,
+    mut draw: impl FnMut(&T) -> Option<R>,
+) -> Option<(T, R)> {
+    loop {
+        let next = waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()?;
+        if let Some(drawn) = draw(&next) {
+            return Some((next, drawn));
+        }
+    }
 }
 
 /// A shared ticket may have multiple surviving consumers. Rendering and
 /// package publication must occur outside both the queue and registry locks.
-pub(in crate::windows) fn complete_cas(targets: &[(u32, usize)]) -> Option<thumbnails::State> {
+fn complete_cas(targets: &[(u32, usize)]) -> Option<thumbnails::State> {
     let (source, preset, age, body, extent, key, cache, owner) = {
         let registry = lock(&WINDOWS);
         targets.iter().find_map(|(handle, i)| {
@@ -311,12 +385,7 @@ pub(in crate::windows) fn complete_cas(targets: &[(u32, usize)]) -> Option<thumb
         })?
     };
     let destination = cache.then(|| destination(key)).flatten();
-    let png = if body == 0 {
-        render_cas(source, preset, extent, age)
-    } else {
-        dressed(source, preset, age, body)
-            .and_then(|(sample, camera)| draw(source, &sample, camera, extent))
-    };
+    let png = draw_part(source, preset, [age, body], None, extent);
     Some(publish(owner, key, destination, png))
 }
 
@@ -354,6 +423,35 @@ pub(super) fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preset_is_found_by_its_number() {
+        let presets = [(3, b"c3"), (1, b"c1"), (2, b"c2")].map(|(marker, xml)| casp::Preset {
+            xml_utf16le: xml,
+            marker,
+        });
+        let at = |number| preset_xml(&presets, number);
+        assert_eq!([at(1), at(3)], [Some(&b"c1"[..]), Some(b"c3")]);
+        assert_eq!([at(0), at(-1)], [Some(&b"c3"[..]); 2]);
+        assert_eq!(at(4), None);
+        assert_eq!(preset_xml(&[], 0), Some(&b""[..]));
+    }
+
+    #[test]
+    fn one_pass_draws_one_picture_and_drops_the_released_ones() {
+        let waiting = Mutex::new(VecDeque::from([1, 2, 3, 4]));
+        let mut seen = Vec::new();
+        let mut pass = || {
+            draw_next(&waiting, |&picture| {
+                seen.push(picture);
+                (picture % 2 == 0).then_some(())
+            })
+        };
+        assert_eq!(pass(), Some((2, ())));
+        assert_eq!(pass(), Some((4, ())));
+        assert_eq!(pass(), None);
+        assert_eq!(seen, [1, 2, 3, 4]);
+    }
 
     #[test]
     fn one_piece_and_separates_exclude_each_other_only() {
