@@ -28,8 +28,12 @@ pub(super) fn exit_changes<'a>(
         for &key in lot.edge_waypoints.keys() {
             let tile = (key >> 16) as u16;
             let local = key as u16;
+            // The graph can lack the vertex of an exit.
+            let Ok(vertex) = components.dense([tile, local]) else {
+                continue;
+            };
             if let Some((_, blocked)) = lot.refreshed_exit(tile, local) {
-                changes.insert(components.dense([tile, local])?, blocked);
+                changes.insert(vertex, blocked);
             }
         }
     }
@@ -386,10 +390,11 @@ mod tests {
         let components = Components::new(&graph);
         let mut map = LotConnectivity {
             areas: vec![Area::default(); 5],
-            edge_waypoints: [(1, 0), (3, 1)].into(),
+            // The graph has no vertex 9.
+            edge_waypoints: [(1, 0), (3, 1), (9, 2)].into(),
             ..Default::default()
         };
-        map.areas[4].portals = [1u32 << 14, (3 << 14) | (1 << 29)]
+        map.areas[4].portals = [1u32 << 14, (3 << 14) | (1 << 29), 9 << 14]
             .map(|waypoint| {
                 Some(Arc::new(PortalObject {
                     flags: 2,

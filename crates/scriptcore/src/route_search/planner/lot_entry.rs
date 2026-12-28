@@ -74,7 +74,10 @@ fn boundary(
     let mut minimum = f32::MAX;
     let mut eligible = false;
     for key in keys {
-        let node = waypoint(graph, key)?;
+        // See the exits of a lot: the graph can lack the vertex.
+        let Ok(node) = waypoint(graph, key) else {
+            continue;
+        };
         if node.usage & 0x9F != 21 {
             continue;
         }
