@@ -6,7 +6,7 @@ use crate::ui_frame::UiEditV1;
 mod tests;
 
 const STATE: u32 = 0x0ff1_1730;
-const WRAP: u32 = 0x0ff1_1734;
+pub(super) const WRAP: u32 = 0x0ff1_1734;
 const BLINK: u32 = 0x0ff1_1733;
 pub(super) const READ_ONLY: u32 = 1;
 const ACCEPTS_RETURN: u32 = 2;
@@ -34,6 +34,11 @@ const ALT: i32 = 4;
 
 pub(super) fn state(window: &Window) -> u32 {
     window.word_or(STATE, INITIAL_STATE)
+}
+
+/// Any wrap mode allows line breaks. Only 2 also breaks a line that is full.
+pub(super) fn several_lines(window: &Window) -> bool {
+    window.word_or(WRAP, 0) != 0
 }
 
 pub(super) fn report_error(
@@ -150,7 +155,7 @@ pub(in crate::windows) fn paste(
             return;
         }
         let breaks = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
-        let text = if window.word_or(WRAP, 0) == 0 {
+        let text = if !several_lines(window) {
             text.split(breaks).next().unwrap_or_default()
         } else {
             text
@@ -176,7 +181,7 @@ fn step(window: &Window, content: &Content, code: i32, modifiers: i32) -> Step {
     let state = state(window);
     // Only a field whose text cannot even be copied keeps its caret still.
     let moves = state & (READ_ONLY | CLIPBOARD) != READ_ONLY;
-    let several_lines = window.word_or(WRAP, 0) != 0;
+    let several_lines = several_lines(window);
     let end = text.len();
     match code {
         36 if modifiers & (CONTROL | ALT) != 0 => Step::To(0),
@@ -222,7 +227,7 @@ pub(in crate::windows) fn keeps_key(
         13 => state & ACCEPTS_RETURN != 0,
         45 => state & ACCEPTS_INSERT != 0,
         // Up and Down.
-        38 | 40 => window.word_or(WRAP, 0) != 0 && state & (READ_ONLY | CLIPBOARD) != READ_ONLY,
+        38 | 40 => several_lines(window) && state & (READ_ONLY | CLIPBOARD) != READ_ONLY,
         8 | 32..=37 | 39 | 46 | 48..=57 | 65..=90 => true,
         // The signs of the digit block and of the main keys, except `]`.
         106 | 107 | 109..=111 | 186..=192 | 219 | 220 | 222 => true,

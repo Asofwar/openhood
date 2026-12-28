@@ -84,7 +84,7 @@ impl WindowRegistry {
     fn place_at(&self, handle: u32, point: [f32; 2]) -> Option<usize> {
         let window = self.windows.get(&handle)?;
         let places = &self.input.pointers.get(&handle)?.places;
-        let several_lines = typing::word_wrap(window) != 0;
+        let several_lines = typing::several_lines(window);
         let characters = nearest(places, point, several_lines)?;
         // Positions count UTF-16 units.
         let text = Content::read(window).text;

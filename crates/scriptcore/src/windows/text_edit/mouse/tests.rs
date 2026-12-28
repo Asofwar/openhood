@@ -95,6 +95,24 @@ fn a_text_of_several_lines_takes_the_line_of_the_pointer() {
 }
 
 #[test]
+fn only_a_field_without_a_wrap_mode_has_one_line() {
+    let places = [
+        [0., 0., 10.],
+        [10., 0., 10.],
+        [0., 10., 20.],
+        [10., 10., 20.],
+    ];
+    for (mode, caret) in [(0, 2), (1, 0), (2, 0)] {
+        let (mut registry, handle) = field("a\nb", &places);
+        let window = registry.windows.get_mut(&handle).unwrap();
+        let mode = PropertyValue::Unsigned(mode);
+        window.properties.insert(typing::WRAP, mode);
+        press(&mut registry, handle, [1., 5.], false, Instant::now());
+        assert_eq!(marks(&registry, handle), [caret, caret]);
+    }
+}
+
+#[test]
 fn positions_count_units_and_not_characters() {
     let (mut registry, handle) = line("\u{1f600}ab");
     press(&mut registry, handle, [10., 0.], false, Instant::now());

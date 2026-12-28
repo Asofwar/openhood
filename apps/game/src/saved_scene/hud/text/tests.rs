@@ -66,15 +66,41 @@ fn only_selected_characters_change_their_colour() {
     assert_eq!(job.wrap.max_width, 90.);
 }
 
-#[test]
-fn every_character_and_the_end_have_a_place_on_their_row() {
-    let mut result = Vec::new();
+/// The places in a text and its caret in front of one character.
+fn placed(text: &str, width: f32, caret: u32) -> (Vec<UiEditPlaceV1>, Rect) {
+    let mut result = None;
     let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
         let font = FontId::new(12., FontFamily::Proportional);
-        let job = LayoutJob::simple("ab\nc".to_owned(), font, Color32::BLACK, f32::INFINITY);
-        result = places(&ui.painter().layout_job(job), egui::vec2(4., 5.));
+        let job = LayoutJob::simple(text.to_owned(), font, Color32::BLACK, width);
+        let galley = ui.painter().layout_job(job);
+        let origin = egui::vec2(4., 5.);
+        let mut found = Vec::new();
+        places(&galley, origin, &mut found);
+        let edit = UiEditV1 {
+            caret,
+            ..Default::default()
+        };
+        result = Some((found, marks(&galley, origin, edit).1.unwrap()));
     });
     output.textures_delta.clear();
+    result.unwrap()
+}
+
+#[test]
+fn a_wrapped_row_begins_with_its_first_character_and_shows_the_caret_there() {
+    let (places, caret) = placed("aaaa bbbb", 40., 5);
+    assert_eq!(places.len(), 10);
+    let (first, second) = (places[0], places[5]);
+    assert!(second.top >= first.bottom, "the text did not wrap");
+    assert_eq!(second.left, first.left);
+    assert!(places[4].top == first.top && places[6].left > second.left);
+    assert_eq!(caret.min.y, second.top);
+    assert!(caret.min.x <= second.left);
+}
+
+#[test]
+fn every_character_and_the_end_have_a_place_on_their_row() {
+    let result = placed("ab\nc", f32::INFINITY, 0).0;
     assert_eq!(result.len(), 5);
     assert_eq!((result[0].left, result[0].top), (4., 5.));
     assert!(result[0].left < result[1].left && result[1].left < result[2].left);
