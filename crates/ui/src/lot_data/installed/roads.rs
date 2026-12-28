@@ -84,7 +84,7 @@ impl PreparedRoads {
     }
 }
 
-/// Builds the streets near the selected lot in its frame, or `None` if no road is nearby.
+/// Builds the streets near the selected lot in its frame, or `None` if none is drawn.
 /// The `close` tiles of the land are drawn with the given levels, all others sparse.
 pub(in crate::lot_data) fn load(
     world: &Path,
@@ -140,6 +140,9 @@ pub(in crate::lot_data) fn load(
         sparse: drape.over(&others)?,
         dense: None,
     });
+    if (chunks.iter()).all(|chunk| chunk.sparse.is_none() && chunk.dense.is_none()) {
+        return Ok(None);
+    }
     let read = |key: Tgi| {
         if let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) {
             return package
