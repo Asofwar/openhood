@@ -574,6 +574,8 @@ pub(super) struct RoomSurfaces {
     pub cell_rooms: BTreeMap<u32, Vec<u16>>,
     /// Room labels of the front and back sides of each wall.
     pub wall_rooms: BTreeMap<u32, [u32; 2]>,
+    /// The color of the wall tops in this world; `None` is the one of the game.
+    pub wall_top: Option<[u8; 4]>,
 }
 
 impl RoomSurfaces {
@@ -765,7 +767,7 @@ pub(super) fn prepare_with_openings(
         .unwrap_or(0);
     materials.push(MaterialSpec {
         id: cap_material,
-        color: WALL_TOP_COLOR,
+        color: room_surfaces.wall_top.unwrap_or(WALL_TOP_COLOR),
         texture: None,
     });
     let wall_heights = |wall: &WallSpec| {
@@ -1924,6 +1926,22 @@ mod tests {
             ..RoomSurfaces::default()
         };
         assert!(rooms.interior_floor(floor.level, floor.bounds));
+        let caps = [None, Some([79, 75, 75, 255])].map(|wall_top| RoomSurfaces {
+            wall_top,
+            ..RoomSurfaces::default()
+        });
+        for (surfaces, color) in caps.iter().zip([WALL_TOP_COLOR, [79, 75, 75, 255]]) {
+            let structures = prepare_structures_with_details(
+                &lot,
+                &RoofDetails::default(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                surfaces,
+                &BTreeMap::new(),
+            )?
+            .context("no building")?;
+            assert_eq!(structures.materials.last().map(|m| m.color), Some(color));
+        }
         let wider = GridRect {
             min: floor.bounds.min,
             max: [width + 1, floor.bounds.max[1]],

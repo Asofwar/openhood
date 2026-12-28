@@ -144,6 +144,8 @@ pub(super) struct CatalogParts {
     pub stairs: stairs::Stairs,
     pub finishes: finishes::Bindings,
     pub ground_floors: finishes::GroundFloorGeometry,
+    /// The color of the wall tops, when the world sets its own.
+    pub wall_top: Option<[u8; 4]>,
     /// The world a saved neighborhood overrides, for resources the save leaves out.
     pub base_world: Option<PathBuf>,
 }
@@ -444,6 +446,10 @@ pub(super) fn read_lot_edit(
             None
         }
     };
+    let wall_top = world_ground::wall_top_color(&package, base_world).unwrap_or_else(|error| {
+        issues.push(format!("World wall top color: {error:#}"));
+        None
+    });
     spec.validate()?;
     Ok(InstalledLot {
         spec,
@@ -470,6 +476,7 @@ pub(super) fn read_lot_edit(
             stairs,
             finishes,
             ground_floors,
+            wall_top,
             base_world: base_world.map(Path::to_path_buf),
         },
     })
