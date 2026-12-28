@@ -95,9 +95,9 @@ impl Playback {
             self.current,
             self.last_played,
             self.loop_state,
-            self.destination.map_or(0, |v| v.state),
-            self.returning,
             self.pending,
+            self.returning,
+            self.destination.map_or(0, |v| v.state),
         ];
         actor.flags = self.destination.map_or(0, |v| v.flags);
         // The end of a clip has already answered instead of the bridge, only

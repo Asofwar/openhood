@@ -373,6 +373,7 @@ pub(super) struct Playback {
 /// It kept only the flag of the wait. Nobody would set them in motion again.
 pub(super) fn unscheduled(
     saved: &oh_formats::save_native::sacs::Driver,
+    graph: &GraphDefinitions,
 ) -> BTreeMap<u32, Playback> {
     saved
         .actors
@@ -381,7 +382,7 @@ pub(super) fn unscheduled(
         .map(|a| {
             let playback = Playback {
                 dirty: true,
-                ..Playback::from_saved(a)
+                ..Playback::from_saved(a, graph)
             };
             (a.name, playback)
         })
@@ -414,8 +415,17 @@ impl Playback {
         ended && self.destination.is_some_and(|r| r.flags & NORMAL != 0)
     }
 
-    fn from_saved(actor: &oh_formats::save_native::sacs::Actor) -> Self {
-        let [current, last_played, loop_state, target, returning, pending] = actor.states;
+    fn from_saved(actor: &oh_formats::save_native::sacs::Actor, graph: &GraphDefinitions) -> Self {
+        let [current, last_played, loop_state, mut pending, returning, mut target] = actor.states;
+        // Older OpenHood builds wrote these two in the other order. The state
+        // entered next always follows the current one.
+        let follows = |state| {
+            let current = graph.transitions.get(&current);
+            current.is_some_and(|current| current.successors.contains(&state))
+        };
+        if target != 0 && pending != current && !follows(pending) && follows(target) {
+            std::mem::swap(&mut pending, &mut target);
+        }
         // The answer to a bridge, and a clip that replaces the wait, change
         // only the control word. A flag left behind waits for nothing.
         let waits = actor.control == CONTROL_BRIDGE;
@@ -501,7 +511,7 @@ impl SavedDriver {
                 .actors
                 .iter()
                 .find(|a| a.name == actor)
-                .map(Playback::from_saved)
+                .map(|a| Playback::from_saved(a, &self.graph))
                 .unwrap_or_default(),
             DriverSource::Runtime {
                 active, pending, ..
@@ -549,7 +559,7 @@ impl SavedDriver {
             DriverSource::Saved(saved) => !saved
                 .actors
                 .iter()
-                .any(|a| a.name == actor && (a.states[0] != 0 || a.states[3] != 0)),
+                .any(|a| a.name == actor && (a.states[0] != 0 || a.states[5] != 0)),
             DriverSource::Runtime { active, .. } => !active.is_some_and(|e| e.actor == actor),
         }
     }

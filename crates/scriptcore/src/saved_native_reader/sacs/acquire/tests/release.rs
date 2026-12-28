@@ -289,7 +289,7 @@ pub(super) fn saved_on_the_way(flags: u32) -> Result<SavedDriver> {
         object: HOST,
         extra_options: vec![],
         extension: None,
-        states: [1, 1, 0, 3, 1, 2],
+        states: [1, 1, 0, 2, 1, 3],
         flags,
         control: 0,
         queued_states: vec![],

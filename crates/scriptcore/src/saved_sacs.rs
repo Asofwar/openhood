@@ -253,7 +253,7 @@ impl SavedDriver {
             }
         }
         Ok(Self {
-            actors: request::unscheduled(&saved),
+            actors: request::unscheduled(&saved, &graph),
             walkers: saved.actors.iter().map(|a| a.name).collect(),
             selected_actor: saved.selected_actor,
             owned_props: saved

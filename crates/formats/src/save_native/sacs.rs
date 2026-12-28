@@ -56,7 +56,8 @@ pub struct Actor {
     pub extra_options: Vec<u32>,
     /// Three extension bytes discarded by the supported reader.
     pub extension: Option<[u8; 3]>,
-    /// Six graph state hashes in the order used by the saved actor.
+    /// Six graph state hashes: the current state, the last played one, the loop
+    /// state, the one entered next, the one to return to and the target.
     pub states: [u32; 6],
     /// Actor word stored after the first five state hashes.
     pub flags: u32,
