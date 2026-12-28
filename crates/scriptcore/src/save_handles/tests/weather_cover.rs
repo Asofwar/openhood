@@ -198,15 +198,29 @@ fn a_position_under_a_roof_without_a_product_is_not_outside() -> anyhow::Result<
     for entry in roofs.entries() {
         extra.push((entry.tgi, roofs.read(entry)?.into_owned()));
     }
-    let outside = |package: &Package, x: f32| {
+    let outside = |package: &std::sync::Arc<Package>, x: f32| {
         super::super::position_is_outside_on_lot(package, ID, [x, 8., 0.5])
     };
     // Nothing can be built without the gable product.
-    let bare = with(&base, &extra);
+    let bare = std::sync::Arc::new(with(&base, &extra));
     assert!(outside(&bare, 0.5)?);
-    let gable = with(&bare, &[product(GABLE, 1)]);
+    let gable = std::sync::Arc::new(with(&bare, &[product(GABLE, 1)]));
     assert!(!outside(&gable, 0.5)?);
     assert!(outside(&gable, 1.5)?);
+
+    // A lot is read once, and again from the package an edit of it mounts.
+    let mut kept = super::super::OutsideLots::default();
+    let mut ask = |package, x: f32| {
+        let outside = kept.is_outside(package, ID, [x, 8., 0.5])?;
+        let resources = kept.lots[&ID].resources.borrow();
+        let terrain = resources[&floors::terrain_grid_key(ID)].as_ptr();
+        anyhow::Ok((outside, terrain))
+    };
+    let (outside, terrain) = ask(&bare, 0.5)?;
+    assert!(outside);
+    assert_eq!(ask(&bare, 1.5)?, (true, terrain));
+    assert!(!ask(&gable, 0.5)?.0);
+    assert!(ask(&bare, 0.5)?.0);
     Ok(())
 }
 

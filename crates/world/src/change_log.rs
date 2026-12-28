@@ -4,39 +4,51 @@
 //! when every step since names its object. A step nobody notes concerns
 //! everything, so a forgotten note costs time and never a stale answer.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
-/// Steps kept. A reader further behind starts afresh.
-const KEPT: usize = 4096;
-
+/// The latest step of each object. A town steps its counters thousands of
+/// times in one simulation step, mostly for the few objects that move, so the
+/// log is as long as the list of objects and not as the time since a question.
 #[derive(Clone, Debug, Default)]
-pub struct ChangeLog(VecDeque<(u64, Option<u64>)>);
+pub struct ChangeLog {
+    latest: HashMap<u64, u64>,
+    /// Every step after `start` up to `end` was noted.
+    start: u64,
+    end: u64,
+    /// The object of the step `end`, whose entry in `latest` can be late.
+    last: Option<u64>,
+}
 
 impl ChangeLog {
     /// The step that led to `revision` changed `object` and what hangs from
     /// it, or with `None` nothing an object's place or shape depends on.
     pub fn note(&mut self, revision: u64, object: Option<u64>) {
-        if self.0.len() == KEPT {
-            self.0.pop_front();
+        let gapless = revision.checked_sub(1) == Some(self.end);
+        if !gapless {
+            self.latest.clear();
+            self.last = None;
+            self.start = revision.saturating_sub(1);
         }
-        self.0.push_back((revision, object));
+        // Many steps in a row name the same object. Only the last of them counts.
+        if let Some(last) = self.last.filter(|_| self.last != object) {
+            self.latest.insert(last, self.end);
+        }
+        self.last = object;
+        self.end = revision;
     }
 
     /// The objects named by the steps after `since` up to `now`. `None` when
-    /// one of those steps was not noted or is no longer kept.
+    /// one of those steps was not noted.
     pub fn objects(&self, since: u64, now: u64) -> Option<HashSet<u64>> {
-        let steps = usize::try_from(now.wrapping_sub(since)).ok()?;
-        let first = self.0.len().checked_sub(steps)?;
-        let mut expected = since;
-        let mut objects = HashSet::new();
-        for &(revision, object) in self.0.range(first..) {
-            expected = expected.wrapping_add(1);
-            if revision != expected {
-                return None;
-            }
-            objects.extend(object);
+        if since == now {
+            return Some(HashSet::new());
         }
-        Some(objects)
+        if now != self.end || !(self.start..now).contains(&since) {
+            return None;
+        }
+        let latest = self.latest.iter();
+        let named = latest.filter(|(_, &revision)| revision > since);
+        Some(named.map(|(&object, _)| object).chain(self.last).collect())
     }
 }
 
@@ -66,13 +78,33 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_too_far_behind_starts_afresh() {
+    fn a_reader_far_behind_gets_the_objects_that_moved_since() {
         let mut log = ChangeLog::default();
-        for revision in 1..=KEPT as u64 + 1 {
-            log.note(revision, Some(revision));
+        log.note(1, Some(90));
+        // More steps than a town of four busy objects takes in a minute.
+        for revision in 2..=100_000 {
+            log.note(revision, (revision % 5 != 0).then_some(revision % 5));
         }
-        assert_eq!(log.objects(0, KEPT as u64 + 1), None);
-        let kept = log.objects(1, KEPT as u64 + 1).unwrap();
-        assert_eq!(kept.len(), KEPT);
+        let busy = HashSet::from([1, 2, 3, 4]);
+        assert_eq!(log.objects(1, 100_000), Some(busy.clone()));
+        assert_eq!(log.objects(0, 100_000), Some(&busy | &HashSet::from([90])));
+        assert_eq!(log.objects(99_998, 100_000), Some(HashSet::from([4])));
+        assert_eq!(log.latest.len(), 5);
+    }
+
+    /// The log answers as a list of all steps would.
+    #[test]
+    fn every_pair_of_steps_names_what_a_full_list_names() {
+        let mut log = ChangeLog::default();
+        let mut steps: Vec<Option<u64>> = Vec::new();
+        for revision in 1..=60_u64 {
+            let object = [None, Some(3), Some(3), Some(7), None, Some(1)];
+            steps.push(object[(revision * revision % 11 % 6) as usize]);
+            log.note(revision, steps[steps.len() - 1]);
+            for since in 0..=revision {
+                let listed = steps[since as usize..].iter().flatten().copied();
+                assert_eq!(log.objects(since, revision), Some(listed.collect()));
+            }
+        }
     }
 }

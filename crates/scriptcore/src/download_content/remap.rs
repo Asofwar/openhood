@@ -6,11 +6,49 @@ use crate::{resources, save_resource_scope};
 use oh_dbpf::Tgi;
 use oh_formats::types::{SIMO, TXTC, TXTF};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{LazyLock, Mutex, PoisonError},
 };
 
+/// Both names of every resource of the installed packages. Someone who asks for
+/// many fresh keys takes them once: a scan for each key was most of a lot's import.
+pub(super) fn installed_keys() -> HashSet<Tgi> {
+    let registry = packages::REGISTRY
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    names(registry.active.values())
+}
+
+fn names<'a>(packages: impl Iterator<Item = &'a packages::Cached>) -> HashSet<Tgi> {
+    packages
+        .flat_map(|p| &p.keys)
+        .flat_map(|&(source, local)| [source, local])
+        .collect()
+}
+
 pub(super) fn fresh(key: Tgi, used: impl Fn(&Tgi) -> bool) -> Option<Tgi> {
+    let installed = |result: &Tgi| {
+        packages::REGISTRY
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .values()
+            .flat_map(|p| &p.keys)
+            .any(|(source, local)| source == result || local == result)
+    };
+    draw(key, |result| used(result) || installed(result))
+}
+
+/// [`fresh`] for one key of many, with the [`installed_keys`] at hand.
+pub(super) fn fresh_beside(
+    key: Tgi,
+    installed: &HashSet<Tgi>,
+    used: impl Fn(&Tgi) -> bool,
+) -> Option<Tgi> {
+    draw(key, |result| used(result) || installed.contains(result))
+}
+
+fn draw(key: Tgi, used: impl Fn(&Tgi) -> bool) -> Option<Tgi> {
     static SEED: LazyLock<Mutex<u32>> = LazyLock::new(|| {
         Mutex::new(crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed))
     });
@@ -32,16 +70,6 @@ pub(super) fn fresh(key: Tgi, used: impl Fn(&Tgi) -> bool) -> Option<Tgi> {
         if !used(&result)
             && !save_resource_scope::contains(&result)
             && !resources::player_vfs().is_ok_and(|v| v.get(&result).is_some())
-            && !packages::REGISTRY
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .active
-                .values()
-                .any(|p| {
-                    p.keys
-                        .iter()
-                        .any(|(source, local)| *source == result || *local == result)
-                })
         {
             return Some(result);
         }
@@ -112,4 +140,36 @@ pub(super) fn sim(keys: &mut [Tgi], source: &super::travel::Layer) -> Option<()>
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A set with only one of the two names would hand out the other one.
+    #[test]
+    fn a_fresh_key_is_neither_name_of_an_installed_resource() {
+        let key = |instance| Tgi {
+            type_id: 11,
+            group: 0,
+            instance,
+        };
+        let package = packages::Cached {
+            name: Vec::new(),
+            enabled: false,
+            kind: 0,
+            dependencies: Vec::new(),
+            keys: vec![(key(1), key(2)), (key(3), key(3))],
+        };
+        let installed = names([&package].into_iter());
+        assert_eq!(installed, HashSet::from([key(1), key(2), key(3)]));
+        let asked = std::cell::Cell::new(0);
+        let fresh = fresh_beside(key(9), &installed, |_| {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        })
+        .unwrap();
+        assert_eq!((fresh.type_id, fresh.group, asked.get()), (11, 0, 2));
+        assert!(!installed.contains(&fresh));
+    }
 }

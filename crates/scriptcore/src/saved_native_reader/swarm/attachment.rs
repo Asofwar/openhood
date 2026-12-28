@@ -25,6 +25,7 @@ pub(in crate::saved_native_reader) struct Binding {
     model: Weak<Model>,
     pub(in crate::saved_native_reader) skeleton: Skeleton,
     adjustments: Vec<(BoneDelta, f32)>,
+    playing: pose::Playing,
     last: Option<Sample>,
 }
 
@@ -59,6 +60,7 @@ impl Binding {
             model: Arc::downgrade(model),
             skeleton,
             adjustments,
+            playing: pose::Playing::default(),
             last: None,
         })
     }
@@ -72,12 +74,14 @@ impl Binding {
         self.parent == parent && self.rig == rig && self.model.as_ptr() == Arc::as_ptr(model)
     }
 
-    /// Sample every joint with this outfit's bone adjustments.
+    /// Sample every joint with this outfit's bone adjustments. `playing`
+    /// holds only clips of this binding.
     pub(in crate::saved_native_reader) fn full_pose(
         &self,
         tracks: &[SimSampleV1],
+        playing: &mut pose::Playing,
     ) -> Result<oh_anim::Pose> {
-        pose::sample_pose(&self.skeleton, tracks, &self.adjustments, read)
+        playing.sample_pose(&self.skeleton, tracks, &self.adjustments, read)
     }
 
     fn sample<'a>(
@@ -115,7 +119,7 @@ impl Binding {
     }
 
     fn evaluate<'a>(
-        &self,
+        &mut self,
         bone: u32,
         tracks: &[SimSampleV1],
         rotations: &[JointRotationV1],
@@ -126,7 +130,9 @@ impl Binding {
             .skeleton
             .slot(bone)
             .context("missing attachment joint")?;
-        let pose = pose::sample_pose(&self.skeleton, tracks, &self.adjustments, source)?;
+        let pose = self
+            .playing
+            .sample_pose(&self.skeleton, tracks, &self.adjustments, source)?;
         let pose = pose::apply_joint_overrides(&self.skeleton, pose, rotations, translations)?;
         // Native transforms store the three rows of a model matrix.
         let [x, y, z, _] = pose.world()[index].transpose().to_cols_array_2d();
@@ -262,6 +268,7 @@ mod tests {
                 },
                 0.25,
             )],
+            playing: pose::Playing::default(),
             last: None,
         };
         let layer = |seconds| {
@@ -338,10 +345,16 @@ mod tests {
         assert!(binding
             .sample(99, layer(0.75), Arc::default(), Arc::default(), asset)
             .is_none());
+        // The clip that plays is kept, so only another one can be missing.
+        let unread = Arc::from([SimSampleV1 {
+            clip_instance: 5,
+            weight: 1.,
+            ..Default::default()
+        }]);
         assert!(binding
             .sample(
                 3,
-                layer(0.5),
+                unread,
                 Arc::default(),
                 Arc::default(),
                 |_| anyhow::bail!("missing clip")

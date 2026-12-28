@@ -94,6 +94,7 @@ impl LotPlacement {
     }
 
     /// Transforms an XYZ world position into the lot coordinate system.
+    #[inline]
     pub fn world_to_local(&self, world: [f32; 3]) -> [f32; 3] {
         transform(&self.world_to_local, world)
     }
@@ -344,6 +345,7 @@ fn read_affine(bytes: &[u8], offset: usize) -> Option<[f32; 16]> {
         .then_some(matrix)
 }
 
+#[inline]
 fn transform(matrix: &[f32; 16], [x, y, z]: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|column| {
         x * matrix[column] + y * matrix[4 + column] + z * matrix[8 + column] + matrix[12 + column]
