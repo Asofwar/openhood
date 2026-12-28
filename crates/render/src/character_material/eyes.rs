@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
 
 use super::{
-    fabric::{byte, sample, size},
+    fabric::{byte, paint_rows, sample, size},
     pelt::blend,
 };
 use crate::preview::PreparedTexture;
@@ -72,7 +72,7 @@ fn paint_face(
     base: &mut PreparedTexture,
     overlay: &PreparedTexture,
     opacity: f32,
-    paint: impl Fn(&mut [f32; 3], [f32; 3], f32, [f32; 2]),
+    paint: impl Fn(&mut [f32; 3], [f32; 3], f32, [f32; 2]) + Sync,
 ) -> Result<()> {
     let [width, height] = size(base)?;
     size(overlay)?;
@@ -80,22 +80,24 @@ fn paint_face(
         (0. ..=1.).contains(&opacity),
         "invalid face overlay opacity"
     );
-    for (index, pixel) in base.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let uv = [
-            ((index % width) as f32 + 0.5) / width as f32,
-            ((index / width) as f32 + 0.5) / height as f32,
-        ];
-        let [red, green, blue, coverage] = sample(overlay, uv, false);
-        let alpha = coverage * opacity;
-        if alpha == 0. {
-            continue;
+    paint_rows(&mut base.data, width, |y, row| {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let uv = [
+                (x as f32 + 0.5) / width as f32,
+                (y as f32 + 0.5) / height as f32,
+            ];
+            let [red, green, blue, coverage] = sample(overlay, uv, false);
+            let alpha = coverage * opacity;
+            if alpha == 0. {
+                continue;
+            }
+            let mut color = std::array::from_fn(|channel| f32::from(pixel[channel]) / 255.);
+            paint(&mut color, [red, green, blue], alpha, uv);
+            for (channel, value) in pixel.iter_mut().zip(color) {
+                *channel = byte(value);
+            }
         }
-        let mut color = std::array::from_fn(|channel| f32::from(pixel[channel]) / 255.);
-        paint(&mut color, [red, green, blue], alpha, uv);
-        for (channel, value) in pixel.iter_mut().zip(color) {
-            *channel = byte(value);
-        }
-    }
+    });
     Ok(())
 }
 
