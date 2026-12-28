@@ -161,6 +161,8 @@ namespace OpenHood.Compat
         };
         private static readonly LiveMember NewHouseParty = LiveMember.Constructor("Situations.HouseParty",
             "Core.Lot", Sim, "List<" + Description + ">", "OutfitCategories", DateAndTime);
+        private static readonly LiveMember NewKegger = LiveMember.Constructor("Situations.JuiceKeggerParty",
+            "Core.Lot", Sim, "List<" + Description + ">", "OutfitCategories", DateAndTime);
         private static readonly LiveMember Protest = LiveMember.Value(
             "Situations.ImprovedProtestSituation+DEBUG_TriggerImprovedProtest", "Singleton");
         private static readonly LiveMember ParentsLeave = LiveMember.Value(
@@ -360,7 +362,22 @@ namespace OpenHood.Compat
                 LiveEventSteps.Interactions(run, "Core.VisitLot", () =>
                     LiveEventSteps.Interact(run, Visitor, Mailbox(run), LiveEventSteps.Selected(run)))),
             new LiveEventEntry("party", 6, "a host with enough guests, no other party of neighbours", Party),
-            new LiveEventEntry("house-party", 6, "a home lot and enough grown Sims of other homes in the world", HouseParty),
+            new LiveEventEntry("house-party", 6, "a home lot and enough grown Sims of other homes in the world", run =>
+                HouseParty(run, "HouseParty", NewHouseParty)),
+            new LiveEventEntry("kegger", 6, "EP9, a home lot and enough grown Sims of other homes in the world", run =>
+            {
+                LiveEventSteps.Pack(run, "EP9");
+                HouseParty(run, "JuiceKeggerParty", NewKegger);
+            }),
+            new LiveEventEntry("party-police", 6, "EP9, a juice party that goes on and a police station in town",
+                LiveEventWorld.PartyPolice),
+            new LiveEventEntry("arrest", 4, "a Sim inside a building it cannot be seen in and a police station in town",
+                LiveEventWorld.Arrest),
+            new LiveEventEntry("celebrity", 6, "EP3 and a Sim the game lets be famous", LiveEventWorld.Celebrity),
+            new LiveEventEntry("paparazzi", 6, "EP3, a famous selected Sim and a paparazzo in the world",
+                LiveEventWorld.Paparazzi),
+            new LiveEventEntry("role", 6, "a town with this role, at an hour when it is filled", LiveEventWorld.FillRole),
+            new LiveEventEntry("go", 6, "a community lot of this kind in town", LiveEventWorld.Go),
             new LiveEventEntry("watch", 6, "a situation of this class that goes on already", LiveEventSteps.Running),
             new LiveEventEntry("protest", 6, "EP9", run => WithSelected(run, "EP9", Protest,
                 "Situations.ImprovedProtestSituation")),
@@ -780,7 +797,7 @@ namespace OpenHood.Compat
 
         // What the phone does after the player chose the guests: the party of
         // the selected Sim begins in an hour, when the guests are called.
-        private static void HouseParty(LiveEvent run)
+        private static void HouseParty(LiveEvent run, string kind, LiveMember create)
         {
             var game = run.Game;
             object host = LiveEventSteps.Selected(run), lot = LiveEventSteps.Home(run);
@@ -796,7 +813,7 @@ namespace OpenHood.Compat
             var invited = (IList)Activator.CreateInstance(game.Type("List<" + Description + ">"));
             foreach (object sim in guests.GetRange(0, wanted))
                 invited.Add(game.Description(sim));
-            LiveEventSteps.Situations(run, "Situations.HouseParty", () => game.Call(NewHouseParty, null, lot, host,
+            LiveEventSteps.Situations(run, "Situations." + kind, () => game.Call(create, null, lot, host,
                 invited, "Everyday", game.Call(After, null, game.Call(Now, null), "Hours", 1f)), null);
         }
 

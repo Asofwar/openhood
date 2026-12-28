@@ -251,6 +251,11 @@ namespace OpenHood.Compat
             });
         }
 
+        internal static object Situation(LiveEvent run, string type)
+        {
+            return LiveGame.Items(run.Game.Get(AllSituations)).Find(run.Game.Type(type).IsInstanceOfType);
+        }
+
         // Situations of the class in the argument that began earlier, for
         // example before the session was saved.
         internal static void Running(LiveEvent run)
