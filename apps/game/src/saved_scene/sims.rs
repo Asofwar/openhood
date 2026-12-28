@@ -495,7 +495,7 @@ impl Scene {
         })
     }
 
-    fn draw_pose(lot: &OpenLot, actor: &Actor, input: &Input) -> Result<Option<DrawPose>> {
+    fn draw_pose(lot: &OpenLot, actor: &mut Actor, input: &Input) -> Result<Option<DrawPose>> {
         input.check()?;
         let signature = &input.pose;
         let Some(level) = lot.level_id(signature.level) else {
