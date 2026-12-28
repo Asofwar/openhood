@@ -501,7 +501,13 @@ impl Scene {
         })
     }
 
-    fn draw_pose(lot: &OpenLot, actor: &mut Actor, input: &Input) -> Result<Option<DrawPose>> {
+    /// The palette is missing if the model has it already, or is `away`.
+    fn draw_pose(
+        lot: &OpenLot,
+        actor: &mut Actor,
+        input: &Input,
+        away: bool,
+    ) -> Result<Option<DrawPose>> {
         input.check()?;
         let signature = &input.pose;
         let Some(level) = lot.level_id(signature.level) else {
@@ -520,7 +526,7 @@ impl Scene {
             axis(2),
             Vec3::from_array(position).extend(1.),
         );
-        let palette = (actor.last.as_ref() != Some(signature))
+        let palette = (!away && actor.last.as_ref() != Some(signature))
             .then(|| {
                 actor.rig.palette(
                     lot.asset_vfs(),
@@ -780,11 +786,12 @@ impl Scene {
         stats: &mut Stats,
     ) -> Result<Option<Focus>> {
         let actor = self.actors.get_mut(&id).context("missing Sim model")?;
+        let away = self.crowd.is_away(id);
         let Some(DrawPose {
             level,
             placement,
             palette,
-        }) = Self::draw_pose(lot, actor, &input)?
+        }) = Self::draw_pose(lot, actor, &input, away)?
         else {
             lot.set_actor_visible(id, false);
             stats.unplaced += 1;
@@ -826,6 +833,11 @@ impl Scene {
         self.particle_anchors
             .insert(guid, (level, center.to_array()));
         self.crowd.place(id, center, shown);
+        if away {
+            // Its old pose is in an old place.
+            lot.set_actor_visible(id, false);
+            return Ok(Some(Focus { center, level }));
+        }
         let light = lot
             .interior_object_light_at(level, center.to_array(), None)
             .map(|light| [light.ambient, light.direct, light.direction])

@@ -31,6 +31,9 @@ const REACH: f32 = 2.;
 /// The original draws a Sim up to this distance at its best detail of Sims,
 /// and those of the lot that is played at any distance.
 const FARTHEST: f32 = 1000.;
+/// How far outside the view a Sim of the street is still posed, in meters: its
+/// shadow can reach into the picture, and it moves until the next frame.
+const BESIDE: f32 = 20.;
 /// Pauses before a failed Sim is tried again.
 pub(super) const FULL_PAUSE: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
@@ -140,6 +143,8 @@ struct Look {
     shown: bool,
     distance: f32,
     seen: bool,
+    /// On the street and far from what the last camera saw.
+    away: bool,
 }
 
 impl Look {
@@ -165,6 +170,7 @@ impl Look {
             // Until a frame shows where it is, a Sim counts as close.
             distance: 0.,
             seen: true,
+            away: false,
         }
     }
 }
@@ -345,6 +351,7 @@ impl Crowd {
         if let Some(old) = self.looks.get(&handle) {
             (look.place, look.shown) = (old.place, old.shown);
             (look.distance, look.seen) = (old.distance, old.seen);
+            look.away = old.away;
         }
         self.looks.insert(handle, look);
         match flaw {
@@ -366,6 +373,11 @@ impl Crowd {
         }
     }
 
+    /// Whether nobody would see the Sim in a new pose.
+    pub fn is_away(&self, handle: u32) -> bool {
+        self.looks.get(&handle).is_some_and(|look| look.away)
+    }
+
     /// Forgets the Sims that are gone. `worn` tells which models stay on the
     /// lot, `named` which ones the frame names.
     pub fn retain(&mut self, worn: impl Fn(u32) -> bool, named: impl Fn(u32, u64) -> bool) {
@@ -385,8 +397,12 @@ impl Crowd {
         let eye = Vec3::from_array(camera.eye());
         for (&handle, look) in &mut self.looks {
             look.distance = eye.distance(look.place);
-            let drawn = look.shown && (look.distance <= FARTHEST || lot.contains(look.place));
-            look.seen = drawn && camera.sphere_visible(look.place.to_array(), REACH);
+            let place = look.place.to_array();
+            let street = !lot.contains(look.place);
+            let far = street && look.distance > FARTHEST;
+            look.away = far || street && !camera.sphere_visible(place, BESIDE);
+            let drawn = look.shown && !far;
+            look.seen = drawn && camera.sphere_visible(place, REACH);
             if !drawn {
                 lot.set_actor_visible(handle, false);
             }
