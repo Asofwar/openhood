@@ -9,6 +9,8 @@ use oh_formats::{lot, types};
 
 use super::{settled::Footing, LotShapeSpaces, SavedWorldObject, SavedWorldRouting, WorldBlockers};
 use crate::route_search::planner::world_blockers::ShapeOwner;
+#[cfg(native_stubs)]
+use crate::route_search::planner::world_blockers::WaterLinks;
 
 pub(super) struct OwnerShapes {
     pub(super) lot: u64,
@@ -171,11 +173,11 @@ impl SavedWorldRouting {
     pub(crate) fn register_exterior(
         &mut self,
         owner: u64,
-        sim: bool,
-        selector: i8,
+        kind: (bool, i8),
         contours: Vec<Vec<[f32; 2]>>,
+        water: &WaterLinks,
     ) -> bool {
-        self.register_exterior_for(owner, (sim, selector), 0, contours)
+        self.register_exterior_for(owner, kind, 0, contours, water)
     }
 
     /// Registers a contour in the world that only `guid` meets.
@@ -187,7 +189,8 @@ impl SavedWorldRouting {
         guid: u64,
         contour: Vec<[f32; 2]>,
     ) -> bool {
-        self.register_exterior_for(key, (false, 25), guid, vec![contour])
+        let dry = WaterLinks::default();
+        self.register_exterior_for(key, (false, 25), guid, vec![contour], &dry)
     }
 
     #[track_caller]
@@ -198,6 +201,7 @@ impl SavedWorldRouting {
         (sim, selector): (bool, i8),
         subject: u64,
         contours: Vec<Vec<[f32; 2]>>,
+        water: &WaterLinks,
     ) -> bool {
         if self.owner_removed(owner) {
             return false;
@@ -205,7 +209,7 @@ impl SavedWorldRouting {
         self.invalidate_world_owner(owner);
         if self
             .blockers
-            .add_exterior(owner, (sim, selector), subject, contours)
+            .add_exterior(owner, (sim, selector), subject, contours, water)
             .is_err()
         {
             self.stale_shapes.insert(owner);
@@ -515,7 +519,12 @@ mod tests {
         let mut routing = SavedWorldRouting::shoreline_fixture()?;
         let shape = vec![vec![[30., 40.], [31., 40.], [31., 41.], [30., 41.]]];
         for _ in 0..2 {
-            assert!(routing.register_exterior(99, false, 1, shape.clone()));
+            assert!(routing.register_exterior(
+                99,
+                (false, 1),
+                shape.clone(),
+                &WaterLinks::default()
+            ));
             assert_eq!(routing.blockers.outlines_for(Some(99)).count(), 1);
             assert!(routing.has_owner(99));
         }

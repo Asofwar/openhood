@@ -11,7 +11,7 @@ use crate::{
 mod contour;
 mod registration;
 #[cfg(native_stubs)]
-pub(crate) use registration::{largest_padding, widest_contour};
+pub(crate) use registration::{largest_padding, widest_contour, WaterLinks};
 
 #[cfg(test)]
 pub(crate) mod tests;

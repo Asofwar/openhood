@@ -263,8 +263,9 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
     let level = level.map(|level| if level == i32::MAX { 0 } else { level });
     let after = reader.world.transform_pose(guid);
     let water = match (&contour, after, lot, level) {
-        (Some(_), Some(after), Some(lot @ 1..), Some(level)) => {
-            super::footprints::water_bodies(reader, after, lot, level)
+        (Some(_), Some(after), Some(0), _) => super::footprints::water_bodies(reader, after, None),
+        (Some(_), Some(after), Some(lot), Some(level)) => {
+            super::footprints::water_bodies(reader, after, Some((lot, level)))
         }
         _ => Ok(None),
     };
@@ -275,7 +276,7 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
         (None, ..) => routing.clear_sim_contour(guid),
         (Some((None, ..)), ..) => Err("no_pose"),
         (Some((Some(points), _, high)), Some(0), _) => {
-            routing.register_sim_contour_in_world(guid, points, high)
+            routing.register_sim_contour_in_world(guid, points, high, water.ok().flatten())
         }
         (Some((Some(points), Some(offset), high)), Some(lot), Some(level)) => {
             let water = water.ok().flatten();
@@ -500,6 +501,11 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     let on_carrier = super::footprints::on_carrier(reader, guid);
     let after = reader.world.transform_pose(guid);
     let (lot, level) = standing_place(reader, guid);
+    let routing = reader.routing.as_ref();
+    let water = routing
+        .is_some_and(|routing| routing.blockers.exterior_info(guid).is_some())
+        .then(|| super::footprints::world_water(reader, guid))
+        .flatten();
     let Some(routing) = reader
         .routing
         .as_mut()
@@ -586,6 +592,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 revision: &mut reader.query_revision,
                 changes: &mut reader.query_changes,
                 exterior: None,
+                water: None,
                 contour: None,
                 copies: &[],
             };
@@ -598,7 +605,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     let carried = if let Some(exterior) = exterior {
         match (footprint, after) {
             (Some(state), Some(pose)) => super::footprints::register_moved_exterior(
-                routing, guid, exterior, state, pose, copies,
+                routing, guid, exterior, state, pose, copies, water,
             )
             .then_some(())
             .ok_or("exterior_register"),
