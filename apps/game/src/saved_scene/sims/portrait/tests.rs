@@ -157,6 +157,64 @@ fn pet_camera_and_clip_resolve_the_species_and_expansion() -> Result<()> {
     Ok(())
 }
 
+/// The camera sections and a table of part views with one row.
+fn whole_resources(row: &str) -> impl Fn(Tgi) -> Result<Vec<u8>> {
+    let mut table = Vec::new();
+    for word in [3u32, 1, 0, 0, 1] {
+        table.extend(word.to_le_bytes());
+    }
+    // The key of the chunk, its place and size, then the version and the count.
+    for word in [
+        0x1dcc_3c9e,
+        0,
+        types::BONE_DELTA,
+        1,
+        44,
+        52,
+        1,
+        1,
+        name_hash(row),
+    ] {
+        table.extend(u32::to_le_bytes(word));
+    }
+    let quarter = std::f32::consts::FRAC_1_SQRT_2;
+    for value in [4., 1., 0., 1., 1., 1., 0., quarter, 0., quarter] {
+        table.extend(f32::to_le_bytes(value));
+    }
+    move |key| {
+        Ok(match (key.type_id, key.group) {
+            (types::BONE_DELTA, 1) => table.clone(),
+            (_, PETS) => b"[HorseAdultSideView]\nView = (2,0,0)\nPosition = (-3,1,0)\nFOV = 22\n[HorseChildSideView]\nView = (1,0,0)\nPosition = (-2,1,0)\nFOV = 15".to_vec(),
+            _ => b"[DefaultCASPart]\nPositionFromScale = true\nView = (0,0,-1)\nFOV = 20\n[DefaultSimBody]\nPosition = (0,0.95,10)\nView = (0,0,-1)\nFOV = 12".to_vec(),
+        })
+    }
+}
+
+#[test]
+fn whole_bodies_have_the_cameras_of_their_species() -> Result<()> {
+    let eye = |flags, camera| -> Result<([f32; 3], [f32; 3])> {
+        let lens = whole_lens(flags, camera, whole_resources("thumbnail_adAll"))?;
+        let view = lens.view(Vec3::Y, 1., [256; 2])?;
+        Ok((view.eye(), view.target()))
+    };
+    // A person stands before a camera of its own.
+    assert_eq!(eye(0x2110, 2)?, ([0., 0.95, 10.], [0., 0.95, 9.]));
+    // A quarter turn puts the camera of an adult dog on its left side.
+    let (dog, target) = eye(0x1420, 2)?;
+    assert_eq!(dog, [4., 1., 0.]);
+    assert!((Vec3::from(target) - Vec3::new(3., 1., 0.)).length() < 1e-5);
+    // Without a row of its own the animal is fitted into the picture.
+    let (puppy, target) = eye(0x1404, 2)?;
+    assert_eq!(target, [0., 1., 0.]);
+    assert!((puppy[2] - 1. / 10f32.to_radians().sin()).abs() < 1e-3);
+    // The side view belongs to horses.
+    assert_eq!(eye(0x1220, 3)?.0, [-3., 1., 0.]);
+    assert_eq!(eye(0x1204, 3)?.0, [-2., 1., 0.]);
+    assert!(eye(0x2110, 3).is_err());
+    assert!(eye(0x1420, 3).is_err());
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a local offscreen wgpu adapter"]
 fn independent_pose_draws_transparent_rgba_without_moving_the_actor() -> Result<()> {

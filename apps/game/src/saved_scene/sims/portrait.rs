@@ -1,6 +1,6 @@
 //! Sample a requested HUD pose independently of a resident Sim's world animation.
 use super::*;
-use oh_formats::{audio_tuning::name_hash, types};
+use oh_formats::{audio_tuning::name_hash, morphs, types};
 use oh_render::preview::{CameraView, RenderTarget};
 use oh_scriptcore::ui_image_frame::{UiImageKeyV1, UiImageV1, PRIVATE_THUMBNAIL};
 
@@ -12,6 +12,14 @@ const CAMERAS: Tgi = Tgi {
     type_id: 0x1f88_6ead,
     group: 0,
     instance: 0xfc32_fec8_a22c_d8ed,
+};
+
+/// Where the camera stands for the pictures of single body parts, by the hash of
+/// `thumbnail_`, age, species and part. A table of bone deltas holds the frames.
+const PART_VIEWS: Tgi = Tgi {
+    type_id: types::BONE_DELTA,
+    group: 1,
+    instance: 0x1dcc_3c9e,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +93,11 @@ impl Request {
     pub(in crate::saved_scene) fn model(&self) -> ModelId {
         self.model
     }
+}
+
+/// The cameras that show the whole model instead of its head.
+fn whole(camera: i32) -> bool {
+    matches!(camera, 2 | 3)
 }
 
 /// The Sim whose model a HUD image needs, if the window has to render it.
@@ -282,6 +295,53 @@ fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
     }))
 }
 
+/// The cameras `Body` and `Side`. A person has a section of its own for the
+/// body. An animal takes the lens of a catalogue part and stands where the table
+/// of part views puts it, or is fitted into the picture without a row there.
+fn whole_lens(flags: u32, camera: i32, read: impl Fn(Tgi) -> Result<Vec<u8>>) -> Result<Lens> {
+    let section = |key, name: &str| {
+        lens(&read(key)?, name_hash(name))?.with_context(|| format!("missing camera {name}"))
+    };
+    let age = flags & 0x7f;
+    if camera == 3 {
+        ensure!(flags & 0x200 != 0, "no side camera for species {flags:08X}");
+        let pets = Tgi {
+            group: PETS,
+            ..CAMERAS
+        };
+        let name = if age == 4 { "Child" } else { "Adult" };
+        return section(pets, &format!("Horse{name}SideView"));
+    }
+    let species = match flags & 0xcf00 {
+        0 | 0x100 => return section(CAMERAS, "DefaultSimBody"),
+        0x200 => "h",
+        0x300 => "c",
+        0x400 => "d",
+        0x500 => "l",
+        0x600 => "b",
+        0x700 => "r",
+        _ => anyhow::bail!("no body camera for species {flags:08X}"),
+    };
+    let age = match age {
+        1 => "b",
+        2 => "p",
+        4 => "c",
+        8 => "t",
+        _ => "a",
+    };
+    let mut lens = section(CAMERAS, "DefaultCASPart")?;
+    let row = name_hash(&format!("thumbnail_{age}{species}All"));
+    let views = morphs::parse_bone_deltas(&read(PART_VIEWS)?)?;
+    if let Some(view) = views.iter().find(|view| view.hash == row) {
+        lens.fit = false;
+        lens.offset = view.translation.into();
+        lens.direction = (Quat::from_array(view.rotation) * Vec3::NEG_Z)
+            .try_normalize()
+            .context("invalid part view")?;
+    }
+    Ok(lens)
+}
+
 fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
     // The head camera fits a cube with 0.15-unit half edges around the animated jaw.
     camera_for_radius(ini, section, jaw, size, Vec3::splat(0.15).length())
@@ -428,13 +488,20 @@ impl Scene {
         palette.push(Mat4::IDENTITY);
         let view = if let Some(vertices) = catalog {
             let (center, radius) = catalog_bounds(vertices, &palette)?;
-            camera_for_radius(
-                &read(vfs, CAMERAS)?,
-                "DefaultCASPart",
-                center,
-                request.extent,
-                radius,
-            )?
+            if whole(request.camera) {
+                whole_lens(request.age_gender, request.camera, |key| {
+                    Ok(read(vfs, key)?.to_vec())
+                })?
+                .view(center, radius, request.extent)?
+            } else {
+                camera_for_radius(
+                    &read(vfs, CAMERAS)?,
+                    "DefaultCASPart",
+                    center,
+                    request.extent,
+                    radius,
+                )?
+            }
         } else {
             let joint = rig
                 .skeleton
@@ -478,6 +545,7 @@ impl Scene {
         };
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
         let catalog = oh_scriptcore::thumbnail_frame::cas_camera_body(request.camera)
+            .or_else(|| whole(request.camera).then_some(0))
             .map(|body| catalog_vertices(&model, body));
         let [low, high, flags] = request.occult;
         let mut model = model;

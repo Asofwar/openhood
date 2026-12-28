@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,

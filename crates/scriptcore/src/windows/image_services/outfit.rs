@@ -10,8 +10,8 @@ use crate::{
 use oh_formats::{audio_tuning::name_hash, sim_presets, types};
 
 /// The scene to prepare and the picture to take of it. An object draws its own
-/// portrait. The views of the whole body and the material inputs of an outfit
-/// without an object are unknown and stay without a picture. Scripts name the geometry `thumbnail`.
+/// portrait. The material inputs of an outfit without an object are unknown and
+/// stay without a picture. Scripts name the geometry `thumbnail`.
 fn plan(
     request: &thumbnails::Request,
     extent: [u32; 2],
@@ -19,7 +19,7 @@ fn plan(
     if request.source.type_id != types::SIMO
         || request.template != 0
         || request.live_update
-        || !matches!(request.camera, 0 | 1)
+        || !matches!(request.camera, 0..=3)
         || !(request.geometry == 0 || request.geometry == name_hash("thumbnail"))
         || request.material != 0
     {
@@ -104,6 +104,16 @@ mod tests {
     }
 
     #[test]
+    fn breeds_and_horses_are_taken_with_the_cameras_of_the_whole_body() {
+        for camera in [2, 3] {
+            let mut request = request();
+            request.camera = camera;
+            let (_, frame) = plan(&request, [256, 256]).expect("the list of breeds asks for it");
+            assert_eq!(frame.camera, camera);
+        }
+    }
+
+    #[test]
     fn other_portraits_are_not_taken_over() {
         let refused = |change: fn(&mut thumbnails::Request)| {
             let mut request = request();
@@ -113,7 +123,7 @@ mod tests {
         assert!(refused(|request| request.template = 7));
         assert!(refused(|request| request.source.type_id = types::CASP));
         assert!(refused(|request| request.live_update = true));
-        assert!(refused(|request| request.camera = 2));
+        assert!(refused(|request| request.camera = 4));
         assert!(refused(|request| request.material = 1));
         assert!(refused(|request| request.geometry = 1));
     }
