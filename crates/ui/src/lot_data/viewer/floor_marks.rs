@@ -201,7 +201,7 @@ fn triangles(
         let mut scale = [0.; 2];
         if let Some(id) = rooms.floor(level, [x, z]) {
             let Some(atlas) = atlas else { continue };
-            let t = source.texels_per_cell(level) as f32;
+            let t = source.texels_per_cell(level, LightmapSurface::Floors) as f32;
             scale = atlas.size.map(|size| t / size as f32);
             let [r, g, b] = source
                 .room_ambient(level, id)

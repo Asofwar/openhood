@@ -1417,7 +1417,8 @@ mod tests {
     use oh_formats::rcol::Blend;
 
     use crate::preview::{
-        BakedLightPart, GammaCurve, PixelLayout, PreparedMesh, PreparedTexture, Vertex,
+        BakedLightPart, GammaCurve, InteriorLightmapPart, LightmapUse, PixelLayout, PreparedMesh,
+        PreparedTexture, Vertex,
     };
 
     /// The scene in a mirror has no rain, and the view of the same frame that
@@ -1500,6 +1501,22 @@ mod tests {
         pane: Option<[f32; 4]>,
         curve: Option<GammaCurve>,
     ) -> Result<[u8; 4]> {
+        drawn(pane, curve, |(device, queue), preview, mesh| {
+            let map = preview.upload_lightmap(device, queue, [1, 1], &[light])?;
+            let wall = Some(BakedLightPart {
+                lightmap: 0,
+                strength: [strength; 3],
+            });
+            preview.set_mesh_baked_light(device, mesh, &[[0.; 2]; 8], &[&map], &[wall, None])
+        })
+    }
+
+    /// The same wall with the light that `lit` gives it.
+    fn drawn(
+        pane: Option<[f32; 4]>,
+        curve: Option<GammaCurve>,
+        lit: impl FnOnce((&Device, &Queue), &PreviewRenderer, &mut GpuMesh) -> Result<()>,
+    ) -> Result<[u8; 4]> {
         let gpu = wgpu::Instance::new(InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
@@ -1532,13 +1549,7 @@ mod tests {
         };
         let materials = preview.bind_images([&preview.upload_image(&device, &queue, &white)]);
         let mut mesh = preview.upload(&device, &mesh, &materials, &[Some(0), None])?;
-        let map = preview.upload_lightmap(&device, &queue, [1, 1], &[light])?;
-        let wall = Some(BakedLightPart {
-            lightmap: 0,
-            strength: [strength; 3],
-        });
-        let uvs = [[0.; 2]; 8];
-        preview.set_mesh_baked_light(&device, &mut mesh, &uvs, &[&map], &[wall, None])?;
+        lit((&device, &queue), &preview, &mut mesh)?;
         let diffuse = pane.unwrap_or([0.; 4]);
         preview.set_mesh_blends(&device, &mut mesh, &[(1, Blend::Glass { diffuse })])?;
 
@@ -1616,6 +1627,43 @@ mod tests {
         let encoded = |value: f32| value.powf(1. / 2.2);
         near(picture([0, 0, 0, 255], 3., None, None)?, encoded(0.25));
         near(picture([51, 51, 51, 0], 3., None, None)?, encoded(0.85));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn surfaces_outdoors_take_their_share_of_the_daylight() -> Result<()> {
+        // Values as they are, without the curve of the picture.
+        let raw = Some(GammaCurve::new([1e6; 3])?);
+        let shaded = |shows| {
+            drawn(None, raw, |(device, queue), preview, mesh| {
+                let map = preview.upload_lightmap(device, queue, [1, 1], &[[0, 0, 0, 51]])?;
+                let part = Some(InteriorLightmapPart {
+                    lightmap: 0,
+                    room: None,
+                    ambient: [0.; 3],
+                    uv_scale: 1.,
+                    shows,
+                });
+                let uvs = [[0.; 2]; 8];
+                preview.set_mesh_interior_lightmaps(device, mesh, &uvs, &[&map], &[part, None])
+            })
+        };
+        let open = drawn(None, raw, |_, _, _| Ok(()))?;
+        assert!(open[0] > 40 && open[0] < 255, "{open:?} shows no share");
+        // A map of 51 of 255 leaves a fifth.
+        for (shows, share) in [
+            (LightmapUse::Roof, 0.2),
+            (LightmapUse::OuterWall, 0.5 + 0.5 * 0.2),
+            (LightmapUse::OuterFloor, 0.75),
+        ] {
+            let pixel = shaded(shows)?;
+            for (channel, open) in pixel.into_iter().zip(open).take(3) {
+                let expected = f32::from(open) * share;
+                let close = (f32::from(channel) - expected).abs() <= 1.5;
+                assert!(close, "{share}: {channel} instead of {expected}");
+            }
+        }
         Ok(())
     }
 

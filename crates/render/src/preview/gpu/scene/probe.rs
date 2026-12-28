@@ -679,8 +679,8 @@ impl SceneRenderer {
 mod tests {
     use super::*;
     use crate::preview::{
-        CascadeSettings, InteriorLightmapPart, PixelLayout, PreparedMesh, PreparedTexture,
-        SkyBodies, SkyClouds, SkyMaterialSource, StaticBatch, Vertex,
+        CascadeSettings, InteriorLightmapPart, LightmapUse, PixelLayout, PreparedMesh,
+        PreparedTexture, SkyBodies, SkyClouds, SkyMaterialSource, StaticBatch, Vertex,
     };
 
     /// A quad of two draw ranges in front of the +Z face.
@@ -1036,6 +1036,7 @@ mod tests {
         let map = preview.upload_lightmap(&device, &queue, [1, 1], &[[255; 4]])?;
         let part = |room| {
             Some(InteriorLightmapPart {
+                shows: LightmapUse::Room,
                 lightmap: 0,
                 room: Some(room),
                 ambient: [0.1; 3],

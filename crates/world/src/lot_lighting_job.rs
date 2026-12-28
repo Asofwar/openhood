@@ -553,14 +553,30 @@ impl LotLightingJob {
     /// Finest atlas already applied to all indoor rooms on this level. The street
     /// can be refined independently and has no texels for those rooms.
     pub fn interior_detail(&self, level: usize) -> Option<usize> {
+        self.shared_detail(level, false)
+    }
+
+    /// The same for the street and the sunny rooms, which go their own way: they
+    /// refine on every level from the ground up to the shown one, and a level
+    /// without indoor rooms has only them.
+    pub fn outdoor_detail(&self, level: usize) -> Option<usize> {
+        self.shared_detail(level, true)
+    }
+
+    fn shared_detail(&self, level: usize, sunny: bool) -> Option<usize> {
         self.levels
             .get(level)?
             .rooms
             .iter()
-            .filter(|room| !room.sunny)
+            .filter(|room| room.sunny == sunny)
             .map(|room| room.applied.as_ref().map(|result| result.detail))
             .min()
             .flatten()
+    }
+
+    /// What the levels are solved from, in the order of their indices.
+    pub fn inputs(&self) -> impl Iterator<Item = &LevelInput> {
+        self.levels.iter().map(|job| &job.input)
     }
 
     /// Number of solved levels; level indices run `0..level_count()`.

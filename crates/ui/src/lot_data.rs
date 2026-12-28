@@ -29,6 +29,8 @@ mod interior_lightmap_solver;
 mod interior_lightmaps;
 /// Shared loading, visibility and instanced drawing for lot objects.
 pub mod objects;
+/// Shading maps of roofs and outer walls.
+mod outer_shading;
 /// Playback of authored lot sounds on the native audio endpoint.
 pub mod output;
 /// Structure geometry and camera-dependent cutaway for authored lots.

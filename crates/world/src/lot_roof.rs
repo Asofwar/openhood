@@ -16,7 +16,7 @@ pub use profiles::Profiles;
 pub use radial::RadialMesh;
 pub use surface::Piece;
 
-fn catalog_key(name: &str, type_id: u32) -> oh_dbpf::Tgi {
+pub(crate) fn catalog_key(name: &str, type_id: u32) -> oh_dbpf::Tgi {
     let instance = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte.to_ascii_lowercase())
     });
