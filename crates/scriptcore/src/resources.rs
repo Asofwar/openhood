@@ -309,6 +309,14 @@ pub(crate) fn foot_boundary_rect(flags: u32) -> [u8; 16] {
     )
 }
 
+/// The foot boundary as half the width, the front, again the width and the
+/// back edge. `None` when the packages disagree.
+#[cfg(native_stubs)]
+pub(crate) fn foot_boundary(flags: u32) -> Option<[f32; 4]> {
+    let resources = XML_RESOURCES.get()?;
+    routing_dimensions(resources)?.rect(flags)
+}
+
 fn species_rect(
     flags: u32,
     name: &'static str,

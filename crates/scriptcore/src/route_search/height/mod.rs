@@ -42,7 +42,7 @@ impl SurfaceSample {
     }
 }
 
-pub(super) fn missing(height: f32) -> bool {
+pub(crate) fn missing(height: f32) -> bool {
     (height - NO_HEIGHT).abs() <= 1. / 65536.
 }
 

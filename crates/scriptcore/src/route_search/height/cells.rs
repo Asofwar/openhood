@@ -126,7 +126,7 @@ impl SavedSearchWorld<'_> {
         None
     }
 
-    pub(in crate::route_search) fn lots_near(
+    pub(crate) fn lots_near(
         &self,
         x: f32,
         z: f32,

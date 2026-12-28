@@ -1,6 +1,7 @@
 //! The script handle, queue entry and currently animated joints have
 //! different lifetimes. Invoke managed callbacks only after unlocking READERS.
 
+mod ground;
 mod motion;
 mod phase;
 mod pose_rates;
@@ -297,6 +298,7 @@ fn advance_with(
 ) -> bool {
     let (mut failures, ok, angles) = update(|queue, reader, angle| {
         let mut failures = Failures::new();
+        queue.stand(reader);
         for owner in queue.owners() {
             let Some(flags) = reader
                 .components

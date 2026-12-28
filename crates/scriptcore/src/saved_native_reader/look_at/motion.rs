@@ -4,10 +4,13 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use oh_anim::look_at::{Parameters, State};
+use oh_anim::{
+    look_at::{Parameters, State},
+    slope::Slope,
+};
 use oh_dbpf::Tgi;
 
-use super::{look_target, phase::Target, pose_rates::PoseRates, Reader};
+use super::{ground::Stand, look_target, phase::Target, pose_rates::PoseRates, Reader};
 use crate::sim_frame::{JointRotationV1, JointTranslationV1};
 
 #[derive(Default)]
@@ -15,7 +18,11 @@ pub(super) struct Motion {
     rig: Option<Tgi>,
     handle: u32,
     point: [f32; 3],
-    state: State,
+    /// Absent until the Sim first has a target.
+    state: Option<State>,
+    pub(super) slope: Slope,
+    /// The ground was missing once and has been reported.
+    groundless: bool,
     rotations: Arc<[JointRotationV1]>,
     translations: Arc<[JointTranslationV1]>,
 }
@@ -30,6 +37,7 @@ impl Motion {
         reader: &Reader,
         owner: u64,
         target: Option<Target>,
+        stand: Option<Stand>,
         dt: f32,
     ) -> Result<()> {
         let Some((rig, model)) = reader
@@ -47,33 +55,42 @@ impl Motion {
                 ..Default::default()
             };
         }
+        let slope = stand.map(|stand| stand.advance(reader, owner, self.slope, dt));
+        self.slope = match slope.transpose() {
+            Ok(slope) => slope.flatten().unwrap_or_default(),
+            Err(error) => {
+                // Only this turn is lost, not the look-at.
+                if !std::mem::replace(&mut self.groundless, true) {
+                    eprintln!("GROUND_POSE_SKIP owner={owner:016X} reason={error:#}");
+                }
+                Slope::default()
+            }
+        };
+        let lean = stand
+            .filter(|_| self.slope != Slope::default())
+            .map(|stand| (stand.body(), self.slope));
         let input = target.and_then(|t| {
             let guid = reader.world.get(t.object?)?.guid;
             (guid != 0).then_some((guid, t.slot))
         });
-        let rates = PoseRates::installed()?;
-        if let Some((guid, slot)) = input {
-            if let Some(point) =
-                look_target::current(reader, guid, slot, rates.target_height_fraction)?
-            {
-                self.point = point;
-            }
+        let mut gaze = (input.is_some() || self.state.is_some())
+            .then(|| self.gaze(reader, owner, input))
+            .transpose()?;
+        self.handle = model.frame_handle;
+        if gaze.is_none() && lean.is_none() {
+            self.rotations = Arc::default();
+            self.translations = Arc::default();
+            return Ok(());
         }
-        // The animator retains a world point, not local coordinates. Reproject
-        // even when the owner is moving during release.
-        let aim = look_target::local_target(reader, owner, self.point)?;
-        let parameters = Parameters::from_words(rates.words, rates.extra)
-            .with_head_target(aim.unscaled, aim.scale);
         let updates = look_target::with_pose(reader, owner, |skeleton, pose| {
             let mut local = pose.local().to_vec();
-            self.state.apply(
-                skeleton,
-                &mut local,
-                aim.point,
-                input.is_some(),
-                dt,
-                &parameters,
-            )?;
+            if let Some((body, slope)) = lean {
+                slope.apply(body, skeleton, &mut local)?;
+            }
+            if let Some((state, point, parameters)) = &mut gaze {
+                let active = input.is_some();
+                state.apply(skeleton, &mut local, *point, active, dt, parameters)?;
+            }
             let mut rotations = Vec::new();
             let mut translations = Vec::new();
             for (i, (previous, next)) in pose.local().iter().zip(local).enumerate() {
@@ -92,11 +109,35 @@ impl Motion {
             }
             Ok((rotations, translations))
         })?;
+        if let Some((state, ..)) = gaze {
+            self.state = Some(state);
+        }
         let (rotations, translations) = updates.unwrap_or_default();
-        self.handle = model.frame_handle;
         self.rotations = rotations.into();
         self.translations = translations.into();
         Ok(())
+    }
+
+    fn gaze(
+        &mut self,
+        reader: &Reader,
+        owner: u64,
+        target: Option<(u64, u32)>,
+    ) -> Result<(State, [f32; 3], Parameters)> {
+        let rates = PoseRates::installed()?;
+        if let Some((guid, slot)) = target {
+            if let Some(point) =
+                look_target::current(reader, guid, slot, rates.target_height_fraction)?
+            {
+                self.point = point;
+            }
+        }
+        // The animator retains a world point, not local coordinates. Reproject
+        // even when the owner is moving during release.
+        let aim = look_target::local_target(reader, owner, self.point)?;
+        let parameters = Parameters::from_words(rates.words, rates.extra)
+            .with_head_target(aim.unscaled, aim.scale);
+        Ok((self.state.unwrap_or_default(), aim.point, parameters))
     }
 }
 
@@ -131,7 +172,9 @@ impl super::Queue {
         target: Option<Target>,
         dt: f32,
     ) -> Result<()> {
+        let stand = self.stands.get(&owner).copied();
         if !self.motion.contains_key(&owner)
+            && stand.is_none()
             && target
                 .and_then(|t| t.object)
                 .and_then(|h| reader.world.get(h))
@@ -139,10 +182,14 @@ impl super::Queue {
         {
             return Ok(());
         }
-        self.motion
-            .entry(owner)
-            .or_default()
-            .frame(reader, owner, target, dt)
+        let mounted = stand.and_then(Stand::mount);
+        let mount = mounted.map(|mount| self.motion.get(&mount).map_or(0., |m| m.slope.total));
+        let motion = self.motion.entry(owner).or_default();
+        if let Some(total) = mount {
+            motion.slope = Slope { turn: 0., total };
+        }
+        motion
+            .frame(reader, owner, target, stand, dt)
             .with_context(|| format!("look-at pose of {owner:016X}"))
     }
 }

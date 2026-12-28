@@ -71,7 +71,7 @@ impl Skeleton {
     }
 
     // Scale and shear affect eye positions but do not rotate the gaze axes.
-    fn model_rotation(&self, local: &[Transform], mut slot: usize) -> Quat {
+    pub(crate) fn model_rotation(&self, local: &[Transform], mut slot: usize) -> Quat {
         let mut rotation = local[slot].rotation;
         while let Some(parent) = self.parents[slot] {
             rotation = local[parent].rotation * rotation;
