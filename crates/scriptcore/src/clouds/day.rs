@@ -710,11 +710,7 @@ fn value(text: &str, section: &str, key: &str) -> Option<f32> {
             continue;
         };
         if name.trim().eq_ignore_ascii_case(key) {
-            let value = value.trim();
-            let end = value
-                .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+'))
-                .unwrap_or(value.len());
-            return value[..end].parse().ok().filter(|v: &f32| v.is_finite());
+            return leading_number(value);
         }
     }
     None

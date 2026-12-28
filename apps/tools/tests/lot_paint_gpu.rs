@@ -425,12 +425,14 @@ fn sky_gradient_uses_the_world_dome_triangle_directions() -> anyhow::Result<()> 
         let heading = (0.5 + 0.5 * direction.dot(sun)).clamp(0., 1.);
         [altitude, heading, 0.3, 1.].map(|value| (value * 255.).round() as u8)
     };
-    let dome_vertex = |u: f32, v: f32| Vec3::new(-u, v, 1.).normalize();
+    // The dome stands round the camera, and its colors go by the direction from
+    // the middle of the world.
+    let dome_vertex = |u: f32, v: f32| (eye + 2400. * Vec3::new(-u, v, 1.)).normalize();
 
     // Both view-center rays hit the same +Z cell at points on opposite sides
     // of its diagonal. Interpolate the three authored directions in each triangle.
     for [u, v] in [[0.77, 0.22], [0.73, 0.29]] {
-        let hit = 2400. * Vec3::new(-u, v, 1.);
+        let hit = eye + 2400. * Vec3::new(-u, v, 1.);
         let x = (u - 0.5) * 2.;
         let y = v * 2.;
         let diagonal = x + y - 1.;

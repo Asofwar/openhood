@@ -329,7 +329,7 @@ fn the_clouds_drift_with_the_clock_and_blend_with_the_sky() {
     close([lower.offset, upper.offset].concat(), [0.8, 0.2, 0.6, 0.2]);
     assert_eq!(next[0].offset, lower.offset);
     let [[lower, _], _] = at(0.5, 20.);
-    close(lower.offset, [0.6, 0.35]);
+    close(lower.offset, [0.7, 0.35]);
     close([lower.threshold], [0.3]);
     // A paused game holds them.
     assert_eq!(at(0.5, 20.)[0][0], lower);

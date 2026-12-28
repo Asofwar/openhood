@@ -38,10 +38,18 @@ pub(crate) fn ini_number(bytes: &[u8], key: &str) -> Option<f32> {
             let (name, value) = line.split_once('=')?;
             name.trim()
                 .eq_ignore_ascii_case(key)
-                .then(|| value.trim().parse::<f32>().ok())
+                .then(|| leading_number(value))
                 .flatten()
-                .filter(|number| number.is_finite())
         })
+}
+
+/// The number a value starts with; remarks may follow it.
+fn leading_number(value: &str) -> Option<f32> {
+    let value = value.trim();
+    let end = value
+        .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+'))
+        .unwrap_or(value.len());
+    value[..end].parse().ok().filter(|v: &f32| v.is_finite())
 }
 
 /// `ProbabilityWeight` of a sky state ini; the first one found counts.

@@ -93,6 +93,8 @@ struct Capture {
     diffuse: Option<PreparedCube>,
 }
 
+/// The reflection is taken this many metres above the camera of the scene.
+const ABOVE_CAMERA: f32 = 30.;
 /// The sky changes in steps of this many 255ths from one capture to the next.
 const BLEND_STEP: u8 = 4;
 
@@ -208,7 +210,7 @@ impl SceneProbe {
     /// into the installed world's axes.
     pub fn views(camera: &CameraView, probe_yaw: f32) -> Result<[CameraView; FACE_COUNT]> {
         ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
-        let eye = Vec3::from_array(camera.eye()) + Vec3::Y * 30.0;
+        let eye = Vec3::from_array(camera.eye()) + Vec3::Y * ABOVE_CAMERA;
         let views = CameraView::cube_faces(eye, probe_yaw, [0.1, 500.0]);
         ensure!(
             views
@@ -559,7 +561,8 @@ impl SceneRenderer {
             .context("a reflection probe has six faces")?;
         if let Some(sky) = &mut probe.sky {
             if let Some(reference) = sky.reference.as_ref() {
-                sky.pass = Some(SkyReflectionPass::new(device, queue, reference)?);
+                let dome = self.resources.sky(device);
+                sky.pass = Some(SkyReflectionPass::new((device, queue), dome, reference)?);
                 sky.reference = None;
             }
         }
@@ -567,6 +570,7 @@ impl SceneRenderer {
             .sky
             .as_ref()
             .and_then(|sky| sky.pass.as_ref().map(|pass| (pass, sky.gradient)));
+        let dome = self.resources.sky(device);
         let light_direction = Vec3::from_array(light.toward_light)
             .try_normalize()
             .context("invalid light direction")?;
@@ -618,8 +622,10 @@ impl SceneRenderer {
         {
             queue.write_buffer(&face.matrix, 0, bytemuck::bytes_of(&view.matrix));
             let sky_face = sky.map(|(sky, gradient)| {
-                let vertex_count = sky.write_face(queue, index, view, gradient, probe_yaw);
-                (sky, vertex_count)
+                // The sky stays round the camera of the scene.
+                let eye = Vec3::from_array(view.eye()) - Vec3::Y * ABOVE_CAMERA;
+                let shown = sky.write_face(queue, index, view, (gradient, eye, probe_yaw));
+                (sky, shown)
             });
             let mut pass = color_pass(
                 &mut encoder,
@@ -629,8 +635,9 @@ impl SceneRenderer {
                 clear,
                 None,
             );
-            if let Some((sky, vertex_count)) = sky_face {
-                sky.draw_face(&mut pass, index, vertex_count);
+            if let Some((sky, shown)) = sky_face {
+                let material = self.resources.sky_material.get();
+                sky.draw_face(&mut pass, index, (dome, material), shown);
             }
             pass.set_bind_group(0, &face.camera, &[]);
             pass.set_bind_group(2, lighting.as_ref(), &[]);
