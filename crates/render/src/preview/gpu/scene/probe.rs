@@ -93,6 +93,8 @@ struct Capture {
     diffuse: Option<PreparedCube>,
 }
 
+/// The reflection is taken this many metres above the camera of the scene.
+const ABOVE_CAMERA: f32 = 30.;
 /// The sky changes in steps of this many 255ths from one capture to the next.
 const BLEND_STEP: u8 = 4;
 
@@ -208,7 +210,7 @@ impl SceneProbe {
     /// into the installed world's axes.
     pub fn views(camera: &CameraView, probe_yaw: f32) -> Result<[CameraView; FACE_COUNT]> {
         ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
-        let eye = Vec3::from_array(camera.eye()) + Vec3::Y * 30.0;
+        let eye = Vec3::from_array(camera.eye()) + Vec3::Y * ABOVE_CAMERA;
         let views = CameraView::cube_faces(eye, probe_yaw, [0.1, 500.0]);
         ensure!(
             views
@@ -559,7 +561,8 @@ impl SceneRenderer {
             .context("a reflection probe has six faces")?;
         if let Some(sky) = &mut probe.sky {
             if let Some(reference) = sky.reference.as_ref() {
-                sky.pass = Some(SkyReflectionPass::new(device, queue, reference)?);
+                let dome = self.resources.sky(device);
+                sky.pass = Some(SkyReflectionPass::new((device, queue), dome, reference)?);
                 sky.reference = None;
             }
         }
@@ -567,6 +570,7 @@ impl SceneRenderer {
             .sky
             .as_ref()
             .and_then(|sky| sky.pass.as_ref().map(|pass| (pass, sky.gradient)));
+        let dome = self.resources.sky(device);
         let light_direction = Vec3::from_array(light.toward_light)
             .try_normalize()
             .context("invalid light direction")?;
@@ -618,8 +622,10 @@ impl SceneRenderer {
         {
             queue.write_buffer(&face.matrix, 0, bytemuck::bytes_of(&view.matrix));
             let sky_face = sky.map(|(sky, gradient)| {
-                let vertex_count = sky.write_face(queue, index, view, gradient, probe_yaw);
-                (sky, vertex_count)
+                // The sky stays round the camera of the scene.
+                let eye = Vec3::from_array(view.eye()) - Vec3::Y * ABOVE_CAMERA;
+                let shown = sky.write_face(queue, index, view, (gradient, eye, probe_yaw));
+                (sky, shown)
             });
             let mut pass = color_pass(
                 &mut encoder,
@@ -629,8 +635,9 @@ impl SceneRenderer {
                 clear,
                 None,
             );
-            if let Some((sky, vertex_count)) = sky_face {
-                sky.draw_face(&mut pass, index, vertex_count);
+            if let Some((sky, shown)) = sky_face {
+                let material = self.resources.sky_material.get();
+                sky.draw_face(&mut pass, index, (dome, material), shown);
             }
             pass.set_bind_group(0, &face.camera, &[]);
             pass.set_bind_group(2, lighting.as_ref(), &[]);
@@ -673,7 +680,7 @@ mod tests {
     use super::*;
     use crate::preview::{
         CascadeSettings, InteriorLightmapPart, PixelLayout, PreparedMesh, PreparedTexture,
-        StaticBatch, Vertex,
+        SkyBodies, SkyClouds, SkyMaterialSource, StaticBatch, Vertex,
     };
 
     /// A quad of two draw ranges in front of the +Z face.
@@ -849,6 +856,94 @@ mod tests {
         probe.set_capture_blend(0.);
         assert!(!probe.poll(gpu, &preview, || 1.)?);
         assert_eq!(probe.diffuse_cube().cloned(), cube, "uploaded twice");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_capture_has_what_stands_in_the_sky() -> Result<()> {
+        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let even = |rgba: [u8; 4]| {
+            vec![PreparedTexture {
+                size: [4, 4],
+                row_pitch: 16,
+                layout: PixelLayout::Rgba8,
+                data: rgba.repeat(16),
+            }]
+        };
+        let (black, white) = (even([0, 0, 0, 255]), even([255; 4]));
+        let cube = |face: &Vec<PreparedTexture>| PreparedCube {
+            faces: std::array::from_fn(|_| face.clone()),
+        };
+        renderer.upload_sky_material(
+            gpu,
+            &SkyMaterialSource {
+                star_noise: &cube(&white),
+                star_field: &white,
+                moons: [&white; 8],
+                moon_normals: &even([128, 128, 255, 255]),
+                sun_halo: &white,
+                moon_halo: &white,
+                clouds: &white,
+            },
+        )?;
+        let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.1, 100.])?;
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: None,
+        };
+        // The color straight up, and that at the corner of the upper face.
+        let capture = |bodies| -> Result<[[u8; 3]; 2]> {
+            let gradient = SkyGradient::new([[0.1; 3]; 4], [0., 1., 0.001])?
+                .with_world_dome([0.; 3], 0.)?
+                .with_bodies(bodies)?;
+            let mut probe = SceneProbe::new(&device, &preview, 16)?;
+            probe.set_raw_capture_color(true);
+            probe.configure_capture_sky(gradient, cube(&black));
+            let light = SceneLight::default();
+            renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
+            device.poll(PollType::wait_indefinitely())?;
+            assert!(probe.poll(gpu, &preview, || 1.)?);
+            let last = probe.captures[1].as_ref().context("no capture")?;
+            Ok([8 * 16 + 8, 0].map(|at| {
+                let [r, g, b, _] = last.pixels[2][at];
+                [r, g, b]
+            }))
+        };
+        // A reflected sky is darker, half as much again without its picture.
+        let plain = SkyBodies::default();
+        assert_eq!(capture(plain)?, [[10; 3]; 2]);
+        let sun = SkyBodies {
+            sizes: [0.6, 0., 0., 0.],
+            sun: [1., 0., 0.],
+            ..plain
+        };
+        let [middle, corner] = capture(sun)?;
+        assert!(middle[0] > 200 && middle[1] == 10, "{middle:?}");
+        assert_eq!(corner, [10; 3]);
+        // 0.9 less 0.3 and the three channels of the sky, then over the sky.
+        let stars = SkyBodies {
+            stars: 0.9,
+            ..plain
+        };
+        let [middle, _] = capture(stars)?;
+        assert!((130..=134).contains(&middle[0]), "{middle:?}");
+        let layer = SkyClouds {
+            threshold: 0.5,
+            sharpness: 0.5,
+            tints: [[0., 0., 1.]; 5],
+            ..Default::default()
+        };
+        let clouds = SkyBodies {
+            clouds: Some([layer; 2]),
+            ..plain
+        };
+        assert_eq!(capture(clouds)?, [[0, 0, 255]; 2]);
         Ok(())
     }
 

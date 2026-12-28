@@ -491,6 +491,8 @@ pub struct OpenLot {
     pools: pools::PoolWater,
     streets: Option<WorldContextMesh>,
     minspec_shaders: bool,
+    /// The pictures of the sky were looked for.
+    sky_material_tried: bool,
     /// The lot is on screen, not one beside it.
     watched: bool,
     profile_bloom: Option<bool>,
@@ -1505,6 +1507,7 @@ fn prepare_open_lot(
         pools,
         streets,
         minspec_shaders,
+        sky_material_tried: false,
         watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
         neighborhood_lods,
@@ -2955,6 +2958,7 @@ impl OpenLot {
             jet_rate,
         } = match pass {
             ScenePass::Live(particles) => {
+                self.load_sky_material(gpu, renderer);
                 self.advance_lot_lighting(camera, options)?;
                 self.refresh_interior_lightmaps(gpu, preview)?;
                 particles.unwrap_or_default()
@@ -3134,7 +3138,12 @@ impl OpenLot {
                             });
                             let origin = self.world_origin.unwrap_or_default();
                             let sea = self.sea.as_ref().map(|sea| sea.surface_y);
-                            let gradient = sky::gradient(&sky, (origin, self.probe_yaw), sea)?;
+                            let gradient = sky::gradient(
+                                &sky,
+                                (origin, self.probe_yaw),
+                                sea,
+                                self.minspec_shaders,
+                            )?;
                             probe.target.set_capture_gradient(gradient);
                         }
                         (SceneProbe::views(camera, self.probe_yaw)?, light, 0)

@@ -35,7 +35,7 @@ pub use scene::{
     ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw,
     PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
     PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror,
-    SceneProbe, SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
+    SceneProbe, SceneRenderer, SceneTimes, SkyMaterialSource, StaticBatch, TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};

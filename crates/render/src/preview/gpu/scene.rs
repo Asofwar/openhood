@@ -47,6 +47,7 @@ use resources::{
     set_opacity, FadedModel, FadedSim, LightParameters, MaterialPipelines, Resources, SimPipelines,
     TerrainBloomPipelines, TerrainShadowView,
 };
+pub use sky::SkyMaterialSource;
 use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
 
@@ -665,8 +666,8 @@ impl SceneRenderer {
                 .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
         let sky = camera.sky_gradient().map(|gradient| {
             let sky = self.resources.sky(device);
-            let vertex_count = sky.write(queue, camera, gradient);
-            (sky, vertex_count)
+            let shown = sky.write(queue, camera, gradient);
+            (sky, shown)
         });
         let color = gamma
             .as_deref()
@@ -733,8 +734,8 @@ impl SceneRenderer {
                 ),
             );
             limit(&mut pass);
-            if let Some((sky, vertex_count)) = sky {
-                sky.draw(&mut pass, vertex_count);
+            if let Some((sky, shown)) = sky {
+                sky.draw(&mut pass, self.resources.sky_material.get(), shown);
             }
             pass.set_bind_group(0, &preview.view, &[]);
             pass.set_bind_group(2, lighting.as_ref(), &[]);

@@ -285,7 +285,7 @@ pub fn load_sky_reflection_placeholder(
     )
 }
 
-fn load_dds_cube(
+pub(crate) fn load_dds_cube(
     vfs: &Vfs,
     max_dimension: u32,
     budget: u64,

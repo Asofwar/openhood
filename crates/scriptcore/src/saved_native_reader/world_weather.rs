@@ -389,6 +389,7 @@ pub(crate) fn snapshot(id: u64) -> Result<Snapshot> {
         haze: scene.haze,
         water: scene.water,
         sky: scene.sky,
+        light_day: scene.light_day,
     };
     Ok(Snapshot {
         environment,

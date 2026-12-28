@@ -181,6 +181,56 @@ pub struct WaterLight {
     pub glint: [f32; 3],
 }
 
+/// What stands in the sky before its colors. It shows with a world dome and an
+/// uploaded material.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkyBodies {
+    /// Half the widths of the sun, its halo, the moon and its halo, in shares
+    /// of their distance. The moon is opposite the sun. Zero hides one.
+    pub sizes: [f32; 4],
+    pub sun: [f32; 3],
+    pub halo: [f32; 3],
+    /// Which of the eight pictures the moon has.
+    pub phase: u8,
+    /// How bright the stars and the moon are.
+    pub stars: f32,
+    pub moon: f32,
+    /// The turn of the dome with its stars round the axis Z of the world and
+    /// then round X.
+    pub turn: [f32; 2],
+    /// The lower and the upper layer.
+    pub clouds: Option<[SkyClouds; 2]>,
+}
+
+/// A layer of clouds over the scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkyClouds {
+    /// How far the noise has drifted, in repeats.
+    pub offset: [f32; 2],
+    /// The noise above which a cloud is, and how soft its edge is.
+    pub threshold: f32,
+    pub sharpness: f32,
+    /// Away from the sun and towards it, the same two at the horizon, and the
+    /// shadow in the cloud.
+    pub tints: [[f32; 3]; 5],
+}
+
+impl SkyBodies {
+    fn numbers(&self) -> impl Iterator<Item = f32> + '_ {
+        let clouds = self.clouds.iter().flatten().flat_map(|layer| {
+            let numbers = [layer.threshold, layer.sharpness];
+            let tints = layer.tints.iter().flatten().copied();
+            layer.offset.into_iter().chain(numbers).chain(tints)
+        });
+        (self.sizes.into_iter())
+            .chain(self.sun)
+            .chain(self.halo)
+            .chain([self.stars, self.moon])
+            .chain(self.turn)
+            .chain(clouds)
+    }
+}
+
 /// Authored directional colors for the clear sky.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyGradient {
@@ -189,6 +239,7 @@ pub struct SkyGradient {
     minimum_y: Option<f32>,
     world_dome: Option<([f32; 3], f32)>,
     bloom_weight: f32,
+    bodies: Option<SkyBodies>,
 }
 
 impl WaterLight {
@@ -226,6 +277,7 @@ impl SkyGradient {
             minimum_y: None,
             world_dome: None,
             bloom_weight: 0.0,
+            bodies: None,
         })
     }
 
@@ -250,7 +302,8 @@ impl SkyGradient {
         self.minimum_y
     }
 
-    /// Draws the world-centered sky cube in the given lot coordinate frame.
+    /// Draws the sky cube round the camera, for a lot at the given place in the
+    /// world. Its colors go by the direction from the middle of the world.
     pub fn with_world_dome(mut self, origin: [f32; 3], heading: f32) -> Result<Self> {
         ensure!(
             origin.into_iter().all(f32::is_finite) && heading.is_finite(),
@@ -274,6 +327,21 @@ impl SkyGradient {
 
     pub(super) fn bloom_weight(self) -> f32 {
         self.bloom_weight
+    }
+
+    /// Puts the sun, the moon, the stars and the clouds into the dome.
+    pub fn with_bodies(mut self, bodies: SkyBodies) -> Result<Self> {
+        ensure!(
+            bodies.numbers().all(f32::is_finite) && bodies.phase < 8,
+            "invalid bodies in the sky"
+        );
+        self.bodies = Some(bodies);
+        Ok(self)
+    }
+
+    /// What stands in the sky of a dome.
+    pub fn bodies(self) -> Option<SkyBodies> {
+        self.bodies.filter(|_| self.world_dome.is_some())
     }
 }
 

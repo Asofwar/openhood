@@ -154,7 +154,7 @@ impl OpenLot {
             }
         }
         self.weather.glow.follow(&env.sky[0], Instant::now());
-        self.follow_sky(env.sky);
+        self.follow_sky(env.sky, env.light_day);
         self.weather
             .overlays
             .invalidate(&self.weather.state, &state);

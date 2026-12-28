@@ -6,7 +6,7 @@ use std::{
 use super::super::{particle_jet, precipitation, sea};
 use super::gamma::GammaBlit;
 use super::plants::PlantPipelines;
-use super::sky::SkyPass;
+use super::sky::{SkyMaterial, SkyPass};
 use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts,
     PreviewRenderer, CASCADES, COLOR, DEPTH, SHADOW_FORMAT,
@@ -223,6 +223,7 @@ pub(super) struct Resources {
     terrain_shadows: [OnceLock<TerrainShadowView>; 2],
     diffuse_lighting: Mutex<Option<DiffuseLighting>>,
     sky: OnceLock<SkyPass>,
+    pub sky_material: OnceLock<SkyMaterial>,
 }
 
 struct DiffuseLighting {
@@ -542,6 +543,7 @@ impl Resources {
             terrain_shadows: std::array::from_fn(|_| OnceLock::new()),
             diffuse_lighting: Mutex::new(None),
             sky: OnceLock::new(),
+            sky_material: OnceLock::new(),
         }
     }
 

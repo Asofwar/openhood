@@ -35,6 +35,7 @@ mod lot_water;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
+pub(super) mod sky_material;
 mod stairs;
 mod stilts;
 pub(super) mod terrain_lod;

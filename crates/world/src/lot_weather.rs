@@ -117,6 +117,73 @@ pub struct SkyLight {
     pub ambient: [[f32; 3]; 2],
     /// How much the sky itself blooms.
     pub bloom: f32,
+    pub dome: SkyDome,
+}
+
+/// What stands in the sky of a moment before its colors: the sun, the moon,
+/// the stars and the clouds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct SkyDome {
+    /// Zero while they are unknown.
+    pub known: u8,
+    /// The phase of the moon, 0 to 7 from the full one.
+    pub phase: u8,
+    /// Half the widths of the sun, its halo, the moon and its halo, in shares
+    /// of their distance. The moon is opposite the sun. What does not show has
+    /// none.
+    pub sizes: [f32; 4],
+    pub sun: [f32; 3],
+    pub halo: [f32; 3],
+    /// How bright the stars and the moon are.
+    pub stars: f32,
+    pub moon: f32,
+    /// The turn of the stars round the axis Z and then round X, in radians.
+    pub star_turn: [f32; 2],
+    /// The lower and the upper clouds.
+    pub clouds: [CloudLayer; 2],
+}
+
+/// One layer of clouds: where the noise is above the threshold, a cloud is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct CloudLayer {
+    /// How far the noise has drifted, in repeats.
+    pub offset: [f32; 2],
+    pub threshold: f32,
+    /// The larger, the softer its edge. Below one.
+    pub sharpness: f32,
+    /// Away from the sun and towards it, the same two at the horizon, and the
+    /// shadow in the cloud.
+    pub tints: [[f32; 3]; 5],
+}
+
+/// The color of the sun or the moon on surfaces through the whole day, as
+/// the weather of this moment has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct LightDay([[f32; 3]; Self::STEPS]);
+
+impl Default for LightDay {
+    fn default() -> Self {
+        Self([[0.; 3]; Self::STEPS])
+    }
+}
+
+impl LightDay {
+    const STEPS: usize = 120;
+
+    /// Reads the light at every fifth of an hour.
+    pub fn new(mut at: impl FnMut(f32) -> [f32; 3]) -> Self {
+        Self(std::array::from_fn(|step| at(step as f32 / 5.)))
+    }
+
+    pub fn at(&self, hour: f32) -> [f32; 3] {
+        let step = hour.rem_euclid(24.) * 5.;
+        let from = step as usize % Self::STEPS;
+        let [a, b] = [from, (from + 1) % Self::STEPS].map(|step| self.0[step]);
+        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * step.fract())
+    }
 }
 
 /// Fixed-size data for a live lot. Indoor and outdoor visibility are
@@ -143,6 +210,7 @@ pub struct Environment {
     pub water: WaterLight,
     /// The sky now and at the next hour the outdoor reflection is taken for.
     pub sky: [SkyLight; 2],
+    pub light_day: LightDay,
 }
 
 impl Default for Environment {
@@ -166,6 +234,7 @@ impl Default for Environment {
             haze: Haze::default(),
             water: WaterLight::default(),
             sky: [SkyLight::default(); 2],
+            light_day: LightDay::default(),
         }
     }
 }
@@ -291,6 +360,15 @@ mod tests {
         assert_eq!(haze.color(sun, sun), [1., 0., 0.5]);
         assert_eq!(haze.color(sun.map(|axis| -axis), sun), [0., 1., 0.5]);
         assert_eq!(haze.color([1., 0., 0.], sun), [0.5; 3]);
+    }
+
+    #[test]
+    fn the_light_of_a_day_goes_on_over_midnight() {
+        let day = LightDay::new(|hour| [hour, 0., 1.]);
+        assert_eq!(day.at(12.), [12., 0., 1.]);
+        assert!((day.at(12.3)[0] - 12.3).abs() < 1e-4);
+        assert!((day.at(23.9)[0] - 11.9).abs() < 1e-3);
+        assert_eq!(day.at(24.), day.at(0.));
     }
 
     #[test]
