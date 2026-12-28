@@ -11,6 +11,7 @@ use crate::{
     saved_native_reader::{inventory::lists_without_owners, lot_state},
 };
 use oh_dbpf::Tgi;
+use oh_formats::lot::managers::{library_chimneys, CHIMNEYS_TYPE};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::c_void,
@@ -26,7 +27,7 @@ pub(crate) fn layer(k: Tgi) -> bool {
     match k.type_id {
         KEYS => k.group == 0,
         0x06dc_847e => k.group != 0x00c2_67b3,
-        0x048a_166d | 0x04a0_9283 | 0x04ee_6abb | 0x04f6_6bcc | 0x0551_2255 | 0x0553_ead4
+        0x048a_166d | 0x04a0_9283 | 0x04ee_6abb | CHIMNEYS_TYPE | 0x0551_2255 | 0x0553_ead4
         | 0x0563_919e | 0x05e4_faf7 | 0x05ff_3549 | 0x05ff_6ba4 | 0x060e_1826 | 0x0639_3f5d
         | 0x0891_32e8 | 0x092e_36ea | 0x0a0c_e7a9 | 0x0a38_8c4f | 0x0f56_f7e8 | 0x11e3_2896
         | 0x312e_7545 | 0x9133_81f2 | 0xb125_533a | 0xb142_2971 | 0xf12e_5e12 => true,
@@ -106,6 +107,12 @@ pub(in crate::download_content) fn save(lot: u64, mut script: Transfer, date: i6
     };
     entries.insert(key(OBJECTS, id), objects.encode(true)?);
     entries.insert(key(IDS, id), identifiers(&native.ids)?);
+    if let Some(chimneys) = entries.get_mut(&key(CHIMNEYS_TYPE, id)) {
+        match library_chimneys(chimneys, &native.ids) {
+            Ok(list) => *chimneys = list,
+            Err(error) => eprintln!("LOT_FAIL check=chimneys saved lot={lot:016X}: {error}"),
+        }
+    }
 
     let mut refs = script
         .keys

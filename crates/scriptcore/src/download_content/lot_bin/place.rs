@@ -13,6 +13,7 @@ use crate::{
 use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::{
     floors::{deck_foundation_key, height_grid_key},
+    managers::{place_chimneys, CHIMNEYS_TYPE},
     move_modular_stairs, parse_description, Description, MODULAR_STAIRS_TYPE,
 };
 use std::{borrow::Cow, collections::BTreeMap, ffi::c_void};
@@ -118,6 +119,24 @@ fn name_stairs(edits: &mut Layers, lot: u64, fit: &Fit, saved: &[u64], created: 
     }
 }
 
+/// The chimneys name their objects by the place in the list of the library lot,
+/// whose order `created` has.
+fn name_chimneys(edits: &mut Layers, lot: u64, created: &[u64]) -> bool {
+    let Some(Some(chimneys)) = edits.get_mut(&key(CHIMNEYS_TYPE, lot)) else {
+        return true;
+    };
+    match place_chimneys(chimneys, created) {
+        Ok(placed) => {
+            *chimneys = placed;
+            true
+        }
+        Err(error) => {
+            eprintln!("LOT_FAIL check=chimneys lot={lot:016X}: {error}");
+            false
+        }
+    }
+}
+
 pub(in crate::download_content) fn restore(
     id: u64,
     lot: u64,
@@ -159,6 +178,7 @@ pub(in crate::download_content) fn restore(
     )?;
     transfer.keys = script.global;
     name_stairs(&mut edits, lot, &fit, &saved_ids, &transfer.ids);
+    name_chimneys(&mut edits, lot, &transfer.ids);
     let Ok(next) = package.with_overlay(edits) else {
         objects::cancel(created);
         return None;
@@ -314,7 +334,7 @@ mod tests {
             .map(|e| e.tgi.instance)
             .collect();
         ensure!(!lots.is_empty(), "no lots");
-        let (mut placed, mut broken) = (0, Vec::new());
+        let (mut placed, mut chimneys, mut broken) = (0, 0, Vec::new());
         for pack in ["", "EP2", "EP3", "EP5", "EP6"] {
             let folder = root.join(pack).join("GameData/Shared/NonPackaged/Library");
             for file in std::fs::read_dir(folder)? {
@@ -358,6 +378,7 @@ mod tests {
                     ids: list.ids(count).context("ids")?,
                     ..Default::default()
                 };
+                let next_chimneys = edits.get(&key(CHIMNEYS_TYPE, lot)).cloned().flatten();
                 let next_stairs = edits.get(&key(MODULAR_STAIRS_TYPE, lot)).cloned().flatten();
                 let next = package.with_overlay(edits)?;
                 let view = LotView::read(&next, lot).context("lot view")?;
@@ -365,8 +386,16 @@ mod tests {
                 let ids: Vec<_> = (1..=transfer.ids.len() as u64).collect();
                 let mut edits =
                     BTreeMap::from([(key(MODULAR_STAIRS_TYPE, lot), next_stairs.clone())]);
+                edits.insert(key(CHIMNEYS_TYPE, lot), next_chimneys);
                 if !name_stairs(&mut edits, lot, &fit, &transfer.ids, &ids) {
                     broken.push(format!("{name}: stairs without an object"));
+                }
+                if !name_chimneys(&mut edits, lot, &ids) {
+                    broken.push(format!("{name}: chimneys that cannot be read"));
+                }
+                if let Some(Some(list)) = edits.get(&key(CHIMNEYS_TYPE, lot)) {
+                    let stacks = oh_formats::lot::managers::chimney_stacks(list)?;
+                    chimneys += stacks.iter().filter(|stack| !stack.is_empty()).count();
                 }
                 let mut outside = 0;
                 for mut state in objects::states(native.bytes, &transfer, &native.local) {
@@ -421,7 +450,7 @@ mod tests {
                 }
             }
         }
-        assert!(placed > 0);
+        assert!(placed > 0 && chimneys > 0);
         assert!(broken.is_empty(), "{placed} placed\n{}", broken.join("\n"));
         Ok(())
     }
