@@ -3562,7 +3562,10 @@ enum FrameSide {
 #[cfg(native_stubs)]
 fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> FrameSide {
     let (width, depth) = (max_x - 0.5, max_z - 0.5);
-    if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+    // A cast and not `fract`, which calls the C library here. Every lot of the
+    // town is compared for each point.
+    let whole = |side: f32| side as i32 as f32 == side;
+    if min_x != -0.5 || min_z != -0.5 || !whole(width) || !whole(depth) {
         return FrameSide::Open(None);
     }
     let sides = [x, width - x, z, depth - z];
