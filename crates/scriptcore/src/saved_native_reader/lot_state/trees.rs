@@ -6,13 +6,13 @@ use super::super::{
     location_events::{finish_removed, pending_destruction, restore_survivors},
     lot_roster, manager_of_object, object_clone, plant_bounds,
     route_candidates::Tree,
-    transform_rows, Reader, SavedPlacedLocation, READERS,
+    scene_entry, transform_rows, Reader, SavedPlacedLocation, READERS,
 };
 use crate::save_handles::LotRooms;
 use oh_dbpf::Tgi;
 use oh_formats::{
     lot::{PlantGroup, PlantInstance},
-    types,
+    speedtree, types,
 };
 use oh_world::native_objects::{slot_rotation, NativeTransform};
 use std::collections::BTreeMap;
@@ -92,7 +92,11 @@ pub(in crate::saved_native_reader) fn plants(
     let model = match components.and_then(|c| c.tree.as_ref()) {
         Some(tree) => tree.key,
         None => {
-            let source = crate::catalog_products::object_entry(object.catalog?)?.speedtree?;
+            let plant = |key: &Tgi| matches!(key.type_id, speedtree::SPT | types::SPT2);
+            let source = match object.visual.filter(plant) {
+                Some(key) => key,
+                None => crate::catalog_products::object_entry(object.catalog?)?.speedtree?,
+            };
             Tgi {
                 type_id: types::SPT2,
                 ..source
@@ -109,6 +113,32 @@ pub(in crate::saved_native_reader) fn plants(
         rebase(&mut instances, current);
     }
     Some((model, instances))
+}
+
+/// Where the plants of an owner stand now, for a file. Those of an owner that
+/// did not move keep the exact matrices of theirs.
+pub(in crate::saved_native_reader) fn standing(
+    reader: &Reader,
+    guid: u64,
+) -> Option<Vec<Instance>> {
+    // The rotation of the owner gives the same axes with another rounding.
+    const SAME: f32 = 0.001;
+    let kept = &reader.components.get(&guid)?.transfer.as_ref()?.plants;
+    let Some(pose) = reader.world.world_pose(guid) else {
+        return Some(kept.clone());
+    };
+    let current = transform_rows(pose);
+    let first = kept.first()?.0;
+    let near = |(a, b): (&f32, &f32)| (a - b).abs() <= SAME;
+    if first
+        .as_flattened()
+        .iter()
+        .zip(current.as_flattened())
+        .all(near)
+    {
+        return Some(kept.clone());
+    }
+    plants(reader, guid, current).map(|(_, plants)| plants)
 }
 
 fn read(reader: &Reader, guid: u64) -> Option<Owner> {
@@ -160,6 +190,45 @@ fn shape(reader: &mut Reader, owner: &Owner) -> Tree {
         reader.tree_bounds.remove(&guid);
     }
     tree
+}
+
+/// The size of a new plant against the average of its model. A model that
+/// cannot be read leaves the plant as it is drawn.
+fn new_size(reader: &mut Reader, model: Tgi) -> f32 {
+    let data = crate::object_factory::saved_or_catalog(model)
+        .ok()
+        .flatten();
+    let Some([average, variance]) = data.and_then(|data| speedtree::size(&data, model).ok()) else {
+        return 1.;
+    };
+    let spread = reader.sacs_random.unit() as f32 * 2. - 1.;
+    (spread * variance + average) / average
+}
+
+/// The Tree component of a new object or of a copy is one plant that stands
+/// where its owner does, whatever group a copied object has. The size is its
+/// own.
+pub(in crate::saved_native_reader) fn create(reader: &mut Reader, guid: u64) {
+    let axis = |i| std::array::from_fn(|j| f32::from(u8::from(i == j)));
+    let origin = std::array::from_fn(axis);
+    let Some((model, _)) = plants(reader, guid, origin) else {
+        return;
+    };
+    let size = new_size(reader, model);
+    let group = PlantGroup {
+        model,
+        object_id_low: guid as u32,
+        instances: vec![PlantInstance {
+            columns: origin,
+            instance_factor: size,
+        }],
+    };
+    let components = reader.components.entry(guid).or_default();
+    components.tree = Some(Box::new(Tree::from_group(&group)));
+    components
+        .transfer
+        .get_or_insert_with(Default::default)
+        .plants = vec![(origin, size)];
 }
 
 /// A tree bought or copied in play has no saved bounds. Its index node
@@ -315,7 +384,14 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
         for single in &created {
             place(reader, lot, single, rooms)?
         }
+        let draw = reader.world.model_draw_state(owner.guid);
+        let shown = draw.is_some_and(|draw| draw.in_default_scene);
         let proxy = retire(reader, owner.guid)?;
+        // A clone is in no scene until its maker adds it. A tree has no sound
+        // that would have to go on.
+        for single in created.iter().filter(|_| shown) {
+            let _ = scene_entry::enter(reader, single.guid, ENTRY);
+        }
         super::worth::invalidate(reader, lot);
         Some(proxy)
     };
@@ -408,6 +484,89 @@ mod tests {
         let old = plants;
         rebase(&mut plants, rotated);
         assert_eq!(plants, old);
+    }
+    /// What a script or the build mode creates has the component that a tree
+    /// of the save has: one plant of a size of its own.
+    #[test]
+    fn a_new_tree_and_a_copy_are_one_plant_of_their_own_size() -> anyhow::Result<()> {
+        use super::super::super::{plant_bounds::tree_count, SavedNativeReader, TEST_WORLD};
+        use crate::object_factory::tests::{create_entry, objk_naming};
+        use oh_dbpf::{Package, PackageWriter};
+        let _lock = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = |type_id| Tgi {
+            type_id,
+            group: 2,
+            instance: 5,
+        };
+        let model = key(types::SPT2);
+        let mut data = Vec::new();
+        for word in [3, 1, 0, 0, 1, 5, 0, model.type_id, model.group, 44, 52] {
+            data.extend(u32::to_le_bytes(word));
+        }
+        data.extend(b"TREE");
+        data.extend(0x0202_u32.to_le_bytes());
+        // The box, the average size, its variance, the depth and the radius.
+        for value in [-2., 0., -2., 2., 6., 2., 4., 1., 0.25, 0.5] {
+            data.extend(f32::to_le_bytes(value));
+        }
+        data.extend(1_u32.to_le_bytes());
+        let mut package = PackageWriter::new();
+        package.add(model, &data, false)?;
+        let _mount = crate::save_resource_scope::mount_saved_world(
+            Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let world = SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let (transform, tree) = (0x54CB_7EBB, 0xC602_CD31);
+        let objk = objk_naming(&[transform, tree], "modelKey", key(speedtree::SPT));
+        let group = |guid: u64| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let components = &reader.components[&guid];
+            assert_eq!(components.tree.as_ref().unwrap().key, model);
+            components.transfer.as_ref().unwrap().plants.clone()
+        };
+        let mut sizes = Vec::new();
+        let mut last = 0;
+        for _ in 0..8 {
+            last = create_entry(&objk, &[])?.unwrap();
+            assert_eq!(tree_count(last), 1);
+            let plants = group(last);
+            assert_eq!(plants.len(), 1);
+            sizes.push(plants[0].1);
+        }
+        assert!(sizes.iter().all(|size| (0.75..=1.25).contains(size)));
+        assert!(sizes.iter().any(|&size| size != sizes[0]), "{sizes:?}");
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            measure(reader, last);
+            let [low, high] = reader.tree_bounds[&last].local_bounds().unwrap();
+            assert_eq!((low[0], high[1]), (-2. * sizes[7], 6. * sizes[7]));
+            // The copy of a library tree does not take its other plants.
+            let components = reader.components.get_mut(&last).unwrap();
+            let extra = components.transfer.as_mut().unwrap();
+            extra.plants = vec![(frame(4., 5.), 3.), (frame(6., 5.), 3.)];
+        }
+        let copy = object_clone::Preview::new(last).unwrap();
+        let [(_, size)] = group(copy.guid())[..] else {
+            panic!("the copy has another number of plants");
+        };
+        assert!((0.75..=1.25).contains(&size));
+        assert_eq!(tree_count(copy.guid()), 1);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
     }
     #[test]
     fn cells_follow_world_extent_for_offshore_lots() {

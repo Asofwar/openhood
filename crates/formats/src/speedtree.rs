@@ -142,6 +142,19 @@ pub fn collision(spt2: &[u8], key: Tgi) -> Result<Collision, Error> {
     })
 }
 
+/// Reads the average size of the plant and how far from it a new one can be.
+/// They follow the bounds in an SPT2 TREE chunk.
+pub fn size(spt2: &[u8], key: Tgi) -> Result<[f32; 2], Error> {
+    let (mut reader, _) = tree(spt2, key)?;
+    read_bounds(&mut reader)?;
+    let average = f32::from_bits(reader.word()?);
+    let variance = f32::from_bits(reader.word()?);
+    if !(average > 0. && average.is_finite() && variance.is_finite()) {
+        return Err(Error::Invalid("SPT2 TREE size"));
+    }
+    Ok([average, variance])
+}
+
 fn tree(spt2: &[u8], key: Tgi) -> Result<(Reader<'_>, u32), Error> {
     let graph = rcol::parse(spt2)?;
     let chunk = graph
@@ -443,6 +456,18 @@ mod tests {
             bytes.extend(kind.to_le_bytes());
         }
         (bytes, key)
+    }
+
+    #[test]
+    fn the_average_size_and_its_variance_follow_the_bounds() {
+        for version in [0x0201, 0x0202] {
+            let (mut bytes, key) = tree_sample(version, 1, 0.);
+            assert_eq!(size(&bytes, key).unwrap(), [8., 3.]);
+            for broken in [0., f32::NAN] {
+                bytes[76..80].copy_from_slice(&f32::to_le_bytes(broken));
+                assert!(size(&bytes, key).is_err(), "{broken}");
+            }
+        }
     }
 
     #[test]

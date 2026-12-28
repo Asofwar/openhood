@@ -209,8 +209,7 @@ impl PlacementSubject {
             let product = Product::of(&catalog);
             let tree = subject.spatial.tree;
             let corners = if tree {
-                let plants = reader.tree_bounds.get(&owner);
-                plants.and_then(|plants| plants.local_bounds())
+                plant_box(reader, subject)
             } else {
                 joined_corners(reader, subject)?
             };
@@ -691,9 +690,17 @@ fn own_floor_cut(
 /// Whether the Model component has a box, or `None` when it cannot be read.
 pub(super) fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<bool> {
     if !subject.spatial.model {
-        return Some(false);
+        return Some(plant_box(reader, subject).is_some());
     }
     map_tag::local_bounds(reader, subject).ok().map(|_| true)
+}
+
+/// The box around all plants of a Tree component, in the frame of its owner.
+pub(super) fn plant_box(reader: &Reader, object: &NativeObjectState) -> Option<Bounds> {
+    let bounds = reader.tree_bounds.get(&object.guid);
+    bounds
+        .filter(|_| object.spatial.tree)
+        .and_then(|plants| plants.local_bounds())
 }
 
 /// The building restriction of an editor lets a steered object into any zone
@@ -938,19 +945,18 @@ fn slot_children<'r>(
 /// The box of an object's model in its own frame, joined with the boxes of
 /// everything its slots hold, whatever the slots say. An object without a box
 /// adds nothing, nor does what it holds. The error names the object whose box
-/// or slot cannot be read; the box of a Tree is not implemented.
+/// or slot cannot be read.
 pub(super) fn joined_box(
     reader: &Reader,
     object: &NativeObjectState,
 ) -> Result<Option<Bounds>, u64> {
-    if !object.spatial.model {
-        return if object.spatial.tree {
-            Err(object.guid)
-        } else {
-            Ok(None)
-        };
-    }
-    let own = map_tag::local_bounds(reader, object).map_err(|_| object.guid)?;
+    let spatial = &object.spatial;
+    let own = match (spatial.model, spatial.tree) {
+        (true, _) => map_tag::local_bounds(reader, object).ok(),
+        (false, true) => plant_box(reader, object),
+        (false, false) => return Ok(None),
+    };
+    let own = own.ok_or(object.guid)?;
     let [mut low, mut high] = own;
     for (child, known) in slot_children(reader, object) {
         let Some([from, to]) = joined_box(reader, child)? else {

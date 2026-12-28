@@ -146,6 +146,7 @@ fn reserve(
         }
     }
     let has_transform = state.transform.is_some();
+    let tree = state.spatial.tree;
     let handle = reader.world.insert_dynamic(state)?;
     if copy_model {
         if let Err(error) = crate::sim_models::copy_node(reader.handle, source, guid) {
@@ -180,6 +181,9 @@ fn reserve(
         );
     }
     reader.components.insert(guid, components);
+    if tree {
+        super::lot_state::trees::create(reader, guid);
+    }
     reader.dynamic.insert(
         guid,
         DynamicObject {

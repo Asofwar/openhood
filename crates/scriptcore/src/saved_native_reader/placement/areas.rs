@@ -12,7 +12,7 @@ use super::{
     options::{IN_SEA, PLATFORM_WALLS, STAIR_LANDINGS},
     product::{meeting, Meeting, Placed, Product},
     refuse,
-    subject::{inside, model_box},
+    subject::{inside, model_box, plant_box},
     trace_rejected,
     wall_fit::{octant, WallObject, Walls},
     wall_kinds::Standing,
@@ -2120,15 +2120,16 @@ fn other_object(
     Ok(Other::Overlap { sides })
 }
 
-/// The world box around an object's model box in its pose.
+/// The world box around the box of an object's model or plants in its pose.
 pub(in crate::saved_native_reader) fn placed_box(
     reader: &Reader,
     object: &NativeObjectState,
 ) -> Option<Bounds> {
-    if !object.spatial.model {
-        return None;
-    }
-    let corners = map_tag::local_bounds(reader, object).ok()?;
+    let corners = if object.spatial.model {
+        map_tag::local_bounds(reader, object).ok()?
+    } else {
+        plant_box(reader, object)?
+    };
     let pose = reader.world.transform_pose(object.guid)?;
     let axes = [pose.x_axis(), pose.up, pose.z_axis()];
     Some(world_box(axes, pose.position, corners))

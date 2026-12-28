@@ -4539,8 +4539,11 @@ mod tests {
         let _proxies = crate::object_factory::test_proxies::bind(create, remove);
         let [before, split, joined] =
             crate::saved_native_reader::tool_edit::mouse_tests::trees_through_build_mode(HOME);
-        println!("trees and undecided objects: {before:?} {split:?} {joined:?}");
+        println!("trees, undecided objects and drawn: {before:?} {split:?} {joined:?}");
         assert!(split.0 > before.0);
+        // Every tree that was split stays in the scene.
+        assert!(split.2 > split.0 - before.0);
+        assert_eq!((before.2, joined.2), (0, split.2));
         assert!(joined.0 < split.0);
         assert_eq!([before.1, split.1, joined.1], [0; 3]);
         Ok(())

@@ -162,6 +162,40 @@ fn an_object_in_a_doorway_is_skipped_only_in_front_of_doors() {
     });
 }
 
+/// A plant has no model, but its Tree component has a box all the same.
+#[test]
+fn a_tree_keeps_its_tile() {
+    use crate::saved_native_reader::placement::{areas::placed_box, subject::joined_box};
+    use crate::saved_native_reader::plant_bounds::GroupBounds;
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    const CROWN: [[f32; 3]; 2] = [[-2., -0.5, -2.], [2., 3., 2.]];
+    with_lot(|_| {
+        let jig = jig(FREE_MODEL);
+        let tree = component_request(FREE_MODEL, Some([None; 2]), false).object;
+        furnish_tile(tree, [1., 0.], 0.3);
+        placed_areas(tree, vec![area(5, 0.3, 1)]);
+        // What has neither a model nor plants is in nobody's way.
+        assert_eq!(pose_answer(jig, 0, SPOT), YES);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let handle = reader.world.handle_for_guid(tree).unwrap();
+            let world = &mut reader.world;
+            assert!(world.configure_dynamic_receivers(handle, false, false, true, false));
+            let crown = GroupBounds::of_box(CROWN);
+            reader.tree_bounds.insert(tree, crown);
+            assert!(reader.world.set_dynamic_position(handle, SPOT));
+            let object = reader.world.get(handle).unwrap();
+            assert_eq!(joined_box(reader, object), Ok(Some(CROWN)));
+            let high = [[-0.5, 4.5, -1.5], [3.5, 8., 2.5]];
+            assert_eq!(placed_box(reader, object), Some(high));
+        }
+        for object in [jig, 7] {
+            assert_eq!(pose_answer(object, 0, SPOT), NO);
+        }
+    });
+}
+
 #[test]
 fn a_discouraging_area_is_skipped_only_on_request() {
     const SPOT: [f32; 3] = [1.5, 5., 0.5];

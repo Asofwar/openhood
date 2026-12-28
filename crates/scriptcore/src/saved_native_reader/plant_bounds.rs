@@ -92,8 +92,7 @@ pub(super) fn imported(
         type_id: types::SPT2,
         ..plants.model
     };
-    let vfs = crate::resources::player_vfs().ok()?;
-    let bytes = vfs.read(&vfs.find(&key)?).ok()?;
+    let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
     let collision = speedtree::collision(&bytes, key).ok();
     let reach = collision.and_then(|shape| bound(&plants.instances, shape));
     let cluster = pose.and_then(|pose| {
@@ -130,6 +129,21 @@ impl GroupBounds {
             cluster: None,
             drops_leaves: false,
             depth: Some(depth),
+        }
+    }
+
+    /// A group of which only this box is known.
+    #[cfg(test)]
+    pub(super) fn of_box(bounds: map_tag::Bounds) -> Self {
+        let cluster = Cluster {
+            bounds,
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            points: Box::default(),
+        };
+        Self {
+            cluster: Some(cluster),
+            ..Self::of_depth(0.)
         }
     }
 
