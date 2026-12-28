@@ -531,28 +531,52 @@ namespace OpenHood.Compat
             return worker;
         }
 
-        // The one call of a PostLoad. The original drops what is left of it at the first wait.
+        // The one call of a PostLoad or of a constructor while a world is loaded. The
+        // original lets no script wait there. A native wait that comes to it anyway
+        // ends the call, and the object loses its script.
         internal sealed class Initialization
         {
             internal volatile string WaitedAt;
 
-            internal static bool Waited
+            /// Whether this failure of the running call is a wait that nobody handled.
+            internal static bool Waited(Exception error)
             {
-                get { return initializing != null && initializing.WaitedAt != null; }
+                return initializing != null
+                    && (initializing.WaitedAt != null || error.GetBaseException() is WaitRefused);
             }
 
             internal void Run(Action callback)
             {
                 initializing = this;
                 try { callback(); }
-                catch (Exception)
+                catch (Exception error)
                 {
                     // The dropped remainder has no failures of its own.
-                    if (WaitedAt == null)
+                    if (!Waited(error))
                         throw;
+                    if (WaitedAt == null)
+                        WaitedAt = error.ToString();
                 }
                 finally { initializing = null; }
             }
+        }
+
+        private sealed class WaitRefused : Exception
+        {
+            internal WaitRefused() : base("Attempting to yield in a non-yielding context!") { }
+        }
+
+        /// <summary>
+        /// The answer to a script that asks whether it may wait. True refuses, and
+        /// with shouldThrow the refusal is an exception that the script can handle.
+        /// </summary>
+        public static bool RefusesWait(bool shouldThrow)
+        {
+            if (initializing == null)
+                return false;
+            if (shouldThrow)
+                throw new WaitRefused();
+            return true;
         }
 
         [ThreadStatic]

@@ -1614,7 +1614,7 @@ namespace OpenHood.Compat
                         catch (InvalidOperationException error)
                         {
                             // The bridge keeps the first failure, which would end the scouting run.
-                            if (!LiveContinueRequested() || ManagedTaskBridge.Initialization.Waited)
+                            if (!LiveContinueRequested() || ManagedTaskBridge.Initialization.Waited(error))
                                 throw;
                             ContinueOrStop(error.Message);
                             ++scriptErrors;
@@ -1660,7 +1660,7 @@ namespace OpenHood.Compat
             StageSavedStacks();
         }
 
-        // The original marks an object that waits in PostLoad as failed and only
+        // The original marks an object whose PostLoad did not end as failed and only
         // releases its proxy. The native object stays, and nothing is disposed.
         private static void DropWaitingProxy(SavedProxyScope scope, ulong id)
         {
