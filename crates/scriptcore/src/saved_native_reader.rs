@@ -6548,7 +6548,7 @@ fn route_dynamic_footprint(
 ) {
     use oh_world::native_objects::DynamicFootprintKind;
     if kind == DynamicFootprintKind::Private {
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(owner);
         if reader.world.dynamic_footprint(owner, true).is_some() {
             motion::place_private(reader, owner, anywhere);
         } else if let Some(routing) = reader.routing.as_mut() {
@@ -6564,7 +6564,7 @@ fn route_dynamic_footprint(
         motion::contour_changed(reader, owner, anywhere, had);
         return;
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(owner);
     // Either change shows a hidden footprint again.
     if footprints::is_hidden(reader, owner) {
         footprints::set_registered(reader, owner, true);
