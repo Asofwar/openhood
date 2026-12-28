@@ -366,18 +366,19 @@ impl AssetServer {
         };
         {
             let mut cache = self.shared.cache.lock().unwrap();
-            let pinned: usize = (cache.records.values())
-                .filter(|record| Arc::strong_count(&record.entry) > 1)
-                .map(|record| record.bytes)
-                .sum();
-            if pinned.saturating_add(refusal.bytes) > cache.metrics.budget_bytes {
-                return;
-            }
             // Others may still hold the refused request; they renew their own.
+            // Once one of them did, its request serves this handle too.
             let same = |record: &Record| {
                 (handle.entry.as_ref()).is_some_and(|entry| Arc::ptr_eq(entry, &record.entry))
             };
-            if cache.records.get(&handle.key).is_some_and(same) {
+            if cache.records.get(&handle.key).map_or(true, same) {
+                let pinned: usize = (cache.records.values())
+                    .filter(|record| Arc::strong_count(&record.entry) > 1)
+                    .map(|record| record.bytes)
+                    .sum();
+                if pinned.saturating_add(refusal.bytes) > cache.metrics.budget_bytes {
+                    return;
+                }
                 cache.records.remove(&handle.key);
             }
         }
