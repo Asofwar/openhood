@@ -95,7 +95,8 @@ fn place(
     let pose = match node.meteor {
         Some(data) => meteor_pose(data, basis, meteor_axis)
             .map(|meteor| (1., basis.z_axis.x.atan2(basis.z_axis.z), None, Some(meteor))),
-        None => instance_pose(basis).map(|(scale, yaw, tilt)| (scale, yaw, tilt, None)),
+        None => instance_pose(basis, node.parent.is_some())
+            .map(|(scale, yaw, tilt)| (scale, yaw, tilt, None)),
     };
     let (scale, yaw, tilt, meteor) = pose.with_context(|| {
         let [x, y, z, _] = node.world;
@@ -144,10 +145,13 @@ fn meteor_pose(data: [f32; 8], basis: Mat3, axis: Vec3) -> Result<(f32, Mat3)> {
 
 /// Splits a rotation with a uniform scale into the scale, the yaw of its
 /// forward axis and the tilt applied before it. An unscaled upright model
-/// keeps exactly the instance it had before scales and tilts existed. The
-/// rotation of a car that follows a sloping road is a quaternion shorter than
-/// one, and its basis is off by some percent. The nearest rotation stands for it.
-fn instance_pose(basis: Mat3) -> Result<(f32, f32, Option<Quat>)> {
+/// keeps exactly the instance it had before scales and tilts existed.
+///
+/// The rotation of a car that follows a sloping road is a quaternion shorter
+/// than one, and the steeper the road, the less its basis is a rotation. Such
+/// a quaternion is the tilt as it is. What such a car carries turns its basis
+/// further, and the rotation nearest to the forward axis stands for that.
+fn instance_pose(basis: Mat3, carried: bool) -> Result<(f32, f32, Option<Quat>)> {
     let mut scale = basis.determinant().cbrt();
     ensure!(
         basis.is_finite() && scale.is_finite() && scale > 1e-6,
@@ -156,11 +160,19 @@ fn instance_pose(basis: Mat3) -> Result<(f32, f32, Option<Quat>)> {
     if (scale - 1.).abs() < 1e-4 {
         scale = 1.;
     }
-    let rotation = basis * scale.recip();
-    ensure!(
-        (rotation.transpose() * rotation).abs_diff_eq(Mat3::IDENTITY, 0.09),
-        "the model basis is not a rotation with a uniform scale"
-    );
+    let mut rotation = basis * scale.recip();
+    if !(rotation.transpose() * rotation).abs_diff_eq(Mat3::IDENTITY, 0.001) {
+        if let Some(tilt) = short_quaternion(basis) {
+            return Ok((1., 0., Some(tilt)));
+        }
+        ensure!(
+            carried,
+            "the model basis is not a rotation with a uniform scale"
+        );
+        let forward = basis.z_axis.normalize();
+        let right = basis.y_axis.cross(forward).normalize();
+        rotation = Mat3::from_cols(right, forward.cross(right), forward);
+    }
     let yaw = rotation.z_axis.x.atan2(rotation.z_axis.z);
     let heading = Mat3::from_rotation_y(yaw);
     if rotation.abs_diff_eq(heading, 0.001) {
@@ -170,9 +182,36 @@ fn instance_pose(basis: Mat3) -> Result<(f32, f32, Option<Quat>)> {
     Ok((scale, yaw, Some(tilt)))
 }
 
+/// The quaternion of at most unit length whose rotation formula, which the
+/// vertex shader uses too, gives the basis. A scaled model has none.
+fn short_quaternion(basis: Mat3) -> Option<Quat> {
+    // With q = (v, w) the basis is 1 - 2|v|^2 + 2vv^T + 2w[v].
+    let square = (3. - (basis.x_axis.x + basis.y_axis.y + basis.z_axis.z)) / 4.;
+    let products = (basis + basis.transpose()) * 0.25;
+    let halves = Vec3::new(
+        basis.y_axis.z - basis.z_axis.y,
+        basis.z_axis.x - basis.x_axis.z,
+        basis.x_axis.y - basis.y_axis.x,
+    ) * 0.25;
+    let own = |axis: usize| products.col(axis)[axis] - 0.5 + square;
+    let axis = (0..3).max_by(|&a, &b| own(a).total_cmp(&own(b)))?;
+    let length = own(axis).max(0.).sqrt();
+    let mut vector = products.col(axis) / length;
+    vector[axis] = length;
+    let quaternion = Quat::from_vec4(vector.extend(halves[axis] / length));
+    let columns = Mat3::from_cols_array(&std::array::from_fn(|i| {
+        let point = Vec3::AXES[i / 3];
+        let twist = 2. * vector.cross(point);
+        (point + quaternion.w * twist + vector.cross(twist))[i % 3]
+    }));
+    // Not a number fails the comparison too.
+    (columns.abs_diff_eq(basis, 0.001) && quaternion.length_squared() < 1.001).then_some(quaternion)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_render::preview::Instance;
 
     #[test]
     fn meteor_curve_uses_the_set_clock_and_does_not_restart_on_pause() -> Result<()> {
@@ -253,6 +292,62 @@ mod tests {
         Ok(())
     }
 
+    /// The basis of a car that looks along `direction`, built like the
+    /// original does: its two cross products keep their lengths.
+    fn car_on_a_slope(direction: Vec3) -> (Mat3, Quat) {
+        let forward = direction.normalize();
+        let right = Vec3::new(forward.z, 0., -forward.x);
+        let up = forward.cross(right);
+        let root = (1. + right.x + up.y + forward.z).sqrt();
+        let [x, y, z] = [up.z - forward.y, forward.x - right.z, right.y - up.x];
+        let half = 0.5 / root;
+        let quaternion = Quat::from_xyzw(x * half, y * half, z * half, root * 0.5);
+        let axis = Vec3::new(quaternion.x, quaternion.y, quaternion.z);
+        let turn = |v: Vec3| {
+            let twist = 2. * axis.cross(v);
+            v + quaternion.w * twist + axis.cross(twist)
+        };
+        let basis = Mat3::from_cols(turn(Vec3::X), turn(Vec3::Y), turn(Vec3::Z));
+        (basis, quaternion)
+    }
+
+    #[test]
+    fn a_car_on_any_slope_is_drawn_by_the_basis_it_has() -> Result<()> {
+        for degrees in [5_f32, 19., 24., 35., 45., 60., 80.] {
+            for heading in [0.3_f32, 1.4, -0.9] {
+                let rise = degrees.to_radians();
+                let direction =
+                    Quat::from_rotation_y(heading) * Vec3::new(0., rise.sin(), rise.cos());
+                let (basis, _) = car_on_a_slope(direction);
+                let (scale, yaw, tilt) = instance_pose(basis, false)
+                    .with_context(|| format!("{degrees} degrees, heading {heading}"))?;
+                let instance = Instance::new([0.; 3], scale, yaw)
+                    .with_tilt(tilt.context("no tilt")?.to_array());
+                for point in [Vec3::X, Vec3::Y, Vec3::Z] {
+                    let drawn = Vec3::from_array(instance.transform_point(point.to_array()));
+                    assert!(
+                        drawn.abs_diff_eq(basis * point, 0.003),
+                        "{degrees} degrees, heading {heading}: {drawn} for {}",
+                        basis * point
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_car_on_a_slope_carries_is_drawn_and_a_sheared_model_alone_is_not() -> Result<()> {
+        let (car, _) = car_on_a_slope(Vec3::new(0.2, 0.7, 0.6));
+        let load = car * Mat3::from_rotation_x(0.8) * Mat3::from_rotation_z(0.5);
+        assert!(instance_pose(load, false).is_err());
+        let (scale, yaw, tilt) = instance_pose(load, true)?;
+        let turned = Quat::from_rotation_y(yaw) * tilt.context("no tilt")?;
+        assert!((turned * Vec3::Z).abs_diff_eq(load.z_axis.normalize(), 1e-4));
+        assert!((turned * Vec3::Y).dot(load.y_axis.normalize()) > 0.8 && scale > 0.);
+        Ok(())
+    }
+
     #[test]
     fn a_new_product_is_bound_to_its_wall_by_the_key_the_world_publishes() -> Result<()> {
         use crate::lot_data::objects::WallObjects;
@@ -298,17 +393,18 @@ mod tests {
     fn world_heading_is_removed_before_yaw_reaches_the_instance() -> Result<()> {
         let lot = Mat3::from_rotation_y(1.3);
         let world = lot * Mat3::from_rotation_y(-0.7);
-        let (scale, yaw, tilt) = instance_pose(lot.transpose() * world)?;
+        let (scale, yaw, tilt) = instance_pose(lot.transpose() * world, false)?;
         assert_eq!(scale, 1.);
         assert!((yaw + 0.7).abs() < 1.0e-6);
         assert_eq!(tilt, None);
         // A lying model keeps its heading and carries the rest as a tilt.
         let lying = Mat3::from_rotation_y(0.4) * Mat3::from_rotation_x(0.6);
-        let (_, yaw, tilt) = instance_pose(lying)?;
+        let (_, yaw, tilt) = instance_pose(lying, false)?;
         let tilt = tilt.context("a tilted model needs a tilt")?;
         assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt)).abs_diff_eq(lying, 1e-5));
         // Straight up or down along Z still decomposes.
-        let (_, yaw, tilt) = instance_pose(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2))?;
+        let (_, yaw, tilt) =
+            instance_pose(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2), false)?;
         let tilt = tilt.context("a vertical model needs a tilt")?;
         assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt))
             .abs_diff_eq(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2), 1e-5));
@@ -318,14 +414,22 @@ mod tests {
             Vec3::new(-0.17265874, 0.98114985, 0.084698334),
             Vec3::new(-0.8748842, -0.19231103, 0.4321419),
         );
-        let (scale, yaw, tilt) = instance_pose(slope)?;
+        let (scale, yaw, tilt) = instance_pose(slope, false)?;
         let tilt = tilt.context("a climbing car needs a tilt")?;
-        let drawn = Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt) * scale;
-        assert!(drawn.abs_diff_eq(slope, 0.01), "{drawn}");
+        assert_eq!((scale, yaw), (1., 0.));
+        let drawn = Instance::new([0.; 3], scale, yaw).with_tilt(tilt.to_array());
+        for (point, expected) in [
+            (Vec3::X, slope.x_axis),
+            (Vec3::Y, slope.y_axis),
+            (Vec3::Z, slope.z_axis),
+        ] {
+            let drawn = Vec3::from_array(drawn.transform_point(point.to_array()));
+            assert!(drawn.abs_diff_eq(expected, 1e-3), "{drawn} for {expected}");
+        }
         let stretched = Mat3::from_diagonal(Vec3::new(0.95, 1., 1. / 0.95));
-        assert!(instance_pose(stretched).is_err());
-        assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.))).is_err());
-        assert!(instance_pose(Mat3::ZERO).is_err());
+        assert!(instance_pose(stretched, false).is_err());
+        assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.)), true).is_err());
+        assert!(instance_pose(Mat3::ZERO, true).is_err());
         Ok(())
     }
 
