@@ -1,13 +1,20 @@
-//! Resolve published CAS icons first. On a miss, dress a detached installed
-//! outfit and send an owned SIMO to the portrait renderer. The sample never
-//! becomes a live actor, a script-visible outfit or a package resource.
-use std::collections::{BTreeMap, VecDeque};
+//! Resolve published CAS icons first. On a miss, the scripts dress a Sim of
+//! their own with the part, and its model goes to the portrait renderer. Only
+//! the design of a shared part is put on a detached installed outfit, which
+//! never becomes a live actor, a script-visible outfit or a package resource.
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Weak,
+};
 
 use super::{lock, thumbnails, Arc, ImageObject, Mutex, OnceLock, PoisonError, Tgi, WINDOWS};
 use crate::{
     resources, save_resource_scope as scope,
     thumbnail_frame::{blend_camera, cas_camera, PortraitV1},
-    thumbnail_manager::{portraits, preparation::Scene},
+    thumbnail_manager::{
+        portraits,
+        preparation::{self, Scene},
+    },
 };
 use oh_formats::{
     casp,
@@ -16,9 +23,6 @@ use oh_formats::{
 };
 
 mod tattoo;
-
-/// The category of the outfit of a Sim that wears nothing.
-const BARE_OUTFIT: u32 = 1;
 
 const EMPTY: Tgi = Tgi {
     type_id: 0,
@@ -57,7 +61,7 @@ fn category(key: Tgi) -> Option<u32> {
         .then(|| u32::from_le_bytes(record[20..24].try_into().expect("body type")))
 }
 
-fn sample_key(wanted: u32, category_wanted: u32) -> Option<Tgi> {
+fn sample_key(wanted: u32) -> Option<Tgi> {
     let vfs = resources::player_vfs().ok()?;
     let load = |key: Tgi| {
         let row = vfs.get(&key)?;
@@ -89,7 +93,7 @@ fn sample_key(wanted: u32, category_wanted: u32) -> Option<Tgi> {
         };
         for key in categories
             .iter()
-            .filter(|set| set.category == category_wanted)
+            .filter(|set| set.category == sim_presets::EVERYDAY_OUTFIT)
             .flat_map(|set| set.outfits.iter().copied())
         {
             match load(key) {
@@ -100,10 +104,6 @@ fn sample_key(wanted: u32, category_wanted: u32) -> Option<Tgi> {
                 None => {}
             }
         }
-    }
-    // A loose outfit does not say what it is for.
-    if category_wanted != sim_presets::EVERYDAY_OUTFIT {
-        return fallback;
     }
     for row in vfs.iter_type(types::SIMO) {
         let key = row.tgi();
@@ -119,13 +119,8 @@ fn sample_key(wanted: u32, category_wanted: u32) -> Option<Tgi> {
 }
 
 pub(crate) fn build_cas_sample(age_gender: u32) -> Option<Outfit> {
-    sample_outfit(age_gender, sim_presets::EVERYDAY_OUTFIT)
-}
-
-fn sample_outfit(age_gender: u32, category: u32) -> Option<Outfit> {
-    type Found = BTreeMap<(u32, u32), Option<Tgi>>;
-    static SAMPLES: OnceLock<Mutex<Found>> = OnceLock::new();
-    let flags = (age_gender & 0xff7f, category);
+    static SAMPLES: OnceLock<Mutex<BTreeMap<u32, Option<Tgi>>>> = OnceLock::new();
+    let flags = age_gender & 0xff7f;
     let samples = SAMPLES.get_or_init(Default::default);
     let previous = samples
         .lock()
@@ -133,7 +128,7 @@ fn sample_outfit(age_gender: u32, category: u32) -> Option<Outfit> {
         .get(&flags)
         .copied();
     let key = previous.unwrap_or_else(|| {
-        let selected = sample_key(flags.0, category);
+        let selected = sample_key(flags);
         samples
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -146,45 +141,6 @@ fn sample_outfit(age_gender: u32, category: u32) -> Option<Outfit> {
 
 fn conflicts(slot: u32, replace: u32) -> bool {
     slot == replace || matches!((slot, replace), (4, 5 | 6) | (5 | 6, 4))
-}
-
-/// The slots of the clothes that lie over the hair of the body.
-fn over_hair(body: u32) -> &'static [u32] {
-    match body {
-        39..=44 => &[4, 5],
-        45 | 46 => &[4, 6, 7],
-        _ => &[],
-    }
-}
-
-/// Takes off the clothes in `slots` and puts the bare parts of the body in
-/// every slot that is left empty.
-fn undress(sample: &mut Outfit, slots: &[u32], bare: Outfit) {
-    let slot_of = |part: &OutfitPart| part.category.or_else(|| part.key.and_then(category));
-    for part in &mut sample.parts {
-        if slot_of(part).is_some_and(|slot| slots.contains(&slot)) {
-            part.key = None;
-        }
-    }
-    let worn = |slot| {
-        let mut parts = sample.parts.iter().filter(|part| part.key.is_some());
-        parts.any(|part| slot_of(part) == Some(slot))
-    };
-    let whole = worn(4);
-    let added = bare.parts.into_iter().filter(|part| {
-        slot_of(part).is_some_and(|slot| match slot {
-            5 | 6 => !whole && !worn(slot),
-            7 => !worn(slot),
-            _ => false,
-        })
-    });
-    let added = added.map(|part| OutfitPart {
-        category: slot_of(&part),
-        material_pairs: Vec::new(),
-        ..part
-    });
-    let added = added.collect::<Vec<_>>();
-    sample.parts.extend(added);
 }
 
 /// Body types of a part whose picture shows no body.
@@ -206,40 +162,108 @@ fn preset_xml<'a>(presets: &[casp::Preset<'a>], number: i32) -> Option<&'a [u8]>
     found.map(|preset| preset.xml_utf16le)
 }
 
-/// The picture of a part, in the colors of `design` or else of its preset.
-fn draw_part(
-    source: Tgi,
-    preset: i32,
-    [age_gender, body_type]: [u32; 2],
-    design: Option<Vec<u8>>,
-    extent: [u32; 2],
-) -> Option<Vec<u8>> {
+/// A part of the installation, without the preset in the group of its request.
+fn installed(source: Tgi) -> Option<(Tgi, std::borrow::Cow<'static, [u8]>)> {
     let key = Tgi {
         group: source.group & 0xff00_0000,
         ..source
     };
-    let bytes = resources::read_installed_resource(key).ok()?;
+    Some((key, resources::read_installed_resource(key).ok()?))
+}
+
+/// What the picture of a part shows. The flags of the request name the camera,
+/// not those of the Sim that wears the part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct View {
+    body: u32,
+    age_gender: u32,
+    camera: i32,
+}
+
+impl View {
+    fn new(
+        key: Tgi,
+        [category, applicability, clothing]: [u32; 3],
+        [age_gender, body_type]: [u32; 2],
+    ) -> Option<Self> {
+        let body = if matches!(body_type, 0 | u32::MAX) {
+            category
+        } else {
+            body_type
+        };
+        Some(Self {
+            body,
+            age_gender: if age_gender & 0xff7f != 0 {
+                age_gender
+            } else {
+                applicability
+            },
+            camera: cas_camera(body, clothing, (key.group >> 27) + 1)?,
+        })
+    }
+
+    fn of(key: Tgi, part: &casp::CasPart, wanted: [u32; 2]) -> Option<Self> {
+        let flags = [part.category.0, part.applicability, part.clothing_flags];
+        Self::new(key, flags, wanted)
+    }
+}
+
+/// The flat picture of a tattoo, or else how its part is to be shown on a body.
+enum Picture {
+    Flat(Vec<u8>),
+    Worn(View),
+}
+
+fn picture(
+    source: Tgi,
+    preset: i32,
+    wanted: [u32; 2],
+    design: Option<&[u8]>,
+    extent: [u32; 2],
+) -> Option<Picture> {
+    let (key, bytes) = installed(source)?;
     let part = casp::parse(&bytes).ok()?;
-    let body = if matches!(body_type, 0 | u32::MAX) {
-        part.category.0
-    } else {
-        body_type
-    };
-    let xml = match design {
-        Some(xml) => xml,
-        None => preset_xml(&part.presets, preset)?.to_vec(),
-    };
-    if TATTOOS.contains(&body) {
-        if let Some(png) = tattoo::picture(&xml, extent) {
-            return Some(png);
+    let view = View::of(key, &part, wanted)?;
+    if TATTOOS.contains(&view.body) {
+        let xml = match design {
+            Some(xml) => xml,
+            None => preset_xml(&part.presets, preset)?,
+        };
+        if let Some(png) = tattoo::picture(xml, extent) {
+            return Some(Picture::Flat(png));
         }
     }
-    let flags = if age_gender & 0xff7f != 0 {
-        age_gender
-    } else {
-        part.applicability
+    Some(Picture::Worn(view))
+}
+
+/// Takes the picture of a part on the Sim that the scripts have dressed.
+fn draw_scene(view: View, extent: [u32; 2], scene: &Scene) -> Option<Vec<u8>> {
+    let model = scene.models.first()?;
+    let request = PortraitV1 {
+        outfit: model.character.outfit_key.into(),
+        age_gender: view.age_gender,
+        camera: view.camera,
+        extent,
+        ..Default::default()
     };
-    let mut sample = build_cas_sample(flags)?;
+    portraits::render(request, &model.outfit_bytes, scene)
+}
+
+/// Whom the scripts dress for a part that several may wear: a man and an adult.
+fn wearer(flags: u32) -> u32 {
+    let one = |mask: u32, first: u32| match flags & first {
+        0 => flags & mask,
+        first => first,
+    };
+    flags & 0xcf00 | one(0x7f, 0x20) | one(0x3000, 0x1000)
+}
+
+/// The picture of a design that no preset holds yet, so that the scripts cannot
+/// put it on. An installed everyday outfit wears it.
+fn draw_design(source: Tgi, view: View, xml: Vec<u8>, extent: [u32; 2]) -> Option<Vec<u8>> {
+    let (key, body) = (installed(source)?.0, view.body);
+    let mut sample =
+        build_cas_sample(wearer(view.age_gender)).or_else(|| build_cas_sample(view.age_gender))?;
     for existing in &mut sample.parts {
         if existing
             .category
@@ -247,12 +271,6 @@ fn draw_part(
             .is_some_and(|slot| conflicts(slot, body))
         {
             existing.key = None;
-        }
-    }
-    let covering = over_hair(body);
-    if !covering.is_empty() {
-        if let Some(bare) = sample_outfit(flags, BARE_OUTFIT) {
-            undress(&mut sample, covering, bare);
         }
     }
     let index = sample.parts.len();
@@ -266,9 +284,7 @@ fn draw_part(
         marker: 0,
         xml_utf16le: xml,
     });
-    let product = (key.group >> 27) + 1;
-    let camera = cas_camera(body, part.clothing_flags, product)?;
-    draw(source, &sample, camera, extent)
+    draw(source, &sample, view.age_gender, view.camera, extent)
 }
 
 fn encode(sample: &Outfit) -> Option<Vec<u8>> {
@@ -324,14 +340,20 @@ fn encode(sample: &Outfit) -> Option<Vec<u8>> {
     .ok()
 }
 
-fn draw(source: Tgi, sample: &Outfit, camera: i32, extent: [u32; 2]) -> Option<Vec<u8>> {
+fn draw(
+    source: Tgi,
+    sample: &Outfit,
+    age_gender: u32,
+    camera: i32,
+    extent: [u32; 2],
+) -> Option<Vec<u8>> {
     let key = Tgi {
         type_id: types::SIMO,
         ..source
     };
     let request = PortraitV1 {
         outfit: key.into(),
-        age_gender: sample.appearance.age_gender_species(),
+        age_gender,
         camera,
         extent,
         ..Default::default()
@@ -347,16 +369,22 @@ pub(crate) fn render_sample(
     extent: [u32; 2],
 ) -> Option<Vec<u8>> {
     let camera = region.map_or_else(|| cas_camera(0, 0, 0), |region| Some(blend_camera(region)))?;
-    draw(source, sample, camera, extent)
+    let age_gender = sample.appearance.age_gender_species();
+    draw(source, sample, age_gender, camera, extent)
 }
 
+/// The picture of a part for the startup pass, on the prepared Sim.
 pub(crate) fn render_cas(
     source: Tgi,
     preset: i32,
     extent: [u32; 2],
     age_gender: u32,
+    scene: &Scene,
 ) -> Option<Vec<u8>> {
-    draw_part(source, preset, [age_gender, 0], None, extent)
+    match picture(source, preset, [age_gender, 0], None, extent)? {
+        Picture::Flat(png) => Some(png),
+        Picture::Worn(view) => draw_scene(view, extent, scene),
+    }
 }
 
 /// Render an exported material on the selected CAS part without modifying
@@ -365,14 +393,20 @@ pub(crate) fn render_cas_design(source: Tgi, xml: &[u16], extent: [u32; 2]) -> O
     if source.type_id != types::CASP || xml.is_empty() || extent.contains(&0) {
         return None;
     }
-    let xml = xml.iter().copied().flat_map(u16::to_le_bytes).collect();
-    draw_part(source, 0, [0, 0], Some(xml), extent)
+    let xml: Vec<u8> = xml.iter().copied().flat_map(u16::to_le_bytes).collect();
+    match picture(source, 0, [0, 0], Some(&xml), extent)? {
+        Picture::Flat(png) => Some(png),
+        Picture::Worn(view) => draw_design(source, view, xml, extent),
+    }
 }
 
 type Targets = Vec<(u32, usize)>;
 
 /// Pictures of parts that no package holds.
 static WAITING: Mutex<VecDeque<Targets>> = Mutex::new(VecDeque::new());
+
+/// Alive as long as the scripts prepare a part. A cancelled request drops it.
+static PREPARING: Mutex<Weak<()>> = Mutex::new(Weak::new());
 
 /// Takes a picture of a part for `draw_cas`, or refuses one of anything else.
 pub(in crate::windows) fn request_cas(targets: &[(u32, usize)]) -> bool {
@@ -394,12 +428,32 @@ pub(in crate::windows) fn request_cas(targets: &[(u32, usize)]) -> bool {
     part
 }
 
-/// Draws one waiting picture. A drawn part can take most of a second, and the
-/// input of the player waits for the end of the pass.
+/// Starts one waiting picture. A drawn part holds up the pass and with it the
+/// input of the player, so the next one waits for the end of the last. What is
+/// released in the meantime is then never prepared.
 pub(in crate::windows) fn draw_cas() {
-    if let Some((targets, state)) = draw_next(&WAITING, |targets| complete_cas(targets)) {
-        thumbnails::finish(targets, state);
+    let mut preparing = PREPARING.lock().unwrap_or_else(PoisonError::into_inner);
+    if preparing.strong_count() != 0 {
+        return;
     }
+    let Some((targets, step)) = draw_next(&WAITING, |targets| start(targets)) else {
+        return;
+    };
+    let (job, view) = match step {
+        Step::Done(state) => return thumbnails::finish(targets, state),
+        Step::Prepare(job, view) => (job, view),
+    };
+    let ticket = Arc::new(());
+    *preparing = Arc::downgrade(&ticket);
+    drop(preparing);
+    preparation::enqueue(vec![job.scene()], false, move |scenes| {
+        let _ticket = ticket;
+        let png = scenes
+            .first()
+            .and_then(|scene| draw_scene(view, job.extent, scene));
+        let state = publish(job.owner, job.key, job.destination, png);
+        thumbnails::finish(targets, state);
+    });
 }
 
 /// Goes past the pictures that `draw` declines, their images are released.
@@ -418,10 +472,33 @@ fn draw_next<T, R>(
     }
 }
 
+enum Step {
+    Done(thumbnails::State),
+    Prepare(Job, View),
+}
+
+/// One picture of a part that the editor waits for.
+struct Job {
+    source: Tgi,
+    preset: i32,
+    wanted: [u32; 2],
+    size: u32,
+    extent: [u32; 2],
+    key: Tgi,
+    owner: u32,
+    destination: Option<Destination>,
+}
+
+impl Job {
+    fn scene(&self) -> preparation::Request {
+        preparation::Request::part(self.source, self.preset, self.wanted[0], self.size)
+    }
+}
+
 /// A shared ticket may have multiple surviving consumers. Rendering and
 /// package publication must occur outside both the queue and registry locks.
-fn complete_cas(targets: &[(u32, usize)]) -> Option<thumbnails::State> {
-    let (source, preset, age, body, extent, key, cache, owner) = {
+fn start(targets: &[(u32, usize)]) -> Option<Step> {
+    let (mut job, cache) = {
         let registry = lock(&WINDOWS);
         targets.iter().find_map(|(handle, i)| {
             let ImageObject::Thumbnail(image) = &registry.images.get(handle)?.source else {
@@ -429,21 +506,31 @@ fn complete_cas(targets: &[(u32, usize)]) -> Option<thumbnails::State> {
             };
             let item = image.variants.get(*i)?;
             let r = &image.request;
-            (r.source.type_id == types::CASP).then_some((
-                r.source,
-                r.index,
-                r.age_gender,
-                r.geometry,
-                item.extent,
-                item.key,
-                item.cache,
-                image.owner,
-            ))
+            let job = Job {
+                source: r.source,
+                preset: r.index,
+                wanted: [r.age_gender, r.geometry],
+                size: r.size,
+                extent: item.extent,
+                key: item.key,
+                owner: image.owner,
+                destination: None,
+            };
+            (r.source.type_id == types::CASP).then_some((job, item.cache))
         })?
     };
-    let destination = cache.then(|| destination(key)).flatten();
-    let png = draw_part(source, preset, [age, body], None, extent);
-    Some(publish(owner, key, destination, png))
+    job.destination = cache.then(|| destination(job.key)).flatten();
+    let png = match picture(job.source, job.preset, job.wanted, None, job.extent) {
+        Some(Picture::Worn(view)) => {
+            // The scripts choose the wearer by the flags of the request.
+            job.wanted[0] = view.age_gender;
+            return Some(Step::Prepare(job, view));
+        }
+        Some(Picture::Flat(png)) => Some(png),
+        None => None,
+    };
+    let state = publish(job.owner, job.key, job.destination, png);
+    Some(Step::Done(state))
 }
 
 pub(super) type Destination = (Arc<oh_dbpf::Package>, u64);
@@ -482,30 +569,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clothes_over_the_hair_of_the_body_give_way_to_bare_parts() {
-        let outfit = |parts: &[(u32, u64)]| {
-            let part = |&(slot, instance)| OutfitPart {
-                key: Some(Tgi { instance, ..EMPTY }),
-                category: Some(slot),
-                material_pairs: Vec::new(),
-            };
-            Outfit {
-                parts: parts.iter().map(part).collect(),
-                ..crate::outfit_cache::tests::parsed(0x2010, &[])
-            }
+    fn the_scripts_dress_the_sim_of_a_part_by_the_flags_of_its_request() {
+        // The hair of the chest, preset 3, for men of three ages.
+        let job = Job {
+            source: Tgi {
+                type_id: types::CASP,
+                group: 0x4800_0000,
+                instance: 0xCA5,
+            },
+            preset: 3,
+            wanted: [0x1170, 39],
+            size: 1,
+            extent: [64; 2],
+            key: EMPTY,
+            owner: 0,
+            destination: None,
         };
-        let worn = |clothes: &[(u32, u64)], hair| {
-            let mut sample = outfit(clothes);
-            let bare = outfit(&[(1, 90), (5, 95), (6, 96), (7, 97)]);
-            undress(&mut sample, over_hair(hair), bare);
-            let keys = sample.parts.iter().filter_map(|part| part.key);
-            keys.map(|key| key.instance).collect::<Vec<_>>()
-        };
-        let pair = [(1, 10), (5, 15), (6, 16), (7, 17)];
-        assert_eq!(worn(&pair, 39), [10, 16, 17, 95]);
-        assert_eq!(worn(&pair, 46), [10, 15, 96, 97]);
-        assert_eq!(worn(&[(1, 10), (4, 14)], 43), [10, 95, 96, 97]);
-        assert!(over_hair(34).is_empty() && over_hair(5).is_empty());
+        let scene = job.scene();
+        assert_eq!((scene.template, scene.target), (types::CASP.into(), 0xCA5));
+        assert_eq!((scene.index, scene.size, scene.kind), (3, 1, 1));
+        // The second value would show the Sim of the editor instead.
+        assert_eq!(scene.values, [0x1170, 0, 0x4800_0000]);
+    }
+
+    #[test]
+    fn a_part_is_seen_with_the_flags_of_its_request() {
+        let view = |wanted| View::new(EMPTY, [5, 0x3070, 0], wanted).expect("a camera");
+        let top = cas_camera(5, 0, 1).expect("a camera");
+        let shown = |view: View| (view.body, view.age_gender, view.camera);
+        assert_eq!(shown(view([0x2110, 5])), (5, 0x2110, top));
+        assert_eq!(shown(view([0, 0])), (5, 0x3070, top));
+        assert_eq!(view([0, 39]).body, 39);
+    }
+
+    #[test]
+    fn a_design_for_everybody_is_worn_by_a_grown_man() {
+        assert_eq!(wearer(0x317c), 0x1120);
+        assert_eq!(wearer(0x2110), 0x2110);
+        assert_eq!(wearer(0x3104), 0x1104);
     }
 
     #[test]

@@ -49,6 +49,19 @@ impl Request {
             kind: 3,
         }
     }
+
+    /// A part or a preset of the character editor. The scripts put it on a Sim
+    /// that suits `age_gender`.
+    pub(crate) fn part(key: Tgi, preset: i32, age_gender: u32, size: u32) -> Self {
+        Self {
+            template: key.type_id.into(),
+            target: key.instance,
+            index: preset,
+            values: [age_gender, 0, key.group],
+            size: size as i32,
+            kind: 1,
+        }
+    }
 }
 
 type Completion = Box<dyn FnOnce(Vec<Scene>) + Send>;
