@@ -4,6 +4,7 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
 
 /// Six world-space clipping planes for a WGPU view-projection matrix.
+#[derive(Clone)]
 pub struct ViewFrustum {
     planes: [Vec4; 6],
 }
@@ -279,6 +280,7 @@ impl GammaCurve {
 }
 
 /// World-space camera and its clip planes in wgpu's zero-to-one depth range.
+#[derive(Clone)]
 pub struct CameraView {
     eye: [f32; 3],
     target: [f32; 3],
@@ -301,6 +303,8 @@ pub struct CameraView {
     pub(super) black_light: [[f32; 4]; 2],
     pub(super) bloom_ramp: [f32; 2],
     pub(super) area_fog: bool,
+    /// The picture feeds another view, which applies the curve and the bloom.
+    pub(super) for_mirror: bool,
     pub(super) night_glow: f32,
 }
 
@@ -435,8 +439,54 @@ impl CameraView {
             black_light: [[0.; 4]; 2],
             bloom_ramp: [-1.; 2],
             area_fog: false,
+            for_mirror: false,
             night_glow: 0.,
         }
+    }
+
+    /// What the reflecting side of a flat mirror shows this camera. The plane
+    /// is an inward one, so the camera has to lie on its positive side. The
+    /// picture has its sides swapped, which keeps the winding of triangles, and
+    /// starts at the mirror: nothing from behind it gets in.
+    pub(super) fn mirrored(&self, plane: [f32; 4]) -> Option<Self> {
+        let plane = Vec4::from_array(plane);
+        let normal = plane.truncate();
+        let reflect = |v: Vec3, w: f32| v - 2. * (normal.dot(v) + plane.w * w) * normal;
+        let flip = Mat4::from_cols(
+            reflect(Vec3::X, 0.).extend(0.),
+            reflect(Vec3::Y, 0.).extend(0.),
+            reflect(Vec3::Z, 0.).extend(0.),
+            reflect(Vec3::ZERO, 1.).extend(1.),
+        );
+        let matrix = Mat4::from_scale(Vec3::new(-1., 1., 1.))
+            * Mat4::from_cols_array_2d(&self.matrix)
+            * flip;
+        // The glass itself and its frame lie in the plane, so start past them.
+        let start = plane - Vec4::W * 0.002;
+        // Depth grows from the mirror and stays within the old far corners.
+        let back = matrix.inverse();
+        let steepest = [[-1., -1.], [1., -1.], [-1., 1.], [1., 1.]]
+            .into_iter()
+            .filter_map(|[x, y]| {
+                let corner = back * Vec4::new(x, y, 1., 1.);
+                let height = start.dot(corner);
+                (height > 0.).then_some(1. / height)
+            })
+            .reduce(f32::min)?;
+        let mut rows = matrix.transpose();
+        rows.z_axis = start * steepest;
+        let matrix = rows.transpose().to_cols_array_2d();
+        let direction = reflect(self.direction, 0.);
+        Some(Self {
+            eye: reflect(self.eye.into(), 1.).to_array(),
+            target: reflect(self.target.into(), 1.).to_array(),
+            matrix,
+            view_axes: [rows.x_axis.truncate(), rows.y_axis.truncate()],
+            direction,
+            frustum: Some(ViewFrustum::from_projection(matrix)?),
+            for_mirror: true,
+            ..self.clone()
+        })
     }
 
     /// Supply an explicit camera up axis, including roll at the poles.
@@ -961,6 +1011,30 @@ mod tests {
             assert!((after.y / after.w - 0.25).abs() < 1e-6);
         }
         assert!(camera.with_projection_offset([f32::NAN, 0.]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_mirrored_view_swaps_the_sides_and_starts_at_the_glass() -> Result<()> {
+        let camera = CameraView::look_at([1., 2., 4.], [0.5, 1., 0.], 1.5, [0.1, 50.])?;
+        let view = camera.mirrored([0., 0., 1., 0.]).context("no view")?;
+        assert_eq!(view.eye(), [1., 2., -4.]);
+        let clip = |view: &CameraView, point: Vec3| {
+            Mat4::from_cols_array_2d(&view.matrix) * point.extend(1.)
+        };
+        // A point of the glass is seen in the same place, with the sides swapped.
+        let glass = Vec3::new(-0.4, 1.2, 0.);
+        let [before, after] = [&camera, &view].map(|view| {
+            let point = clip(view, glass);
+            point / point.w
+        });
+        assert!((before.x + after.x).abs() < 1e-5 && (before.y - after.y).abs() < 1e-5);
+        for (depth, inside) in [(-1., false), (0., false), (0.01, true), (40., true)] {
+            let point = clip(&view, Vec3::new(1., 2., depth));
+            assert_eq!(point.z >= 0. && point.z <= point.w, inside, "{depth}");
+        }
+        assert!(view.sphere_visible([1., 2., 9.], 0.));
+        assert!(!view.sphere_visible([1., 2., -1.], 0.5));
         Ok(())
     }
 

@@ -37,6 +37,7 @@ use plants::{PlantInstance, PlantState};
 mod gpu;
 mod materials;
 mod media;
+mod mirrors;
 mod plants;
 mod tree_fade;
 mod wall_objects;

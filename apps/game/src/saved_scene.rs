@@ -135,6 +135,7 @@ struct LiveSceneSources {
     debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
     present_recording: oh_scriptcore::recording_frame::PresentSceneV1,
     scene_settings: oh_scriptcore::ui_frame::GetSceneSettingsV1,
+    mirror_reflections: oh_scriptcore::ui_frame::MirrorReflectionsV1,
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
@@ -291,6 +292,13 @@ impl LiveSceneSources {
                 library.get::<oh_scriptcore::ui_frame::GetSceneSettingsV1>(b"oh_scene_settings_v1")
             }
             .context("find the live scene settings")?,
+            // SAFETY: this versioned export takes nothing and returns a flag.
+            mirror_reflections: *unsafe {
+                library.get::<oh_scriptcore::ui_frame::MirrorReflectionsV1>(
+                    oh_scriptcore::ui_frame::MIRROR_REFLECTIONS_SYMBOL_V1,
+                )
+            }
+            .context("find the reflections option")?,
             sims: sims::load(library)?,
             // SAFETY: the versioned symbol takes the node GUID and returns one float.
             pool_surface: *unsafe {
@@ -2051,6 +2059,10 @@ impl SavedSceneRenderer {
         let cas = frame.is_some_and(|frame| frame.cas != 0);
         if cas {
             lot.set_focus_visibility(true);
+            // The player can change the option while the room is shown.
+            lot.set_reflections(
+                live.is_some_and(|(sources, _)| (sources.mirror_reflections)() != 0),
+            );
         }
         let mut viewport = self
             .window

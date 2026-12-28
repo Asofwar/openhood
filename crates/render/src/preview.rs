@@ -8,18 +8,19 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    BakedLightPart, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, FullBrightPart,
-    GhostFrame, GhostMaterial, GhostSurface, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials,
-    GpuMesh, HeadDraw, HeadLights, HeadPipeline, IndicatorDraw, Influence, InstanceBatch,
-    InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting, ParticleModel,
-    ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming,
-    PickSample, PickedGeometry, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex,
-    PoolMaterial, PoolMaterialSource, PortraitProgram, PortraitSurface, PrecipitationDraw,
-    PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects,
-    SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneSurface, SceneTimes,
-    SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintGpu,
-    TerrainPaintLayer, TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk,
-    WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint, SHADOWLESS, SOLID,
+    mirror_view, BakedLightPart, BurntFloor, BurntMaterial, BurntVertex, CaptureLight,
+    FullBrightPart, GhostFrame, GhostMaterial, GhostSurface, GpuCube, GpuFarTerrainAtlas, GpuImage,
+    GpuMaterials, GpuMesh, HeadDraw, HeadLights, HeadPipeline, IndicatorDraw, Influence,
+    InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorGlass, MirrorMode, OrbitCamera,
+    PartLighting, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    ParticleVelocityBasis, PendingSceneTiming, PickSample, PickedGeometry, PlantDraw,
+    PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
+    PortraitProgram, PortraitSurface, PrecipitationDraw, PreparedTerrainShadow, PreviewRenderer,
+    RenderTarget, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror, ScenePicker,
+    SceneProbe, SceneRenderer, SceneSurface, SceneTimes, SeaMaterialSource, SeaProfile, Skinning,
+    SkinningPipeline, StaticBatch, TerrainPaintGpu, TerrainPaintLayer, TerrainShadowFrame,
+    WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+    WorldTerrainPaint, SHADOWLESS, SOLID,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{

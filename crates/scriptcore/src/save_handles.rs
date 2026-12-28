@@ -3537,6 +3537,26 @@ mod tests {
     mod post_load;
     mod weather_cover;
 
+    #[test]
+    fn a_saved_lamp_keeps_the_colour_of_its_placement() -> Result<()> {
+        let mut light = vec![2, 0];
+        light.extend(
+            [0.5_f32, 1., 0.25, 0.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+        let light = (0xda6c_50fd, 2, &light[..]);
+        let saved = [saved_world_objects::tests::recorded(&[light])?];
+        let (guid, group) = (saved[0].guid, saved[0].group_id);
+        let groups = [(group, ([0.; 3], 0.))].into();
+        let states = native_states(&saved, &groups, &HashMap::new())?;
+        let mut world = NativeObjects::from_saved(states)?;
+        restore_components(&mut world, &saved);
+        assert_eq!(world.light_dimmer(guid), 0.5);
+        assert_eq!(world.light_color(guid), Some([1., 0.25, 0.]));
+        Ok(())
+    }
+
     fn puddle_lot_fixture(
         package: oh_dbpf::Package,
         lot_id: u64,

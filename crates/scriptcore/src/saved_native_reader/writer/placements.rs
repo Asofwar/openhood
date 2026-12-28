@@ -338,6 +338,9 @@ impl Group {
         if objects.iter().any(|o| o.spatial.footprint) {
             self.activate_component(components::FOOTPRINT, 3)?;
         }
+        if objects.iter().any(|o| o.lighting_dimmer.is_some()) {
+            self.activate_component(components::LIGHT, 2)?;
+        }
         for object in objects {
             self.append(reader, writer, object, source.remove(&object.guid), links)?;
         }
@@ -574,6 +577,184 @@ mod tests {
         let refusal = check_graph(WRITTEN_WITHOUT_HOUSEHOLD, true).unwrap_err();
         assert!(refusal.to_string().contains("no household"));
         assert!(check_graph(0, false).is_err());
+    }
+
+    /// A lot without a lamp lists Lighting in version zero, and a record in
+    /// that version could not be read back.
+    #[test]
+    fn the_first_lamp_of_a_lot_sets_the_version_of_its_component() -> Result<()> {
+        let table = lot::KeyTable {
+            keys: Default::default(),
+            tail: &[],
+        };
+        let mut tail = vec![0; 4];
+        for word in [components::LIGHT, 4, 0] {
+            tail.extend(word.to_le_bytes());
+        }
+        let mut group = Group {
+            id: 7,
+            keys: Keys::new(&[], table),
+            versions: [(components::LIGHT, 0)].into(),
+            head: vec![0; 28],
+            tail,
+            start: 28,
+            count: 0,
+            script_offsets: Vec::new(),
+            group_index: 0,
+        };
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lamp = NativeObjectState {
+            guid: 1,
+            group: 7,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: Some(1.),
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        let _mounted = crate::saved_native_reader::SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([lamp])?,
+            [],
+            vec![],
+            7,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let lamps = reader.world.iter().collect();
+        let writer = &mut Writer::default();
+        group.populate(reader, writer, lamps, &mut HashMap::new(), &mut Vec::new())?;
+        assert_eq!(group.versions[&components::LIGHT], 2);
+        assert!(group.head.ends_with(&[4, 0, 0, 0, 0, 0, 2, 0]));
+        Ok(())
+    }
+
+    /// Every lamp the original saved comes back out byte for byte. It holds
+    /// the light resource its model names, unless a script replaced the model.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn the_lamps_of_the_original_save_are_written_as_they_were() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let graph = slot.active_world_objects()?;
+        let graph = oh_formats::save_objects::parse(&graph)?;
+        let world = slot.active_world();
+        let saved = saved_world_objects::parse(world, &graph)?.objects;
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = |o: &saved_world_objects::SavedWorldObject| NativeObjectState {
+            guid: o.guid,
+            group: o.group_id,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: o.lighting_dimmer,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        let lamps: HashMap<_, _> = (saved.iter())
+            .filter(|o| o.lighting_dimmer.is_some())
+            .map(|o| (o.guid, o))
+            .collect();
+        let states = lamps.values().map(|o| state(o));
+        let mut objects = oh_world::native_objects::NativeObjects::from_saved(states)?;
+        for lamp in lamps.values() {
+            objects.set_light_color(lamp.guid, lamp.lighting_color.context("no colour")?);
+        }
+        let _mounted = crate::saved_native_reader::SavedNativeReader::mount(
+            objects,
+            [],
+            vec![],
+            7,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let _resources =
+            crate::save_resource_scope::mount_saved_world(slot.active_world_package(), None, None)?;
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let installed = InstalledSignatures::default();
+        let mut versions = BTreeMap::<u16, usize>::new();
+        let mut seen = BTreeMap::<&str, usize>::new();
+        let groups: std::collections::BTreeSet<_> = saved.iter().map(|o| o.group_id).collect();
+        for id in groups {
+            let mut rows = HashMap::new();
+            let mut group = Group::read(world, &installed, id, &mut rows)?;
+            let version = group.versions.get(&components::LIGHT);
+            *versions
+                .entry(version.copied().unwrap_or(u16::MAX))
+                .or_default() += 1;
+            for (guid, mut row) in rows {
+                row.parts.retain(|(kind, _)| *kind == components::LIGHT);
+                let Some((_, stored)) = row.parts.first().cloned() else {
+                    continue;
+                };
+                let lamp = lamps[&guid];
+                let object = reader.world.handle_for_guid(guid);
+                let object = object.and_then(|h| reader.world.get(h)).context("lamp")?;
+                let writer = &mut Writer::default();
+                let (keys, versions) = (&mut group.keys, &group.versions);
+                let parts = components::encode(reader, writer, object, Some(row), keys, versions)?;
+                ensure!(parts == [(components::LIGHT, stored)], "lamp {guid:016X}");
+                let colored = lamp.lighting_color.is_some_and(|c| c != [-1.; 3]);
+                let dimmed = lamp.lighting_dimmer != Some(1.);
+                let proxy = lamp.model_source.map(|key| Tgi {
+                    type_id: types::VPXY,
+                    ..key
+                });
+                let named = match proxy {
+                    Some(key) => crate::object_factory::find_saved_or_catalog(key)?,
+                    None => None,
+                };
+                let references =
+                    named.map(|(_, vpxy)| oh_formats::objd::parse_vpxy_references(&vpxy));
+                let references = references.transpose()?;
+                let named = references.map(|all| {
+                    let mut keys = all.into_iter().map(|reference| reference.key);
+                    keys.find(|key| key.type_id == 0x03b4_c61d)
+                });
+                let resource = match named {
+                    None => "model not installed",
+                    Some(key) if key == lamp.lite => "resource of the model",
+                    Some(_) => "another resource",
+                };
+                for (name, count) in [
+                    ("lamps", true),
+                    ("coloured", colored),
+                    ("dimmed", dimmed),
+                    ("without a resource", lamp.lite.is_none()),
+                    (resource, true),
+                ] {
+                    *seen.entry(name).or_default() += usize::from(count);
+                }
+            }
+        }
+        println!("lots by version of Lighting: {versions:?}, {seen:?}");
+        assert!(seen["resource of the model"] > 13_000 && seen["another resource"] < 300);
+        Ok(())
     }
 
     #[test]

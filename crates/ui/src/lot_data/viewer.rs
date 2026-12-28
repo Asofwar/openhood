@@ -18,12 +18,12 @@ use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode,
+        mirror_view, wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode,
         PendingSceneTiming, PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer,
-        RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer, SeaMaterialSource,
-        SeaProfile, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera,
-        TerrainShadowFrame, ViewFrustum, WorldFarTerrainSource, WorldTerrainChunk,
-        WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+        RenderTarget, SceneBatches, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
+        SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
+        TerrainShadowCamera, TerrainShadowFrame, ViewFrustum, WorldFarTerrainSource,
+        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -522,6 +522,9 @@ pub struct OpenLot {
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
+    /// Whether the mirror of the CAS room shows the room, and its picture.
+    reflections: bool,
+    mirror_picture: Option<RenderTarget>,
     /// Created models already reported as impossible to place.
     unplaced_models: BTreeSet<u64>,
     structure_issues: Vec<String>,
@@ -1526,6 +1529,8 @@ fn prepare_open_lot(
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
         exterior_probe,
+        reflections: true,
+        mirror_picture: None,
         unplaced_models: BTreeSet::new(),
         structure_issues,
         expected_missing,
@@ -2900,6 +2905,11 @@ impl OpenLot {
         )
     }
 
+    /// Whether mirrors show the scene or only the environment probe.
+    pub fn set_reflections(&mut self, shown: bool) {
+        self.reflections = shown;
+    }
+
     /// Draw only the room and actors selected by the CAS scene channel.
     /// Keep the lot and its display lists intact for the return to the world.
     pub fn draw_cas(
@@ -3481,6 +3491,42 @@ impl OpenLot {
                     }),
             );
         }
+        let mut mirror = None;
+        if !cas {
+            self.mirror_picture = None;
+        } else if let Some((glass, probe_share)) = frame.mirror(camera).filter(|_| self.reflections)
+        {
+            let picture = match self.mirror_picture.take() {
+                Some(picture) if picture.size == target.size => picture,
+                _ => RenderTarget::new(gpu.0, target.size),
+            };
+            let picture = &*self.mirror_picture.insert(picture);
+            // The room is one object, so what this camera draws is all there is
+            // to reflect.
+            renderer.draw_with_effects(
+                gpu,
+                preview,
+                picture,
+                (&mirror_view(camera, &glass)?, self.probe_yaw, probe, None),
+                &batches,
+                (
+                    SceneLight {
+                        timestamps: false,
+                        ..options.light
+                    },
+                    oh_render::preview::SceneEffects {
+                        fallback: fallback.as_deref(),
+                        water_seconds,
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            mirror = Some(SceneMirror {
+                picture,
+                glass,
+                probe_share,
+            });
+        }
         let timing = renderer.draw_with_effects(
             gpu,
             preview,
@@ -3499,6 +3545,7 @@ impl OpenLot {
                     fallback: fallback.as_deref(),
                     water_seconds,
                     plants: prepared.plants(),
+                    mirror,
                 },
             ),
         )?;

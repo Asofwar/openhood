@@ -73,6 +73,8 @@ pub(super) struct State {
     defs: Definitions,
     current: BTreeMap<String, u32>,
     values: Store,
+    /// Whether mirrors show the scene, as the options were last applied.
+    reflections: bool,
     error: u32,
     line: i32,
 }
@@ -112,6 +114,7 @@ impl State {
             defs,
             current: BTreeMap::new(),
             values: Store::new(),
+            reflections: true,
             error,
             line,
         };
@@ -132,6 +135,22 @@ impl State {
                     break;
                 }
             }
+        }
+        self.apply();
+    }
+
+    /// The scene keeps its settings while the player only tries out options.
+    pub(super) fn apply(&mut self) {
+        self.reflections = self.flag("RenderReflectionsEnabled", true);
+    }
+
+    fn flag(&self, name: &str, default: bool) -> bool {
+        match self.lookup("Config", name) {
+            Some("" | "1") => true,
+            Some("0") => false,
+            Some(s) if s.eq_ignore_ascii_case("true") => true,
+            Some(s) if s.eq_ignore_ascii_case("false") => false,
+            _ => default,
         }
     }
 
@@ -199,14 +218,13 @@ pub(crate) fn recognized() -> i8 {
     i8::from(state().defs.number("isCardMatched") == Some(1))
 }
 pub(crate) fn config_flag(name: &str, default: bool) -> bool {
-    let inner = state();
-    match inner.lookup("Config", name) {
-        Some("" | "1") => true,
-        Some("0") => false,
-        Some(s) if s.eq_ignore_ascii_case("true") => true,
-        Some(s) if s.eq_ignore_ascii_case("false") => false,
-        _ => default,
-    }
+    state().flag(name, default)
+}
+
+/// The scene worker asks for each frame, so that applied options show at once.
+#[no_mangle]
+pub extern "system" fn oh_mirror_reflections_v1() -> i8 {
+    i8::from(state().reflections)
 }
 
 pub(crate) fn config(name: &str, default: i32) -> i32 {
@@ -282,6 +300,7 @@ mod tests {
             defs: options::parse(rules, Variables::new()).unwrap(),
             current: Default::default(),
             values: Default::default(),
+            reflections: true,
             error: 0,
             line: -1,
         };
