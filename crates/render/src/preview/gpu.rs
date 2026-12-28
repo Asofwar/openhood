@@ -213,7 +213,7 @@ struct OverlayPipelines {
 /// Pipelines that replace the regular material pipeline for selected draw ranges.
 #[derive(Clone, Copy)]
 pub(crate) struct SpecialPipelines<'a> {
-    pub fullbright: Option<&'a RenderPipeline>,
+    pub fullbright: &'a RenderPipeline,
     pub interior: &'a RenderPipeline,
     pub regular: &'a RenderPipeline,
 }
@@ -2361,7 +2361,7 @@ impl PreviewRenderer {
             if let Some(special) = special {
                 let fullbright = mesh.fullbright.as_ref().and_then(|material| {
                     let binding = material.parts[part].as_ref()?;
-                    Some((special.fullbright?, &material.colors, binding))
+                    Some((special.fullbright, &material.colors, binding))
                 });
                 let interior = mesh.interior_lightmaps.as_ref().and_then(|material| {
                     let binding = material.parts[part].as_ref()?;

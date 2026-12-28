@@ -726,11 +726,7 @@ impl SceneRenderer {
                 BatchPass::Material(
                     &self.resources.color,
                     bloom.map(|_| &self.resources.terrain_bloom),
-                    // The rooms have their light maps with every curve and without one.
-                    Some((
-                        gamma.as_ref().map(|_| &self.resources.fullbright),
-                        &self.resources.interior,
-                    )),
+                    Some((&self.resources.fullbright, &self.resources.interior)),
                 ),
             );
             if let Some(plants) = plants {
@@ -1174,7 +1170,7 @@ enum BatchPass<'a> {
         &'a MaterialPipelines,
         Option<&'a TerrainBloomPipelines>,
         // FullBright and room light-map pipelines of the main color pass.
-        Option<(Option<&'a RenderPipeline>, &'a RenderPipeline)>,
+        Option<(&'a RenderPipeline, &'a RenderPipeline)>,
     ),
     Mirror {
         probe: Option<&'a GpuCube>,
