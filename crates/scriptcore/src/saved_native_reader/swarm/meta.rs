@@ -66,18 +66,9 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
         m.flags & !SUPPORTED
     );
     ensure!(
-        m.align_mode != 1 && m.align_mode <= 4,
+        m.align_mode <= 4,
         "unsupported metaparticle alignment {}",
         m.align_mode
-    );
-    let zero = |curve: &[f32]| curve.iter().all(|v| *v == 0.);
-    ensure!(
-        zero(&m.pitch)
-            && zero(&m.roll)
-            && zero(&m.heading)
-            && m.orientation_variation == [0.; 3]
-            && m.orientation_offset == [0.; 3],
-        "unsupported metaparticle orientation curves"
     );
     let env = &m.environment;
     ensure!(
@@ -262,6 +253,8 @@ struct Particle {
     lifetime: f32,
     /// Turns about the local up axis; `None` when the frame follows velocity.
     heading: Option<f32>,
+    /// Multiplies the pitch, roll and heading curves of the row.
+    turn: f32,
     position: [f32; 3],
     velocity: [f32; 3],
     size: f32,
@@ -801,6 +794,11 @@ impl Meta {
             vary(m.color_variation[1], rng),
             vary(m.color_variation[2], rng),
         ];
+        // The three variations share one factor: each one draws, the last wins.
+        let mut turn = 1.;
+        for v in m.orientation_variation {
+            turn = if v > 0. { rng.uniform([-v, v]) } else { 1. };
+        }
         let (rotation, scale) = split(&frame.local);
         if m.flags & SIZE_BY_SCALE != 0 {
             size *= scale;
@@ -814,8 +812,11 @@ impl Meta {
             }
         }
         velocity = rotate(&rotation, velocity);
-        let heading = (m.align_mode == 0)
+        let heading = (m.align_mode <= 1)
             .then(|| fast_atan2(rotation[1][0], rotation[0][0]) / std::f32::consts::TAU);
+        if m.align_mode == 1 {
+            turn += heading.unwrap_or_default();
+        }
         let child = match &self.component {
             Some(source) => {
                 let mut graph = Graph::again(source.clone(), host)?;
@@ -845,6 +846,7 @@ impl Meta {
             age: 0.,
             lifetime,
             heading,
+            turn,
             position,
             velocity,
             size,
@@ -1109,6 +1111,17 @@ impl Meta {
                     Some(turns) => heading_frame(turns),
                     None => velocity_frame(m.align_mode, particle.velocity),
                 };
+                let turned =
+                    |curve: &[f32], offset: f32| sample(curve, phase, 0.) * particle.turn + offset;
+                let [pitch, roll, heading] = m.orientation_offset;
+                let rows = turn_frame(
+                    rows,
+                    [
+                        turned(&m.pitch, pitch),
+                        turned(&m.roll, roll),
+                        turned(&m.heading, heading),
+                    ],
+                );
                 let transform = std::array::from_fn(|i| {
                     std::array::from_fn(|j| {
                         if j == 3 {
@@ -1322,6 +1335,24 @@ pub(super) fn child_pose(owner: ParticlePose, local: &ParticlePose) -> ParticleP
 fn heading_frame(turns: f32) -> [[f32; 3]; 3] {
     let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
     [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]
+}
+
+/// Turns a frame about its own axes: roll about Y, then pitch about X, then
+/// heading about Z, in turns.
+fn turn_frame([x, y, z]: [[f32; 3]; 3], turns: [f32; 3]) -> [[f32; 3]; 3] {
+    // The first axis goes toward the second one.
+    let turn = |a: [f32; 3], b: [f32; 3], turns: f32| {
+        let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
+        (
+            std::array::from_fn(|i| a[i] * c + b[i] * s),
+            std::array::from_fn(|i| b[i] * c - a[i] * s),
+        )
+    };
+    let [pitch, roll, heading] = turns;
+    let (z, x) = turn(z, x, roll);
+    let (y, z) = turn(y, z, pitch);
+    let (x, y) = turn(x, y, heading);
+    [x, y, z]
 }
 
 /// Alignment modes 2 to 4 orient one axis along the velocity.
@@ -1603,6 +1634,87 @@ pub(super) mod tests {
         let last = &frames[9];
         let way = (last[0][0] - last[last.len() - 1][0]).abs();
         assert!(way > 3., "{last:?}");
+        Ok(())
+    }
+
+    /// Images of the axes of the only child in the Swarm basis, halfway
+    /// through its life.
+    fn turned(mut m: Metaparticle, frame: &Frame) -> Result<[[f32; 3]; 3]> {
+        let mut host = host();
+        let mut sprites = super::super::emitter::tests::row(0);
+        sprites.emitter.rate = vec![20.];
+        host.effects.insert(
+            "child".into(),
+            super::super::emitter::tests::visual(sprites),
+        );
+        (m.flags, m.rate, m.rate_cycles) = (BURST, vec![1.], 1);
+        m.emit.lifetime = [2.; 2];
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(0.01, frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        meta.particles[0].age = 1.;
+        meta.update_children(0., frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        let child = meta.particles[0].child.as_ref().context("a child")?;
+        // The change of basis is its own inverse.
+        let pose = super::super::graph::from_swarm(child.pose);
+        Ok(std::array::from_fn(|axis| pose.map(|row| row[axis])))
+    }
+
+    fn assert_axes(axes: [[f32; 3]; 3], expected: [[f32; 3]; 3]) {
+        for (a, b) in axes.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 2e-3, "{axes:?} is not {expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_child_turns_by_the_curves_of_its_row() -> Result<()> {
+        // A quarter turn in the middle of the life, on top of the offset.
+        let quarter = || vec![0., 0.25, 0.5];
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let minus = |v: [f32; 3]| v.map(|c: f32| -c);
+        let axes = |edit: &dyn Fn(&mut Metaparticle)| {
+            let mut m = row(0, "child");
+            edit(&mut m);
+            turned(m, &FRAME)
+        };
+        assert_axes(axes(&|m| m.heading = quarter())?, [y, minus(x), z]);
+        let offset = |m: &mut Metaparticle| {
+            (m.heading, m.orientation_offset[2]) = (quarter(), 0.25);
+        };
+        assert_axes(axes(&offset)?, [minus(x), minus(y), z]);
+        assert_axes(axes(&|m| m.pitch = quarter())?, [x, z, minus(y)]);
+        // The roll comes first: the pitch then turns about the rolled X.
+        let both = |m: &mut Metaparticle| (m.pitch, m.roll) = (quarter(), quarter());
+        assert_axes(axes(&both)?, [minus(z), x, minus(y)]);
+        Ok(())
+    }
+
+    #[test]
+    fn alignment_one_multiplies_the_curves_by_the_heading_of_the_component() -> Result<()> {
+        let mut frame = FRAME;
+        // The component has turned a quarter about local up.
+        frame.local = [[0., -1., 0., 0.], [1., 0., 0., 0.], [0., 0., 1., 0.]];
+        let mut m = row(0, "child");
+        (m.align_mode, m.heading) = (1, vec![0.2]);
+        let turns = 0.25 + 0.2 * (1. + 0.25);
+        let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
+        assert_axes(turned(m, &frame)?, [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_orientation_variation_is_the_factor_of_all_three_curves() -> Result<()> {
+        let factor = |variation: [f32; 3]| -> Result<f32> {
+            let mut m = row(0, "child");
+            m.heading = vec![0.25];
+            m.orientation_variation = variation;
+            let axes = turned(m, &FRAME)?;
+            Ok(axes[0][1].atan2(axes[0][0]) / std::f32::consts::TAU / 0.25)
+        };
+        assert!((factor([0.5, 0.5, 0.])? - 1.).abs() < 1e-3);
+        let varied = factor([0., 0., 0.5])?;
+        assert!((-0.5..0.5).contains(&varied), "{varied}");
         Ok(())
     }
 
@@ -1911,7 +2023,7 @@ pub(super) mod tests {
         let mut host = host();
         let edits: [fn(&mut Metaparticle); 4] = [
             |m| m.flags |= 1 << 13,
-            |m| m.align_mode = 1,
+            |m| m.align_mode = 5,
             |m| m.environment.bloom[0] = 1,
             |m| m.wind = 1.,
         ];
