@@ -354,4 +354,19 @@ mod tests {
         assert!(basements > 0);
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with the installed game"]
+    fn the_installed_map_of_drops_dents_the_water_in_places() -> Result<()> {
+        let (_, sources, _) = super::super::installed_worlds()?;
+        let drops = load_raindrops(&Vfs::new(sources)?, 8192)?;
+        let red: Vec<_> = drops[0].data.iter().step_by(4).collect();
+        let dented = red.iter().filter(|red| ***red < 128).count();
+        assert!(
+            dented > 0 && dented < red.len() / 4,
+            "{dented} of {}",
+            red.len()
+        );
+        Ok(())
+    }
 }
