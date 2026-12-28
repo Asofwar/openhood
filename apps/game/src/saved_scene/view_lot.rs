@@ -105,8 +105,8 @@ pub(super) struct Seen {
     /// Seconds since the previous frame.
     pub seconds: f32,
     pub pose: SavedCameraView,
-    /// The point of the ground that the camera looks at. Without one, as when
-    /// it looks at the sky, the window keeps its lot.
+    /// The point that the camera looks at, see [`looked_at`]. Without one the
+    /// window keeps its lot.
     pub target: Option<[f32; 3]>,
     /// The scripts' active lot, or zero.
     pub active: u64,
@@ -118,7 +118,7 @@ pub(super) struct Seen {
 /// window's own one keeps a target at a fixed distance, which tells nothing,
 /// unless it is on a Sim: then the place of the Sim counts. Above the horizon
 /// the ray would meet a far hill, while the target of the game stays near its
-/// camera, over the same lot.
+/// camera. There the place of the camera itself counts.
 fn looked_at(
     own: Option<(SavedCameraView, Option<[f32; 3]>)>,
     scripted: Option<SavedCameraView>,
@@ -126,8 +126,13 @@ fn looked_at(
 ) -> Option<(SavedCameraView, Option<[f32; 3]>)> {
     match own {
         Some((pose, sim)) => {
-            let down = pose.target[1] < pose.eye[1];
-            let ground = || down.then(|| ground(&pose)).flatten();
+            let ground = || {
+                if pose.target[1] < pose.eye[1] {
+                    ground(&pose)
+                } else {
+                    Some(pose.eye)
+                }
+            };
             Some((pose, sim.or_else(ground)))
         }
         None => scripted.map(|pose| (pose, Some(pose.target))),
@@ -519,6 +524,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(view.choose(seen, HOME, |_| 0), HOME);
+        // On the next lot he looks straight ahead at the wall of its house.
+        let level = SavedCameraView {
+            eye: [41., 1.7, 10.],
+            target: [71., 1.7, 10.],
+        };
+        let wall = |_: &SavedCameraView| Some([48., 1.7, 10.]);
+        let (pose, target) = looked_at(Some((level, None)), None, wall).unwrap();
+        let seen = Seen {
+            pose,
+            target,
+            ..seen
+        };
+        assert_eq!(view.choose(seen, HOME, |_| 0), NEXT);
         // The scripts move their target themselves.
         let scripted = SavedCameraView {
             eye: [0., 20., 0.],
