@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use super::{lock, thumbnails, Arc, ImageObject, Mutex, OnceLock, PoisonError, Tgi, WINDOWS};
 use crate::{
     resources, save_resource_scope as scope,
-    thumbnail_frame::{cas_camera, PortraitV1},
+    thumbnail_frame::{blend_camera, cas_camera, PortraitV1},
     thumbnail_manager::{portraits, preparation::Scene},
 };
 use oh_formats::{
@@ -134,7 +134,8 @@ fn conflicts(slot: u32, replace: u32) -> bool {
     slot == replace || matches!((slot, replace), (4, 5 | 6) | (5 | 6, 4))
 }
 
-fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<(Outfit, u32)> {
+/// The outfit that shows a part, and the camera for its picture.
+fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<(Outfit, i32)> {
     let key = Tgi {
         group: source.group & 0xff00_0000,
         ..source
@@ -180,7 +181,9 @@ fn dressed(source: Tgi, preset: i32, age_gender: u32, body_type: u32) -> Option<
         marker: 0,
         xml_utf16le: xml,
     });
-    Some((sample, body))
+    let product = (key.group >> 27) + 1;
+    let camera = cas_camera(body, part.clothing_flags, product)?;
+    Some((sample, camera))
 }
 
 fn encode(sample: &Outfit) -> Option<Vec<u8>> {
@@ -236,7 +239,7 @@ fn encode(sample: &Outfit) -> Option<Vec<u8>> {
     .ok()
 }
 
-fn draw(source: Tgi, sample: &Outfit, body: u32, extent: [u32; 2]) -> Option<Vec<u8>> {
+fn draw(source: Tgi, sample: &Outfit, camera: i32, extent: [u32; 2]) -> Option<Vec<u8>> {
     let key = Tgi {
         type_id: types::SIMO,
         ..source
@@ -244,20 +247,22 @@ fn draw(source: Tgi, sample: &Outfit, body: u32, extent: [u32; 2]) -> Option<Vec
     let request = PortraitV1 {
         outfit: key.into(),
         age_gender: sample.appearance.age_gender_species(),
-        camera: cas_camera(body)?,
+        camera,
         extent,
         ..Default::default()
     };
     portraits::render(request, &encode(sample)?, &Scene::default())
 }
 
-pub(crate) fn render_sample(source: Tgi, sample: &Outfit, extent: [u32; 2]) -> Option<Vec<u8>> {
-    let body = if source.type_id == types::COMPOUND_BLEND {
-        3
-    } else {
-        0
-    };
-    draw(source, sample, body, extent)
+/// Renders the whole outfit, or its face for a preset of the given region.
+pub(crate) fn render_sample(
+    source: Tgi,
+    sample: &Outfit,
+    region: Option<u32>,
+    extent: [u32; 2],
+) -> Option<Vec<u8>> {
+    let camera = region.map_or_else(|| cas_camera(0, 0, 0), |region| Some(blend_camera(region)))?;
+    draw(source, sample, camera, extent)
 }
 
 pub(crate) fn render_cas(
@@ -266,8 +271,8 @@ pub(crate) fn render_cas(
     extent: [u32; 2],
     age_gender: u32,
 ) -> Option<Vec<u8>> {
-    let (sample, body) = dressed(source, preset, age_gender, 0)?;
-    draw(source, &sample, body, extent)
+    let (sample, camera) = dressed(source, preset, age_gender, 0)?;
+    draw(source, &sample, camera, extent)
 }
 
 /// Render an exported material on the selected CAS part without modifying
@@ -276,10 +281,10 @@ pub(crate) fn render_cas_design(source: Tgi, xml: &[u16], extent: [u32; 2]) -> O
     if source.type_id != types::CASP || xml.is_empty() || extent.contains(&0) {
         return None;
     }
-    let (mut sample, body) = dressed(source, 0, 0, 0)?;
+    let (mut sample, camera) = dressed(source, 0, 0, 0)?;
     let selected = sample.xml.last_mut()?;
     selected.xml_utf16le = xml.iter().copied().flat_map(u16::to_le_bytes).collect();
-    draw(source, &sample, body, extent)
+    draw(source, &sample, camera, extent)
 }
 
 /// A shared ticket may have multiple surviving consumers. Rendering and
@@ -310,7 +315,7 @@ pub(in crate::windows) fn complete_cas(targets: &[(u32, usize)]) -> Option<thumb
         render_cas(source, preset, extent, age)
     } else {
         dressed(source, preset, age, body)
-            .and_then(|(sample, category)| draw(source, &sample, category, extent))
+            .and_then(|(sample, camera)| draw(source, &sample, camera, extent))
     };
     Some(publish(owner, key, destination, png))
 }

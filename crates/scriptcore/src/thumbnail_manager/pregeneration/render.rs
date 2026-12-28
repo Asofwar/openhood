@@ -205,6 +205,7 @@ fn sample(target: Target) -> Option<Vec<u8>> {
     } else {
         build_cas_sample(target.age_gender)?
     };
+    let mut region = None;
     match source.type_id {
         types::SKIN_TONE_PRESET => {
             let preset = resources::skin::preset(resources::managed_key_bytes(Some(source)));
@@ -218,6 +219,7 @@ fn sample(target: Target) -> Option<Vec<u8>> {
         }
         types::COMPOUND_BLEND => {
             let blend = compound_blend::parse(&saved_or_catalog(source).ok()??).ok()?;
+            region = Some(blend.region);
             for entry in blend.entries {
                 if !entry.amount.is_finite()
                     || entry.amount == 0.0
@@ -246,7 +248,7 @@ fn sample(target: Target) -> Option<Vec<u8>> {
         COAT => {}
         _ => return None,
     }
-    render_sample(source, &outfit, target.extent)
+    render_sample(source, &outfit, region, target.extent)
 }
 
 pub(super) fn outfit(target: Target, scene: &Scene) -> Option<Vec<u8>> {

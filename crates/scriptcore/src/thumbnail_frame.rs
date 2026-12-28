@@ -4,17 +4,8 @@ use crate::sim_frame::{SimArrayV1, SimKeyV1};
 /// Installed material settings shared by portrait producers.
 pub mod ghost;
 
-/// Internal camera selector for a catalog attachment, distinct from the
-/// managed head and bust indices. Zero body type frames the entire outfit.
-pub fn cas_camera(body_type: u32) -> Option<i32> {
-    Some(i32::MIN + i32::from(u8::try_from(body_type).ok()?))
-}
-
-pub fn cas_camera_body(selector: i32) -> Option<u32> {
-    Some(u32::from(
-        u8::try_from(selector.checked_sub(i32::MIN)?).ok()?,
-    ))
-}
+mod part;
+pub use part::{blend_camera, cas_camera, cas_view, CasView};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
