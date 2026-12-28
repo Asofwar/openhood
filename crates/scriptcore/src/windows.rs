@@ -3373,7 +3373,8 @@ fn area_reaches_procedures(registry: &WindowRegistry, handle: u32) -> bool {
 /// `UIManager_SetRectFloatPropertyImpl`. An `Area` change
 /// stores the new rectangle and calls slot `0x94`. Grid gutters and Grow
 /// borders belong to their respective class property tables.
-/// Returns false when the window, class or effect is not modelled.
+/// Zero and expired handles take nothing. Returns false when the window, class
+/// or effect is not modelled.
 pub(crate) fn set_rect_float_property(handle: u32, property: u32, rect: [f32; 4]) -> bool {
     let ok = set_rect_float_with(&WINDOWS, &send_to_script, handle, property, rect);
     traced_ok("UIManager_SetRectFloatPropertyImpl", handle, property, ok)
@@ -3388,6 +3389,9 @@ fn set_rect_float_with(
 ) -> bool {
     if handle == MAIN_WINDOW {
         return false;
+    }
+    if uint32::no_target(&lock(windows), handle) {
+        return true;
     }
     if property == frame_border::WIDTH {
         let mut r = lock(windows);
@@ -4758,6 +4762,28 @@ mod tests {
             AREA_PROPERTY,
             [1.0, 1.0, 2.0, 2.0]
         ));
+    }
+
+    /// A script of Create a Sim sets the area of a window it did not find. That
+    /// once ended a session.
+    #[test]
+    fn an_area_for_no_window_changes_nothing() {
+        let mut registry = WindowRegistry::new();
+        let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+        let before = registry.windows[&window].actual;
+        let windows = Mutex::new(registry);
+        let events = |_| panic!("an event without a window");
+        let set = |handle, property| {
+            set_rect_float_with(&windows, &events, handle, property, [1.0, 2.0, 3.0, 4.0])
+        };
+        for property in [AREA_PROPERTY, frame_border::WIDTH, GRID_GUTTERS_PROPERTY] {
+            assert!(set(0, property), "zero, {property:#x}");
+            assert!(set(window + 0x100, property), "expired, {property:#x}");
+        }
+        // The main window and a property the window lacks stay refused.
+        assert!(!set(MAIN_WINDOW, AREA_PROPERTY));
+        assert!(!set(window, GRID_GUTTERS_PROPERTY));
+        assert_eq!(lock(&windows).windows[&window].actual, before);
     }
 
     #[test]

@@ -25,6 +25,14 @@ pub(super) fn palette(property: u32) -> bool {
     matches!(property, hud::BUTTON_COLORS | combo::COLORS | EDIT_COLORS)
 }
 
+/// Zero, an expired handle or one that never named an object: a property write
+/// does nothing.
+pub(super) fn no_target(registry: &WindowRegistry, handle: u32) -> bool {
+    !registry.windows.contains_key(&handle)
+        && registry.effects.class_id(handle).is_none()
+        && !registry.drawables.contains_key(&handle)
+}
+
 pub(super) fn absent(registry: &WindowRegistry, handle: u32, property: u32) -> bool {
     if let Some(w) = registry.windows.get(&handle) {
         return fields::absent(w, property);
