@@ -12,11 +12,12 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        GetUiEditV1, QueueUiKeyV1, QueueUiMouseV1, QueueUiTextV1, ResizeUiV1, TakeCursorPositionV1,
-        UiCursorV1, UiEditV1, UiWindowV1, VisitUiFontV1, VisitUiFrameV1, VisitUiPointerFrameV1,
-        QUEUE_UI_KEY_SYMBOL_V1, QUEUE_UI_MOUSE_SYMBOL_V1, QUEUE_UI_TEXT_SYMBOL_V1,
-        RESIZE_UI_SYMBOL_V1, TAKE_CURSOR_POSITION_SYMBOL_V1, TEXT_EDIT_CLASS, UI_EDIT_SYMBOL_V1,
-        UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
+        CopyUiTextV1, GetUiEditV1, QueueUiKeyV1, QueueUiMouseV1, QueueUiTextV1, ResizeUiV1,
+        SetUiEditPlacesV1, TakeCursorPositionV1, UiCursorV1, UiEditV1, UiWindowV1, VisitUiFontV1,
+        VisitUiFrameV1, VisitUiPointerFrameV1, COPY_UI_TEXT_SYMBOL_V1, QUEUE_UI_KEY_SYMBOL_V1,
+        QUEUE_UI_MOUSE_SYMBOL_V1, QUEUE_UI_TEXT_SYMBOL_V1, RESIZE_UI_SYMBOL_V1,
+        TAKE_CURSOR_POSITION_SYMBOL_V1, TEXT_EDIT_CLASS, UI_EDIT_PLACES_SYMBOL_V1,
+        UI_EDIT_SYMBOL_V1, UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
@@ -49,6 +50,8 @@ pub(super) struct Source {
     queue_key: Option<QueueUiKeyV1>,
     queue_text: Option<QueueUiTextV1>,
     edit: Option<GetUiEditV1>,
+    edit_places: Option<SetUiEditPlacesV1>,
+    copy_text: Option<CopyUiTextV1>,
     take_cursor: Option<TakeCursorPositionV1>,
     images: VisitUiImageV1,
     bytes: VisitUiImageBytesV1,
@@ -111,6 +114,14 @@ impl Source {
                     .get::<GetUiEditV1>(UI_EDIT_SYMBOL_V1)
                     .ok()
                     .map(|read| *read),
+                edit_places: library
+                    .get::<SetUiEditPlacesV1>(UI_EDIT_PLACES_SYMBOL_V1)
+                    .ok()
+                    .map(|send| *send),
+                copy_text: library
+                    .get::<CopyUiTextV1>(COPY_UI_TEXT_SYMBOL_V1)
+                    .ok()
+                    .map(|copy| *copy),
                 images: *library
                     .get::<VisitUiImageV1>(b"oh_visit_ui_image_v1")
                     .context("find the live drawable visitor")?,
@@ -222,6 +233,8 @@ impl Source {
             queue_key: None,
             queue_text: None,
             edit: None,
+            edit_places: None,
+            copy_text: None,
             take_cursor: None,
             images,
             bytes,
@@ -630,6 +643,11 @@ impl Frame<'_> {
                 self.layer.source.font,
             )? {
                 self.counts.text += 1;
+                if let Some(send) = self.layer.source.edit_places.filter(|_| edit.is_some()) {
+                    let places = self.layer.fonts.places();
+                    // SAFETY: the DLL copies the places during the call.
+                    unsafe { send(window.handle, places.as_ptr(), places.len()) };
+                }
             }
         }
         Ok(())

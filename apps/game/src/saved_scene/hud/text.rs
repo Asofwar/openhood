@@ -11,7 +11,7 @@ use eframe::egui::{
     text::{CCursor, LayoutJob},
     Align, Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Vec2,
 };
-use oh_scriptcore::ui_frame::{UiEditV1, UiWindowV1, VisitUiFontV1};
+use oh_scriptcore::ui_frame::{UiEditPlaceV1, UiEditV1, UiWindowV1, VisitUiFontV1};
 
 use super::geometry::{tint, Plane};
 
@@ -23,6 +23,8 @@ mod system;
 pub(super) struct Fonts {
     families: HashMap<(String, bool, bool), Option<FontFamily>>,
     packaged: packaged::Faces,
+    /// Where the characters of the field drawn last begin.
+    places: Vec<UiEditPlaceV1>,
 }
 
 fn fallback(
@@ -83,6 +85,10 @@ impl Fonts {
             }
         }
         Ok(FontFamily::Proportional)
+    }
+
+    pub(super) fn places(&self) -> &[UiEditPlaceV1] {
+        &self.places
     }
 
     pub(super) fn draw(
@@ -173,7 +179,10 @@ impl Fonts {
         // Keep row UVs in atlas texels until epaint tessellates the frame.
         // The atlas can grow after another label is laid out.
         let local_origin = egui::vec2(x, y);
-        let marks = edit.map(|edit| marks(&galley, local_origin, edit));
+        let marks = edit.map(|edit| {
+            self.places = places(&galley, local_origin);
+            marks(&galley, local_origin, edit)
+        });
         let g = Arc::make_mut(&mut galley);
         g.mesh_bounds = Rect::NOTHING;
         for row in &mut g.rows {
@@ -238,6 +247,21 @@ fn color_selection(job: &mut LayoutJob, [start, end]: [u32; 2], color: Color32) 
             job.append(part, 0., format);
         }
     }
+}
+
+/// Where each character begins and the last one ends.
+fn places(galley: &Galley, origin: Vec2) -> Vec<UiEditPlaceV1> {
+    (0..=galley.text().chars().count())
+        .map(|character| {
+            let area = galley.pos_from_cursor(CCursor::new(character));
+            let area = area.translate(origin);
+            UiEditPlaceV1 {
+                left: area.min.x,
+                top: area.min.y,
+                bottom: area.max.y,
+            }
+        })
+        .collect()
 }
 
 /// The areas behind selected characters, one a row, and the caret's.

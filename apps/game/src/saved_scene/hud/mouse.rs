@@ -119,6 +119,9 @@ fn key(button: PointerButton) -> (i32, i32) {
     }
 }
 
+/// More than any field of the scripts holds.
+const COPY_BYTES: usize = 1 << 16;
+
 /// The events `queue_input` forwards to the UI manager.
 fn queued(event: &Event) -> bool {
     matches!(
@@ -127,6 +130,8 @@ fn queued(event: &Event) -> bool {
             | Event::Key { .. }
             | Event::Text(_)
             | Event::Paste(_)
+            | Event::Copy
+            | Event::Cut
             | Event::PointerMoved(_)
             | Event::MouseWheel { .. }
             | Event::PointerButton { .. }
@@ -371,7 +376,8 @@ impl Layer {
         }
         let held = std::mem::take(&mut self.held);
         let options = ui.ctx().options(|options| options.input_options);
-        ui.ctx().input_mut(|input| {
+        let mut copied = None;
+        let drag = ui.ctx().input_mut(|input| {
             let mut consume = Vec::new();
             // Presses that waited for the resize and are the window's own.
             let mut returned = Vec::new();
@@ -447,6 +453,19 @@ impl Layer {
                             let status =
                                 unsafe { send(text.as_ptr(), text.len(), u8::from(paste)) };
                             ensure!(status > 0, "the UI manager rejected typed text");
+                        }
+                        continue;
+                    }
+                    Event::Copy | Event::Cut => {
+                        if let Some(copy) = self.source.copy_text {
+                            let mut text = vec![0; COPY_BYTES];
+                            let cut = u8::from(matches!(event, Event::Cut));
+                            // SAFETY: the buffer lives until the call returns.
+                            let len = unsafe { copy(cut, text.as_mut_ptr(), text.len()) };
+                            if (1..=text.len()).contains(&len) {
+                                text.truncate(len);
+                                copied = Some(String::from_utf8(text)?);
+                            }
                         }
                         continue;
                     }
@@ -570,6 +589,10 @@ impl Layer {
             }
             input.events.splice(0..0, returned);
             Ok(hud_drag)
-        })
+        });
+        if let Some(text) = copied {
+            ui.ctx().copy_text(text);
+        }
+        drag
     }
 }

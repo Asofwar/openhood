@@ -57,7 +57,7 @@ fn queue_text(windows: &Mutex<WindowRegistry>, text: &str, paste: bool) -> i32 {
 
 impl WindowRegistry {
     /// The text field that has the keyboard.
-    fn editing_text(&self) -> Option<u32> {
+    pub(super) fn editing_text(&self) -> Option<u32> {
         let keys = self.input.slots[0];
         keys.capture.or(keys.focus).filter(|target| {
             self.windows

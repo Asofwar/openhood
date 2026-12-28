@@ -8,13 +8,15 @@ mod tests;
 const STATE: u32 = 0x0ff1_1730;
 const WRAP: u32 = 0x0ff1_1734;
 const BLINK: u32 = 0x0ff1_1733;
-const READ_ONLY: u32 = 1;
+pub(super) const READ_ONLY: u32 = 1;
 const ACCEPTS_RETURN: u32 = 2;
 const ACCEPTS_INSERT: u32 = 4;
 const OVERWRITE: u32 = 8;
 const HIDE_INACTIVE_SELECTION: u32 = 0x10;
 const HIDE_CARET: u32 = 0x20;
-const CLIPBOARD: u32 = 0x40;
+pub(super) const CLIPBOARD: u32 = 0x40;
+/// Nobody may read the text, as with a password.
+pub(super) const HIDDEN: u32 = 0x80;
 /// Read-only off, the insert key, a hidden inactive selection, the clipboard.
 const INITIAL_STATE: u32 = 0x154;
 
@@ -30,7 +32,7 @@ const SHIFT: i32 = 1;
 const CONTROL: i32 = 2;
 const ALT: i32 = 4;
 
-fn state(window: &Window) -> u32 {
+pub(super) fn state(window: &Window) -> u32 {
     window.word_or(STATE, INITIAL_STATE)
 }
 
@@ -59,7 +61,7 @@ pub(in crate::windows) fn accepted(registry: &WindowRegistry, handle: u32) -> Op
     })
 }
 
-fn is_space(unit: u16) -> bool {
+pub(super) fn is_space(unit: u16) -> bool {
     char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace)
 }
 
@@ -290,6 +292,13 @@ pub(in crate::windows) fn key(
                 return error(CURSOR_LIMIT);
             }
             replace(windows, events, handle, range, &[], true);
+        }
+        // The host has taken the copy of a cut text.
+        88 if modifiers & (SHIFT | CONTROL | ALT) == CONTROL
+            && state & (READ_ONLY | CLIPBOARD | HIDDEN) == CLIPBOARD =>
+        {
+            drop(registry);
+            replace(windows, events, handle, selection, &[], true);
         }
         90 | 89 if modifiers & (CONTROL | ALT) == CONTROL => {
             drop(registry);
