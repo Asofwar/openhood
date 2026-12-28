@@ -30,6 +30,8 @@ pub(super) trait Host {
     fn building(&mut self, lot: u64) -> Result<Option<Arc<super::surface::Building>>>;
     /// Height of the ground, with its snow, on the storey of a world point.
     fn snow_ground(&self, position: [f32; 3]) -> Result<f32>;
+    /// Height of the sea, a pond or the bare terrain at a world point.
+    fn water_height(&self, position: [f32; 3]) -> Result<f32>;
 }
 
 /// When named visuals end, by lowercase name and graphics quality.
@@ -145,6 +147,12 @@ struct Scope {
     left: Option<f32>,
     /// Every part it waits for was left out, so the limit ends it.
     cut: bool,
+    /// Whether the roll of its selection group took it.
+    chosen: bool,
+    /// Its frame in the visual, without the zoom of any LOD.
+    frame: ParticlePose,
+    /// The world transform that the size of its LOD band gives its contents.
+    zoom: ParticlePose,
 }
 
 impl Scope {
@@ -163,8 +171,12 @@ struct Occurrence {
     force_hard_stop: bool,
     gates: Vec<Gate>,
     selected: bool,
+    /// Whether the roll of its selection group took it.
+    chosen: bool,
     /// The LOD multipliers of the last selected frame.
     scales: [f32; 3],
+    /// The time scale of the placement.
+    speed: f32,
     /// The emitter that continues this emitter's dead particles.
     link: Option<usize>,
     /// Whether it ends without a stop.
@@ -198,10 +210,65 @@ fn lod_distances(own: &[f32]) -> &[f32] {
     }
 }
 
+/// What the LOD of a visual is measured by.
+#[derive(Clone)]
+struct Bounds {
+    distances: Arc<[f32]>,
+    /// Weights of a visual whose place in the view counts too: one for a
+    /// place behind the camera and one for the distance.
+    view: Option<[f32; 2]>,
+}
+
+impl Bounds {
+    fn root(effect: &ParticleEffect) -> Result<Self> {
+        Self::new(
+            effect.flags,
+            &effect.lod_distances,
+            effect.extended_lod_weights,
+        )
+    }
+
+    fn nested(node: &VisualNode) -> Result<Self> {
+        Self::new(node.flags, &node.lod_distances, node.extended_lod_weights)
+    }
+
+    fn new(flags: u32, distances: &[f32], [behind, turned, far]: [f32; 3]) -> Result<Self> {
+        let view = if flags & VIEW_LOD == 0 {
+            None
+        } else {
+            ensure!(turned == 0., "unsupported visual LOD by its own direction");
+            ensure!(
+                behind.is_finite() && far.is_finite(),
+                "invalid visual LOD weights"
+            );
+            Some([behind, far])
+        };
+        Ok(Self {
+            distances: checked_distances(distances)?.into(),
+            view,
+        })
+    }
+
+    /// The value that the bounds divide into levels.
+    fn measure(&self, origin: [f32; 3], view: View) -> f32 {
+        let away: [f32; 3] = std::array::from_fn(|i| origin[i] - view.eye[i]);
+        let distance = away.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let Some([behind, far]) = self.view else {
+            return distance;
+        };
+        let depth = away
+            .iter()
+            .zip(view.forward)
+            .map(|(a, b)| a * b)
+            .sum::<f32>();
+        behind * 0.5 * (1. - depth / (distance + 1e-6)) + far * distance
+    }
+}
+
 #[derive(Clone)]
 struct Gate {
     parent: ParticlePose,
-    distances: Arc<[f32]>,
+    bounds: Bounds,
     range: [u8; 2],
     scales: Vec<[f32; 3]>,
     /// Parameter 257 supplies the two endpoints of the active distance band.
@@ -209,26 +276,21 @@ struct Gate {
 }
 
 impl Gate {
-    fn sample(&self, owner: ParticlePose, eye: [f32; 3]) -> Option<[f32; 3]> {
+    fn sample(&self, owner: ParticlePose, view: View) -> Option<[f32; 3]> {
         let origin = compose(owner, self.parent).map(|row| row[3]);
-        let distance = origin
-            .into_iter()
-            .zip(eye)
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f32>()
-            .sqrt();
-        let last = self.distances.len().saturating_sub(1);
+        let distance = self.bounds.measure(origin, view);
+        let distances = &self.bounds.distances;
+        let last = distances.len().saturating_sub(1);
         let mut lod = 1;
-        while lod < last && distance >= self.distances[lod] {
+        while lod < last && distance >= distances[lod] {
             lod += 1
         }
         let [lo, hi] = self.range.map(usize::from);
         if !(lo..hi).contains(&lod) {
             return None;
         }
-        let weight = ((distance - self.distances[lod - 1])
-            / (self.distances[lod] - self.distances[lod - 1]))
-            .clamp(0., 1.);
+        let weight =
+            ((distance - distances[lod - 1]) / (distances[lod] - distances[lod - 1])).clamp(0., 1.);
         let [a, b] = match self.band {
             Some(band) => band,
             None => match self.scales.as_slice() {
@@ -241,6 +303,62 @@ impl Gate {
     }
 }
 
+/// What a selection group decides about.
+#[derive(Clone, Copy)]
+enum Member {
+    Occurrence(usize),
+    Scope(usize),
+    /// The row that a metaparticle with states begins with.
+    FirstState(usize, usize),
+    /// Nothing: a component without a group always starts, and one that was
+    /// left out only takes its part of the roll.
+    Nothing,
+}
+
+/// One command of a visual that has selection groups, in authored order.
+struct Choice {
+    /// The visual that holds the command.
+    scope: usize,
+    gate: Gate,
+    group: u16,
+    chance: u16,
+    member: Member,
+    /// Whether the LOD had already reached it at the last update.
+    reached: bool,
+}
+
+/// The walk over the commands of one visual. The first command of a group
+/// draws the roll, and the command that brings the sum of the chances up to it
+/// is taken. The rest of the group then needs a sum of [`Roll::CERTAIN`].
+#[derive(Default)]
+struct Roll {
+    group: u16,
+    sum: u32,
+    target: u32,
+}
+
+impl Roll {
+    const CERTAIN: u32 = 0x1_0000;
+
+    fn takes(&mut self, group: u16, chance: u16, random: &mut ParticleRandom) -> bool {
+        let fresh = group != self.group;
+        self.group = group;
+        if group == 0 {
+            return true;
+        }
+        if fresh {
+            self.sum = 0;
+            self.target = (random.unit() * f64::from(Self::CERTAIN)) as u32;
+        }
+        self.sum += u32::from(chance);
+        let taken = self.sum >= self.target;
+        if taken {
+            self.target = Self::CERTAIN;
+        }
+        taken
+    }
+}
+
 /// The native child array is traversed in authored order. A referenced visual
 /// is an occurrence, so two references never share a particle clock or a voice.
 pub(super) struct Graph {
@@ -248,6 +366,8 @@ pub(super) struct Graph {
     occurrences: Vec<Occurrence>,
     /// The root visual first; a nested visual follows the one that holds it.
     scopes: Vec<Scope>,
+    /// The commands of the visuals that have selection groups.
+    choices: Vec<Choice>,
     started: bool,
     /// Stopped softly while its last components wind down.
     stopping: bool,
@@ -308,10 +428,6 @@ impl Graph {
         describe: bool,
     ) -> Result<Self> {
         let effect = source.effect.clone();
-        ensure!(
-            effect.flags & (1 << 20) == 0,
-            "unsupported Swarm distance mode"
-        );
         let mut result = Self {
             source,
             occurrences: Vec::new(),
@@ -326,7 +442,11 @@ impl Graph {
                 limit: None,
                 left: None,
                 cut: false,
+                chosen: true,
+                frame: IDENTITY,
+                zoom: IDENTITY,
             }],
+            choices: Vec::new(),
             started: false,
             stopping: false,
             finished: false,
@@ -344,7 +464,7 @@ impl Graph {
             IDENTITY,
             effect.flags & ALWAYS_HARD_STOP != 0,
             &[],
-            &effect.lod_distances,
+            Bounds::root(&effect)?,
             result.accepts_parameters(),
             &mut left_out,
         )?;
@@ -515,14 +635,16 @@ impl Graph {
         parent: ParticlePose,
         force_hard_stop: bool,
         parents: &[Gate],
-        distances: &[f32],
+        bounds: Bounds,
         accepts_parameters: bool,
         left_out: &mut Vec<LeftOut>,
     ) -> Result<()> {
-        let distances: Arc<[f32]> = checked_distances(distances)?.into();
         // The emitter whose deaths the next linked emitter receives.
         let mut chain: Option<ChainEnd> = None;
+        // The metaparticle that the next command may continue, by command and place.
+        let mut last_meta: Option<(usize, usize)> = None;
         let mut state_group: Option<StateGroup> = None;
+        let chooses = commands.iter().any(|c| c.placement.selection_group != 0);
         for (index, command) in commands.iter().enumerate() {
             let placement = &command.placement;
             let [min, max] = placement.options;
@@ -530,6 +652,24 @@ impl Graph {
                 Some(quality) if !(min..=max).contains(&quality) => continue,
                 None if min > 1 || max < 3 => anyhow::bail!("unresolved Swarm graphics quality"),
                 _ => {}
+            }
+            let own_gate = Gate {
+                parent,
+                bounds: bounds.clone(),
+                range: placement.lod,
+                scales: placement.lod_scales.clone(),
+                band: None,
+            };
+            let choice = self.choices.len();
+            if chooses {
+                self.choices.push(Choice {
+                    scope,
+                    gate: own_gate.clone(),
+                    group: placement.selection_group,
+                    chance: placement.selection_chance,
+                    member: Member::Nothing,
+                    reached: false,
+                });
             }
             let state = placement.flags & STATE != 0;
             let last = placement.flags & LAST_STATE != 0;
@@ -556,7 +696,14 @@ impl Graph {
                         let slots = &mut self.occurrences[first].states;
                         let added = check_state(effect, slots, command);
                         if added.is_ok() {
-                            slots.push(command.target);
+                            match command.target {
+                                CommandTarget::Metaparticle(row)
+                                    if placement.selection_group != 0 =>
+                                {
+                                    self.choices[choice].member = Member::FirstState(first, row);
+                                }
+                                target => slots.push(target),
+                            }
                         }
                         // What the state starts by name is checked with it.
                         let added = added.and_then(|()| {
@@ -612,13 +759,7 @@ impl Graph {
                 chain = None;
             }
             let mut gates = parents.to_vec();
-            gates.push(Gate {
-                parent,
-                distances: distances.clone(),
-                range: placement.lod,
-                scales: placement.lod_scales.clone(),
-                band: None,
-            });
+            gates.push(own_gate);
             let frame = compose(parent, local_frame(placement));
             if let CommandTarget::Visual(visual) = command.target {
                 let node = match nested_visual(effect, visual, placement) {
@@ -645,7 +786,13 @@ impl Graph {
                     limit: None,
                     left: None,
                     cut: false,
+                    chosen: placement.selection_group == 0,
+                    frame,
+                    zoom: IDENTITY,
                 });
+                if placement.selection_group != 0 {
+                    self.choices[choice].member = Member::Scope(nested);
+                }
                 self.append(
                     host,
                     effect,
@@ -654,7 +801,7 @@ impl Graph {
                     frame,
                     force_hard_stop || node.flags & 0x40 != 0,
                     &gates,
-                    &node.lod_distances,
+                    Bounds::nested(node)?,
                     receives && node.flags & (1 << 8) == 0,
                     left_out,
                 )?;
@@ -672,8 +819,13 @@ impl Graph {
             let certain = !state
                 && plain_timing(command)
                 && chain.as_ref().map_or(true, |before| before.exact);
-            let passes_on = linked && placement.flags & emitter::LINK_END == 0;
-            let child = match build_child(host, effect, command) {
+            let passes_on = linked && hands_over(command);
+            let alone = if state {
+                check_state_placement(command).and_then(|()| check_selected_states(commands, index))
+            } else {
+                check_link(effect, commands, index)
+            };
+            let mut child = match alone.and_then(|()| build_child(host, effect, command)) {
                 Ok(child) => child,
                 Err(error) => {
                     let release_end = linked.then_some(release);
@@ -692,6 +844,7 @@ impl Graph {
             };
             let this = self.occurrences.len();
             let upstream = chain.take().filter(|_| linked);
+            let received = upstream.is_some();
             let (orphan, released) = match &upstream {
                 Some(ChainEnd {
                     held: None,
@@ -712,9 +865,29 @@ impl Graph {
                 release,
                 exact: certain,
             });
+            let is_meta = matches!(child, Child::Meta(_)) && placement.flags & emitter::LINK != 0;
+            let source = last_meta
+                .take()
+                .filter(|&(at, _)| is_meta && at + 1 == index);
+            if let Some((_, source)) = source {
+                let source = &mut self.occurrences[source];
+                source.link = Some(this);
+                if let Child::Meta(source) = &mut source.child {
+                    source.linked = true;
+                }
+            }
+            last_meta = (is_meta && hands_over(command)).then_some((index, this));
+            match &mut child {
+                Child::Particles(next) => next.receiver = received,
+                Child::Meta(next) => next.receiver = source.is_some(),
+                _ => {}
+            }
             let ends = match &child {
                 Child::Sound { prepared, .. } => prepared.ends(),
-                _ => own_end.is_some() || release.is_some(),
+                _ => match source {
+                    Some((_, source)) => self.occurrences[source].ends,
+                    None => own_end.is_some() || release.is_some(),
+                },
             };
             if state && !last {
                 state_group = Some(StateGroup::Held(this));
@@ -726,7 +899,9 @@ impl Graph {
                 force_hard_stop,
                 gates,
                 selected: false,
+                chosen: placement.selection_group == 0,
                 scales: [1.; 3],
+                speed: placement.time_scale,
                 link: None,
                 ends,
                 orphan,
@@ -741,6 +916,12 @@ impl Graph {
                 accepts_parameters: receives,
                 child,
             });
+            if placement.selection_group != 0 {
+                self.choices[choice].member = match command.target {
+                    CommandTarget::Metaparticle(row) if state => Member::FirstState(this, row),
+                    _ => Member::Occurrence(this),
+                };
+            }
             let waits = counts && self.root_waits_for(scope);
             self.inherit_gaps(&*host, &named_visuals(effect, command.target), waits);
         }
@@ -753,6 +934,16 @@ impl Graph {
         pose: Option<ParticlePose>,
         rng: &mut ParticleRandom,
     ) -> Result<()> {
+        // A start rolls again, so what the last roll took has to go.
+        for choice in &mut self.choices {
+            choice.reached = false;
+            if let Member::Occurrence(index) = choice.member {
+                let occurrence = &mut self.occurrences[index];
+                if std::mem::take(&mut occurrence.selected) {
+                    occurrence.stop(false, mixer);
+                }
+            }
+        }
         if let Err(error) = self
             .occurrences
             .iter_mut()
@@ -780,16 +971,34 @@ impl Graph {
         self.started = false;
         for index in 0..self.occurrences.len() {
             self.occurrences[index].stop(hard, mixer);
-            self.pass_on(index, None);
+            self.pass_on(index, None, mixer);
         }
     }
 
     /// Moves particles an emitter passed on, and its wind-down, to the
     /// emitter it is linked to.
-    fn pass_on(&mut self, index: usize, rng: Option<&mut ParticleRandom>) {
+    fn pass_on(
+        &mut self,
+        index: usize,
+        rng: Option<&mut ParticleRandom>,
+        mixer: &mut ObjectSounds,
+    ) {
         let Some(target) = self.occurrences[index].link else {
             return;
         };
+        if let Child::Meta(source) = &mut self.occurrences[index].child {
+            let handoff = std::mem::take(&mut source.handoff);
+            let release = std::mem::take(&mut source.release_link);
+            if let Child::Meta(next) = &mut self.occurrences[target].child {
+                if let Some(rng) = rng {
+                    next.receive(handoff, rng);
+                }
+                if release {
+                    next.stop(false, mixer);
+                }
+            }
+            return;
+        }
         let (handoff, release) = match &mut self.occurrences[index].child {
             Child::Particles(source) => (
                 std::mem::take(&mut source.handoff),
@@ -914,18 +1123,22 @@ impl Graph {
         host: &mut dyn Host,
     ) -> Result<()> {
         if self.started {
-            self.select_scopes(pose, view);
+            self.select_scopes(pose, view, random);
         }
         for left in self.scopes.iter_mut().filter_map(|s| s.left.as_mut()) {
             *left -= seconds;
         }
         for index in 0..self.occurrences.len() {
             let occurrence = &mut self.occurrences[index];
-            let scales = occurrence.gates.iter().try_fold([1.; 3], |factor, gate| {
-                let child = gate.sample(pose, view.eye)?;
-                Some(std::array::from_fn(|i| factor[i] * child[i]))
-            });
-            let scales = scales.filter(|_| self.scopes[occurrence.scope].running);
+            // The bands around a nested visual zoom it and do not reach its
+            // contents as multipliers.
+            let scales = occurrence
+                .gates
+                .iter()
+                .try_fold([1.; 3], |_, gate| gate.sample(pose, view));
+            let holder = &self.scopes[occurrence.scope];
+            let zoom = holder.zoom;
+            let scales = scales.filter(|_| holder.running && occurrence.chosen);
             if self.started {
                 match (scales, occurrence.selected) {
                     (Some(_), false) => occurrence.start(mixer, Some(pose), random)?,
@@ -941,9 +1154,14 @@ impl Graph {
             // Particles, metaparticles and trails live in the world. Only
             // what is still to be born follows the owner.
             let frame = meta::Frame {
-                pose: IDENTITY,
+                pose: zoom,
                 local: from_swarm(world),
                 lod: occurrence.scales,
+            };
+            let zoomed = if zoom == IDENTITY {
+                world
+            } else {
+                compose(zoom, world)
             };
             if let Some(left) = &mut occurrence.release_left {
                 *left -= seconds;
@@ -954,6 +1172,7 @@ impl Graph {
                     }
                 }
             }
+            let seconds = seconds * occurrence.speed;
             match &mut occurrence.child {
                 Child::Particles(emitter) => {
                     emitter.advance(seconds, &frame, view, random, mixer, host)?;
@@ -961,7 +1180,7 @@ impl Graph {
                 Child::Sound { voice, .. } => {
                     if let Some(instance) = voice {
                         if instance.is_active(mixer) {
-                            instance.update(mixer, seconds, world.map(|row| row[3]));
+                            instance.update(mixer, seconds, zoomed.map(|row| row[3]));
                         } else {
                             *voice = None;
                         }
@@ -971,22 +1190,22 @@ impl Graph {
                     meta.advance(seconds, &frame, view, random, mixer, host)?;
                 }
                 Child::Ribbon(trail) => {
-                    trail.advance(seconds, IDENTITY, world, view, occurrence.scales);
+                    trail.advance(seconds, zoom, world, view, occurrence.scales);
                 }
                 Child::Sequence(sequence) => {
-                    sequence.advance(seconds, world, view, random, mixer, host)?;
+                    sequence.advance(seconds, zoomed, view, random, mixer, host)?;
                 }
-                Child::Model(model) => model.advance(world, occurrence.scales),
+                Child::Model(model) => model.advance(zoomed, occurrence.scales),
                 Child::Beam(beam) => beam.advance(
                     seconds,
-                    pose,
+                    compose(zoom, pose),
                     occurrence.parent,
                     view,
                     occurrence.scales,
                     random,
                 ),
             }
-            self.pass_on(index, Some(random));
+            self.pass_on(index, Some(random), mixer);
         }
         if self.is_running() {
             self.end_finished(mixer);
@@ -995,14 +1214,15 @@ impl Graph {
     }
 
     /// Runs every visual that its parent's LOD has just selected.
-    fn select_scopes(&mut self, pose: ParticlePose, view: View) {
+    fn select_scopes(&mut self, pose: ParticlePose, view: View, random: &mut ParticleRandom) {
         for index in 0..self.scopes.len() {
             let parent = self.scopes[index].parent;
             let selected = parent.map_or(true, |parent| self.scopes[parent].running)
+                && self.scopes[index].chosen
                 && self.scopes[index]
                     .gates
                     .iter()
-                    .all(|gate| gate.sample(pose, view.eye).is_some());
+                    .all(|gate| gate.sample(pose, view).is_some());
             let scope = &mut self.scopes[index];
             // A start forgets the selection but not what ran before it.
             if selected != scope.selected || !selected && scope.running {
@@ -1011,6 +1231,70 @@ impl Graph {
                 scope.left = scope.limit.filter(|_| selected);
             }
             scope.selected = selected;
+            if selected {
+                self.zoom_scope(index, pose, view);
+            }
+            self.choose(index, pose, view, random);
+        }
+    }
+
+    /// The size of the LOD band scales a nested visual about its own origin,
+    /// together with everything that lives in it.
+    fn zoom_scope(&mut self, index: usize, pose: ParticlePose, view: View) {
+        let scope = &self.scopes[index];
+        let Some(parent) = scope.parent else { return };
+        let outer = self.scopes[parent].zoom;
+        let band = scope.gates.last().and_then(|g| g.sample(pose, view));
+        let size = band.map_or(1., |[_, size, _]| size);
+        self.scopes[index].zoom = if size == 1. {
+            outer
+        } else {
+            let origin = compose(pose, scope.frame).map(|row| row[3]);
+            compose(
+                outer,
+                std::array::from_fn(|row| {
+                    std::array::from_fn(|column| match column {
+                        3 => origin[row] * (1. - size),
+                        _ if column == row => size,
+                        _ => 0.,
+                    })
+                }),
+            )
+        };
+    }
+
+    /// Rolls for the commands of a visual that the LOD has just reached.
+    fn choose(
+        &mut self,
+        scope: usize,
+        pose: ParticlePose,
+        view: View,
+        random: &mut ParticleRandom,
+    ) {
+        let running = self.scopes[scope].running;
+        let mut roll = Roll::default();
+        for choice in self.choices.iter_mut().filter(|c| c.scope == scope) {
+            let reached = running && choice.gate.sample(pose, view).is_some();
+            let before = std::mem::replace(&mut choice.reached, reached);
+            if before || !reached {
+                continue;
+            }
+            let chosen = roll.takes(choice.group, choice.chance, random);
+            match choice.member {
+                Member::Occurrence(index) => self.occurrences[index].chosen = chosen,
+                Member::Scope(index) => self.scopes[index].chosen = chosen,
+                // One of the first states is always taken.
+                Member::FirstState(index, row) if chosen => {
+                    let occurrence = &mut self.occurrences[index];
+                    occurrence.chosen = true;
+                    occurrence.states[0] = CommandTarget::Metaparticle(row);
+                    if let Child::Meta(meta) = &mut occurrence.child {
+                        meta.begin_with(row);
+                    }
+                }
+                Member::FirstState(..) => {}
+                Member::Nothing => {}
+            }
         }
     }
 
@@ -1034,7 +1318,7 @@ impl Graph {
                     if self.is_within(self.occurrences[member].scope, index) {
                         self.occurrences[member].selected = false;
                         self.occurrences[member].stop(true, mixer);
-                        self.pass_on(member, None);
+                        self.pass_on(member, None, mixer);
                     }
                 }
             }
@@ -1332,16 +1616,19 @@ impl<'a> Ends<'a> {
 }
 
 /// Whether the placement lets a component run for the time in its row, or for
-/// that time over a factor. Only a beam is known to take the time scale as one.
+/// that time over the time scale.
 fn plain_timing(command: &VisualCommand) -> bool {
     const KNOWN: u32 =
         PLACEMENT_OPTIONAL | emitter::LINK | emitter::LINK_END | STATE | LAST_STATE | (1 << 5);
     let placement = &command.placement;
     let scale = placement.time_scale;
+    let chained = placement.flags & emitter::LINK != 0
+        && matches!(command.target, CommandTarget::Metaparticle(_));
     placement.flags & !KNOWN == 0
+        && !chained
         && placement.app_flags_mask == 0
         && placement.selection_group == 0
-        && (scale == 1. || scale > 0. && matches!(command.target, CommandTarget::Beam(_)))
+        && (scale == 1. || scale > 0. && !matches!(command.target, CommandTarget::Visual(_)))
 }
 
 /// The commands of the state group around one of its members.
@@ -1427,11 +1714,107 @@ fn checked_distances(own: &[f32]) -> Result<&[f32]> {
     Ok(distances)
 }
 
+/// Whether the component passes its particles on to a linked one after it.
+fn hands_over(command: &VisualCommand) -> bool {
+    command.placement.flags & (emitter::LINK | emitter::LINK_END) == emitter::LINK
+}
+
+/// Checks the whole chain of a metaparticle: its members are metaparticles
+/// that carry one visual, and each of them can be reproduced.
+fn check_link(effect: &ParticleEffect, commands: &[VisualCommand], index: usize) -> Result<()> {
+    let linked = |i: usize| {
+        let command = commands.get(i)?;
+        (command.placement.flags & emitter::LINK != 0).then_some(command)
+    };
+    let CommandTarget::Metaparticle(row) = commands[index].target else {
+        return Ok(());
+    };
+    if linked(index).is_none() {
+        return Ok(());
+    }
+    let visual = &effect.metaparticles[row].component;
+    let mut first = index;
+    while first > 0 && linked(first - 1).is_some_and(hands_over) {
+        first -= 1;
+    }
+    for command in (first..).map_while(linked) {
+        let CommandTarget::Metaparticle(row) = command.target else {
+            anyhow::bail!("unsupported chain of metaparticles and other components");
+        };
+        let row = &effect.metaparticles[row];
+        ensure!(
+            row.component.eq_ignore_ascii_case(visual) || row.component.is_empty(),
+            "unsupported change of the visual in a chain of metaparticles"
+        );
+        meta::validate(row, &command.placement).context("chain of metaparticles")?;
+        if !hands_over(command) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn check_lod_scales(placement: &ComponentPlacement) -> Result<()> {
     let width = usize::from(placement.lod[1].saturating_sub(placement.lod[0]));
     ensure!(
         placement.lod_scales.len() <= 1 || placement.lod_scales.len() > width,
         "incomplete Swarm LOD scales"
+    );
+    Ok(())
+}
+
+/// A roll takes whole components, never one link of a chain.
+fn check_selection(placement: &ComponentPlacement) -> Result<()> {
+    const JOINED: u32 = emitter::LINK | emitter::LINK_END;
+    ensure!(
+        placement.selection_group == 0 || placement.flags & JOINED == 0,
+        "unsupported Swarm selection of a linked emitter"
+    );
+    Ok(())
+}
+
+/// A roll over states picks the one that a metaparticle begins with. The
+/// states without a selection group follow it.
+fn check_selected_states(commands: &[VisualCommand], index: usize) -> Result<()> {
+    let states = state_group(commands, index);
+    let chosen = |command: &&VisualCommand| command.placement.selection_group != 0;
+    if !states.iter().any(|command| chosen(&command)) {
+        return Ok(());
+    }
+    let count = states.iter().take_while(chosen).count();
+    let (first, rest) = states.split_at(count);
+    let place = |command: &VisualCommand| ComponentPlacement {
+        selection_chance: 0,
+        ..command.placement.clone()
+    };
+    let sum: u32 = first
+        .iter()
+        .map(|command| u32::from(command.placement.selection_chance))
+        .sum();
+    ensure!(
+        sum == u32::from(u16::MAX)
+            && !rest.iter().any(|command| chosen(&command))
+            && first.iter().all(|command| {
+                matches!(command.target, CommandTarget::Metaparticle(_))
+                    && place(command) == place(&first[0])
+            }),
+        "unsupported Swarm selection of a state"
+    );
+    Ok(())
+}
+
+/// The states of a group share one component, which has one time scale and one
+/// place in a chain.
+fn check_state_placement(command: &VisualCommand) -> Result<()> {
+    let placement = &command.placement;
+    ensure!(
+        placement.time_scale == 1.,
+        "unsupported time scale of a Swarm state"
+    );
+    ensure!(
+        placement.flags & emitter::LINK == 0
+            || !matches!(command.target, CommandTarget::Metaparticle(_)),
+        "unsupported chain of metaparticles"
     );
     Ok(())
 }
@@ -1446,6 +1829,8 @@ fn check_state(
         slots.first().map(std::mem::discriminant) == Some(std::mem::discriminant(&command.target)),
         "mixed command types in a Swarm state group"
     );
+    check_state_placement(command)?;
+    check_selection(&command.placement)?;
     match command.target {
         CommandTarget::Particle(i) => emitter::validate(&effect.emitters[i], &command.placement)
             .with_context(|| format!("Swarm particle emitter {i}")),
@@ -1463,17 +1848,13 @@ fn nested_visual<'a>(
     placement: &ComponentPlacement,
 ) -> Result<&'a VisualNode> {
     check_lod_scales(placement)?;
-    ensure_neutral_modifiers(placement)?;
+    ensure_plain_placement(placement)?;
     let node = effect
         .subvisuals
         .get(index)
         .context("invalid nested visual reference")?;
     ensure!(node.seed == 0, "unsupported nested visual random seed");
-    ensure!(
-        node.flags & (1 << 20) == 0,
-        "unsupported nested Swarm distance mode"
-    );
-    checked_distances(&node.lod_distances)?;
+    Bounds::nested(node)?;
     Ok(node)
 }
 
@@ -1485,6 +1866,12 @@ fn build_child(
 ) -> Result<Child> {
     let placement = &command.placement;
     check_lod_scales(placement)?;
+    check_selection(placement)?;
+    let speed = placement.time_scale;
+    ensure!(
+        speed.is_finite() && speed > 0.,
+        "invalid Swarm time scale {speed}"
+    );
     Ok(match command.target {
         CommandTarget::Particle(index) => Child::Particles(Box::new(
             emitter::Emitter::new(effect.clone(), index, placement, host)
@@ -1535,7 +1922,11 @@ fn prepared_sound(
     index: usize,
     placement: &ComponentPlacement,
 ) -> Result<PreparedSwarmSound> {
-    ensure_neutral_modifiers(placement)?;
+    ensure_plain_placement(placement)?;
+    ensure!(
+        placement.selection_group == 0 && placement.lod_scales.iter().all(|v| *v == [1.; 3]),
+        "unsupported sound placement modifiers"
+    );
     let sound = effect
         .sounds
         .get(index)
@@ -1587,6 +1978,8 @@ const PLACEMENT_OPTIONAL: u32 = 1;
 /// Placement flags: the component is one state of a group, and the last one.
 const STATE: u32 = 1 << 3;
 const LAST_STATE: u32 = 1 << 4;
+/// Visual flag: the LOD of the visual depends on its place in the view.
+const VIEW_LOD: u32 = 1 << 20;
 /// Visual flag: the visual keeps running after its last component finished.
 const PERSISTENT: u32 = 1 << 5;
 /// Visual flag: every stop is a hard one.
@@ -1595,16 +1988,14 @@ const ALWAYS_HARD_STOP: u32 = 1 << 6;
 const GAME_TIME: u32 = 1 << 13;
 const REAL_TIME: u32 = 1 << 14;
 
-fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {
+fn ensure_plain_placement(p: &ComponentPlacement) -> Result<()> {
     ensure!(
         p.flags & !(PLACEMENT_OPTIONAL | 32) == 0
             && p.app_flags_mask == 0
-            && p.selection_group == 0
             && p.time_scale == 1.
             && p.emit_scale == [1.; 2]
             && p.alpha_scale == [1.; 2]
-            && p.size_scale == [1.; 2]
-            && p.lod_scales.iter().all(|v| *v == [1.; 3]),
+            && p.size_scale == [1.; 2],
         "unsupported nested visual or sound modifiers"
     );
     Ok(())
@@ -1713,6 +2104,9 @@ pub(super) mod tests {
             let [height, along_x, along_z] = self.ground.context("no ground")?;
             Ok(height + along_x * x + along_z * z)
         }
+        fn water_height(&self, position: [f32; 3]) -> Result<f32> {
+            self.snow_ground(position)
+        }
     }
 
     /// The texture instance of every sprite the graph would draw.
@@ -1816,18 +2210,58 @@ pub(super) mod tests {
         Ok(())
     }
 
+    fn from(eye: [f32; 3]) -> View {
+        View {
+            eye,
+            forward: [0., 0., 1.],
+        }
+    }
+
+    fn bounds(distances: &[f32]) -> Bounds {
+        Bounds::new(0, distances, [0.; 3]).unwrap()
+    }
+
+    #[test]
+    fn a_visual_behind_the_camera_counts_as_a_farther_one() -> Result<()> {
+        // The bounds of the fireworks: the origin is 100 ahead, abeam, behind.
+        let gate = Gate {
+            parent: IDENTITY,
+            bounds: Bounds::new(VIEW_LOD, &[0., 150., 250., 400.], [200., 0., 1.])?,
+            range: [1, 4],
+            scales: [0., 1., 2., 3.].map(|x| [x; 3]).to_vec(),
+            band: None,
+        };
+        let at = |eye| gate.sample(IDENTITY, from(eye)).map(|s| s[0]);
+        for (eye, expected) in [
+            ([0., 0., -100.], 100. / 150.),
+            ([100., 0., 0.], 1.5),
+            ([0., 0., 100.], 2. + 50. / 150.),
+        ] {
+            let scale = at(eye).context("a level")?;
+            assert!((scale - expected).abs() < 1e-4, "{eye:?}: {scale}");
+        }
+        assert!(Bounds::new(VIEW_LOD, &[0., 1.], [0., 1., 1.]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn lod_end_is_exclusive_and_scales_interpolate_inside_each_distance_band() {
         let gate = Gate {
             parent: IDENTITY,
-            distances: Arc::from([10., 40., 120., 200.]),
+            bounds: bounds(&[10., 40., 120., 200.]),
             range: [1, 3],
             scales: vec![[1.; 3], [0.5, 1., 1.5], [0., 1., 2.]],
             band: None,
         };
-        assert_eq!(gate.sample(IDENTITY, [25., 0., 0.]), Some([0.75, 1., 1.25]));
-        assert_eq!(gate.sample(IDENTITY, [40., 0., 0.]), Some([0.5, 1., 1.5]));
-        assert_eq!(gate.sample(IDENTITY, [120., 0., 0.]), None);
+        assert_eq!(
+            gate.sample(IDENTITY, from([25., 0., 0.])),
+            Some([0.75, 1., 1.25])
+        );
+        assert_eq!(
+            gate.sample(IDENTITY, from([40., 0., 0.])),
+            Some([0.5, 1., 1.5])
+        );
+        assert_eq!(gate.sample(IDENTITY, from([120., 0., 0.])), None);
     }
 
     #[test]
@@ -1836,22 +2270,22 @@ pub(super) mod tests {
         assert_eq!(lod_distances(&[10., 40.]), [10., 40.]);
         let gate = Gate {
             parent: IDENTITY,
-            distances: Arc::from(MANAGER_LOD_DISTANCES),
+            bounds: bounds(&[]),
             range: [1, 2],
             scales: vec![[1.; 3], [0.; 3]],
             band: None,
         };
-        assert_eq!(gate.sample(IDENTITY, [50., 0., 0.]), Some([0.5; 3]));
-        assert!(gate.sample(IDENTITY, [99.9, 0., 0.]).is_some());
-        assert_eq!(gate.sample(IDENTITY, [100., 0., 0.]), None);
+        assert_eq!(gate.sample(IDENTITY, from([50., 0., 0.])), Some([0.5; 3]));
+        assert!(gate.sample(IDENTITY, from([99.9, 0., 0.])).is_some());
+        assert_eq!(gate.sample(IDENTITY, from([100., 0., 0.])), None);
         let far = Gate {
             range: [2, 3],
             scales: vec![[2.; 3]],
             ..gate
         };
-        assert_eq!(far.sample(IDENTITY, [100., 0., 0.]), Some([2.; 3]));
-        assert_eq!(far.sample(IDENTITY, [5000., 0., 0.]), Some([2.; 3]));
-        assert_eq!(far.sample(IDENTITY, [10., 0., 0.]), None);
+        assert_eq!(far.sample(IDENTITY, from([100., 0., 0.])), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, from([5000., 0., 0.])), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, from([10., 0., 0.])), None);
     }
 
     /// Exercise each branch independently, including the sounds and the
@@ -1991,6 +2425,51 @@ pub(super) mod tests {
         for graph in &mut graphs {
             graph.stop(true, &mut mixer);
             assert!(drawables(graph).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed Seasons Swarm library"]
+    fn installed_lightning_is_drawn_completely() -> Result<()> {
+        for name in [
+            "ep8LightningArc",
+            "ep8LightningMetaVertHit",
+            "ep8LightningMetaVertHit2",
+            "ep8LightningMetaVertHit3",
+            "ep8LightningMetaVertHit4",
+            "ep8LightningHit",
+            "ep8Lightning",
+        ] {
+            let mut host = TestHost {
+                installed: true,
+                ..TestHost::default()
+            };
+            let source = resolve(&mut host, &name.to_ascii_lowercase())?.context(name)?;
+            let mut graph = Graph::new(source, &mut host)?;
+            assert_eq!(graph.gaps.parts, Vec::<String>::new(), "{name}");
+            let mut random = ParticleRandom::new(31);
+            let mut mixer = ObjectSounds::default();
+            graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+            let view = View {
+                eye: [0., 1., -20.],
+                forward: [0., 0., 1.],
+            };
+            let mut strips = 0;
+            let mut sprites = 0;
+            for _ in 0..60 {
+                graph.advance(1. / 30., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+                graph.visit([1.; 4], &mut |_, drawable| match drawable.ribbon {
+                    Some(quad) => {
+                        assert!(quad.corners.iter().flatten().all(|v| v.is_finite()));
+                        strips += 1;
+                    }
+                    None => sprites += 1,
+                });
+            }
+            assert!(sprites > 0, "{name}");
+            let is_strip = !name.contains("MetaVert");
+            assert!(!is_strip || strips > 0, "{name}");
         }
         Ok(())
     }
@@ -2431,6 +2910,64 @@ pub(super) mod tests {
         assert!(!stage.graph.started && !stage.graph.stopping);
     }
 
+    /// The clock of a component runs at the time scale of its placement: the
+    /// burst that ends after four updates takes two at double speed.
+    #[test]
+    fn a_time_scale_drives_the_clock_of_any_component() {
+        let updates = |scale: f32| {
+            let mut command = burst(0, 3);
+            command.placement.time_scale = scale;
+            let mut stage = started(0, vec![command], vec![]);
+            (1..100)
+                .find(|_| {
+                    stage.step(NEAR);
+                    !stage.graph.is_live()
+                })
+                .unwrap_or(100)
+        };
+        let plain = updates(1.);
+        assert!(updates(2.) < plain && updates(0.5) > plain, "{plain}");
+    }
+
+    #[test]
+    fn a_metaparticle_linked_to_nobody_plays_alone() {
+        use emitter::{LINK, LINK_END};
+        let mut row = super::super::meta::tests::row(0, "child");
+        row.flags = 0;
+        let mut effect = super::super::meta::tests::effect_with(vec![row], Vec::new());
+        effect.emitters = vec![];
+        let check = |flags: &[u32]| {
+            let commands: Vec<_> = flags.iter().map(|&flags| burst(flags, 3)).collect();
+            (0..commands.len()).all(|index| check_link(&effect, &commands, index).is_ok())
+        };
+        assert!(check(&[LINK, 0]) && check(&[LINK | LINK_END, LINK]) && check(&[LINK, LINK]));
+        let mut commands = vec![burst(LINK, 3), burst(LINK | LINK_END, 3)];
+        commands[1].target = CommandTarget::Ribbon(0);
+        assert!(check_link(&effect, &commands, 0).is_err());
+    }
+
+    /// The first metaparticle passes its visuals on when they have lived out; the second bears none and winds down after the first.
+    #[test]
+    fn linked_metaparticles_pass_on_their_visuals() -> Result<()> {
+        use emitter::{LINK, LINK_END};
+        let chain = vec![burst(LINK, 3), burst(LINK | LINK_END, 3)];
+        let mut stage = started(0, chain, vec![]);
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            stage.step(NEAR);
+            let held = |index: usize| match &stage.graph.occurrences[index].child {
+                Child::Meta(meta) => meta.rocks(),
+                _ => 0,
+            };
+            seen.push([held(0), held(1)]);
+        }
+        // The second one would bear its first visual together with the first one.
+        let first = |index: usize| seen.iter().position(|held| held[index] > 0);
+        assert!(first(0) < first(1) && first(1).is_some(), "{seen:?}");
+        assert!(!stage.graph.is_live(), "{seen:?}");
+        Ok(())
+    }
+
     #[test]
     fn a_component_with_placement_bit_zero_does_not_keep_its_visual() {
         for (flags, last) in [(PLACEMENT_OPTIONAL, false), (0, true)] {
@@ -2454,17 +2991,130 @@ pub(super) mod tests {
     fn placement_bit_zero_is_accepted_on_a_nested_visual_or_sound() {
         let mut placement = super::super::meta::tests::placement();
         placement.flags = PLACEMENT_OPTIONAL;
-        assert!(ensure_neutral_modifiers(&placement).is_ok());
+        assert!(ensure_plain_placement(&placement).is_ok());
         // Bit five suppresses the forwarding of parameters independently of transforms.
         placement.flags = 1 << 5;
-        assert!(ensure_neutral_modifiers(&placement).is_ok());
+        assert!(ensure_plain_placement(&placement).is_ok());
         for flags in [1 << 1, 1 << 3] {
             placement.flags = flags;
-            assert!(ensure_neutral_modifiers(&placement).is_err(), "{flags:#x}");
+            assert!(ensure_plain_placement(&placement).is_err(), "{flags:#x}");
         }
         placement.flags = PLACEMENT_OPTIONAL;
         placement.time_scale = 2.;
-        assert!(ensure_neutral_modifiers(&placement).is_err());
+        assert!(ensure_plain_placement(&placement).is_err());
+    }
+
+    /// The groups of the lightning: the chances of each kind of component sum
+    /// up to 65535, and both kinds share one group.
+    fn grouped(chances: &[u16]) -> Vec<VisualCommand> {
+        chances
+            .iter()
+            .map(|&chance| {
+                let mut command = burst(0, 2);
+                command.placement.selection_group = 1;
+                command.placement.selection_chance = chance;
+                command
+            })
+            .collect()
+    }
+
+    fn active(stage: &Stage) -> Vec<usize> {
+        let occurrences = stage.graph.occurrences.iter().enumerate();
+        occurrences
+            .filter(|(_, o)| o.child.is_active())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn a_selection_group_starts_one_component_and_all_past_a_full_sum() {
+        const QUARTERS: [u16; 4] = [16384, 16384, 16384, 16383];
+        let mut firsts = std::collections::BTreeSet::new();
+        for seed in 1..60 {
+            let chances = [QUARTERS, QUARTERS].concat();
+            let mut stage = started(0, grouped(&chances), Vec::new());
+            stage.random = ParticleRandom::new(seed);
+            stage.step(NEAR);
+            let shown = active(&stage);
+            let (first, rest) = shown.split_first().unwrap();
+            firsts.insert(*first);
+            assert_eq!(rest, [4, 5, 6, 7], "{seed}");
+        }
+        assert_eq!(firsts.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    /// The roll picks the row that the metaparticle begins with; the states
+    /// without a group follow and keep their numbers.
+    #[test]
+    fn a_roll_over_states_picks_the_first_one() -> Result<()> {
+        let group = |chance: u16| {
+            let mut commands = grouped(&[32768, chance, 0]);
+            for command in &mut commands {
+                command.placement.flags |= STATE;
+            }
+            commands[1].target = CommandTarget::Metaparticle(1);
+            commands[2].placement.selection_group = 0;
+            commands
+        };
+        assert!(check_selected_states(&group(32767), 0).is_ok());
+        assert!(check_selected_states(&group(32766), 0).is_err());
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1..40 {
+            let mut stage = started(0, group(32767), Vec::new());
+            stage.random = ParticleRandom::new(seed);
+            stage.step(NEAR);
+            assert_eq!(active(&stage), [0], "{seed}");
+            let [CommandTarget::Metaparticle(first), _] = stage.graph.occurrences[0].states[..]
+            else {
+                anyhow::bail!("not two states");
+            };
+            seen.insert(first);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_selection_is_rolled_when_the_lod_reaches_it() {
+        let mut stage = started(0, grouped(&[32768, 32767]), Vec::new());
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            stage.restart();
+            stage.step(NEAR);
+            let shown = active(&stage);
+            assert_eq!(shown.len(), 1);
+            stage.step(NEAR);
+            assert_eq!(active(&stage), shown);
+            seen.extend(shown);
+            stage.graph.stop(true, &mut stage.mixer);
+        }
+        assert_eq!(seen.len(), 2);
+        stage.restart();
+        stage.step(FAR);
+        assert!(active(&stage).is_empty());
+    }
+
+    #[test]
+    fn a_nested_visual_that_the_roll_left_out_stays_silent() {
+        let mut nested = grouped(&[0, 0]);
+        for (index, command) in nested.iter_mut().enumerate() {
+            command.target = CommandTarget::Visual(index);
+        }
+        nested[1].placement.selection_chance = u16::MAX;
+        let node = |row| {
+            let mut inner = burst(0, 2);
+            inner.target = CommandTarget::Metaparticle(row);
+            VisualNode {
+                flags: 0,
+                seed: 0,
+                lod_distances: vec![0., 100., 200.],
+                extended_lod_weights: [0.; 3],
+                commands: vec![inner],
+            }
+        };
+        let mut stage = started(0, nested, vec![node(0), node(1)]);
+        stage.step(NEAR);
+        assert_eq!(active(&stage), [1]);
     }
 
     /// A burst this runtime cannot reproduce: row 1 of `mixed`.
@@ -2707,7 +3357,7 @@ pub(super) mod tests {
         assert_eq!(nested_end(slow, vec![emit(0, 1)])?, (Some(8.), false));
         let mut inner = emit(0, 1);
         slow(&mut inner);
-        assert_eq!(nested_end(|_| (), vec![inner])?, (Some(8.), false));
+        assert_eq!(nested_end(|_| (), vec![inner])?, (Some(8.), true));
         let chosen = |command: &mut VisualCommand| command.placement.selection_group = 1;
         assert!(!nested_end(chosen, vec![emit(0, 1)])?.1);
         // The second one also gets the particles of the first.
@@ -2993,6 +3643,9 @@ pub(super) mod tests {
             }
             fn snow_ground(&self, position: [f32; 3]) -> Result<f32> {
                 self.inner.snow_ground(position)
+            }
+            fn water_height(&self, position: [f32; 3]) -> Result<f32> {
+                self.inner.water_height(position)
             }
         }
         let vfs = crate::resources::player_vfs()?;

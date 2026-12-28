@@ -117,6 +117,26 @@ namespace OpenHood.Compat
             "String", "ProductVersion");
         private static readonly LiveMember Summon = LiveMember.Value(Portal + "+SummonTimeTraveler", "Singleton");
 
+        // The town: police, fame, roles and a trip.
+        private const string Kegger = "Situations.JuiceKeggerParty";
+        private const string Follower = "Roles.RolePaparazzi+FollowCelebrity";
+        private static readonly LiveMember CallPolice = LiveMember.Method(Kegger, "MakePoliceShowUp", "Boolean");
+        private static readonly LiveMember InBuilding = LiveMember.Value(Sim, "RabbitHoleCurrent");
+        private static readonly LiveMember ArrestSim = LiveMember.Method("Situations.SimArrestSituation", "Create",
+            "Core.Lot", Sim, "Abstracts.RabbitHole");
+        private static readonly LiveMember FameOf = LiveMember.Value(Description, "CelebrityManager");
+        private static readonly LiveMember SetFame = LiveMember.Method("CelebritySystem.CelebrityManager",
+            "ForceSetLevel", "UInt32");
+        private static readonly LiveMember Fame = LiveMember.Value("CelebritySystem.CelebrityManager", "Level");
+        private static readonly LiveMember FollowFame = LiveMember.Value(Follower, "Singleton");
+        private static readonly LiveMember RolesOf = LiveMember.Method("Roles.RoleManager", "GetRolesOfType", RoleType);
+        private static readonly LiveMember ActiveRole = LiveMember.Value(Role, "IsActive");
+        private static readonly LiveMember InRole = LiveMember.Value(Role, "SimInRole");
+        private static readonly LiveMember FillRoles = LiveMember.Value("Roles.RoleManager", "sForceSimulate");
+        private static readonly LiveMember LotKind = LiveMember.Value("Core.Lot", "CommercialLotSubType");
+        private static readonly LiveMember Entry = LiveMember.Method("Core.Lot", "EntryPoint");
+        private static readonly LiveMember Lots = LiveMember.Value("Core.LotManager", "AllLots");
+
         // The kind and the intensity: snow-heavy is a blizzard.
         internal static bool Storm(LiveEvent run, out object wanted)
         {
@@ -201,6 +221,107 @@ namespace OpenHood.Compat
                     game.Call(Reserve, go, place[1]);
                     LiveEventSteps.Enqueue(run, go, sim);
                 }
+            });
+        }
+
+        // The game draws lots for it every hour of the party. The police then
+        // come in half an hour.
+        internal static void PartyPolice(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP9");
+            object party = LiveEventSteps.Situation(run, Kegger);
+            LiveEventSteps.Require(run, party != null, "no juice party goes on");
+            LiveEventSteps.Situations(run, "Situations.PoliceBreakJuiceKeggerPartySituation",
+                () => run.Game.Call(CallPolice, party, true),
+                () => LiveEventSteps.Situation(run, Kegger) == party ? "the police are called"
+                    : run.End("the party ended before the police came"));
+        }
+
+        // The police only take a Sim out of a building, so without the selected
+        // Sim inside one it is any other Sim that is.
+        internal static void Arrest(LiveEvent run)
+        {
+            var game = run.Game;
+            object selected = LiveEventSteps.Selected(run);
+            var sims = LiveGame.Items(game.Get(LiveEventSteps.Actors));
+            sims.Insert(0, selected);
+            object sim = sims.Find(item => game.Get(InBuilding, item) != null);
+            LiveEventSteps.Require(run, sim != null, "no Sim is inside such a building");
+            object building = game.Get(InBuilding, sim);
+            LiveEventSteps.Situations(run, "Situations.SimArrestSituation", () => game.Call(ArrestSim, null,
+                game.Get(LiveEventSteps.LotCurrent, building), sim, building), null);
+        }
+
+        internal static void Celebrity(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP3");
+            var game = run.Game;
+            uint level = 3;
+            LiveEventSteps.Require(run, run.Argument == null || uint.TryParse(run.Argument, NumberStyles.None,
+                CultureInfo.InvariantCulture, out level) && level <= 5, "'" + run.Argument + "' is no level from 0 to 5");
+            object sim = LiveEventSteps.Selected(run), fame = game.Get(FameOf, game.Description(sim));
+            LiveEventSteps.Require(run, fame != null, game.Name(sim) + " has no fame to change");
+            game.Call(SetFame, fame, level);
+            LiveEventSteps.Require(run, (uint)game.Get(Fame, fame) == level,
+                "the game does not let " + game.Name(sim) + " be famous");
+            run.Follow(() => new[] { sim }, () => run.End("the Sim has " + level + " stars"));
+        }
+
+        // What a paparazzo does by itself when it picks the lot of a famous Sim.
+        internal static void Paparazzi(LiveEvent run)
+        {
+            LiveEventSteps.Pack(run, "EP3");
+            object sim = LiveEventSteps.Selected(run), paparazzo = Filled(run, "Paparazzi").Find(item => true);
+            LiveEventSteps.Require(run, paparazzo != null, "no paparazzo is in the world");
+            LiveEventSteps.Interactions(run, Follower,
+                () => LiveEventSteps.Interact(run, FollowFame, sim, paparazzo));
+        }
+
+        private static List<object> Filled(LiveEvent run, object kind)
+        {
+            var game = run.Game;
+            return LiveGame.Items(game.Call(RolesOf, null, kind))
+                .FindAll(role => game.Is(ActiveRole, role) && game.Get(InRole, role) != null)
+                .ConvertAll(role => game.Get(InRole, role));
+        }
+
+        // The game fills its roles every two hours. Now it does so at once.
+        internal static void FillRole(LiveEvent run)
+        {
+            var game = run.Game;
+            object kind = LiveEventSteps.Choose(run, RoleType, "Tourist");
+            LiveEventSteps.Require(run, game.Call(DataOf, null, kind, true) != null, "this town has no role of a " + kind);
+            game.Set(FillRoles, null, true);
+            long until = (long)game.Get(Ticks, game.Call(After, null, game.Call(Now, null), "Hours", 6f));
+            run.Follow(() => Filled(run, kind), () =>
+            {
+                int count = Filled(run, kind).Count;
+                string state = count == 0 ? "no " + kind + " is in the world" : count + " " + kind + " in the world";
+                return (long)game.Get(Ticks, game.Call(Now, null)) >= until ? run.End(state) : state;
+            });
+        }
+
+        // Festivals, bars and the sea are not on the home lot.
+        internal static void Go(LiveEvent run)
+        {
+            var game = run.Game;
+            object sim = LiveEventSteps.Selected(run);
+            var lots = new Dictionary<string, object>();
+            foreach (object lot in LiveGame.Items(game.Get(Lots)))
+            {
+                string kind = game.Get(LotKind, lot).ToString();
+                if (kind != "kCommercialUndefined" && !lots.ContainsKey(kind.Substring(1)))
+                    lots.Add(kind.Substring(1), lot);
+            }
+            LiveEventSteps.Require(run, lots.Count != 0, "the town has no community lot");
+            object chosen = lots[LiveEventSteps.Choose(run, lots.Keys, null)];
+            LiveEventSteps.Interactions(run, Teleport, () =>
+            {
+                object go = LiveEventSteps.Create(run, game.Get(TeleportTo), game.Get(TerrainOf), sim);
+                var place = new[] { sim, game.Call(Entry, chosen), game.Get(Forward, sim) };
+                LiveEventSteps.Require(run, (bool)game.Call(Near, null, place), "no room at the entry of the lot");
+                game.Call(Reserve, go, place[1]);
+                LiveEventSteps.Enqueue(run, go, sim);
             });
         }
 

@@ -4,7 +4,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context as _, Result};
 use oh_formats::{swarm::Surface, types};
 use oh_world::particles::{ParticlePose, ParticleRandom};
 
@@ -27,12 +27,15 @@ pub(super) const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 /// The ground with the snow on it. It neither stops nor kills particles.
 pub(super) const SNOW_SURFACE: u64 = 0xd567_204e;
 
+/// The level water below the emitter.
+pub(super) const WATER_SURFACE: u64 = 0x0db6_3d03;
+
 pub(super) const SURFACE_COLLIDES: u32 = 1;
 /// Any of these places a particle on the surface at its birth.
 const SURFACE_PLACES: u32 = 0x0e;
 
-pub(super) fn supported_snow(surface: &Surface) -> bool {
-    surface.id == SNOW_SURFACE
+pub(super) fn supported_ground(surface: &Surface) -> bool {
+    matches!(surface.id, SNOW_SURFACE | WATER_SURFACE)
         && surface.points.len() <= 1
         && surface.flags & !(SURFACE_COLLIDES | SURFACE_PLACES) == 0
 }
@@ -50,26 +53,43 @@ pub(super) fn report_groundless(error: &anyhow::Error) {
     }
 }
 
-/// Puts a newborn particle on the ground below it. Particles live in world
-/// coordinates here; a moving frame has no known ground.
+/// Puts a newborn particle on the ground below it or on the water that its
+/// emitter found at its first update. The frame may move and scale the
+/// particles; a turned one has no known ground.
 pub(super) fn place_on_ground(
     surfaces: &[Surface],
+    water: Option<f32>,
     frame: &Frame,
     position: &mut [f32; 3],
     host: &dyn Host,
 ) -> Result<()> {
     for surface in surfaces {
-        if surface.id == SNOW_SURFACE && surface.flags & SURFACE_PLACES != 0 {
+        if supported_ground(surface) && surface.flags & SURFACE_PLACES != 0 {
+            let scale = frame.pose[1][1];
             ensure!(
-                frame.pose == super::graph::IDENTITY,
-                "unsupported snow surface in a moving frame"
+                scale > 0.
+                    && (0..3).all(|row| {
+                        (0..3).all(|column| {
+                            frame.pose[row][column] == if row == column { scale } else { 0. }
+                        })
+                    }),
+                "unsupported snow or water surface in a turned frame"
             );
-            let [x, y, z] = *position;
+            let level = if surface.id == WATER_SURFACE {
+                water.context("unresolved Swarm water")?
+            } else {
+                host.snow_ground(world_point(&frame.pose, *position))?
+            };
             let lift = surface.points.first().map_or(0., |point| point[0]);
-            position[2] = host.snow_ground([-x, z, y])? + lift;
+            position[2] = (level + lift - frame.pose[1][3]) / scale;
         }
     }
     Ok(())
+}
+
+/// The world image of a point in the Swarm basis of a frame.
+fn world_point(pose: &ParticlePose, [x, y, z]: [f32; 3]) -> [f32; 3] {
+    transform_point(pose, [-x, z, y])
 }
 
 /// A storey binding can be present with its collision response disabled.
@@ -273,9 +293,10 @@ fn crossed(from: [f32; 2], to: [f32; 2], a: [f32; 2], b: [f32; 2]) -> Option<[f3
 
 pub(super) struct Surfaces {
     planes: Vec<Option<Plane>>,
+    water: Option<f32>,
     building: Option<(Arc<Building>, i32)>,
-    owner: ParticlePose,
-    scale: f32,
+    /// The frame of the particles at the last update.
+    pose: ParticlePose,
 }
 
 impl Surfaces {
@@ -284,16 +305,11 @@ impl Surfaces {
         surfaces: &[Surface],
         host: &mut dyn Host,
     ) -> Result<Self> {
-        let [x, y, z] = frame.local.map(|row| row[3]);
-        let origin = [
-            frame.pose[0][3] - x,
-            frame.pose[1][3] + z,
-            frame.pose[2][3] + y,
-        ];
+        let origin = world_point(&frame.pose, frame.local.map(|row| row[3]));
         let mut building = None;
         if surfaces
             .iter()
-            .any(|s| !matches!(s.id, PLANE_SURFACE | SNOW_SURFACE))
+            .any(|s| !(s.id == PLANE_SURFACE || supported_ground(s)))
         {
             let lot = host.lot_at(origin)?;
             if lot != 0 {
@@ -305,7 +321,23 @@ impl Surfaces {
             .iter()
             .map(|s| (s.id == PLANE_SURFACE).then(|| Plane::new(s, frame)))
             .collect();
+        if surfaces.iter().any(|s| s.id == WATER_SURFACE) {
+            contacts.water = host
+                .water_height(origin)
+                .map_err(|error| report_groundless(&error))
+                .ok();
+        }
         Ok(contacts)
+    }
+
+    /// The size of an LOD band can move the frame after the storey was found.
+    pub(super) fn follow(&mut self, frame: &Frame) {
+        self.pose = frame.pose;
+    }
+
+    /// The height of the water below the emitter at its first update.
+    pub(super) fn water(&self) -> Option<f32> {
+        self.water
     }
 
     fn register(
@@ -317,14 +349,11 @@ impl Surfaces {
             Some(lot) => lot.level(origin)?.map(|level| (lot, level)),
             None => None,
         };
-        let (rotation, scale) = split(&pose);
-        let owner =
-            std::array::from_fn(|i| [rotation[i][0], rotation[i][1], rotation[i][2], pose[i][3]]);
         Ok(Self {
             planes: Vec::new(),
+            water: None,
             building,
-            owner,
-            scale,
+            pose,
         })
     }
 
@@ -340,7 +369,7 @@ impl Surfaces {
         rng: &mut ParticleRandom,
     ) -> Result<Option<usize>> {
         for (index, surface) in surfaces.iter().enumerate() {
-            if surface.flags & SURFACE_COLLIDES == 0 || surface.id == SNOW_SURFACE {
+            if surface.flags & SURFACE_COLLIDES == 0 || supported_ground(surface) {
                 continue;
             }
             let normal = if let Some(Some(plane)) = self.planes.get(index) {
@@ -374,13 +403,13 @@ impl Surfaces {
         let Some((building, level)) = &self.building else {
             return Ok(None);
         };
-        let world = |[x, y, z]: [f32; 3]| transform_point(&self.owner, [-x, z, y]);
-        let start = world(from);
-        let mut end = world(position);
+        let (rotation, scale) = split(&self.pose);
+        let start = world_point(&self.pose, from);
+        let mut end = world_point(&self.pose, position);
         let travel: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
         if travel.iter().any(|v| v.abs() > f32::EPSILON) {
             let length = travel.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let radius = surface.collision_radius * size * self.scale;
+            let radius = surface.collision_radius * size * scale;
             end = std::array::from_fn(|i| end[i] + travel[i] / length * radius);
         }
         let hit = if surface.id == WALL_SURFACE {
@@ -390,7 +419,7 @@ impl Surfaces {
             building.level_hit(*level, end, lift)?
         };
         Ok(hit.map(|normal| {
-            let axis = |i: usize| (0..3).map(|j| self.owner[j][i] * normal[j]).sum::<f32>();
+            let axis = |i: usize| (0..3).map(|j| rotation[j][i] * normal[j]).sum::<f32>();
             [-axis(0), axis(2), axis(1)]
         }))
     }

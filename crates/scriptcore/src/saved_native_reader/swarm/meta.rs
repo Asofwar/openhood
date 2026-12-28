@@ -12,10 +12,11 @@ use oh_audio::ObjectSounds;
 use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, PathPoint, RandomWalk};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
+use super::emitter::{frame_heading, screw, smoothed_heading, NO_HEADING};
 use super::graph::{compose, Graph, Host, View};
 use super::surface::{
-    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
-    SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_ground, supported_storey, Surfaces,
+    PLANE_SURFACE, SURFACE_COLLIDES,
 };
 
 /// Integration steps never exceed one fifteenth of a second.
@@ -30,6 +31,8 @@ const EMIT_BY_AREA: u64 = 1 << 9;
 const EMIT_BY_VOLUME: u64 = 1 << 10;
 const SIZE_BY_SCALE: u64 = 1 << 11;
 pub(super) const SURFACES: u64 = 1 << 12;
+/// Both walks bend the force of the whole component.
+const COMMON_WALKS: u64 = 1 << 19;
 const PARTICLE_WALKS: u64 = 1 << 20;
 const RANDOM_WALK_START: u64 = 1 << 21;
 const ATTRACTOR: u64 = 1 << 23;
@@ -38,6 +41,7 @@ const TRACTOR: u64 = 1 << 25;
 const FOLLOW_PATH: u64 = 1 << 26;
 const KILL_ON_CYCLE: u64 = 1 << 30;
 const CLAMP_TO_CYCLE: u64 = 1 << 31;
+const RADIAL_SCREW: u64 = 1 << 32;
 const SUPPORTED: u64 = BURST
     | MAINTAIN
     | HOLD_LAST_CYCLE
@@ -47,6 +51,7 @@ const SUPPORTED: u64 = BURST
     | EMIT_BY_VOLUME
     | SIZE_BY_SCALE
     | SURFACES
+    | COMMON_WALKS
     | PARTICLE_WALKS
     | RANDOM_WALK_START
     | ATTRACTOR
@@ -54,7 +59,8 @@ const SUPPORTED: u64 = BURST
     | TRACTOR
     | FOLLOW_PATH
     | KILL_ON_CYCLE
-    | CLAMP_TO_CYCLE;
+    | CLAMP_TO_CYCLE
+    | RADIAL_SCREW;
 /// Flags that select the substepped integrator.
 const DETAILED_MOTION: u64 = SURFACES | (1 << 13) | PARTICLE_WALKS | ATTRACTOR | TRACTOR;
 
@@ -66,26 +72,15 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
         m.flags & !SUPPORTED
     );
     ensure!(
-        m.align_mode != 1 && m.align_mode <= 4,
+        m.align_mode <= 4,
         "unsupported metaparticle alignment {}",
         m.align_mode
-    );
-    let zero = |curve: &[f32]| curve.iter().all(|v| *v == 0.);
-    ensure!(
-        zero(&m.pitch)
-            && zero(&m.roll)
-            && zero(&m.heading)
-            && m.orientation_variation == [0.; 3]
-            && m.orientation_offset == [0.; 3],
-        "unsupported metaparticle orientation curves"
     );
     let env = &m.environment;
     ensure!(
         m.wind == 0.
             && m.gravity == 0.
-            && m.screw_rate == 0.
             && m.bank == 0.
-            && m.align_damping <= 0.
             && (m.path.is_empty() || m.flags & (FOLLOW_PATH | TRACTOR) != 0)
             && env.wiggles.is_empty()
             && env.bloom[0] == 0
@@ -100,7 +95,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     for surface in &env.surfaces {
         ensure!(
             (supported_storey(surface)
-                || supported_snow(surface)
+                || supported_ground(surface)
                 || surface.id == PLANE_SURFACE
                     && surface.points.len() == 3
                     && surface.flags == SURFACE_COLLIDES)
@@ -111,6 +106,10 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
         );
     }
     ensure!(
+        m.flags & COMMON_WALKS == 0 || m.random_walks.iter().all(|walk| walk.time[1] > 0.),
+        "metaparticle random walk without a period"
+    );
+    ensure!(
         m.flags & SURFACES == 0 || !env.surfaces.is_empty(),
         "metaparticle surface flag without surfaces"
     );
@@ -119,10 +118,8 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
         "invalid metaparticle rate"
     );
     ensure!(
-        placement.flags & !(8 | 16 | 32) == 0
+        placement.flags & !(super::emitter::LINK | super::emitter::LINK_END | 8 | 16 | 32) == 0
             && placement.app_flags_mask == 0
-            && placement.selection_group == 0
-            && placement.time_scale == 1.
             && placement.emit_scale[0] == placement.emit_scale[1]
             && placement.size_scale[0] == placement.size_scale[1]
             && placement.alpha_scale[0] == placement.alpha_scale[1],
@@ -256,13 +253,17 @@ impl Walk {
     }
 }
 
-struct Particle {
+pub(super) struct Particle {
     /// Queued state changes select the path for the next birth only.
     born_in: usize,
     age: f32,
     lifetime: f32,
     /// Turns about the local up axis; `None` when the frame follows velocity.
     heading: Option<f32>,
+    /// Heading that lags behind the velocity, in turns.
+    lagging: f32,
+    /// Multiplies the pitch, roll and heading curves of the row.
+    turn: f32,
     position: [f32; 3],
     velocity: [f32; 3],
     size: f32,
@@ -343,6 +344,13 @@ pub(super) struct Meta {
     death: Option<Arc<LoadedParticleEffect>>,
     surface_deaths: Vec<Option<Arc<LoadedParticleEffect>>>,
     active: bool,
+    /// Particles for the linked metaparticle since the graph last looked.
+    pub(super) handoff: Vec<Particle>,
+    /// Set when the linked metaparticle must wind down too.
+    pub(super) release_link: bool,
+    pub(super) linked: bool,
+    /// Whether it only continues the particles of another metaparticle.
+    pub(super) receiver: bool,
     stopping: bool,
     hard_stop: bool,
     phase: f64,
@@ -354,6 +362,7 @@ pub(super) struct Meta {
     lingering: Vec<Child>,
     /// Resolved once, on the first update with surfaces.
     surfaces: Option<Surfaces>,
+    walks: [Walk; 2],
     // Per-update state.
     emit: f32,
     size: f32,
@@ -400,6 +409,10 @@ impl Meta {
             death,
             surface_deaths,
             active: false,
+            handoff: Vec::new(),
+            release_link: false,
+            linked: false,
+            receiver: false,
             stopping: false,
             hard_stop: false,
             phase: 0.,
@@ -409,6 +422,7 @@ impl Meta {
             particles: Vec::new(),
             lingering: Vec::new(),
             surfaces: None,
+            walks: [Walk::default(); 2],
             emit: 1.,
             size: 1.,
             alpha: 1.,
@@ -457,6 +471,12 @@ impl Meta {
         }
     }
 
+    /// Lets the component begin with another row than its first state.
+    pub(super) fn begin_with(&mut self, index: usize) {
+        self.states.clear();
+        self.state_now = Some(index);
+    }
+
     fn select_state(&mut self, host: &mut dyn Host, index: usize) -> Result<()> {
         if index == self.index {
             return Ok(());
@@ -487,13 +507,20 @@ impl Meta {
         if self.component.is_none() {
             return;
         }
-        let m = &self.effect.metaparticles[self.index];
+        let m = &self.effect.metaparticles[self.state_now.unwrap_or(self.index)];
         self.phase = 0.;
         self.stopping = false;
         self.active = true;
         self.cycle = 0;
         self.credit = 0.;
         self.force = m.directional_force;
+        if m.flags & COMMON_WALKS != 0 {
+            let direction = box_sample(m.emit.direction[0], m.emit.direction[1], rng);
+            let scheduled = m.flags & RANDOM_WALK_START != 0;
+            for (walk, desc) in self.walks.iter_mut().zip(&m.random_walks) {
+                *walk = Walk::new(desc, direction, scheduled, rng);
+            }
+        }
         self.delay = if m.emit.delay[0] >= 0. {
             rng.uniform(m.emit.delay)
         } else if m.emit.retrigger[0] >= 0. {
@@ -529,6 +556,20 @@ impl Meta {
 
     pub(super) fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Continues particles of the metaparticle before it with their visuals,
+    /// at zero age and with a new lifetime.
+    pub(super) fn receive(&mut self, particles: Vec<Particle>, rng: &mut ParticleRandom) {
+        for mut particle in particles {
+            particle.age = 0.;
+            particle.lifetime = rng.uniform(self.desc().emit.lifetime) * self.controls.life;
+            particle.born_in = self.index;
+            if !self.active {
+                self.start(rng);
+            }
+            self.particles.push(particle);
+        }
     }
 
     /// Advances existing particles before emitting new ones and updating their children.
@@ -577,7 +618,14 @@ impl Meta {
         }
         // Gravity and wind are zero in every accepted row.
         self.force = m.directional_force;
-        if m.flags & SURFACES != 0 && self.surfaces.is_none() {
+        if m.flags & COMMON_WALKS != 0 {
+            for walk in &self.walks {
+                walk.apply(&mut self.force);
+            }
+        }
+        if let Some(surfaces) = &mut self.surfaces {
+            surfaces.follow(frame);
+        } else if m.flags & SURFACES != 0 {
             self.surfaces = Some(Surfaces::resolve(frame, &m.environment.surfaces, host)?);
         }
         let mut index = self.particles.len();
@@ -588,7 +636,7 @@ impl Meta {
                 self.die(particle, frame, rng, mixer, host)?;
             }
         }
-        if !self.stopping {
+        if !self.stopping && !self.receiver {
             let mut time = dt;
             let mut emit = true;
             if self.delay > 0. {
@@ -617,8 +665,17 @@ impl Meta {
             child.advance(dt, view, rng, mixer, host)?;
         }
         self.lingering.retain(|child| child.graph.is_live());
+        if m.flags & COMMON_WALKS != 0 {
+            for (walk, desc) in self.walks.iter_mut().zip(&m.random_walks) {
+                walk.timer -= dt;
+                while walk.timer < 0. {
+                    walk.reroll(desc, rng);
+                }
+            }
+        }
         if self.stopping && self.particles.is_empty() && self.lingering.is_empty() {
             self.active = false;
+            self.release_link = self.linked;
         }
         Ok(())
     }
@@ -802,6 +859,11 @@ impl Meta {
             vary(m.color_variation[1], rng),
             vary(m.color_variation[2], rng),
         ];
+        // The three variations share one factor: each one draws, the last wins.
+        let mut turn = 1.;
+        for v in m.orientation_variation {
+            turn = if v > 0. { rng.uniform([-v, v]) } else { 1. };
+        }
         let (rotation, scale) = split(&frame.local);
         if m.flags & SIZE_BY_SCALE != 0 {
             size *= scale;
@@ -809,14 +871,18 @@ impl Meta {
         position = transform_point(&frame.local, position);
         if m.flags & SURFACES != 0 {
             let surfaces = &m.environment.surfaces;
-            if let Err(error) = place_on_ground(surfaces, frame, &mut position, host) {
+            let water = self.surfaces.as_ref().and_then(Surfaces::water);
+            if let Err(error) = place_on_ground(surfaces, water, frame, &mut position, host) {
                 report_groundless(&error);
                 return Ok(None);
             }
         }
         velocity = rotate(&rotation, velocity);
-        let heading = (m.align_mode == 0)
+        let heading = (m.align_mode <= 1)
             .then(|| fast_atan2(rotation[1][0], rotation[0][0]) / std::f32::consts::TAU);
+        if m.align_mode == 1 {
+            turn += heading.unwrap_or_default();
+        }
         let child = match &self.component {
             Some(source) => {
                 let mut graph = Graph::again(source.clone(), host)?;
@@ -846,6 +912,8 @@ impl Meta {
             age: 0.,
             lifetime,
             heading,
+            lagging: NO_HEADING,
+            turn,
             position,
             velocity,
             size,
@@ -887,6 +955,12 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
+        if self.linked
+            && (particle.age >= particle.lifetime || self.desc().flags & KILL_ON_CYCLE != 0)
+        {
+            self.handoff.push(particle);
+            return Ok(());
+        }
         // The surface can start a visual in addition to the generic death
         // component. Expiry, a hard stop and an attractor do not trigger it.
         if let Some(source) = particle
@@ -1100,7 +1174,8 @@ impl Meta {
             let Some(child) = particle.child.as_mut() else {
                 continue;
             };
-            if child.graph.is_live() {
+            // A newborn visual has no live part before its first update.
+            if child.graph.is_running() || child.graph.is_live() {
                 let phase = particle.age / particle.lifetime;
                 let mut size = sample(&m.size, phase, 1.) * particle.size * self.size;
                 if size == 0. {
@@ -1108,12 +1183,37 @@ impl Meta {
                 }
                 let rows = match particle.heading {
                     Some(turns) => heading_frame(turns),
-                    None => velocity_frame(m.align_mode, particle.velocity),
+                    None => {
+                        let rows = velocity_frame(m.align_mode, particle.velocity);
+                        if m.align_damping > 0. {
+                            let h = frame_heading(&rows);
+                            particle.lagging =
+                                smoothed_heading(h, particle.lagging, m.align_damping);
+                            turn_frame(rows, [0., 0., particle.lagging - h])
+                        } else {
+                            rows
+                        }
+                    }
                 };
+                let turned =
+                    |curve: &[f32], offset: f32| sample(curve, phase, 0.) * particle.turn + offset;
+                let [pitch, roll, heading] = m.orientation_offset;
+                let rows = turn_frame(
+                    rows,
+                    [
+                        turned(&m.pitch, pitch),
+                        turned(&m.roll, roll),
+                        turned(&m.heading, heading),
+                    ],
+                );
+                let mut position = particle.position;
+                let origin = frame.local.map(|row| row[3]);
+                let radial = m.flags & RADIAL_SCREW != 0;
+                screw(m.screw_rate, radial, &mut position, origin);
                 let transform = std::array::from_fn(|i| {
                     std::array::from_fn(|j| {
                         if j == 3 {
-                            particle.position[i]
+                            position[i]
                         } else {
                             rows[j][i] * size
                         }
@@ -1323,6 +1423,24 @@ pub(super) fn child_pose(owner: ParticlePose, local: &ParticlePose) -> ParticleP
 fn heading_frame(turns: f32) -> [[f32; 3]; 3] {
     let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
     [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]
+}
+
+/// Turns a frame about its own axes: roll about Y, then pitch about X, then
+/// heading about Z, in turns.
+fn turn_frame([x, y, z]: [[f32; 3]; 3], turns: [f32; 3]) -> [[f32; 3]; 3] {
+    // The first axis goes toward the second one.
+    let turn = |a: [f32; 3], b: [f32; 3], turns: f32| {
+        let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
+        (
+            std::array::from_fn(|i| a[i] * c + b[i] * s),
+            std::array::from_fn(|i| b[i] * c - a[i] * s),
+        )
+    };
+    let [pitch, roll, heading] = turns;
+    let (z, x) = turn(z, x, roll);
+    let (y, z) = turn(y, z, pitch);
+    let (x, y) = turn(x, y, heading);
+    [x, y, z]
 }
 
 /// Alignment modes 2 to 4 orient one axis along the velocity.
@@ -1604,6 +1722,169 @@ pub(super) mod tests {
         let last = &frames[9];
         let way = (last[0][0] - last[last.len() - 1][0]).abs();
         assert!(way > 3., "{last:?}");
+        Ok(())
+    }
+
+    /// The axes of the only child of a row, halfway through its life.
+    fn turned(mut m: Metaparticle, frame: &Frame) -> Result<[[f32; 3]; 3]> {
+        let mut host = drawn_child();
+        (m.flags, m.rate, m.rate_cycles) = (BURST, vec![1.], 1);
+        m.emit.lifetime = [2.; 2];
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(0.01, frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        meta.particles[0].age = 1.;
+        meta.update_children(0., frame, VIEW, &mut rng, &mut mixer, &mut host)?;
+        axes(&meta)
+    }
+
+    /// Images of the axes of the first child in the Swarm basis.
+    fn axes(meta: &Meta) -> Result<[[f32; 3]; 3]> {
+        let child = meta.particles[0].child.as_ref().context("a child")?;
+        // The change of basis is its own inverse.
+        let pose = super::super::graph::from_swarm(child.pose);
+        Ok(std::array::from_fn(|axis| pose.map(|row| row[axis])))
+    }
+
+    /// A child visual with sprites, so that it stays alive and is placed.
+    fn drawn_child() -> TestHost {
+        let mut host = host();
+        let mut sprites = super::super::emitter::tests::row(0);
+        sprites.emitter.rate = vec![20.];
+        host.effects.insert(
+            "child".into(),
+            super::super::emitter::tests::visual(sprites),
+        );
+        host
+    }
+
+    fn assert_axes(axes: [[f32; 3]; 3], expected: [[f32; 3]; 3]) {
+        for (a, b) in axes.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 2e-3, "{axes:?} is not {expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_child_turns_by_the_curves_of_its_row() -> Result<()> {
+        // A quarter turn in the middle of the life, on top of the offset.
+        let quarter = || vec![0., 0.25, 0.5];
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let minus = |v: [f32; 3]| v.map(|c: f32| -c);
+        let axes = |edit: &dyn Fn(&mut Metaparticle)| {
+            let mut m = row(0, "child");
+            edit(&mut m);
+            turned(m, &FRAME)
+        };
+        assert_axes(axes(&|m| m.heading = quarter())?, [y, minus(x), z]);
+        let offset = |m: &mut Metaparticle| {
+            (m.heading, m.orientation_offset[2]) = (quarter(), 0.25);
+        };
+        assert_axes(axes(&offset)?, [minus(x), minus(y), z]);
+        assert_axes(axes(&|m| m.pitch = quarter())?, [x, z, minus(y)]);
+        // The roll comes first: the pitch then turns about the rolled X.
+        let both = |m: &mut Metaparticle| (m.pitch, m.roll) = (quarter(), quarter());
+        assert_axes(axes(&both)?, [minus(z), x, minus(y)]);
+        Ok(())
+    }
+
+    #[test]
+    fn alignment_one_multiplies_the_curves_by_the_heading_of_the_component() -> Result<()> {
+        let mut frame = FRAME;
+        // The component has turned a quarter about local up.
+        frame.local = [[0., -1., 0., 0.], [1., 0., 0., 0.], [0., 0., 1., 0.]];
+        let mut m = row(0, "child");
+        (m.align_mode, m.heading) = (1, vec![0.2]);
+        let turns = 0.25 + 0.2 * (1. + 0.25);
+        let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
+        assert_axes(turned(m, &frame)?, [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_with_lag_follows_a_turn_of_its_flight_a_step_at_a_time() -> Result<()> {
+        let mut host = drawn_child();
+        let mut m = row(BURST, "child");
+        (m.rate, m.rate_cycles, m.align_mode) = (vec![1.], 1, 2);
+        (m.align_damping, m.emit.lifetime) = (0.2, [10.; 2]);
+        (m.emit.direction, m.emit.speed) = ([[1., 0., 0.]; 2], [1.; 2]);
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_axes(axes(&meta)?, [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+        // A flight across the old one: a third of the quarter turn is taken.
+        meta.particles[0].velocity = [0., 1., 0.];
+        meta.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        let (s, c) = (std::f32::consts::FRAC_PI_2 / 3.).sin_cos();
+        assert_axes(axes(&meta)?, [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_screw_turns_a_child_about_the_axis_of_its_component() -> Result<()> {
+        let place = |flags: u64, volume: [f32; 3]| -> Result<[f32; 3]> {
+            let mut host = drawn_child();
+            let mut m = row(BURST | flags, "child");
+            (m.rate, m.rate_cycles) = (vec![1.], 1);
+            (m.emit.volume, m.emit.torus_width) = ([volume; 2], None);
+            m.screw_rate = std::f32::consts::FRAC_PI_4;
+            let mut meta = meta(m, &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            meta.start(&mut rng);
+            meta.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            let child = meta.particles[0].child.as_ref().context("a child")?;
+            Ok(super::super::graph::from_swarm(child.pose).map(|row| row[3]))
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| {
+            let far = a.iter().zip(b).any(|(a, b)| (a - b).abs() > 1e-4);
+            assert!(!far, "{a:?} is not {b:?}");
+        };
+        // Two units up are a quarter turn; so are two units from the axis.
+        near(place(0, [1., 0., 2.])?, [0., 1., 2.]);
+        near(place(RADIAL_SCREW, [2., 0., 5.])?, [0., 2., 5.]);
+        Ok(())
+    }
+
+    /// One walk goes for the whole component: what is born later moves alike.
+    #[test]
+    fn a_common_walk_bends_the_force_of_all_particles() -> Result<()> {
+        let speeds = |flags: u64| -> Result<Vec<[f32; 3]>> {
+            let mut host = drawn_child();
+            let mut m = row(BURST | flags, "child");
+            (m.rate, m.rate_cycles) = (vec![3.], 1);
+            (m.emit.speed, m.random_walks[1].strength) = ([0.; 2], [0.; 2]);
+            for walk in &mut m.random_walks {
+                walk.time = [100.; 2];
+            }
+            m.random_walks[0].strength = [2.; 2];
+            let mut meta = meta(m, &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            meta.start(&mut rng);
+            for _ in 0..3 {
+                meta.advance(0.05, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            }
+            Ok(meta.particles.iter().map(|p| p.velocity).collect())
+        };
+        assert!(speeds(0)?.iter().all(|v| *v == [0.; 3]));
+        let bent = speeds(COMMON_WALKS)?;
+        assert!(bent.len() == 3 && bent[0] != [0.; 3], "{bent:?}");
+        assert!(bent.iter().all(|v| *v == bent[0]), "{bent:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_orientation_variation_is_the_factor_of_all_three_curves() -> Result<()> {
+        let factor = |variation: [f32; 3]| -> Result<f32> {
+            let mut m = row(0, "child");
+            m.heading = vec![0.25];
+            m.orientation_variation = variation;
+            let axes = turned(m, &FRAME)?;
+            Ok(axes[0][1].atan2(axes[0][0]) / std::f32::consts::TAU / 0.25)
+        };
+        assert!((factor([0.5, 0.5, 0.])? - 1.).abs() < 1e-3);
+        let varied = factor([0., 0., 0.5])?;
+        assert!((-0.5..0.5).contains(&varied), "{varied}");
         Ok(())
     }
 
@@ -1912,7 +2193,7 @@ pub(super) mod tests {
         let mut host = host();
         let edits: [fn(&mut Metaparticle); 4] = [
             |m| m.flags |= 1 << 13,
-            |m| m.align_mode = 1,
+            |m| m.align_mode = 5,
             |m| m.environment.bloom[0] = 1,
             |m| m.wind = 1.,
         ];

@@ -294,6 +294,21 @@ impl SavedSearchWorld<'_> {
         }))
     }
 
+    /// The water a visual floats on: the highest of the terrain, the sea and a
+    /// pond, whatever a lot has built there.
+    pub(crate) fn open_water_height(&self, [x, z]: [f32; 2]) -> Result<f32, Unsupported> {
+        if !self.inside_world(x, z, true)? {
+            return Ok(NO_HEIGHT);
+        }
+        let mut result = SurfaceSample {
+            height: self.terrain_at(x, z)? as f32,
+            ..Default::default()
+        };
+        result.raise_to_sea(self.sea_level);
+        let pond = self.water_level_at(x, z, false)?;
+        Ok(pond.map_or(result.height, |level| level.max(result.height)))
+    }
+
     /// First pond covering the point above its floor. A bridge can exclude
     /// the pond even if its deck lies below the ground.
     pub(crate) fn water_level_at(

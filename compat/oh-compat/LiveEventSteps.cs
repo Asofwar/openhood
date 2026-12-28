@@ -61,7 +61,10 @@ namespace OpenHood.Compat
         {
             var known = new List<string>(names);
             string wanted = Plain(run.Argument ?? missing ?? "");
-            string found = known.Find(name => Plain(name) == wanted);
+            // The names of lots begin with their pack: "EP8_Festival".
+            string found = known.Find(name => Plain(name) == wanted)
+                ?? known.Find(name => name.StartsWith("EP", StringComparison.Ordinal)
+                    && Plain(name.Substring(name.IndexOf('_') + 1)) == wanted);
             if (found == null)
                 throw run.Refuse((run.Argument == null ? "it takes an argument" : "'" + run.Argument + "' is unknown")
                     + "; known are " + string.Join(", ", known.ToArray()));
@@ -249,6 +252,11 @@ namespace OpenHood.Compat
                     return string.Join(", ", found.ConvertAll(item => Stage(game, item)).ToArray());
                 return seen.Count == 0 ? pending() : run.End("the last " + kind.Name + " is over");
             });
+        }
+
+        internal static object Situation(LiveEvent run, string type)
+        {
+            return LiveGame.Items(run.Game.Get(AllSituations)).Find(run.Game.Type(type).IsInstanceOfType);
         }
 
         // Situations of the class in the argument that began earlier, for

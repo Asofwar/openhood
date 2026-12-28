@@ -26,14 +26,14 @@ use super::meta::{
     transform_point, velocity_frame, Child, Frame, Walk,
 };
 use super::surface::{
-    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
-    SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_ground, supported_storey, Surfaces,
+    PLANE_SURFACE, SURFACE_COLLIDES,
 };
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
 /// The heading of a model particle that has not been drawn yet.
-const NO_HEADING: f32 = -999.;
+pub(super) const NO_HEADING: f32 = -999.;
 
 const BURST: u32 = 1 << 0;
 const MAINTAIN: u32 = 1 << 1;
@@ -111,8 +111,10 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
         !e.rate.is_empty() && e.rate_period > 0. && e.rate_period.is_finite(),
         "invalid particle rate"
     );
+    // A drawn life below zero ends on the first step.
+    let [short, long] = e.lifetime;
     ensure!(
-        e.lifetime[0] >= 0. && e.lifetime[1].is_finite() && e.lifetime[1] >= e.lifetime[0],
+        short.is_finite() && long.is_finite() && long >= short.max(0.),
         "invalid particle lifetime"
     );
     ensure!(
@@ -141,7 +143,7 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
                 && surface.points.len() == 3
                 && surface.collision_radius >= 0.;
             ensure!(
-                (supported_storey(surface) || supported_snow(surface) || plane)
+                (supported_storey(surface) || supported_ground(surface) || plane)
                     && surface.hit_effect.is_empty(),
                 "unsupported particle surface {:#x}",
                 surface.id
@@ -151,8 +153,6 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     ensure!(
         placement.flags & !PLACEMENT_FLAGS == 0
             && placement.app_flags_mask == 0
-            && placement.selection_group == 0
-            && placement.time_scale == 1.
             && placement.emit_scale[0] == placement.emit_scale[1]
             && placement.size_scale[0] == placement.size_scale[1]
             && placement.alpha_scale[0] == placement.alpha_scale[1],
@@ -226,6 +226,8 @@ pub(super) struct Emitter {
     /// Set when the linked emitter must wind down too.
     pub(super) release_link: bool,
     linked: bool,
+    /// Whether it only continues the particles of another emitter.
+    pub(super) receiver: bool,
 }
 
 /// When the last particle of the row is dead at the latest, or `None` if only
@@ -312,6 +314,7 @@ impl Emitter {
             handoff: Vec::new(),
             release_link: false,
             linked: false,
+            receiver: false,
         })
     }
 
@@ -554,7 +557,9 @@ impl Emitter {
         if e.flags & EMITTER_WALK != 0 {
             self.walk.apply(&mut self.force);
         }
-        if e.flags & SURFACES != 0 && self.surfaces.is_none() {
+        if let Some(surfaces) = &mut self.surfaces {
+            surfaces.follow(frame);
+        } else if e.flags & SURFACES != 0 {
             self.surfaces = Some(Surfaces::resolve(frame, &e.environment.surfaces, host)?);
         }
         self.apply_edits(frame, view, rng)?;
@@ -566,7 +571,7 @@ impl Emitter {
                 self.retire(particle);
             }
         }
-        if !self.stopping {
+        if !self.stopping && !self.receiver {
             self.emit_for(dt, [previous, origin], frame, view, rng, host)?;
         }
         if self.particles.is_empty() && self.stopping {
@@ -581,7 +586,8 @@ impl Emitter {
         }
         if e.flags & MODEL_PARTICLES != 0 && e.extra_float > 0. && (2..=4).contains(&e.align_mode) {
             for particle in &mut self.particles {
-                particle.heading = smoothed_heading(e, particle);
+                let h = frame_heading(&velocity_frame(e.align_mode, particle.velocity));
+                particle.heading = smoothed_heading(h, particle.heading, e.extra_float);
             }
         }
         self.previous = Some(origin);
@@ -723,7 +729,9 @@ impl Emitter {
         let e = self.desc();
         if e.flags & SURFACES != 0 {
             let surfaces = &e.environment.surfaces;
-            if let Err(error) = place_on_ground(surfaces, frame, &mut particle.position, host) {
+            let water = self.surfaces.as_ref().and_then(Surfaces::water);
+            let position = &mut particle.position;
+            if let Err(error) = place_on_ground(surfaces, water, frame, position, host) {
                 report_groundless(&error);
                 return Ok(());
             }
@@ -1004,6 +1012,7 @@ impl Emitter {
             return;
         };
         let sort_center = world_point(&frame, center);
+        let (_, zoom) = split(&frame.pose);
         for particle in &self.particles {
             let t = particle.age / particle.lifetime;
             let size = sample(&e.size, t, 1.) * particle.size * self.draw_size;
@@ -1033,7 +1042,7 @@ impl Emitter {
                     sort_center,
                     position,
                     rgba,
-                    size: [size.max(0.), size.max(0.) * aspect],
+                    size: [size.max(0.) * zoom, size.max(0.) * zoom * aspect],
                     rotation: turns * std::f32::consts::TAU,
                     uv: frame_uv(e, particle),
                     velocity,
@@ -1391,19 +1400,22 @@ fn world_vector(frame: &Frame, v: [f32; 3]) -> [f32; 3] {
     frame.pose.map(|row| -x * row[0] + z * row[1] + y * row[2])
 }
 
+/// Turns a rendered position about the vertical axis of its component by its
+/// height, or by its distance from the axis when `radial`.
+pub(super) fn screw(rate: f32, radial: bool, p: &mut [f32; 3], origin: [f32; 3]) {
+    if rate == 0. {
+        return;
+    }
+    let [dx, dy, dz] = std::array::from_fn(|i| p[i] - origin[i]);
+    let reach = if radial { dx.hypot(dy) } else { dz };
+    let (s, c) = (rate * reach).sin_cos();
+    p[0] = dx * c - dy * s + origin[0];
+    p[1] = dx * s + dy * c + origin[1];
+}
+
 /// Offsets the rendered position with screw and wiggle motion.
 fn displaced(e: &ParticleRecord, mut p: [f32; 3], origin: [f32; 3], clock: f64) -> [f32; 3] {
-    if e.screw_rate != 0. {
-        let (dx, dy, dz) = (p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]);
-        let reach = if e.flags & RADIAL_SCREW != 0 {
-            dx.hypot(dy)
-        } else {
-            dz
-        };
-        let (s, c) = (e.screw_rate * reach).sin_cos();
-        p[0] = dx * c - dy * s + origin[0];
-        p[1] = dx * s + dy * c + origin[1];
-    }
+    screw(e.screw_rate, e.flags & RADIAL_SCREW != 0, &mut p, origin);
     if !e.environment.wiggles.is_empty() {
         let time = (f64::from(e.rate_period) * clock) as f32;
         let d: [f32; 3] = std::array::from_fn(|i| p[i] - origin[i]);
@@ -1475,12 +1487,14 @@ fn emitter_axes(e: &ParticleRecord, frame: &Frame) -> [[f32; 3]; 2] {
     })
 }
 
-/// A velocity-aligned model eases its heading a fifteenth of the way towards
-/// the target per update, divided by the authored lag.
-fn smoothed_heading(e: &ParticleRecord, particle: &Particle) -> f32 {
-    let rows = velocity_frame(e.align_mode, particle.velocity);
-    let h = fast_atan2(rows[0][1], rows[0][0]) / std::f32::consts::TAU;
-    let mut previous = particle.heading;
+/// The heading of a velocity frame, in turns.
+pub(super) fn frame_heading(rows: &[[f32; 3]; 3]) -> f32 {
+    fast_atan2(rows[0][1], rows[0][0]) / std::f32::consts::TAU
+}
+
+/// A velocity-aligned particle eases its heading a fifteenth of the way
+/// towards the target `h` per update, divided by the authored lag.
+pub(super) fn smoothed_heading(h: f32, mut previous: f32, lag: f32) -> f32 {
     if previous == NO_HEADING {
         return h;
     }
@@ -1489,7 +1503,7 @@ fn smoothed_heading(e: &ParticleRecord, particle: &Particle) -> f32 {
     } else if h > previous + 0.5 {
         previous += 1.;
     }
-    previous + (h - previous) / e.extra_float / 15.
+    previous + (h - previous) / lag / 15.
 }
 
 /// Builds the world transform for one model particle.
@@ -1504,7 +1518,7 @@ fn model_pose(
     if (2..=4).contains(&e.align_mode) {
         rows = velocity_frame(e.align_mode, particle.velocity);
         if e.extra_float > 0. && particle.heading != NO_HEADING {
-            let h = fast_atan2(rows[0][1], rows[0][0]) / std::f32::consts::TAU;
+            let h = frame_heading(&rows);
             let (s, c) = ((particle.heading - h) * std::f32::consts::TAU).sin_cos();
             let [x, y, z] = rows;
             rows = [
@@ -1939,6 +1953,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_life_drawn_below_zero_ends_at_birth() -> Result<()> {
+        let mut r = row(BURST);
+        (r.emitter.lifetime, r.emitter.rate) = ([-1., 1.], vec![100.]);
+        r.emitter.rate_cycles = 1;
+        let mut e = emitter(r)?;
+        e.start(&mut ParticleRandom::new(1));
+        run(&mut e, &[0.001])?;
+        assert!(
+            (30..70).contains(&e.particles.len()),
+            "{}",
+            e.particles.len()
+        );
+        assert!(e.particles.iter().all(|p| p.lifetime > 0.));
+
+        let mut r = row(BURST);
+        r.emitter.lifetime = [-2., -1.];
+        assert!(emitter(r).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn maintain_tops_the_population_up_to_the_rate() -> Result<()> {
         let mut r = row(MAINTAIN);
         (r.emitter.lifetime, r.emitter.rate) = ([0.3; 2], vec![4.]);
@@ -2146,6 +2181,37 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// The rate of a receiver counts for nothing: it only continues what the
+    /// emitter before it passes on.
+    #[test]
+    fn a_linked_emitter_bears_no_particles_of_its_own() -> Result<()> {
+        let command = |flags| VisualCommand {
+            placement: ComponentPlacement {
+                flags,
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(0),
+        };
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        let mut lone = row(MAINTAIN);
+        lone.emitter.rate = vec![3.];
+        effect.emitters = vec![lone];
+        effect.commands = vec![command(LINK), command(LINK | LINK_END), command(0)];
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(source, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(graph.particle_counts(), [3, 0, 3]);
+        Ok(())
+    }
+
     /// Its neighbours in the chain are no longer linked across the gap.
     #[test]
     fn a_broken_link_is_left_out_of_its_chain() -> Result<()> {
@@ -2246,6 +2312,36 @@ pub(super) mod tests {
         heavy.emitter.gravity = 1.;
         assert!(emitter(heavy).is_err());
         assert!(emitter(row(1 << 26)).is_err());
+    }
+
+    /// Ripples stay level on the water that was below the emitter at first.
+    #[test]
+    fn a_water_surface_keeps_every_birth_at_the_first_level_of_the_emitter() -> Result<()> {
+        let mut row = row(SURFACES);
+        row.emitter.rate = vec![4.];
+        row.emitter.lifetime = [10.; 2];
+        row.environment.surfaces = vec![Surface {
+            id: super::super::surface::WATER_SURFACE,
+            ..snow(2, Some(0.125))
+        }];
+        let mut host = TestHost::default();
+        host.ground = Some([10., 0.5, 0.25]);
+        let mut graph = Graph::new(visual(row), &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        let owner = |x| [[1., 0., 0., x], [0., 1., 0., 1.], [0., 0., 1., 4.]];
+        graph.start(&mut mixer, Some(owner(2.)), &mut rng)?;
+        for x in [2., 6.] {
+            graph.advance(0.5, owner(x), VIEW, &mut rng, &mut mixer, &mut host)?;
+        }
+        let mut heights = Vec::new();
+        graph.visit([1.; 4], &mut |_, d| heights.push(d.position[1]));
+        assert!(heights.len() >= 3, "{heights:?}");
+        // 10 + 0.5 * 2 + 0.25 * 4 below the first place, and the lift.
+        assert!(
+            heights.iter().all(|h| (h - 12.125).abs() < 1e-4),
+            "{heights:?}"
+        );
+        Ok(())
     }
 
     pub(in super::super) fn snow(flags: u32, lift: Option<f32>) -> Surface {

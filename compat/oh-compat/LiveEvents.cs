@@ -55,6 +55,7 @@ namespace OpenHood.Compat
         private string last;
         private string end;
         private int changes;
+        private ulong focus;
         private Func<IEnumerable<object>> sims;
         private Func<string> state;
 
@@ -83,6 +84,12 @@ namespace OpenHood.Compat
             step = Step.Starting;
             last = "the call of the game has not returned";
             return true;
+        }
+
+        // The last Sim that joined a running event beside the played one, or 0.
+        internal ulong Focus
+        {
+            get { return step == Step.Running ? focus : 0; }
         }
 
         internal bool WaitsForGame
@@ -256,8 +263,11 @@ namespace OpenHood.Compat
                 foreach (object sim in sims())
                 {
                     string name = sim == null ? null : Game.Name(sim);
-                    if (name != null && !names.Contains(name))
-                        names.Add(name);
+                    if (name == null || names.Contains(name))
+                        continue;
+                    names.Add(name);
+                    if (Game.IsOtherSim(sim))
+                        focus = Game.Number(sim);
                 }
             return names.Count != known;
         }
@@ -353,6 +363,16 @@ namespace OpenHood.Compat
                 {
                     item.Observe(now);
                 }
+            }
+        }
+
+        // The Sim to look at: the one of the last event that has any.
+        internal ulong Focus
+        {
+            get
+            {
+                var last = events.FindLast(item => item.Focus != 0);
+                return last == null ? 0 : last.Focus;
             }
         }
 

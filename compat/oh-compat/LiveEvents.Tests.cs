@@ -60,6 +60,9 @@ public static class LiveEventsTests
         VerifyHouseholdChoice();
         VerifyMoveIn();
         VerifyHouseParty();
+        VerifyPartyPolice();
+        VerifyArrest();
+        VerifyFame();
         VerifyWatch();
         VerifyAlarm();
         VerifyBuffEnd();
@@ -96,6 +99,7 @@ public static class LiveEventsTests
         burglar.IsRequested = false;
         Observe(events, 6);
         RequireOnly("EVENT_STATE 1 burglar@3 BurglarSituation; participants Bo Thief 0x0000000000000002");
+        Require(Focus(events) == 2, "show the Sim that came");
         visit.Child = new BurglarSituation.Steal();
         visit.Helpers.Add(ada);
         Observe(events, 7);
@@ -105,18 +109,23 @@ public static class LiveEventsTests
         Observe(events, 9);
         RequireOnly("EVENT_END 1 burglar@3 after 5 game minutes: the last ServiceSituation is over; participants "
             + "Bo Thief 0x0000000000000002, Ada Lane 0x0000000000000001");
+        Require(Focus(events) == 0, "show nobody of an event that is over");
         Observe(events, 10);
         Stop(events);
         Require(Log.Count == 0, "an event ends once");
 
-        // A situation that was there before belongs to nobody's request.
+        // A situation that was there before belongs to nobody's request, but a
+        // service that is on the way already is followed and not asked again.
         events = Request("burglar,repo-man");
         var repo = Service.Add("Repoman");
         new ServiceSituation(repo, ada.LotHome) { Worker = thief };
-        Service.Add("Burglar").IsRequested = true;
+        burglar = Service.Add("Burglar");
+        burglar.IsRequested = true;
+        new BurglarSituation(burglar, ada.LotHome) { Worker = thief };
         Observe(events, 1);
         Simulator.RunTasks();
-        Require(Log.Count == 2 && Logged("EVENT_REFUSED 1 burglar Burglar is on the way to the lot already")
+        Require(burglar.Calls.Count == 0, "do not ask a service twice");
+        Require(Log.Count == 2 && Logged("EVENT_START 1 burglar in game minute 1: BurglarSituation; participants Bo Thief")
             && Logged("EVENT_START 2 repo-man in game minute 1: Repoman is requested for the home lot"),
             "one line for each event");
         Require(home.DelinquentFunds == 5000 && repo.Calls.Count == 1, "the repo man comes for unpaid bills");
@@ -444,6 +453,71 @@ public static class LiveEventsTests
         RequireOnly("EVENT_END 1 house-party:2 after 3 game minutes: the last HouseParty is over; ");
     }
 
+    // The police are called to a juice party that goes on, not to any other.
+    private static void VerifyPartyPolice()
+    {
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Clear();
+        GameUtils.Packs.Add(ProductVersion.EP9);
+        object events = Request("party-police,kegger:1@2,party-police@3");
+        LotManager.Actors.Add(new Sim("Guest", 2) { LotHome = new Lot(2) });
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 party-police no juice party goes on; needs ");
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 2 kegger:1@2 in game minute 2: JuiceKeggerParty; participants Ada Lane");
+        var party = (JuiceKeggerParty)Sims3.Gameplay.Autonomy.Situation.sAllSituations.Find(item => item is JuiceKeggerParty);
+        Observe(events, 3);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 3 party-police@3 in game minute 3: the police are called");
+        var police = new PoliceBreakJuiceKeggerPartySituation(party.Lot);
+        Observe(events, 4);
+        RequireOnly("EVENT_STATE 3 party-police@3 PoliceBreakJuiceKeggerPartySituation");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(police);
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Remove(party);
+        Observe(events, 5);
+        Require(Log.Count == 2 && Logged("EVENT_END 3 party-police@3 after 2 game minutes: the last "
+            + "PoliceBreakJuiceKeggerPartySituation is over"), "follow the police to the end");
+    }
+
+    // The selected Sim is at home, so the Sim that is inside a building goes.
+    private static void VerifyArrest()
+    {
+        object events = Request("arrest,arrest@2");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 1 arrest no Sim is inside such a building; needs ");
+        var work = new Lot(4);
+        LotManager.Actors.Add(new Sim("Di Clerk", 2)
+        {
+            RabbitHoleCurrent = new Sims3.Gameplay.Abstracts.RabbitHole(9) { LotCurrent = work }
+        });
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 2 arrest@2 in game minute 2: SimArrestSituation; participants Di Clerk");
+        Require(Sims3.Gameplay.Autonomy.Situation.sAllSituations.Exists(item => item is SimArrestSituation && item.Lot == work),
+            "the police go to the building");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Clear();
+    }
+
+    private static void VerifyFame()
+    {
+        GameUtils.Packs.Add(ProductVersion.EP3);
+        object events = Request("celebrity,celebrity:9@2,celebrity:5@3");
+        Observe(events, 1);
+        Simulator.RunTasks();
+        Require(Log.Count == 2 && Logged("EVENT_END 1 celebrity after 0 game minutes: the Sim has 3 stars; "
+            + "participants Ada Lane"), "the fame is there at once");
+        Log.Clear();
+        Observe(events, 2);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 2 celebrity:9@2 '9' is no level from 0 to 5; needs ");
+        ada.SimDescription.CelebrityManager.Closed = true;
+        Observe(events, 3);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_REFUSED 3 celebrity:5@3 the game does not let Ada Lane 0x0000000000000001 be famous; needs ");
+    }
+
     // A session that loads a save in the middle of an event sees its end.
     private static void VerifyWatch()
     {
@@ -463,6 +537,19 @@ public static class LiveEventsTests
         Observe(events, 4);
         Simulator.RunTasks();
         RequireOnly("EVENT_REFUSED 3 watch:x@4 no situation goes on; needs ");
+
+        // The name of the pack before a name can be left out.
+        events = Request("watch:fair");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Add(new EP8_Fair());
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 watch:fair in game minute 1: EP8_Fair");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Clear();
+    }
+
+    private sealed class EP8_Fair : Sims3.Gameplay.Autonomy.Situation
+    {
+        public EP8_Fair() : base(ada.LotHome) { }
     }
 
     // The first alarm due that calls the method rings, in the town or on a lot.
@@ -987,7 +1074,8 @@ public static class LiveEventsTests
             "Objects.Miscellaneous.Meteor", "Objects.Miscellaneous.MeteorShower", "Objects.Urnstone",
             "Objects.Vehicles.Boat", "Objects.Vehicles.BoatTaxi", "Objects.Vehicles.CarUFO", "PetSystems.StrayGoToLot",
             "Services.ServiceSituation",
-            "Autonomy.Situation", "Situations.HouseParty", "Situations.AlienAbductionSituation", "Situations.AlienSituation", "Situations.BarBrawlSituation",
+            "Autonomy.Situation", "Situations.HouseParty", "Situations.JuiceKeggerParty",
+            "Situations.PoliceBreakJuiceKeggerPartySituation", "Situations.SimArrestSituation", "Roles.RolePaparazzi+FollowCelebrity", "Situations.AlienAbductionSituation", "Situations.AlienSituation", "Situations.BarBrawlSituation",
             "Situations.ImprovedProtestSituation", "Situations.NpcParty", "Situations.ParentsLeavingTownSituation",
             "Situations.TrickOrTreatSituation", "Situations.UFOInvasionSituation", "Situations.WelcomeWagonSituation",
             "ProductVersion/EP1 EP2 EP3 EP4 EP5 EP6 EP7 EP8 EP9 EP10 EP11", "Weather/Rain", "Season/Summer",
@@ -996,7 +1084,7 @@ public static class LiveEventsTests
             "Core.Terrain+TeleportMeHere", "Interfaces.IMagicGnomeEvil",
             "Objects.HobbiesSkills.ChemistryLab+DiscoverPotion", "Objects.HobbiesSkills.Inventing.InventionWorkbench+Invent",
             "Objects.Miscellaneous.TimePortal", "Services.TimeTravelerSituation", "PrecipitationIntensity/Light Moderate Heavy", "Weather/Snow RevivingSprinkle",
-            "Seasons.SeasonsDebugFlag/TemperatureOverride", "Autonomy.CommodityKind/Temperature", "Roles.Role+RoleType/Deer Raccoon",
+            "Seasons.SeasonsDebugFlag/TemperatureOverride", "Autonomy.CommodityKind/Temperature", "Roles.Role+RoleType/Deer Raccoon Tourist Paparazzi",
             "Skills.IsDetonatableResult/CanDetonate", "Controller.LongTermRelationshipTypes/Enemy",
             "ActorSystems.BuffNames/Frostbitten Sunburnt Suntanned OnFire",
             "PetSystems.PetPoolType/StrayCat StrayDog WildHorse Unicorn NPCDeer NPCRaccoon", "ActorSystems.Origin/None",
@@ -1045,6 +1133,11 @@ public static class LiveEventsTests
             }, null);
     }
 
+    private static ulong Focus(object events)
+    {
+        return (ulong)events.GetType().GetProperty("Focus", Any).GetValue(events, null);
+    }
+
     private static void Observe(object events, long minute)
     {
         events.GetType().GetMethod("Observe", Any).Invoke(events, new object[] { minute * Minute });
@@ -1088,7 +1181,7 @@ namespace Sims3.SimIFace
         public override string ToString() { return x.ToString(); }
     }
 
-    public enum ProductVersion { EP2, EP3, EP5, EP7, EP8, EP11 }
+    public enum ProductVersion { EP2, EP3, EP5, EP7, EP8, EP9, EP11 }
     public enum Weather { Sunny, Rain, Snow, RevivingSprinkle }
     public enum PrecipitationIntensity { None, Light, Moderate, Heavy }
     public enum WorldType { Base }
@@ -1498,6 +1591,7 @@ namespace Sims3.Gameplay.CAS
         public bool IsEP11Bot;
         public bool YoungAdultOrAbove = true;
         public bool Baby;
+        public readonly CelebritySystem.CelebrityManager CelebrityManager = new CelebritySystem.CelebrityManager();
         public bool IsPregnant;
         public bool IsVisuallyPregnant;
         public bool IsGhost { get { return false; } }
@@ -1936,6 +2030,7 @@ namespace Sims3.Gameplay.Actors
         public Household Household { get; set; }
         public Careers.Career OccupationOrSchool { get; set; }
         public Careers.OccupationNames Job;
+        public Abstracts.RabbitHole RabbitHoleCurrent { get; set; }
 
         public bool AcquireOccupation(Careers.AcquireOccupationParameters job)
         {
@@ -2117,6 +2212,42 @@ namespace Sims3.Gameplay.Situations
         }
     }
 
+    public sealed class JuiceKeggerParty : Autonomy.Situation
+    {
+        public readonly Sim Host;
+
+        public JuiceKeggerParty(Lot lot, Sim host, List<SimDescription> guests, OutfitCategories clothes,
+            Utilities.DateAndTime start) : base(lot)
+        {
+            Host = host;
+            sAllSituations.Add(this);
+        }
+
+        public void MakePoliceShowUp(bool force)
+        {
+            if (!force)
+                throw new InvalidOperationException("the game would draw lots");
+        }
+    }
+
+    public sealed class PoliceBreakJuiceKeggerPartySituation : Autonomy.Situation
+    {
+        public PoliceBreakJuiceKeggerPartySituation(Lot lot) : base(lot) { sAllSituations.Add(this); }
+    }
+
+    public sealed class SimArrestSituation : Autonomy.Situation
+    {
+        public Sim SimToArrest;
+        private SimArrestSituation(Lot lot) : base(lot) { }
+
+        public static SimArrestSituation Create(Lot lot, Sim sim, Abstracts.RabbitHole building)
+        {
+            var situation = new SimArrestSituation(lot) { SimToArrest = sim };
+            sAllSituations.Add(situation);
+            return situation;
+        }
+    }
+
     public sealed class UFOInvasionSituation : Autonomy.Situation
     {
         public static string Last;
@@ -2130,6 +2261,28 @@ namespace Sims3.Gameplay.Situations
             sAllSituations.Add(situation);
             Last = "lot " + lot.LotId + " UFO " + ufo.ObjectId;
             return situation;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Abstracts
+{
+    public sealed class RabbitHole : GameObject
+    {
+        public RabbitHole(ulong id) : base(id) { }
+    }
+}
+
+namespace Sims3.Gameplay.CelebritySystem
+{
+    public sealed class CelebrityManager
+    {
+        public bool Closed;
+        public uint Level { get; private set; }
+        public void ForceSetLevel(uint level)
+        {
+            if (!Closed)
+                Level = level;
         }
     }
 }

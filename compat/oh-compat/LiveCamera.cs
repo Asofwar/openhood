@@ -36,6 +36,8 @@ namespace OpenHood.Compat
         private ulong wanted;
         private string name;
         private bool following;
+        // The Sim of the requested events that the camera shows, or 0.
+        private Func<ulong> participant;
         private long nextLine;
         private long nextCheck;
         private string said;
@@ -61,6 +63,13 @@ namespace OpenHood.Compat
             this.name = name;
             following = true;
             Say(Wanted() + " is requested with the next frame");
+        }
+
+        // The Sim that the requested events are about, or the played Sim.
+        internal void FollowEvents(Assembly simInterface, Func<ulong> participant)
+        {
+            this.participant = participant;
+            Follow(simInterface, 0, null);
         }
 
         // Called between frames on the driver thread.
@@ -162,13 +171,14 @@ namespace OpenHood.Compat
 
         private object Find()
         {
-            if (wanted == 0 && name == null)
+            ulong joined = participant == null ? wanted : participant();
+            if (joined == 0 && name == null)
                 return gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true)
                     .GetProperty("SelectedActor", Static).GetValue(null, null);
             var actors = (IEnumerable)gameplay.GetType("Sims3.Gameplay.Core.LotManager", true)
                 .GetProperty("Actors", Static).GetValue(null, null);
             foreach (object sim in actors)
-                if (sim != null && (name == null ? Id(sim) == wanted : Named(sim)))
+                if (sim != null && (name == null ? Id(sim) == joined : Named(sim)))
                     return sim;
             return null;
         }
@@ -187,7 +197,7 @@ namespace OpenHood.Compat
 
         private string Wanted()
         {
-            return name != null ? "\"" + name + "\"" : wanted != 0 ? "0x" + Hex(wanted) : "the played Sim";
+            return participant != null ? "the Sim of the events" : name != null ? "\"" + name + "\"" : wanted != 0 ? "0x" + Hex(wanted) : "the played Sim";
         }
 
         private static string About(object sim)
