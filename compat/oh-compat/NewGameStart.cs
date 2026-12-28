@@ -255,7 +255,7 @@ namespace OpenHood.Compat
                 {
                     CanPostLoad(scope.Reader);
                     Stage(context + " requested an unsupported native operation");
-                    ContinueOrStop("A script of the new game requested an unsupported native operation.");
+                    ContinueOrStop("A script of " + scope.Origin + " requested an unsupported native operation.");
                 }
                 if (started && !create && FindBoundSavedProxy(scope, id) != null)
                     RestoreInitialStack(scope, restore, id, proxy);
@@ -314,7 +314,7 @@ namespace OpenHood.Compat
                 Stage("NEW_SCRIPT_NOT_STARTED " + failed.Key + " " + failed.Value);
                 total += failed.Value;
             }
-            Stage("scripts of the new game that did not start (" + total + ")");
+            Stage("scripts of " + scope.Origin + " that did not start (" + total + ")");
         }
 
         private static bool TryEnterNewGame(SavedProxyScope scope)

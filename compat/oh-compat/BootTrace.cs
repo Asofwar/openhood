@@ -64,11 +64,12 @@ namespace OpenHood.Compat
             internal string FirstSavedPostLoadQuery;
             // A new game has no stacks to continue, and its clock stands until the world is entered.
             internal bool NewGame;
-            // The class of every script that a new game creates in its turn.
+            internal string Origin { get { return NewGame ? "the new game" : "the loaded save"; } }
+            // The class of every script that is created in its turn.
             internal Dictionary<ulong, string> NewScripts;
             // The lot of the first frames of a new game, which has no household yet.
             internal ulong StartLot;
-            // Objects of a new game whose script did not start, by class.
+            // Objects whose new script did not start, by class.
             internal readonly SortedDictionary<string, int> FailedScripts = new SortedDictionary<string, int>(StringComparer.Ordinal);
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)

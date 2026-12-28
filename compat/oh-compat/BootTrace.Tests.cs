@@ -1311,6 +1311,17 @@ public static class BootTraceTests
             string failures = System.Text.Encoding.UTF8.GetString(BootTrace.ScriptFailureReport());
             Require(failures.Contains("start of Throws System.InvalidOperationException 1"),
                 "the failed class is named: " + failures);
+            var output = Console.Out;
+            foreach (bool newGame in new[] { true, false })
+            {
+                scope.GetType().GetField("NewGame", instance).SetValue(scope, newGame);
+                var log = new System.IO.StringWriter();
+                Console.SetOut(log);
+                try { boot.GetMethod("ReportFailedScripts", statics).Invoke(null, new object[] { scope }); }
+                finally { Console.SetOut(output); }
+                Require(log.ToString().Contains("scripts of the " + (newGame ? "new game" : "loaded save")
+                    + " that did not start ("), "the log names what was started: " + log);
+            }
         }
         finally { scopeField.SetValue(null, null); }
     }
