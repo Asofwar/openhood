@@ -623,7 +623,9 @@ impl Meta {
                 walk.apply(&mut self.force);
             }
         }
-        if m.flags & SURFACES != 0 && self.surfaces.is_none() {
+        if let Some(surfaces) = &mut self.surfaces {
+            surfaces.follow(frame);
+        } else if m.flags & SURFACES != 0 {
             self.surfaces = Some(Surfaces::resolve(frame, &m.environment.surfaces, host)?);
         }
         let mut index = self.particles.len();

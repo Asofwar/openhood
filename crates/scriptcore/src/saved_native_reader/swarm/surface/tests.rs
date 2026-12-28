@@ -1,10 +1,21 @@
-use super::super::graph::IDENTITY;
+use super::super::{
+    emitter,
+    graph::{tests::TestHost, Graph, View, IDENTITY},
+    meta::tests::{effect_with, placement},
+};
 use super::*;
-use crate::route_search::world_lot::tests::lot_package;
-use oh_formats::lot;
+use crate::route_search::world_lot::tests::{lot_package, lot_package_at};
+use oh_assets::swarm::LoadedParticleEffect;
+use oh_formats::{
+    lot,
+    swarm::{CommandTarget, ComponentPlacement, ParticleRecord, VisualCommand, VisualNode},
+};
 
 pub(in super::super) fn building() -> Result<Building> {
-    let package = lot_package(0., [1, 2]);
+    building_of(lot_package(0., [1, 2]))
+}
+
+fn building_of(package: oh_dbpf::Package) -> Result<Building> {
     let mut writer = oh_dbpf::PackageWriter::new();
     for entry in package.entries() {
         writer.add(entry.tgi, &package.read(entry)?, false)?;
@@ -103,6 +114,124 @@ fn an_edge_only_blocks_the_registered_storey_and_the_motion_segment() -> Result<
     Ok(())
 }
 
+/// Where the only particle of a nested visual is drawn after each tenth of a
+/// second. The band of the visual enlarges it by 1.25 at 40 m; `eyes` are the
+/// distances of the camera.
+fn zoomed_flight(
+    row: ParticleRecord,
+    owner: [f32; 3],
+    eyes: &[f32],
+    host: &mut TestHost,
+) -> Result<Vec<[f32; 3]>> {
+    let place = |target| VisualCommand {
+        placement: ComponentPlacement {
+            lod: [1, 2],
+            options: [1, 3],
+            ..placement()
+        },
+        target,
+    };
+    let mut nested = place(CommandTarget::Visual(0));
+    nested.placement.lod_scales = vec![[1.; 3], [1., 1.5, 1.]];
+    let mut effect = effect_with(Vec::new(), Vec::new());
+    effect.emitters = vec![row];
+    effect.lod_distances = vec![0., 80.];
+    effect.subvisuals = vec![VisualNode {
+        flags: 0,
+        seed: 0,
+        lod_distances: vec![0., 80.],
+        extended_lod_weights: [0.; 3],
+        commands: vec![place(CommandTarget::Particle(0))],
+    }];
+    effect.commands = vec![nested];
+    let source = Arc::new(LoadedParticleEffect {
+        effect: Arc::new(effect),
+        textures: Default::default(),
+    });
+    let mut graph = Graph::new(source, host)?;
+    let (mut rng, mut mixer) = (ParticleRandom::new(1), Default::default());
+    let mut pose = IDENTITY;
+    for (row, at) in pose.iter_mut().zip(owner) {
+        row[3] = at;
+    }
+    graph.start(&mut mixer, Some(pose), &mut rng)?;
+    let mut places = Vec::new();
+    for distance in eyes {
+        let view = View {
+            eye: [owner[0], owner[1], owner[2] + distance],
+            forward: [0., 0., -1.],
+        };
+        graph.advance(0.1, pose, view, &mut rng, &mut mixer, host)?;
+        graph.visit([1.; 4], &mut |_, d| places.push(d.position));
+    }
+    Ok(places)
+}
+
+fn single(surface: Surface) -> ParticleRecord {
+    let mut row = emitter::tests::row(1 << 12 | 1);
+    row.emitter.physics_type = 1;
+    (row.emitter.rate, row.emitter.rate_cycles) = (vec![1.], 1);
+    row.emitter.lifetime = [100.; 2];
+    row.environment.surfaces = vec![surface];
+    row
+}
+
+#[test]
+fn a_zoomed_nested_visual_meets_the_floor_and_the_wall_where_it_is_drawn() -> Result<()> {
+    let mut lot = building_of(lot_package_at(0x77, [500., 5., 300.], 0., [1, 2], &[0]))?;
+    lot.walls = Walls::new(vec![WallBox {
+        a: [1., 0.],
+        b: [1., 1.],
+        bottom: 0.,
+        top: 3.,
+        level: 0,
+        exact_top: true,
+    }]);
+    let mut host = TestHost::default();
+    host.lot = Some(Arc::new(lot));
+    let mut eyes = [40.; 10];
+    // The size of the band changes after the storey was found.
+    eyes[0] = 8.;
+    let mut distances = |id, direction: [f32; 3], toward: fn([f32; 3]) -> f32| {
+        let mut row = single(surface(id));
+        row.emitter.emit_direction = [direction; 2];
+        row.emitter.emit_speed = [1.; 2];
+        let places = zoomed_flight(row, [500.5, 5.5, 300.1], &eyes, &mut host)?;
+        assert_eq!(places.len(), eyes.len());
+        anyhow::Ok(places.into_iter().map(toward).collect::<Vec<_>>())
+    };
+    let floor = distances(LEVEL_FLOOR_SURFACE, [0., 0., -1.], |p| p[1] - 5.)?;
+    let wall = distances(WALL_SURFACE, [-1., 0., 0.], |p| 501. - p[0])?;
+    for left in [floor, wall] {
+        let nearest = left.iter().copied().fold(f32::MAX, f32::min);
+        // It comes near, turns back and never passes.
+        assert!((-1e-3..0.1).contains(&nearest), "{left:?}");
+        assert!(left[9] > nearest + 0.1, "{left:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_zoomed_nested_visual_is_born_on_the_snow_and_the_water() -> Result<()> {
+    let mut host = TestHost::default();
+    host.ground = Some([10., 0.5, 0.25]);
+    // The snow lies below the particle: 1.25 m along X from the emitter. The
+    // water has the level below the emitter.
+    for (id, height) in [(SNOW_SURFACE, 12.5), (WATER_SURFACE, 11.875)] {
+        let mut row = single(Surface {
+            id,
+            ..emitter::tests::snow(2, Some(0.125))
+        });
+        row.emitter.emit_volume = [[-1., 0., 0.]; 2];
+        row.emitter.emit_speed = [0.; 2];
+        let places = zoomed_flight(row, [2., 1., 3.], &[40.], &mut host)?;
+        assert_eq!(places.len(), 1, "{id:#x}");
+        assert!((places[0][0] - 3.25).abs() < 1e-4, "{places:?}");
+        assert!((places[0][1] - height).abs() < 1e-4, "{places:?}");
+    }
+    Ok(())
+}
+
 /// Steps of the length of a particle's and longer ones, on and off the grid
 /// lines. Returns how many of them crossed a wall.
 fn compare_with_every_wall(walls: &Walls, levels: [i32; 2], size: [f32; 2]) -> usize {
@@ -188,7 +317,7 @@ fn largest_saved_lot() -> Result<Building> {
 #[test]
 #[ignore = "requires OPENHOOD_TEST_SAVE_WORLD"]
 fn installed_particles_over_the_largest_lot_take_this_long() -> Result<()> {
-    use super::super::{emitter::tests, graph::tests::TestHost, graph::Graph, graph::View};
+    use super::super::emitter::tests;
     use anyhow::Context;
     let lot = largest_saved_lot()?;
     let (walls, levels) = (lot.walls.list.len(), lot.floors.levels());

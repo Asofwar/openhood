@@ -95,7 +95,7 @@ interpolation factor runs from 0 to 1 over `[0, 100)` and over
 `[100, 200]`, and stays at 1 beyond 200. The installed butterflies
 (`butterflyMonarchFree` and its child visuals) take this path.
 
-Placement flag bit 20 replaces the distance by a measure of the place in the
+Visual flag bit 20 replaces the distance by a measure of the place in the
 view, with three weights of the visual. The first weight is added in full
 for a visual straight behind the camera and not at all for one straight
 ahead. The second would weigh the direction of the visual itself and is zero
@@ -390,8 +390,7 @@ yet. The data have no flag for local coordinates.
   the others) that have world gravity or wind,
   surfaces other than the two building-level colliders, planes, snow and
   water (terrain collision `0x0E2A3A26` and `0xCE9F4D94` among them), hit
-  effects, loop boxes, terrain maps,
-  and the placement selection and time-scale modifiers. Placement flag 8 has
+  effects, loop boxes and terrain maps. Placement flag 8 has
   no known effect on the emitter and is accepted.
 
 ## Ribbons

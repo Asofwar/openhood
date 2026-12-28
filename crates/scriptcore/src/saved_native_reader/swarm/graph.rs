@@ -1803,7 +1803,6 @@ fn check_selected_states(commands: &[VisualCommand], index: usize) -> Result<()>
     Ok(())
 }
 
-/// Checks a further alternative of the state group that `slots` belongs to.
 /// The states of a group share one component, which has one time scale and one
 /// place in a chain.
 fn check_state_placement(command: &VisualCommand) -> Result<()> {
@@ -1820,6 +1819,7 @@ fn check_state_placement(command: &VisualCommand) -> Result<()> {
     Ok(())
 }
 
+/// Checks a further alternative of the state group that `slots` belongs to.
 fn check_state(
     effect: &ParticleEffect,
     slots: &[CommandTarget],
@@ -1978,9 +1978,9 @@ const PLACEMENT_OPTIONAL: u32 = 1;
 /// Placement flags: the component is one state of a group, and the last one.
 const STATE: u32 = 1 << 3;
 const LAST_STATE: u32 = 1 << 4;
-/// Visual flag: the visual keeps running after its last component finished.
-/// The LOD of the visual depends on its place in the view.
+/// Visual flag: the LOD of the visual depends on its place in the view.
 const VIEW_LOD: u32 = 1 << 20;
+/// Visual flag: the visual keeps running after its last component finished.
 const PERSISTENT: u32 = 1 << 5;
 /// Visual flag: every stop is a hard one.
 const ALWAYS_HARD_STOP: u32 = 1 << 6;

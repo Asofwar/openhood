@@ -557,7 +557,9 @@ impl Emitter {
         if e.flags & EMITTER_WALK != 0 {
             self.walk.apply(&mut self.force);
         }
-        if e.flags & SURFACES != 0 && self.surfaces.is_none() {
+        if let Some(surfaces) = &mut self.surfaces {
+            surfaces.follow(frame);
+        } else if e.flags & SURFACES != 0 {
             self.surfaces = Some(Surfaces::resolve(frame, &e.environment.surfaces, host)?);
         }
         self.apply_edits(frame, view, rng)?;
