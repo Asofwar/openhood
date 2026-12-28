@@ -227,7 +227,12 @@ fn seasonal_color(source: vec4<f32>, input: VertexOutput, front: bool) -> vec4<f
 fn shade_exterior(
     input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
 ) -> vec3<f32> {
-    let lit = shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light;
+    return outside_air(
+        input, shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light,
+    );
+}
+
+fn outside_air(input: VertexOutput, lit: vec3<f32>) -> vec3<f32> {
     if sunlight.probe_light.w > 0.0 {
         let fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, input.world));
         return mix(lit, sunlight.terrain_fog_color.rgb, fog);
@@ -356,7 +361,9 @@ fn interior_vertex(
 // Neither the sun nor the exterior probe reaches these surfaces. The wall-only constant
 // factors (material diffuse, highlightMultiplier, vertex factor) are 1 for lot walls here.
 @fragment
-fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
+fn shaded_interior(
+    input: VertexOutput, @builtin(front_facing) front: bool,
+) -> @location(0) vec4<f32> {
     let color = textureSample(diffuse, diffuse_sampler, input.uv);
     let light = textureSampleLevel(
         material_aux, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
@@ -365,6 +372,19 @@ fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
     // CASRoom has no alpha test, no fog and no bloom of its own.
     if authored_material.alpha_test.z == 0.0 {
         return encode_scene_lighting(color.rgb * (0.25 + light.rgb * ambient), 0.0);
+    }
+    if authored_material.alpha_test.z >= 2.0 {
+        // Roof, ExteriorWall and ExteriorFloors, which stand in daylight. The original
+        // draws a floor outdoors with three quarters of its color.
+        var share = light.a;
+        if authored_material.alpha_test.z == 3.0 { share = 0.5 + 0.5 * light.a; }
+        if authored_material.alpha_test.z == 4.0 { share = 0.75; }
+        let shaded = vec4(color.rgb * share, color.a);
+        let lamps = shaded.rgb * light.rgb * sunlight.diffuse_probe.w;
+        let day = shade_exterior_material(
+            input, shaded, front, light_visibility(input.world), vec3(0.0),
+        );
+        return encode_scene_lighting(parcel_color(input, outside_air(input, day + lamps)), 0.0);
     }
     if color.a < 0.3 { discard; }
     var incident = light.rgb + light.a * ambient;

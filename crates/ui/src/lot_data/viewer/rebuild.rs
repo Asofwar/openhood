@@ -214,6 +214,7 @@ impl LotRebuild {
         let mut probe = furnished.placements(&lot)?;
         let interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&furnished.room_surfaces),
+            furnished.outer_shading(vfs),
         );
         let mut lamps = furnished.lamps.take();
         let lighting = furnished.lighting.take().map(|mut job| {

@@ -172,9 +172,25 @@ struct InteriorLightmapMesh {
     effects: Vec<(u32, Buffer, [f32; 2])>,
 }
 
-/// Light-map binding of one room floor or wall draw range.
+/// How a surface uses its light map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LightmapUse {
+    /// The map is all the light of a floor or a wall in a room.
+    #[default]
+    Room,
+    /// The alpha of the map is the share of daylight that reaches a roof.
+    Roof,
+    /// The alpha of the map darkens an outer wall by up to a half, and its color
+    /// is the light of the lamps at night.
+    OuterWall,
+    /// The color of the map is the light of the lamps at night on a floor outdoors.
+    OuterFloor,
+}
+
+/// Light-map binding of one draw range of a building.
 #[derive(Clone, Copy, Debug)]
 pub struct InteriorLightmapPart {
+    pub shows: LightmapUse,
     /// Index into the light maps passed with the parts.
     pub lightmap: usize,
     /// Resolved room for this draw range, absent outside a room.
@@ -184,6 +200,18 @@ pub struct InteriorLightmapPart {
     /// Factor that turns the stored second UV set into light-map coordinates:
     /// 1/32768 for floors and 1/4096 for walls, as in the original vertex shaders.
     pub uv_scale: f32,
+}
+
+impl LightmapUse {
+    /// The third word of the material. Zero is the room of the character editor.
+    fn flag(self) -> f32 {
+        match self {
+            Self::Room => 1.,
+            Self::Roof => 2.,
+            Self::OuterWall => 3.,
+            Self::OuterFloor => 4.,
+        }
+    }
 }
 
 /// One part of a model whose light is baked into a map of its second UV set.
@@ -1466,13 +1494,16 @@ impl PreviewRenderer {
                 let (part, image) = part.zip(image)?;
                 let [r, g, b] = part.ambient;
                 let look = [r, g, b, part.uv_scale].map(f32::to_bits);
-                let key = (image, part.lightmap, part.room, look);
+                let key = (image, part.lightmap, part.room, part.shows, look);
                 if let Some(binding) = made.get(&key) {
                     return Some(BindGroup::clone(binding));
                 }
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Preview interior light-map material"),
-                    contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 1., part.uv_scale]]),
+                    contents: bytemuck::bytes_of(&[
+                        [0.0f32, r, g, b],
+                        [0., 0., part.shows.flag(), part.uv_scale],
+                    ]),
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
                 let binding = material_binding(

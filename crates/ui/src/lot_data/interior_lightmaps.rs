@@ -11,8 +11,13 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
 use glam::Vec2;
-use oh_render::preview::{wgpu, GpuMesh, InteriorLightmapPart, PreparedMesh, PreviewRenderer};
+use oh_render::preview::{
+    wgpu, GpuMesh, InteriorLightmapPart, LightmapUse, PreparedMesh, PreviewRenderer,
+};
 
+use oh_world::lot_shading::WallShadeBlock;
+
+use super::outer_shading::{self, OuterShading};
 use super::structures::{RoomSurfaces, WallSide};
 
 /// `InteriorBuildingAmbientColor` of a room without light sources, linear RGB.
@@ -72,6 +77,19 @@ pub(super) trait LightmapSource {
         direction: [f32; 2],
         side: WallSide,
     ) -> Option<WallBlock>;
+    /// Whether the floor atlas holds the light of the lamps outdoors as well.
+    fn lights_outdoors(&self, _level: u32) -> bool {
+        false
+    }
+    /// Light of the lamps on an outer wall, with as many texels as `block` has:
+    /// the atlas and the first of them.
+    fn outer_wall(
+        &self,
+        _level: u32,
+        _block: &WallShadeBlock,
+    ) -> Option<(LightmapAtlas<'_>, [u32; 2])> {
+        None
+    }
     /// The room's `InteriorBuildingAmbientColor`; `None` falls back to [`DEFAULT_AMBIENT`].
     fn room_ambient(&self, level: u32, room: u32) -> Option<[f32; 3]>;
     /// Change counter of the level's maps; the renderer uploads them again when it moves.
@@ -134,13 +152,15 @@ impl LightmapSource for AmbientOnly {
 #[derive(Debug, Default)]
 pub(super) struct UploadedLightmaps {
     pub(super) rooms: LightmapRooms,
+    pub(super) shading: OuterShading,
     generations: BTreeMap<u32, Option<u64>>,
 }
 
 impl UploadedLightmaps {
-    pub(super) fn new(rooms: LightmapRooms) -> Self {
+    pub(super) fn new(rooms: LightmapRooms, shading: OuterShading) -> Self {
         Self {
             rooms,
+            shading,
             generations: BTreeMap::new(),
         }
     }
@@ -241,6 +261,12 @@ pub(super) enum LightmapAnchor {
         side: WallSide,
         point: [f32; 2],
         direction: [f32; 2],
+        height: f32,
+    },
+    /// Point of an outer wall in cells, where it looks to and its height on the lot.
+    OuterWall {
+        point: [f32; 2],
+        normal: [f32; 2],
         height: f32,
     },
 }
@@ -344,14 +370,33 @@ pub(super) fn rgba_texels(atlas: LightmapAtlas<'_>) -> Result<Vec<[u8; 4]>> {
         .collect())
 }
 
-/// Room surface of one draw range: its level and, for a wall side, the wall ID.
-pub(super) type RoomSurface = Option<(u32, Option<u32>)>;
+/// What one draw range shows of a building, with its level.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LitSurface {
+    /// A floor in a room or, with its ID, a side of a wall.
+    Room(u32, Option<u32>),
+    OuterFloor(u32),
+    Roof(u32),
+    OuterWall(u32),
+}
+
+/// The map that a draw range reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Atlas {
+    Room(LightmapSurface),
+    /// The floor atlas for the floors outdoors.
+    OuterFloors,
+    /// One black texel while the lamps outdoors are not solved.
+    Dark,
+    Roof,
+    OuterWalls,
+}
 
 /// Light-map coordinates and binding of one draw range.
 #[derive(Debug)]
 struct PlacedPart {
     corners: Vec<(usize, [f32; 2])>,
-    atlas: (u32, LightmapSurface),
+    atlas: (u32, Atlas),
     room: Option<u32>,
     uv_scale: f32,
 }
@@ -429,12 +474,133 @@ fn place_part(
     };
     Some(PlacedPart {
         corners,
-        atlas: (level, surface),
+        atlas: (level, Atlas::Room(surface)),
         room,
         uv_scale: match surface {
             LightmapSurface::Floors => 1. / FLOOR_UV_UNITS,
             LightmapSurface::Walls => 1. / WALL_UV_UNITS,
         },
+    })
+}
+
+/// The coordinates of a floor outdoors in the floor atlas, once that holds the light
+/// of the lamps there.
+fn place_outer_floor(
+    geometry: (&[LightmapAnchor], &[u32]),
+    level: u32,
+    rooms: &LightmapRooms,
+    source: &dyn LightmapSource,
+) -> PlacedPart {
+    let lit = (source.lights_outdoors(level))
+        .then(|| place_part(geometry, (level, None), (rooms, source)))
+        .flatten();
+    match lit {
+        Some(placed) => PlacedPart {
+            atlas: (level, Atlas::OuterFloors),
+            room: None,
+            ..placed
+        },
+        None => PlacedPart {
+            corners: Vec::new(),
+            atlas: (level, Atlas::Dark),
+            room: None,
+            uv_scale: 1.,
+        },
+    }
+}
+
+/// The coordinates of a roof or an outer wall in the shading map of its level.
+fn place_outside(
+    (anchors, triangles): (&[LightmapAnchor], &[u32]),
+    (level, atlas): (u32, Atlas),
+    shading: &OuterShading,
+) -> Option<PlacedPart> {
+    let anchor = |index: u32| anchors[index as usize];
+    let mut corners = Vec::with_capacity(triangles.len());
+    match atlas {
+        Atlas::Room(_) | Atlas::OuterFloors | Atlas::Dark => return None,
+        Atlas::Roof => {
+            let extent = shading.roof(level)?.extent();
+            for &index in triangles {
+                let LightmapAnchor::Floor(point) = anchor(index) else {
+                    return None;
+                };
+                corners.push((index as usize, point.map(|v| v / extent)));
+            }
+        }
+        Atlas::OuterWalls => {
+            let map = shading.walls(level)?;
+            for triangle in triangles.as_chunks::<3>().0 {
+                let walls = triangle.map(|index| match anchor(index) {
+                    LightmapAnchor::OuterWall {
+                        point,
+                        normal,
+                        height,
+                    } => Some((point, normal, height)),
+                    _ => None,
+                });
+                let [Some(a), Some(b), Some(c)] = walls else {
+                    return None;
+                };
+                let middle = [0, 1].map(|i| (a.0[i] + b.0[i] + c.0[i]) / 3.);
+                let block = outer_shading::wall_block(map, middle, a.1)?;
+                for (&index, (point, _, height)) in triangle.iter().zip([a, b, c]) {
+                    let uv = outer_shading::wall_uv(map, block, point, height);
+                    corners.push((index as usize, uv));
+                }
+            }
+        }
+    }
+    Some(PlacedPart {
+        corners,
+        atlas: (level, atlas),
+        room: None,
+        uv_scale: 1.,
+    })
+}
+
+/// Whether a roof or an outer wall has its place in the shading maps.
+#[cfg(test)]
+pub(super) fn shaded(
+    geometry: (&[LightmapAnchor], &[u32]),
+    surface: Option<LitSurface>,
+    shading: &OuterShading,
+) -> bool {
+    match surface {
+        Some(LitSurface::Roof(level)) => {
+            place_outside(geometry, (level, Atlas::Roof), shading).is_some()
+        }
+        Some(LitSurface::OuterWall(level)) => {
+            place_outside(geometry, (level, Atlas::OuterWalls), shading).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Size and RGBA8 texels of a map.
+type MapTexels = ([u32; 2], Vec<[u8; 4]>);
+
+/// The texels of a map, if it has any.
+fn atlas_texels(
+    (level, atlas): (u32, Atlas),
+    shading: &OuterShading,
+    source: &dyn LightmapSource,
+) -> Result<Option<MapTexels>> {
+    Ok(match atlas {
+        Atlas::Room(surface) => match source.atlas(level, surface) {
+            Some(atlas) => Some((atlas.size, rgba_texels(atlas)?)),
+            None => None,
+        },
+        Atlas::OuterFloors => match source.atlas(level, LightmapSurface::Floors) {
+            Some(atlas) => Some((atlas.size, rgba_texels(atlas)?)),
+            None => None,
+        },
+        Atlas::Dark => Some(([1, 1], vec![[0; 4]])),
+        Atlas::Roof => {
+            (shading.roof(level)).map(|map| ([map.side as u32; 2], outer_shading::roof_texels(map)))
+        }
+        Atlas::OuterWalls => (shading.walls(level))
+            .map(|map| (map.size, outer_shading::wall_texels(map, level, source))),
     })
 }
 
@@ -447,8 +613,8 @@ fn place_part(
 pub(super) fn upload(
     (device, queue, renderer): (&wgpu::Device, &wgpu::Queue, &PreviewRenderer),
     gpu: &mut GpuMesh,
-    (mesh, surfaces, anchors): (&PreparedMesh, &[RoomSurface], &[LightmapAnchor]),
-    (rooms, source): (&LightmapRooms, &dyn LightmapSource),
+    (mesh, surfaces, anchors): (&PreparedMesh, &[Option<LitSurface>], &[LightmapAnchor]),
+    (rooms, shading, source): (&LightmapRooms, &OuterShading, &dyn LightmapSource),
 ) -> Result<()> {
     ensure!(
         anchors.len() == mesh.vertices.len() && surfaces.len() == mesh.parts.len(),
@@ -460,22 +626,29 @@ pub(super) fn upload(
     let mut parts = Vec::with_capacity(surfaces.len());
     for (surface, range) in surfaces.iter().zip(&mesh.parts) {
         let triangles = &mesh.triangles[range.start as usize..range.end as usize];
-        let Some(placed) =
-            surface.and_then(|surface| place_part((anchors, triangles), surface, (rooms, source)))
-        else {
+        let geometry = (anchors, triangles);
+        let placed = surface.and_then(|surface| match surface {
+            LitSurface::Room(level, wall) => place_part(geometry, (level, wall), (rooms, source)),
+            LitSurface::OuterFloor(level) => {
+                Some(place_outer_floor(geometry, level, rooms, source))
+            }
+            LitSurface::Roof(level) => place_outside(geometry, (level, Atlas::Roof), shading),
+            LitSurface::OuterWall(level) => {
+                place_outside(geometry, (level, Atlas::OuterWalls), shading)
+            }
+        });
+        let Some(placed) = placed else {
             parts.push(None);
             continue;
         };
         let lightmap = match atlases.get(&placed.atlas) {
             Some(&index) => index,
             None => {
-                let (level, kind) = placed.atlas;
-                let Some(atlas) = source.atlas(level, kind) else {
+                let Some((size, texels)) = atlas_texels(placed.atlas, shading, source)? else {
                     parts.push(None);
                     continue;
                 };
-                let texels = rgba_texels(atlas)?;
-                images.push(renderer.upload_lightmap(device, queue, atlas.size, &texels)?);
+                images.push(renderer.upload_lightmap(device, queue, size, &texels)?);
                 atlases.insert(placed.atlas, images.len() - 1);
                 images.len() - 1
             }
@@ -488,6 +661,12 @@ pub(super) fn upload(
             .and_then(|room| source.room_ambient(placed.atlas.0, room))
             .unwrap_or(DEFAULT_AMBIENT);
         parts.push(Some(InteriorLightmapPart {
+            shows: match placed.atlas.1 {
+                Atlas::Room(_) => LightmapUse::Room,
+                Atlas::OuterFloors | Atlas::Dark => LightmapUse::OuterFloor,
+                Atlas::Roof => LightmapUse::Roof,
+                Atlas::OuterWalls => LightmapUse::OuterWall,
+            },
             lightmap,
             room: placed.room,
             ambient,
@@ -506,6 +685,7 @@ mod tests {
     struct Grid {
         floor: Vec<u32>,
         walls: Vec<u32>,
+        outdoors: bool,
     }
 
     impl LightmapSource for Grid {
@@ -526,6 +706,10 @@ mod tests {
 
         fn texels_per_cell(&self, _level: u32) -> u32 {
             4
+        }
+
+        fn lights_outdoors(&self, _level: u32) -> bool {
+            self.outdoors
         }
 
         fn floor_texels(&self, _level: u32, [x, z]: [u32; 2]) -> Option<[[u32; 2]; 4]> {
@@ -567,6 +751,7 @@ mod tests {
         Grid {
             floor: vec![0; 256 * 128],
             walls: vec![0; 1024 * 512],
+            outdoors: false,
         }
     }
 
@@ -685,12 +870,36 @@ mod tests {
         let front = [wall(WallSide::Front, 2.1); 3];
         let placed = place_part((&front, &triangle), (0, Some(7)), (&rooms, &source)).unwrap();
         assert_eq!(placed.room, Some(3));
-        assert_eq!(placed.atlas, (0, LightmapSurface::Walls));
+        assert_eq!(placed.atlas, (0, Atlas::Room(LightmapSurface::Walls)));
         let back = [wall(WallSide::Back, 1.9); 3];
         assert!(place_part((&back, &triangle), (0, Some(7)), (&rooms, &source)).is_none());
         // A floor anchor on a wall part and a level without atlases are rejected.
         assert!(place_part((&floor, &triangle), (0, Some(7)), (&rooms, &source)).is_none());
         assert!(place_part((&floor, &triangle), (1, None), (&rooms, &source)).is_none());
+    }
+
+    #[test]
+    fn a_floor_outdoors_waits_dark_for_the_lamps_there() {
+        let mut source = grid();
+        let rooms = LightmapRooms {
+            size: [20, 30],
+            ..LightmapRooms::default()
+        };
+        let floor = [[3., 5.], [4., 5.], [4., 6.]].map(LightmapAnchor::Floor);
+        let place = |source: &Grid| place_outer_floor((&floor, &[0, 1, 2]), 0, &rooms, source);
+        // The atlas of the rooms has no light of the lamps outdoors yet.
+        let placed = place(&source);
+        assert_eq!(placed.atlas, (0, Atlas::Dark));
+        assert!(placed.corners.is_empty());
+        source.outdoors = true;
+        let placed = place(&source);
+        assert_eq!(placed.atlas, (0, Atlas::OuterFloors));
+        assert_eq!(placed.room, None);
+        assert_eq!(
+            placed.corners[1].1,
+            [16. / 256. * 32768., 20. / 128. * 32768.]
+        );
+        assert_eq!(placed.uv_scale, 1. / 32768.);
     }
 
     #[test]

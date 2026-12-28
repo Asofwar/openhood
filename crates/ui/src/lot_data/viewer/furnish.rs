@@ -150,6 +150,19 @@ impl Furnished {
         }
     }
 
+    /// The shading maps of the building. A lot without rooms has none.
+    pub(super) fn outer_shading(&self, vfs: &Vfs) -> outer_shading::OuterShading {
+        let Some(job) = &self.lighting else {
+            return Default::default();
+        };
+        let pieces: Vec<_> = self.roof_details.pieces.values().copied().collect();
+        let roofs = outer_shading::Roofs {
+            pieces: &pieces,
+            profiles: self.roof_details.profiles.as_ref(),
+        };
+        outer_shading::OuterShading::new(vfs, job, self.lowest_level, roofs)
+    }
+
     /// Ground under coplanar floors would share their depth; the floors replace it.
     pub(super) fn floor_holes(&self, lot: &LotSpec) -> Vec<bool> {
         let mut holes = structures::floor_covered_terrain_cells(
@@ -255,5 +268,40 @@ mod tests {
         issues.clear();
         name_missing_walls(&lot, None, &mut issues);
         assert!(issues.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the installed game under OPENHOOD_GAME_DIR"]
+    fn installed_house_takes_shade_from_its_roofs_and_the_ground() -> Result<()> {
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let game = GameInstall::discover_with_user_content(Path::new(&game), None)?;
+        let vfs = Vfs::new(game.sources().to_vec())?;
+        let world = (game.sources().iter())
+            .map(Source::path)
+            .find(|path| path.ends_with("Sunset Valley.world"))
+            .context("no Sunset Valley")?;
+        let key = "D063545B:00000000:6C11001BA64BDAF0".parse()?;
+        let mut read = installed::read_lot(world, key)?;
+        let mut issues = Vec::new();
+        let made = Furnished::new(read.catalog, &mut read.spec, &vfs, &mut issues);
+        let start = std::time::Instant::now();
+        let shading = made.outer_shading(&vfs);
+        let cost = start.elapsed();
+        let structures = prepare_with_openings(
+            &read.spec,
+            &made.roof_details,
+            &made.finishes.walls,
+            &made.finishes.floors,
+            &made.room_surfaces,
+            &made.wall_heights,
+            &made.cuts,
+        )?
+        .context("no building")?;
+        let [roofs, walls] = structures.shaded_ranges(&shading);
+        eprintln!("shading in {cost:?}, placed roofs {roofs:?}, walls {walls:?}");
+        assert!(roofs[1] > 0 && roofs[0] == roofs[1], "{roofs:?}");
+        // Walls that stand free on the ground are not all of the outer ranges.
+        assert!(walls[0] * 10 > walls[1] * 9, "{walls:?}");
+        Ok(())
     }
 }

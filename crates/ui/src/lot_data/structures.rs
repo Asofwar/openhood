@@ -22,7 +22,8 @@ pub(super) use walls::HALF_WALL_HEIGHT;
 use walls::{wall_joins, WallGeometry, WALL_TOP_COLOR};
 
 use super::installed::openings::Geometry as Cuts;
-use super::interior_lightmaps::{self, LightmapAnchor, LightmapRooms, LightmapSource};
+use super::interior_lightmaps::{self, LightmapAnchor, LightmapRooms, LightmapSource, LitSurface};
+use super::outer_shading::OuterShading;
 use super::{load_lot_images, TextureErrors};
 
 /// Surface type associated with an authored structure and one mesh draw range.
@@ -60,6 +61,26 @@ pub struct StructurePart {
 }
 
 impl StructurePart {
+    /// The map that lights this range, if it has one.
+    fn lit_surface(&self) -> Option<LitSurface> {
+        let level = self.level;
+        match (self.lighting, self.kind) {
+            (PartLighting::Interior, StructureKind::Floor) => Some(LitSurface::Room(level, None)),
+            (PartLighting::Interior, StructureKind::Wall) => {
+                Some(LitSurface::Room(level, Some(self.id)))
+            }
+            (PartLighting::Interior, StructureKind::Gable) => {
+                Some(LitSurface::Room(level, Some(self.edge?)))
+            }
+            (PartLighting::Exterior, StructureKind::Floor) => Some(LitSurface::OuterFloor(level)),
+            (PartLighting::Exterior, StructureKind::Roof) => Some(LitSurface::Roof(level)),
+            (PartLighting::Exterior, StructureKind::Wall | StructureKind::Gable) => {
+                Some(LitSurface::OuterWall(level))
+            }
+            _ => None,
+        }
+    }
+
     /// Tells whether this range is a copy of a wall with one or both ends lowered.
     pub fn lowered(&self) -> bool {
         self.raised != [true; 2]
@@ -125,7 +146,7 @@ pub struct Structures {
     elevations: BTreeMap<u32, f32>,
     /// Lowest terrain height of the lot; a level below it is a basement.
     ground: f32,
-    /// Light-map anchor of every vertex; set for room floors and wall sides only.
+    /// Light-map anchor of every vertex of floors in rooms, walls and roofs.
     lightmap_anchors: Vec<LightmapAnchor>,
     /// Materials sampling the lot's distance-model atlas.
     baked: BTreeSet<u32>,
@@ -294,29 +315,34 @@ impl Structures {
         &self,
         (device, queue, renderer): (&wgpu::Device, &wgpu::Queue, &PreviewRenderer),
         gpu: &mut GpuMesh,
-        lightmaps: (&LightmapRooms, &dyn LightmapSource),
+        lightmaps: (&LightmapRooms, &OuterShading, &dyn LightmapSource),
     ) -> Result<()> {
-        {
-            let surfaces: Vec<_> = self
-                .parts
-                .iter()
-                .map(|part| {
-                    let wall = match part.kind {
-                        StructureKind::Wall => Some(part.id),
-                        StructureKind::Floor => None,
-                        StructureKind::Gable => Some(part.edge?),
-                        StructureKind::Roof => return None,
-                    };
-                    (part.lighting == PartLighting::Interior).then_some((part.level, wall))
-                })
-                .collect();
-            interior_lightmaps::upload(
-                (device, queue, renderer),
-                gpu,
-                (&self.mesh, &surfaces, &self.lightmap_anchors),
-                lightmaps,
-            )
+        let surfaces: Vec<_> = self.parts.iter().map(StructurePart::lit_surface).collect();
+        interior_lightmaps::upload(
+            (device, queue, renderer),
+            gpu,
+            (&self.mesh, &surfaces, &self.lightmap_anchors),
+            lightmaps,
+        )
+    }
+
+    /// How many roof and outer wall ranges have texels in `shading`, and of how many.
+    #[cfg(test)]
+    pub(super) fn shaded_ranges(&self, shading: &OuterShading) -> [[usize; 2]; 2] {
+        let mut counts = [[0; 2]; 2];
+        for (part, range) in self.parts.iter().zip(&self.mesh.parts) {
+            let surface = part.lit_surface();
+            let kind = match surface {
+                Some(LitSurface::Roof(_)) => 0,
+                Some(LitSurface::OuterWall(_)) => 1,
+                _ => continue,
+            };
+            let triangles = &self.mesh.triangles[range.start as usize..range.end as usize];
+            let geometry = (self.lightmap_anchors.as_slice(), triangles);
+            counts[kind][1] += 1;
+            counts[kind][0] += usize::from(interior_lightmaps::shaded(geometry, surface, shading));
         }
+        counts
     }
 
     /// Tells whether a level's floors and walls are drawn in `view`.
@@ -1208,7 +1234,7 @@ pub(super) fn prepare_with_openings(
     }))
 }
 
-/// Anchors the vertices of room floors and wall sides for their light-map coordinates.
+/// Anchors the vertices of floors, walls and roofs for their light-map coordinates.
 fn lightmap_anchors(
     (lot, gables): (&LotSpec, &[GableWall]),
     mesh: &Mesh,
@@ -1221,18 +1247,28 @@ fn lightmap_anchors(
         .collect();
     let mut anchors = vec![LightmapAnchor::None; mesh.positions.len()];
     for (part, range) in parts.iter().zip(&mesh.parts) {
-        if part.lighting != PartLighting::Interior {
-            continue;
-        }
-        let wall = match part.kind {
-            StructureKind::Floor => None,
-            StructureKind::Wall | StructureKind::Gable => {
-                match walls.get(&part.edge.unwrap_or(part.id)) {
-                    Some(wall) => Some(*wall),
-                    None => continue,
-                }
+        let wall = match part.lit_surface() {
+            None => continue,
+            Some(LitSurface::Room(_, None) | LitSurface::OuterFloor(_) | LitSurface::Roof(_)) => {
+                None
             }
-            StructureKind::Roof => continue,
+            Some(LitSurface::Room(_, Some(wall))) => match walls.get(&wall) {
+                Some(wall) => Some(*wall),
+                None => continue,
+            },
+            Some(LitSurface::OuterWall(_)) => {
+                for &index in &mesh.indices[range.indices.clone()] {
+                    let index = index as usize;
+                    let ([x, height, z], [nx, _, nz]) =
+                        (mesh.positions[index], mesh.normals[index]);
+                    anchors[index] = LightmapAnchor::OuterWall {
+                        point: [x, z].map(|value| value / lot.cell_size),
+                        normal: [nx, nz],
+                        height,
+                    };
+                }
+                continue;
+            }
         };
         for &index in &mesh.indices[range.indices.clone()] {
             let index = index as usize;

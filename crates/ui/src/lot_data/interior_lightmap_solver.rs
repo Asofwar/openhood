@@ -7,6 +7,7 @@
 use glam::{Mat3, Vec2, Vec3};
 use oh_world::lot_lighting::{InteriorObjectLight, WallPart, DETAILS, POOL_SIZES};
 use oh_world::lot_lighting_job::LotLightingJob;
+use oh_world::lot_shading::WallShadeBlock;
 
 use super::interior_lightmaps::{LightmapAtlas, LightmapSource, LightmapSurface, WallBlock};
 use super::structures::WallSide;
@@ -180,6 +181,42 @@ impl LightmapSource for SolverLightmaps<'_> {
             Vec2::from_array(direction),
             side,
         )
+    }
+
+    /// Rooms and the outdoors reach their details apart, the atlas shows one of them.
+    fn lights_outdoors(&self, level: u32) -> bool {
+        self.detail(level)
+            .is_some_and(|(index, detail)| self.job.applied_detail(index, 0) == Some(detail))
+    }
+
+    /// The finest maps of the outdoors have the texels of the shading maps.
+    fn outer_wall(
+        &self,
+        level: u32,
+        block: &WallShadeBlock,
+    ) -> Option<(LightmapAtlas<'_>, [u32; 2])> {
+        const FINEST: usize = DETAILS.len() - 1;
+        let index = self.index(level)?;
+        if self.job.applied_detail(index, 0) != Some(FINEST) {
+            return None;
+        }
+        let same = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let (_, part) = self.job.wall_parts(index, FINEST).find(|(room, part)| {
+            *room == 0
+                && same(part.start[0], block.start[0])
+                && same(part.start[2], block.start[1])
+                && same(part.start[0] + part.direction[0], block.end[0])
+                && same(part.start[2] + part.direction[2], block.end[1])
+                && part.details[FINEST].size == block.size
+        })?;
+        let (texels, stride) = self.job.texture(index, FINEST, WALLS);
+        let atlas = LightmapAtlas {
+            texels,
+            stride,
+            size: POOL_SIZES[FINEST],
+        };
+        let [x, y, _, _] = part.details[FINEST].rect;
+        Some((atlas, [x, y]))
     }
 
     fn room_ambient(&self, level: u32, room: u32) -> Option<[f32; 3]> {

@@ -41,7 +41,7 @@ use super::{
     },
     interior_lightmap_solver, interior_lightmaps,
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
-    prepare_terrain_with_holes,
+    outer_shading, prepare_terrain_with_holes,
     structures::{
         self, prepare_with_openings, BuildingView, RoofDetails, RoofVisibility, StructureKind,
         Structures,
@@ -1477,6 +1477,7 @@ fn prepare_open_lot(
         });
     let interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
         interior_lightmaps::LightmapRooms::new(&furnished.room_surfaces),
+        furnished.outer_shading(assets.vfs()),
     );
     let (wall_geometry, lighting) = (furnished.wall_geometry, furnished.lighting.take());
     let lamps = furnished.lamps.take();
@@ -2617,6 +2618,15 @@ impl OpenLot {
         if let Some((structures, gpu)) = &mut self.structures {
             if structures.refresh_roofs(device, gpu, copy)? {
                 self.weather.changed_structure();
+                if let Some(job) = &self.lot_lighting {
+                    let (pieces, profiles) = structures.shown_roofs();
+                    let roofs = outer_shading::Roofs {
+                        pieces: &pieces,
+                        profiles: profiles.as_ref(),
+                    };
+                    self.interior_lightmaps.shading.update(job, roofs);
+                    self.interior_lightmaps.invalidate();
+                }
             }
         }
         Ok(())
@@ -2696,11 +2706,16 @@ impl OpenLot {
         };
         let levels = self.levels.iter().map(|level| level.id);
         if self.interior_lightmaps.update(levels, source) {
-            let rooms = &self.interior_lightmaps.rooms;
+            let (rooms, shading) = (
+                &self.interior_lightmaps.rooms,
+                &self.interior_lightmaps.shading,
+            );
             if let Some((structures, mesh)) = &mut self.structures {
-                if let Err(error) =
-                    structures.upload_lightmaps((device, queue, preview), mesh, (rooms, source))
-                {
+                if let Err(error) = structures.upload_lightmaps(
+                    (device, queue, preview),
+                    mesh,
+                    (rooms, shading, source),
+                ) {
                     self.interior_lightmaps.invalidate();
                     return Err(error);
                 }
@@ -3865,6 +3880,7 @@ mod camera_tests {
         };
         lot.interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&rooms),
+            Default::default(),
         );
         lot.lot_lighting = Some(room_light::RoomLight::new(LotLightingJob::new(
             vec![input],

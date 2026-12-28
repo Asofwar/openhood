@@ -23,6 +23,8 @@ pub(super) struct RoofEdits {
     flat_parts: Vec<(usize, usize, u8)>,
     erased_bits: Vec<u8>,
     erased_parts: BTreeSet<usize>,
+    /// The profile of the shown revision.
+    curve: Option<u32>,
 }
 
 impl RoofEdits {
@@ -40,7 +42,21 @@ impl RoofEdits {
             flat_parts: Vec::new(),
             erased_bits: Vec::new(),
             erased_parts: BTreeSet::new(),
+            curve: None,
         }
+    }
+
+    /// The roofs of the shown revision with their profiles.
+    fn shown(&self) -> (Vec<Piece>, Option<Profiles>) {
+        let pieces = (self.ids.iter().zip(&self.initial).zip(&self.rises))
+            .filter(|((id, _), _)| !self.removed(**id))
+            .filter_map(|((_, piece), &rise)| piece.with_rise(rise))
+            .collect();
+        let profiles = (self.profiles.as_ref()).map(|profiles| match self.curve {
+            Some(curve) => profiles.select(curve),
+            None => profiles.clone(),
+        });
+        (pieces, profiles)
     }
 
     pub(super) fn removed(&self, id: u32) -> bool {
@@ -98,6 +114,11 @@ fn repitch(
 }
 
 impl Structures {
+    /// The roofs as they stand now with their profiles.
+    pub(in crate::lot_data) fn shown_roofs(&self) -> (Vec<Piece>, Option<Profiles>) {
+        self.roof_edits.shown()
+    }
+
     pub(in crate::lot_data) fn refresh_roofs(
         &mut self,
         device: &wgpu::Device,
@@ -147,6 +168,7 @@ impl Structures {
             "invalid roof pitch"
         );
         let profiles = edits.profiles.as_ref().map(|p| p.select(curve));
+        edits.curve = (next != 0).then_some(curve);
         edits.removed.clear();
         edits.erased_parts.clear();
         for &(index, tile, mask) in &edits.flat_parts {
