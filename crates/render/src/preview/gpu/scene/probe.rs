@@ -680,7 +680,7 @@ mod tests {
     use super::*;
     use crate::preview::{
         CascadeSettings, InteriorLightmapPart, PixelLayout, PreparedMesh, PreparedTexture,
-        StaticBatch, Vertex,
+        SkyBodies, SkyClouds, SkyMaterialSource, StaticBatch, Vertex,
     };
 
     /// A quad of two draw ranges in front of the +Z face.
@@ -856,6 +856,94 @@ mod tests {
         probe.set_capture_blend(0.);
         assert!(!probe.poll(gpu, &preview, || 1.)?);
         assert_eq!(probe.diffuse_cube().cloned(), cube, "uploaded twice");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_capture_has_what_stands_in_the_sky() -> Result<()> {
+        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let even = |rgba: [u8; 4]| {
+            vec![PreparedTexture {
+                size: [4, 4],
+                row_pitch: 16,
+                layout: PixelLayout::Rgba8,
+                data: rgba.repeat(16),
+            }]
+        };
+        let (black, white) = (even([0, 0, 0, 255]), even([255; 4]));
+        let cube = |face: &Vec<PreparedTexture>| PreparedCube {
+            faces: std::array::from_fn(|_| face.clone()),
+        };
+        renderer.upload_sky_material(
+            gpu,
+            &SkyMaterialSource {
+                star_noise: &cube(&white),
+                star_field: &white,
+                moons: [&white; 8],
+                moon_normals: &even([128, 128, 255, 255]),
+                sun_halo: &white,
+                moon_halo: &white,
+                clouds: &white,
+            },
+        )?;
+        let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.1, 100.])?;
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: None,
+        };
+        // The color straight up, and that at the corner of the upper face.
+        let capture = |bodies| -> Result<[[u8; 3]; 2]> {
+            let gradient = SkyGradient::new([[0.1; 3]; 4], [0., 1., 0.001])?
+                .with_world_dome([0.; 3], 0.)?
+                .with_bodies(bodies)?;
+            let mut probe = SceneProbe::new(&device, &preview, 16)?;
+            probe.set_raw_capture_color(true);
+            probe.configure_capture_sky(gradient, cube(&black));
+            let light = SceneLight::default();
+            renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
+            device.poll(PollType::wait_indefinitely())?;
+            assert!(probe.poll(gpu, &preview, || 1.)?);
+            let last = probe.captures[1].as_ref().context("no capture")?;
+            Ok([8 * 16 + 8, 0].map(|at| {
+                let [r, g, b, _] = last.pixels[2][at];
+                [r, g, b]
+            }))
+        };
+        // A reflected sky is darker, half as much again without its picture.
+        let plain = SkyBodies::default();
+        assert_eq!(capture(plain)?, [[10; 3]; 2]);
+        let sun = SkyBodies {
+            sizes: [0.6, 0., 0., 0.],
+            sun: [1., 0., 0.],
+            ..plain
+        };
+        let [middle, corner] = capture(sun)?;
+        assert!(middle[0] > 200 && middle[1] == 10, "{middle:?}");
+        assert_eq!(corner, [10; 3]);
+        // 0.9 less 0.3 and the three channels of the sky, then over the sky.
+        let stars = SkyBodies {
+            stars: 0.9,
+            ..plain
+        };
+        let [middle, _] = capture(stars)?;
+        assert!((130..=134).contains(&middle[0]), "{middle:?}");
+        let layer = SkyClouds {
+            threshold: 0.5,
+            sharpness: 0.5,
+            tints: [[0., 0., 1.]; 5],
+            ..Default::default()
+        };
+        let clouds = SkyBodies {
+            clouds: Some([layer; 2]),
+            ..plain
+        };
+        assert_eq!(capture(clouds)?, [[0, 0, 255]; 2]);
         Ok(())
     }
 
