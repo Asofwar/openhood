@@ -2,12 +2,14 @@
 
 #[cfg(native_stubs)]
 use std::borrow::Cow;
+#[cfg(native_stubs)]
+use std::sync::{Mutex, PoisonError};
 use std::{collections::BTreeMap, sync::Arc};
 
 use oh_formats::lot_routing::PortalEndpoint;
 
 #[cfg(native_stubs)]
-use super::planner::connectivity::refresh_area;
+use super::{planner::connectivity::refresh_area, world::PortalTables, world_portals::LotPortals};
 use super::{
     planner::{
         connectivity::LotConnectivity,
@@ -19,53 +21,156 @@ use super::{
 };
 use crate::route_plan::Unsupported;
 
+/// The tables that a search brought up to date, for the searches after it.
+#[cfg(native_stubs)]
+pub(super) struct RefreshedPortals {
+    before: PortalTables,
+    after: PortalTables,
+    /// In the order of the tables.
+    lots: Vec<RefreshedLot>,
+}
+
+#[cfg(native_stubs)]
+pub(super) type LastRefreshed = Mutex<Option<Arc<RefreshedPortals>>>;
+
+/// What a lot was made of besides its table: the revision of its edits, if it
+/// has some, and its lock callbacks.
+#[cfg(native_stubs)]
+type LotInputs = (Option<u64>, Option<bool>);
+
+#[cfg(native_stubs)]
+#[derive(Clone, Copy)]
+struct RefreshedLot {
+    inputs: LotInputs,
+    /// The table follows from the inputs alone. That of a lot which still
+    /// waits for its areas depends on the live objects too.
+    settled: bool,
+}
+
+#[cfg(native_stubs)]
+impl RefreshedPortals {
+    /// The table of a lot, if it would come out the same.
+    fn lot(&self, index: usize, before: &(u64, LotPortals), now: LotInputs) -> Option<&LotPortals> {
+        let lot = self.lots.get(index)?;
+        let (id, old) = self.before.get(index)?;
+        let same = lot.settled
+            && lot.inputs == now
+            && *id == before.0
+            && old.main_entrance == before.1.main_entrance
+            && Arc::ptr_eq(&old.connectivity, &before.1.connectivity);
+        self.after
+            .get(index)
+            .filter(|_| same)
+            .map(|(_, table)| table)
+    }
+}
+
 #[cfg(native_stubs)]
 impl super::world::SavedSearchWorld<'_> {
     /// Apply edits to this search only. The next search may observe a different
     /// set of live portals, costs or lock callbacks over the same saved lots.
-    pub(super) fn refresh_portals(&mut self) -> Result<(), Unsupported> {
+    /// Lots without a change since the `last` search are taken from it.
+    pub(super) fn refresh_portals(
+        &mut self,
+        last: Option<&LastRefreshed>,
+    ) -> Result<(), Unsupported> {
         let edits = &self.reader.ok_or(Unsupported)?.portal_edits;
         let locks = &self.routing.ok_or(Unsupported)?.portal_locks;
-        let mut updated = Arc::clone(&self.portals);
-        for (index, (id, tables)) in self.portals.iter().enumerate() {
-            let enabled = *locks.get(id).ok_or(Unsupported)?;
-            let changes = edits.lots.get(id);
-            if changes.is_none() && enabled == tables.connectivity.lock_callbacks {
-                continue;
-            }
-            let (_, current) = &mut Arc::make_mut(&mut updated)[index];
-            let lot = Arc::make_mut(&mut current.connectivity);
-            lot.lock_callbacks = enabled;
-            if let Some(changes) = changes {
-                if let Some(snapshot) = changes.rebuilt.get() {
-                    lot.clone_from(snapshot.as_ref());
-                    lot.lock_callbacks = enabled;
-                    current.main_entrance = lot.main_entrance;
-                    continue;
-                }
-                let replayed = self.replay_lot(*id, lot, edits, changes);
-                if replayed.is_err() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-                    let shape = crate::route_search::unreadable::suffix();
-                    eprintln!(
-                        "PORTAL_FAIL lot={id:016X} stage={}{shape}",
-                        self.last_stage()
-                    );
-                }
-                if replayed? {
-                    current.main_entrance = lot.main_entrance;
-                }
-                // Building changes the lot again and again, so there the areas
-                // wait until they are needed, or until it ends.
-                let ready = lot.tunnels_built && lot.areas.iter().all(|area| area.connected);
-                if !ready && edits.editing() != Some(*id) && self.connect_lot(*id, lot).is_ok() {
-                    current.main_entrance = lot.main_entrance;
-                    let _ = changes.rebuilt.set(Box::new(lot.clone()));
-                }
-            }
+        let inputs_of = |id: &u64| -> LotInputs {
+            let revision = edits.lots.get(id).map(|changes| changes.revision);
+            (revision, locks.get(id).copied())
+        };
+        // Bringing a lot up to date asks the world, so the lock is not held.
+        let known = last.and_then(|last| {
+            let last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            last.clone()
+        });
+        let known = known.as_deref();
+        if let Some(known) = known.filter(|known| {
+            let mut lots = known.lots.iter().zip(self.portals.iter());
+            Arc::ptr_eq(&known.before, &self.portals)
+                && lots.all(|(lot, (id, _))| lot.settled && lot.inputs == inputs_of(id))
+        }) {
+            crate::native_profile::tally("cache.portals.hit");
+            self.portals = Arc::clone(&known.after);
+            self.updated_exits.take();
+            return Ok(());
         }
-        self.portals = updated;
+        crate::native_profile::tally("cache.portals.miss");
+        let mut lots = Vec::with_capacity(self.portals.len());
+        let mut updated = Arc::clone(&self.portals);
+        for (index, saved) in self.portals.iter().enumerate() {
+            let (id, tables) = saved;
+            let inputs = inputs_of(id);
+            let enabled = inputs.1.ok_or(Unsupported)?;
+            let changes = edits.lots.get(id);
+            let settled = if changes.is_none() && enabled == tables.connectivity.lock_callbacks {
+                true
+            } else if let Some(same) = known.and_then(|known| known.lot(index, saved, inputs)) {
+                let (_, current) = &mut Arc::make_mut(&mut updated)[index];
+                current.connectivity = Arc::clone(&same.connectivity);
+                current.main_entrance = same.main_entrance;
+                true
+            } else {
+                let (_, current) = &mut Arc::make_mut(&mut updated)[index];
+                self.refresh_lot(*id, current, enabled, edits, changes)?
+            };
+            lots.push(RefreshedLot { inputs, settled });
+        }
+        let before = std::mem::replace(&mut self.portals, Arc::clone(&updated));
+        if let Some(last) = last {
+            let refreshed = RefreshedPortals {
+                before,
+                after: updated,
+                lots,
+            };
+            *last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(refreshed));
+        }
         self.updated_exits.take();
         Ok(())
+    }
+
+    /// Returns whether the table follows from the edits alone.
+    fn refresh_lot(
+        &self,
+        id: u64,
+        current: &mut LotPortals,
+        enabled: bool,
+        edits: &PortalEdits,
+        changes: Option<&LotEdits>,
+    ) -> Result<bool, Unsupported> {
+        let lot = Arc::make_mut(&mut current.connectivity);
+        lot.lock_callbacks = enabled;
+        let Some(changes) = changes else {
+            return Ok(true);
+        };
+        if let Some(snapshot) = changes.rebuilt.get() {
+            lot.clone_from(snapshot.as_ref());
+            lot.lock_callbacks = enabled;
+            current.main_entrance = lot.main_entrance;
+            return Ok(true);
+        }
+        let replayed = self.replay_lot(id, lot, edits, changes);
+        if replayed.is_err() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+            let shape = crate::route_search::unreadable::suffix();
+            eprintln!(
+                "PORTAL_FAIL lot={id:016X} stage={}{shape}",
+                self.last_stage()
+            );
+        }
+        let rebuilt = replayed?;
+        if rebuilt {
+            current.main_entrance = lot.main_entrance;
+        }
+        // Building changes the lot again and again, so there the areas
+        // wait until they are needed, or until it ends.
+        let ready = lot.tunnels_built && lot.areas.iter().all(|area| area.connected);
+        if !ready && edits.editing() != Some(id) && self.connect_lot(id, lot).is_ok() {
+            current.main_entrance = lot.main_entrance;
+            let _ = changes.rebuilt.set(Box::new(lot.clone()));
+            return Ok(true);
+        }
+        Ok(ready && !rebuilt)
     }
 
     /// Connect all areas of the table that are not ready yet.

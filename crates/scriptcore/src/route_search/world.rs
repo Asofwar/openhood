@@ -214,6 +214,10 @@ impl SearchCache {
         Some(portals)
     }
 
+    fn refreshed(&self) -> Option<&super::world_portal_sync::LastRefreshed> {
+        Some(&self.0.get()?.as_ref()?.refreshed)
+    }
+
     /// The Location of a moved object. Like the lot query, take the first
     /// lot in cell order whose closed rectangle in its own LDES frame holds
     /// the point; `None` outside every lot. Then select the level without the
@@ -397,9 +401,12 @@ struct SavedLots {
     /// `portals` with the routing's shape edits, for those revisions.
     #[cfg(native_stubs)]
     edited: std::sync::Mutex<Option<EditedPortals>>,
+    /// What the last search made of its tables and the portal edits.
+    #[cfg(native_stubs)]
+    refreshed: super::world_portal_sync::LastRefreshed,
 }
 
-type PortalTables = Arc<[(u64, LotPortals)]>;
+pub(super) type PortalTables = Arc<[(u64, LotPortals)]>;
 
 /// Lots whose ground a script moved since the tables were read.
 #[cfg(native_stubs)]
@@ -496,6 +503,7 @@ impl SavedLots {
             grids: Arc::new([]),
             ground: Default::default(),
             edited: std::sync::Mutex::default(),
+            refreshed: std::sync::Mutex::default(),
         }
     }
 
@@ -590,6 +598,8 @@ impl SavedLots {
             ground: Default::default(),
             #[cfg(native_stubs)]
             edited: std::sync::Mutex::default(),
+            #[cfg(native_stubs)]
+            refreshed: std::sync::Mutex::default(),
         })
     }
 }
@@ -736,7 +746,7 @@ impl<'a> SavedSearchWorld<'a> {
         world.callbacks = calls;
         cache.renew_ground(package, routing);
         world.portals = cache.edited_portals(routing)?;
-        if world.refresh_portals().is_err() {
+        if world.refresh_portals(cache.refreshed()).is_err() {
             world.trace_stage("portal.refresh");
             world.fail(());
         }

@@ -4,7 +4,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
 };
 
 use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
@@ -24,6 +27,9 @@ pub(crate) struct PortalEdits {
 
 #[derive(Clone, Default)]
 pub(crate) struct LotEdits {
+    /// Another number after every edit of the lot, and never one of another
+    /// world. A table built from the edits holds while it stays the same.
+    pub(super) revision: u64,
     #[cfg(native_stubs)]
     pub(super) entrance: Entrance,
     pub(super) dirty_areas: BTreeSet<u16>,
@@ -39,7 +45,19 @@ pub(crate) struct LotEdits {
     pub(super) hidden: BTreeSet<u64>,
 }
 
+/// The edits of a lot that is about to get one more.
+fn edited(lots: &mut BTreeMap<u64, LotEdits>, lot: u64) -> &mut LotEdits {
+    let edits = lots.entry(lot).or_default();
+    edits.touch();
+    edits
+}
+
 impl LotEdits {
+    fn touch(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.revision = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+
     /// The list of portals differs from the saved one.
     pub(super) fn structural(&self) -> bool {
         !self.changes.is_empty() || !self.hidden.is_empty()
@@ -129,7 +147,7 @@ impl PortalEdits {
 
     #[cfg(native_stubs)]
     pub(crate) fn set_entrance(&mut self, lot: u64, entrance: Entrance) {
-        let edits = self.lots.entry(lot).or_default();
+        let edits = edited(&mut self.lots, lot);
         edits.entrance = entrance;
         edits.rebuilt = OnceLock::new();
     }
@@ -141,7 +159,7 @@ impl PortalEdits {
         lot: u64,
         current: super::planner::connectivity::LotConnectivity,
     ) {
-        self.lots.entry(lot).or_default().rebuilt = Box::new(current).into();
+        edited(&mut self.lots, lot).rebuilt = Box::new(current).into();
     }
 
     #[cfg(native_stubs)]
@@ -169,7 +187,11 @@ impl PortalEdits {
     #[cfg(native_stubs)]
     pub(crate) fn take_back(&mut self, lot: u64, edits: Option<LotEdits>) {
         match edits {
-            Some(edits) => self.lots.insert(lot, edits),
+            Some(mut edits) => {
+                // The rows that stay may hold later costs and permissions.
+                edits.touch();
+                self.lots.insert(lot, edits)
+            }
             None => self.lots.remove(&lot),
         };
     }
@@ -190,7 +212,7 @@ impl PortalEdits {
         if room < 0 {
             return;
         }
-        let edits = self.lots.entry(lot).or_default();
+        let edits = edited(&mut self.lots, lot);
         edits.rebuilt = OnceLock::new();
         if room == 0 {
             edits.dirty_areas.extend(0..16);
@@ -203,7 +225,7 @@ impl PortalEdits {
     /// earlier moment. Later edits must not start from them.
     #[cfg(native_stubs)]
     pub(crate) fn mark_lot(&mut self, lot: u64, areas: usize) {
-        let edits = self.lots.entry(lot).or_default();
+        let edits = edited(&mut self.lots, lot);
         edits.rebuilt = OnceLock::new();
         edits.dirty_areas.extend((0..areas).map(|area| area as u16));
     }
@@ -213,7 +235,7 @@ impl PortalEdits {
         if sides.is_empty() {
             return;
         }
-        let edits = self.lots.entry(lot).or_default();
+        let edits = edited(&mut self.lots, lot);
         edits.rebuilt = OnceLock::new();
         edits.dirty_areas.extend(sides.iter().copied());
     }
@@ -247,7 +269,7 @@ impl PortalEdits {
         lot: u64,
         current: super::planner::connectivity::LotConnectivity,
     ) {
-        self.lots.entry(lot).or_default().rebuilt = Box::new(current).into();
+        edited(&mut self.lots, lot).rebuilt = Box::new(current).into();
     }
 
     pub(crate) fn add(
@@ -258,7 +280,7 @@ impl PortalEdits {
         flags: i32,
         permissions: u64,
     ) -> u32 {
-        self.lots.entry(lot).or_default().rebuilt = OnceLock::new();
+        edited(&mut self.lots, lot).rebuilt = OnceLock::new();
         let index = self.added.len();
         let edge = portal.owner as u16 == 0x1205;
         self.added.push(AddedPortal {
@@ -282,13 +304,13 @@ impl PortalEdits {
     }
 
     pub(crate) fn remove_pair(&mut self, lot: u64, pair: PortalCost) {
-        let edits = self.lots.entry(lot).or_default();
+        let edits = edited(&mut self.lots, lot);
         edits.rebuilt = OnceLock::new();
         edits.changes.push(Change::RemovePair(pair));
     }
 
     pub(crate) fn remove(&mut self, lot: u64, owner: u64) {
-        let data = self.lots.entry(lot).or_default();
+        let data = edited(&mut self.lots, lot);
         data.rebuilt = OnceLock::new();
         data.costs.remove(&owner);
         data.permissions.remove(&owner);
@@ -299,7 +321,7 @@ impl PortalEdits {
     /// and does not hear of an undo, so they are kept for [`Self::show`].
     #[cfg(any(native_stubs, test))]
     pub(crate) fn hide(&mut self, lot: u64, owner: u64) {
-        let data = self.lots.entry(lot).or_default();
+        let data = edited(&mut self.lots, lot);
         data.rebuilt = OnceLock::new();
         data.hidden.insert(owner);
     }
@@ -308,13 +330,14 @@ impl PortalEdits {
     pub(crate) fn show(&mut self, owner: u64) {
         for data in self.lots.values_mut() {
             if data.hidden.remove(&owner) {
+                data.touch();
                 data.rebuilt = OnceLock::new();
             }
         }
     }
 
     pub(crate) fn set_permissions(&mut self, lot: u64, owner: u64, flags: u32) {
-        let data = self.lots.entry(lot).or_default();
+        let data = edited(&mut self.lots, lot);
         let mask = u64::from(flags);
         data.permissions.insert(owner, mask);
         if let Some(table) = data.rebuilt.get_mut() {
@@ -335,7 +358,7 @@ impl PortalEdits {
     }
 
     pub(crate) fn set_cost(&mut self, lot: u64, owner: u64, cost: f32) {
-        let data = self.lots.entry(lot).or_default();
+        let data = edited(&mut self.lots, lot);
         data.costs.insert(owner, cost);
         if let Some(table) = data.rebuilt.get_mut() {
             let costs = BTreeMap::from([(owner, cost)]);
@@ -377,7 +400,7 @@ impl PortalEdits {
         };
         added.variants.push((points, availability));
         let lot = added.lot;
-        self.lots.entry(lot).or_default().rebuilt = OnceLock::new();
+        edited(&mut self.lots, lot).rebuilt = OnceLock::new();
         true
     }
 }
