@@ -1,44 +1,110 @@
 use glam::Vec3;
-use oh_render::preview::{CameraView, MirrorGlass, Vertex};
+use oh_render::preview::{mirror_view, CameraView, MirrorGlass, Vertex};
 
-use super::{ColorLod, ObjectFrame};
+use super::{ColorLod, ObjectFrame, Placement};
 
 /// How far a corner may stand off the plane of flat glass.
 const FLAT: f32 = 0.01;
+/// How far behind the glass a mirror of a room shows the scene, in metres,
+const ROOM_REACH: f32 = 15.;
+/// and one that hangs outdoors.
+const OUTDOOR_REACH: f32 = 100.;
+
+/// The seen mirrors of one plane, for which the scene is drawn once more.
+pub(in crate::lot_data) struct Reflection {
+    /// Every piece of glass with the share of the environment probe over it.
+    pub glass: Vec<(MirrorGlass, f32)>,
+    /// Mirrors of a room leave out the land around the lot.
+    pub outdoors: bool,
+    pub view: CameraView,
+    pub frame: ObjectFrame,
+}
+
+/// The glass of one plane before its view is known.
+pub(super) struct Plane {
+    glass: Vec<(MirrorGlass, f32)>,
+    outdoors: bool,
+}
+
+impl Plane {
+    fn holds(&self, (glass, outdoors): (&MirrorGlass, bool)) -> bool {
+        let (first, _) = self.glass[0];
+        self.outdoors == outdoors
+            && first.normal.dot(glass.normal) > 0.99999
+            && first.normal.dot(glass.center - first.center).abs() < FLAT
+    }
+
+    /// What this glass shows to the camera, or none if it is not in the picture.
+    pub fn seen_by(&self, camera: &CameraView) -> Option<CameraView> {
+        let glass: Vec<_> = self.glass.iter().map(|(glass, _)| *glass).collect();
+        let reach = if self.outdoors {
+            OUTDOOR_REACH
+        } else {
+            ROOM_REACH
+        };
+        mirror_view(camera, &glass, reach)
+    }
+
+    pub fn showing(self, view: CameraView, frame: ObjectFrame) -> Reflection {
+        Reflection {
+            glass: self.glass,
+            outdoors: self.outdoors,
+            view,
+            frame,
+        }
+    }
+}
 
 impl ObjectFrame {
-    /// The nearest glass that reflects the scene to this camera, and the share
-    /// of the environment probe over it.
-    pub(in crate::lot_data) fn mirror(&self, camera: &CameraView) -> Option<(MirrorGlass, f32)> {
-        self.groups
-            .iter()
-            .flat_map(|group| {
-                let lod = &self.models[&group.key].lods[group.lod_index];
-                let state = group.surface.geometry;
-                lod.mirror_parts.iter().flat_map(move |&part| {
-                    let corners = glass_corners(lod, part, state);
-                    (group.instances.iter())
-                        .filter(|instance| instance.opacity > 0.)
-                        .filter_map(move |instance| {
-                            glass(corners.clone().map(|corner| {
-                                let point = instance.transform.transform_point(corner.position);
-                                let normal = Vec3::from_array(corner.normal);
-                                let tip = Vec3::from_array(corner.position) + normal;
-                                let tip = instance.transform.transform_point(tip.to_array());
-                                (
-                                    point.into(),
-                                    Vec3::from_array(tip) - Vec3::from_array(point),
-                                )
-                            }))
-                        })
-                })
+    /// The glass that reflects the scene to this camera, by its planes.
+    pub(super) fn mirrors(&self, placements: &[Placement], camera: &CameraView) -> Vec<Plane> {
+        let mut planes = Vec::<Plane>::new();
+        for (glass, placement) in self.glass() {
+            if !camera.sphere_visible(glass.center.to_array(), glass.radius) {
+                continue;
+            }
+            let Some(share) = glass.probe_share(camera.eye()) else {
+                continue;
+            };
+            let outdoors = !placements[placement].in_room;
+            let plane = planes
+                .iter_mut()
+                .find(|plane| plane.holds((&glass, outdoors)));
+            match plane {
+                Some(plane) => plane.glass.push((glass, share)),
+                None => planes.push(Plane {
+                    glass: vec![(glass, share)],
+                    outdoors,
+                }),
+            }
+        }
+        planes
+    }
+
+    /// The flat glass of the frame, each with the index of its placement.
+    fn glass(&self) -> impl Iterator<Item = (MirrorGlass, usize)> + '_ {
+        self.groups.iter().flat_map(|group| {
+            let lod = &self.models[&group.key].lods[group.lod_index];
+            let state = group.surface.geometry;
+            lod.mirror_parts.iter().flat_map(move |&part| {
+                let corners = glass_corners(lod, part, state);
+                (group.instances.iter())
+                    .filter(|instance| instance.opacity > 0.)
+                    .filter_map(move |instance| {
+                        let glass = glass(corners.clone().map(|corner| {
+                            let point = instance.transform.transform_point(corner.position);
+                            let normal = Vec3::from_array(corner.normal);
+                            let tip = Vec3::from_array(corner.position) + normal;
+                            let tip = instance.transform.transform_point(tip.to_array());
+                            (
+                                point.into(),
+                                Vec3::from_array(tip) - Vec3::from_array(point),
+                            )
+                        }));
+                        Some((glass?, instance.placement_index))
+                    })
             })
-            .filter(|glass| camera.sphere_visible(glass.center.to_array(), glass.radius))
-            .filter_map(|glass| Some((glass, glass.probe_share(camera.eye())?)))
-            .min_by(|(a, _), (b, _)| {
-                let distance = |glass: &MirrorGlass| glass.center.distance(camera.eye().into());
-                distance(a).total_cmp(&distance(b))
-            })
+        })
     }
 }
 

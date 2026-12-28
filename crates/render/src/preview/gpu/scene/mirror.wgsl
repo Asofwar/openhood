@@ -1,13 +1,15 @@
 struct Glass {
     plane: vec4<f32>,
+    center_and_radius: vec4<f32>,
     probe_share: vec4<f32>,
 }
 @group(3) @binding(0) var mirror_picture: texture_2d<f32>;
 @group(3) @binding(1) var<uniform> glass: Glass;
 
 fn seen_in_glass(input: VertexOutput, probe: vec3<f32>) -> vec4<f32> {
-    // Glass in another plane keeps the probe drawn before.
-    if abs(dot(glass.plane.xyz, input.world) + glass.plane.w) > 0.02 { discard; }
+    // Other glass keeps what was drawn before.
+    let around = distance(input.world, glass.center_and_radius.xyz) - glass.center_and_radius.w;
+    if max(abs(dot(glass.plane.xyz, input.world) + glass.plane.w), around) > 0.02 { discard; }
     // The picture is drawn with its sides swapped, which keeps the winding.
     let width = i32(textureDimensions(mirror_picture).x);
     let pixel = vec2<i32>(input.position.xy);

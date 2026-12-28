@@ -6,7 +6,6 @@ use super::super::pipeline;
 use super::resources::uniform;
 use super::{CameraView, GpuCube, GpuMesh, InstanceDraw, PreviewRenderer, RenderTarget};
 use crate::preview::MirrorMode;
-use anyhow::{Context, Result};
 use glam::Vec3;
 use wgpu::*;
 
@@ -55,8 +54,9 @@ pub(super) struct MirrorPass {
     layout: BindGroupLayout,
     sharp: RenderPipeline,
     exterior: RenderPipeline,
-    glass: Buffer,
 }
+
+const GLASS_BYTES: u64 = std::mem::size_of::<[[f32; 4]; 3]>() as u64;
 
 impl MirrorPass {
     pub fn new(device: &Device, preview: &PreviewRenderer) -> Self {
@@ -90,7 +90,7 @@ impl MirrorPass {
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(32),
+                        min_binding_size: BufferSize::new(GLASS_BYTES),
                     },
                     count: None,
                 },
@@ -124,13 +124,20 @@ impl MirrorPass {
             sharp: glass("scene_mirror"),
             exterior: glass("scene_mirror_exterior"),
             layout,
-            glass: uniform(device, "Mirror glass", 32),
         }
     }
 
     pub fn bind(&self, device: &Device, queue: &Queue, mirror: &SceneMirror<'_>) -> BindGroup {
-        let glass = [mirror.glass.plane(), [mirror.probe_share, 0., 0., 0.]];
-        queue.write_buffer(&self.glass, 0, bytemuck::bytes_of(&glass));
+        let SceneMirror {
+            glass, probe_share, ..
+        } = mirror;
+        let bytes = [
+            glass.plane(),
+            glass.center.extend(glass.radius).to_array(),
+            [*probe_share, 0., 0., 0.],
+        ];
+        let buffer = uniform(device, "Mirror glass", GLASS_BYTES);
+        queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&bytes));
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("Mirror scene"),
             layout: &self.layout,
@@ -141,13 +148,13 @@ impl MirrorPass {
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: self.glass.as_entire_binding(),
+                    resource: buffer.as_entire_binding(),
                 },
             ],
         })
     }
 
-    /// Draws the glass of a mesh that lies in the plane of the bound mirror.
+    /// Draws the glass of a mesh that is the one of the bound mirror.
     pub fn draw(
         &self,
         preview: &PreviewRenderer,
@@ -179,11 +186,21 @@ impl MirrorPass {
     }
 }
 
-/// The view that [`SceneMirror::picture`] is drawn with.
-pub fn mirror_view(camera: &CameraView, glass: &MirrorGlass) -> Result<CameraView> {
-    camera
-        .mirrored(glass.plane())
-        .context("the view of a mirror has no volume")
+/// The view that [`SceneMirror::picture`] of all this glass is drawn with. The
+/// pieces lie in one plane. The mirrors show nothing that is more than `reach`
+/// behind them. There is no view of glass that is outside the picture.
+pub fn mirror_view(camera: &CameraView, glass: &[MirrorGlass], reach: f32) -> Option<CameraView> {
+    let first = glass.first()?;
+    let eye = Vec3::from_array(camera.eye());
+    let away = (glass.iter())
+        .map(|glass| glass.center.distance(eye))
+        .fold(0., f32::max);
+    let corners = glass.iter().flat_map(|glass| {
+        let (u, v) = glass.normal.any_orthonormal_pair();
+        [[-1., -1.], [1., -1.], [-1., 1.], [1., 1.]]
+            .map(|[a, b]| glass.center + (u * a + v * b) * glass.radius)
+    });
+    camera.mirrored(first.plane(), corners, away + reach)
 }
 
 #[cfg(test)]

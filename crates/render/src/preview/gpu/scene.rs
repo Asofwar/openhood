@@ -175,8 +175,8 @@ pub struct SceneEffects<'a> {
     pub water_seconds: f32,
     /// Grown plants, also drawn into the shadow cascades.
     pub plants: Option<PlantInstances<'a>>,
-    /// The mirror whose picture is ready for this view.
-    pub mirror: Option<SceneMirror<'a>>,
+    /// The mirrors whose pictures are ready for this view.
+    pub mirrors: &'a [SceneMirror<'a>],
 }
 
 /// Draws authored surfaces and object instances with a common directional light.
@@ -669,10 +669,21 @@ impl SceneRenderer {
             .as_deref()
             .filter(|_| !camera.for_mirror)
             .map_or(&target.color, gamma::GammaBlit::source);
-        let mirror = effects.mirror.as_ref().map(|mirror| {
+        let mirrors = effects.mirrors.iter().map(|mirror| {
             let pass = (self.mirror).get_or_init(|| mirror::MirrorPass::new(device, preview));
             (pass, pass.bind(device, queue, mirror))
         });
+        let mirrors: Vec<_> = mirrors.collect();
+        let needed = if self.no_fill {
+            Some([0; 4])
+        } else {
+            camera.needed_pixels(target.size)
+        };
+        let limit = |pass: &mut RenderPass<'_>| {
+            if let Some([left, top, width, height]) = needed {
+                pass.set_scissor_rect(left, top, width, height);
+            }
+        };
         let ghosts: Vec<_> = scene
             .surfaces
             .iter()
@@ -711,9 +722,7 @@ impl SceneRenderer {
                     .as_ref()
                     .map(|queries| queries.writes(shadow_passes)),
             );
-            if self.no_fill {
-                pass.set_scissor_rect(0, 0, 0, 0);
-            }
+            limit(&mut pass);
             if let Some((sky, vertex_count)) = sky {
                 sky.draw(&mut pass, vertex_count);
             }
@@ -744,14 +753,14 @@ impl SceneRenderer {
                     preserve_alpha: bloom.is_some(),
                 },
             );
-            if let Some((glass, picture)) = &mirror {
+            for (glass, picture) in &mirrors {
                 let probe = probe.and_then(SceneProbe::captured_cube);
-                let mirrors = BatchPass::SceneMirror {
+                let mirror = BatchPass::SceneMirror {
                     probe,
                     glass,
                     picture,
                 };
-                draw_batches(preview, &mut pass, scene, mirrors);
+                draw_batches(preview, &mut pass, scene, mirror);
             }
             if !effects.burnt.is_empty() {
                 pass.set_pipeline(&self.resources.burnt);
@@ -868,9 +877,7 @@ impl SceneRenderer {
                 StoreOp::Discard,
                 None,
             );
-            if self.no_fill {
-                pass.set_scissor_rect(0, 0, 0, 0);
-            }
+            limit(&mut pass);
             if let Some((pool_pass, cube)) = pool_pass {
                 pool_pass.draw(&mut pass, preview, (cube, background), &pools);
             }

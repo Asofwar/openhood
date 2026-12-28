@@ -2055,11 +2055,9 @@ impl SavedSceneRenderer {
         let cas = frame.is_some_and(|frame| frame.cas != 0);
         if cas {
             lot.set_focus_visibility(true);
-            // The player can change the option while the room is shown.
-            lot.set_reflections(
-                live.is_some_and(|(sources, _)| (sources.mirror_reflections)() != 0),
-            );
         }
+        // The player can change the option while the scene is shown.
+        lot.set_reflections(live.is_some_and(|(sources, _)| (sources.mirror_reflections)() != 0));
         let mut viewport = self
             .window
             .as_ref()

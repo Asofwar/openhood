@@ -247,7 +247,11 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
         ("generic sky", sky_generic, [51, 94, 186, 255]),
         ("generic material", material_generic, [66, 127, 191, 255]),
         // The tint scales the linear color by [0.25, 0.5, 0.25].
-        ("generic tinted material", tinted_generic, [35, 93, 101, 255]),
+        (
+            "generic tinted material",
+            tinted_generic,
+            [35, 93, 101, 255],
+        ),
     ] {
         assert!(
             actual[..3]

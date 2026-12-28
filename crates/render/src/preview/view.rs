@@ -1,7 +1,27 @@
 use anyhow::{ensure, Context, Result};
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
+
+/// How far beside the window of a mirror objects still throw shadows into it.
+const SHADOW_REACH: f32 = 2.;
+
+/// The smallest window of the picture with all the corners in it. None of them
+/// may be in the picture, and one behind the eye takes all of it.
+fn window(matrix: &Mat4, corners: impl Iterator<Item = Vec3>) -> Option<[[f32; 2]; 2]> {
+    let [mut low, mut high] = [Vec2::INFINITY, Vec2::NEG_INFINITY];
+    for corner in corners {
+        let point = *matrix * corner.extend(1.);
+        if point.w < 0.01 {
+            return Some([[-1.; 2], [1.; 2]]);
+        }
+        let point = point.truncate().truncate() / point.w;
+        low = low.min(point);
+        high = high.max(point);
+    }
+    let [low, high] = [low.max(Vec2::NEG_ONE), high.min(Vec2::ONE)];
+    (low.cmplt(high).all()).then(|| [low.to_array(), high.to_array()])
+}
 
 /// Six world-space clipping planes for a WGPU view-projection matrix.
 #[derive(Clone)]
@@ -305,6 +325,9 @@ pub struct CameraView {
     pub(super) area_fog: bool,
     /// The picture feeds another view, which applies the curve and the bloom.
     pub(super) for_mirror: bool,
+    /// The only part of the picture that is needed, as low and high x and y of
+    /// the clip space, or all of it.
+    pub(super) window: Option<[[f32; 2]; 2]>,
     pub(super) night_glow: f32,
 }
 
@@ -440,6 +463,7 @@ impl CameraView {
             bloom_ramp: [-1.; 2],
             area_fog: false,
             for_mirror: false,
+            window: None,
             night_glow: 0.,
         }
     }
@@ -447,8 +471,15 @@ impl CameraView {
     /// What the reflecting side of a flat mirror shows this camera. The plane
     /// is an inward one, so the camera has to lie on its positive side. The
     /// picture has its sides swapped, which keeps the winding of triangles, and
-    /// starts at the mirror: nothing from behind it gets in.
-    pub(super) fn mirrored(&self, plane: [f32; 4]) -> Option<Self> {
+    /// starts at the mirror: nothing from behind it gets in. Only what shows
+    /// between the `corners` of the glass is needed, and culling leaves out what
+    /// lies more than `reach` in front of the reflected eye.
+    pub(super) fn mirrored(
+        &self,
+        plane: [f32; 4],
+        corners: impl Iterator<Item = Vec3>,
+        reach: f32,
+    ) -> Option<Self> {
         let plane = Vec4::from_array(plane);
         let normal = plane.truncate();
         let reflect = |v: Vec3, w: f32| v - 2. * (normal.dot(v) + plane.w * w) * normal;
@@ -475,18 +506,48 @@ impl CameraView {
             .reduce(f32::min)?;
         let mut rows = matrix.transpose();
         rows.z_axis = start * steepest;
-        let matrix = rows.transpose().to_cols_array_2d();
+        let matrix = rows.transpose();
         let direction = reflect(self.direction, 0.);
+        let eye = reflect(self.eye.into(), 1.);
+        let window = window(&matrix, corners)?;
+        // What stands beside the window still throws its shadow into it.
+        let side = |plane: Vec4| {
+            let plane = plane / plane.truncate().length();
+            plane + Vec4::W * SHADOW_REACH
+        };
+        let [x, y, w] = [rows.x_axis, rows.y_axis, rows.w_axis];
+        let planes = [
+            side(x - window[0][0] * w),
+            side(window[1][0] * w - x),
+            side(y - window[0][1] * w),
+            side(window[1][1] * w - y),
+            start,
+            (-direction).extend(direction.dot(eye) + reach),
+        ];
+        let matrix = matrix.to_cols_array_2d();
         Some(Self {
-            eye: reflect(self.eye.into(), 1.).to_array(),
+            eye: eye.to_array(),
             target: reflect(self.target.into(), 1.).to_array(),
             matrix,
             view_axes: [rows.x_axis.truncate(), rows.y_axis.truncate()],
             direction,
-            frustum: Some(ViewFrustum::from_projection(matrix)?),
+            frustum: (planes.iter().all(|plane| plane.is_finite()))
+                .then_some(ViewFrustum { planes }),
             for_mirror: true,
+            window: Some(window),
             ..self.clone()
         })
+    }
+
+    /// The pixels of a picture that are needed: left, top, width and height.
+    pub(super) fn needed_pixels(&self, size: [u32; 2]) -> Option<[u32; 4]> {
+        let [low, high] = self.window?;
+        let [left, right] = [low[0], high[0]].map(|x| (x + 1.) / 2. * size[0] as f32);
+        let [top, bottom] = [high[1], low[1]].map(|y| (1. - y) / 2. * size[1] as f32);
+        let [left, top] = [left, top].map(|edge| edge.floor().max(0.) as u32);
+        let right = (right.ceil() as u32).min(size[0]);
+        let bottom = (bottom.ceil() as u32).min(size[1]);
+        Some([left, top, right - left, bottom - top])
     }
 
     /// Supply an explicit camera up axis, including roll at the poles.
@@ -1017,7 +1078,10 @@ mod tests {
     #[test]
     fn a_mirrored_view_swaps_the_sides_and_starts_at_the_glass() -> Result<()> {
         let camera = CameraView::look_at([1., 2., 4.], [0.5, 1., 0.], 1.5, [0.1, 50.])?;
-        let view = camera.mirrored([0., 0., 1., 0.]).context("no view")?;
+        let corners = [Vec3::new(-9., -9., 0.), Vec3::new(9., 9., 0.)];
+        let view = camera
+            .mirrored([0., 0., 1., 0.], corners.into_iter(), 60.)
+            .context("no view")?;
         assert_eq!(view.eye(), [1., 2., -4.]);
         let clip = |view: &CameraView, point: Vec3| {
             Mat4::from_cols_array_2d(&view.matrix) * point.extend(1.)
@@ -1035,6 +1099,36 @@ mod tests {
         }
         assert!(view.sphere_visible([1., 2., 9.], 0.));
         assert!(!view.sphere_visible([1., 2., -1.], 0.5));
+        Ok(())
+    }
+
+    #[test]
+    fn a_mirrored_view_needs_only_what_shows_in_its_glass() -> Result<()> {
+        let camera = CameraView::look_at([0., 0., 4.], [0.; 3], 1., [0.1, 50.])?;
+        // At the glass the picture is 3.31 metres wide.
+        let glass = |x: f32| {
+            let corners = [[0.; 2], [1.; 2]].map(|[u, v]| Vec3::new(x + u, v, 0.));
+            camera.mirrored([0., 0., 1., 0.], corners.into_iter(), 20.)
+        };
+        let view = glass(0.).context("no view")?;
+        // The sides of the picture are swapped, and its rows go down.
+        assert_eq!(view.needed_pixels([100, 50]), Some([19, 9, 31, 16]));
+        assert_eq!(camera.needed_pixels([100, 50]), None);
+        // Behind the camera the window is 2.5 metres wide, and shadows reach
+        // two metres into it.
+        assert!(view.sphere_visible([1., 1., 6.], 0.));
+        assert!(view.sphere_visible([-1., 1., 6.], 0.));
+        assert!(!view.sphere_visible([-3., 1., 6.], 0.));
+        assert!(!view.sphere_visible([6., 1., 6.], 0.));
+        // The reach counts from the reflected eye four metres behind the glass.
+        assert!(view.sphere_visible([2., 2., 15.], 0.));
+        assert!(!view.sphere_visible([2., 2., 17.], 0.));
+        assert!(glass(3.).is_none(), "the glass is beside the picture");
+        // Glass that passes the eye may show anywhere.
+        let past = [Vec3::new(1., 0., -1.), Vec3::new(1., 0., 9.)];
+        let view = camera.mirrored([-1., 0., 0., 1.], past.into_iter(), 20.);
+        let view = view.context("no view")?;
+        assert_eq!(view.needed_pixels([100, 50]), Some([0, 0, 100, 50]));
         Ok(())
     }
 
