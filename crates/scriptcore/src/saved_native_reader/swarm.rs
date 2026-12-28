@@ -12,7 +12,7 @@ use oh_world::{
 pub(super) mod attachment;
 mod beam;
 mod emitter;
-mod graph;
+pub(super) mod graph;
 #[cfg(test)]
 mod installed_slots;
 mod meta;

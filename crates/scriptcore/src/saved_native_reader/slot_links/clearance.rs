@@ -36,7 +36,7 @@ impl Candidate {
             .context("missing slot frame")?;
         // The original tests the static frames; an animated joint moves only
         // what the scene shows.
-        let matrix = owner.transform_affine(row.matrix);
+        let matrix = owner.transform_affine(row.frame());
         ensure!(
             matrix.iter().flatten().all(|x| x.is_finite()),
             "invalid world slot frame"

@@ -1640,7 +1640,7 @@ pub(super) fn from_swarm(m: ParticlePose) -> ParticlePose {
     })
 }
 
-pub(super) fn compose(a: ParticlePose, b: ParticlePose) -> ParticlePose {
+pub(in crate::saved_native_reader) fn compose(a: ParticlePose, b: ParticlePose) -> ParticlePose {
     std::array::from_fn(|row| {
         std::array::from_fn(|column| {
             let value = (0..3).map(|k| a[row][k] * b[k][column]).sum::<f32>();

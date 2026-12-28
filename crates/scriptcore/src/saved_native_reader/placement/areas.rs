@@ -35,7 +35,7 @@ use crate::{
         roof_above::open_sky,
         roofs::points::Pieces,
         rooms::changes::{placed, Placement},
-        sight, sim_shape, Reader,
+        sight, sim_shape, RangeRecord, Reader,
     },
 };
 use oh_dbpf::{Package, Tgi};
@@ -44,7 +44,7 @@ use oh_formats::{
     objd, types,
 };
 use oh_world::native_objects::NativeObjectState;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, cmp::Reverse, collections::HashMap, rc::Rc};
 
 /// Surface bits with established sector rules.
 const TERRAIN: u32 = 0x1;
@@ -1800,32 +1800,43 @@ impl OwnAreas {
             Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
         }
         // A Sim has no active areas, so the tiles do not give it. All of them
-        // come after the objects, from a search around the tiles.
+        // come after the objects, from one search around the tiles.
         if named || self.raised() {
             return Ok(());
         }
         let disc = sim_disc(shape, lot.dimensions()).ok_or(Unsupported);
         let disc = answered("area_sim_disc", disc, || detail(""))?;
-        let query = SimQuery::new(lot, shape, disc, at);
+        let query = SimQuery::new(lot, disc, at);
         let query = answered("area_sim_floor", query, || detail(""))?;
+        // A decided answer needs neither a Sim nor an exception.
+        if verdict.fail.is_some() {
+            return Ok(());
+        }
+        let mut met = Vec::new();
         for &id in world.sims() {
             if ignore(id) {
                 continue;
             }
             match sim_overlap(reader, world, lot, id, &query, at, shape) {
                 Ok(false) => {}
+                other => met.push((id, other)),
+            }
+        }
+        let ordered = met.len() < 2 || sort_by_index(reader, &mut met);
+        for (id, overlaps) in met {
+            match overlaps {
                 _ if named => {
-                    verdict.unnamed();
+                    if !ordered {
+                        verdict.unnamed();
+                    }
                     break;
                 }
-                // A decided answer needs no exception.
-                _ if verdict.fail.is_some() => break,
                 Err(why) => verdict.unknown("area_sim", || {
                     let gap = sight::chain_gap(reader, id);
                     let gap = gap.map_or("known".into(), |gap| gap.to_string());
                     detail(&format!("sim={id:016X} body={why} chain={gap}"))
                 }),
-                Ok(true) => match ask(id)? {
+                Ok(_) => match ask(id)? {
                     Some(true) => {}
                     Some(false) => {
                         named = true;
@@ -1841,6 +1852,25 @@ impl OwnAreas {
         }
         Ok(())
     }
+}
+
+/// Puts Sims into the order in which the search around an area finds them:
+/// the spatial index gives a node before its children, and within a node the
+/// body that moved last comes first. Returns whether every place is known;
+/// without one the order stays as it was.
+fn sort_by_index<T>(reader: &Reader, sims: &mut [(u64, T)]) -> bool {
+    let place = |&(id, _): &(u64, T)| {
+        let RangeRecord::Measured { node, .. } = RangeRecord::new(reader, id) else {
+            return None;
+        };
+        let listed = reader.spatial_guids.iter().position(|&guid| guid == id);
+        Some((id, (node?, Reverse(listed?))))
+    };
+    let Some(places) = sims.iter().map(place).collect::<Option<HashMap<_, _>>>() else {
+        return false;
+    };
+    sims.sort_by_key(|(id, _)| &places[id]);
+    true
 }
 
 /// Farther from its Sim than any body reaches, in metres. The largest species
@@ -1897,78 +1927,44 @@ fn sim_overlap(
     Ok(overlap(&corners, sides, area, bounds(area).ok_or("area")?))
 }
 
-/// One sphere of the original's Sim queries.
-struct SimSphere {
+/// The original's Sim query for an area: a sphere around the whole tiles under
+/// it, on the area's floor.
+struct SimQuery {
     /// World `[x, z]`.
     centre: [f32; 2],
     radius: f32,
     height: f32,
 }
 
-/// The original's Sim queries for an area: a sphere around the whole tiles
-/// under it and one over each of them, on the area's floor. The spheres of
-/// the tiles at the ends of a narrow area reach past the wide one.
-struct SimQuery(Vec<SimSphere>);
-
 impl SimQuery {
-    /// Lift of a sphere over a pool or a platform.
+    /// Lift of the sphere over a pool or a platform.
     const LIFT: f32 = 2.75;
 
-    fn new(
-        lot: &LotView,
-        shape: &[[f32; 2]],
-        [x, z, radius]: [f32; 3],
-        level: i32,
-    ) -> Result<Self, Unsupported> {
-        let [left, top, right, bottom] = bounds(shape).ok_or(Unsupported)?;
-        let [width, depth] = lot.dimensions();
-        let tiles = |low: f32, high: f32, size: f32| {
-            (low.floor().max(0.) as i32)..(high.ceil().min(size) as i32)
-        };
-        let floor = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
-        let mut spheres = Vec::new();
-        for tile_z in tiles(top, bottom, depth) {
-            for tile_x in tiles(left, right, width) {
-                let [x, z] = [tile_x as f32 + 0.5, tile_z as f32 + 0.5];
-                let mut y = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
-                if matches!(lot.foundation_kind([tile_x, tile_z], level)?, Some(3 | 6)) {
-                    y += Self::LIFT;
-                }
-                spheres.push(SimSphere {
-                    centre: lot.world_xz([x, z]),
-                    radius: std::f32::consts::FRAC_1_SQRT_2,
-                    height: y,
-                });
-            }
+    fn new(lot: &LotView, [x, z, radius]: [f32; 3], level: i32) -> Result<Self, Unsupported> {
+        let point = LotPoint { x, y: 0., z };
+        let mut height = lot.floor_at(point, level, false)?;
+        if lot.in_pool(point, level)? {
+            height += Self::LIFT;
         }
-        // The point at its centre alone lifts the wide sphere.
-        let lifted = lot.in_pool(LotPoint { x, y: 0., z }, level)?;
-        let height = if lifted { floor + Self::LIFT } else { floor };
-        spheres.push(SimSphere {
+        Ok(Self {
             centre: lot.world_xz([x, z]),
             radius,
             height,
-        });
-        Ok(Self(spheres))
+        })
     }
 
     /// Whether a body somewhere within `reach` of a point stays outside.
     fn misses(&self, point: [f32; 2], reach: f32) -> bool {
-        let mut spheres = self.0.iter();
-        spheres.all(|sphere| {
-            let [x, z] = sphere.centre;
-            (point[0] - x).hypot(point[1] - z) > sphere.radius + reach + 1e-3
-        })
+        let [x, z] = self.centre;
+        (point[0] - x).hypot(point[1] - z) > self.radius + reach + 1e-3
     }
 
-    /// Whether a sphere takes a body whose place is exact: its centre, or
+    /// Whether the sphere takes a body whose place is exact: its centre, or
     /// the lower end of a human capsule however it lies, is within the radius
     /// and the body's bound.
     fn finds(&self, body: &IndexItem) -> bool {
-        self.0.iter().any(|sphere| {
-            let [x, z] = sphere.centre;
-            body.touches_range(true, [x, sphere.height, z], sphere.radius) == Some(true)
-        })
+        let [x, z] = self.centre;
+        body.touches_range(true, [x, self.height, z], self.radius) == Some(true)
     }
 }
 
@@ -2486,22 +2482,20 @@ const LANDING: f32 = 1.;
 mod tests {
     use super::*;
 
-    /// Only the middle of an area lifts the wide sphere over a pool.
+    /// Only the middle of an area lifts the sphere over a pool.
     #[test]
-    fn a_pool_beside_the_middle_of_an_area_lifts_only_its_own_tile() {
+    fn a_pool_beside_the_middle_of_an_area_does_not_lift_the_sim_query() {
         use crate::route_search::height::foundation::tests::{mounted, package};
         let objects = oh_world::native_objects::NativeObjects::from_saved([]).unwrap();
         let package = package([11; 4], 0, 0.);
         let world = mounted(&objects, &package, None);
         let lot = world.lot(0x77).unwrap();
-        let heights = |high: f32| {
+        let height = |high: f32| {
             let shape = [[0.2, 0.2], [high, 0.2], [high, high], [0.2, high]];
             let disc = sim_disc(&shape, lot.dimensions()).unwrap();
-            let query = SimQuery::new(lot, &shape, disc, 0).unwrap();
-            query.0.iter().map(|s| s.height).collect::<Vec<_>>()
+            SimQuery::new(lot, disc, 0).unwrap().height
         };
-        assert_eq!(heights(0.8), [7.75, 7.75]);
-        assert_eq!(heights(1.8), [7.75, 5., 5., 5., 5.]);
+        assert_eq!([0.8, 1.8].map(height), [7.75, 5.]);
     }
 
     #[test]

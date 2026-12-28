@@ -477,10 +477,10 @@ pub(super) mod bridge {
     /// follows an animated joint, or a link made directly to a bone, holds
     /// the body at a static frame: animation alone never moves it. The
     /// parent's Transform is composed the same way, so the rule holds at any
-    /// depth. One case stays unknown. A saved link the load skipped leaves
-    /// the child a root in the original; when its pose changes while OpenHood
-    /// still keeps that parent, OpenHood cannot tell a setter from a new
-    /// attachment.
+    /// depth. That also holds for a child attached again to the very parent
+    /// whose saved link the load skipped: until then it is a root in the
+    /// original. One case stays unknown: a setter moves such a root while
+    /// OpenHood still keeps the parent.
     fn loaded_chain(reader: &Reader, guid: u64) -> Result<LoadedChain, ChainGap> {
         let world = &reader.world;
         let find = |guid| {
@@ -504,10 +504,11 @@ pub(super) mod bridge {
                     });
                 }
                 Some(_) => {}
-                None if world
-                    .saved_transform(child.guid)
-                    .and_then(|saved| saved.parent)
-                    .is_some_and(|saved| saved.guid == parent.guid)
+                None if !world.attached_since_load(child.guid)
+                    && world
+                        .saved_transform(child.guid)
+                        .and_then(|saved| saved.parent)
+                        .is_some_and(|saved| saved.guid == parent.guid)
                     && skipped_at_load(reader, child.guid, holder.guid)? =>
                 {
                     return Err(ChainGap::Skipped {
@@ -540,7 +541,7 @@ pub(super) mod bridge {
         Unsaved(u64),
         /// The chain does not end at a root.
         Cycle,
-        /// A child whose saved link the load skipped changed its pose while
+        /// A setter moved a child whose saved link the load skipped, while
         /// OpenHood keeps the parent.
         Skipped { child: u64, parent: u64 },
     }

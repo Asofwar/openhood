@@ -1260,8 +1260,8 @@ fn a_sim_on_the_area_is_left_to_managed_code() {
 
 /// The report names a Sim or an object in the way of an own area. A unicorn
 /// beside the turning place of a horse once ended a live session. An object
-/// comes before every Sim. Which of several Sims comes first is not known,
-/// and nor is the code of some pairs of catalogs.
+/// comes before every Sim, and of two Sims at one place the one that moved
+/// last. The code of some pairs of catalogs is not known.
 #[test]
 fn the_report_names_an_object_before_a_sim_on_the_area() {
     use crate::saved_native_reader::set_object_position;
@@ -1287,6 +1287,7 @@ fn the_report_names_an_object_before_a_sim_on_the_area() {
         let scene = Scene {
             sim: [0.9, 5., 2.5],
             replaced: vec![(JIG_MODEL, catalog)],
+            physics: true,
             ..Scene::default()
         };
         with_lot_scene(FRAME, false, &scene, |_| {
@@ -1298,11 +1299,58 @@ fn the_report_names_an_object_before_a_sim_on_the_area() {
             let other = object.then(|| scripted_neighbour(FREE_MODEL, [0., 2.], 0.3));
             let answer = reported_answer(jig, FREE_SPOT, 0.);
             let wanted = match (sims, other) {
-                (&[sim], None) => named(0x10, sim),
+                (&[.., last], None) => named(0x10, last),
                 (_, Some(other)) if masks != MASKS => named(0x11, other),
                 _ => none.clone(),
             };
             assert_eq!(answer, wanted, "{sims:?} {object} {masks:#x}");
+        });
+    }
+}
+
+/// Of two Sims in the way the report names the one the spatial index gives
+/// first. A Sim near the edge of a leaf stays in the node above it, which comes
+/// before the leaf; in one node the Sim that moved last comes first.
+#[test]
+fn the_report_names_the_first_of_two_sims_on_the_area() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    const LEAF: [f32; 3] = [0.9, 5., 2.5];
+    const EDGE: [f32; 3] = [0.2, 5., 2.5];
+    // Two moves in their order, whether the index has the Sims, and the one to
+    // name.
+    for (moves, physics, first) in [
+        ([(7, LEAF), (9, LEAF)], true, Some(9)),
+        ([(9, LEAF), (7, LEAF)], true, Some(7)),
+        ([(7, EDGE), (9, LEAF)], true, Some(7)),
+        ([(9, LEAF), (7, EDGE)], true, Some(7)),
+        ([(7, LEAF), (9, EDGE)], true, Some(9)),
+        ([(9, EDGE), (7, LEAF)], true, Some(9)),
+        ([(7, LEAF), (9, LEAF)], false, None),
+    ] {
+        let scene = Scene {
+            replaced: vec![(JIG_MODEL, catalog_definition(0x1a, &[0, 0, 0, 0x1c, 0, 0]))],
+            physics,
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
+            let jig = jig(JIG_MODEL);
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                for (sim, position) in moves {
+                    let upright = [0., 0., 0., 1.];
+                    let walked = reader
+                        .world
+                        .set_route_pose(sim, position, upright, |sim, _| {
+                            Some((sim.group, sim.location.unwrap()))
+                        });
+                    assert_eq!(walked, Some(true));
+                    crate::saved_native_reader::motion::reindex(reader, sim);
+                }
+            }
+            let wanted = (0, first.map(|_| vec![0x10]), first.map(|sim| vec![sim]));
+            assert_eq!(reported_answer(jig, FREE_SPOT, 0.), wanted, "{moves:?}");
         });
     }
 }
@@ -2365,11 +2413,12 @@ fn the_contents_of_a_subject_never_stand_in_its_way() {
     }
 }
 
-/// The original also asks around each tile. At the end of a narrow area
-/// that reaches further than the sphere around all of them.
+/// The original looks for Sims once, around all tiles of the area, and not
+/// around each of them. At the end of a narrow area a body can cover a part of
+/// it out of reach of that search.
 #[test]
-fn a_long_low_body_is_found_from_the_last_tile_of_a_narrow_area() {
-    for (height, answer) in [(0.974, NO), (1.1, YES)] {
+fn a_long_body_beyond_the_search_around_a_narrow_area_is_not_in_the_way() {
+    for (height, answer) in [(0.9, NO), (0.974, YES)] {
         with_lot(|_| {
             let object = jig(FREE_MODEL);
             let mut strip = area(7, 0.4, 3);
