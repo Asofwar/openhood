@@ -342,6 +342,37 @@ fn a_save_keeps_the_requests_of_a_role_that_is_led() {
     }
 }
 
+/// Both roles stand in the shared state 3 and go on to 4, which is not shared.
+/// The leader goes only while the other one has a target too.
+#[cfg(native_stubs)]
+#[test]
+fn a_load_of_an_older_build_keeps_the_target_of_a_role_that_is_led() {
+    let (mut driver, mut out) = gathering(vec![]);
+    for role in [22, 23] {
+        ask(&mut driver, role, 3, &mut out);
+    }
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [3, 3]);
+    for role in [22, 23] {
+        ask(&mut driver, role, 4, &mut out);
+    }
+    let saved = driver.persisted(|_| None).unwrap();
+    assert_eq!(saved.selected_actor, 23);
+    let led = &saved.actors[0];
+    assert_eq!((led.states, led.flags), ([3, 0, 0, 0, 4, 4], NORMAL));
+    let mut older = saved.clone();
+    for actor in &mut older.actors {
+        actor.states.swap(3, 5);
+    }
+    for saved in [saved, older] {
+        let mut restored = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
+        subscribe(&mut restored);
+        restored.resume_restored(&mut |_| None);
+        settle(&mut restored, &mut out);
+        assert_eq!(standing(&restored), [4, 4]);
+    }
+}
+
 #[test]
 fn the_group_shares_the_return_state_from_the_moment_it_forms() {
     let (mut driver, mut out) = gathering(vec![]);

@@ -2786,6 +2786,38 @@ fn a_role_saved_before_its_first_state_takes_a_request() {
     assert_eq!(driver.actors[&22].current, 3);
 }
 
+/// Older builds wrote the first entry in the place of the target.
+#[test]
+fn a_first_entry_of_an_older_build_goes_on_after_a_load() {
+    for (states, entered, target) in [
+        // Nothing but the entry.
+        ([0, 0, 0, 0, 0, 1], 1, 0),
+        // The entry and its own target, in either order.
+        ([0, 0, 0, 1, 1, 1], 1, 1),
+        // A request that replaced this target, as older builds and as the
+        // game write it.
+        ([0, 0, 0, 3, 3, 1], 1, 3),
+        ([0, 0, 0, 1, 3, 3], 1, 3),
+        // A target that is played once is no state to return to.
+        ([0, 0, 0, 3, 3, 5], 3, 5),
+    ] {
+        let mut driver = restored(states, 0, NORMAL);
+        let role = driver.playback(22);
+        let destination = role.destination.map_or(0, |request| request.state);
+        assert_eq!((role.pending, destination), (entered, target), "{states:?}");
+        driver.resume_restored(&mut |_| None);
+        let mut out = Frame::default();
+        let last = if target == 5 { 5 } else { 3 };
+        assert_eq!(driver.request(22, last, NORMAL, &mut out), 0);
+        let mut entered_last = false;
+        for _ in 0..4 {
+            step(&mut driver, &mut out);
+            entered_last |= driver.actors[&22].current == last;
+        }
+        assert!(entered_last, "{states:?}");
+    }
+}
+
 /// The save of a role that waits for clip 40 with another clip beside it.
 #[cfg(native_stubs)]
 fn saved_in_a_clip(counter: u32, flags: [u8; 2]) -> SavedDriver {

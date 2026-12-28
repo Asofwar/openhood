@@ -382,7 +382,7 @@ pub(super) fn unscheduled(
         .map(|a| {
             let playback = Playback {
                 dirty: true,
-                ..Playback::from_saved(a, graph)
+                ..Playback::from_saved(saved, a, graph)
             };
             (a.name, playback)
         })
@@ -395,16 +395,32 @@ pub(super) fn unscheduled(
 /// The state entered next follows the current one. Where only one of the two
 /// words is set, the flags and the queue help: OpenHood writes neither without
 /// a target. A role that is led has a target and enters nothing by itself. The
-/// game may leave flags behind, so they alone prove nothing.
-fn older_order(actor: &oh_formats::save_native::sacs::Actor, graph: &GraphDefinitions) -> bool {
-    let [current, _, _, pending, _, target] = actor.states;
+/// game may leave flags behind, so they alone prove nothing for other roles.
+fn older_order(
+    saved: &oh_formats::save_native::sacs::Driver,
+    actor: &oh_formats::save_native::sacs::Actor,
+    graph: &GraphDefinitions,
+) -> bool {
+    let [current, _, _, pending, returning, target] = actor.states;
+    if current == 0 {
+        // The first entry always stands in the word of the state entered next.
+        // A target beside it is also the state to return to, unless its flags
+        // forbid that.
+        let returns = |state| {
+            let state = graph.transitions.get(&state);
+            state.is_some_and(|state| state.flags & (ONE_SHOT | KEEP_RETURN) == 0)
+        };
+        return target != 0 && (pending == 0 || returning == pending && returns(target));
+    }
     let Some(state) = graph.transitions.get(&current) else {
         return false;
     };
     let follows = |next| state.successors.contains(&next);
     let queued = !actor.queued_states.is_empty();
+    let led = saved.selected_actor != 0 && saved.selected_actor != actor.name;
     match (pending, target) {
         (0, _) => actor.flags == 0 && !queued && follows(target),
+        (_, 0) if led => queued || actor.flags != 0,
         (_, _) if pending == current => false,
         (_, 0) => queued || actor.flags != 0 && !follows(pending),
         _ => !follows(pending) && follows(target),
@@ -437,9 +453,13 @@ impl Playback {
         ended && self.destination.is_some_and(|r| r.flags & NORMAL != 0)
     }
 
-    fn from_saved(actor: &oh_formats::save_native::sacs::Actor, graph: &GraphDefinitions) -> Self {
+    fn from_saved(
+        saved: &oh_formats::save_native::sacs::Driver,
+        actor: &oh_formats::save_native::sacs::Actor,
+        graph: &GraphDefinitions,
+    ) -> Self {
         let [current, last_played, loop_state, mut pending, returning, mut target] = actor.states;
-        if older_order(actor, graph) {
+        if older_order(saved, actor, graph) {
             std::mem::swap(&mut pending, &mut target);
         }
         // The answer to a bridge, and a clip that replaces the wait, change
@@ -527,7 +547,7 @@ impl SavedDriver {
                 .actors
                 .iter()
                 .find(|a| a.name == actor)
-                .map(|a| Playback::from_saved(a, &self.graph))
+                .map(|a| Playback::from_saved(saved, a, &self.graph))
                 .unwrap_or_default(),
             DriverSource::Runtime {
                 active, pending, ..
