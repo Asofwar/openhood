@@ -151,7 +151,6 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     ensure!(
         placement.flags & !PLACEMENT_FLAGS == 0
             && placement.app_flags_mask == 0
-            && placement.selection_group == 0
             && placement.time_scale == 1.
             && placement.emit_scale[0] == placement.emit_scale[1]
             && placement.size_scale[0] == placement.size_scale[1]
@@ -1004,6 +1003,7 @@ impl Emitter {
             return;
         };
         let sort_center = world_point(&frame, center);
+        let (_, zoom) = split(&frame.pose);
         for particle in &self.particles {
             let t = particle.age / particle.lifetime;
             let size = sample(&e.size, t, 1.) * particle.size * self.draw_size;
@@ -1033,7 +1033,7 @@ impl Emitter {
                     sort_center,
                     position,
                     rgba,
-                    size: [size.max(0.), size.max(0.) * aspect],
+                    size: [size.max(0.) * zoom, size.max(0.) * zoom * aspect],
                     rotation: turns * std::f32::consts::TAU,
                     uv: frame_uv(e, particle),
                     velocity,

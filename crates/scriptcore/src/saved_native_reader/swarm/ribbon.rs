@@ -8,10 +8,15 @@ use oh_formats::swarm::{ComponentPlacement, ParticleEffect, Ribbon};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom, RibbonQuad};
 
 use super::emitter::dds;
-use super::graph::{View, IDENTITY};
+use super::graph::{compose, View, IDENTITY};
 use super::meta::{sample, sample_color, split, transform_point};
 
-const CAMERA_STRIP: u32 = (1 << 3) | (1 << 7);
+const CAMERA_STRIP: u32 = 1 << 3;
+/// Every segment turns to the camera. Without it only the first one does and
+/// the others carry its side along the path without a twist.
+const FACE_EACH: u32 = 1 << 7;
+/// The points live in the world and not in the moving frame of the visual.
+const IN_WORLD: u32 = 1 << 13;
 const HOLD: u32 = 1 << 8;
 const EXPLICIT_POINTS: u32 = 1;
 
@@ -136,7 +141,7 @@ impl Trail {
     ) -> Result<Self> {
         let row = &effect.ribbons[index];
         ensure!(
-            row.flags & !(HOLD | EXPLICIT_POINTS) == CAMERA_STRIP
+            row.flags & !(HOLD | EXPLICIT_POINTS | FACE_EACH | IN_WORLD) == CAMERA_STRIP
                 && row.directional_force == [0.; 3]
                 && row.wind == 0.
                 && row.gravity == 0.
@@ -154,7 +159,6 @@ impl Trail {
         ensure!(
             placement.flags & !(8 | 16 | 32) == 0
                 && placement.app_flags_mask == 0
-                && placement.selection_group == 0
                 && placement.time_scale == 1.
                 && placement.size_scale[0] == placement.size_scale[1]
                 && placement.alpha_scale[0] == placement.alpha_scale[1],
@@ -224,6 +228,11 @@ impl Trail {
             }
             self.age = lifetime;
         }
+        let (owner, local) = if row.flags & IN_WORLD != 0 {
+            (IDENTITY, compose(owner, local))
+        } else {
+            (owner, local)
+        };
         self.owner = owner;
         self.forward = view.forward;
         self.lod = lod;
@@ -277,10 +286,14 @@ impl Trail {
             if i < n {
                 let delta = sub(next, current);
                 if dot(delta) > 0. {
-                    side = normalize(cross(
-                        self.forward,
-                        if i == 0 { delta } else { normalize(delta) },
-                    ));
+                    side = if i == 0 || row.flags & FACE_EACH != 0 {
+                        normalize(cross(
+                            self.forward,
+                            if i == 0 { delta } else { normalize(delta) },
+                        ))
+                    } else {
+                        carried(side, normalize(delta))
+                    };
                 }
             }
             let t = self.history.length_factor(i);
@@ -296,10 +309,17 @@ impl Trail {
                     * length_color[channel]
                     * self.controls.color[channel];
             }
-            rgba[3] = alpha
+            let edge = match i {
+                0 => sample(&row.start_edge_alpha, phase, 1.),
+                _ if i == n => sample(&row.end_edge_alpha, phase, 1.),
+                _ => 1.,
+            };
+            rgba[3] = (alpha
+                * edge
                 * self.history.sample(i).alpha
                 * (1. - row.fade * t)
-                * sample(&row.length_alpha, t, 1.);
+                * sample(&row.length_alpha, t, 1.))
+            .clamp(0., 1.);
             if let Some((start, [a, b], start_rgba)) = prev {
                 if start != current {
                     let (u0, u1) = uv(row, i - 1, self.slip);
@@ -354,6 +374,11 @@ fn dot(v: [f32; 3]) -> f32 {
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| a[i] - b[i])
+}
+
+/// The part of `side` across a segment that runs along `ahead`.
+fn carried(side: [f32; 3], ahead: [f32; 3]) -> [f32; 3] {
+    normalize(cross(normalize(cross(ahead, side)), ahead))
 }
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {

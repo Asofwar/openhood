@@ -4,7 +4,7 @@ use oh_formats::swarm::ParticleDraw;
 
 fn row() -> Ribbon {
     Ribbon {
-        flags: CAMERA_STRIP,
+        flags: CAMERA_STRIP | FACE_EACH,
         lifetime: [2.; 2],
         offset: vec![0.],
         width: vec![2.],
@@ -168,6 +168,116 @@ fn a_trail_stays_where_its_owner_went() -> Result<()> {
     });
     let reach = |pick: fn(f32, f32) -> f32| ends.iter().copied().reduce(pick);
     assert_eq!([reach(f32::min), reach(f32::max)], [Some(0.), Some(2.)]);
+    Ok(())
+}
+
+/// Corners of a strip along world X that then turns away from the camera.
+fn turning(flags: u32) -> Result<Vec<RibbonQuad>> {
+    let mut row = row();
+    row.flags = flags | EXPLICIT_POINTS;
+    row.taper = 0.;
+    row.length_alpha = vec![];
+    row.start_edge_alpha = vec![0.5];
+    row.end_edge_alpha = vec![0.];
+    let source = source(row);
+    let mut trail = Trail::new(source.effect.clone(), 0, &placement())?;
+    trail.start(&mut ParticleRandom::new(14));
+    // Swarm points (-x, z, y).
+    trail.floats(14, &[0., 0., 0., -1., 0., 0., -1., 1., 0.]);
+    let view = View {
+        eye: [0.; 3],
+        forward: [0., 0., -1.],
+    };
+    trail.advance(0.1, IDENTITY, IDENTITY, view, [1.; 3]);
+    let mut quads = Vec::new();
+    trail.visit(&source, [1.; 4], &mut |_, d| quads.extend(d.ribbon));
+    Ok(quads)
+}
+
+#[test]
+fn a_strip_that_faces_the_camera_once_carries_its_side_around_a_bend() -> Result<()> {
+    let width = |quad: &RibbonQuad| dot(sub(quad.corners[2], quad.corners[3])).sqrt();
+    let facing = turning(CAMERA_STRIP | FACE_EACH)?;
+    assert_eq!([width(&facing[0]), width(&facing[1])], [0., 0.]);
+    let carried = turning(CAMERA_STRIP)?;
+    assert_eq!([width(&carried[0]), width(&carried[1])], [2., 2.]);
+    Ok(())
+}
+
+#[test]
+fn the_edge_curves_fade_the_two_ends_of_a_strip() -> Result<()> {
+    let quads = turning(CAMERA_STRIP)?;
+    let alphas = [quads[0].colors, quads[1].colors].map(|c| [c[0][3], c[3][3]]);
+    assert_eq!(alphas, [[0.5, 1.], [1., 0.]]);
+    Ok(())
+}
+
+/// Length and width of a trail of two units in a nested visual whose size
+/// grows threefold over the band the camera stands in the middle of.
+fn zoomed_trail(flags: u32) -> Result<[f32; 2]> {
+    use super::super::graph::{tests::TestHost, Graph};
+    use oh_formats::swarm::{CommandTarget, VisualCommand, VisualNode};
+    let place = |target| VisualCommand {
+        placement: ComponentPlacement {
+            lod: [1, 2],
+            options: [1, 3],
+            ..placement()
+        },
+        target,
+    };
+    let mut nested = place(CommandTarget::Visual(0));
+    nested.placement.lod_scales = vec![[1., 1., 1.], [9., 3., 0.]];
+    let mut effect = effect_with(vec![], vec![]);
+    let mut row = row();
+    row.flags |= flags;
+    row.taper = 0.;
+    row.length_alpha = vec![];
+    effect.ribbons.push(row);
+    effect.lod_distances = vec![0., 80.];
+    effect.commands.push(nested);
+    effect.subvisuals.push(VisualNode {
+        flags: 0,
+        seed: 0,
+        lod_distances: vec![0., 80.],
+        extended_lod_weights: [0.; 3],
+        commands: vec![place(CommandTarget::Ribbon(0))],
+    });
+    let mut host = TestHost::default();
+    let source = Arc::new(LoadedParticleEffect {
+        effect: Arc::new(effect),
+        textures: Default::default(),
+    });
+    let mut graph = Graph::new(source, &mut host)?;
+    let (mut rng, mut mixer) = (ParticleRandom::new(1), oh_audio::ObjectSounds::default());
+    graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+    for x in [0., 1., 2.] {
+        let mut pose = IDENTITY;
+        pose[0][3] = x;
+        let view = View {
+            eye: [x, 0., 40.],
+            forward: [0., 0., -1.],
+        };
+        graph.advance(0.1, pose, view, &mut rng, &mut mixer, &mut host)?;
+    }
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    graph.visit([1.; 4], &mut |_, d| {
+        let quad = d.ribbon.unwrap();
+        assert_eq!(quad.colors[0][3], 1.);
+        for corner in quad.corners {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(corner[axis]);
+                hi[axis] = hi[axis].max(corner[axis]);
+            }
+        }
+    });
+    Ok([hi[0] - lo[0], hi[1] - lo[1]])
+}
+
+#[test]
+fn a_nested_visual_zooms_with_the_size_of_its_band() -> Result<()> {
+    assert_eq!(zoomed_trail(0)?, [4., 4.]);
+    // A trail in the world is as wide as its row says.
+    assert_eq!(zoomed_trail(IN_WORLD)?[1], 2.);
     Ok(())
 }
 

@@ -121,7 +121,6 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     ensure!(
         placement.flags & !(8 | 16 | 32) == 0
             && placement.app_flags_mask == 0
-            && placement.selection_group == 0
             && placement.time_scale == 1.
             && placement.emit_scale[0] == placement.emit_scale[1]
             && placement.size_scale[0] == placement.size_scale[1]
