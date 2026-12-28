@@ -28,6 +28,7 @@ extern "system" fn write_loaded(
     stream: u32,
     links: *mut Link,
     count: i32,
+    _household: *mut [u64; 2],
 ) -> i32 {
     let loaded = LOADED.lock().unwrap();
     let loaded = loaded.as_ref().unwrap();
@@ -85,7 +86,7 @@ pub(crate) fn save(path: &Path) -> Result<Vec<u8>> {
     let session = Session::begin(reader, Some(&resource(package, NATIVE_PAYLOAD_KEY)?))?;
     let mut resources = BTreeMap::new();
     let installed = player_signatures()?;
-    let objects = graph(package, installed, reader, &session, &mut resources, false)?;
+    let (objects, _) = graph(package, installed, reader, &session, &mut resources, false)?;
     resources.insert(NATIVE_PAYLOAD_KEY, session.finish()?);
     resources.insert(SAVE_OBJECTS_KEY, objects);
     resources.insert(

@@ -637,6 +637,7 @@ public static class SavedTaskResumeTests
             Require(ManagedTaskBridge.Wake(64) && ManagedTaskBridge.AdvanceTo(18) == 1 && woke,
                 "ordinary wake returns from the adapter");
             VerifyPostLoadWait(sleep);
+            VerifyPostLoadYieldCheck();
             VerifyThreadedChildRemoval(sleep, remove);
         }
         finally { current.SetValue(null, null); }
@@ -674,6 +675,92 @@ public static class SavedTaskResumeTests
         typeof(BootTrace).GetMethod("DropWaitingProxy", Statics).Invoke(null, new object[] { scope, 166UL });
         Require(lookup.Invoke(null, new object[] { scope, 166UL }) == null && proxy.Disposals == 0,
             "the proxy is dropped without its Dispose");
+    }
+
+    // The scripts ask the game whether they may wait. In a PostLoad the original
+    // says no, so an outfit is set at once and the object keeps its script.
+    private static void VerifyPostLoadYieldCheck()
+    {
+        FieldInfo disabled;
+        var check = YieldCheck(out disabled);
+        var run = typeof(ManagedTaskBridge).GetMethod("RunInitialization", Statics);
+        Func<Action, bool> load = action => (bool)run.Invoke(null, new object[] { 167UL, action });
+        Require(check(false) && check(true), "a script outside a PostLoad may wait");
+
+        bool may = true;
+        Require(load(() => may = check(false)) && !may, "a PostLoad that asks goes on without a wait");
+        string refusal = null;
+        Require(load(() =>
+        {
+            try { check(true); }
+            catch (Exception error) { refusal = error.Message; }
+        }) && refusal == "Attempting to yield in a non-yielding context!",
+            "a refused wait is an ordinary exception of the script: " + refusal);
+        Require(!load(() =>
+        {
+            try { check(true); }
+            catch (Exception error) { throw new InvalidOperationException("observed", error); }
+        }), "a refused wait that leaves the PostLoad drops the script");
+
+        bool failed = false;
+        try
+        {
+            load(() =>
+            {
+                try { check(true); }
+                catch (Exception) { }
+                throw new InvalidOperationException("another failure");
+            });
+        }
+        catch (TargetInvocationException error)
+        {
+            failed = error.ToString().Contains("another failure");
+        }
+        Require(failed, "a caught refusal does not hide another failure");
+        // The bridge keeps the first failure, and this one was asked for.
+        typeof(ManagedTaskBridge).GetField("firstFailure", Statics).SetValue(null, null);
+
+        disabled.SetValue(null, true);
+        may = true;
+        Require(load(() => may = check(true)) && !may, "the switch of the game answers first");
+        disabled.SetValue(null, false);
+        Require(check(false), "the refusal ends with the PostLoad");
+    }
+
+    // CheckYieldingContext of the interface assembly, which always allows the wait here.
+    private static Func<bool, bool> YieldCheck(out FieldInfo disabled)
+    {
+        using (var assembly = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("SimIFace",
+            new Version(1, 0)), "SimIFace", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = assembly.MainModule;
+            var owner = new TypeDefinition("Sims3.SimIFace", "Simulator", Mono.Cecil.TypeAttributes.Public,
+                module.TypeSystem.Object);
+            module.Types.Add(owner);
+            var field = new FieldDefinition("Disabled", Mono.Cecil.FieldAttributes.Public
+                | Mono.Cecil.FieldAttributes.Static, module.TypeSystem.Boolean);
+            owner.Fields.Add(field);
+            const Mono.Cecil.MethodAttributes shared = Mono.Cecil.MethodAttributes.Public
+                | Mono.Cecil.MethodAttributes.Static;
+            var getter = new MethodDefinition("get_YieldingDisabled", shared, module.TypeSystem.Boolean);
+            owner.Methods.Add(getter);
+            var il = getter.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldsfld, field);
+            il.Emit(OpCodes.Ret);
+            var check = new MethodDefinition("CheckYieldingContext", shared, module.TypeSystem.Boolean);
+            check.Parameters.Add(new ParameterDefinition(module.TypeSystem.Boolean));
+            owner.Methods.Add(check);
+            il = check.Body.GetILProcessor();
+            il.Emit(OpCodes.Call, getter);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ceq);
+            il.Emit(OpCodes.Ret);
+            assembly.Write(image);
+            var type = Assembly.Load(AssemblyRewriter.Rewrite(image.ToArray())).GetType("Sims3.SimIFace.Simulator", true);
+            disabled = type.GetField("Disabled");
+            return (Func<bool, bool>)Delegate.CreateDelegate(typeof(Func<bool, bool>), type.GetMethod("CheckYieldingContext"));
+        }
     }
 
     private static void VerifyThreadedChildRemoval(Action<uint> sleep, MethodInfo remove)

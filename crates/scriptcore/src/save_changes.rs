@@ -1,10 +1,13 @@
 //! Mutations of the save namespace are published as one index update.
 //! Original game files are read-only. A slot copy has its own directory
 //! in scratch. Rename and deletion only change the visible name map.
-use crate::{save_slot::SAVE_OBJECTS_KEY, saved_world_objects};
+use crate::{save_handles, save_slot::SAVE_OBJECTS_KEY, saved_world_objects};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
-use oh_formats::save_objects;
+use oh_formats::{
+    save_metadata::ActiveHousehold,
+    save_objects::{self, household::read_active_household},
+};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -1060,8 +1063,13 @@ pub(crate) fn publish_world(name: &str, bytes: &[u8]) -> Result<()> {
 
 /// Writes the world of a slot that is not published yet, and reads it the way
 /// the loader does. A world that cannot be loaded must not take the place of
-/// the save that the slot has.
-pub(crate) fn write_world(path: &Path, bytes: &[u8]) -> Result<()> {
+/// the save that the slot has. The scripts write a null for an object that
+/// they fail to save, so the played `household` and the lots are looked up too.
+pub(crate) fn write_world(
+    path: &Path,
+    bytes: &[u8],
+    household: Option<ActiveHousehold>,
+) -> Result<()> {
     let mut output = fs::File::create(path)?;
     output.write_all(bytes)?;
     output.sync_all()?;
@@ -1074,7 +1082,22 @@ pub(crate) fn write_world(path: &Path, bytes: &[u8]) -> Result<()> {
         .context("the written world has no script objects")?;
     let objects = world.read(entry)?;
     let graph = save_objects::parse(&objects)?;
-    saved_world_objects::parse(&world, &graph).context("the written world cannot be loaded")?;
+    let saved =
+        saved_world_objects::parse(&world, &graph).context("the written world cannot be loaded")?;
+    save_handles::read_saved_lots(&saved, &world, &graph)
+        .context("the written lots cannot be loaded")?;
+    match household {
+        // The menu data get a zero for its lot, whatever the graph has.
+        Some(household) if household.lot_id == 0 => eprintln!(
+            "SAVED_WITHOUT_LOT household {:016X} is played without a lot, and such a save is not loaded yet",
+            household.household_id
+        ),
+        Some(household) => {
+            read_active_household(&graph, household)
+                .context("the written household cannot be loaded")?;
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -1274,7 +1297,9 @@ mod tests {
 
     #[test]
     fn a_save_that_cannot_be_loaded_leaves_the_previous_one() -> Result<()> {
-        let world = saved_world_objects::tests::world_bytes;
+        use saved_world_objects::tests::{self, world_bytes};
+        let world = |objects: &[(u64, u32)]| world_bytes(objects, &[]);
+        let played = Some(tests::PLAYED);
         let tmp = tempfile::tempdir()?;
         let source = tmp.path().join("Live.sims3");
         fs::create_dir(&source)?;
@@ -1285,14 +1310,23 @@ mod tests {
         // An object without a script does not make a save unusable.
         let good = world(&[(7, 2), (8, u32::MAX)])?;
         let saved = slots.publish_slot(&source, "Live.sims3", true, |dir| {
-            write_world(&dir.join(file), &good)
+            write_world(&dir.join(file), &good, played)
         })?;
         let index = fs::read(root.join("slots.json"))?;
-        for broken in [world(&[(7, 1)])?, world(&[(7, 9)])?, b"half".to_vec()] {
+        let without = |record| world_bytes(&[(7, 2)], &[record]);
+        for (broken, cause) in [
+            (world(&[(7, 1)])?, "written world"),
+            (world(&[(7, 99)])?, "written world"),
+            (b"half".to_vec(), ""),
+            (without(tests::LOT_RECORD)?, "written lots"),
+            (without(tests::HOUSEHOLD_RECORD)?, "written household"),
+            (without(tests::MEMBER_RECORD)?, "written household"),
+        ] {
             let error = slots.publish_slot(&saved, "Live.sims3", true, |dir| {
-                write_world(&dir.join(file), &broken)
+                write_world(&dir.join(file), &broken, played)
             });
-            assert!(error.is_err());
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(cause), "{error}");
             assert_eq!(fs::read(root.join("slots.json"))?, index);
         }
         let slots = Slots::open(None, root.clone())?;
@@ -1305,6 +1339,24 @@ mod tests {
             versions, 2,
             "the save and its backup, and no half of another"
         );
+        Ok(())
+    }
+
+    /// A household can be played before it has a lot, and none at all in the
+    /// menu that picks one.
+    #[test]
+    fn a_world_is_saved_without_a_household_that_has_a_lot() -> Result<()> {
+        use saved_world_objects::tests::{world_bytes, HOUSEHOLD_RECORD, PLAYED};
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("World.nhd");
+        let world = world_bytes(&[(7, 2)], &[HOUSEHOLD_RECORD])?;
+        write_world(&path, &world, None)?;
+        let homeless = ActiveHousehold {
+            lot_id: 0,
+            ..PLAYED
+        };
+        write_world(&path, &world, Some(homeless))?;
+        assert!(write_world(&path, &world, Some(PLAYED)).is_err());
         Ok(())
     }
 

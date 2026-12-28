@@ -64,11 +64,12 @@ namespace OpenHood.Compat
             internal string FirstSavedPostLoadQuery;
             // A new game has no stacks to continue, and its clock stands until the world is entered.
             internal bool NewGame;
-            // The class of every script that a new game creates in its turn.
+            internal string Origin { get { return NewGame ? "the new game" : "the loaded save"; } }
+            // The class of every script that is created in its turn.
             internal Dictionary<ulong, string> NewScripts;
             // The lot of the first frames of a new game, which has no household yet.
             internal ulong StartLot;
-            // Objects of a new game whose script did not start, by class.
+            // Objects whose new script did not start, by class.
             internal readonly SortedDictionary<string, int> FailedScripts = new SortedDictionary<string, int>(StringComparer.Ordinal);
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)
@@ -100,7 +101,8 @@ namespace OpenHood.Compat
         private delegate int ReleaseSavedObjectReader(uint nativeReaderHandle);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-        private delegate int WriteSavedObjects(uint reader, uint writer, uint stream, IntPtr links, int count);
+        private delegate int WriteSavedObjects(uint reader, uint writer, uint stream, IntPtr links, int count,
+            IntPtr household);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_object_writer", ExactSpelling = true)]
         private static extern int EnableSavedObjectWriter(IntPtr write);
@@ -987,11 +989,11 @@ namespace OpenHood.Compat
 
         // Every row is a GUID followed by two signed 32-bit ordinals. Groups
         // start a run of objects. The managed writer owns the new OBJS indices.
-        private static int WriteObjects(uint reader, uint writer, uint stream, IntPtr links, int count)
+        private static int WriteObjects(uint reader, uint writer, uint stream, IntPtr links, int count, IntPtr household)
         {
             var scope = Volatile.Read(ref postLoadProxyScope);
             if (reader == 0 || scope == null || scope.Reader != reader || Volatile.Read(ref scope.Prepared)
-                || links == IntPtr.Zero || count <= 0 || count > int.MaxValue / 16)
+                || links == IntPtr.Zero || household == IntPtr.Zero || count <= 0 || count > int.MaxValue / 16)
                 return 0;
             try
             {
@@ -1014,8 +1016,8 @@ namespace OpenHood.Compat
                 }
                 if (!complete || !ReferenceEquals(scope, Volatile.Read(ref postLoadProxyScope)))
                     return 0;
-                // A save names the household it goes on with. The host decides whether it needs one.
-                return HasActiveHousehold() ? 1 : 2;
+                NamePlayedHousehold(household);
+                return 1;
             }
             catch (Exception error)
             {
@@ -1039,10 +1041,18 @@ namespace OpenHood.Compat
                 .Invoke(writer, new[] { arguments[1] });
         }
 
-        private static bool HasActiveHousehold()
+        // A save goes on with one household, and the loader looks for it in the graph.
+        // Two numbers, its ID and that of its lot, stay zero while none is played.
+        private static void NamePlayedHousehold(IntPtr ids)
         {
-            return Assembly.Load("Sims3GameplaySystems").GetType("Sims3.Gameplay.CAS.Household", true)
-                .GetProperty("ActiveHousehold", BindingFlags.Static | BindingFlags.Public).GetValue(null, null) != null;
+            var type = Assembly.Load("Sims3GameplaySystems").GetType("Sims3.Gameplay.CAS.Household", true);
+            object played = type.GetProperty("ActiveHousehold", BindingFlags.Static | BindingFlags.Public)
+                .GetValue(null, null);
+            if (played == null)
+                return;
+            string[] names = { "HouseholdId", "LotId" };
+            for (int index = 0; index < names.Length; ++index)
+                Marshal.WriteInt64(ids, 8 * index, unchecked((long)(ulong)type.GetProperty(names[index]).GetValue(played, null)));
         }
 
         private static T SaveDelegate<T>(Type type, string method, Type argument) where T : class
@@ -1614,7 +1624,7 @@ namespace OpenHood.Compat
                         catch (InvalidOperationException error)
                         {
                             // The bridge keeps the first failure, which would end the scouting run.
-                            if (!LiveContinueRequested() || ManagedTaskBridge.Initialization.Waited)
+                            if (!LiveContinueRequested() || ManagedTaskBridge.Initialization.Waited(error))
                                 throw;
                             ContinueOrStop(error.Message);
                             ++scriptErrors;
@@ -1660,7 +1670,7 @@ namespace OpenHood.Compat
             StageSavedStacks();
         }
 
-        // The original marks an object that waits in PostLoad as failed and only
+        // The original marks an object whose PostLoad did not end as failed and only
         // releases its proxy. The native object stays, and nothing is disposed.
         private static void DropWaitingProxy(SavedProxyScope scope, ulong id)
         {

@@ -168,6 +168,7 @@ namespace OpenHood.Compat
                 "WaitForDetailedLots");
             bool sceneWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForSceneReadiness",
                 "WaitForSceneReadiness");
+            bool yieldCheckRedirected = RedirectYieldCheck(module);
             bool enumHashRedirected = EnumSimpleHash.Redirect(module);
             bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
             bool captureRedirected = TaskFrameCapture.Rewrite(module, image, dependencies.Modules);
@@ -175,7 +176,7 @@ namespace OpenHood.Compat
                 && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
                 && !checksumRedirected && !methodHandlesRedirected && !objectCreationRepaired
                 && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
-                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
+                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !yieldCheckRedirected && !enumHashRedirected && !continuationRedirected
                 && !captureRedirected)
                 return image;
 
@@ -186,6 +187,38 @@ namespace OpenHood.Compat
                     SavedTaskRewrite.NoteRewritten(module);
                 return output.ToArray();
             }
+        }
+
+        // The original answers this method itself. It refuses a wait while an object
+        // of a world is initialized, unless the switch of the game forbids waits anyway.
+        private static bool RedirectYieldCheck(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "SimIFace")
+                return false;
+            var type = module.GetType("Sims3.SimIFace.Simulator");
+            if (type == null)
+                return false;
+            Func<string, int, MethodDefinition> find = (name, count) => type.Methods.SingleOrDefault(method =>
+                method.Name == name && method.IsStatic && method.HasBody && method.Parameters.Count == count
+                && method.ReturnType.FullName == "System.Boolean");
+            var disabled = find("get_YieldingDisabled", 0);
+            var check = find("CheckYieldingContext", 1);
+            if (disabled == null || check == null || check.Parameters[0].ParameterType.FullName != "System.Boolean")
+                return false;
+            var original = check.Body.Instructions[0];
+            var il = check.Body.GetILProcessor();
+            foreach (var instruction in new[]
+            {
+                il.Create(OpCodes.Call, disabled),
+                il.Create(OpCodes.Brtrue, original),
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Call, module.ImportReference(typeof(ManagedTaskBridge).GetMethod("RefusesWait"))),
+                il.Create(OpCodes.Brfalse, original),
+                il.Create(OpCodes.Ldc_I4_0),
+                il.Create(OpCodes.Ret)
+            })
+                il.InsertBefore(original, instruction);
+            return true;
         }
 
         private static bool RedirectSceneWait(ModuleDefinition module, string typeName, string entry, string bridgeName)

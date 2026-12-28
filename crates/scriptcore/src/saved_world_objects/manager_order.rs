@@ -18,7 +18,7 @@ pub(super) const GLOBAL_LAYER: Tgi = Tgi {
     type_id: 0x0498_da7e,
     ..ROOT_LIST
 };
-const LAYER: u32 = 0x03d8_6ea4;
+pub(super) const LAYER: u32 = 0x03d8_6ea4;
 
 pub(super) struct Order {
     pub(super) placements: Vec<u64>,
