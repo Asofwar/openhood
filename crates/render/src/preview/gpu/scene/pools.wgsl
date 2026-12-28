@@ -17,6 +17,7 @@ struct PoolView {
 @group(3) @binding(3) var sky_strength: texture_cube<f32>;
 @group(3) @binding(4) var edge_sampler: sampler;
 @group(3) @binding(5) var<uniform> pool: PoolView;
+@group(3) @binding(6) var rain_rings: texture_2d<f32>;
 @group(2) @binding(0) var snapshot: texture_2d<f32>;
 
 struct PoolVertex {
@@ -65,9 +66,11 @@ fn shaded_pool(input: PoolVertex) -> @location(0) vec4<f32> {
     let mirror = reflect(-eye, normalize(wave));
     let sky = textureSample(sky_strength, edge_sampler, mirror).x
         * textureSample(mirror_probe, mirror_sampler, mirror).rgb;
-    // Outdoors only raindrops bend the light, and none are drawn on the water.
+    // Outdoors only the rings of raindrops bend the light.
     let indoor_wave = normalize(wave + vec3(0.0, 2.0, 0.0));
-    let bend = select(vec3(0.0, 1.0, 0.0), indoor_wave, input.indoors != 0.0);
+    let rings = 2.0 * textureSample(rain_rings, ripple_sampler, 0.25 * input.coarse_uv).xzy
+        - vec3(1.0, 0.0, 1.0);
+    let bend = select(normalize(rings), indoor_wave, input.indoors != 0.0);
 
     let screen = input.position.xy / vec2<f32>(textureDimensions(snapshot));
     let below = scene_below(screen + 0.06 * bend.xz);

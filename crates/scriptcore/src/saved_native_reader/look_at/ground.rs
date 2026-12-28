@@ -137,7 +137,9 @@ fn ground(
         for (height, [dx, dz]) in heights.iter_mut().zip(footing.corners()) {
             *height = world.ground_sample([x + dx, z + dz], 0, true, true, false)?;
         }
-        let known = !heights.into_iter().any(crate::route_search::height::missing);
+        let known = !heights
+            .into_iter()
+            .any(crate::route_search::height::missing);
         Ok(Some(known.then_some(heights)))
     })
     .map_err(|Unsupported| anyhow!("unresolved ground at {position:?}"))
@@ -146,10 +148,9 @@ fn ground(
 /// Everybody whose built model stands on the ground.
 pub(super) fn stands(reader: &Reader) -> std::collections::BTreeMap<u64, Stand> {
     let species = crate::sim_models::snapshot(reader.handle, |guid, state| match state {
-        crate::sim_models::State::Built(model) => Some((
-            guid,
-            model.character.outfit.appearance.age_gender_species(),
-        )),
+        crate::sim_models::State::Built(model) => {
+            Some((guid, model.character.outfit.appearance.age_gender_species()))
+        }
         _ => None,
     });
     let parent = |guid| {

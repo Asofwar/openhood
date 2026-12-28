@@ -30,6 +30,11 @@ impl Precipitation {
         self.kind != 0 && self.strength > FAINT
     }
 
+    /// Whether the drops leave rings on water. Snow does not.
+    pub fn rings_water(&self) -> bool {
+        !matches!(self.kind, 0 | 3 | BLIZZARD) && self.strength > 0.
+    }
+
     /// Resource instance of the installed model, if this kind is drawn.
     pub fn model(&self) -> Option<u64> {
         let model = match self.kind {

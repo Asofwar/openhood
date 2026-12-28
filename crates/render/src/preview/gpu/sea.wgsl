@@ -12,6 +12,7 @@ struct SeaParameters {
 }
 
 @group(1) @binding(7) var<uniform> sea: SeaParameters;
+@group(1) @binding(8) var rain_rings: texture_2d<f32>;
 
 struct SeaVertex {
     @builtin(position) position: vec4<f32>,
@@ -19,6 +20,7 @@ struct SeaVertex {
     @location(1) toward_eye: vec3<f32>,
     @location(2) reflection_tint: vec3<f32>,
     @location(3) alpha_fog: vec2<f32>,
+    @location(4) world_xz: vec2<f32>,
 }
 
 fn sea_horizon(ray: vec3<f32>) -> vec3<f32> {
@@ -45,7 +47,14 @@ fn sea_vertex(
         toward_eye,
         reflection_tint,
         vec2(alpha, terrain_fog_weight(eye_distance)),
+        world_xz,
     );
+}
+
+// Rings of raindrops lean the water. Without rain the map is flat.
+fn with_rings(normal: vec3<f32>, world_xz: vec2<f32>) -> vec3<f32> {
+    let rings = textureSample(rain_rings, diffuse_sampler, 0.25 * world_xz).xzy;
+    return normalize(normalize(normal) + 2.0 * rings - 1.0);
 }
 
 // Water of a lot. Its texture coordinates carry world XZ, scaled per wave layer.
@@ -61,6 +70,7 @@ fn lot_water_vertex(
         rotate_y(eye_delta, lot_sin_cos),
         1.5625 * sea_horizon(normalize(eye_delta) * vec3(-1.0, 1.0, -1.0)),
         vec2(2.0 * depth.x, terrain_fog_weight(length(eye_delta))),
+        world_xz,
     );
 }
 
@@ -71,7 +81,7 @@ fn shaded_lot_water(input: SeaVertex) -> @location(0) vec4<f32> {
     let slopes = vec3(sea.lot_wave_slopes.x, 1.0, sea.lot_wave_slopes.y);
     let broad = textureSample(diffuse, diffuse_sampler, input.wave_uv * sea.lot_wave_scales.xy).xyz;
     let fine = textureSample(diffuse, diffuse_sampler, input.wave_uv * sea.lot_wave_scales.zw).xyz;
-    let normal = normalize(broad.xzy * slopes.xyx + fine.xzy * slopes.zyz);
+    let normal = with_rings(broad.xzy * slopes.xyx + fine.xzy * slopes.zyz, input.world_xz);
     let eye = normalize(input.toward_eye);
     let facing = dot(normal, eye);
     let sky = textureSample(mirror_probe, mirror_sampler, 2.0 * facing * normal - eye).rgb;
@@ -89,7 +99,7 @@ fn shaded_lot_water(input: SeaVertex) -> @location(0) vec4<f32> {
 @fragment
 fn shaded_sea(input: SeaVertex) -> @location(0) vec4<f32> {
     let waves = textureSample(diffuse, diffuse_sampler, input.wave_uv);
-    let normal = waves.rbg * vec3(1.0, 5.0, 1.0);
+    let normal = with_rings(waves.rbg * vec3(1.0, 5.0, 1.0), input.world_xz);
     let reflection_ray =
         2.0 * normal * dot(normal, input.toward_eye) - dot(normal, normal) * input.toward_eye;
     let sky = textureSample(mirror_probe, mirror_sampler, reflection_ray).rgb;

@@ -8,9 +8,11 @@ use oh_dbpf::Tgi;
 use oh_render::preview::{
     wgpu, CameraView, GpuMesh, PrecipitationDraw, PreviewRenderer, StaticBatch,
 };
+use oh_vfs::Vfs;
 use oh_world::precipitation::{Cells, Precipitation};
 
 use super::{
+    super::installed::lot_pools::load_raindrops,
     super::objects::{LotObjects, ObjectFrame, ObjectImage, ObjectModel},
     BuildingView, RoofVisibility, Structures,
 };
@@ -57,6 +59,38 @@ pub(super) struct Surroundings<'a> {
     pub camera: &'a CameraView,
     pub ground: f32,
     pub sea: Option<f32>,
+}
+
+/// The rings of drops on the water, or why there are none.
+#[derive(Default)]
+pub(super) struct Rings(Option<String>);
+
+impl Rings {
+    /// Moves the rings on by one frame of this many seconds.
+    pub(super) fn update(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        vfs: &Vfs,
+        weather: &Precipitation,
+        seconds: f32,
+    ) {
+        if !weather.rings_water() {
+            preview.dry_water(gpu);
+            self.0 = None;
+        } else if self.0.is_none() {
+            let limit = gpu.0.limits().max_texture_dimension_2d;
+            let drops = || load_raindrops(vfs, limit);
+            let fall = (weather.strength, seconds);
+            self.0 = (preview.rain_on_water(gpu, fall, drops))
+                .err()
+                .map(|error| format!("Rain: rings on the water: {error:#}"));
+        }
+    }
+
+    pub(super) fn issue(&self) -> Option<String> {
+        self.0.clone()
+    }
 }
 
 impl Rain {

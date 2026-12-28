@@ -523,6 +523,7 @@ pub struct OpenLot {
     floor_marks: floor_marks::FloorMarks,
     weather: weather::Weather,
     rain: precipitation::Rain,
+    rings: precipitation::Rings,
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
@@ -1533,6 +1534,7 @@ fn prepare_open_lot(
         floor_marks: floor_marks::FloorMarks::default(),
         weather: weather::Weather::default(),
         rain: precipitation::Rain::default(),
+        rings: precipitation::Rings::default(),
         individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
@@ -3417,7 +3419,11 @@ impl OpenLot {
                 issues: &mut self.structure_issues,
             }));
         }
-        let water_seconds = self.pools.run(Instant::now());
+        let [water_seconds, water_step] = self.pools.run(Instant::now());
+        if live {
+            let vfs = self.assets.vfs();
+            (self.rings).update(gpu, preview, vfs, &precipitation, water_step);
+        }
         let probe = exterior_probe.map(|probe| &probe.target);
         let mut pictures = std::mem::take(&mut self.mirror_pictures);
         // One picture waits for the next mirror while the option is on.
@@ -3740,6 +3746,7 @@ impl OpenLot {
             ..Default::default()
         };
         status.issues.extend(self.rain.issue());
+        status.issues.extend(self.rings.issue());
         if live && exterior {
             self.indicators
                 .report(&mut status.issues, has_reflection_probe);

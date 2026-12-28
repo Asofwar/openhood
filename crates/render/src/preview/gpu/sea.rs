@@ -140,13 +140,14 @@ pub(super) fn layout(device: &Device) -> BindGroupLayout {
                     min_binding_size: BufferSize::new(PARAMETER_BYTES as u64),
                 },
             ),
+            entry(8, ShaderStages::FRAGMENT, texture(TextureViewDimension::D2)),
         ],
     })
 }
 
 pub(super) fn upload(
     (device, queue): (&Device, &Queue),
-    layout: &BindGroupLayout,
+    (layout, rain_rings): (&BindGroupLayout, &TextureView),
     source: &SeaMaterialSource<'_>,
     budget: usize,
     kind: WaterKind,
@@ -212,6 +213,7 @@ pub(super) fn upload(
             entry(2, BindingResource::TextureView(&reflection)),
             entry(3, BindingResource::Sampler(&reflection_sampler)),
             entry(7, parameters.as_entire_binding()),
+            entry(8, BindingResource::TextureView(rain_rings)),
         ],
     });
     Ok(SeaSurface {

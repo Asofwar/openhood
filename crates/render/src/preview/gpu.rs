@@ -20,6 +20,7 @@ mod particle_jet;
 mod picking;
 mod portrait;
 mod precipitation;
+mod rain_rings;
 mod scene;
 mod sea;
 mod skinning;
@@ -901,6 +902,7 @@ pub struct PreviewRenderer {
     terrain_paint_layout: BindGroupLayout,
     sea_layout: BindGroupLayout,
     pool_layout: BindGroupLayout,
+    rain_rings: rain_rings::RainRings,
     world_only_parameters: Buffer,
     far_tile_parameters: Buffer,
     sampler: Sampler,
@@ -1114,6 +1116,7 @@ impl PreviewRenderer {
             terrain_paint_layout: terrain_paint::layout(device),
             sea_layout: sea::layout(device),
             pool_layout: scene::pool_layout(device),
+            rain_rings: rain_rings::RainRings::new(device, queue),
             world_only_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("World-only terrain paint parameters"),
                 contents: bytemuck::bytes_of(&[0.0f32; 4]),
@@ -1821,7 +1824,7 @@ impl PreviewRenderer {
     ) -> Result<()> {
         mesh.sea_surface = Some(sea::upload(
             gpu,
-            &self.sea_layout,
+            (&self.sea_layout, self.rain_rings.normals()),
             source,
             budget,
             sea::WaterKind::Sea,
@@ -1840,7 +1843,7 @@ impl PreviewRenderer {
     ) -> Result<()> {
         mesh.sea_surface = Some(sea::upload(
             gpu,
-            &self.sea_layout,
+            (&self.sea_layout, self.rain_rings.normals()),
             source,
             budget,
             sea::WaterKind::Lot,

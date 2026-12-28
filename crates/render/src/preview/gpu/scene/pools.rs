@@ -64,6 +64,7 @@ pub(in crate::preview::gpu) fn layout(device: &Device) -> BindGroupLayout {
                 texture(TextureViewDimension::Cube),
             ),
             entry(4, ShaderStages::FRAGMENT, sampler),
+            entry(6, ShaderStages::FRAGMENT, flat),
             entry(
                 5,
                 ShaderStages::VERTEX_FRAGMENT,
@@ -126,6 +127,7 @@ impl PreviewRenderer {
             BindingResource::TextureView(&sky),
             BindingResource::Sampler(&clamp),
             view.as_entire_binding(),
+            BindingResource::TextureView(self.rain_rings.normals()),
         ];
         let entries: Vec<_> = (0..)
             .zip(resources)

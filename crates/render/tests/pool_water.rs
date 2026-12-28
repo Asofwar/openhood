@@ -4,7 +4,8 @@ use oh_formats::rcol::Mesh;
 use oh_render::preview::{
     prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, PixelLayout,
     PoolMaterialSource, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneEffects, SceneLight, SceneRenderer, StaticBatch, WaterLight,
+    SceneEffects, SceneLight, SceneRenderer, SeaMaterialSource, SeaProfile, StaticBatch,
+    WaterLight,
 };
 
 const SIDE: u32 = 64;
@@ -44,6 +45,23 @@ fn ripples(steep: bool) -> [Vec<PreparedTexture>; 2] {
     })
 }
 
+/// One black drop in each quarter of the map, the rest leaves the water alone.
+fn drops() -> Vec<PreparedTexture> {
+    let texels = (0..64).flat_map(|i| {
+        let level = if i % 4 == 1 && i / 8 % 4 == 2 { 0 } else { 255 };
+        [level, level, level, 255]
+    });
+    vec![image([8; 2], texels.collect())]
+}
+
+/// Which water lies in the view.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Pool,
+    Pond,
+    Sea,
+}
+
 struct Stage {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -56,6 +74,7 @@ struct Stage {
 struct Look {
     eye: [f32; 3],
     water: bool,
+    kind: Kind,
     indoors: bool,
     steep: bool,
     seconds: f32,
@@ -68,6 +87,7 @@ struct Look {
 const ABOVE: Look = Look {
     eye: [0., 5., 0.01],
     water: true,
+    kind: Kind::Pool,
     indoors: false,
     steep: false,
     seconds: 0.,
@@ -114,6 +134,45 @@ impl Stage {
             .upload(&self.device, &mesh, &images, &[Some(0)])
     }
 
+    /// A pond or the sea below a sky that is lighter to one side.
+    fn open_water(&self, sea: bool) -> Result<GpuMesh> {
+        let mut water = self.level(0., [-9., 9.], [1., 0., 0.], [0; 4])?;
+        let half = [[0, 0, 0, 255], [255; 4]].concat();
+        let source = SeaMaterialSource {
+            waves: &[texel([0, 0, 127, 0])],
+            reflection: &PreparedCube {
+                faces: std::array::from_fn(|_| {
+                    vec![image([2; 2], half.repeat(2)), texel([128; 4])]
+                }),
+            },
+            profile: SeaProfile {
+                water_tint: [1.; 3],
+                horizon: [[1.; 3]; 2],
+                wave_offset: [0.; 2],
+                lot_heading: 0.,
+                transparency_range: 1.,
+                transparency_min: 0.,
+                lot_wave_scales: [0.1; 4],
+                lot_wave_slopes: [0.1; 2],
+            },
+        };
+        let (gpu, budget) = ((&self.device, &self.queue), 1 << 20);
+        if sea {
+            (self.preview).set_sea_surface(gpu, &mut water, &source, budget)?;
+        } else {
+            (self.preview).set_lot_water_surface(gpu, &mut water, &source, budget)?;
+        }
+        Ok(water)
+    }
+
+    fn rain(&self, frames: u32) -> Result<()> {
+        for _ in 0..frames {
+            let gpu = (&self.device, &self.queue);
+            (self.preview).rain_on_water(gpu, (1., 1. / 60.), || Ok(drops()))?;
+        }
+        Ok(())
+    }
+
     fn shot(&self, look: Look) -> Result<Vec<[u8; 4]>> {
         let (device, queue) = (&self.device, &self.queue);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -122,7 +181,9 @@ impl Stage {
             self.level(-1., [-9., 0.], up, [255, 0, 0, 255])?,
             self.level(-1., [0., 9.], up, [0, 255, 0, 255])?,
         ];
-        if look.water {
+        if look.water && look.kind != Kind::Pool {
+            meshes.push(self.open_water(look.kind == Kind::Sea)?);
+        } else if look.water {
             let room = [f32::from(u8::from(look.indoors)), 0., 0.];
             let mut water = self.level(0., [-9., 9.], room, [0; 4])?;
             let ripples = ripples(look.steep);
@@ -290,6 +351,42 @@ fn a_pool_mirrors_the_sky_at_a_low_angle_below_what_covers_it() -> Result<()> {
         ..covered
     };
     assert_eq!(differing(&stage.shot(covered)?, &stage.shot(bare)?), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn rings_of_drops_lie_on_open_water_until_the_rain_is_over() -> Result<()> {
+    let stage = Stage::new()?;
+    let low = [0., 2., 6.];
+    let views = [
+        (Kind::Pool, false, ABOVE.eye),
+        (Kind::Pool, true, ABOVE.eye),
+        (Kind::Pond, false, low),
+        (Kind::Sea, false, low),
+    ]
+    .map(|(kind, indoors, eye)| Look {
+        kind,
+        indoors,
+        eye,
+        ..ABOVE
+    });
+    let calm = views.map(|look| stage.shot(look));
+    stage.rain(30)?;
+    for (look, calm) in views.iter().zip(&calm) {
+        let calm = calm.as_ref().unwrap();
+        let first = stage.shot(*look)?;
+        let changed = differing(calm, &first);
+        // No drop falls into a pool inside a house.
+        assert_eq!(changed > 20, !look.indoors, "{changed}");
+    }
+    let before = stage.shot(views[3])?;
+    stage.rain(10)?;
+    assert!(differing(&before, &stage.shot(views[3])?) > 20, "they move");
+    stage.preview.dry_water((&stage.device, &stage.queue));
+    for (look, calm) in views.iter().zip(&calm) {
+        assert_eq!(&stage.shot(*look)?, calm.as_ref().unwrap());
+    }
     Ok(())
 }
 

@@ -22,6 +22,8 @@ const BELOW_FLOOR: f32 = 0.25;
 /// The first edit of the foundations gives such a lot a layer for each storey.
 const LAYERS_WITH_BASEMENTS: u16 = 40;
 /// `pool_layer1_n` and `pool_layer2_n`.
+/// Group and instance of the drops, which only the pack with weather has.
+const RAINDROPS: (u32, u64) = (0x7800_0000, 0x9c3d_83f9_d218_469f);
 const RIPPLES: [u64; 2] = [0x4c5d_2ae8_690a_de75, 0x4c59_2ae8_6906_f52a];
 
 /// Cells with a foundation of any kind. The catalog tells which are pools.
@@ -161,39 +163,53 @@ pub(in crate::lot_data) struct Material {
 
 /// The same in every world: no settings of a world change the water of pools.
 pub(in crate::lot_data) fn load_material(vfs: &Vfs, max_dimension: u32) -> Result<Material> {
-    let ripples = |instance| -> Result<_> {
-        let key = Tgi {
-            type_id: types::DDS,
-            group: 0,
-            instance,
-        };
-        let entry = vfs
-            .get(&key)
-            .with_context(|| format!("missing pool ripples {key}"))?;
-        let bytes = vfs.read(&entry)?;
-        let image = texture::parse(&bytes)?;
-        ensure!(image.face_count() == 1, "pool ripples {key} are a cube");
-        (image.mips().iter().enumerate())
-            .map(|(level, mip)| {
-                let (width, height) = mip.dimensions();
-                ensure!(
-                    width.max(height) <= max_dimension,
-                    "pool ripples {key} exceed the GPU dimension limit"
-                );
-                Ok(PreparedTexture {
-                    size: [width, height],
-                    row_pitch: width * 4,
-                    layout: PixelLayout::Rgba8,
-                    data: image.to_rgba8_face(0, level)?,
-                })
-            })
-            .collect()
-    };
+    let ripples = |instance| load_map(vfs, (0, instance), max_dimension);
     let (sky, _) = load_sky_reflection_placeholder(vfs, max_dimension, 16 << 20)?;
     Ok(Material {
         ripples: [ripples(RIPPLES[0])?, ripples(RIPPLES[1])?],
         sky,
     })
+}
+
+/// The map of the drops that fall on any water in the rain.
+pub(in crate::lot_data) fn load_raindrops(
+    vfs: &Vfs,
+    max_dimension: u32,
+) -> Result<Vec<PreparedTexture>> {
+    load_map(vfs, RAINDROPS, max_dimension)
+}
+
+fn load_map(
+    vfs: &Vfs,
+    (group, instance): (u32, u64),
+    max_dimension: u32,
+) -> Result<Vec<PreparedTexture>> {
+    let key = Tgi {
+        type_id: types::DDS,
+        group,
+        instance,
+    };
+    let entry = vfs
+        .get(&key)
+        .with_context(|| format!("missing water map {key}"))?;
+    let bytes = vfs.read(&entry)?;
+    let image = texture::parse(&bytes)?;
+    ensure!(image.face_count() == 1, "water map {key} is a cube");
+    (image.mips().iter().enumerate())
+        .map(|(level, mip)| {
+            let (width, height) = mip.dimensions();
+            ensure!(
+                width.max(height) <= max_dimension,
+                "water map {key} exceeds the GPU dimension limit"
+            );
+            Ok(PreparedTexture {
+                size: [width, height],
+                row_pitch: width * 4,
+                layout: PixelLayout::Rgba8,
+                data: image.to_rgba8_face(0, level)?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
