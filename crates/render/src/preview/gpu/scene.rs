@@ -1283,11 +1283,14 @@ fn draw_batches_with_casters(
                     bloom.is_some(),
                     special
                         .zip(regular)
-                        .map(|((fullbright, interior), regular)| SpecialPipelines {
-                            fullbright,
-                            interior,
-                            regular,
-                        }),
+                        .map(
+                            |((fullbright, interior), (regular, rug))| SpecialPipelines {
+                                fullbright,
+                                interior,
+                                regular,
+                                rug,
+                            },
+                        ),
                 );
             }
             BatchPass::DropShadow => preview.draw_drop_shadows(pass, mesh, parts, instances),
@@ -1360,7 +1363,9 @@ fn draw_batches_with_casters(
                 batch.mesh,
                 batch.parts,
                 InstanceDraw::Batched(0..1),
-                regular.filter(|_| restore.is_none()),
+                regular
+                    .filter(|_| restore.is_none())
+                    .map(|regular| (regular, None)),
             );
             if let Some(regular) = restore {
                 pass.set_pipeline(regular);
@@ -1371,10 +1376,11 @@ fn draw_batches_with_casters(
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
         let regular = if let BatchPass::Material(pipelines, _, _) = batch_pass {
             objects.buffer.bind_billboards(pass, &pipelines.billboards);
+            let [regular, billboards] = &pipelines.rugs;
             Some(if objects.buffer.billboards.is_some() {
-                &pipelines.billboards
+                (&pipelines.billboards, billboards.as_ref())
             } else {
-                &pipelines.regular
+                (&pipelines.regular, regular.as_ref())
             })
         } else {
             None
@@ -1389,7 +1395,8 @@ fn draw_batches_with_casters(
                 InstanceDraw::Batched(batch.instances.clone())
             };
             if batch.mesh.meteor_shadow {
-                if let (BatchPass::Material(pipelines, _, _), Some(restore)) = (batch_pass, regular)
+                if let (BatchPass::Material(pipelines, _, _), Some((restore, _))) =
+                    (batch_pass, regular)
                 {
                     if let Some(pipeline) = &pipelines.meteor_shadow {
                         pass.set_pipeline(pipeline);
@@ -1442,6 +1449,7 @@ mod tests {
             lines: vec![0, 1],
             parts: std::iter::once(0..3).collect(),
             drop_shadows: Vec::new(),
+            rugs: Vec::new(),
             black_parts: Vec::new(),
             indicators: Vec::new(),
             center: [0.; 3],
@@ -1519,6 +1527,7 @@ mod tests {
             lines: vec![0, 1],
             parts: vec![0..6, 6..12],
             drop_shadows: Vec::new(),
+            rugs: Vec::new(),
             black_parts: Vec::new(),
             indicators: Vec::new(),
             center: [0.; 3],
