@@ -45,11 +45,15 @@ impl OpenLot {
             let position = self
                 .particle_position(node.world[3], false)
                 .context("invalid created model world position")?;
-            let axis = |i: usize| self.world_vector_to_lot(Vec3::from_array(node.world[i]));
-            let basis = Mat3::from_cols(axis(0), axis(1), axis(2));
             // The technique's default rotation axis is (1, 1, 1) in world space.
             let meteor_axis = self.world_vector_to_lot(Vec3::ONE).normalize();
-            match place(node, level, Vec3::from_array(position), basis, meteor_axis) {
+            match place(
+                node,
+                level,
+                Vec3::from_array(position),
+                -self.probe_yaw,
+                meteor_axis,
+            ) {
                 Ok(placement) => local.push(placement),
                 // One model the stream cannot draw must not cost the whole frame.
                 Err(error) => {
@@ -83,19 +87,25 @@ fn show(
     objects.set_created_models(placements)
 }
 
-/// The lot placement of one created model, or why it cannot be drawn. The
-/// error names the model and its published world basis.
+/// The lot placement of one created model, or why it cannot be drawn. `turn` is
+/// the yaw that takes world directions into the lot. The error names the model
+/// and its published world basis.
 fn place(
     node: &CreatedModel,
     level: u32,
     position: Vec3,
-    basis: Mat3,
+    turn: f32,
     meteor_axis: Vec3,
 ) -> Result<CreatedPlacement> {
+    let [x, y, z, _] = node.world.map(Vec3::from_array);
+    let world = Mat3::from_cols(x, y, z);
     let pose = match node.meteor {
-        Some(data) => meteor_pose(data, basis, meteor_axis)
-            .map(|meteor| (1., basis.z_axis.x.atan2(basis.z_axis.z), None, Some(meteor))),
-        None => instance_pose(basis, node.parent.is_some())
+        Some(data) => {
+            let basis = Mat3::from_rotation_y(turn) * world;
+            meteor_pose(data, basis, meteor_axis)
+                .map(|meteor| (1., basis.z_axis.x.atan2(basis.z_axis.z), None, Some(meteor)))
+        }
+        None => instance_pose(world, turn, node.parent.is_some())
             .map(|(scale, yaw, tilt)| (scale, yaw, tilt, None)),
     };
     let (scale, yaw, tilt, meteor) = pose.with_context(|| {
@@ -143,15 +153,19 @@ fn meteor_pose(data: [f32; 8], basis: Mat3, axis: Vec3) -> Result<(f32, Mat3)> {
     Ok((scale, rotated))
 }
 
-/// Splits a rotation with a uniform scale into the scale, the yaw of its
-/// forward axis and the tilt applied before it. An unscaled upright model
-/// keeps exactly the instance it had before scales and tilts existed.
+/// Splits a rotation with a uniform scale, turned into the lot, into the scale,
+/// the yaw of its forward axis and the tilt applied before it. An unscaled
+/// upright model keeps exactly the instance it had before scales and tilts
+/// existed.
 ///
 /// The rotation of a car that follows a sloping road is a quaternion shorter
 /// than one, and the steeper the road, the less its basis is a rotation. Such
-/// a quaternion is the tilt as it is. What such a car carries turns its basis
-/// further, and the rotation nearest to the forward axis stands for that.
-fn instance_pose(basis: Mat3, carried: bool) -> Result<(f32, f32, Option<Quat>)> {
+/// a quaternion is the tilt as it is, and the turn of the lot is the yaw: the
+/// two together are in general no single quaternion. What such a car carries
+/// turns its basis further, and the rotation nearest to the forward axis stands
+/// for that and for a basis that is off by some percent.
+fn instance_pose(world: Mat3, turn: f32, carried: bool) -> Result<(f32, f32, Option<Quat>)> {
+    let basis = Mat3::from_rotation_y(turn) * world;
     let mut scale = basis.determinant().cbrt();
     ensure!(
         basis.is_finite() && scale.is_finite() && scale > 1e-6,
@@ -161,12 +175,13 @@ fn instance_pose(basis: Mat3, carried: bool) -> Result<(f32, f32, Option<Quat>)>
         scale = 1.;
     }
     let mut rotation = basis * scale.recip();
-    if !(rotation.transpose() * rotation).abs_diff_eq(Mat3::IDENTITY, 0.001) {
-        if let Some(tilt) = short_quaternion(basis) {
-            return Ok((1., 0., Some(tilt)));
+    let square = rotation.transpose() * rotation;
+    if !square.abs_diff_eq(Mat3::IDENTITY, 0.001) {
+        if let Some(tilt) = short_quaternion(world) {
+            return Ok((1., turn, Some(tilt)));
         }
         ensure!(
-            carried,
+            carried || square.abs_diff_eq(Mat3::IDENTITY, 0.09),
             "the model basis is not a rotation with a uniform scale"
         );
         let forward = basis.z_axis.normalize();
@@ -269,14 +284,8 @@ mod tests {
             meteor: None,
         };
         let at = |node: &CreatedModel| {
-            let basis = Mat3::from_cols_array_2d(&[node.world[0], node.world[1], node.world[2]]);
-            place(
-                node,
-                lot.levels[0].id,
-                Vec3::new(12., 2., 14.),
-                basis,
-                Vec3::Y,
-            )
+            let position = Vec3::new(12., 2., 14.);
+            place(node, lot.levels[0].id, position, 0., Vec3::Y)
         };
         let scaled = at(&node(1, 1, Mat3::from_rotation_y(0.5) * 2.))?;
         assert_eq!(scaled.scale, 2.);
@@ -311,24 +320,43 @@ mod tests {
         (basis, quaternion)
     }
 
+    /// How far the drawn axes of a model are from its published basis on a lot
+    /// that `turn` takes the world into.
+    fn drawing_error(world: Mat3, turn: f32) -> Result<f32> {
+        let (scale, yaw, tilt) = instance_pose(world, turn, false)
+            .with_context(|| format!("lot turned by {turn}, basis {world}"))?;
+        let mut instance = Instance::new([0.; 3], scale, yaw);
+        if let Some(tilt) = tilt {
+            instance = instance.with_tilt(tilt.to_array());
+        }
+        let expected = Mat3::from_rotation_y(turn) * world;
+        Ok(Vec3::AXES
+            .into_iter()
+            .map(|point| {
+                let drawn = Vec3::from_array(instance.transform_point(point.to_array()));
+                (drawn - expected * point).abs().max_element()
+            })
+            .fold(0., f32::max))
+    }
+
     #[test]
-    fn a_car_on_any_slope_is_drawn_by_the_basis_it_has() -> Result<()> {
-        for degrees in [5_f32, 19., 24., 35., 45., 60., 80.] {
-            for heading in [0.3_f32, 1.4, -0.9] {
+    fn a_car_on_any_slope_is_drawn_by_the_basis_it_has_on_every_lot() -> Result<()> {
+        for degrees in [3_f32, 5., 10., 15., 19., 24., 35., 45., 60., 80.] {
+            for heading in (0..36).map(|step| (step as f32 * 10. - 175.).to_radians()) {
                 let rise = degrees.to_radians();
                 let direction =
                     Quat::from_rotation_y(heading) * Vec3::new(0., rise.sin(), rise.cos());
-                let (basis, _) = car_on_a_slope(direction);
-                let (scale, yaw, tilt) = instance_pose(basis, false)
-                    .with_context(|| format!("{degrees} degrees, heading {heading}"))?;
-                let instance = Instance::new([0.; 3], scale, yaw)
-                    .with_tilt(tilt.context("no tilt")?.to_array());
-                for point in [Vec3::X, Vec3::Y, Vec3::Z] {
-                    let drawn = Vec3::from_array(instance.transform_point(point.to_array()));
+                let (world, quaternion) = car_on_a_slope(direction);
+                // The original has no heading to build near half a turn.
+                if !(quaternion.is_finite() && quaternion.w > 0.05) {
+                    continue;
+                }
+                for turn in (0..36).map(|step| (step as f32 * 10.).to_radians()) {
+                    let error = drawing_error(world, turn)
+                        .with_context(|| format!("{degrees} degrees, heading {heading}"))?;
                     assert!(
-                        drawn.abs_diff_eq(basis * point, 0.003),
-                        "{degrees} degrees, heading {heading}: {drawn} for {}",
-                        basis * point
+                        error < 0.003,
+                        "{degrees} degrees, heading {heading}, lot {turn}: off by {error}"
                     );
                 }
             }
@@ -337,11 +365,57 @@ mod tests {
     }
 
     #[test]
+    fn cars_of_a_running_world_are_drawn_on_every_lot() -> Result<()> {
+        // Bases on slopes of 4 to 12 degrees, as the world has published them.
+        let cars = [
+            [
+                [-0.024211764, -0.0018132627, 0.99009603],
+                [-0.18955179, 0.98168564, -0.004641548],
+                [-0.9717837, -0.18959993, -0.023938537],
+            ],
+            [
+                [0.0020048618, 0.00016824156, -0.9980726],
+                [0.087466344, 0.99616003, 0.00017438829],
+                [0.99423265, -0.08746636, 0.0019898415],
+            ],
+            [
+                [0.048360527, -0.0021401867, 0.98833555],
+                [-0.20465454, 0.97854465, 0.0098409355],
+                [-0.96691686, -0.20487982, 0.047106266],
+            ],
+            [
+                [-0.97830856, 7.4547715e-6, -0.19612934],
+                [-0.013133742, 0.99775535, 0.06562527],
+                [0.1956891, 0.066926606, -0.9761076],
+            ],
+        ];
+        for car in &cars {
+            for turn in (0..72).map(|step| (step as f32 * 5.).to_radians()) {
+                let error = drawing_error(Mat3::from_cols_array_2d(car), turn)?;
+                assert!(error < 0.003, "lot {turn}: {car:?} off by {error}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_slightly_skewed_model_is_drawn_by_the_nearest_rotation() -> Result<()> {
+        // No short quaternion gives this basis, and it is not carried.
+        let mut skewed = Mat3::from_rotation_y(0.4) * Mat3::from_rotation_x(0.3);
+        skewed.y_axis += skewed.x_axis * 0.05;
+        assert!(short_quaternion(skewed).is_none());
+        for turn in [0., 0.7, 2., -1.6] {
+            assert!(drawing_error(skewed, turn)? < 0.06);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn what_a_car_on_a_slope_carries_is_drawn_and_a_sheared_model_alone_is_not() -> Result<()> {
-        let (car, _) = car_on_a_slope(Vec3::new(0.2, 0.7, 0.6));
+        let (car, _) = car_on_a_slope(Vec3::new(0.2, 0.9, 0.4));
         let load = car * Mat3::from_rotation_x(0.8) * Mat3::from_rotation_z(0.5);
-        assert!(instance_pose(load, false).is_err());
-        let (scale, yaw, tilt) = instance_pose(load, true)?;
+        assert!(instance_pose(load, 0., false).is_err());
+        let (scale, yaw, tilt) = instance_pose(load, 0., true)?;
         let turned = Quat::from_rotation_y(yaw) * tilt.context("no tilt")?;
         assert!((turned * Vec3::Z).abs_diff_eq(load.z_axis.normalize(), 1e-4));
         assert!((turned * Vec3::Y).dot(load.y_axis.normalize()) > 0.8 && scale > 0.);
@@ -377,7 +451,7 @@ mod tests {
             allow_hiding: false,
             meteor: None,
         };
-        let placement = place(&node, level, at, Mat3::IDENTITY, Vec3::Y)?;
+        let placement = place(&node, level, at, 0., Vec3::Y)?;
         assert_eq!(placement.parent, Some(6));
         show(&mut objects, &[placement], |key| {
             (key == product).then(|| Contact {
@@ -393,18 +467,21 @@ mod tests {
     fn world_heading_is_removed_before_yaw_reaches_the_instance() -> Result<()> {
         let lot = Mat3::from_rotation_y(1.3);
         let world = lot * Mat3::from_rotation_y(-0.7);
-        let (scale, yaw, tilt) = instance_pose(lot.transpose() * world, false)?;
+        let (scale, yaw, tilt) = instance_pose(world, -1.3, false)?;
         assert_eq!(scale, 1.);
         assert!((yaw + 0.7).abs() < 1.0e-6);
         assert_eq!(tilt, None);
         // A lying model keeps its heading and carries the rest as a tilt.
         let lying = Mat3::from_rotation_y(0.4) * Mat3::from_rotation_x(0.6);
-        let (_, yaw, tilt) = instance_pose(lying, false)?;
+        let (_, yaw, tilt) = instance_pose(lying, 0., false)?;
         let tilt = tilt.context("a tilted model needs a tilt")?;
         assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt)).abs_diff_eq(lying, 1e-5));
         // Straight up or down along Z still decomposes.
-        let (_, yaw, tilt) =
-            instance_pose(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2), false)?;
+        let (_, yaw, tilt) = instance_pose(
+            Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            0.,
+            false,
+        )?;
         let tilt = tilt.context("a vertical model needs a tilt")?;
         assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt))
             .abs_diff_eq(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2), 1e-5));
@@ -414,7 +491,7 @@ mod tests {
             Vec3::new(-0.17265874, 0.98114985, 0.084698334),
             Vec3::new(-0.8748842, -0.19231103, 0.4321419),
         );
-        let (scale, yaw, tilt) = instance_pose(slope, false)?;
+        let (scale, yaw, tilt) = instance_pose(slope, 0., false)?;
         let tilt = tilt.context("a climbing car needs a tilt")?;
         assert_eq!((scale, yaw), (1., 0.));
         let drawn = Instance::new([0.; 3], scale, yaw).with_tilt(tilt.to_array());
@@ -427,9 +504,9 @@ mod tests {
             assert!(drawn.abs_diff_eq(expected, 1e-3), "{drawn} for {expected}");
         }
         let stretched = Mat3::from_diagonal(Vec3::new(0.95, 1., 1. / 0.95));
-        assert!(instance_pose(stretched, false).is_err());
-        assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.)), true).is_err());
-        assert!(instance_pose(Mat3::ZERO, true).is_err());
+        assert!(instance_pose(stretched, 0., false).is_err());
+        assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.)), 0., true).is_err());
+        assert!(instance_pose(Mat3::ZERO, 0., true).is_err());
         Ok(())
     }
 
