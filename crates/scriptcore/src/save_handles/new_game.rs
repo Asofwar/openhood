@@ -100,6 +100,7 @@ pub(crate) fn start(
     save_resource_scope::set_world_name_key(facts.title);
     crate::saved_native_reader::camera::flight::load(handle, &package, None);
     crate::saved_native_reader::world_weather::load_profiles(handle, &package, None);
+    crate::saved_native_reader::lot_state::tuning::load(handle, &package, None);
     if let Err(error) = reader.initialize_grid(&package, identity) {
         let _ = writeln!(
             io::stderr().lock(),

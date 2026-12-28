@@ -2,6 +2,8 @@
 //! that manager. Neither Mono memory nor a pointer to a native object escapes.
 use super::super::{manager_of_object, Reader, READERS};
 use crate::save_stream_bridge::buffers;
+use oh_dbpf::Package;
+use oh_formats::types::LOT_OBJECT_TUNING;
 use std::{collections::HashMap, ffi::c_void, ptr, sync::Arc};
 
 #[derive(Default)]
@@ -21,6 +23,56 @@ impl Data {
 
     pub(in crate::saved_native_reader) fn forget(&mut self, guid: u64) {
         self.0.remove(&guid);
+    }
+}
+
+/// Gives `add` each object of a table that the builder of a world left for one
+/// manager. `None` when the table is cut, after the entries before the cut. The
+/// original takes no table of a later version.
+fn read_table(mut rest: &[u8], mut add: impl FnMut(u64, &[u8])) -> Option<()> {
+    fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
+        let (head, tail) = rest.split_first_chunk()?;
+        *rest = tail;
+        Some(*head)
+    }
+    if u16::from_le_bytes(take(&mut rest)?) > 1 {
+        return None;
+    }
+    for _ in 0..u32::from_le_bytes(take(&mut rest)?) {
+        let guid = u64::from_le_bytes(take(&mut rest)?);
+        let size = u32::from_le_bytes(take(&mut rest)?) as usize;
+        add(guid, rest.get(..size)?);
+        rest = &rest[size..];
+    }
+    Some(())
+}
+
+/// Reads what the builder of the world left for its objects. The original
+/// looks the table of a manager up by the key alone, and a save has none, so
+/// the one of the installed world `base` also serves a save.
+pub(crate) fn load(handle: u32, world: &Package, base: Option<&Package>) {
+    let mut data = Data::default();
+    for package in base.into_iter().chain([world]) {
+        for entry in package.entries() {
+            let key = entry.tgi;
+            if (key.type_id, key.group) != (LOT_OBJECT_TUNING, 0) || !entry.has_stream() {
+                continue;
+            }
+            data.0.retain(|_, (manager, _)| *manager != key.instance);
+            let read = package.read(entry).ok();
+            let read = read.and_then(|bytes| {
+                read_table(&bytes, |guid, bytes| data.set(guid, key.instance, bytes))
+            });
+            if read.is_none() {
+                eprintln!("The object tuning of lot {:016X} is cut", key.instance);
+            }
+        }
+    }
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_mut().filter(|r| r.handle == handle) {
+        reader.object_tuning = data;
     }
 }
 
@@ -106,6 +158,102 @@ mod tests {
             assert_eq!(safearray::read::<u8>(output), Some(Some(values.to_vec())));
             safearray::destroy(output);
         }
+    }
+
+    fn table(version: u16, count: u32, entries: &[(u64, &[u8])]) -> Vec<u8> {
+        let mut data = version.to_le_bytes().to_vec();
+        data.extend(count.to_le_bytes());
+        for (guid, bytes) in entries {
+            data.extend(guid.to_le_bytes());
+            data.extend((bytes.len() as u32).to_le_bytes());
+            data.extend(*bytes);
+        }
+        data
+    }
+
+    #[test]
+    fn a_table_of_a_lot_names_each_object_until_it_is_cut() {
+        let whole = table(1, 2, &[(5, &[1, 2, 3]), (6, &[4])]);
+        let read = |data: &[u8]| {
+            let mut found = Vec::new();
+            let read = read_table(data, |guid, bytes| found.push((guid, bytes.to_vec())));
+            (found, read.is_some())
+        };
+        let [first, second] = [(5, vec![1, 2, 3]), (6, vec![4])];
+        assert_eq!(read(&whole), (vec![first.clone(), second], true));
+        assert_eq!(read(&whole[..whole.len() - 1]), (vec![first], false));
+        assert_eq!(read(&table(1, 0, &[])), (vec![], true));
+        assert_eq!(read(&table(1, u32::MAX, &[])), (vec![], false));
+        assert_eq!(read(&table(2, 1, &[(5, &[1])])), (vec![], false));
+        assert_eq!(read(&[1]), (vec![], false));
+    }
+
+    #[test]
+    fn an_object_gets_what_the_builder_of_its_world_left_for_it() -> anyhow::Result<()> {
+        use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
+        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeTransform};
+
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const GLOBAL: u64 = 1;
+        let object = |guid| NativeObjectState {
+            guid,
+            group: GLOBAL,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: Some(Default::default()),
+            spatial: Default::default(),
+            sacs: false,
+            audio: false,
+            lighting_dimmer: None,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            location: None,
+            transform: Some(NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: None,
+            }),
+        };
+        let objects = NativeObjects::from_saved([object(5), object(6)])?;
+        let mounted = SavedNativeReader::mount(
+            objects,
+            [],
+            vec![],
+            GLOBAL,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let package = |tables: &[(u64, Vec<u8>)]| -> anyhow::Result<Package> {
+            let mut writer = oh_dbpf::PackageWriter::new();
+            for (instance, table) in tables {
+                let key = oh_dbpf::Tgi {
+                    type_id: LOT_OBJECT_TUNING,
+                    group: 0,
+                    instance: *instance,
+                };
+                writer.add(key, table, false)?;
+            }
+            Ok(Package::from_bytes(writer.finish()?)?)
+        };
+        let own = table(1, 1, &[(5, &[1, 2])]);
+        let town = package(&[(GLOBAL, own), (9, table(1, 1, &[(6, &[3])]))])?;
+        load(mounted.handle(), &town, None);
+        assert_eq!(snapshot(5).as_deref(), Some(&[1, 2][..]));
+        // The table of another lot is not for this object.
+        assert_eq!(snapshot(6), None);
+
+        load(mounted.handle(), &package(&[])?, Some(&town));
+        assert_eq!(snapshot(5).as_deref(), Some(&[1, 2][..]));
+        let edited = package(&[(GLOBAL, table(1, 1, &[(6, &[7])]))])?;
+        load(mounted.handle(), &edited, Some(&town));
+        assert_eq!([snapshot(5), snapshot(6)], [None, Some(Arc::from([7]))]);
+        Ok(())
     }
 
     #[test]

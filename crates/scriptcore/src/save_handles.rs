@@ -363,6 +363,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
     let base = slot.installed_base().ok();
     crate::saved_native_reader::camera::flight::load(handle, world, base);
     crate::saved_native_reader::world_weather::load_profiles(handle, world, base);
+    crate::saved_native_reader::lot_state::tuning::load(handle, world, base);
     if let Err(error) = staged
         .reader
         .initialize_grid(slot.active_world(), world_identity)

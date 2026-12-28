@@ -49,7 +49,7 @@ fn stays_in_the_world(key: Tgi) -> bool {
     household_thumbnails::is_image(key)
         || matches!(
             (key.type_id, key.group),
-            (IMAGE | 0x04f7_bda7, _)
+            (IMAGE | oh_formats::types::LOT_OBJECT_TUNING, _)
                 | (MODEL, 0x001d_a7e9 | 0x00b0_c507 | 0x7c10_64ca)
                 | (MODEL_LOD, 0x0dc2_67b3)
         )
