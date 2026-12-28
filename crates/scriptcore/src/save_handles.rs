@@ -3255,7 +3255,8 @@ fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Op
     };
     let (sky_weights, sky_interval) =
         crate::clouds::sky_settings(&sky_files, |name| sky_map(name).is_some(), sky_ini);
-    crate::clouds::read_sky(&sky_files, sky_map, sky_ini);
+    let place = crate::clouds::Place::of(name);
+    crate::clouds::read_sky(place, &sky_files, sky_map, sky_ini);
     crate::clouds::start(sky_weights, sky_interval);
     crate::saved_native_reader::ambience::start(name, moon_day, world_mode);
 }

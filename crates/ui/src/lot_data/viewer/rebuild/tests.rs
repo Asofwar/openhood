@@ -515,6 +515,7 @@ fn weather_at(hour: f32, next: f32) -> oh_world::lot_weather::Snapshot {
             zenith: [[shade * 0.5; 3], [shade; 3]],
             ambient: [[shade; 3]; 2],
             bloom: 0.,
+            dome: Default::default(),
         }
     };
     Snapshot {

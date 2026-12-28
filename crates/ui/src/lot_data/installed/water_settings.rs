@@ -33,7 +33,7 @@ struct Files<'a> {
 }
 
 /// The lower-case name without the extension, hashed with 64-bit FNV-1.
-fn instance(name: &str) -> u64 {
+pub(super) fn instance(name: &str) -> u64 {
     name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte.to_ascii_lowercase())
     })
