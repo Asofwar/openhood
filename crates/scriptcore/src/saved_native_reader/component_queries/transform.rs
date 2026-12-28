@@ -238,7 +238,7 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<PositionV1>> {
             continue;
         };
         if component.is_sim()
-            || !super::super::scene_entry::location(reader, guid).is_some_and(|p| p.lot == lot)
+            || super::super::scene_entry::object_floor(reader, guid, lot).is_none()
         {
             continue;
         }

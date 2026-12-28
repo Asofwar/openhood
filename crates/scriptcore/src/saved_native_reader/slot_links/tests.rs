@@ -560,6 +560,30 @@ fn a_saved_object_in_a_slot_on_another_lot_is_drawn_and_kept_there() -> anyhow::
     );
     assert_eq!(LOTS.map(drawn), [vec![2, 3], vec![]]);
     assert_eq!(left(), [2, 3]);
+    // Outside every lot they are in the view of each.
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        for guid in 1..=3 {
+            let outside = SavedPlacedLocation::outside(i32::MAX);
+            reader.locations.insert(guid, outside);
+        }
+    }
+    assert_eq!(LOTS.map(drawn), [[2, 3]; 2]);
+    let levels = scene_entry::frame(LOTS[1]).unwrap();
+    assert!(levels
+        .iter()
+        .all(|n| (n.model.level, n.model.room) == (0, -1)));
+    assert_eq!(left(), [2, 3]);
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .unmanaged
+        .insert(3, true);
+    assert_eq!(LOTS.map(drawn), [[2]; 2], "one that was taken away");
     Ok(())
 }
 
