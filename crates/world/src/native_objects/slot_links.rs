@@ -256,6 +256,7 @@ impl NativeObjects {
             if let Some(record) = record {
                 self.record_frames.insert(child, record);
             }
+            self.attached.insert(child);
             return Some(status);
         }
         let pose = self
@@ -274,6 +275,7 @@ impl NativeObjects {
             .or_default()
             .push((child, frame));
         self.links.attach(guid, parent);
+        self.attached.insert(child);
         self.reset_parent_visibility(guid);
         Some(Attached)
     }

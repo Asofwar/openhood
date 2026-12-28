@@ -6,6 +6,7 @@ use anyhow::{ensure, Context, Result};
 use oh_formats::lot::{parse_slot_table, StaticSlot};
 use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
 
+use super::super::swarm::graph::compose;
 use super::super::{
     is_new_clip_failure, look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS,
 };
@@ -20,6 +21,8 @@ pub(in crate::saved_native_reader) const NO_BONE: i32 = 8;
 pub(in crate::saved_native_reader) struct Joint {
     parent: NativeParent,
     bone: u32,
+    /// What the row of the slot adds in the frame of the bone.
+    adjustment: Option<[[f32; 4]; 3]>,
     rig: oh_dbpf::Tgi,
     samples: Vec<crate::sim_frame::SimSampleV1>,
     /// The child stands at the resting bone or at an old pose, because the
@@ -59,6 +62,7 @@ impl Joint {
         Some(Self {
             parent,
             bone,
+            adjustment: None,
             rig,
             samples,
             waiting: lacks_model(reader, parent.guid),
@@ -69,13 +73,21 @@ impl Joint {
         })
     }
 
+    /// The joint of a link that names the slot `row`.
+    fn of_slot(reader: &Reader, parent: NativeParent, row: &StaticSlot) -> Option<Self> {
+        Some(Self {
+            adjustment: row.adjustment(),
+            ..Self::new(reader, parent, row.bone_hash)?
+        })
+    }
+
     /// Whether the Sim's pose is still to come.
     #[cfg(test)]
     pub(in crate::saved_native_reader) fn waits(&self) -> bool {
         self.waiting
     }
 
-    pub(super) fn frame(&self, reader: &Reader) -> Result<[[f32; 4]; 3]> {
+    pub(in crate::saved_native_reader) fn frame(&self, reader: &Reader) -> Result<[[f32; 4]; 3]> {
         self.resolve(reader)?.context("unresolved slot bone")
     }
 
@@ -86,15 +98,19 @@ impl Joint {
             .handle_for_guid(parent)
             .and_then(|h| reader.world.get(h))
             .context("missing joint owner")?;
-        if owner.spatial.sim {
+        let bone = if owner.spatial.sim {
             match look_target::sim_joint(reader, parent, self.bone)? {
-                Some(frame) => Ok(frame),
+                Some(frame) => frame,
                 // The original takes the bone of the rig, posed or not.
-                None => look_target::resting_joint(self.rig, self.bone),
+                None => look_target::resting_joint(self.rig, self.bone)?,
             }
         } else {
-            look_target::object_joint(reader, parent, self.rig, self.bone)
-        }
+            look_target::object_joint(reader, parent, self.rig, self.bone)?
+        };
+        Ok(bone.map(|bone| match self.adjustment {
+            Some(adjustment) => compose(bone, adjustment),
+            None => bone,
+        }))
     }
 
     fn update(&mut self, reader: &mut Reader, child: u64) -> Result<bool> {
@@ -156,11 +172,12 @@ pub(in crate::saved_native_reader) fn show_frame(
     Some(())
 }
 
-/// The bone a saved link names, itself or through the row of its slot. A slot
-/// table that no package has gives none, an unreadable one is an error.
-fn linked_bone(reader: &Reader, link: NativeParent) -> Result<Option<u32>> {
+/// The joint of the bone a saved link names, itself or through the row of its
+/// slot. A slot table that no package has gives none, an unreadable one is an
+/// error.
+fn linked_joint(reader: &Reader, link: NativeParent) -> Result<Option<Joint>> {
     if link.flags[1] != 0 {
-        return Ok(Some(link.slot_hash));
+        return Ok(Joint::new(reader, link, link.slot_hash));
     }
     if !reader.animation_rigs.contains_key(&link.guid) {
         return Ok(None);
@@ -180,7 +197,8 @@ fn linked_bone(reader: &Reader, link: NativeParent) -> Result<Option<u32>> {
         return Ok(None);
     }
     let row = table.attachment_slot(name)?;
-    Ok(row.map(|row| row.bone_hash).filter(|&bone| bone != 0))
+    let row = row.filter(|row| row.bone_hash != 0);
+    Ok(row.and_then(|row| Joint::of_slot(reader, link, row)))
 }
 
 /// The original links a loaded object to its bone in the scene as an attachment
@@ -194,11 +212,11 @@ pub(in crate::saved_native_reader) fn follow_saved_bones(reader: &mut Reader) {
         .filter(|(child, _)| reader.world.world_pose(*child).is_some())
         .collect();
     for (child, link) in links {
-        let bone = linked_bone(reader, link).unwrap_or_else(|error| {
+        let joint = linked_joint(reader, link).unwrap_or_else(|error| {
             eprintln!("Saved object {child:016X} keeps its frame: {error:#}");
             None
         });
-        let Some(mut joint) = bone.and_then(|bone| Joint::new(reader, link, bone)) else {
+        let Some(mut joint) = joint else {
             continue;
         };
         match joint.frame(reader) {
@@ -213,18 +231,19 @@ pub(in crate::saved_native_reader) fn follow_saved_bones(reader: &mut Reader) {
     }
 }
 
-/// The animated joint of a bone row and its present frame, or `None` when the
-/// parent has no rig or its rig lacks the bone: a newborn Sim keeps the slot
-/// table of a grown one. The row's static record frame is then the whole pose.
+/// The animated joint of a slot that names a bone and its present frame, or
+/// `None` when the parent has no rig or its rig lacks the bone: a newborn Sim
+/// keeps the slot table of a grown one. The row's static record frame is then the whole pose.
 /// A Sim or an object with an Animation component is expected to have the bone,
 /// so that fallback is traced once per parent and slot under
 /// `OPENHOOD_QUERY_TRACE`.
 fn joint_or_record(
     reader: &Reader,
     link: NativeParent,
-    bone: u32,
+    slot: &StaticSlot,
 ) -> Result<Option<(Joint, [[f32; 4]; 3])>> {
-    let joint = match Joint::new(reader, link, bone) {
+    let bone = slot.bone_hash;
+    let joint = match Joint::of_slot(reader, link, slot) {
         Some(joint) => {
             let frame = joint
                 .resolve(reader)
@@ -557,6 +576,7 @@ fn attach_joint(
     if status == SlotAttachment::Attached {
         attached(reader, child, link.guid, joint);
     } else if status == SlotAttachment::Unchanged {
+        adjust_joint(reader, child, None);
         reader.touch(child);
     }
     super::super::motion::register_again(reader, bases);
@@ -697,14 +717,11 @@ pub(in crate::saved_native_reader) fn attach(
         .map_err(anyhow::Error::from)
         .and_then(|slot| slot.context("missing attachment frame"))
         .with_context(|| {
-            let row = table.named_slot(name);
-            let flags = row
+            let flags = table
+                .named_slot(name)
                 .and_then(|row| row.flags)
                 .map_or_else(|| "-".to_owned(), |flags| format!("{flags:#010X}"));
-            let adjustment = row
-                .and_then(|row| row.offset)
-                .map_or_else(|| "-".to_owned(), |offset| format!("{offset:?}"));
-            format!("slot table {key} row flags {flags} adjustment {adjustment}")
+            format!("slot table {key} row flags {flags}")
         })?;
     let routing = table.routing.iter().any(|row| row.name_hash == name);
     // The native attachment never reads the rig: the record always takes
@@ -713,12 +730,12 @@ pub(in crate::saved_native_reader) fn attach(
     let animated = if routing || slot.bone_hash == 0 {
         None
     } else {
-        joint_or_record(reader, link, slot.bone_hash)
-            .with_context(|| format!("slot table {key}"))?
+        joint_or_record(reader, link, slot).with_context(|| format!("slot table {key}"))?
     };
+    let record = slot.frame();
     let (joint, frame) = match animated {
         Some((joint, frame)) => (Some(joint), frame),
-        None => (None, slot.matrix),
+        None => (None, record),
     };
     ensure!(
         frame.iter().flatten().all(|v| v.is_finite()),
@@ -727,9 +744,6 @@ pub(in crate::saved_native_reader) fn attach(
     let bases = super::super::motion::shape_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
     // The body composes the slot's static frame, not the joint's pose.
-    // `attachment_slot` refused rows with an authored adjustment, and a row
-    // on the water has its height, so the static frame is the whole record
-    // frame.
     let status = match (offset, &joint) {
         (offset, Some(_)) => {
             let identity = NativeTransform {
@@ -740,7 +754,7 @@ pub(in crate::saved_native_reader) fn attach(
             let (local, replace) = offset.map_or((identity, false), |(local, _)| (local, true));
             reader
                 .world
-                .attach_with_record(child, local, frame, slot.matrix, containment, replace)
+                .attach_with_record(child, local, frame, record, containment, replace)
         }
         (Some((local, _)), None) => {
             reader
@@ -753,9 +767,19 @@ pub(in crate::saved_native_reader) fn attach(
     super::super::motion::reindex_moved(reader, before);
     if status == SlotAttachment::Attached {
         attached(reader, child, parent, joint);
+    } else if status == SlotAttachment::Unchanged && offset.is_some() {
+        adjust_joint(reader, child, slot.adjustment());
     }
     super::super::motion::register_again(reader, bases);
     Ok(status_code(status))
+}
+
+/// Keeps the joint of a repeated attachment with an offset on the frame that
+/// the child was shown at just now. Without an offset nothing was written.
+fn adjust_joint(reader: &mut Reader, child: u64, adjustment: Option<[[f32; 4]; 3]>) {
+    if let Some(joint) = reader.slot_joints.get_mut(&child) {
+        joint.adjustment = adjustment;
+    }
 }
 
 pub(super) fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) {

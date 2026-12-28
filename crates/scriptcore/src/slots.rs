@@ -380,17 +380,18 @@ fn attachment_frame(bytes: &[u8], name: u32) -> Result<Option<NativeSlotFrame>> 
     };
     // Routing slots are always static. The containment and FX categories use
     // either a matrix or a named bone, never both. Only a separate adjustment
-    // row can offset that bone, and attachment_slot rejects these rows.
+    // row can offset that bone.
     let routing = table.routing.iter().any(|row| row.name_hash == name);
     let bone_hash = if routing { 0 } else { slot.bone_hash };
     let matrix = if bone_hash == 0 {
-        slot.matrix
+        slot.frame()
     } else {
-        [IDENTITY[0], IDENTITY[1], IDENTITY[2]]
+        slot.adjustment()
+            .unwrap_or([IDENTITY[0], IDENTITY[1], IDENTITY[2]])
     };
     Ok(Some(NativeSlotFrame {
         matrix,
-        record: slot.matrix,
+        record: slot.frame(),
         bone_hash,
         resting_bone_frame: None,
     }))
@@ -907,6 +908,82 @@ mod tests {
         let route = attachment_frame(&table(1, 3, [1, 0, 0]), 1)?.unwrap();
         assert_eq!(route.bone_hash, 0);
         assert_eq!(route.matrix[1][3], 2.5);
+        Ok(())
+    }
+
+    /// An effect on a bone takes the adjustment in the frame of the bone, one
+    /// without a bone after the recorded matrix.
+    #[test]
+    fn an_adjustment_moves_the_frame_of_a_slot_and_of_a_bone() -> Result<()> {
+        let offset = Some([1., 2., 3., 0., 0., 0.]);
+        for row in [[0, 1, 0], [0, 0, 1]] {
+            for (bone, height) in [(3, 2.), (0, 4.5)] {
+                let bytes = adjusted_table(1, bone, row, 0, offset);
+                let bound = attachment_frame(&bytes, 1)?.unwrap();
+                assert_eq!(bound.bone_hash, bone);
+                let place = |frame: [[f32; 4]; 3]| frame.map(|row| row[3]);
+                assert_eq!(place(bound.matrix), [1., height, 3.], "{row:?} {bone}");
+                assert_eq!(place(bound.record), [1., 4.5, 3.], "{row:?} {bone}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A script attaches an object to a slot with an adjustment. Scripts read
+    /// the static frame with it.
+    #[test]
+    fn a_script_attaches_an_object_to_an_adjusted_slot() -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, object_position, slot_links, stage_object, SavedNativeReader,
+            TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for bone in [0, 3] {
+            let key = Tgi {
+                type_id: lot::RSLT_TYPE,
+                group: 0,
+                instance: 4,
+            };
+            let mut writer = PackageWriter::new();
+            let offset = Some([1., 0.5, 3., 0., 0., 0.]);
+            writer.add(key, &adjusted_table(7, bone, [0, 1, 0], 0, offset), false)?;
+            let package = Package::from_bytes(writer.finish()?)?;
+            let _mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+            let reader = SavedNativeReader::mount(
+                NativeObjects::from_saved([])?,
+                [],
+                vec![],
+                1,
+                vec![],
+                Default::default(),
+                None,
+            )?;
+            let stage = |slots| -> Result<u64> {
+                let class = Tgi {
+                    type_id: oh_formats::types::OBJK,
+                    ..key
+                };
+                let look = Appearance::from_catalog(false, false);
+                Ok(stage_object(class, None, Some(slots), None, true, look)?.guid)
+            };
+            let (shelf, plate) = (stage(Some(key))?, stage(None)?);
+            for (guid, x) in [(shelf, 4.), (plate, 90.)] {
+                let added = add_object_to_managers(guid, 1, [x, 6., 2.], [0., 0., 1.]);
+                assert_eq!(added, 1);
+            }
+            assert_eq!(
+                slot_links::attach_to_slot(plate, shelf, 7, 1, 0),
+                0,
+                "{bone}"
+            );
+            assert_eq!(object_position(plate), [5., 9., 5.], "{bone}");
+            assert!(reader.unsupported_calls()?.is_empty(), "{bone}");
+        }
         Ok(())
     }
 

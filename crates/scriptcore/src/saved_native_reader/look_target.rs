@@ -415,6 +415,11 @@ pub(super) mod tests {
 
     /// Bone 2 has a routing slot 9, bone 3 a containment slot 10.
     pub(in crate::saved_native_reader) fn table_with_flags(flags: u32) -> Vec<u8> {
+        adjusted_table(flags, None)
+    }
+
+    /// `offset` moves the containment slot.
+    fn adjusted_table(flags: u32, offset: Option<[f32; 3]>) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
         chunk.extend(
             [4u32, 1, 1, 0, 1, 0, 9, 2]
@@ -426,7 +431,12 @@ pub(super) mod tests {
         chunk.extend(0u32.to_le_bytes());
         chunk.extend([10u32, 3, flags].into_iter().flat_map(u32::to_le_bytes));
         chunk.extend(matrix.into_iter().flat_map(f32::to_le_bytes));
-        chunk.extend(0u32.to_le_bytes());
+        chunk.extend(u32::from(offset.is_some()).to_le_bytes());
+        if let Some(offset) = offset {
+            chunk.extend(0u32.to_le_bytes());
+            let values = offset.into_iter().chain([0.; 3]);
+            chunk.extend(values.flat_map(f32::to_le_bytes));
+        }
         chunk.extend([11u32, 0].into_iter().flat_map(u32::to_le_bytes));
         chunk.extend(matrix.into_iter().flat_map(f32::to_le_bytes));
         chunk.extend([1u32, 0].into_iter().flat_map(u32::to_le_bytes));
@@ -656,6 +666,78 @@ pub(super) mod tests {
         // The original writes back the static pose it read before the detach.
         assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
         assert_eq!(shown(), point());
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// A slot on a bone may add an adjustment. A child of the slot shows it in
+    /// the frame of the bone; a clip that names the bone itself does not.
+    #[test]
+    fn an_adjusted_slot_on_a_bone_shows_its_child_beside_the_bone() -> Result<()> {
+        use crate::saved_native_reader::{object_display_position, slot_links};
+        use oh_formats::types;
+        use oh_world::native_objects::{NativeParent, NativeTransform};
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rig_key = Tgi {
+            type_id: types::RIG,
+            ..SLOTS
+        };
+        let mut package = PackageWriter::new();
+        package.add(SLOTS, &adjusted_table(0, Some([0., 3., 0.])), false)?;
+        package.add(rig_key, &rig(), false)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(
+            Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let world = NativeObjects::from_saved([
+            owner(),
+            NativeObjectState {
+                guid: 12,
+                ..owner()
+            },
+        ])?;
+        let mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.animation_rigs.insert(11, (rig_key, false));
+        }
+        let shown = || {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            world.world_pose(12).unwrap().position
+        };
+        // The bone is at (1, 1.5, 0) of an owner that looks back, the recorded
+        // matrix at (4, 2, 1); the adjustment lifts both by 3.
+        assert_eq!(slot_links::attach_to_slot(12, 11, 10, 1, 0), 0);
+        assert_eq!(shown(), [9., 8.5, 30.]);
+        assert_eq!(object_display_position(12), [6., 9., 29.]);
+        let on_bone = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: 11,
+                slot_hash: 3,
+                flags: [0, 1],
+            }),
+        };
+        assert_eq!(slot_links::attach_bone(12, on_bone, false), 0);
+        assert_eq!(shown(), [9., 5.5, 30.]);
+        // The same slot again: only a call with an offset writes the frame.
+        let joint_shows = || {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let frame = reader.slot_joints[&12].frame(reader).unwrap();
+            frame[1][3]
+        };
+        assert_eq!(slot_links::attach_to_slot(12, 11, 10, 1, 0), 0);
+        assert_eq!(joint_shows(), 4.5);
+        assert_eq!(slot_links::attach_to_slot(12, 11, 10, 1, 0), 1);
+        assert_eq!((shown(), joint_shows()), ([9., 8.5, 30.], 4.5));
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }

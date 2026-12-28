@@ -445,6 +445,8 @@ pub struct NativeObjects {
     links: slot_links::Links,
     /// Saved objects that no longer look as their row in the save says.
     displaced: BTreeSet<u64>,
+    /// Children that a call attached after the load, by handle.
+    attached: HashSet<u32>,
     dynamic: BTreeMap<u32, DynamicObject>,
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
     /// Grows on every mutating call, so callers can cache derived data.
@@ -620,6 +622,7 @@ impl NativeObjects {
             saved,
             links,
             displaced: BTreeSet::new(),
+            attached: HashSet::new(),
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
             revision: 0,
@@ -865,8 +868,11 @@ impl NativeObjects {
     /// The saved slot link of a placement while the object still holds it:
     /// the same parent, slot and local pose. A later change of group alone
     /// keeps the link. `None` for an object without a saved link, created at
-    /// runtime, or attached again since.
+    /// runtime, or attached again since, even just where it was.
     pub fn loaded_link(&self, guid: u64) -> Option<LoadedLink> {
+        if self.attached_since_load(guid) {
+            return None;
+        }
         let saved = self.saved.get(self.saved_order(guid)?)?;
         saved.transform?.parent?;
         let current = self.get(self.handle_for_guid(guid)?)?;
@@ -874,6 +880,13 @@ impl NativeObjects {
             group: saved.group,
             detached: saved.detached,
         })
+    }
+
+    /// Whether a call has attached this object to a slot or a bone, once or
+    /// again, since the world was loaded.
+    pub fn attached_since_load(&self, guid: u64) -> bool {
+        self.handle_for_guid(guid)
+            .is_some_and(|handle| self.attached.contains(&handle))
     }
 
     /// Borrows the state of the entity identified by a native handle.
