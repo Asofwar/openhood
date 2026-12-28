@@ -1,6 +1,11 @@
 //! Built-in button procedure, reached only after unhandled script messages.
 use super::*;
 
+const BUTTON_GROUP: u32 = 0xeec1_d005;
+/// The type of a button that a click selects and never clears.
+const RADIO: u32 = 3;
+const SELECTED: u32 = 4;
+
 impl Router<'_> {
     pub(super) fn is_button(&self, handle: u32) -> bool {
         lock(self.windows)
@@ -113,4 +118,55 @@ impl Router<'_> {
         }
         true
     }
+}
+
+/// The tick of every button that changed since its last one. A selected radio
+/// button then clears the others of its group: the buttons with the same
+/// parent and the same group number. Group zero is no group, and only the
+/// button that clears has to be a radio button.
+pub(in crate::windows) fn settle(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent)) {
+    let mut changed: Vec<_> = lock(windows)
+        .windows
+        .iter()
+        .filter(|(_, w)| w.loaded_state && w.attached && family(w) == Family::Button)
+        .map(|(&handle, w)| (w.tick_slot, handle))
+        .collect();
+    changed.sort_unstable();
+    for (_, handle) in changed {
+        if let Some(window) = lock(windows).windows.get_mut(&handle) {
+            window.loaded_state = false;
+        }
+        grid::change_flag(windows, events, handle, BUTTON_STATE_FLAG, false);
+        let others = others_of_group(&lock(windows), handle);
+        for other in others {
+            let state = lock(windows)
+                .windows
+                .get(&other)
+                .and_then(Window::state_word);
+            if let Some(state) = state {
+                let state = state & !SELECTED;
+                set_uint32_with(windows, events, other, BUTTON_STATE_PROPERTY, state);
+            }
+        }
+    }
+}
+
+/// The buttons that a selected radio button clears.
+fn others_of_group(registry: &WindowRegistry, handle: u32) -> Vec<u32> {
+    let radio = registry.windows.get(&handle).filter(|w| {
+        w.word_or(BUTTON_TYPE, 1) == RADIO && w.state_word().unwrap_or(0) & SELECTED != 0
+    });
+    let group = radio.map_or(0, |w| w.word_or(BUTTON_GROUP, 0));
+    let parent = radio
+        .filter(|_| group != 0)
+        .and_then(|w| registry.windows.get(&w.parent?));
+    let children = parent.map_or(&[][..], |w| &w.children);
+    let in_group = |other: &u32| {
+        *other != handle
+            && registry
+                .windows
+                .get(other)
+                .is_some_and(|w| family(w) == Family::Button && w.word_or(BUTTON_GROUP, 0) == group)
+    };
+    children.iter().copied().filter(in_group).collect()
 }

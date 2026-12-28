@@ -16,6 +16,7 @@ mod tests;
 mod text_field;
 mod trigger_dispatch;
 
+pub(super) use button::settle as settle_buttons;
 pub(crate) use focus::{get_capture, get_focus, release_capture, set_capture, set_focus};
 pub(super) use hit::window_at;
 pub(super) use slider::Parts as SliderParts;
