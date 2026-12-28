@@ -541,6 +541,8 @@ pub(crate) mod location_events;
 pub(crate) mod look_at;
 #[cfg(native_stubs)]
 mod look_target;
+#[cfg(test)]
+pub(crate) use look_target::tests::rig as look_target_rig;
 #[cfg(native_stubs)]
 pub(crate) mod lot_focus;
 #[cfg(any(native_stubs, test))]

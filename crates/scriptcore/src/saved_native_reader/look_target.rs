@@ -454,7 +454,7 @@ pub(super) mod tests {
     }
 
     /// Bones 2 and 3. Bone 2 is the opposite of both.
-    pub(in crate::saved_native_reader) fn rig() -> Vec<u8> {
+    pub(crate) fn rig() -> Vec<u8> {
         let mut data: Vec<_> = [4u32, 2, 2]
             .into_iter()
             .flat_map(u32::to_le_bytes)
