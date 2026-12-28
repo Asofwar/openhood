@@ -481,6 +481,71 @@ fn object_location_fields_follow_the_root_across_managers_and_detach() -> anyhow
     Ok(())
 }
 
+/// A Sim outside every lot is not drawn, so what it carries is not either: the
+/// umbrella would float along the street alone.
+#[cfg(native_stubs)]
+#[test]
+fn what_hangs_on_a_sim_outside_every_lot_is_not_drawn_alone() -> anyhow::Result<()> {
+    use super::super::{scene_entry, SavedLotBinding};
+    const LOT: u64 = 0x8000_0002_0000_0003;
+    const SIM: u64 = 1;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let on = |guid, parent| {
+        let mut state = object(guid, parent);
+        state.group = LOT;
+        state.spatial.model = true;
+        state.spatial.sim = guid == SIM;
+        state
+    };
+    // A tray in the hands, a glass on the tray, and a car that nobody holds.
+    let mut world = NativeObjects::from_saved_with_slots(
+        [on(SIM, None), on(2, Some(SIM)), on(3, Some(2)), on(4, None)],
+        [((SIM, SEAT), FRAME), ((2, SEAT), FRAME)],
+    )?;
+    let model = oh_dbpf::Tgi {
+        type_id: oh_formats::types::MODL,
+        group: 8,
+        instance: 17,
+    };
+    for guid in 1..=4 {
+        world.restore_appearance(
+            guid,
+            Appearance {
+                model_source: Some(model),
+                ..Appearance::from_catalog(true, true)
+            },
+        );
+        world.displace(guid);
+    }
+    let lot = SavedLotBinding {
+        id: LOT,
+        editable: 1,
+        reserved: 0,
+    };
+    let _mount =
+        SavedNativeReader::mount(world, [], vec![], 42, vec![lot], Default::default(), None)?;
+    let drawn_at = |at: fn() -> SavedPlacedLocation| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        for guid in 1..=4 {
+            reader.locations.insert(guid, at());
+        }
+        drop(readers);
+        let nodes = scene_entry::frame(LOT).unwrap();
+        nodes.iter().map(|n| n.model.guid).collect::<Vec<_>>()
+    };
+    let home = || SavedPlacedLocation {
+        lot: LOT,
+        level: 0,
+        room: Some(0),
+    };
+    assert_eq!(drawn_at(home), [2, 3, 4]);
+    assert_eq!(drawn_at(|| SavedPlacedLocation::outside(i32::MAX)), [4]);
+    Ok(())
+}
+
 /// An object of the save that a Sim or a script takes from one lot to a slot
 /// on another is drawn there, not where the files have it.
 #[cfg(native_stubs)]

@@ -229,12 +229,14 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
 
 /// The floor and the room in which a view of the lot draws an object. A view
 /// shows one lot and the world around it, so what stands outside every lot
-/// belongs to all of them, on the ground. A Sim has [`draw_floor`].
+/// belongs to all of them, on the ground. A Sim has [`draw_floor`]: outside
+/// every lot it is not drawn, and neither is what hangs on it.
 pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
     draw_floor(reader, guid, lot).or_else(|| {
         let outside = !reader.cas_scene.camera()
             && !reader.unmanaged.contains_key(&guid)
-            && location(reader, guid).is_some_and(|at| at.lot == 0);
+            && location(reader, guid).is_some_and(|at| at.lot == 0)
+            && !super::held_pose::is_held(reader, guid);
         outside.then_some((0, -1))
     })
 }
