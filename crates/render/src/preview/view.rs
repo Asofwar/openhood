@@ -470,7 +470,7 @@ impl CameraView {
             .filter_map(|[x, y]| {
                 let corner = back * Vec4::new(x, y, 1., 1.);
                 let height = start.dot(corner);
-                (height > 0.).then(|| 1. / height)
+                (height > 0.).then_some(1. / height)
             })
             .reduce(f32::min)?;
         let mut rows = matrix.transpose();
