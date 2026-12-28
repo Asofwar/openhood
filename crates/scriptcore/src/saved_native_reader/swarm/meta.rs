@@ -1815,6 +1815,35 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// The ocean fish: they sink and turn back from the ground of the sea.
+    #[test]
+    fn a_fish_bounces_off_the_ground_it_meets() -> Result<()> {
+        let mut host = host();
+        host.ground = Some([10., 0., 0.]);
+        let mut m = row(BURST | SURFACES, "child");
+        (m.rate, m.rate_cycles) = (vec![1.], 1);
+        m.emit.lifetime = [100.; 2];
+        m.emit.direction = [[0., 0., -1.]; 2];
+        m.emit.speed = [1.; 2];
+        m.emit.volume = [[0., 0., 10.5]; 2];
+        let mut ground = super::super::emitter::tests::snow(1, None);
+        ground.id = super::super::surface::TERRAIN_SURFACE;
+        (ground.bounce, ground.death_probability) = (0.5, 0.);
+        m.environment.surfaces.push(ground);
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        let mut heights = Vec::new();
+        for _ in 0..12 {
+            meta.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            heights.push(meta.particles[0].position[2]);
+        }
+        assert!(heights.iter().all(|&z| z > 9.99), "{heights:?}");
+        assert_eq!(meta.particles[0].velocity, [0., 0., 0.5]);
+        assert!(heights[11] > heights[6], "{heights:?}");
+        Ok(())
+    }
+
     #[test]
     fn a_flying_child_leaves_its_sprites_behind() -> Result<()> {
         let mut host = host();

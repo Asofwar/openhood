@@ -377,6 +377,25 @@ mod tests {
     use super::super::graph::IDENTITY;
     use super::*;
 
+    /// Metaparticles live in the frame with its scale, so the point has to be
+    /// taken through the scale as well.
+    #[test]
+    fn the_attractor_of_metaparticles_goes_through_a_scaled_frame() {
+        let mut pose = IDENTITY.map(|row| row.map(|value| value * 2.));
+        for (row, place) in pose.iter_mut().zip([10., 20., 30.]) {
+            row[3] = place;
+        }
+        let frame = Frame {
+            pose: from_swarm(pose),
+            local: IDENTITY,
+            lod: [1.; 3],
+        };
+        let mut controls = Controls::default();
+        assert_eq!(controls.attractor_in(&frame), None);
+        controls.attractor = Some([14., 20., 24.]);
+        assert_eq!(controls.attractor_in(&frame), Some([2., 0., -3.]));
+    }
+
     #[cfg(native_stubs)]
     #[test]
     #[allow(unsafe_code)]
