@@ -237,15 +237,30 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
 
 /// The floor and the room in which a view of the lot draws an object. A view
 /// shows one lot and the world around it, so what stands outside every lot
-/// belongs to all of them, on the ground. A Sim has [`draw_floor`]: outside
-/// every lot it is not drawn, and neither is what hangs on it.
+/// belongs to all of them, on the ground.
 pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
     draw_floor(reader, guid, lot).or_else(|| {
         let outside = !reader.cas_scene.camera()
             && !reader.unmanaged.contains_key(&guid)
-            && location(reader, guid).is_some_and(|at| at.lot == 0)
-            && !super::held_pose::is_held(reader, guid);
+            && is_outside(reader, guid);
         outside.then_some((0, -1))
+    })
+}
+
+/// Whether the object, or what it hangs on, stands outside every lot. The save
+/// writes an empty Location there, and nothing replaces it before the first
+/// move. A new object without a place may not be in the world yet.
+fn is_outside(reader: &Reader, guid: u64) -> bool {
+    if let Some(at) = location(reader, guid) {
+        return at.lot == 0;
+    }
+    let root = (reader.world.handle_for_guid(guid))
+        .and_then(|handle| super::location_root(reader, reader.world.get(handle)?));
+    root.is_some_and(|root| {
+        !reader.dynamic.contains_key(&root.guid)
+            && !reader.unmanaged.contains_key(&root.guid)
+            && root.group == reader.global_object_group
+            && root.location.is_some_and(super::unplaced_location)
     })
 }
 
@@ -267,13 +282,23 @@ fn left_its_lot(reader: &Reader, guid: u64) -> bool {
 
 /// The table of a lot can lack the row of an object that stands on it: one
 /// that a script has made for a slot stays with the manager that took it, and
-/// the save keeps it there. Such an object is shown from its live state.
+/// the save keeps it there. What stands outside every lot is in the table of
+/// the world, or in one of a group that is no lot, such as the street lamps.
+/// Such objects are shown from their live state.
 pub(super) fn find_rows_elsewhere(reader: &mut Reader) {
     let elsewhere: Vec<_> = (reader.world.iter())
         .filter(|object| !object.spatial.sim && (object.spatial.model || object.spatial.tree))
         .map(|object| (object.guid, object.group))
         .filter(|&(guid, group)| {
-            location(reader, guid).is_some_and(|at| at.lot != 0 && at.lot != group)
+            match location(reader, guid) {
+                Some(at) if at.lot != 0 => at.lot != group,
+                // What is out of the world, as in an inventory, has rows too.
+                _ => {
+                    is_outside(reader, guid)
+                        && (reader.world.world_pose(guid))
+                            .is_some_and(|pose| pose.position != super::DETACHED_POSITION)
+                }
+            }
         })
         .collect();
     for (guid, _) in elsewhere {
@@ -729,8 +754,8 @@ pub(crate) fn slot_models(lot: u64) -> Option<Vec<SlotModelV1>> {
     };
     let world = &reader.world;
     let actors = crate::sim_models::snapshot(reader.handle, |id, _| {
-        let at = location(reader, id)?;
-        (at.lot == lot && visible(reader, id)).then_some((id, at.level))
+        let (level, _) = object_floor(reader, id, lot)?;
+        visible(reader, id).then_some((id, level))
     });
     for (actor, level) in actors {
         for child in world.children(actor) {

@@ -481,11 +481,11 @@ fn object_location_fields_follow_the_root_across_managers_and_detach() -> anyhow
     Ok(())
 }
 
-/// A Sim outside every lot is not drawn, so what it carries is not either: the
-/// umbrella would float along the street alone.
+/// A Sim outside every lot is drawn, and what it carries with it: the umbrella
+/// goes along the street too.
 #[cfg(native_stubs)]
 #[test]
-fn what_hangs_on_a_sim_outside_every_lot_is_not_drawn_alone() -> anyhow::Result<()> {
+fn what_hangs_on_a_sim_outside_every_lot_is_drawn_with_it() -> anyhow::Result<()> {
     use super::super::{scene_entry, SavedLotBinding};
     const LOT: u64 = 0x8000_0002_0000_0003;
     const SIM: u64 = 1;
@@ -542,7 +542,8 @@ fn what_hangs_on_a_sim_outside_every_lot_is_not_drawn_alone() -> anyhow::Result<
         room: Some(0),
     };
     assert_eq!(drawn_at(home), [2, 3, 4]);
-    assert_eq!(drawn_at(|| SavedPlacedLocation::outside(i32::MAX)), [4]);
+    let outside = || SavedPlacedLocation::outside(i32::MAX);
+    assert_eq!(drawn_at(outside), [2, 3, 4]);
     Ok(())
 }
 
@@ -649,6 +650,86 @@ fn a_saved_object_in_a_slot_on_another_lot_is_drawn_and_kept_there() -> anyhow::
         .unmanaged
         .insert(3, true);
     assert_eq!(LOTS.map(drawn), [[2]; 2], "one that was taken away");
+    Ok(())
+}
+
+/// The street belongs to the view of every lot: a pedestrian with a prop, a car
+/// with its driver, and a lamp that nobody has touched. Their Location in the
+/// save is empty. A row out of the world, as in an inventory, stays out.
+#[cfg(native_stubs)]
+#[test]
+fn the_street_of_a_save_is_in_the_view_of_each_lot() -> anyhow::Result<()> {
+    use super::super::{scene_entry, sim_frame};
+    use crate::sim_models;
+    const LOTS: [u64; 2] = [23, 24];
+    const WALKER: u64 = 1;
+    const PROP: u64 = 2;
+    const CAR: u64 = 3;
+    const DRIVER: u64 = 4;
+    const LAMP: u64 = 5;
+    const AWAY: u64 = 6;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _models = sim_models::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let row = |guid, parent, sim: bool| {
+        let mut state = object(guid, parent);
+        state.spatial.sim = sim;
+        state.spatial.model = !sim;
+        let location = state.location.as_mut().unwrap();
+        (location.x, location.z, location.level, location.flags) = (0., 0., i32::MAX, 0);
+        state
+    };
+    let mut prop = row(PROP, Some(WALKER), false);
+    prop.location = None;
+    // The street lamps of a town are in groups of their own, which are no lots.
+    let mut lamp = row(LAMP, None, false);
+    lamp.group = 43;
+    let mut away = row(AWAY, None, false);
+    away.transform.as_mut().unwrap().position = [-20_000.; 3];
+    let states = [
+        row(WALKER, None, true),
+        prop,
+        row(CAR, None, false),
+        row(DRIVER, Some(CAR), true),
+        lamp,
+        away,
+    ];
+    let slots = [((WALKER, SEAT), FRAME), ((CAR, SEAT), FRAME)];
+    let mut world = NativeObjects::from_saved_with_slots(states, slots)?;
+    let model = oh_dbpf::Tgi {
+        type_id: oh_formats::types::MODL,
+        group: 8,
+        instance: 17,
+    };
+    for guid in [WALKER, PROP, CAR, DRIVER, LAMP, AWAY] {
+        let look = Appearance {
+            model_source: Some(model),
+            ..Appearance::from_catalog(true, true)
+        };
+        world.restore_appearance(guid, look);
+    }
+    // The loader knows that the lamp is outside, and of the others nothing.
+    let places = [(LAMP, SavedPlacedLocation::outside(0))].into();
+    let mounted = SavedNativeReader::mount(world, [], vec![], 42, vec![], places, None)?;
+    let _jobs = sim_models::begin(mounted.handle(), [WALKER, DRIVER]);
+    for lot in LOTS {
+        let sims = sim_frame(lot).unwrap();
+        let sims: Vec<_> = sims.iter().map(|sim| (sim.guid, sim.level)).collect();
+        assert_eq!(sims, [(WALKER, 0), (DRIVER, 0)]);
+        let held = scene_entry::slot_models(lot).unwrap();
+        let held: Vec<_> = held.iter().map(|m| (m.guid, m.actor, m.level)).collect();
+        assert_eq!(held, [(PROP, WALKER, 0)]);
+        let models = scene_entry::frame(lot).unwrap();
+        let models: Vec<_> = models
+            .iter()
+            .map(|n| (n.model.guid, n.model.level))
+            .collect();
+        assert_eq!(models, [(CAR, 0), (LAMP, 0)]);
+    }
+    sim_models::clear(mounted.handle());
     Ok(())
 }
 

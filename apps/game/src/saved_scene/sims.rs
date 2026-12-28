@@ -126,7 +126,7 @@ impl std::fmt::Display for BadModel {
 }
 
 struct Collector<'a> {
-    has_root: &'a dyn Fn(i32) -> bool,
+    waits: &'a dyn Fn(i32, [f32; 3]) -> bool,
     active: &'a dyn Fn(u32, u64) -> bool,
     inputs: BTreeMap<u32, Input>,
     heads: Vec<(u32, abi::UiSimSceneV2)>,
@@ -254,7 +254,7 @@ impl Collector<'_> {
         // Nobody waits for the model of a Sim that is not drawn.
         self.stats.detail_pending |= look.opacity >= TRANSPARENT
             && abi::model_node(actor.status).blocks_lot()
-            && (self.has_root)(actor.level);
+            && (self.waits)(actor.level, actor.world[3]);
         match actor.status {
             abi::BUILDING => self.stats.building += 1,
             abi::FAILED => self.stats.failed += 1,
@@ -296,14 +296,20 @@ impl Collector<'_> {
     }
 }
 
+/// Whether the lot is not complete before a Sim at this place has its model.
+/// It never waits for those on the street.
+fn waits_for(lot: &OpenLot, level: i32, place: [f32; 3]) -> bool {
+    lot.has_detail_root(level) && lot.particle_position(place, true).is_some()
+}
+
 fn read_frame(
     source: Source,
     lot: u64,
     active: &dyn Fn(u32, u64) -> bool,
-    has_root: &dyn Fn(i32) -> bool,
+    waits: &dyn Fn(i32, [f32; 3]) -> bool,
 ) -> Result<(BTreeMap<u32, Input>, Stats)> {
     let mut collector = Collector {
-        has_root,
+        waits,
         active,
         inputs: BTreeMap::new(),
         heads: Vec::new(),
@@ -495,7 +501,13 @@ impl Scene {
         })
     }
 
-    fn draw_pose(lot: &OpenLot, actor: &mut Actor, input: &Input) -> Result<Option<DrawPose>> {
+    /// The palette is missing if the model has it already, or is `away`.
+    fn draw_pose(
+        lot: &OpenLot,
+        actor: &mut Actor,
+        input: &Input,
+        away: bool,
+    ) -> Result<Option<DrawPose>> {
         input.check()?;
         let signature = &input.pose;
         let Some(level) = lot.level_id(signature.level) else {
@@ -514,7 +526,7 @@ impl Scene {
             axis(2),
             Vec3::from_array(position).extend(1.),
         );
-        let palette = (actor.last.as_ref() != Some(signature))
+        let palette = (!away && actor.last.as_ref() != Some(signature))
             .then(|| {
                 actor.rig.palette(
                     lot.asset_vfs(),
@@ -550,8 +562,9 @@ impl Scene {
     }
 
     /// Notes which Sims the camera of this frame sees and how far they are.
-    pub(super) fn see(&mut self, camera: &oh_render::preview::CameraView) {
-        self.crowd.see(camera);
+    /// Those too far away on the street are not drawn.
+    pub(super) fn see(&mut self, camera: &oh_render::preview::CameraView, lot: &mut OpenLot) {
+        self.crowd.see(camera, lot);
     }
 
     /// Lets the Sims of a lot that is not shown give way when memory is short.
@@ -616,7 +629,7 @@ impl Scene {
                 self.actors.get(&id).is_some_and(|actor| actor.guid == guid)
                     || asking.declines(id, guid)
             },
-            &|level| lot.has_detail_root(level),
+            &|level, place| waits_for(lot, level, place),
         )?;
         let asked = asking.asked.into_inner();
         self.tick = self
@@ -686,7 +699,7 @@ impl Scene {
                 // an old look will do for now.
                 stats.detail_pending |= !dressed.contains(&id)
                     && input.look.opacity >= TRANSPARENT
-                    && lot.has_detail_root(input.pose.level);
+                    && waits_for(lot, input.pose.level, input.pose.world[3]);
             }
         }
         let mut focus = None;
@@ -773,11 +786,12 @@ impl Scene {
         stats: &mut Stats,
     ) -> Result<Option<Focus>> {
         let actor = self.actors.get_mut(&id).context("missing Sim model")?;
+        let away = self.crowd.is_away(id);
         let Some(DrawPose {
             level,
             placement,
             palette,
-        }) = Self::draw_pose(lot, actor, &input)?
+        }) = Self::draw_pose(lot, actor, &input, away)?
         else {
             lot.set_actor_visible(id, false);
             stats.unplaced += 1;
@@ -819,6 +833,11 @@ impl Scene {
         self.particle_anchors
             .insert(guid, (level, center.to_array()));
         self.crowd.place(id, center, shown);
+        if away {
+            // Its old pose is in an old place.
+            lot.set_actor_visible(id, false);
+            return Ok(Some(Focus { center, level }));
+        }
         let light = lot
             .interior_object_light_at(level, center.to_array(), None)
             .map(|light| [light.ambient, light.direct, light.direction])

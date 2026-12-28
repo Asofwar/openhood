@@ -341,7 +341,7 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
-    held_poses: held_pose::Cache,
+    clip_poses: clip_pose::Cache,
     #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
     #[cfg(native_stubs)]
@@ -529,13 +529,13 @@ pub(crate) use crate::resources::{sim_outfit_rig_key, sim_rig_key};
 #[cfg(native_stubs)]
 pub(super) use created_sim::{stage_sim, CreatedSim};
 #[cfg(native_stubs)]
+mod clip_pose;
+#[cfg(native_stubs)]
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod footsteps;
-#[cfg(native_stubs)]
-mod held_pose;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -997,7 +997,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             look_bindings: Default::default(),
             #[cfg(native_stubs)]
-            held_poses: Default::default(),
+            clip_poses: Default::default(),
             #[cfg(native_stubs)]
             slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2485,18 +2485,26 @@ pub(super) fn has_scene_object(guid: u64) -> bool {
 #[cfg(native_stubs)]
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let private = crate::windows::scene::attached_objects();
-    sim_nodes(|reader, guid| {
+    let eye = camera::position();
+    let mut nodes = sim_nodes(|reader, guid| {
         if private.contains(&guid) || !scene_entry::model_present(reader, guid) {
             return None;
         }
         // Slot parents and global placement groups can change the rendering lot.
-        let (level, _) = scene_entry::draw_floor(reader, guid, lot)?;
+        let (level, _) = scene_entry::object_floor(reader, guid, lot)?;
         let world = reader
             .world
             .world_pose(guid)
             .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]);
         Some((level, world, scene_entry::opacity(reader, guid)))
-    })
+    })?;
+    // Models are prepared in this order, one after the other.
+    let distance = |node: &crate::sim_frame::publish::Node| {
+        let place = node.world.map_or(eye, |[.., place]| place);
+        (0..3).map(|i| (place[i] - eye[i]).powi(2)).sum::<f32>()
+    };
+    nodes.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+    Some(nodes)
 }
 
 #[cfg(native_stubs)]
@@ -2594,13 +2602,13 @@ pub(super) fn clock_frame(lot: u64, seconds: f32) -> Option<Vec<crate::clock_fra
             controller.frame_tracks(guid, seconds, &mut tracks);
         }
     }
-    for held in held_pose::frame(reader, lot) {
-        let turned = held.rotations();
+    for posed in clip_pose::frame(reader, lot) {
+        let turned = posed.rotations();
         tracks.extend(turned.into_iter().map(|(bone, rotation)| {
             crate::clock_frame::ClockTrackV1 {
-                guid: held.guid,
-                rig_instance: held.rig.instance,
-                rig_group: held.rig.group,
+                guid: posed.guid,
+                rig_instance: posed.rig.instance,
+                rig_group: posed.rig.group,
                 bone,
                 rotation,
             }

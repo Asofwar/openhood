@@ -2205,7 +2205,7 @@ impl SavedSceneRenderer {
         } else {
             lot.weather_camera(camera)?
         };
-        sims.see(&camera);
+        sims.see(&camera, lot);
         let view = lot.weather_view(view);
         let wall_focus = live.filter(|_| cut).and_then(|(sources, _)| {
             cutaway_point(

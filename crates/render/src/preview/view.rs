@@ -874,7 +874,7 @@ pub(super) struct InstanceTransform {
     interior_direct: [f32; 3],
     interior_direction: [f32; 3],
     pub(super) waterline: f32,
-    /// Unit quaternion (x, y, z, w) applied before the yaw. The identity
+    /// Quaternion (x, y, z, w) applied before the yaw. The identity
     /// keeps an upright model's vertices exactly as without it.
     tilt: [f32; 4],
     /// Scales the share of the parts that mix with the scene. The solid
@@ -929,8 +929,9 @@ impl Instance {
         }
     }
 
-    /// Rotates the model by a unit quaternion (x, y, z, w) before its yaw,
-    /// for an object that does not stand upright. A meteor keeps its basis.
+    /// Rotates the model by a quaternion (x, y, z, w) before its yaw, for an
+    /// object that does not stand upright. One shorter than a unit also squeezes
+    /// the model, as in the original. A meteor keeps its basis.
     pub fn with_tilt(mut self, tilt: [f32; 4]) -> Self {
         if !self.is_meteor_shadow() {
             self.transform.tilt = tilt;

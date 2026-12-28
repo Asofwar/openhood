@@ -1,7 +1,7 @@
-//! The pose that a clip gives an object in the hands of a Sim. A guitar hangs on
-//! the carry slot, a bone in the Sim's spine that the clothes push in front of
-//! the body, and its own clip lays it into the hands: the link alone leaves it
-//! upright in front of the chest.
+//! The pose that a clip gives an object. The lid of a grill opens by one, and a
+//! guitar comes into the hands by one. It hangs on the carry slot, a bone in the
+//! Sim's spine that the clothes push in front of the body, and the link alone
+//! leaves it upright in front of the chest.
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use anyhow::Result;
@@ -10,24 +10,38 @@ use oh_dbpf::Tgi;
 
 use super::{look_target, scene_entry, Reader};
 use crate::sim_frame::{
-    pose::{apply_joint_overrides, sample_pose},
+    pose::{apply_joint_overrides, Playing},
     JointTranslationV1, SimSampleV1,
 };
 
-/// The last pose of each object. Two streams ask for it in every frame, and
-/// while the game is paused it stays the same.
-pub(super) type Cache = RefCell<HashMap<u64, Arc<HeldPose>>>;
+/// The last pose of each object that plays a clip.
+pub(super) type Cache = RefCell<HashMap<u64, Memo>>;
 
-pub(super) struct HeldPose {
+pub(super) struct ClipPose {
     pub(super) guid: u64,
     pub(super) rig: Tgi,
-    samples: Arc<[SimSampleV1]>,
-    positions: Vec<JointTranslationV1>,
     skeleton: Arc<Skeleton>,
     pose: Pose,
 }
 
-impl HeldPose {
+/// What a pose was made of. Most clips stand at their last frame, and each
+/// frame asks for the rotations and the positions apart.
+#[derive(PartialEq)]
+struct Source {
+    rig: Tgi,
+    samples: Arc<[SimSampleV1]>,
+    positions: Vec<JointTranslationV1>,
+}
+
+pub(super) struct Memo {
+    source: Source,
+    skeleton: Option<Arc<Skeleton>>,
+    playing: Playing,
+    /// `None` for a clip that cannot be read.
+    pose: Option<Arc<ClipPose>>,
+}
+
+impl ClipPose {
     /// The bones that `part` finds elsewhere than at rest, with what it reads.
     fn moved<T: PartialEq>(&self, part: impl Fn(&oh_anim::Transform) -> T) -> Vec<(u32, T)> {
         let bones = self.skeleton.joints().iter().zip(self.pose.local());
@@ -47,73 +61,89 @@ impl HeldPose {
     }
 }
 
-/// Whether the object hangs on a Sim, itself or through what it stands in.
-pub(super) fn is_held(reader: &Reader, guid: u64) -> bool {
-    let state = |guid| {
-        let handle = reader.world.handle_for_guid(guid)?;
-        reader.world.get(handle)
-    };
-    let parent = |guid| Some(state(guid)?.transform?.parent?.guid);
-    std::iter::successors(parent(guid), |&holder| parent(holder))
-        .any(|holder| state(holder).is_some_and(|holder| holder.spatial.sim))
-}
-
-fn sample(reader: &Reader, guid: u64) -> Result<Option<Arc<HeldPose>>> {
-    let component = reader.components.get(&guid);
-    let samples = component.and_then(|c| c.samples()).unwrap_or_default();
-    let (Some(component), Some(&(rig, _))) = (component, reader.animation_rigs.get(&guid)) else {
-        return Ok(None);
-    };
-    if samples.is_empty() || reader.time_controllers.contains_key(&guid) {
-        return Ok(None);
+fn source(reader: &Reader, guid: u64) -> Option<Source> {
+    let component = reader.components.get(&guid)?;
+    let samples = component.samples().filter(|samples| !samples.is_empty())?;
+    let &(rig, _) = reader.animation_rigs.get(&guid)?;
+    if component.is_sim() || reader.time_controllers.contains_key(&guid) {
+        return None;
     }
     let positions = component.positions(rig);
-    let mut cache = reader.held_poses.borrow_mut();
-    let skeleton = match cache.get(&guid).filter(|last| last.rig == rig) {
-        Some(last) if last.samples == samples && last.positions == positions => {
-            return Ok(Some(Arc::clone(last)));
-        }
-        Some(last) => Arc::clone(&last.skeleton),
-        None => {
-            let bytes = look_target::resource(rig)?;
-            Arc::new(Skeleton::from_rig(&oh_formats::rig::parse(&bytes)?)?)
-        }
-    };
-    let pose = sample_pose(&skeleton, &samples, &[], look_target::resource)?;
-    let pose = apply_joint_overrides(&skeleton, pose, &[], &positions)?;
-    let held = Arc::new(HeldPose {
-        guid,
+    Some(Source {
         rig,
         samples,
         positions,
-        skeleton,
-        pose,
-    });
-    cache.insert(guid, Arc::clone(&held));
-    Ok(Some(held))
+    })
 }
 
-/// The poses of what Sims hold in the view of a lot. An object whose clip
-/// cannot be read stays at rest.
-pub(super) fn frame(reader: &Reader, lot: u64) -> Vec<Arc<HeldPose>> {
-    let mut cache = reader.held_poses.borrow_mut();
-    cache.retain(|guid, _| reader.components.contains_key(guid));
-    drop(cache);
-    let playing = reader.components.iter().filter(|(_, component)| {
-        !component.is_sim() && component.samples().is_some_and(|s| !s.is_empty())
-    });
-    playing
-        .map(|(&guid, _)| guid)
-        .filter(|&guid| scene_entry::object_floor(reader, guid, lot).is_some())
-        .filter(|&guid| is_held(reader, guid))
-        .filter_map(|guid| match sample(reader, guid) {
-            Ok(pose) => pose,
-            Err(error) => {
-                report(guid, &error);
-                None
-            }
+fn skeleton(rig: Tgi) -> Result<Arc<Skeleton>> {
+    let bytes = look_target::resource(rig)?;
+    let rig = oh_formats::rig::parse(&bytes)?;
+    Ok(Arc::new(Skeleton::from_rig(&rig)?))
+}
+
+impl Memo {
+    /// Takes over what the last pose of the object has read already.
+    fn new(source: Source, old: Option<Self>) -> Self {
+        let old = old.filter(|old| old.source.rig == source.rig);
+        let (skeleton, playing) =
+            old.map_or_else(Default::default, |old| (old.skeleton, old.playing));
+        Self {
+            source,
+            skeleton,
+            playing,
+            pose: None,
+        }
+    }
+
+    fn evaluate(&mut self, guid: u64) -> Result<ClipPose> {
+        let rig = self.source.rig;
+        let skeleton = match &self.skeleton {
+            Some(skeleton) => skeleton,
+            None => self.skeleton.insert(skeleton(rig)?),
+        };
+        let samples = &self.source.samples;
+        let pose = (self.playing).sample_pose(skeleton, samples, &[], look_target::resource)?;
+        let pose = apply_joint_overrides(skeleton, pose, &[], &self.source.positions)?;
+        Ok(ClipPose {
+            guid,
+            rig,
+            skeleton: Arc::clone(skeleton),
+            pose,
         })
-        .collect()
+    }
+}
+
+/// The poses of the objects in the view of a lot that play a clip. An object
+/// whose clip cannot be read stays at rest.
+pub(super) fn frame(reader: &Reader, lot: u64) -> Vec<Arc<ClipPose>> {
+    let mut memos = reader.clip_poses.borrow_mut();
+    memos.retain(|guid, _| source(reader, *guid).is_some());
+    let posed = (reader.components.keys().copied()).filter_map(|guid| {
+        let source = source(reader, guid)?;
+        scene_entry::object_floor(reader, guid, lot)?;
+        let old = memos.remove(&guid);
+        let memo = match old {
+            Some(memo) if memo.source == source => memo,
+            old => {
+                let mut memo = Memo::new(source, old);
+                memo.pose = match memo.evaluate(guid) {
+                    Ok(pose) => Some(Arc::new(pose)),
+                    Err(error) => {
+                        report(guid, &error);
+                        None
+                    }
+                };
+                memo
+            }
+        };
+        let pose = memo.pose.clone();
+        memos.insert(guid, memo);
+        pose
+    });
+    let mut posed: Vec<_> = posed.collect();
+    posed.sort_unstable_by_key(|posed| posed.guid);
+    posed
 }
 
 /// Every frame asks again, so an object is named once.
@@ -121,7 +151,7 @@ fn report(guid: u64, error: &anyhow::Error) {
     static NAMED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     if NAMED.lock().is_ok_and(|mut named| named.insert(guid)) {
-        eprintln!("Held object {guid:016X} stays at rest: {error:#}");
+        eprintln!("Object {guid:016X} stays at rest: {error:#}");
     }
 }
 
@@ -148,7 +178,7 @@ mod tests {
     const VASE: u64 = 14;
 
     #[test]
-    fn the_clip_of_a_held_object_moves_its_bones_and_that_of_another_does_not() -> Result<()> {
+    fn the_clip_of_an_object_moves_its_bones() -> Result<()> {
         let _serial = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -219,14 +249,16 @@ mod tests {
             let rows = rows.iter().map(|row| (row.guid, row.bone, row.translation));
             rows.collect::<Vec<_>>()
         };
-        // The clip moves bone 3 alone, a quarter of the way up to 4.
-        assert_eq!(moved(LOT), [(GUITAR, 3, [0., 1., 0.])]);
+        // The clip moves bone 3 alone, a quarter of the way up to 4. It does so
+        // in the hands of a Sim and on a shelf.
+        let both = [(GUITAR, 3, [0., 1., 0.]), (VASE, 3, [0., 1., 0.])];
+        assert_eq!(moved(LOT), both);
         assert_eq!(transform::frame(LOT).unwrap()[0].rig_group, rig_key.group);
         assert!(moved(LOT + 1).is_empty(), "another lot");
         let last = || {
             let readers = READERS.lock().unwrap();
-            let held = readers.active.as_ref().unwrap().held_poses.borrow();
-            Arc::clone(&held[&GUITAR])
+            let poses = readers.active.as_ref().unwrap().clip_poses.borrow();
+            Arc::clone(poses[&GUITAR].pose.as_ref().unwrap())
         };
         let first = last();
         // The clip turns nothing.
@@ -234,12 +266,13 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &last()), "the same pose is read again");
         play(GUITAR, clip.instance, 0.5);
         assert!(playback::advance(0.1, 0.1));
-        assert_eq!(moved(LOT), [(GUITAR, 3, [0., 2., 0.])], "a stale pose");
+        let on = [(GUITAR, 3, [0., 2., 0.]), both[1]];
+        assert_eq!(moved(LOT), on, "a stale pose");
         assert!(Arc::ptr_eq(&first.skeleton, &last().skeleton));
         // Without the clip the object stays at rest, and nothing is refused.
         play(GUITAR, clip.instance + 1, 0.25);
         assert!(playback::advance(0.1, 0.1));
-        assert!(moved(LOT).is_empty());
+        assert_eq!(moved(LOT), both[1..]);
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }
