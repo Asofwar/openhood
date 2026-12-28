@@ -1,7 +1,10 @@
 //! Mutations of the save namespace are published as one index update.
 //! Original game files are read-only. A slot copy has its own directory
 //! in scratch. Rename and deletion only change the visible name map.
+use crate::{save_slot::SAVE_OBJECTS_KEY, saved_world_objects};
 use anyhow::{ensure, Context, Result};
+use oh_dbpf::Package;
+use oh_formats::save_objects;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -1055,6 +1058,26 @@ pub(crate) fn publish_world(name: &str, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// Writes the world of a slot that is not published yet, and reads it the way
+/// the loader does. A world that cannot be loaded must not take the place of
+/// the save that the slot has.
+pub(crate) fn write_world(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut output = fs::File::create(path)?;
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    drop(output);
+    let world = Package::open(path)?;
+    let entry = world
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == SAVE_OBJECTS_KEY)
+        .context("the written world has no script objects")?;
+    let objects = world.read(entry)?;
+    let graph = save_objects::parse(&objects)?;
+    saved_world_objects::parse(&world, &graph).context("the written world cannot be loaded")?;
+    Ok(())
+}
+
 fn is_slot(name: &str) -> bool {
     Path::new(name)
         .extension()
@@ -1247,6 +1270,42 @@ mod tests {
                 .then(|| PathBuf::from("user"))
         };
         assert_eq!(player_saves(menu), None);
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_loaded_leaves_the_previous_one() -> Result<()> {
+        let world = saved_world_objects::tests::world_bytes;
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("Live.sims3");
+        fs::create_dir(&source)?;
+        let file = "World_0x00000001.nhd";
+        fs::write(source.join(file), b"original")?;
+        let root = tmp.path().join("private");
+        let mut slots = Slots::open(None, root.clone())?;
+        // An object without a script does not make a save unusable.
+        let good = world(&[(7, 2), (8, u32::MAX)])?;
+        let saved = slots.publish_slot(&source, "Live.sims3", true, |dir| {
+            write_world(&dir.join(file), &good)
+        })?;
+        let index = fs::read(root.join("slots.json"))?;
+        for broken in [world(&[(7, 1)])?, world(&[(7, 9)])?, b"half".to_vec()] {
+            let error = slots.publish_slot(&saved, "Live.sims3", true, |dir| {
+                write_world(&dir.join(file), &broken)
+            });
+            assert!(error.is_err());
+            assert_eq!(fs::read(root.join("slots.json"))?, index);
+        }
+        let slots = Slots::open(None, root.clone())?;
+        assert_eq!(slots.lookup("Live.sims3")?.as_ref(), Some(&saved));
+        assert_eq!(fs::read(saved.join(file))?, good);
+        let versions = fs::read_dir(&root)?
+            .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir()))
+            .count();
+        assert_eq!(
+            versions, 2,
+            "the save and its backup, and no half of another"
+        );
+        Ok(())
     }
 
     #[test]

@@ -30,6 +30,8 @@ type ReadObjects = extern "system" fn(
     *const SavedLotBinding,
     i32,
     i32,
+    *const NewScriptRow,
+    i32,
 ) -> i32;
 type ReleaseObjects = extern "system" fn(u32) -> i32;
 static OBJECT_CALLBACKS: OnceLock<(ReadObjects, ReleaseObjects)> = OnceLock::new();
@@ -290,6 +292,7 @@ pub(super) fn read_objects(
     expected: ActiveHousehold,
     household: &SavedHousehold,
     deferred_catalog_changes: Option<i32>,
+    scripts: &[NewScript],
 ) -> AnyResult<i32> {
     let (read, _) = OBJECT_CALLBACKS
         .get()
@@ -300,6 +303,8 @@ pub(super) fn read_objects(
     let binding_count = i32::try_from(bindings.len()).context("saved script binding count")?;
     let lots = native_reader.map_or(&[][..], SavedNativeReader::lots);
     let lot_count = i32::try_from(lots.len()).context("saved lot count")?;
+    // The class names and the rows outlive the call, and the callback copies them.
+    let rows = script_rows(scripts)?;
     Ok(read(
         stream.id(),
         native_reader.map_or(0, SavedNativeReader::handle),
@@ -314,7 +319,24 @@ pub(super) fn read_objects(
         lots.as_ptr(),
         lot_count,
         deferred_catalog_changes.unwrap_or(-1),
+        rows.as_ptr(),
+        i32::try_from(rows.len()).context("saved script count")?,
     ))
+}
+
+fn script_rows(scripts: &[NewScript]) -> AnyResult<Vec<NewScriptRow>> {
+    let count = |length: usize, what| i32::try_from(length).context(what);
+    scripts
+        .iter()
+        .map(|script| {
+            Ok(NewScriptRow {
+                guid: script.guid,
+                class: script.class.as_ptr(),
+                class_length: count(script.class.len(), "script class name")?,
+                bindings_before: count(script.bindings_before, "script binding count")?,
+            })
+        })
+        .collect()
 }
 
 /// Hands a placed installed world to the scripts.
@@ -328,17 +350,7 @@ pub(super) fn read_new_game(
         .get()
         .context("managed reader of a new game is not registered")?;
     let count = |length: usize, what| i32::try_from(length).context(what);
-    let rows = scripts
-        .iter()
-        .map(|script| {
-            Ok(NewScriptRow {
-                guid: script.guid,
-                class: script.class.as_ptr(),
-                class_length: count(script.class.len(), "script class name")?,
-                bindings_before: count(script.bindings_before, "script binding count")?,
-            })
-        })
-        .collect::<AnyResult<Vec<_>>>()?;
+    let rows = script_rows(scripts)?;
     let (bindings, lots) = (reader.bindings(), reader.lots());
     // The class names and the rows outlive the call, and the callback copies them.
     Ok(read(

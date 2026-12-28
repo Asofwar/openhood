@@ -148,6 +148,7 @@ pub(crate) struct StagedNativeWorld {
     pub(crate) reader: SavedNativeReader,
     objn_substitutions: Option<u32>,
     deferred_catalog_changes: Option<i32>,
+    new_scripts: Vec<new_game::NewScript>,
 }
 
 struct ManagedSaveLease(u32);
@@ -427,6 +428,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
             household,
             &saved_household,
             staged.deferred_catalog_changes,
+            &staged.new_scripts,
         )?;
         let StagedNativeWorld {
             reader,
@@ -3408,6 +3410,8 @@ pub(crate) fn stage_native_world(
         .collect();
     crate::download_content::continue_after(saved.objects.iter().map(|object| object.guid));
     let mut objects = native_states(&saved.objects, &groups, &lot_frames)?;
+    let new_scripts = saved.scripts_to_create();
+    new_game::expect_scripts(&mut objects, &new_scripts);
     if lot_footprints.len() == saved_lots.len() {
         clear_street_places(&mut objects, global_object_group, &lot_footprints);
         follow_sims(&mut objects, &lot_footprints);
@@ -3525,6 +3529,7 @@ pub(crate) fn stage_native_world(
         reader: handles,
         objn_substitutions,
         deferred_catalog_changes,
+        new_scripts,
     })
 }
 

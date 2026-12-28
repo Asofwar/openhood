@@ -10,10 +10,11 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, types};
+use oh_formats::{lot, save_objects::SavedObjects, types};
 use oh_world::native_objects::NativeObjectState;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    io::Write as _,
     sync::{Arc, OnceLock},
 };
 
@@ -124,7 +125,8 @@ struct Group {
     tail: Vec<u8>,
     start: usize,
     count: u32,
-    script_offsets: Vec<usize>,
+    /// Where each script names its record and task, and its class.
+    scripts: Vec<(usize, String)>,
     group_index: usize,
 }
 
@@ -233,7 +235,7 @@ impl Group {
             head: bytes[..start].to_vec(),
             tail: bytes[end..].to_vec(),
             count: 0,
-            script_offsets: Vec::new(),
+            scripts: Vec::new(),
             group_index: 0,
         })
     }
@@ -274,14 +276,15 @@ impl Group {
             self.head.extend(self.keys.index(key)?.to_le_bytes());
         }
         for (kind, data) in parts {
-            self.head.extend(data);
+            self.head.extend(&data);
             if kind == SCRIPT {
+                let class = components::script_class(&data).context("script has no class")?;
                 links.push(Link {
                     guid: object.guid,
                     record: -1,
                     task: -1,
                 });
-                self.script_offsets.push(self.head.len() - 8);
+                self.scripts.push((self.head.len() - 8, class.to_owned()));
             }
         }
         self.count = self.count.checked_add(1).context("too many placements")?;
@@ -322,10 +325,7 @@ impl Group {
         source: &mut HashMap<u64, SourceRow>,
         links: &mut Vec<Link>,
     ) -> Result<()> {
-        ensure!(
-            self.group_index == links.len(),
-            "script membership changed during save"
-        );
+        self.group_index = links.len();
         links.push(Link {
             guid: self.id,
             record: -2,
@@ -461,6 +461,90 @@ fn check_graph(status: i32, needs_household: bool) -> Result<()> {
     }
 }
 
+/// The record or task number of a script that a save does not have.
+const NOT_SAVED: i32 = -1;
+
+fn trace(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stdout().lock(), "BOOT_STAGE\t{line}");
+}
+
+/// Decides which records of the managed graph the placements can name.
+///
+/// The original writes a placement whose script it could not save with its
+/// class and no record, and makes a new script when it loads the save. The
+/// loader refuses a whole save for one wrong record, so a wrong one is left
+/// out here too.
+struct WrittenScripts<'a> {
+    graph: SavedObjects<'a>,
+    classes: Vec<Option<&'a str>>,
+    records: HashSet<i32>,
+    tasks: HashSet<i32>,
+}
+
+impl<'a> WrittenScripts<'a> {
+    fn new(graph: SavedObjects<'a>) -> Self {
+        Self {
+            classes: graph.classes().map(|class| class.plain_name()).collect(),
+            graph,
+            records: HashSet::new(),
+            tasks: HashSet::new(),
+        }
+    }
+
+    /// No object of a group can be loaded without the record of the group.
+    fn group(&self, link: &Link) -> Result<i32> {
+        let known = usize::try_from(link.record).is_ok_and(|n| n < self.graph.record_count());
+        ensure!(
+            known,
+            "object group {:016X} has no record in the managed graph",
+            link.guid
+        );
+        Ok(link.record)
+    }
+
+    /// The record and the task that the placement of a script of `class` gets
+    /// for the answer of the scripts, which is `None` for a new object.
+    fn keep(&mut self, guid: u64, class: &str, answer: Option<(i32, i32)>) -> (i32, i32) {
+        let refused = match answer {
+            None => "it was made during the save".to_owned(),
+            // The scripts have named the reason themselves.
+            Some((NOT_SAVED, _)) => return (NOT_SAVED, NOT_SAVED),
+            Some((record, task)) => match self.refuses(record, class) {
+                Some(reason) => format!("record {record} {reason}"),
+                None => {
+                    self.records.insert(record);
+                    if task < 0 || self.tasks.insert(task) {
+                        return (record, task.max(NOT_SAVED));
+                    }
+                    trace(format_args!(
+                        "SAVED_STACK_FAILED object {guid:016X}: stack {task} belongs to another object"
+                    ));
+                    return (record, NOT_SAVED);
+                }
+            },
+        };
+        trace(format_args!(
+            "SAVED_OBJECT_NOT_KEPT object {guid:016X} {class}: {refused}"
+        ));
+        (NOT_SAVED, NOT_SAVED)
+    }
+
+    fn refuses(&self, record: i32, class: &str) -> Option<String> {
+        let written = usize::try_from(record)
+            .ok()
+            .and_then(|record| self.graph.typed_record(record));
+        let Some((found, _)) = written else {
+            return Some("holds no object".into());
+        };
+        if self.classes[found] != Some(class) {
+            let found = self.classes[found].unwrap_or("a generic class");
+            return Some(format!("is of {found}"));
+        }
+        let taken = self.records.contains(&record);
+        taken.then(|| "belongs to another object".into())
+    }
+}
+
 /// `needs_household` refuses a world that no household is played in.
 pub(crate) fn graph(
     package: &Package,
@@ -493,34 +577,31 @@ pub(crate) fn graph(
     let graph = stream
         .finish()
         .context("managed writer did not close the graph")?;
-    let parsed = oh_formats::save_objects::parse(&graph)?;
-    ensure!(
-        links.iter().all(|link| link.task >= -1
-            && usize::try_from(link.record).is_ok_and(|n| n < parsed.record_count())),
-        "managed writer returned an invalid graph index"
-    );
+    let mut written = WrittenScripts::new(oh_formats::save_objects::parse(&graph)?);
+    // The handlers that ran since can have made or destroyed objects.
+    let group_records = groups
+        .iter()
+        .map(|group| written.group(&links[group.group_index]))
+        .collect::<Result<Vec<_>>>()?;
+    let headers: HashSet<_> = groups.iter().map(|group| group.group_index).collect();
+    let answers: HashMap<_, _> = links
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !headers.contains(index))
+        .map(|(_, link)| (link.guid, (link.record, link.task)))
+        .collect();
     let mut current = Vec::with_capacity(links.len());
     visit_groups(&mut groups, &mut rows, &mut current, reader, Some(session))?;
-    ensure!(
-        current
-            .iter()
-            .map(|link| link.guid)
-            .eq(links.iter().map(|link| link.guid)),
-        "script object order changed during save"
-    );
-    for mut group in groups {
+    for (mut group, record) in groups.into_iter().zip(group_records) {
         let start = group.start;
-        let link = &links[group.group_index];
         if group.head[start - 20..start - 16] == [0; 4] {
-            group.head[start - 12..start - 8].copy_from_slice(&link.record.to_le_bytes());
+            group.head[start - 12..start - 8].copy_from_slice(&record.to_le_bytes());
         }
-        for (at, new) in group
-            .script_offsets
-            .into_iter()
-            .zip(&links[group.group_index + 1..])
-        {
-            group.head[at..at + 4].copy_from_slice(&new.record.to_le_bytes());
-            group.head[at + 4..at + 8].copy_from_slice(&new.task.to_le_bytes());
+        for ((at, class), link) in group.scripts.iter().zip(&current[group.group_index + 1..]) {
+            let answer = answers.get(&link.guid).copied();
+            let (record, task) = written.keep(link.guid, class, answer);
+            group.head[*at..at + 4].copy_from_slice(&record.to_le_bytes());
+            group.head[at + 4..at + 8].copy_from_slice(&task.to_le_bytes());
         }
         changes.insert(objn(group.id), group.head);
         changes.insert(table(group.id), group.keys.encode()?);
@@ -579,6 +660,64 @@ mod tests {
         assert!(check_graph(0, false).is_err());
     }
 
+    fn put(out: &mut Vec<u8>, value: u32) {
+        out.extend(value.to_le_bytes());
+    }
+
+    /// A graph with the class `Sample` and three records: two objects and a null.
+    fn sample_graph() -> Vec<u8> {
+        let mut graph = b"\0\x05\0\0OBJS".to_vec();
+        put(&mut graph, 1);
+        put(&mut graph, 3);
+        graph.resize(28, 0);
+        for _ in 0..2 {
+            graph.extend([0x10, 0, 0, 0, 0]);
+        }
+        graph.push(0);
+        let index = graph.len() as u32;
+        for offset in [28, 33, 38] {
+            put(&mut graph, offset);
+        }
+        let classes = graph.len() as u32;
+        graph.extend(b"\0\x06Sample\x7f");
+        let keys = graph.len() as u32;
+        put(&mut graph, 0);
+        for (at, value) in [(16, classes), (20, index), (24, keys)] {
+            graph[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        graph
+    }
+
+    /// One such object must not make the whole save fail, nor unloadable.
+    #[test]
+    fn an_object_without_a_script_is_saved_with_its_class_alone() -> Result<()> {
+        let graph = sample_graph();
+        let mut written = WrittenScripts::new(oh_formats::save_objects::parse(&graph)?);
+        assert_eq!(written.keep(1, "Sample", Some((0, 4))), (0, 4));
+        assert_eq!(written.keep(2, "Sample", Some((-1, -1))), (-1, -1));
+        assert_eq!(written.keep(3, "Sample", None), (-1, -1), "a new object");
+        assert_eq!(written.keep(4, "Other", Some((1, -1))), (-1, -1));
+        assert_eq!(written.keep(5, "Sample", Some((0, 5))), (-1, -1), "taken");
+        assert_eq!(written.keep(6, "Sample", Some((2, 5))), (-1, -1), "null");
+        assert_eq!(written.keep(7, "Sample", Some((3, 5))), (-1, -1), "beyond");
+        assert_eq!(
+            written.keep(8, "Sample", Some((1, 4))),
+            (1, -1),
+            "its stack"
+        );
+        let group = |record| Link {
+            guid: 9,
+            record,
+            task: -1,
+        };
+        assert_eq!(written.group(&group(2))?, 2);
+        for record in [-1, 3] {
+            let error = written.group(&group(record)).unwrap_err().to_string();
+            assert!(error.contains("0000000000000009"), "{error}");
+        }
+        Ok(())
+    }
+
     /// A lot without a lamp lists Lighting in version zero, and a record in
     /// that version could not be read back.
     #[test]
@@ -599,7 +738,7 @@ mod tests {
             tail,
             start: 28,
             count: 0,
-            script_offsets: Vec::new(),
+            scripts: Vec::new(),
             group_index: 0,
         };
         let _guard = crate::saved_native_reader::TEST_WORLD

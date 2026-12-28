@@ -18,7 +18,6 @@ use oh_formats::{
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::{c_void, OsStr, OsString},
-    fs::File,
     io::Write,
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -261,10 +260,7 @@ impl Active {
             if self.started.is_some() {
                 std::fs::write(dir.join(WORLD_MARKER), world_marker(&self.file)?)?;
             }
-            let mut output = File::create(dir.join(&self.file))?;
-            output.write_all(&bytes)?;
-            output.sync_all()?;
-            drop(output);
+            save_changes::write_world(&dir.join(&self.file), &bytes)?;
             *stage = 13;
             companions
                 .read()

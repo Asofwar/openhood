@@ -94,7 +94,7 @@ namespace OpenHood.Compat
         private delegate int ReadSavedObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord,
             ulong householdId, ulong lotId, IntPtr memberIds, int memberCount,
             IntPtr scriptBindings, int bindingCount, ulong globalGroup, IntPtr savedLots, int savedLotCount,
-            int deferredCatalogChanges);
+            int deferredCatalogChanges, IntPtr newScripts, int newScriptCount);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ReleaseSavedObjectReader(uint nativeReaderHandle);
@@ -1000,23 +1000,13 @@ namespace OpenHood.Compat
                 var group = SaveDelegate<Func<ulong, int>>(manager, "SaveObjectGroup", typeof(ulong));
                 var save = SaveDelegate<Func<ulong, int>>(manager, "SaveObject", typeof(ulong));
                 var stack = SaveDelegate<Func<ulong, int>>(manager, "SaveObjectStack", typeof(ulong));
+                var rows = new SavedObjectRows(group, save, stack, id => AddObjectGroup(manager, id), Stage);
                 var end = SaveDelegate<Func<uint, bool>>(manager, "EndSaveObjects", typeof(uint));
                 bool complete = false;
                 begin(writer);
                 try
                 {
-                    for (int index = 0; index < count; ++index)
-                    {
-                        int offset = 16 * index;
-                        ulong id = unchecked((ulong)Marshal.ReadInt64(links, offset));
-                        bool header = Marshal.ReadInt32(links, offset + 8) == -2;
-                        int record = header ? group(id) : save(id);
-                        if (record < 0)
-                            throw new InvalidOperationException("Missing managed object during save.");
-                        int task = header ? -1 : stack(id);
-                        Marshal.WriteInt32(links, offset + 8, record);
-                        Marshal.WriteInt32(links, offset + 12, task);
-                    }
+                    rows.Write(links, count);
                 }
                 finally
                 {
@@ -1029,9 +1019,24 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Stage("Managed save failed (" + error.GetType().Name + ")");
+                Stage("Managed save failed: " + SavedObjectRows.OneLine(error));
                 return 0;
             }
+        }
+
+        // A handler of the scripts threw between the start of the group and its own
+        // record. Without the record none of its objects could be loaded.
+        private static int AddObjectGroup(Type manager, ulong id)
+        {
+            const BindingFlags any = BindingFlags.Static | BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            object groups = manager.GetField("mObjectGroups", any)
+                .GetValue(manager.GetField("sInstance", any).GetValue(null));
+            var arguments = new object[] { id, null };
+            if (!(bool)groups.GetType().GetMethod("TryGetValue").Invoke(groups, arguments))
+                return -1;
+            object writer = manager.GetField("mObjectGroupWriter", any).GetValue(null);
+            return (int)writer.GetType().GetMethod("AddObject", new[] { typeof(object) })
+                .Invoke(writer, new[] { arguments[1] });
         }
 
         private static bool HasActiveHousehold()
@@ -1051,7 +1056,8 @@ namespace OpenHood.Compat
 
         private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
             ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount,
-            ulong globalGroup, IntPtr savedLots, int savedLotCount, int deferredCatalogChanges)
+            ulong globalGroup, IntPtr savedLots, int savedLotCount, int deferredCatalogChanges,
+            IntPtr newScripts, int newScriptCount)
         {
             if (Interlocked.CompareExchange(ref readingSavedWorld, 1, 0) != 0)
                 return 0;
@@ -1085,13 +1091,22 @@ namespace OpenHood.Compat
                     Dictionary<ulong, object> proxies = BindSavedProxies(reader, item, count, scriptBindings,
                         bindingCount, taskStacks, taskContexts, invalidContext, readiness, out boundOrder);
                     Stage("bound staged script proxies (" + proxies.Count + ")");
+                    // An object can be saved without its script. The original makes a new one of its class.
+                    Dictionary<ulong, string> classes;
+                    boundOrder = ReadNewScripts(newScripts, newScriptCount, boundOrder, out classes);
+                    foreach (var script in classes)
+                    {
+                        readiness.AddCreated(script.Key, true);
+                        Stage("SAVED_SCRIPT_MISSING object " + script.Key.ToString("X16") + ", the game makes a new "
+                            + script.Value);
+                    }
                     ulong[] initializationOrder = GetSavedInitializationOrder(boundOrder);
                     if (initializationOrder.Length != 0)
                         Stage("InitObjects order for host binding sequence (" + initializationOrder.Length
                             + "), first GUID " + initializationOrder[0].ToString("X16"));
                     object globalAlarm = GetSavedGlobalAlarm(simInterface, gameplay, globalGroup);
                     bool prepared = RunSavedObjectsPostLoad(proxies, taskStacks, boundOrder, initializationOrder,
-                        nativeReaderHandle, globalAlarm, gameplay, household, readiness);
+                        nativeReaderHandle, globalAlarm, gameplay, household, readiness, classes);
                     return prepared ? SavedWorldPrepared : 2;
                 }
                 return 1;
@@ -1296,14 +1311,14 @@ namespace OpenHood.Compat
         private static bool RunSavedObjectsPostLoad(Dictionary<ulong, object> proxies,
             Dictionary<int, object> taskStacks, ulong[] boundOrder, ulong[] initializationOrder,
             uint nativeReaderHandle, object globalAlarm, Assembly gameplay, object household,
-            WorldReadyBarrier readiness, Dictionary<ulong, string> newScripts = null)
+            WorldReadyBarrier readiness, Dictionary<ulong, string> newScripts)
         {
             var proxyType = endLoadObjects.DeclaringType.Assembly.GetType("ScriptCore.ScriptProxy", true);
             var target = proxyType.GetProperty("Target");
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
             var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household,
-                NewGame = newScripts != null, NewScripts = newScripts };
+                NewGame = household == null, NewScripts = newScripts };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;
@@ -1321,7 +1336,7 @@ namespace OpenHood.Compat
                 Stage("completed original EndLoadObjects");
                 readiness.Unblock();
                 Invoke(endLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPostLoad");
-                if (newScripts == null)
+                if (!scope.NewGame)
                 {
                     var alarmGlobal = globalAlarm.GetType().GetProperty("Global", BindingFlags.Public | BindingFlags.Static);
                     if (alarmGlobal == null || !ReferenceEquals(alarmGlobal.GetValue(null, null), globalAlarm))
@@ -1338,7 +1353,7 @@ namespace OpenHood.Compat
                 if (Environment.GetEnvironmentVariable("OPENHOOD_SCOPED_SAVED_TASK_PROBE") != "1")
                 {
                     InitializeSavedObjects(scope, initializationOrder, nativeReaderHandle, newScripts);
-                    if (newScripts != null)
+                    if (newScripts.Count != 0)
                         boundOrder = WithoutFailedScripts(scope, boundOrder);
                     CompleteSavedPendingAdds(scope, boundOrder, nativeReaderHandle);
                     Volatile.Write(ref scope.Prepared, true);
@@ -1573,7 +1588,7 @@ namespace OpenHood.Compat
             {
                 ulong id = order[index];
                 object proxy;
-                if (newScripts != null)
+                if (scope.NewGame || newScripts.ContainsKey(id))
                 {
                     if (StartWorldScript(scope, restore, id, newScripts, index, order.Length))
                         ++completed;
@@ -1640,7 +1655,7 @@ namespace OpenHood.Compat
             Stage("completed original InitObjects callbacks (" + completed + ")");
             if (scriptErrors != 0)
                 Stage("this scouting run passed over " + scriptErrors + " failures of PostLoad");
-            if (newScripts != null)
+            if (newScripts.Count != 0)
                 ReportFailedScripts(scope);
             StageSavedStacks();
         }

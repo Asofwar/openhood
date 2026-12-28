@@ -14,11 +14,8 @@ use oh_formats::save_objects::{SavedClass, SavedObjects};
 use super::{
     group_identity, join_placement, manager_order, read_resource, resource_substitutions,
     saved_script, SavedScriptBinding, SavedScriptLink, SavedWorldObject, GROUP_CLASS, LOT_KEYS,
-    LOT_KEYS_GROUP, OBJN, SCRIPT,
+    LOT_KEYS_GROUP, NO_RECORD, OBJN, SCRIPT,
 };
-
-/// Record number of a script that the graph does not hold.
-const NO_RECORD: u32 = u32::MAX;
 
 pub(crate) struct NewWorldObjects {
     pub(crate) lot_added: Vec<u64>,
