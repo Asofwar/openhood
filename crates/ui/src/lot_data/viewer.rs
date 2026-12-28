@@ -4632,9 +4632,13 @@ mod camera_tests {
             roofs: RoofVisibility::ExteriorOnly,
             light: SceneLight::default(),
         };
-        let deadline = Instant::now() + Duration::from_secs(300);
         let settle = |lot: &mut OpenLot, eye: Vec3, at: Vec3| {
             let camera = CameraView::look_at(eye.to_array(), at.to_array(), 16. / 9., [0.1, 300.])?;
+            // The water of the lot always asks for the next frame, so its wish
+            // says nothing about the trees.
+            let mut quiet = 0;
+            // For one view: a debug build takes most of a second for a frame.
+            let deadline = Instant::now() + Duration::from_secs(300);
             loop {
                 let (status, _) = lot.draw(
                     (&device, &queue),
@@ -4645,13 +4649,13 @@ mod camera_tests {
                     &options,
                 )?;
                 device.poll(wgpu::PollType::wait_indefinitely())?;
-                if status.loading == 0
-                    && status.pending_resources == 0
-                    && status
-                        .next_animation_frame
-                        .is_none_or(|next| next > Duration::from_millis(16))
-                {
-                    return anyhow::Ok(());
+                if status.loading == 0 && status.pending_resources == 0 {
+                    quiet += 1;
+                    if quiet == 60 {
+                        return anyhow::Ok(());
+                    }
+                } else {
+                    quiet = 0;
                 }
                 ensure!(Instant::now() < deadline, "the lot did not settle");
                 std::thread::sleep(Duration::from_millis(5));
@@ -4721,12 +4725,13 @@ mod camera_tests {
             roofs: RoofVisibility::ExteriorOnly,
             light: SceneLight::default(),
         };
-        let deadline = Instant::now() + Duration::from_secs(600);
         let settle = |lot: &mut OpenLot, eye: Vec3, at: Vec3, frames: usize| {
             let camera = CameraView::look_at(eye.to_array(), at.to_array(), 16. / 9., [0.1, 300.])?;
             // The water of the lot always asks for the next frame, so count
             // enough of them for the plants, which come two kinds at a time.
             let mut quiet = 0;
+            // For one view: a debug build takes most of a second for a frame.
+            let deadline = Instant::now() + Duration::from_secs(300);
             loop {
                 let (status, _) = lot.draw(
                     (&device, &queue),

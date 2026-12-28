@@ -103,8 +103,13 @@ fn installed_monotone_presets_use_binary_materials() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires OPENHOOD_GAME_DIR and a local wgpu adapter"]
+#[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and a local wgpu adapter"]
 fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
+    // The draw distance comes from Options.ini, and without it there is no fog.
+    anyhow::ensure!(
+        std::env::var_os("OPENHOOD_USER_DIR").is_some(),
+        "set OPENHOOD_USER_DIR to a user folder with Options.ini"
+    );
     let root = std::env::var_os("OPENHOOD_GAME_DIR")
         .ok_or_else(|| anyhow::anyhow!("set OPENHOOD_GAME_DIR to the local game installation"))?;
     let world = std::path::PathBuf::from(root)
@@ -261,8 +266,8 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             .unwrap();
         assert_eq!((mirror.level, mirror.room), (0, Some(room)));
     }
-    // 58 saved objects and the borders of the flower beds: 18 segments and 18 posts.
-    assert_eq!(spec.objects.len(), 94);
+    // 61 saved objects, three of them in slots with an adjustment, and the borders of the flower beds: 18 segments and 18 posts.
+    assert_eq!(spec.objects.len(), 97);
     let ground = spec.floors.iter().filter(|floor| floor.level == 0).count();
     assert_eq!(ground, 177);
     let upper: std::collections::BTreeSet<_> = spec
@@ -543,8 +548,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     {
         println!("{issue}");
     }
-    // The one plant without a picture is grown. It is drawn but not counted here.
-    assert_eq!(status.drawn, 93, "{:?}", status.issues);
+    assert_eq!(status.drawn, 97, "{:?}", status.issues);
     assert!(
         !status
             .issues
