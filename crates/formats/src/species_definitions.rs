@@ -213,6 +213,8 @@ pub fn species_box(bytes: &[u8], flags: u32) -> Result<Option<SpeciesBox>, Error
 const DEFAULT_SIDE: f32 = 0.25;
 /// Height used when no row matches.
 const DEFAULT_HEIGHT: f32 = 1.0;
+/// Height of the hips used when no row matches.
+const DEFAULT_LEGS: f32 = 1.36;
 
 /// Row floats 1..=4 (+x, +z, -x, -z extents) and float 14 (height).
 struct Dimensions {
@@ -307,6 +309,7 @@ struct SpeciesRow {
     rect: Option<[f32; 4]>,
     steering: Option<[f32; 3]>,
     sides: Option<[f32; 4]>,
+    legs: Option<[f32; 1]>,
 }
 
 /// A named resource can end in an explicit hexadecimal hash after the last underscore.
@@ -394,6 +397,7 @@ impl DynamicAvoidanceDefinitions {
                 let [forward, backward, width] = [40, 44, 48].map(number);
                 let steering = [24, 0, 20].map(number);
                 let sides = [4, 8, 12, 16].map(number);
+                let legs = [52].map(number);
                 rows.insert(
                     key,
                     (
@@ -401,11 +405,12 @@ impl DynamicAvoidanceDefinitions {
                         [width, forward, width, -backward],
                         steering,
                         sides,
+                        legs,
                     ),
                 );
             })?;
             resource_keys.push(rows.keys().copied().collect());
-            for (key, (rig, rect, steering, sides)) in rows {
+            for (key, (rig, rect, steering, sides, legs)) in rows {
                 definitions
                     .entry(key)
                     .and_modify(|previous: &mut SpeciesRow| {
@@ -416,6 +421,7 @@ impl DynamicAvoidanceDefinitions {
                         merge(&mut previous.rect, rect);
                         merge(&mut previous.steering, steering);
                         merge(&mut previous.sides, sides);
+                        merge(&mut previous.legs, legs);
                     })
                     .or_insert(SpeciesRow {
                         rig,
@@ -423,6 +429,7 @@ impl DynamicAvoidanceDefinitions {
                         rect: Some(rect),
                         steering: Some(steering),
                         sides: Some(sides),
+                        legs: Some(legs),
                     });
             }
         }
@@ -555,6 +562,13 @@ impl DynamicAvoidanceDefinitions {
     pub fn sides(&self, flags: u32) -> Option<[f32; 4]> {
         self.selected(flags)
             .map_or(Some([DEFAULT_SIDE; 4]), |row| row.sides)
+    }
+
+    /// How high the hips stand over the ground. Returns `None` when mounted
+    /// definitions disagree.
+    pub fn legs(&self, flags: u32) -> Option<f32> {
+        self.selected(flags)
+            .map_or(Some(DEFAULT_LEGS), |row| row.legs.map(|[legs]| legs))
     }
 
     /// Every value [`Self::sides`] can return: the default body, then each
@@ -958,6 +972,21 @@ mod tests {
             DynamicAvoidanceDefinitions::read([]).unwrap().rect(0),
             Some([0.125, 0.30, 0.125, 1.20])
         );
+    }
+
+    #[test]
+    fn the_legs_come_from_the_row_of_the_body() {
+        let table = |legs: f32| {
+            let mut bytes = fixture(&[(0x220, [0.; 5])]);
+            let start = bytes.len() - ROW_FIELDS_SIZE + 52;
+            bytes[start..start + 4].copy_from_slice(&legs.to_le_bytes());
+            bytes
+        };
+        let [first, second] = [1.5, 0.5].map(table);
+        let read = |all: &[&[u8]]| DynamicAvoidanceDefinitions::read(all.iter().copied()).unwrap();
+        assert_eq!(read(&[&first]).legs(0x220), Some(1.5));
+        assert_eq!(read(&[&first]).legs(0x420), Some(1.36));
+        assert_eq!(read(&[&first, &second]).legs(0x220), None);
     }
 
     #[test]

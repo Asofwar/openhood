@@ -94,12 +94,14 @@ impl Stand {
         let Some(heights) = ground(reader, pose.position, &footing, ahead)? else {
             return Ok(None);
         };
-        Ok(Some(slope.follow(
-            footing.pitch(heights),
-            footing.own_pitch(),
-            rate,
-            dt,
-        )))
+        let normal = footing.normal(heights);
+        let slope = slope.follow(footing.pitch(normal), footing.own_pitch(), rate, dt);
+        let Self::Animal { species } = self else {
+            return Ok(Some(slope));
+        };
+        let legs = crate::resources::leg_height(species)
+            .with_context(|| format!("ambiguous leg height of species {species:X}"))?;
+        Ok(Some(slope.on_legs(legs, normal)))
     }
 }
 

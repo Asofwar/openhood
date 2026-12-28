@@ -62,13 +62,17 @@ impl Footing {
         })
     }
 
-    /// The pitch of the ground against the body. A corner without a ground
-    /// makes it level. As in the original, the way along the ground shortens
-    /// with the slope, so a hill of 30 degrees turns a body by 26.6.
-    pub fn pitch(&self, heights: Option<[f32; 4]>) -> f32 {
-        let normal = heights
+    /// The normal of the ground in the world. A corner without a ground makes
+    /// it level.
+    pub fn normal(&self, heights: Option<[f32; 4]>) -> Vec3 {
+        heights
             .and_then(|heights| plane(self.corners(), heights))
-            .unwrap_or(Vec3::Y);
+            .unwrap_or(Vec3::Y)
+    }
+
+    /// The pitch of the ground with this normal against the body. As in the original, the way along the ground shortens
+    /// with the slope, so a hill of 30 degrees turns a body by 26.6.
+    pub fn pitch(&self, normal: Vec3) -> f32 {
         let [_, _, forward] = self.level_axes();
         let right = normal.cross(forward);
         let along = right.cross(normal);
@@ -125,6 +129,8 @@ pub struct Slope {
     pub turn: f32,
     /// The turn with the pitch the body has by itself.
     pub total: f32,
+    /// How far an animal moves down, in the space of its model.
+    pub sink: Vec3,
 }
 
 impl Slope {
@@ -136,7 +142,25 @@ impl Slope {
         Self {
             turn,
             total: turn + own,
+            sink: Vec3::ZERO,
         }
+    }
+
+    /// Bring the upright legs of a turned animal back to the ground: its hips
+    /// are `legs` above it. As in the original, `normal` stays in the space of
+    /// the world, whichever way the animal faces.
+    #[must_use]
+    pub fn on_legs(self, legs: f32, normal: Vec3) -> Self {
+        let slope = self.limited();
+        Self {
+            sink: Quat::from_rotation_x(-slope) * normal * (legs * (slope.cos() - 1.)),
+            ..self
+        }
+    }
+
+    fn limited(self) -> f32 {
+        let [up, down] = BEND_LIMITS.map(f32::to_radians);
+        self.total.clamp(up, down)
     }
 
     /// Turn and bend a freshly sampled pose. Joints the skeleton lacks are
@@ -147,7 +171,7 @@ impl Slope {
             "wrong number of local transforms"
         );
         ensure!(
-            self.turn.is_finite() && self.total.is_finite(),
+            self.turn.is_finite() && self.total.is_finite() && self.sink.is_finite(),
             "invalid slope {self:?}"
         );
         let slot = |name| skeleton.joints().iter().position(|j| j.name == name);
@@ -161,10 +185,15 @@ impl Slope {
                 Some((slot, to_joint, bend))
             })
             .collect();
-        if body != Body::Rider {
-            if let Some(root) = slot("b__ROOT_bind__") {
-                rotate(&mut local[root], Quat::from_rotation_x(self.turn));
-            }
+        // An animal turns about its place on the ground, the first joint.
+        let root = match body {
+            Body::Diver => slot("b__ROOT_bind__"),
+            Body::Animal => Some(0),
+            Body::Rider => None,
+        };
+        if let Some(root) = root.and_then(|root| local.get_mut(root)) {
+            rotate(root, Quat::from_rotation_x(self.turn));
+            root.translation += self.sink;
         }
         for (slot, to_joint, bend) in bends {
             let axis = to_joint * body.bend_axis();
@@ -178,11 +207,10 @@ impl Slope {
     }
 
     fn bends(self, body: Body) -> Vec<Bend> {
-        let [up, down] = BEND_LIMITS.map(f32::to_radians);
         if body != Body::Animal {
             // A rider bends for any slope: the table ends by itself.
             let slope = if body == Body::Diver {
-                self.total.clamp(up, down)
+                self.limited()
             } else {
                 self.total
             };
@@ -195,7 +223,7 @@ impl Slope {
             .map(|(joint, table)| Bend::new(joint, between(table, slope)))
             .into();
         }
-        let slope = self.total.clamp(up, down);
+        let slope = self.limited();
         // The legs stay upright under the turned body.
         let mut bends: Vec<_> = [
             "b__R_UpperArm__",
@@ -300,6 +328,10 @@ mod tests {
         )
     }
 
+    fn pitch(footing: &Footing, slope: [f32; 2]) -> f32 {
+        footing.pitch(footing.normal(heights(footing, slope)))
+    }
+
     fn assert_near(found: f32, wanted: f32) {
         assert!((found - wanted).abs() < 1e-4, "{found} {wanted}");
     }
@@ -311,13 +343,13 @@ mod tests {
         assert_near(north.corners()[2][1], -1.4);
         let hill = 30f32.to_radians().tan();
         let steep = 0.5f32.atan();
-        assert_near(north.pitch(heights(&north, [0., -hill])), steep);
-        assert_near(north.pitch(heights(&north, [0., hill])), -steep);
-        assert_near(north.pitch(heights(&north, [0.7, 0.])), 0.);
+        assert_near(pitch(&north, [0., -hill]), steep);
+        assert_near(pitch(&north, [0., hill]), -steep);
+        assert_near(pitch(&north, [0.7, 0.]), 0.);
         // The same hill for a body that faces along X.
         let east = footing([[0., 0., -1.], [0., 1., 0.], [1., 0., 0.]]);
-        assert_near(east.pitch(heights(&east, [hill, 0.])), -steep);
-        assert_near(north.pitch(None), 0.);
+        assert_near(pitch(&east, [hill, 0.]), -steep);
+        assert_near(north.pitch(north.normal(None)), 0.);
         assert_near(north.own_pitch(), 0.);
     }
 
@@ -328,10 +360,10 @@ mod tests {
         let diving = footing([[1., 0., 0.], [0., cos, sin], [0., -sin, cos]]);
         assert_near(diving.own_pitch(), 0.2);
         assert_near(
-            diving.pitch(heights(&diving, [0., -(0.5f32.tan())])),
+            pitch(&diving, [0., -(0.5f32.tan())]),
             (0.5f32.cos() * 0.3f32.tan()).atan(),
         );
-        assert_near(diving.pitch(None), -0.2);
+        assert_near(diving.pitch(diving.normal(None)), -0.2);
     }
 
     #[test]
@@ -389,6 +421,7 @@ mod tests {
         let slope = Slope {
             turn: 0.6,
             total: 0.6,
+            ..Default::default()
         };
         let points = posed(Body::Diver, slope)?;
         // The head goes down and the feet, a stiff part of the body, go up.
@@ -404,9 +437,10 @@ mod tests {
         let slope = Slope {
             turn: 0.3,
             total: 0.3,
+            ..Default::default()
         };
         let points = posed(Body::Animal, slope)?;
-        assert_near(points[2].y, 1. + 0.3f32.sin());
+        assert_near(points[2].y, 0.3f32.cos() + 0.3f32.sin());
         assert_near((points[3] - points[2]).z, 0.);
         assert_near((points[3] - points[2]).y, -1.);
         // The place of a rider moves forward on a way down.
@@ -414,5 +448,58 @@ mod tests {
         let rest = posed(Body::Animal, Slope::default())?;
         assert_eq!(posed(Body::Rider, slope)?[2], rest[2]);
         Ok(())
+    }
+
+    /// As in the installed rigs, the pelvis lies behind and above the origin,
+    /// which is the first joint.
+    #[test]
+    fn the_hooves_of_an_animal_stay_on_the_slope_under_it() -> Result<()> {
+        const LEGS: f32 = 1.4;
+        let skeleton = Skeleton::from_json(
+            br#"{"version":1,"joints":[
+                {"id":1,"name":"b__ROOT__"},
+                {"id":2,"name":"b__ROOT_bind__","parent":1,"rest":{"translation":[0,1.4,-0.9]}},
+                {"id":3,"name":"b__L_Thigh__","parent":2},
+                {"id":4,"name":"back","parent":3,"rest":{"translation":[0,-1.4,0]}},
+                {"id":5,"name":"b__L_UpperArm__","parent":2,"rest":{"translation":[0,0,1.5]}},
+                {"id":6,"name":"front","parent":5,"rest":{"translation":[0,-1.4,0]}}
+            ]}"#,
+        )?;
+        let footing = footing(LEVEL);
+        for degrees in [-15f32, 0., 10., 20.] {
+            let fall = -degrees.to_radians().tan();
+            let normal = footing.normal(heights(&footing, [0., fall]));
+            let slope = Slope::default()
+                .follow(footing.pitch(normal), footing.own_pitch(), 100., 1.)
+                .on_legs(LEGS, normal);
+            let mut local: Vec<_> = skeleton.joints().iter().map(|j| j.rest).collect();
+            slope.apply(Body::Animal, &skeleton, &mut local)?;
+            let pose = skeleton.evaluate(&local)?;
+            for hoof in [3, 5] {
+                let hoof = pose.world()[hoof].w_axis;
+                let above = hoof.y - fall * hoof.z;
+                assert!(above.abs() < 0.04, "{degrees} {above}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_animal_sinks_along_the_normal_of_the_world() {
+        let slope = Slope::default().follow(0.3, 0., 100., 1.);
+        let depth = 2. * (1. - 0.3f32.cos());
+        let (sin, cos) = 0.3f32.sin_cos();
+        // It faces the way down along Z, and the other way round.
+        let sink = slope.on_legs(2., Vec3::new(0., cos, sin)).sink;
+        assert!(sink.abs_diff_eq(Vec3::new(0., -depth, 0.), 1e-6), "{sink}");
+        let (sin2, cos2) = 0.6f32.sin_cos();
+        let sink = slope.on_legs(2., Vec3::new(0., cos, -sin)).sink;
+        let wanted = Vec3::new(0., -cos2, sin2) * depth;
+        assert!(sink.abs_diff_eq(wanted, 1e-6), "{sink}");
+        assert_eq!(Slope::default().on_legs(2., Vec3::Y), Slope::default());
+        // A steeper way sinks it no further than 30 degrees.
+        let steep = Slope::default().follow(1., 0., 100., 1.);
+        let depth = steep.on_legs(2., Vec3::Y).sink.length();
+        assert_near(depth, 2. * (1. - 30f32.to_radians().cos()));
     }
 }

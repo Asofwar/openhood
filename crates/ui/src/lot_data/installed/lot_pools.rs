@@ -21,9 +21,9 @@ const BELOW_FLOOR: f32 = 0.25;
 /// keep the pools there on it, although the bottom lies in the storey below.
 /// The first edit of the foundations gives such a lot a layer for each storey.
 const LAYERS_WITH_BASEMENTS: u16 = 40;
-/// `pool_layer1_n` and `pool_layer2_n`.
 /// Group and instance of the drops, which only the pack with weather has.
 const RAINDROPS: (u32, u64) = (0x7800_0000, 0x9c3d_83f9_d218_469f);
+/// `pool_layer1_n` and `pool_layer2_n`.
 const RIPPLES: [u64; 2] = [0x4c5d_2ae8_690a_de75, 0x4c59_2ae8_6906_f52a];
 
 /// Cells with a foundation of any kind. The catalog tells which are pools.

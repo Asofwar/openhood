@@ -186,7 +186,10 @@ impl super::Queue {
         let mount = mounted.map(|mount| self.motion.get(&mount).map_or(0., |m| m.slope.total));
         let motion = self.motion.entry(owner).or_default();
         if let Some(total) = mount {
-            motion.slope = Slope { turn: 0., total };
+            motion.slope = Slope {
+                total,
+                ..Default::default()
+            };
         }
         motion
             .frame(reader, owner, target, stand, dt)

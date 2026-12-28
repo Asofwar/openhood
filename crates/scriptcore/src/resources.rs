@@ -317,6 +317,12 @@ pub(crate) fn foot_boundary(flags: u32) -> Option<[f32; 4]> {
     routing_dimensions(resources)?.rect(flags)
 }
 
+/// How high the hips of a species stand. `None` when the packages disagree.
+#[cfg(native_stubs)]
+pub(crate) fn leg_height(flags: u32) -> Option<f32> {
+    routing_dimensions(XML_RESOURCES.get()?)?.legs(flags)
+}
+
 fn species_rect(
     flags: u32,
     name: &'static str,
