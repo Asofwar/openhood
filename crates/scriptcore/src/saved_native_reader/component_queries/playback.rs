@@ -1048,7 +1048,11 @@ impl AnimationTracks {
                 );
             }
             let Some(actor) = &mut track.current else {
-                if track.ended.as_ref().is_some_and(|ended| !ended.holds_pose()) {
+                if track
+                    .ended
+                    .as_ref()
+                    .is_some_and(|ended| !ended.holds_pose())
+                {
                     over.push(priority);
                 }
                 continue;

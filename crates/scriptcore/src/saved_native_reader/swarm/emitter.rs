@@ -13,7 +13,7 @@ use anyhow::{ensure, Result};
 use oh_assets::swarm::{particle_model, LoadedParticleEffect, MODEL_PARTICLES};
 use oh_dbpf::Tgi;
 use oh_formats::{
-    swarm::{ComponentPlacement, ParticleEffect, ParticleRecord, PathPoint},
+    swarm::{ComponentPlacement, ParticleEffect, ParticleRecord, PathPoint, Wiggle},
     types,
 };
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
@@ -1407,19 +1407,23 @@ pub(super) fn screw(rate: f32, radial: bool, p: &mut [f32; 3], origin: [f32; 3])
 /// Offsets the rendered position with screw and wiggle motion.
 fn displaced(e: &ParticleRecord, mut p: [f32; 3], origin: [f32; 3], clock: f64) -> [f32; 3] {
     screw(e.screw_rate, e.flags & RADIAL_SCREW != 0, &mut p, origin);
-    if !e.environment.wiggles.is_empty() {
-        let time = (f64::from(e.rate_period) * clock) as f32;
-        let d: [f32; 3] = std::array::from_fn(|i| p[i] - origin[i]);
-        for wiggle in &e.environment.wiggles {
-            let phase =
-                wiggle.rate * time + (0..3).map(|i| wiggle.rate_direction[i] * d[i]).sum::<f32>();
-            let s = phase.sin();
-            for axis in 0..3 {
-                p[axis] += wiggle.direction[axis] * s;
-            }
+    let time = (f64::from(e.rate_period) * clock) as f32;
+    wiggle(&e.environment.wiggles, time, &mut p, origin);
+    p
+}
+
+/// Swings a drawn position. The phase depends on the place it has in the
+/// component. Both kinds of particles share this step.
+pub(super) fn wiggle(wiggles: &[Wiggle], time: f32, p: &mut [f32; 3], origin: [f32; 3]) {
+    let d: [f32; 3] = std::array::from_fn(|i| p[i] - origin[i]);
+    for wiggle in wiggles {
+        let phase =
+            wiggle.rate * time + (0..3).map(|i| wiggle.rate_direction[i] * d[i]).sum::<f32>();
+        let s = phase.sin();
+        for axis in 0..3 {
+            p[axis] += wiggle.direction[axis] * s;
         }
     }
-    p
 }
 
 /// Selects a tiled sprite's atlas cell by particle age.

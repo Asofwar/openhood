@@ -12,7 +12,7 @@ use oh_audio::ObjectSounds;
 use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, PathPoint, RandomWalk};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
-use super::emitter::{frame_heading, screw, smoothed_heading, NO_HEADING};
+use super::emitter::{frame_heading, screw, smoothed_heading, wiggle, NO_HEADING};
 use super::graph::{compose, Graph, Host, View};
 use super::surface::{
     place_on_ground, report_groundless, supported_contact, supported_ground, Substep, Surfaces,
@@ -24,6 +24,8 @@ const STEP: f32 = 1. / 15.;
 const BURST: u64 = 1 << 0;
 const MAINTAIN: u64 = 1 << 1;
 const HOLD_LAST_CYCLE: u64 = 1 << 2;
+/// A newborn lies half its size ahead of its place, along its way.
+const LEAD: u64 = 1 << 3;
 const ELLIPSOID_VOLUME: u64 = 1 << 4;
 const EMIT_BY_SCALE: u64 = 1 << 8;
 const EMIT_BY_AREA: u64 = 1 << 9;
@@ -44,6 +46,7 @@ const RADIAL_SCREW: u64 = 1 << 32;
 const SUPPORTED: u64 = BURST
     | MAINTAIN
     | HOLD_LAST_CYCLE
+    | LEAD
     | ELLIPSOID_VOLUME
     | EMIT_BY_SCALE
     | EMIT_BY_AREA
@@ -81,7 +84,6 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
             && m.gravity == 0.
             && m.bank == 0.
             && (m.path.is_empty() || m.flags & (FOLLOW_PATH | TRACTOR) != 0)
-            && env.wiggles.is_empty()
             && env.bloom[0] == 0
             && env.bloom[2] == 0
             && env.loop_box_color.is_empty()
@@ -347,6 +349,8 @@ pub(super) struct Meta {
     pub(super) receiver: bool,
     stopping: bool,
     hard_stop: bool,
+    /// Emission time, which also drives wiggles.
+    clock: f64,
     phase: f64,
     cycle: u32,
     credit: f32,
@@ -409,6 +413,7 @@ impl Meta {
             receiver: false,
             stopping: false,
             hard_stop: false,
+            clock: 0.,
             phase: 0.,
             cycle: 0,
             credit: 0.,
@@ -502,6 +507,7 @@ impl Meta {
             return;
         }
         let m = &self.effect.metaparticles[self.state_now.unwrap_or(self.index)];
+        self.clock = 0.;
         self.phase = 0.;
         self.stopping = false;
         self.active = true;
@@ -552,10 +558,36 @@ impl Meta {
         self.active
     }
 
-    /// Continues particles of the metaparticle before it with their visuals,
-    /// at zero age and with a new lifetime.
-    pub(super) fn receive(&mut self, particles: Vec<Particle>, rng: &mut ParticleRandom) {
+    /// Continues particles of the metaparticle before it, at zero age and with
+    /// a new lifetime. They keep their visuals unless this row names another
+    /// one: then the old visual goes at once and the new one starts there.
+    pub(super) fn receive(
+        &mut self,
+        particles: Vec<Particle>,
+        rng: &mut ParticleRandom,
+        mixer: &mut ObjectSounds,
+        host: &mut dyn Host,
+    ) -> Result<()> {
+        let effect = self.effect.clone();
+        let visual = effect.metaparticles[self.index].component.as_str();
         for mut particle in particles {
+            let before = &effect.metaparticles[particle.born_in].component;
+            if !visual.is_empty() && !visual.eq_ignore_ascii_case(before) {
+                if let Some(mut old) = particle.child.take() {
+                    old.graph.stop(true, mixer);
+                    if let Some(source) = &self.component {
+                        let mut graph = Graph::again(source.clone(), host)?;
+                        if let Some(model) = self.controls.model {
+                            graph.integer_parameter(0, &[model as i32]);
+                        }
+                        graph.start(mixer, Some(old.pose), rng)?;
+                        particle.child = Some(Child {
+                            graph,
+                            pose: old.pose,
+                        });
+                    }
+                }
+            }
             particle.age = 0.;
             particle.lifetime = rng.uniform(self.desc().emit.lifetime) * self.controls.life;
             particle.born_in = self.index;
@@ -564,6 +596,7 @@ impl Meta {
             }
             self.particles.push(particle);
         }
+        Ok(())
     }
 
     /// Advances existing particles before emitting new ones and updating their children.
@@ -609,6 +642,7 @@ impl Meta {
         } else if let Some(point) = self.controls.attractor_in(frame) {
             self.attractor = point;
         }
+        self.clock += f64::from(dt);
         // Gravity and wind are zero in every accepted row.
         self.force = m.directional_force;
         if m.flags & COMMON_WALKS != 0 {
@@ -820,6 +854,7 @@ impl Meta {
         let first = path
             .first()
             .filter(|point| m.flags & FOLLOW_PATH != 0 && point.time == 0.);
+        let mut lead = 0.;
         let (mut position, mut velocity, direction) = if let Some(point) = first {
             if let Some(last) = path.last().filter(|p| p.time > 0.) {
                 lifetime = last.time;
@@ -834,6 +869,9 @@ impl Meta {
             };
             let direction = box_sample(m.emit.direction[0], m.emit.direction[1], rng);
             let speed = rng.uniform(m.emit.speed) * self.controls.speed;
+            if m.flags & LEAD != 0 && speed != 0. {
+                lead = sample(&m.size, 0., 1.) * 0.5 / speed;
+            }
             let squared = direction.iter().map(|v| v * v).sum::<f32>();
             let mut velocity = if squared > 0. {
                 direction.map(|v| v * (speed / squared.sqrt()))
@@ -880,6 +918,9 @@ impl Meta {
             }
         }
         velocity = rotate(&rotation, velocity);
+        for axis in 0..3 {
+            position[axis] += velocity[axis] * lead;
+        }
         let heading = (m.align_mode <= 1)
             .then(|| fast_atan2(rotation[1][0], rotation[0][0]) / std::f32::consts::TAU);
         if m.align_mode == 1 {
@@ -1212,6 +1253,8 @@ impl Meta {
                 let origin = frame.local.map(|row| row[3]);
                 let radial = m.flags & RADIAL_SCREW != 0;
                 screw(m.screw_rate, radial, &mut position, origin);
+                let time = (f64::from(m.rate_period) * self.clock) as f32;
+                wiggle(&m.environment.wiggles, time, &mut position, origin);
                 let transform = std::array::from_fn(|i| {
                     std::array::from_fn(|j| {
                         if j == 3 {
@@ -1690,6 +1733,85 @@ pub(super) mod tests {
         let mut heights = Vec::new();
         meta.visit([1.; 4], &mut |_, p| heights.push(p.position[1]));
         assert!(!heights.is_empty() && heights.iter().all(|&y| y == 10.5));
+        Ok(())
+    }
+
+    /// Where the particles of a burst are and where their visuals are drawn.
+    fn born(m: Metaparticle, seconds: f32) -> Result<([f32; 3], [f32; 3])> {
+        let mut host = host();
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(seconds, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        let particle = meta.particles.first().context("no particle")?;
+        let child = particle.child.as_ref().context("no visual")?;
+        let drawn = super::super::graph::from_swarm(child.pose).map(|row| row[3]);
+        Ok((particle.position, drawn))
+    }
+
+    #[test]
+    fn a_leading_metaparticle_is_born_half_its_size_ahead() -> Result<()> {
+        let place = |flags, speed: f32| {
+            let mut m = row(BURST | flags, "child");
+            (m.rate, m.rate_cycles) = (vec![1.], 1);
+            m.emit.lifetime = [100.; 2];
+            m.emit.direction = [[0., 3., 0.]; 2];
+            m.emit.speed = [speed; 2];
+            m.size = vec![4., 1.];
+            born(m, 0.).map(|(position, _)| position)
+        };
+        assert_eq!(place(LEAD, 0.5)?, [0., 2., 0.]);
+        assert_eq!(place(LEAD, 8.)?, [0., 2., 0.]);
+        assert_eq!(place(0, 8.)?, [0.; 3]);
+        // The original divides by the speed; a still one has no way to lead.
+        assert_eq!(place(LEAD, 0.)?, [0.; 3]);
+        Ok(())
+    }
+
+    /// An eye that blinks passes from one visual to the next in its place.
+    #[test]
+    fn a_link_that_names_another_visual_replaces_the_one_it_receives() -> Result<()> {
+        let kept = |next: &str| -> Result<bool> {
+            let mut host = host();
+            let mut first = row(BURST, "child");
+            (first.rate, first.rate_cycles) = (vec![1.], 1);
+            first.emit.volume = [[0., 0., 7.]; 2];
+            let effect = Arc::new(effect_with(vec![first, row(0, next)], Vec::new()));
+            let mut source = Meta::new(effect.clone(), 0, &placement(), &mut host)?;
+            let mut heir = Meta::new(effect, 1, &placement(), &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            source.start(&mut rng);
+            source.advance(0.01, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            let child = source.particles[0].child.as_mut().context("no visual")?;
+            // A mark to know the old visual by.
+            child.graph.set_tint([0.25; 4]);
+            let pose = child.pose;
+            let particles = std::mem::take(&mut source.particles);
+            heir.receive(particles, &mut rng, &mut mixer, &mut host)?;
+            let child = heir.particles[0].child.as_ref().context("no visual")?;
+            assert_eq!(child.pose, pose);
+            Ok(child.graph.tint() == [0.25; 4])
+        };
+        assert!(kept("child")? && kept("CHILD")?);
+        assert!(!kept("puff")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wiggle_moves_what_a_metaparticle_draws_and_not_the_particle() -> Result<()> {
+        let mut m = row(BURST, "child");
+        (m.rate, m.rate_cycles, m.rate_period) = (vec![1.], 1, 2.);
+        m.emit.lifetime = [100.; 2];
+        m.environment.wiggles.push(oh_formats::swarm::Wiggle {
+            rate: 0.5,
+            rate_direction: [0.; 3],
+            direction: [0., 0., 3.],
+        });
+        let (position, drawn) = born(m, 0.25)?;
+        assert_eq!(position, [0.; 3]);
+        // The clock of a wiggle runs with the period of the emission.
+        let height = 3. * (0.5_f32 * 2. * 0.25).sin();
+        assert!((drawn[2] - height).abs() < 1e-5, "{drawn:?}");
         Ok(())
     }
 

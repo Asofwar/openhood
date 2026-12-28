@@ -973,7 +973,7 @@ impl Graph {
         self.started = false;
         for index in 0..self.occurrences.len() {
             self.occurrences[index].stop(hard, mixer);
-            self.pass_on(index, None, mixer);
+            self.drop_passed(index, mixer);
         }
     }
 
@@ -982,35 +982,35 @@ impl Graph {
     fn pass_on(
         &mut self,
         index: usize,
-        rng: Option<&mut ParticleRandom>,
+        heir: Option<(&mut ParticleRandom, &mut dyn Host)>,
         mixer: &mut ObjectSounds,
-    ) {
+    ) -> Result<()> {
         let Some(target) = self.occurrences[index].link else {
-            return;
+            return Ok(());
         };
         if let Child::Meta(source) = &mut self.occurrences[index].child {
             let handoff = std::mem::take(&mut source.handoff);
             let release = std::mem::take(&mut source.release_link);
             if let Child::Meta(next) = &mut self.occurrences[target].child {
-                if let Some(rng) = rng {
-                    next.receive(handoff, rng);
+                if let Some((rng, host)) = heir {
+                    next.receive(handoff, rng, mixer, host)?;
                 }
                 if release {
                     next.stop(false, mixer);
                 }
             }
-            return;
+            return Ok(());
         }
         let (handoff, release) = match &mut self.occurrences[index].child {
             Child::Particles(source) => (
                 std::mem::take(&mut source.handoff),
                 std::mem::take(&mut source.release_link),
             ),
-            _ => return,
+            _ => return Ok(()),
         };
         if let Child::Particles(next) = &mut self.occurrences[target].child {
-            match rng {
-                Some(rng) => next.receive(handoff, rng),
+            match heir {
+                Some((rng, _)) => next.receive(handoff, rng),
                 // A hard stop only passes on particles that already lived
                 // out their lives; a receiver stopped with it drops them.
                 None => drop(handoff),
@@ -1019,6 +1019,13 @@ impl Graph {
                 next.stop(false);
             }
         }
+        Ok(())
+    }
+
+    /// Passes on the wind-down alone, for a stop outside an update.
+    fn drop_passed(&mut self, index: usize, mixer: &mut ObjectSounds) {
+        // Only a visual that starts can fail, and none starts here.
+        let _ = self.pass_on(index, None, mixer);
     }
 
     pub(super) fn accepts_parameters(&self) -> bool {
@@ -1103,6 +1110,11 @@ impl Graph {
 
     pub(super) fn set_tint(&mut self, tint: [f32; 4]) {
         self.tint = tint;
+    }
+
+    #[cfg(test)]
+    pub(super) fn tint(&self) -> [f32; 4] {
+        self.tint
     }
 
     /// The target follows the same hierarchy of visual placements as the
@@ -1207,7 +1219,7 @@ impl Graph {
                     random,
                 ),
             }
-            self.pass_on(index, Some(random), mixer);
+            self.pass_on(index, Some((random, host)), mixer)?;
         }
         if self.is_running() {
             self.end_finished(mixer);
@@ -1320,7 +1332,7 @@ impl Graph {
                     if self.is_within(self.occurrences[member].scope, index) {
                         self.occurrences[member].selected = false;
                         self.occurrences[member].stop(true, mixer);
-                        self.pass_on(member, None, mixer);
+                        self.drop_passed(member, mixer);
                     }
                 }
             }
@@ -1728,13 +1740,10 @@ fn check_link(effect: &ParticleEffect, commands: &[VisualCommand], index: usize)
         let command = commands.get(i)?;
         (command.placement.flags & emitter::LINK != 0).then_some(command)
     };
-    let CommandTarget::Metaparticle(row) = commands[index].target else {
-        return Ok(());
-    };
-    if linked(index).is_none() {
+    if !matches!(commands[index].target, CommandTarget::Metaparticle(_)) || linked(index).is_none()
+    {
         return Ok(());
     }
-    let visual = &effect.metaparticles[row].component;
     let mut first = index;
     while first > 0 && linked(first - 1).is_some_and(hands_over) {
         first -= 1;
@@ -1744,10 +1753,6 @@ fn check_link(effect: &ParticleEffect, commands: &[VisualCommand], index: usize)
             anyhow::bail!("unsupported chain of metaparticles and other components");
         };
         let row = &effect.metaparticles[row];
-        ensure!(
-            row.component.eq_ignore_ascii_case(visual) || row.component.is_empty(),
-            "unsupported change of the visual in a chain of metaparticles"
-        );
         meta::validate(row, &command.placement).context("chain of metaparticles")?;
         if !hands_over(command) {
             break;
@@ -1905,10 +1910,7 @@ fn build_child(
         )),
         CommandTarget::Sequence(index) => {
             ensure!(
-                placement.flags == 0
-                    && placement.app_flags_mask == 0
-                    && placement.selection_group == 0
-                    && placement.time_scale == 1.,
+                placement.flags == 0 && placement.app_flags_mask == 0 && placement.time_scale == 1.,
                 "unsupported sequence placement modifiers"
             );
             Child::Sequence(Box::new(
@@ -2678,7 +2680,17 @@ pub(super) mod tests {
             row.rate_cycles = cycles;
             row
         };
-        let mut effect = super::super::meta::tests::effect_with(vec![row(2), row(0)], Vec::new());
+        let sequence = || oh_formats::swarm::Sequence {
+            elements: vec![oh_formats::swarm::SequenceElement {
+                time_range: [1.; 2],
+                effect: "child".into(),
+            }],
+            flags: 1,
+        };
+        let mut effect = super::super::meta::tests::effect_with(
+            vec![row(2), row(0)],
+            vec![sequence(), sequence()],
+        );
         effect.flags = flags;
         effect.lod_distances = vec![0., 100., 200.];
         effect.commands = commands;
@@ -3077,6 +3089,27 @@ pub(super) mod tests {
         }
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1]);
         Ok(())
+    }
+
+    /// The roll does not ask for the kind of a component.
+    #[test]
+    fn a_roll_takes_one_of_several_sequences() {
+        let mut commands = grouped(&[32768, 32767]);
+        for (index, command) in commands.iter_mut().enumerate() {
+            command.target = CommandTarget::Sequence(index);
+            command.placement.flags = 0;
+        }
+        let mut stage = started(0, commands, Vec::new());
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            stage.restart();
+            stage.step(NEAR);
+            let shown = active(&stage);
+            assert_eq!(shown.len(), 1);
+            seen.extend(shown);
+            stage.graph.stop(true, &mut stage.mixer);
+        }
+        assert_eq!(seen.len(), 2);
     }
 
     #[test]
