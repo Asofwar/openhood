@@ -163,9 +163,10 @@ pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocatio
 
 /// Whether an object has a placement of its own on another lot. A new game
 /// creates every object of the town and each frame asks about one lot, so this
-/// passes over the others with a single lookup. The rest needs [`location`].
+/// passes over the others with a single lookup. The rest needs [`location`],
+/// also what stands outside every lot: that belongs to the view of each.
 fn placed_elsewhere(reader: &Reader, guid: u64, lot: u64) -> bool {
-    reader.locations.get(&guid).is_some_and(|at| at.lot != lot)
+    (reader.locations.get(&guid)).is_some_and(|at| at.lot != lot && at.lot != 0)
 }
 
 pub(super) fn forget(reader: &mut Reader, guid: u64) {
