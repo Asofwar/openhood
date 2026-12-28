@@ -196,7 +196,10 @@ namespace OpenHood.Compat
             if (Sleep(method))
                 return new[] { "sleep" };
             string name = method.Name.Substring(method.Name.LastIndexOf('.') + 1);
-            if (name == "ctor" || name == "cctor" || name == "RestoreSavedTaskContext" || quiet.IsMatch(name))
+            // Nearly every caller takes the short PlayReaction, which starts a task of its own and never
+            // waits. The longer ones can wait for the end of the gesture.
+            if (name == "ctor" || name == "cctor" || name == "RestoreSavedTaskContext"
+                || (quiet.IsMatch(name) && !(name == "PlayReaction" && method.Parameters.Count > 2)))
                 return new string[0];
             string direct = method.DeclaringType.GetElementType().FullName + "::" + method.Name + "/"
                 + method.Parameters.Count;
@@ -258,6 +261,14 @@ namespace OpenHood.Compat
             found.UnionWith(to);
         }
 
+        // A method that waits in a gesture is captured, but the gesture alone makes no caller of it wait.
+        // The game plays gestures in so many places that following them by name would reach ToString, and
+        // with it the writer of a save, which would then take three times as long.
+        private static bool Gesture(string name)
+        {
+            return name.Contains("PlayReaction/");
+        }
+
         // Walk back from every sleep to the calls that can reach it. An implementation may come in
         // a later image than its caller, so this covers all of them before the first is rewritten.
         private static void FindWaits(IEnumerable<ModuleDefinition> modules)
@@ -284,8 +295,9 @@ namespace OpenHood.Compat
             while (next.Count != 0)
             {
                 HashSet<string> reached;
-                if (callers.TryGetValue(next.Dequeue(), out reached))
-                    foreach (string name in reached.Where(seen.Add))
+                string wait = next.Dequeue();
+                if (callers.TryGetValue(wait, out reached))
+                    foreach (string name in reached.Where(name => (!Gesture(wait) || Gesture(name)) && seen.Add(name)))
                     {
                         waiting.Add(name);
                         next.Enqueue(name);

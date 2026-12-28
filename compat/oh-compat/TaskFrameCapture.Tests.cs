@@ -207,6 +207,27 @@ public sealed class QueryAct : Act
     public override bool Run() { return query.IsReady(); }
 }
 
+// A gesture in a talk of a group, which the talk waits for.
+[Serializable]
+public sealed class GestureAct : Act
+{
+    private bool PlayReaction(int kind, bool wait, object done)
+    {
+        if (wait) Sims3.SimIFace.Simulator.Sleep(20);
+        return wait;
+    }
+    private bool PlayReaction(int kind, bool wait) { return PlayReaction(kind, wait, null); }
+    public bool Greet() { return PlayReaction(1, false); }
+    private bool Cheer() { return PlayReaction(1, true, null); }
+    public bool Celebrate() { return Cheer(); }
+    public override bool Run()
+    {
+        bool played = PlayReaction(1, true, null);
+        Log += "g";
+        return played;
+    }
+}
+
 // An action that runs two more through the same guarded method: one that never waits, one that does.
 [Serializable]
 public sealed class NestedAct : Act
@@ -805,6 +826,12 @@ public static class TaskFrameCaptureTests
         using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
         {
             var methods = assembly.MainModule.GetType("ScriptCore.TaskControl").Methods;
+            Func<string, bool> captured = name => assembly.MainModule.GetType("GestureAct").Methods
+                .Single(m => m.Name == name).Body.Instructions.Any(i => i.OpCode == OpCodes.Call
+                    && ((MethodReference)i.Operand).DeclaringType.Name == "TaskFrameCapture");
+            Require(captured("Cheer"), "a gesture that can wait");
+            Require(!captured("Greet"), "the short form that most of the game calls stays as it was");
+            Require(!captured("Celebrate"), "a gesture alone does not spread the capture to its callers");
             foreach (var import in methods.Where(m => m.IsPInvokeImpl))
                 Require(import.Parameters.Count(p => p.MarshalInfo is CustomMarshalInfo) == 1, "opaque context or method");
             Require(methods.Single(m => m.Name == "GetTaskContext").Body.Instructions.Any(i => i.OpCode == OpCodes.Stobj),
@@ -846,6 +873,7 @@ public static class TaskFrameCaptureTests
         Kept(loaded, "GenericMethodAct", 1, "[Chair]");
         Kept(loaded, "NarrowAct", 1, "[4294967295,65535,255,-1,65535,True]");
         Kept(loaded, "OverridingAct", 1, "[o]");
+        Kept(loaded, "GestureAct", 1, "[g]");
         // The same with a new process after every save.
         KeptByFile("DelegateAct", 3, "[sFast0sFast1sFast2]");
         KeptByFile("RestAct", 2, "[rr]");
