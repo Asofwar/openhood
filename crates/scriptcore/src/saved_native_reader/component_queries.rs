@@ -167,15 +167,15 @@ impl SavedComponents {
         }
     }
 
-    pub(super) fn created_sim(outfit: Tgi, animation: bool) -> Self {
+    pub(super) fn created_sim(outfit: impl Into<Option<Tgi>>, animation: bool) -> Self {
         Self {
-            sim_outfit: Some(Some(outfit)),
+            sim_outfit: Some(outfit.into()),
             ..Self::created_object(animation)
         }
     }
 
     /// A Sim the catalog factory built from its OBJK.
-    pub(super) fn catalog_sim(outfit: Tgi, animation: bool) -> Self {
+    pub(super) fn catalog_sim(outfit: impl Into<Option<Tgi>>, animation: bool) -> Self {
         Self {
             components_known: true,
             ..Self::created_sim(outfit, animation)

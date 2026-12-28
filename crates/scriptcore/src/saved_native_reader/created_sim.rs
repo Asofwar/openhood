@@ -22,8 +22,12 @@ pub(crate) struct CreatedSim {
 /// The original keeps an absent outfit's key and still creates the Sim, so
 /// creation succeeds without one. The body is then the human capsule.
 /// Steering takes its age and species from the rig, with or without an outfit.
+/// A placeholder for a carried child or pet names neither: its Sim component
+/// keeps an empty key and its Animation has no rig.
 pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
-    let requested = sim.outfit.context("Sim component has no outfit")?;
+    let Some(requested) = sim.outfit else {
+        return stage_found(object, sim, None, None, resources::rig_steering_flags);
+    };
     let found = resources::find_outfit(requested)?;
     let loaded = found
         .map(|key| {
@@ -36,7 +40,7 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
     stage_found(
         object,
         sim,
-        found.unwrap_or(requested),
+        Some(found.unwrap_or(requested)),
         loaded,
         resources::rig_steering_flags,
     )
@@ -47,7 +51,7 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
 fn stage_found(
     object: StagedObject,
     sim: CreatedSim,
-    outfit: Tgi,
+    outfit: Option<Tgi>,
     loaded: Option<(Vec<u8>, u32)>,
     rig_flags: impl FnOnce(Tgi) -> Result<u32, resources::SteeringRefusal>,
 ) -> Result<()> {
@@ -56,10 +60,15 @@ fn stage_found(
         let key = sim
             .rig
             .filter(|key| key.type_id != 0 || key.group != 0 || key.instance != 0)
-            .or_else(|| flags.and_then(resources::outfit_rig))
-            .context("no rig for the created Sim")?;
-        ensure!(key.type_id == types::RIG, "invalid Sim rig {key}");
-        Some(key)
+            .or_else(|| flags.and_then(resources::outfit_rig));
+        ensure!(
+            key.is_some() || outfit.is_none(),
+            "no rig for the created Sim"
+        );
+        if let Some(key) = key {
+            ensure!(key.type_id == types::RIG, "invalid Sim rig {key}");
+        }
+        key
     } else {
         None
     };
@@ -117,7 +126,7 @@ fn stage_found(
             reader.handle,
             sim_models::SavedSim {
                 guid,
-                outfit: Some(outfit),
+                outfit,
                 bytes,
             },
         )?;
@@ -480,6 +489,46 @@ mod tests {
         Ok(())
     }
 
+    /// The scripts put a carried child down through a placeholder: the entry of
+    /// the Sim with another class and no key of an outfit or a rig.
+    #[test]
+    fn a_sim_entry_without_an_outfit_and_a_rig_still_makes_an_object() -> Result<()> {
+        use crate::object_factory::tests::{create_entry, objk_naming};
+        const ANIMATION: u32 = 0xEE17_C6AD;
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _models = sim_models::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            77,
+            Vec::new(),
+            Default::default(),
+            None,
+        )?;
+        let _jobs = sim_models::begin(world.handle(), []);
+        let data = objk_naming(&[0x54CB_7EBB, 0x2270_6EFA, ANIMATION], "otherKey", OUTFIT);
+        let guid = create_entry(&data, &[])?.context("no placeholder")?;
+        assert_eq!(
+            resources::managed_key(reader::component_queries::outfit(guid)),
+            Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 0
+            }
+        );
+        assert_eq!(reader::static_slot_rig(guid), None);
+        assert_eq!(reader::steering_flags(guid), Ok(0));
+        crate::object_factory::destroy(guid);
+        assert_eq!(reader::object_is_valid(guid), 0);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn a_sim_with_an_absent_outfit_gets_the_capsule_and_steers_by_its_rig() -> Result<()> {
         let _world = reader::TEST_WORLD
@@ -516,7 +565,7 @@ mod tests {
                 rig: None,
                 ..request()
             },
-            OUTFIT,
+            Some(OUTFIT),
             None,
             |_| Ok(0x120),
         )
@@ -526,7 +575,7 @@ mod tests {
 
         let actor = reserve()?;
         let guid = actor.guid;
-        stage_found(actor, request(), OUTFIT, None, |rig| {
+        stage_found(actor, request(), Some(OUTFIT), None, |rig| {
             assert_eq!(rig, RIG);
             Ok(0x110)
         })?;
@@ -548,7 +597,7 @@ mod tests {
         // Rows that share the rig but differ leave only steering unknown.
         let shared = reserve()?;
         let guid = shared.guid;
-        stage_found(shared, request(), OUTFIT, None, |_| {
+        stage_found(shared, request(), Some(OUTFIT), None, |_| {
             Err(resources::SteeringRefusal::SharedRig)
         })?;
         assert_eq!(
@@ -580,7 +629,7 @@ mod tests {
                 animation: false,
                 ..request()
             },
-            OUTFIT,
+            Some(OUTFIT),
             None,
             |_| unreachable!("no rig to read"),
         )?;
@@ -594,7 +643,7 @@ mod tests {
         stage_found(
             elder,
             request(),
-            OUTFIT,
+            Some(OUTFIT),
             Some((Vec::new(), 0x2140)),
             |rig| {
                 assert_eq!(rig, RIG);
@@ -614,7 +663,7 @@ mod tests {
                 steering: Some(2),
                 ..request()
             },
-            OUTFIT,
+            Some(OUTFIT),
             None,
             |_| unreachable!("not a Sim controller"),
         )?;
