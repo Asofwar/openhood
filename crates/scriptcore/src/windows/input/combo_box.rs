@@ -82,6 +82,9 @@ impl WindowRegistry {
     /// The list borrows the owner's live artwork, including changes made
     /// by Opened. Its removal must not release the owner's image handles.
     pub(in crate::windows) fn popup_drawable(&self, handle: u32) -> Option<&DrawableObject> {
+        if let Some(drawable) = self.text_bar_drawable(handle) {
+            return Some(drawable);
+        }
         let p = self.input.popup.as_ref()?;
         let property = if handle == p.frame && p.frame != p.grid {
             combo::LIST_DRAWABLE

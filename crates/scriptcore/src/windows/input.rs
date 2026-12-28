@@ -148,7 +148,7 @@ pub(super) fn command(
         {
             return;
         }
-        if router.handled(event) {
+        if router.handled(event) || text_edit::scroll::command(&mut lock(windows), event) {
             return;
         }
         let parent = lock(windows)

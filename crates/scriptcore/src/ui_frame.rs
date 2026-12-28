@@ -185,7 +185,7 @@ pub const QUEUE_UI_MOUSE_SYMBOL_V1: &[u8] = b"oh_queue_ui_mouse_v1\0";
 
 /// What a text field shows besides its text, in characters of that text.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UiEditV1 {
     /// The first selected character and the one after the last.
     pub selection: [u32; 2],
@@ -194,6 +194,10 @@ pub struct UiEditV1 {
     pub caret_color: u32,
     pub selected_text_color: u32,
     pub selection_color: u32,
+    /// Nonzero when every character of the text is the sign of a hidden one.
+    pub hidden: u32,
+    /// How far the text is moved to the left and up.
+    pub scroll: [f32; 2],
 }
 /// Returns one after a write for a text field, zero for another window. The
 /// frame sink may call it for the window it receives.
@@ -201,7 +205,8 @@ pub type GetUiEditV1 = unsafe extern "C" fn(u32, *mut UiEditV1) -> i32;
 pub const UI_EDIT_SYMBOL_V1: &[u8] = b"oh_ui_edit_v1\0";
 pub const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
 
-/// Where one character of a drawn text field begins, in units of its window.
+/// Where one character of a drawn text field begins, in units of its window and
+/// without the scrolling.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UiEditPlaceV1 {
@@ -209,8 +214,10 @@ pub struct UiEditPlaceV1 {
     pub top: f32,
     pub bottom: f32,
 }
-/// A window and one place more than its text has characters.
-pub type SetUiEditPlacesV1 = unsafe extern "C" fn(u32, *const UiEditPlaceV1, usize);
+/// A window and one place more than its text has characters. The DLL keeps them
+/// until the next call for that window. The last argument is the width of the
+/// caret.
+pub type SetUiEditPlacesV1 = unsafe extern "C" fn(u32, *const UiEditPlaceV1, usize, f32);
 pub const UI_EDIT_PLACES_SYMBOL_V1: &[u8] = b"oh_ui_edit_places_v1\0";
 
 /// Writes the selected text of the active field in UTF-8 and returns its

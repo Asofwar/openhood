@@ -4,6 +4,7 @@
 use super::*;
 
 pub(super) mod mouse;
+pub(super) mod scroll;
 pub(super) mod typing;
 
 #[cfg(test)]
@@ -71,6 +72,21 @@ impl Content {
     fn selection(&self) -> std::ops::Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }
+}
+
+/// How many characters the first `units` of a text hold. Positions count UTF-16
+/// units, and the host counts characters.
+fn characters(text: &[u16], units: usize) -> usize {
+    let units = &text[..units.min(text.len())];
+    char::decode_utf16(units.iter().copied()).count()
+}
+
+/// How many UTF-16 units the first `characters` of a text hold.
+fn units(text: &[u16], characters: usize) -> usize {
+    char::decode_utf16(text.iter().copied())
+        .take(characters)
+        .map(|unit| unit.map_or(1, char::len_utf16))
+        .sum()
 }
 
 /// The bridge gets the seven integers of a window event and its UTF-16 text.
@@ -176,6 +192,9 @@ fn replace(
         if !accepted {
             before.write(window);
             return;
+        }
+        if let Some(pointer) = registry.input.pointers.get_mut(&handle) {
+            pointer.column = None;
         }
         let history = registry.input.edits.entry(handle).or_default();
         history.redo.clear();
