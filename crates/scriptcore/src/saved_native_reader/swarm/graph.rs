@@ -308,6 +308,8 @@ impl Gate {
 enum Member {
     Occurrence(usize),
     Scope(usize),
+    /// The row that a metaparticle with states begins with.
+    FirstState(usize, usize),
     /// Nothing: a component without a group always starts, and one that was
     /// left out only takes its part of the roll.
     Nothing,
@@ -694,7 +696,14 @@ impl Graph {
                         let slots = &mut self.occurrences[first].states;
                         let added = check_state(effect, slots, command);
                         if added.is_ok() {
-                            slots.push(command.target);
+                            match command.target {
+                                CommandTarget::Metaparticle(row)
+                                    if placement.selection_group != 0 =>
+                                {
+                                    self.choices[choice].member = Member::FirstState(first, row);
+                                }
+                                target => slots.push(target),
+                            }
                         }
                         // What the state starts by name is checked with it.
                         let added = added.and_then(|()| {
@@ -812,7 +821,7 @@ impl Graph {
                 && chain.as_ref().map_or(true, |before| before.exact);
             let passes_on = linked && hands_over(command);
             let alone = if state {
-                check_state_placement(command)
+                check_state_placement(command).and_then(|()| check_selected_states(commands, index))
             } else {
                 check_link(effect, commands, index)
             };
@@ -908,7 +917,10 @@ impl Graph {
                 child,
             });
             if placement.selection_group != 0 {
-                self.choices[choice].member = Member::Occurrence(this);
+                self.choices[choice].member = match command.target {
+                    CommandTarget::Metaparticle(row) if state => Member::FirstState(this, row),
+                    _ => Member::Occurrence(this),
+                };
             }
             let waits = counts && self.root_waits_for(scope);
             self.inherit_gaps(&*host, &named_visuals(effect, command.target), waits);
@@ -1271,6 +1283,16 @@ impl Graph {
             match choice.member {
                 Member::Occurrence(index) => self.occurrences[index].chosen = chosen,
                 Member::Scope(index) => self.scopes[index].chosen = chosen,
+                // One of the first states is always taken.
+                Member::FirstState(index, row) if chosen => {
+                    let occurrence = &mut self.occurrences[index];
+                    occurrence.chosen = true;
+                    occurrence.states[0] = CommandTarget::Metaparticle(row);
+                    if let Child::Meta(meta) = &mut occurrence.child {
+                        meta.begin_with(row);
+                    }
+                }
+                Member::FirstState(..) => {}
                 Member::Nothing => {}
             }
         }
@@ -1741,12 +1763,42 @@ fn check_lod_scales(placement: &ComponentPlacement) -> Result<()> {
     Ok(())
 }
 
-/// A roll takes whole components, never one state or one link of a chain.
+/// A roll takes whole components, never one link of a chain.
 fn check_selection(placement: &ComponentPlacement) -> Result<()> {
-    const JOINED: u32 = STATE | LAST_STATE | emitter::LINK | emitter::LINK_END;
+    const JOINED: u32 = emitter::LINK | emitter::LINK_END;
     ensure!(
         placement.selection_group == 0 || placement.flags & JOINED == 0,
-        "unsupported Swarm selection of a state or a linked emitter"
+        "unsupported Swarm selection of a linked emitter"
+    );
+    Ok(())
+}
+
+/// A roll over states picks the one that a metaparticle begins with. The
+/// states without a selection group follow it.
+fn check_selected_states(commands: &[VisualCommand], index: usize) -> Result<()> {
+    let states = state_group(commands, index);
+    let chosen = |command: &&VisualCommand| command.placement.selection_group != 0;
+    if !states.iter().any(|command| chosen(&command)) {
+        return Ok(());
+    }
+    let count = states.iter().take_while(chosen).count();
+    let (first, rest) = states.split_at(count);
+    let place = |command: &VisualCommand| ComponentPlacement {
+        selection_chance: 0,
+        ..command.placement.clone()
+    };
+    let sum: u32 = first
+        .iter()
+        .map(|command| u32::from(command.placement.selection_chance))
+        .sum();
+    ensure!(
+        sum == u32::from(u16::MAX)
+            && !rest.iter().any(|command| chosen(&command))
+            && first.iter().all(|command| {
+                matches!(command.target, CommandTarget::Metaparticle(_))
+                    && place(command) == place(&first[0])
+            }),
+        "unsupported Swarm selection of a state"
     );
     Ok(())
 }
@@ -2989,6 +3041,37 @@ pub(super) mod tests {
             assert_eq!(rest, [4, 5, 6, 7], "{seed}");
         }
         assert_eq!(firsts.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    /// The roll picks the row that the metaparticle begins with; the states
+    /// without a group follow and keep their numbers.
+    #[test]
+    fn a_roll_over_states_picks_the_first_one() -> Result<()> {
+        let group = |chance: u16| {
+            let mut commands = grouped(&[32768, chance, 0]);
+            for command in &mut commands {
+                command.placement.flags |= STATE;
+            }
+            commands[1].target = CommandTarget::Metaparticle(1);
+            commands[2].placement.selection_group = 0;
+            commands
+        };
+        assert!(check_selected_states(&group(32767), 0).is_ok());
+        assert!(check_selected_states(&group(32766), 0).is_err());
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1..40 {
+            let mut stage = started(0, group(32767), Vec::new());
+            stage.random = ParticleRandom::new(seed);
+            stage.step(NEAR);
+            assert_eq!(active(&stage), [0], "{seed}");
+            let [CommandTarget::Metaparticle(first), _] = stage.graph.occurrences[0].states[..]
+            else {
+                anyhow::bail!("not two states");
+            };
+            seen.insert(first);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1]);
+        Ok(())
     }
 
     #[test]

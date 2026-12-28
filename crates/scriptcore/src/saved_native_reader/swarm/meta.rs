@@ -471,6 +471,12 @@ impl Meta {
         }
     }
 
+    /// Lets the component begin with another row than its first state.
+    pub(super) fn begin_with(&mut self, index: usize) {
+        self.states.clear();
+        self.state_now = Some(index);
+    }
+
     fn select_state(&mut self, host: &mut dyn Host, index: usize) -> Result<()> {
         if index == self.index {
             return Ok(());
@@ -501,7 +507,7 @@ impl Meta {
         if self.component.is_none() {
             return;
         }
-        let m = &self.effect.metaparticles[self.index];
+        let m = &self.effect.metaparticles[self.state_now.unwrap_or(self.index)];
         self.phase = 0.;
         self.stopping = false;
         self.active = true;

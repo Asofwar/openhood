@@ -109,6 +109,9 @@ command at which the running sum of chances passes the roll. The sums are
 per kind of component. A full sum is 65 535, so all commands after it start
 as well: a lightning strike draws one of its ribbons and every metaparticle.
 The roll happens when the LOD reaches the group.
+A roll over the first states of a metaparticle picks the one it begins with,
+and the states without a group keep the numbers after it: this is how a fish
+in a bowl gets its place.
 
 The time scale of a placement multiplies the seconds that its component gets
 in each step, whatever its kind.
