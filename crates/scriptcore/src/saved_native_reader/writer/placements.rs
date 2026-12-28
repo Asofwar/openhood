@@ -357,6 +357,32 @@ impl Group {
     }
 }
 
+/// The manager that writes `object`, and its place in the list of that manager
+/// if it joined it after the load.
+///
+/// An effect that a script made hangs on a slot and so is in a manager, but the
+/// script makes it anew after a load, and the original drops the saved one.
+pub(in crate::saved_native_reader) fn writing_manager(
+    reader: &Reader,
+    object: &NativeObjectState,
+) -> Option<(u64, Option<u64>)> {
+    let id = object.guid;
+    if reader.unmanaged.contains_key(&id) || reader.world.effect(id).is_some() {
+        return None;
+    }
+    let (manager, order) = if let Some(created) = reader.dynamic.get(&id) {
+        if !created.published {
+            return None;
+        }
+        (created.manager?, Some(created.manager_order))
+    } else if let Some(&(target, sequence)) = reader.joined_managers.get(&id) {
+        (target, Some(sequence))
+    } else {
+        (object.group, None)
+    };
+    (manager != 0).then_some((manager, order))
+}
+
 // SaveObjectGroup calls managed PreSave handlers. Collect the GUIDs on the
 // first pass, then serialize their current fields after those handlers run.
 fn visit_groups(
@@ -381,19 +407,9 @@ fn visit_groups(
     let mut by_group = HashMap::<u64, Vec<_>>::new();
     for obj in reader.world.iter() {
         let id = obj.guid;
-        let (manager, order) = if let Some(created) = reader.dynamic.get(&id) {
-            if !created.published {
-                continue;
-            }
-            (created.manager.unwrap_or(0), Some(created.manager_order))
-        } else if let Some(&(target, sequence)) = reader.joined_managers.get(&id) {
-            (target, Some(sequence))
-        } else {
-            (obj.group, None)
-        };
-        if manager == 0 || reader.unmanaged.contains_key(&id) {
+        let Some((manager, order)) = writing_manager(reader, obj) else {
             continue;
-        }
+        };
         let sequence = rows.get(&id).map_or(usize::MAX, |row| row.sequence);
         by_group
             .entry(manager)
