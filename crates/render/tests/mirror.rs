@@ -1,11 +1,11 @@
 //! A mirror that shows the scene in front of it.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use glam::Vec3;
 use oh_formats::rcol::{Mesh, MeshPart};
 use oh_render::preview::{
-    mirror_view, prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, MirrorGlass,
-    PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneEffects, SceneLight, SceneMirror, SceneRenderer, StaticBatch,
+    mirror_view, prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GlassSight, GpuMesh,
+    MirrorGlass, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
+    SceneBatches, SceneEffects, SceneLight, SceneMirror, SceneRenderer, StaticBatch,
 };
 
 const SIDE: u32 = 8;
@@ -45,19 +45,20 @@ fn room() -> Mesh {
 
 type Row = Vec<[u8; 4]>;
 
-/// The middle rows of two pictures: what a camera in front of the glass sees,
-/// and what one sees that looks straight at the wall from the glass.
-fn middle_rows(curve: Option<f32>, probe_share: f32) -> Result<[Row; 2]> {
-    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let preview = PreviewRenderer::new(&device, &queue);
-    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+const GLASS: MirrorGlass = MirrorGlass {
+    center: Vec3::ZERO,
+    normal: Vec3::Z,
+    radius: 9.,
+};
+
+fn upload_room(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<GpuMesh> {
     let walls = [texel([0, 255, 0, 255]), texel([255, 0, 0, 255])];
-    let images = preview.upload_images(&device, &queue, &walls);
+    let images = preview.upload_images(device, queue, &walls);
     let mut mesh = preview.upload(
-        &device,
+        device,
         &prepare_mesh(&room())?,
         &images,
         &[None, Some(0), Some(1)],
@@ -65,7 +66,21 @@ fn middle_rows(curve: Option<f32>, probe_share: f32) -> Result<[Row; 2]> {
     let blue = PreparedCube {
         faces: std::array::from_fn(|_| vec![texel([0, 0, 255, 255])]),
     };
-    mesh.set_mirror_parts(&[0], Some(preview.upload_cube(&device, &queue, &blue)?))?;
+    mesh.set_mirror_parts(&[0], Some(preview.upload_cube(device, queue, &blue)?))?;
+    Ok(mesh)
+}
+
+/// The middle rows of two pictures: what a camera in front of the glass sees,
+/// and what one sees that looks straight at the wall from the glass. The first
+/// piece of `glass` takes the picture that all of them need.
+fn middle_rows(curve: Option<f32>, glass: &[(MirrorGlass, f32)]) -> Result<[Row; 2]> {
+    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let mesh = upload_room((&device, &queue), &preview)?;
     let surfaces = [StaticBatch {
         mesh: &mesh,
         parts: None,
@@ -83,19 +98,14 @@ fn middle_rows(curve: Option<f32>, probe_share: f32) -> Result<[Row; 2]> {
     };
     let camera = view([0., 0., 4.], [0.; 3])?;
     let direct_camera = view([0., 0., 0.5], [0., 0., 6.])?;
-    let glass = MirrorGlass {
-        center: Vec3::ZERO,
-        normal: Vec3::Z,
-        radius: 9.,
-    };
     let [picture, target, direct] = [(); 3].map(|()| RenderTarget::new(&device, [SIDE; 2]));
     let light = SceneLight {
         shadows: false,
         ..Default::default()
     };
-    let draw = |target: &RenderTarget, camera: &CameraView, mirror| {
+    let draw = |target: &RenderTarget, camera: &CameraView, mirrors: &[SceneMirror<'_>]| {
         let effects = SceneEffects {
-            mirror,
+            mirrors,
             ..Default::default()
         };
         renderer.draw_with_effects(
@@ -107,14 +117,19 @@ fn middle_rows(curve: Option<f32>, probe_share: f32) -> Result<[Row; 2]> {
             (light, effects),
         )
     };
-    draw(&picture, &mirror_view(&camera, &glass)?, None)?;
-    let mirror = SceneMirror {
-        picture: &picture,
-        glass,
-        probe_share,
-    };
-    draw(&target, &camera, Some(mirror))?;
-    draw(&direct, &direct_camera, None)?;
+    let pieces: Vec<_> = glass.iter().map(|(glass, _)| *glass).collect();
+    let reflected = mirror_view(&camera, &pieces, 15.).context("the glass is seen")?;
+    draw(&picture, &reflected, &[])?;
+    let mirrors: Vec<_> = glass
+        .iter()
+        .map(|&(glass, probe_share)| SceneMirror {
+            picture: &picture,
+            glass,
+            probe_share,
+        })
+        .collect();
+    draw(&target, &camera, &mirrors)?;
+    draw(&direct, &direct_camera, &[])?;
     if let Some(error) = pollster::block_on(scope.pop()) {
         anyhow::bail!("{error}");
     }
@@ -159,7 +174,7 @@ fn read_middle_row(
 #[ignore = "requires a local wgpu adapter"]
 fn a_mirror_shows_what_stands_behind_the_camera() -> Result<()> {
     for curve in [None, Some(1.)] {
-        let [row, direct] = middle_rows(curve, 0.)?;
+        let [row, direct] = middle_rows(curve, &[(GLASS, 0.)])?;
         let [empty, .., wall] = row[..] else {
             unreachable!()
         };
@@ -174,10 +189,96 @@ fn a_mirror_shows_what_stands_behind_the_camera() -> Result<()> {
         }
         assert!(row.iter().all(|pixel| pixel[3] == 255), "{row:?}");
     }
-    let [probe, _] = middle_rows(None, 1.)?;
+    let [probe, _] = middle_rows(None, &[(GLASS, 1.)])?;
     assert!(
         probe.iter().all(|pixel| *pixel == [0, 0, 255, 255]),
         "{probe:?}"
     );
+    Ok(())
+}
+
+/// Two pieces of glass in one plane share a picture, and each of them has its
+/// own share of the probe. The rest of the plane keeps the probe.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn each_piece_of_glass_shows_its_own_part_of_the_picture() -> Result<()> {
+    // The picture is 3.3 metres wide at the glass, so a pixel has 0.41 metres.
+    let piece = |x: f32| MirrorGlass {
+        center: Vec3::new(x, 0., 0.),
+        radius: 0.3,
+        ..GLASS
+    };
+    let [whole, _] = middle_rows(None, &[(GLASS, 0.)])?;
+    let [row, _] = middle_rows(None, &[(piece(0.62), 0.), (piece(1.45), 1.)])?;
+    let blue = [0, 0, 255, 255];
+    assert_ne!(whole[5], blue, "{whole:?}");
+    assert_eq!(row[5], whole[5], "{row:?}");
+    for (pixel, seen) in row.iter().enumerate().filter(|(pixel, _)| *pixel != 5) {
+        assert_eq!(*seen, blue, "pixel {pixel} of {row:?}");
+    }
+    Ok(())
+}
+
+/// Two pieces of glass seen past the red wall: it stands before one of them.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn glass_behind_a_wall_is_hidden() -> Result<()> {
+    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let mesh = upload_room((&device, &queue), &preview)?;
+    let target = RenderTarget::new(&device, [64; 2]);
+    let piece = |x: f32| MirrorGlass {
+        center: Vec3::new(x, 0., 0.),
+        radius: 0.6,
+        ..GLASS
+    };
+    let (covered, open) = (piece(3.), piece(-5.2));
+    let hidden = |eye: [f32; 3], at: [f32; 3]| -> Result<Vec<MirrorGlass>> {
+        let sight = GlassSight::new(&device, vec![covered, open]).context("there is glass")?;
+        assert!(!sight.is_asked() && sight.hidden().is_none());
+        renderer.draw_with_effects(
+            (&device, &queue),
+            &preview,
+            &target,
+            (
+                &CameraView::look_at(eye, at, 1., [0.1, 50.])?,
+                0.,
+                None,
+                None,
+            ),
+            &SceneBatches {
+                surfaces: &[StaticBatch {
+                    mesh: &mesh,
+                    parts: None,
+                }],
+                objects: None,
+            },
+            (
+                SceneLight::default(),
+                SceneEffects {
+                    sight: Some(&sight),
+                    ..Default::default()
+                },
+            ),
+        )?;
+        assert!(sight.is_asked());
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        sight.hidden().context("the answer has come")
+    };
+    let past_the_wall = hidden([3., 0., 10.], [-0.6, 0., 0.])?;
+    let before_the_wall = hidden([3., 0., 5.9], [3., 0., 0.])?;
+    let turned_away = hidden([-1., 0., 5.9], [-1., 0., 9.])?;
+    assert!(GlassSight::new(&device, Vec::new()).is_none());
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        anyhow::bail!("{error}");
+    }
+    assert_eq!(past_the_wall, [covered]);
+    // The far piece is out of this picture.
+    assert_eq!(before_the_wall, [open]);
+    assert_eq!(turned_away, [covered, open]);
     Ok(())
 }

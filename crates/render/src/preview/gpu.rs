@@ -31,11 +31,11 @@ pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
     mirror_view, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial,
-    GhostSurface, IndicatorDraw, MirrorGlass, ParticleModel, ParticleModelDraw, ParticlePass,
-    ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw, PlantInstances,
-    PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow,
-    SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
-    SceneTimes, SkyMaterialSource, StaticBatch, TerrainShadowFrame,
+    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ParticleModel, ParticleModelDraw,
+    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw,
+    PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
+    PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror,
+    SceneProbe, SceneRenderer, SceneTimes, SkyMaterialSource, StaticBatch, TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
@@ -213,7 +213,7 @@ struct OverlayPipelines {
 /// Pipelines that replace the regular material pipeline for selected draw ranges.
 #[derive(Clone, Copy)]
 pub(crate) struct SpecialPipelines<'a> {
-    pub fullbright: Option<&'a RenderPipeline>,
+    pub fullbright: &'a RenderPipeline,
     pub interior: &'a RenderPipeline,
     pub regular: &'a RenderPipeline,
 }
@@ -2361,7 +2361,7 @@ impl PreviewRenderer {
             if let Some(special) = special {
                 let fullbright = mesh.fullbright.as_ref().and_then(|material| {
                     let binding = material.parts[part].as_ref()?;
-                    Some((special.fullbright?, &material.colors, binding))
+                    Some((special.fullbright, &material.colors, binding))
                 });
                 let interior = mesh.interior_lightmaps.as_ref().and_then(|material| {
                     let binding = material.parts[part].as_ref()?;

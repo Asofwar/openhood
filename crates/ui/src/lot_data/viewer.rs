@@ -18,7 +18,7 @@ use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        mirror_view, wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode,
+        wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode,
         PendingSceneTiming, PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
         SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
@@ -443,6 +443,8 @@ pub struct LotFrameStatus {
     pub sea_surface_drawn: bool,
     /// Whether the streets around the lot were submitted in the main camera.
     pub streets_drawn: bool,
+    /// How often the scene was drawn once more for the mirrors in view.
+    pub reflections_drawn: usize,
     /// Camera-visible neighboring lots drawn with their authored distance models.
     pub neighborhood_lod_draws: usize,
     /// Whether the frame drew a dedicated dynamic map for distant world terrain.
@@ -524,9 +526,11 @@ pub struct OpenLot {
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
-    /// Whether the mirror of the CAS room shows the room, and its picture.
+    /// Whether mirrors show the scene or only the environment probe.
     reflections: bool,
-    mirror_picture: Option<RenderTarget>,
+    /// What the mirrors of the last frame showed, one for each plane.
+    mirror_pictures: Vec<RenderTarget>,
+    glass_watch: mirrors::GlassWatch,
     /// Created models already reported as impossible to place.
     unplaced_models: BTreeSet<u64>,
     structure_issues: Vec<String>,
@@ -1533,7 +1537,8 @@ fn prepare_open_lot(
         houseboat,
         exterior_probe,
         reflections: true,
-        mirror_picture: None,
+        mirror_pictures: Vec::new(),
+        glass_watch: Default::default(),
         unplaced_models: BTreeSet::new(),
         structure_issues,
         expected_missing,
@@ -2064,6 +2069,7 @@ use furnish::Furnished;
 pub use rebuild::{LiveSurfaces, LotRebuild, Rebuilt, RebuiltBuilding};
 mod floor_marks;
 mod indicators;
+mod mirrors;
 mod photo;
 mod picking;
 mod pond;
@@ -3058,6 +3064,7 @@ impl OpenLot {
                 Some(self.visible_levels.as_slice())
             }
         };
+        let first_actor = surfaces.len();
         let mut actors_drawn = 0;
         for (&id, (mesh, visible)) in &self.characters {
             if options.view != BuildingView::SavedExterior
@@ -3268,13 +3275,21 @@ impl OpenLot {
             Default::default()
         };
         self.objects.set_rain(live && precipitation.falls());
-        let (casters, mut frame) = if options.view == BuildingView::SavedExterior {
-            (
-                shadow_frustum
+        let watches_glass = self.reflections && (live || cas);
+        let objects::ViewFrames {
+            casters,
+            main: mut frame,
+            mut reflections,
+            glass: faced,
+        } = if options.view == BuildingView::SavedExterior {
+            objects::ViewFrames {
+                casters: shadow_frustum
                     .as_ref()
                     .map(|_| objects::ObjectFrame::default()),
-                objects::ObjectFrame::default(),
-            )
+                main: objects::ObjectFrame::default(),
+                reflections: Vec::new(),
+                glass: Vec::new(),
+            }
         } else {
             let lowered = (options.view.opened_level())
                 .filter(|_| self.structures.is_some())
@@ -3283,38 +3298,68 @@ impl OpenLot {
                     from_outer: (self.structures.as_ref())
                         .map(|(structures, _)| structures.slopes_from_outer_walls(level, &lowered))
                         .unwrap_or_default(),
-                    walls: lowered,
+                    walls: lowered.clone(),
                     all: matches!(options.view, BuildingView::WallsDown(_)),
                 });
             self.objects.set_lowered_walls(lowered);
-            self.objects.update_with_terrain_shadow(
+            let reflect = watches_glass.then(|| {
+                let shown = (options.view, options.roofs, cas);
+                self.glass_watch.hidden(gpu.0, shown)
+            });
+            self.objects.update_views(
                 &self.assets,
-                camera,
-                shadow_frustum.as_ref(),
+                (camera, shadow_frustum.as_ref(), reflect),
                 selected,
                 Instant::now(),
                 Some(&self.object_gpu),
             )
         };
-        if let Some(source) = &solver {
-            self.objects
-                .apply_interior_light(&mut frame, &self.interior_lightmaps.rooms, source);
+        for frame in
+            std::iter::once(&mut frame).chain(reflections.iter_mut().map(|other| &mut other.frame))
+        {
+            if let Some(source) = &solver {
+                let rooms = &self.interior_lightmaps.rooms;
+                self.objects.apply_interior_light(frame, rooms, source);
+            }
+            self.objects.apply_weather(frame, &self.weather.state);
+            if let Some(read) = jet_rate {
+                self.objects.apply_particle_jet_rates(frame, read);
+            }
         }
-        self.objects.apply_weather(&mut frame, &self.weather.state);
-        if let Some(read) = jet_rate {
-            self.objects.apply_particle_jet_rates(&mut frame, read);
+        // The walls stand as the player sees them, but a mirror sees their
+        // other faces.
+        let mut reflected_parts = Vec::new();
+        for reflection in &reflections {
+            let mut parts = Vec::new();
+            if let Some((structures, _)) = self.structures.as_ref().filter(|_| !cas) {
+                structures.visible_parts_from(
+                    structures::Gaze {
+                        eye: reflection.view.eye(),
+                        direction: Some(reflection.view.direction()),
+                        focus: self.wall_cutaway_focus,
+                    },
+                    options.view,
+                    (&lowered, self.objects.build_mode()),
+                    options.roofs,
+                    &mut parts,
+                )?;
+                self.weather.filter(structures, &mut parts);
+            }
+            reflected_parts.push(parts);
         }
-        let shadow_redraw = casters.as_ref().and_then(|casters| {
-            let loading = casters
-                .objects
-                .values()
-                .any(|status| matches!(status, ObjectStatus::Loading));
-            casters
-                .next_animation_frame()
-                .into_iter()
-                .chain(loading.then_some(Duration::from_millis(32)))
-                .min()
-        });
+        let other_frames = reflections.iter().map(|reflection| &reflection.frame);
+        let others_redraw = (other_frames.chain(&casters))
+            .flat_map(|frame| {
+                let loading = frame
+                    .objects
+                    .values()
+                    .any(|status| matches!(status, ObjectStatus::Loading));
+                frame
+                    .next_animation_frame()
+                    .into_iter()
+                    .chain(loading.then_some(Duration::from_millis(32)))
+            })
+            .min();
         let fallback = self.object_gpu.reflection_probe();
         let has_reflection_probe = captured_probe.is_some() || fallback.is_some();
         let mut indicators = if live && exterior && has_reflection_probe {
@@ -3357,6 +3402,103 @@ impl OpenLot {
                 issues: &mut self.structure_issues,
             }));
         }
+        let water_seconds = self.pools.run(Instant::now());
+        let probe = exterior_probe.map(|probe| &probe.target);
+        let mut pictures = std::mem::take(&mut self.mirror_pictures);
+        // One picture waits for the next mirror while the option is on.
+        pictures.truncate(reflections.len().max(usize::from(self.reflections)));
+        let reflections_drawn = reflections.len();
+        let mut glass = Vec::new();
+        let drawn = reflections.into_iter().zip(&reflected_parts);
+        for (index, (reflection, parts)) in drawn.enumerate() {
+            let view = &reflection.view;
+            let land = reflection.outdoors && !cas;
+            let shows = |bounds| view.aabb_visible(bounds);
+            let mut reflected = Vec::new();
+            if !cas {
+                reflected.push(StaticBatch {
+                    mesh: &self.terrain,
+                    parts: None,
+                });
+            }
+            if let Some((_, mesh)) = self.structures.as_ref().filter(|_| !cas) {
+                reflected.push(StaticBatch {
+                    mesh,
+                    parts: Some(parts),
+                });
+            }
+            reflected.extend(surfaces[first_actor..].iter().map(|actor| StaticBatch {
+                mesh: actor.mesh,
+                parts: None,
+            }));
+            if land {
+                reflected.extend(exterior_terrain_batches(
+                    &self.exterior_terrain,
+                    world_terrain_near_chunks.unwrap_or_default(),
+                    shows,
+                ));
+                reflected.extend(
+                    self.distant_terrain
+                        .iter()
+                        .chain(&self.neighborhood_lods)
+                        .chain(&self.streets)
+                        .chain(
+                            (self.sea.as_ref())
+                                .filter(|sea| view.eye()[1] > sea.surface_y)
+                                .map(|sea| &sea.surface),
+                        )
+                        .chain(&self.lot_water)
+                        .filter_map(|mesh| mesh.batch_if_visible(shows)),
+                );
+            }
+            if exterior && has_reflection_probe {
+                reflected.extend(self.pools.batches(selected, view));
+            }
+            let prepared = self.object_gpu.prepare(gpu, preview, &reflection.frame)?;
+            if pictures
+                .get(index)
+                .is_none_or(|old| old.size != target.size)
+            {
+                pictures.truncate(index);
+                pictures.push(RenderTarget::new(gpu.0, target.size));
+            }
+            // Submitted before the next view puts its instances into the
+            // shared buffers.
+            renderer.draw_with_effects(
+                gpu,
+                preview,
+                &pictures[index],
+                (view, self.probe_yaw, probe, None),
+                &SceneBatches {
+                    surfaces: &reflected,
+                    objects: Some(
+                        prepared
+                            .scene_instances_with_individual_draws(self.individual_object_draws),
+                    ),
+                },
+                (
+                    SceneLight {
+                        timestamps: false,
+                        ..options.light
+                    },
+                    oh_render::preview::SceneEffects {
+                        burnt: &burnt,
+                        fallback: fallback.as_deref(),
+                        water_seconds,
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            glass.extend(reflection.glass.into_iter().map(|piece| (index, piece)));
+        }
+        let mirrors: Vec<_> = glass
+            .into_iter()
+            .map(|(index, (glass, probe_share))| SceneMirror {
+                picture: &pictures[index],
+                glass,
+                probe_share,
+            })
+            .collect();
         let (prepared, prepared_casters) = self.object_gpu.prepare_with_terrain_shadow(
             gpu,
             preview,
@@ -3457,7 +3599,6 @@ impl OpenLot {
             self.picking.surface(Surface::Sea);
         }
         surfaces.extend(lot_water);
-        let water_seconds = self.pools.run(Instant::now());
         let mut pools_drawn = false;
         if exterior && has_reflection_probe {
             for batch in self.pools.batches(selected, camera) {
@@ -3473,7 +3614,6 @@ impl OpenLot {
             surfaces: &surfaces,
             objects: Some(instances),
         };
-        let probe = exterior_probe.map(|probe| &probe.target);
         let around = precipitation::Surroundings {
             camera,
             ground: precipitation.ground - self.world_origin.map_or(0., |[_, y, _]| y),
@@ -3500,42 +3640,9 @@ impl OpenLot {
                     }),
             );
         }
-        let mut mirror = None;
-        if !cas {
-            self.mirror_picture = None;
-        } else if let Some((glass, probe_share)) = frame.mirror(camera).filter(|_| self.reflections)
-        {
-            let picture = match self.mirror_picture.take() {
-                Some(picture) if picture.size == target.size => picture,
-                _ => RenderTarget::new(gpu.0, target.size),
-            };
-            let picture = &*self.mirror_picture.insert(picture);
-            // The room is one object, so what this camera draws is all there is
-            // to reflect.
-            renderer.draw_with_effects(
-                gpu,
-                preview,
-                picture,
-                (&mirror_view(camera, &glass)?, self.probe_yaw, probe, None),
-                &batches,
-                (
-                    SceneLight {
-                        timestamps: false,
-                        ..options.light
-                    },
-                    oh_render::preview::SceneEffects {
-                        fallback: fallback.as_deref(),
-                        water_seconds,
-                        ..Default::default()
-                    },
-                ),
-            )?;
-            mirror = Some(SceneMirror {
-                picture,
-                glass,
-                probe_share,
-            });
-        }
+        let sight = (watches_glass)
+            .then(|| self.glass_watch.ask(gpu.0, faced))
+            .flatten();
         let timing = renderer.draw_with_effects(
             gpu,
             preview,
@@ -3554,7 +3661,8 @@ impl OpenLot {
                     fallback: fallback.as_deref(),
                     water_seconds,
                     plants: prepared.plants(),
-                    mirror,
+                    mirrors: &mirrors,
+                    sight: sight.as_ref(),
                 },
             ),
         )?;
@@ -3568,9 +3676,16 @@ impl OpenLot {
             },
             particles,
         )?;
+        drop(mirrors);
+        self.mirror_pictures = pictures;
+        self.glass_watch.asked(sight, camera);
+        let glass_redraw = (watches_glass)
+            .then(|| self.glass_watch.redraw(camera))
+            .flatten();
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
             actors_drawn,
+            reflections_drawn,
             world_terrain_near_chunks,
             world_terrain_mesh_draws,
             distant_world_terrain_mesh_draws,
@@ -3601,7 +3716,8 @@ impl OpenLot {
                 .into_iter()
                 .chain(probe_redraw)
                 .chain(lighting_redraw)
-                .chain(shadow_redraw)
+                .chain(others_redraw)
+                .chain(glass_redraw)
                 .chain(pools_drawn.then_some(Duration::from_millis(16)))
                 .min(),
             used_exterior_probe: captured_probe.is_some(),

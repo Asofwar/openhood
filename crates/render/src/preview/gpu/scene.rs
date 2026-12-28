@@ -24,7 +24,7 @@ pub use ghosts::{GhostFrame, GhostMaterial, GhostSurface};
 mod indicator;
 pub use indicator::IndicatorDraw;
 mod mirror;
-pub use mirror::{mirror_view, MirrorGlass, SceneMirror};
+pub use mirror::{mirror_view, GlassSight, MirrorGlass, SceneMirror};
 mod particles;
 pub use particles::{
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
@@ -176,8 +176,10 @@ pub struct SceneEffects<'a> {
     pub water_seconds: f32,
     /// Grown plants, also drawn into the shadow cascades.
     pub plants: Option<PlantInstances<'a>>,
-    /// The mirror whose picture is ready for this view.
-    pub mirror: Option<SceneMirror<'a>>,
+    /// The mirrors whose pictures are ready for this view.
+    pub mirrors: &'a [SceneMirror<'a>],
+    /// Asks which glass this view shows.
+    pub sight: Option<&'a GlassSight>,
 }
 
 /// Draws authored surfaces and object instances with a common directional light.
@@ -655,7 +657,8 @@ impl SceneRenderer {
                 ),
                 times.map(|queries| queries.writes(shadow_passes + 1)),
             );
-        } else {
+        } else if !camera.for_mirror {
+            // The view that a mirror belongs to may still have rain.
             *falling = None;
         }
         let lighting =
@@ -670,10 +673,25 @@ impl SceneRenderer {
             .as_deref()
             .filter(|_| !camera.for_mirror)
             .map_or(&target.color, gamma::GammaBlit::source);
-        let mirror = effects.mirror.as_ref().map(|mirror| {
+        let mirrors = effects.mirrors.iter().map(|mirror| {
             let pass = (self.mirror).get_or_init(|| mirror::MirrorPass::new(device, preview));
             (pass, pass.bind(device, queue, mirror))
         });
+        let mirrors: Vec<_> = mirrors.collect();
+        let sight = effects.sight.map(|sight| {
+            let pass = (self.mirror).get_or_init(|| mirror::MirrorPass::new(device, preview));
+            (sight, pass, pass.bind_sight(device, queue, sight))
+        });
+        let needed = if self.no_fill {
+            Some([0; 4])
+        } else {
+            camera.needed_pixels(target.size)
+        };
+        let limit = |pass: &mut RenderPass<'_>| {
+            if let Some([left, top, width, height]) = needed {
+                pass.set_scissor_rect(left, top, width, height);
+            }
+        };
         let ghosts: Vec<_> = scene
             .surfaces
             .iter()
@@ -708,13 +726,14 @@ impl SceneRenderer {
                 } else {
                     StoreOp::Discard
                 },
-                queries
-                    .as_ref()
-                    .map(|queries| queries.writes(shadow_passes)),
+                (
+                    queries
+                        .as_ref()
+                        .map(|queries| queries.writes(shadow_passes)),
+                    effects.sight.map(GlassSight::queries),
+                ),
             );
-            if self.no_fill {
-                pass.set_scissor_rect(0, 0, 0, 0);
-            }
+            limit(&mut pass);
             if let Some((sky, shown)) = sky {
                 sky.draw(&mut pass, self.resources.sky_material.get(), shown);
             }
@@ -727,11 +746,7 @@ impl SceneRenderer {
                 BatchPass::Material(
                     &self.resources.color,
                     bloom.map(|_| &self.resources.terrain_bloom),
-                    // The rooms have their light maps with every curve and without one.
-                    Some((
-                        gamma.as_ref().map(|_| &self.resources.fullbright),
-                        &self.resources.interior,
-                    )),
+                    Some((&self.resources.fullbright, &self.resources.interior)),
                 ),
             );
             if let Some(plants) = plants {
@@ -749,14 +764,27 @@ impl SceneRenderer {
                     preserve_alpha: bloom.is_some(),
                 },
             );
-            if let Some((glass, picture)) = &mirror {
+            for (glass, picture) in &mirrors {
                 let probe = probe.and_then(SceneProbe::captured_cube);
-                let mirrors = BatchPass::SceneMirror {
+                let mirror = BatchPass::SceneMirror {
                     probe,
                     glass,
                     picture,
                 };
-                draw_batches(preview, &mut pass, scene, mirrors);
+                draw_batches(preview, &mut pass, scene, mirror);
+            }
+            // Only what is solid hides glass. The rest of the scene blends over it.
+            if let Some((_, glass, pieces)) = &sight {
+                for (index, piece) in (0..).zip(pieces) {
+                    pass.begin_occlusion_query(index);
+                    draw_batches(
+                        preview,
+                        &mut pass,
+                        scene,
+                        BatchPass::GlassSight { glass, piece },
+                    );
+                    pass.end_occlusion_query();
+                }
             }
             if !effects.burnt.is_empty() {
                 pass.set_pipeline(&self.resources.burnt);
@@ -871,11 +899,9 @@ impl SceneRenderer {
                 "Actor slot effects",
                 None,
                 StoreOp::Discard,
-                None,
+                (None, None),
             );
-            if self.no_fill {
-                pass.set_scissor_rect(0, 0, 0, 0);
-            }
+            limit(&mut pass);
             if let Some((pool_pass, cube)) = pool_pass {
                 pool_pass.draw(&mut pass, preview, (cube, background), &pools);
             }
@@ -894,6 +920,9 @@ impl SceneRenderer {
         }
         if let Some(gamma) = gamma.filter(|_| !camera.for_mirror) {
             gamma.draw(device, &mut encoder, &target.color, bloom);
+        }
+        if let Some((sight, ..)) = sight {
+            sight.resolve(&mut encoder);
         }
         let earlier_timing = prepared.as_mut().and_then(|shadow| shadow.timing.take());
         let timing = queries.map(|queries| {
@@ -1119,7 +1148,7 @@ pub(super) fn color_pass<'a>(
         label,
         Some(clear),
         StoreOp::Discard,
-        timestamp_writes,
+        (timestamp_writes, None),
     )
 }
 
@@ -1130,7 +1159,10 @@ fn scene_pass<'a>(
     label: &str,
     clear: Option<Color>,
     keep_depth: StoreOp,
-    timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+    (timestamp_writes, occlusion_query_set): (
+        Option<RenderPassTimestampWrites<'_>>,
+        Option<&QuerySet>,
+    ),
 ) -> RenderPass<'a> {
     encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some(label),
@@ -1155,6 +1187,7 @@ fn scene_pass<'a>(
             }),
         }),
         timestamp_writes,
+        occlusion_query_set,
         ..Default::default()
     })
 }
@@ -1175,7 +1208,7 @@ enum BatchPass<'a> {
         &'a MaterialPipelines,
         Option<&'a TerrainBloomPipelines>,
         // FullBright and room light-map pipelines of the main color pass.
-        Option<(Option<&'a RenderPipeline>, &'a RenderPipeline)>,
+        Option<(&'a RenderPipeline, &'a RenderPipeline)>,
     ),
     Mirror {
         probe: Option<&'a GpuCube>,
@@ -1185,6 +1218,10 @@ enum BatchPass<'a> {
         probe: Option<&'a GpuCube>,
         glass: &'a mirror::MirrorPass,
         picture: &'a BindGroup,
+    },
+    GlassSight {
+        glass: &'a mirror::MirrorPass,
+        piece: &'a BindGroup,
     },
 }
 
@@ -1263,6 +1300,9 @@ fn draw_batches_with_casters(
                 glass,
                 picture,
             } => glass.draw(preview, pass, (mesh, parts, instances), (probe, picture)),
+            BatchPass::GlassSight { glass, piece } => {
+                glass.draw_sight(preview, pass, (mesh, parts, instances), piece);
+            }
         };
     // Shadow maps keep what the main pass draws in a pass of its own.
     let depth_only =
@@ -1379,6 +1419,79 @@ mod tests {
     use crate::preview::{
         BakedLightPart, GammaCurve, PixelLayout, PreparedMesh, PreparedTexture, Vertex,
     };
+
+    /// The scene in a mirror has no rain, and the view of the same frame that
+    /// shows the mirror keeps the maps of its own.
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_mirror_leaves_the_maps_of_the_rain() -> Result<()> {
+        let gpu = wgpu::Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let mesh = PreparedMesh {
+            vertices: [[0., 0.], [1., 0.], [0., 1.]]
+                .map(|[x, y]| Vertex {
+                    position: [x, y, 0.],
+                    normal: [0., 0., 1.],
+                    uv: [0.; 2],
+                })
+                .to_vec(),
+            triangles: vec![0, 1, 2],
+            lines: vec![0, 1],
+            parts: std::iter::once(0..3).collect(),
+            drop_shadows: Vec::new(),
+            black_parts: Vec::new(),
+            indicators: Vec::new(),
+            center: [0.; 3],
+            radius: 2.,
+        };
+        let images = preview.upload_images(&device, &queue, &[]);
+        let mesh = preview.upload(&device, &mesh, &images, &[None])?;
+        let target = RenderTarget::new(&device, [8; 2]);
+        let camera = CameraView::look_at([0., 0., 4.], [0.; 3], 1., [0.1, 50.])?;
+        let glass = MirrorGlass {
+            center: Vec3::ZERO,
+            normal: Vec3::Z,
+            radius: 1.,
+        };
+        let mirrored = mirror_view(&camera, &[glass], 15.).context("the glass is seen")?;
+        let held_after = |camera: &CameraView, falls: bool| -> Result<bool> {
+            let rain = falls.then_some(crate::preview::PrecipitationDraw {
+                model: &mesh,
+                places: &[[0.; 3]],
+                layers: 1,
+                seconds: 0.,
+                thinning: 1.,
+                cover: &[],
+                sheets: &[],
+            });
+            renderer.draw_with_effects(
+                (&device, &queue),
+                &preview,
+                &target,
+                (camera, 0., None, None),
+                &SceneBatches {
+                    surfaces: &[],
+                    objects: None,
+                },
+                (
+                    SceneLight::default(),
+                    SceneEffects {
+                        precipitation: rain,
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            let held = renderer.resources.precipitation.lock();
+            Ok(held.is_ok_and(|held| held.is_some()))
+        };
+        assert!(held_after(&camera, true)?);
+        assert!(held_after(&mirrored, false)?, "the mirror dropped the maps");
+        assert!(!held_after(&camera, false)?, "the rain has ended");
+        Ok(())
+    }
 
     /// A wall behind a pane, both over the whole picture. Returns its middle.
     fn picture(

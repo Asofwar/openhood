@@ -43,6 +43,11 @@ pub type GetSceneSettingsV1 = extern "system" fn() -> SceneSettingsV1;
 pub type MirrorReflectionsV1 = extern "system" fn() -> i8;
 pub const MIRROR_REFLECTIONS_SYMBOL_V1: &[u8] = b"oh_mirror_reflections_v1\0";
 
+/// Nonzero if the scene casts dynamic shadows: `RenderShadowsEnabled` of the
+/// graphics options applied last.
+pub type SceneShadowsV1 = extern "system" fn() -> i8;
+pub const SCENE_SHADOWS_SYMBOL_V1: &[u8] = b"oh_scene_shadows_v1\0";
+
 pub const TAKE_UI_CONTROL_SYMBOL_V1: &[u8] = b"oh_take_ui_control_v1\0";
 
 /// Whether a request to quit waits. It takes nothing, so a window that draws

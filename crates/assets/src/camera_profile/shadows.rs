@@ -4,12 +4,6 @@ use anyhow::{ensure, Context, Result};
 
 use super::{graphics_options, read_graphics_rules, rule_lines};
 
-/// Reads the installed dynamic-shadow setting for the selected profile.
-/// A missing profile or a selection without a shadow property leaves the caller's setting intact.
-pub fn render_shadows_enabled(game: &Path, user: &Path) -> Result<Option<bool>> {
-    selected_flag(game, user, "RenderShadowsEnabled")
-}
-
 /// Reads whether the selected profile draws the active lot's objects with
 /// their most detailed LOD at any distance (`ForceActiveLotObjectsToHighLOD`).
 /// A missing profile or property leaves the caller's setting intact.
@@ -160,16 +154,25 @@ end
         let bin = root.path().join("Game/Bin");
         let user = root.path().join("user");
         fs::create_dir_all(&user)?;
-        assert_eq!(render_shadows_enabled(root.path(), &user)?, None);
+        assert_eq!(
+            selected_flag(root.path(), &user, "RenderShadowsEnabled")?,
+            None
+        );
         fs::create_dir_all(&bin)?;
         fs::write(bin.join("GraphicsRules.sgr"), RULES)?;
         fs::write(user.join("DeviceConfig.log"), DEFAULTS)?;
-        assert_eq!(render_shadows_enabled(root.path(), &user)?, Some(false));
+        assert_eq!(
+            selected_flag(root.path(), &user, "RenderShadowsEnabled")?,
+            Some(false)
+        );
         fs::write(
             user.join("Options.ini"),
             "[options]\nadvancedrendering = 8\nlightingquality = 71 ; user\n",
         )?;
-        assert_eq!(render_shadows_enabled(root.path(), &user)?, Some(true));
+        assert_eq!(
+            selected_flag(root.path(), &user, "RenderShadowsEnabled")?,
+            Some(true)
+        );
         Ok(())
     }
 

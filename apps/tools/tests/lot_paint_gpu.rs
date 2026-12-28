@@ -208,7 +208,12 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
         render_with_light(&raw_view, &tinted_surface, [0., -1., 0.])?,
         tinted_native,
     );
-    assert_eq!(render(&view()?, &tinted_surface)?, material_generic);
+    // Without the curve the material is as free of the light as with it.
+    let tinted_generic = render(&view()?, &tinted_surface)?;
+    assert_eq!(
+        render_with_light(&view()?, &tinted_surface, [0., -1., 0.])?,
+        tinted_generic,
+    );
     preview.set_mesh_fullbright(
         &device,
         &mut tinted,
@@ -241,6 +246,12 @@ fn gamma_blit_transfers_the_sky_and_linear_material_once() -> anyhow::Result<()>
         ("native tinted material", tinted_native, [10, 77, 89, 255]),
         ("generic sky", sky_generic, [51, 94, 186, 255]),
         ("generic material", material_generic, [66, 127, 191, 255]),
+        // The tint scales the linear color by [0.25, 0.5, 0.25].
+        (
+            "generic tinted material",
+            tinted_generic,
+            [35, 93, 101, 255],
+        ),
     ] {
         assert!(
             actual[..3]

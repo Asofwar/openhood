@@ -14,7 +14,8 @@ use oh_assets::{
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
 use oh_render::preview::{
-    CameraView, Instance, MipLevels, PrecipitationDraw, PreparedTexture, ViewFrustum, SHADOWLESS,
+    CameraView, Instance, MipLevels, MirrorGlass, PrecipitationDraw, PreparedTexture, ViewFrustum,
+    SHADOWLESS,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
@@ -37,7 +38,7 @@ use plants::{PlantInstance, PlantState};
 mod gpu;
 mod materials;
 mod media;
-mod mirrors;
+pub(super) mod mirrors;
 mod plants;
 mod tree_fade;
 mod wall_objects;
@@ -594,6 +595,18 @@ struct FrameAssets<'a> {
     now: Instant,
     /// Time since the last main frame. Shadow and probe frames keep every tree.
     fade: Option<Duration>,
+    /// Where a mirror sees the scene from. The main camera still chooses the
+    /// detail, so that no object changes between the two.
+    reflected: Option<Vec3>,
+}
+
+/// The objects of one picture for each of the views that make it.
+pub(super) struct ViewFrames {
+    pub casters: Option<ObjectFrame>,
+    pub main: ObjectFrame,
+    pub reflections: Vec<mirrors::Reflection>,
+    /// The glass that faces the main camera, also where something covers it.
+    pub glass: Vec<MirrorGlass>,
 }
 
 impl LotObjects {
@@ -1417,36 +1430,40 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
     ) -> ObjectFrame {
-        self.update_with_terrain_shadow(server, view, None, levels, now, None)
-            .1
+        self.update_views(server, (view, None, None), levels, now, None)
+            .main
     }
 
-    /// Updates light-visible and main-visible batches with one image request lifetime.
-    pub(super) fn update_with_terrain_shadow(
+    /// Updates the batches of the main view, of the light that `frustum` belongs
+    /// to and, if `reflect` is set, of the mirrors that the main view sees. It
+    /// names the glass known to be hidden. They have one image request lifetime.
+    pub(super) fn update_views(
         &mut self,
         server: &AssetServer,
-        view: &CameraView,
-        frustum: Option<&ViewFrustum>,
+        (view, frustum, reflect): (&CameraView, Option<&ViewFrustum>, Option<&[MirrorGlass]>),
         levels: Option<&[u32]>,
         now: Instant,
         gpu: Option<&LotObjectGpu>,
-    ) -> (Option<ObjectFrame>, ObjectFrame) {
+    ) -> ViewFrames {
         let eye = Vec3::from_array(view.eye());
-        let direction =
-            Quat::from_rotation_y(self.world_heading) * Vec3::from_array(view.direction());
+        let heading = Quat::from_rotation_y(self.world_heading);
+        let in_world =
+            |view: &CameraView| (heading * Vec3::from_array(view.direction())).to_array();
+        let direction = in_world(view);
         let assets = FrameAssets {
             server,
             gpu,
             now,
             fade: None,
+            reflected: None,
         };
         let shadow = frustum.map(|frustum| {
-            self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
+            self.update_visible(assets, eye, Some(direction), levels, |volume| {
                 volume.visible_in(frustum)
             })
         });
         let faded_at = self.trees_faded_at.replace(now).unwrap_or(now);
-        let assets = FrameAssets {
+        let main_assets = FrameAssets {
             fade: Some(if self.trees_settled {
                 Duration::MAX
             } else {
@@ -1454,17 +1471,38 @@ impl LotObjects {
             }),
             ..assets
         };
-        let (frame, main_images) =
-            self.update_visible(assets, eye, Some(direction.to_array()), levels, |volume| {
+        let (main, mut images) =
+            self.update_visible(main_assets, eye, Some(direction), levels, |volume| {
                 volume.visible(view)
             });
-        self.images.retain(|key, _| {
-            main_images.contains(key)
-                || shadow
-                    .as_ref()
-                    .is_some_and(|(_, images)| images.contains(key))
+        let casters = shadow.map(|(frame, shadow_images)| {
+            images.extend(shadow_images);
+            frame
         });
-        (shadow.map(|(frame, _)| frame), frame)
+        let (glass, planes) = reflect
+            .map(|hidden| main.mirrors(&self.placements, view, hidden))
+            .unwrap_or_default();
+        let reflections = planes.into_iter().filter_map(|plane| {
+            let mirrored = plane.seen_by(view)?;
+            let assets = FrameAssets {
+                reflected: Some(mirrored.eye().into()),
+                ..assets
+            };
+            let (frame, reflected_images) =
+                self.update_visible(assets, eye, Some(in_world(&mirrored)), levels, |volume| {
+                    volume.visible(&mirrored)
+                });
+            images.extend(reflected_images);
+            Some(plane.showing(mirrored, frame))
+        });
+        let reflections = reflections.collect();
+        self.images.retain(|key, _| images.contains(key));
+        ViewFrames {
+            casters,
+            main,
+            reflections,
+            glass,
+        }
     }
 
     /// Groups all authored levels visible from the six faces of a shared probe origin.
@@ -1480,6 +1518,7 @@ impl LotObjects {
                 gpu: Some(gpu),
                 now: Instant::now(),
                 fade: None,
+                reflected: None,
             },
             Vec3::from_array(views[0].eye()),
             None,
@@ -1691,7 +1730,7 @@ impl LotObjects {
                         .as_ref()
                         .filter(|_| !meteor)
                     {
-                        let view = eye - placement.position;
+                        let view = assets.reflected.unwrap_or(eye) - placement.position;
                         let facing = Instance::new(
                             placement.position.to_array(),
                             placement.scale,
@@ -2213,6 +2252,118 @@ mod tests {
         Ok(())
     }
 
+    /// Two mirrors in one plane and a box behind the camera.
+    #[test]
+    fn mirrors_in_view_show_what_stands_behind_the_camera() -> Result<()> {
+        use crate::lot_data::demo;
+        let mut lot = demo::courtyard();
+        let mirror = lot.objects[0].model;
+        let mut models = lot.objects.iter().map(|object| object.model);
+        let other = models.find(|model| *model != mirror).context("one model")?;
+        lot.objects.truncate(3);
+        lot.objects[1].model = other;
+        lot.objects[2].model = mirror;
+        // The glass looks along positive Z.
+        for (object, position) in
+            lot.objects
+                .iter_mut()
+                .zip([[11., 1., 5.5], [11., 0., 12.], [12., 1., 5.5]])
+        {
+            object.position = position;
+            object.yaw = 0.;
+            object.room = Some(1);
+        }
+        let [left, behind, _] = [0, 1, 2].map(|index| lot.objects[index].id);
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(move |_, key| {
+            let mut lods = demo::model(key)?.unwrap();
+            for lod in &mut lods {
+                lod.colors.iter_mut().for_each(Vec::clear);
+                if key == mirror.0 {
+                    let corner = |[x, y]: [f32; 2]| oh_render::preview::Vertex {
+                        position: [x, y, 0.],
+                        normal: [0., 0., 1.],
+                        uv: [0.; 2],
+                    };
+                    let quad = [[-0.4, 0.], [0.4, 0.], [0.4, 1.], [-0.4, 1.]];
+                    lod.mesh.vertices = quad.map(corner).to_vec();
+                    lod.mesh.triangles = vec![0, 1, 2, 0, 2, 3];
+                    lod.mesh.parts.fill(0..0);
+                    lod.mesh.parts[0] = 0..6;
+                    lod.mirror_parts = vec![0];
+                }
+            }
+            Ok(LoadedAsset::new(ObjectModel { lods, radius: 1. }, 1))
+        })?;
+        let toward = |z| CameraView::look_at([11., 1.5, 8.], [11., 1.5, z], 1., [0.1, 40.]);
+        let drawn = |frame: &ObjectFrame| -> BTreeSet<u32> {
+            let groups = frame.groups.iter();
+            groups
+                .flat_map(|group| group.instances.iter().map(|instance| instance.id))
+                .collect()
+        };
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let mut hidden = Vec::new();
+        let mut views = |camera: &CameraView, reflect: bool, hidden: &[MirrorGlass]| {
+            let reflect = reflect.then_some(hidden);
+            objects.update_views(&server, (camera, None, reflect), None, Instant::now(), None)
+        };
+        let start = Instant::now();
+        // The mirrors come first, and then what they show.
+        while (views(&toward(5.)?, true, &[]).reflections.iter())
+            .all(|reflection| !drawn(&reflection.frame).contains(&behind))
+        {
+            ensure!(start.elapsed() < Duration::from_secs(5), "never loaded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ViewFrames {
+            main,
+            reflections,
+            glass,
+            ..
+        } = views(&toward(5.)?, true, &[]);
+        assert!(drawn(&main).contains(&left) && !drawn(&main).contains(&behind));
+        let [reflection] = reflections.as_slice() else {
+            panic!("{} views of one plane", reflections.len());
+        };
+        assert_eq!(reflection.glass.len(), 2);
+        assert!(!reflection.outdoors);
+        assert_eq!(reflection.view.eye(), [11., 1.5, 3.]);
+        // Glass behind other things needs no view, but is still asked about.
+        assert_eq!(glass.len(), 2);
+        hidden.push(glass[0]);
+        let half = views(&toward(5.)?, true, &hidden);
+        assert_eq!(half.reflections[0].glass.len(), 1);
+        assert_eq!(half.reflections[0].glass[0].0, glass[1]);
+        hidden.push(glass[1]);
+        let none = views(&toward(5.)?, true, &hidden);
+        assert!(none.reflections.is_empty());
+        assert_eq!(none.glass, glass);
+        // The option is off, or no mirror is in the picture.
+        assert!(views(&toward(5.)?, false, &[]).reflections.is_empty());
+        assert!(views(&toward(12.)?, true, &[]).reflections.is_empty());
+        // A mirror that is placed outdoors shows the land too.
+        lot.objects[2].room = None;
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let camera = toward(5.)?;
+        let start = Instant::now();
+        let outdoors = loop {
+            let view = (&camera, None, Some(&[][..]));
+            let frames = objects.update_views(&server, view, None, Instant::now(), None);
+            if frames.reflections.len() == 2 {
+                break frames
+                    .reflections
+                    .iter()
+                    .map(|r| r.outdoors)
+                    .collect::<Vec<_>>();
+            }
+            ensure!(start.elapsed() < Duration::from_secs(5), "never loaded");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(outdoors.contains(&true) && outdoors.contains(&false));
+        Ok(())
+    }
+
     #[test]
     fn a_probe_face_draws_only_the_objects_it_sees() -> Result<()> {
         use crate::lot_data::demo;
@@ -2241,6 +2392,7 @@ mod tests {
                 gpu: None,
                 now: Instant::now(),
                 fade: None,
+                reflected: None,
             };
             let all = |volume: CullVolume| views.iter().any(|view| volume.visible(view));
             let (whole, _) = objects.update_visible(load(), Vec3::new(5., 1., 6.), None, None, all);
@@ -2455,6 +2607,7 @@ mod tests {
                     gpu: None,
                     now: Instant::now(),
                     fade: None,
+                    reflected: None,
                 },
                 Vec3::ZERO,
                 None,
@@ -2615,6 +2768,7 @@ mod tests {
                         gpu: None,
                         now: Instant::now(),
                         fade: None,
+                        reflected: None,
                     },
                     Vec3::ZERO,
                     None,
