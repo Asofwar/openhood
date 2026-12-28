@@ -67,7 +67,7 @@ fn request_requires_ready_matching_outfit_and_supported_camera_and_pose() {
             ..original
         },
         UiImageV1 {
-            pose: 300,
+            pose: 32,
             ..original
         },
         UiImageV1 {
@@ -76,6 +76,35 @@ fn request_requires_ready_matching_outfit_and_supported_camera_and_pose() {
         },
     ] {
         assert!(Request::new(&bad, &[model]).is_none());
+    }
+}
+
+#[test]
+fn an_index_past_the_moods_names_the_ghost_of_a_death() {
+    for (index, expected) in [
+        (0, None),
+        (5, None),
+        (6, Some(1)),
+        (31, Some(26)),
+        (32, None),
+        (-4, None),
+    ] {
+        assert_eq!(ghost(index), expected, "index {index}");
+    }
+}
+
+#[test]
+fn a_ghost_takes_the_calm_pose_of_its_age_and_species() {
+    for (flags, expected) in [
+        (0x2110, "a_simbin_simPose_neural01"),
+        (0x2102, "p_simbin_simPose_01_smile01_x"),
+        (0x2101, "b_solo_thumbnailPose_standing_x"),
+        (0x1520, "al_simbin_simPose_neutral01"),
+        (0x1720, "ar_petNeeds_facePose_neutral_x"),
+    ] {
+        let expected = abi::clip_instance_from_name(expected).unwrap();
+        let taken = clip(flags, 6, |_| true).unwrap();
+        assert_eq!(taken.instance, expected, "{flags:#x}");
     }
 }
 

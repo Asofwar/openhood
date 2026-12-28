@@ -40,7 +40,7 @@ impl Request {
             || layer.key.type_id & !3 != 0x0580_a2cc
             || layer.key.instance != layer.source.instance
             || !matches!(layer.camera, 0 | 1)
-            || !matches!(layer.pose, 0..=5)
+            || !(matches!(layer.pose, 0..=5) || ghost(layer.pose).is_some())
             || layer.technique != 0
             || layer.material != 0
             || !(layer.geometry == 0 || layer.geometry == name_hash("thumbnail"))
@@ -93,6 +93,13 @@ pub(in crate::saved_scene) fn subject(layer: &UiImageV1) -> Option<u64> {
         .then_some(layer.template)
 }
 
+/// Past the six moods the index of a thumbnail names the ghost of a death.
+fn ghost(index: i32) -> Option<u16> {
+    matches!(index, 6..=31).then(|| (index - 5) as u16)
+}
+
+/// The scripts draw the pose of a ghost by lot among a few calm ones. This is
+/// always the first of them, so that a portrait can be kept and compared.
 fn clip(flags: u32, pose: i32, exists: impl Fn(&Tgi) -> bool) -> Result<Tgi> {
     let age = flags & 0x7f;
     let age_prefix = match age {
@@ -113,26 +120,31 @@ fn clip(flags: u32, pose: i32, exists: impl Fn(&Tgi) -> bool) -> Result<Tgi> {
         _ => anyhow::bail!("unsupported portrait species"),
     };
     let human = species.is_empty();
-    let (family, mood, fallback) = if human {
-        let mood = match pose {
-            0 => "neutral",
-            1 => "happy",
-            2 => "sad",
-            3 => "angry",
-            4 => "stressed",
-            5 => "uncomfortable",
+    let dead = ghost(pose).is_some();
+    let (wanted, fallback) = if human {
+        let wanted = match pose {
+            0 => "portraitPose_neutral_x",
+            1 => "portraitPose_happy_x",
+            2 => "portraitPose_sad_x",
+            3 => "portraitPose_angry_x",
+            4 => "portraitPose_stressed_x",
+            5 => "portraitPose_uncomfortable_x",
+            _ if dead && age == 2 => "simbin_simPose_01_smile01_x",
+            _ if dead => "simbin_simPose_neural01",
             _ => anyhow::bail!("unsupported Sim portrait pose"),
         };
-        ("portraitPose", mood, "solo_thumbnailPose_standing_x")
+        (wanted, "solo_thumbnailPose_standing_x")
     } else {
-        let mood = match pose {
-            0 => "neutral",
-            1 => "happy",
-            2 | 4 | 5 => "unhappy",
-            3 => "angry",
+        let wanted = match pose {
+            0 => "petNeeds_facePose_neutral_x",
+            1 => "petNeeds_facePose_happy_x",
+            2 | 4 | 5 => "petNeeds_facePose_unhappy_x",
+            3 => "petNeeds_facePose_angry_x",
+            _ if dead && matches!(flags & 0xcf00, 0x200..=0x500) => "simbin_simPose_neutral01",
+            _ if dead => "petNeeds_facePose_neutral_x",
             _ => anyhow::bail!("unsupported pet portrait pose"),
         };
-        ("petNeeds_facePose", mood, "petNeeds_facePose_neutral_x")
+        (wanted, "petNeeds_facePose_neutral_x")
     };
     let key = |suffix: &str| -> Result<Tgi> {
         let name = format!("{age_prefix}{species}_{suffix}");
@@ -143,7 +155,7 @@ fn clip(flags: u32, pose: i32, exists: impl Fn(&Tgi) -> bool) -> Result<Tgi> {
         })
     };
     if !human || age != 1 {
-        let requested = key(&format!("{family}_{mood}_x"))?;
+        let requested = key(wanted)?;
         if exists(&requested) {
             return Ok(requested);
         }
@@ -469,20 +481,23 @@ impl Scene {
             .map(|body| catalog_vertices(&model, body));
         let [low, high, flags] = request.occult;
         let mut model = model;
+        let shaders = std::mem::take(&mut model.shaders);
         let style = occult::Style {
             state: u32::from_le_bytes([low, high, flags, 0]),
-            shaders: std::mem::take(&mut model.shaders),
+            shaders: &shaders,
         };
         let (actor, mut mesh) =
             pipelines.upload_for_extent(key.instance, model, vfs, gpu, preview, request.extent)?;
         let (view, skin) =
             Self::prepared(&actor, pipelines, vfs, request, gpu, catalog.as_deref())?;
-        let profile = if matches!(request.age_gender & 0xcf00, 0 | 0x100) {
-            "ThumbnailSim"
-        } else {
-            "ThumbnailPet"
-        };
-        style.apply(&mut mesh, profile, &view, vfs, gpu, preview)?;
+        style.apply(
+            &mut mesh,
+            profile(request.age_gender),
+            &view,
+            vfs,
+            gpu,
+            preview,
+        )?;
         let target = RenderTarget::new(gpu.0, request.extent);
         preview.draw_portrait(gpu.0, gpu.1, &target, &mesh, &skin, &view)?;
         readback(gpu, &target)
@@ -519,13 +534,42 @@ impl Scene {
             gpu,
             None,
         )?;
-        let mesh = lot
-            .actor_mesh_mut(model.handle)
+        let (mesh, vfs) = lot
+            .actor_mesh_and_assets(model.handle)
             .context("missing portrait geometry")?;
-        let target = RenderTarget::new(gpu.0, request.extent);
-        preview.draw_portrait(gpu.0, gpu.1, &target, mesh, &skin, &view)?;
-        readback(gpu, &target)
+        draw(&request, actor, mesh, (&view, &skin), vfs, gpu, preview)
     }
+}
+
+fn profile(age_gender: u32) -> &'static str {
+    if matches!(age_gender & 0xcf00, 0 | 0x100) {
+        "ThumbnailSim"
+    } else {
+        "ThumbnailPet"
+    }
+}
+
+/// Draws the model of a Sim on a lot, for a dead one with the look of its
+/// ghost. The model has its own look back afterwards.
+fn draw(
+    request: &Request,
+    actor: &Actor,
+    mesh: &mut GpuMesh,
+    (view, skin): (&CameraView, &Skinning),
+    vfs: &Vfs,
+    gpu: Gpu<'_>,
+    preview: &PreviewRenderer,
+) -> Result<Vec<u8>> {
+    let target = RenderTarget::new(gpu.0, request.extent);
+    let dressed = ghost(request.pose).map_or(Ok(()), |kind| {
+        let style = occult::Style::ghost(kind, &actor.shaders);
+        style.apply(mesh, profile(request.age_gender), view, vfs, gpu, preview)
+    });
+    let drawn =
+        dressed.and_then(|()| preview.draw_portrait(gpu.0, gpu.1, &target, mesh, skin, view));
+    mesh.clear_portrait_effects();
+    drawn?;
+    readback(gpu, &target)
 }
 
 // The UI may apply several original masks to one render. Read RGBA once,
