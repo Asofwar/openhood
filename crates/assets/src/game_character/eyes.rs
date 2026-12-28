@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use oh_dbpf::Tgi;
 use oh_formats::{
-    character_materials::{parse_complate, parse_pattern_paint, Complate, Error},
+    character_materials::{parse_complate, parse_pattern_paint, Complate, Error, SkinRegion},
     types,
 };
 use oh_vfs::Vfs;
@@ -28,7 +28,22 @@ pub enum EyeTint {
     },
 }
 
-pub enum FaceLayer {
+/// One picture of a tattoo and the corners it is stretched over.
+pub struct TattooPicture {
+    pub mask: Tgi,
+    pub colors: [[f32; 3]; 4],
+    pub area: [f32; 4],
+}
+
+/// The pictures of a tattoo in drawing order. The opacity counts inside of
+/// `area` only.
+pub struct TattooPaint {
+    pub pictures: Vec<TattooPicture>,
+    pub opacity: f32,
+    pub area: [f32; 4],
+}
+
+pub enum SkinLayer {
     Hair(Hair),
     Overlay(EyePaint),
     Tint {
@@ -36,6 +51,7 @@ pub enum FaceLayer {
         color: [f32; 3],
         opacity: f32,
     },
+    Tattoo(TattooPaint),
 }
 
 impl GameCharacter {
@@ -63,8 +79,9 @@ impl GameCharacter {
         Ok(paints)
     }
 
-    /// Resolves face atlas layers in CASP overlay priority and outfit order.
-    pub fn face_layers(&self, vfs: &Vfs) -> Result<Vec<FaceLayer>> {
+    /// Resolves the layers of one skin atlas in CASP overlay priority and
+    /// outfit order.
+    pub fn skin_layers(&self, vfs: &Vfs, region: SkinRegion) -> Result<Vec<SkinLayer>> {
         let mut layers = Vec::new();
         let mut seen = BTreeSet::new();
         for slot in &self.outfit.parts {
@@ -74,12 +91,16 @@ impl GameCharacter {
                 continue;
             }
             for material in self.materials.get(&key).into_iter().flatten() {
+                if atlas(material) != region {
+                    continue;
+                }
                 let layer = match material.name.as_str() {
-                    "HairUniversal" => Hair::face_overlay(vfs, material).map(FaceLayer::Hair),
+                    "HairUniversal" => Hair::face_overlay(vfs, material).map(SkinLayer::Hair),
                     "CasSkinOverlayTintable" => skin_tint(vfs, material),
                     "CasSkinOverlayColorizable" | "CasOverlayMultiTintable" => {
-                        eye_paint(vfs, material)?.map(FaceLayer::Overlay)
+                        eye_paint(vfs, material)?.map(SkinLayer::Overlay)
                     }
+                    "Tattoo" => tattoo(vfs, material).map(SkinLayer::Tattoo),
                     _ => None,
                 };
                 if let Some(layer) = layer {
@@ -94,8 +115,57 @@ impl GameCharacter {
     }
 }
 
-fn skin_tint(vfs: &Vfs, material: &Complate) -> Option<FaceLayer> {
-    Some(FaceLayer::Tint {
+/// The atlas that a template paints. The body wears the tattoos and most of
+/// the body hair.
+fn atlas(material: &Complate) -> SkinRegion {
+    match material.values.get("partType").map(|part| part.trim()) {
+        Some(part) if part.eq_ignore_ascii_case("Body") => SkinRegion::Body,
+        Some(part) if part.eq_ignore_ascii_case("Scalp") => SkinRegion::Scalp,
+        _ => SkinRegion::Face,
+    }
+}
+
+fn numbers<const N: usize>(material: &Complate, name: &str) -> Option<[f32; N]> {
+    let mut values = material.values.get(name)?.split(',');
+    let mut numbers = [0.; N];
+    for number in &mut numbers {
+        *number = values.next()?.trim().parse().ok()?;
+    }
+    values.next().is_none().then_some(numbers)
+}
+
+fn tattoo(vfs: &Vfs, material: &Complate) -> Option<TattooPaint> {
+    let area = |layer: &str| {
+        let [left, top] = numbers(material, &format!("{layer}UpperLeft"))?;
+        let [right, bottom] = numbers(material, &format!("{layer}LowerRight"))?;
+        Some([left, top, right, bottom])
+    };
+    let mut pictures = Vec::new();
+    for layer in (1..=5).map(|number| format!("Layer{number}")) {
+        let enabled = material.values.get(&format!("{layer}Enabled"));
+        if !enabled.is_some_and(|flag| flag.trim().eq_ignore_ascii_case("true")) {
+            continue;
+        }
+        let mut colors = [[0.; 3]; 4];
+        for (color, channel) in colors.iter_mut().zip(['R', 'G', 'B', 'A']) {
+            *color = material.color(&format!("{layer}Color{channel}"))?;
+        }
+        pictures.push(TattooPicture {
+            mask: image(vfs, material, &format!("{layer}Mask"))?,
+            colors,
+            area: area(&layer)?,
+        });
+    }
+    let [_, _, _, opacity] = numbers(material, "ColorAlphaMultiply")?;
+    Some(TattooPaint {
+        pictures,
+        opacity,
+        area: area("")?,
+    })
+}
+
+fn skin_tint(vfs: &Vfs, material: &Complate) -> Option<SkinLayer> {
+    Some(SkinLayer::Tint {
         overlay: image(vfs, material, "Face Overlay")?,
         color: material.color("Tint Color")?,
         opacity: opacity(material)?,
@@ -207,4 +277,24 @@ fn eye_paint(vfs: &Vfs, material: &Complate) -> Result<Option<EyePaint>> {
         _ => return Ok(None),
     };
     Ok(Some(EyePaint { overlay, tint }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material(part: &str) -> Complate {
+        let xml = format!(
+            r#"<preset><complate name="Tattoo" reskey="key:0333406C:00000000:0000000000000001"><value key="partType" value="{part}"/></complate></preset>"#
+        );
+        let bytes: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        parse_complate(&bytes).unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_template_names_the_atlas_that_it_paints() {
+        assert_eq!(atlas(&material("Body")), SkinRegion::Body);
+        assert_eq!(atlas(&material("Face")), SkinRegion::Face);
+        assert_eq!(atlas(&material("Scalp")), SkinRegion::Scalp);
+    }
 }

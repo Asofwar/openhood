@@ -7,7 +7,7 @@ use std::{
 
 use oh_assets::{
     character_assembly,
-    game_character::{self, EyeTint, FaceLayer},
+    game_character::{self, EyeTint, SkinLayer},
     morphs::MorphProblem,
     preset_audit::{self, Issue},
     AssetServer,
@@ -149,18 +149,18 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
         if model.outfit.appearance.species == Some(0x10000) {
             let mut has_mask = false;
             let mut has_tint = false;
-            for layer in model.face_layers(server.vfs())? {
+            for layer in model.skin_layers(server.vfs(), SkinRegion::Face)? {
                 match layer {
-                    FaceLayer::Hair(_) => face_hair_layers += 1,
-                    FaceLayer::Tint { .. } => {
+                    SkinLayer::Hair(_) => face_hair_layers += 1,
+                    SkinLayer::Tint { .. } => {
                         face_tints += 1;
                         has_tint = true;
                     }
-                    FaceLayer::Overlay(paint) if matches!(paint.tint, EyeTint::Masked { .. }) => {
+                    SkinLayer::Overlay(paint) if matches!(paint.tint, EyeTint::Masked { .. }) => {
                         face_masks += 1;
                         has_mask = true;
                     }
-                    FaceLayer::Overlay(_) => {}
+                    SkinLayer::Overlay(_) | SkinLayer::Tattoo(_) => {}
                 }
             }
             if has_mask && has_tint {

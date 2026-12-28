@@ -728,9 +728,7 @@ impl Session {
                     overlay.as_ref(),
                     position,
                 )?;
-                if region == SkinRegion::Face {
-                    CharacterPaint(self.assets.vfs()).paint_face(game, &mut base)?;
-                }
+                CharacterPaint(self.assets.vfs()).paint_skin(game, region, &mut base)?;
                 entry.insert(base)
             }
         };

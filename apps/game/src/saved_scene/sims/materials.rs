@@ -76,9 +76,7 @@ impl Appearance {
             overlay.map(|key| image(vfs, key)).transpose()?.as_ref(),
             position,
         )?;
-        if region == SkinRegion::Face {
-            CharacterPaint(vfs).paint_face(&self.character, &mut base)?;
-        }
+        CharacterPaint(vfs).paint_skin(&self.character, region, &mut base)?;
         Ok(base)
     }
 
