@@ -10,7 +10,7 @@ use std::f32::consts::PI;
 use oh_formats::environment_map::{EnvironmentMap, Row};
 use oh_world::lot_weather::{CloudLayer, Haze, LightDay, SkyDome, SkyLight, WaterLight};
 
-use super::{ini_number, sky_hours, StateFiles};
+use super::{ini_number, leading_number, sky_hours, StateFiles};
 
 /// The sky reads no more keys than this from one track.
 const KEYS: u32 = 24;
@@ -485,7 +485,8 @@ impl State {
             let tints = settings.as_ref().map_err(String::clone).and_then(|bytes| {
                 let mut tints: [Track; 5] = Default::default();
                 for (tint, prefix) in tints.iter_mut().zip(TINTS) {
-                    *tint = color(name, bytes, prefix)?;
+                    // The stock shadows take light away.
+                    *tint = color_from(-BRIGHTEST, name, bytes, prefix)?;
                 }
                 Ok(tints)
             });
@@ -526,12 +527,17 @@ fn turn(sky_hour: f32) -> f32 {
 
 /// The colors of a track, one being full brightness.
 fn color(name: &str, bytes: &[u8], prefix: &str) -> Result<Track, String> {
+    color_from(0., name, bytes, prefix)
+}
+
+/// The same with channels as low as `lowest`.
+fn color_from(lowest: f32, name: &str, bytes: &[u8], prefix: &str) -> Result<Track, String> {
     let mut keys = keys_of(bytes, prefix, ["red", "green", "blue"], [None; 3])
         .filter(|keys| !keys.is_empty())
         .ok_or_else(|| format!("{name} has no {prefix}"))?;
     for channel in keys.iter_mut().flat_map(|(_, color)| color) {
         *channel /= 255.;
-        if !(0.0..=BRIGHTEST).contains(channel) {
+        if !(lowest..=BRIGHTEST).contains(channel) {
             return Err(format!("{name} has an unusable {prefix}"));
         }
     }

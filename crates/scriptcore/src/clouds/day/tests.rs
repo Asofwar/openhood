@@ -344,6 +344,21 @@ fn a_sky_without_clouds_has_no_dome_but_keeps_its_light() {
 }
 
 #[test]
+fn the_shadow_of_a_cloud_may_take_light_away() {
+    let mut sky = sky(|name| {
+        let mut text = sky_file(name)?;
+        if name == "Sky_Clear1" {
+            let dark = String::from_utf8_lossy(&text).replace("red=204\n", "red=-1000\n");
+            text = dark.into_bytes();
+        }
+        Some(text)
+    });
+    let [lower, _] = sky.at(0., hour(12.)).sky[0].dome.clouds;
+    close(lower.tints[3], [0.6, 0., 0.]);
+    close(lower.tints[4], [-1000. / 255., 0., 0.]);
+}
+
+#[test]
 fn the_light_of_every_hour_follows_the_weather() {
     let mut sky = sky(sky_file);
     let late = Moment {
