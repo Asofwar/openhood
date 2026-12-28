@@ -159,11 +159,14 @@ pub(in crate::lot_data) fn match_sizes(
         );
         side = side.max(width.max(height));
     }
-    let whole = |chain: &Vec<PreparedTexture>| {
-        chain.first().map(|level| level.size) == Some([side; 2])
-            && chain.len() == side.ilog2() as usize + 1
+    let size = |chain: &Vec<PreparedTexture>| chain.first().map(|level| level.size);
+    let Some(first) = chains.first().map(size) else {
+        return Ok(());
     };
-    if chains.is_empty() || side > 0 && chains.iter().all(whole) {
+    let whole = |chain: &Vec<PreparedTexture>| {
+        size(chain) == first && chain.len() == side.ilog2() as usize + 1
+    };
+    if side > 0 && chains.iter().all(whole) {
         return Ok(());
     }
     ensure!(
@@ -379,6 +382,19 @@ mod tests {
         let mut chains = vec![chain(16, 5); 2];
         match_sizes(&mut chains, 0).unwrap();
         assert_eq!(shapes(&chains), vec![vec![16, 8, 4, 2, 1]; 2]);
+        // Their shape does not matter then, but nothing else fits beside them.
+        let wide: Vec<_> = [[4, 2], [2, 1], [1, 1]]
+            .map(|[width, height]| PreparedTexture {
+                size: [width, height],
+                row_pitch: width * 4,
+                layout: PixelLayout::Rgba8,
+                data: vec![7; (width * height * 4) as usize],
+            })
+            .into();
+        let mut chains = vec![wide.clone(), wide.clone()];
+        match_sizes(&mut chains, 0).unwrap();
+        assert_eq!(shapes(&chains), vec![vec![4, 2, 1]; 2]);
+        assert!(match_sizes(&mut [wide, chain(4, 3)], 1 << 20).is_err());
     }
 
     fn distinct_mips() -> Vec<u8> {
