@@ -4567,9 +4567,12 @@ mod camera_tests {
             roofs: RoofVisibility::ExteriorOnly,
             light: SceneLight::default(),
         };
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let settle = |lot: &mut OpenLot, eye: Vec3, at: Vec3| {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let settle = |lot: &mut OpenLot, eye: Vec3, at: Vec3, frames: usize| {
             let camera = CameraView::look_at(eye.to_array(), at.to_array(), 16. / 9., [0.1, 300.])?;
+            // The water of the lot always asks for the next frame, so count
+            // enough of them for the plants, which come two kinds at a time.
+            let mut quiet = 0;
             loop {
                 let (status, _) = lot.draw(
                     (&device, &queue),
@@ -4580,28 +4583,47 @@ mod camera_tests {
                     &options,
                 )?;
                 device.poll(wgpu::PollType::wait_indefinitely())?;
-                if status.loading == 0
-                    && status.pending_resources == 0
-                    && status
-                        .next_animation_frame
-                        .is_none_or(|next| next > Duration::from_millis(16))
-                {
-                    return anyhow::Ok(status);
+                if status.loading == 0 && status.pending_resources == 0 {
+                    quiet += 1;
+                    if quiet == frames {
+                        return anyhow::Ok(status);
+                    }
+                } else {
+                    quiet = 0;
                 }
                 ensure!(Instant::now() < deadline, "the lot did not settle");
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
         let start = Vec3::from_array(lot.start.view(target.size)?.eye());
-        settle(&mut lot, start, Vec3::ZERO)?;
+        settle(&mut lot, start, Vec3::ZERO, 60)?;
         let bushes = lot.objects.plants_without_picture();
-        let bush = *bushes.first().context("no plant without a picture")?;
-        let eye = bush + Vec3::new(9., 3.5, 0.);
+        let &(_, bush) = bushes.last().context("no plant without a picture")?;
+        let ids = bushes.iter().map(|&(id, _)| (id, u64::from(id))).collect();
+        lot.objects.bind_native_ids(&ids, &Default::default());
+        // From the garden, not out of the house that it stands at.
+        let eye = bush + Vec3::new(0., 3., -6.);
         let fading = lot.objects.tree_fading();
         lot.objects.set_tree_fading(fading.pictures_only());
-        let flat = settle(&mut lot, eye, bush)?;
+        let flat = settle(&mut lot, eye, bush, 60)?;
+        // At how many points of the view the cursor finds such a plant.
+        let clicks = |lot: &mut OpenLot| -> Result<usize> {
+            let mut hits = 0;
+            for (x, y) in (0..9).flat_map(|x| (0..9).map(move |y| (x, y))) {
+                lot.set_pick_cursor(Some([x, y].map(|at| 0.4 + 0.025 * at as f32)));
+                settle(lot, eye, bush, 1)?;
+                let hit = lot.picked()?.filter(|hit| hit.kind == SceneHitKind::Object);
+                hits += usize::from(hit.is_some_and(|hit| hit.guid != 0));
+            }
+            Ok(hits)
+        };
+        let before = clicks(&mut lot)?;
         lot.objects.set_tree_fading(fading);
-        let grown = settle(&mut lot, eye, bush)?;
+        let grown = settle(&mut lot, eye, bush, 60)?;
+        let after = clicks(&mut lot)?;
+        println!("{after} of 81 points find a bush");
+        assert_eq!(before, 0);
+        assert!(after > 5);
         println!(
             "{} plants without a picture, {} and {} MB on the GPU, {} hidden, then {}",
             bushes.len(),

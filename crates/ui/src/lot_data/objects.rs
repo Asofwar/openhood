@@ -323,6 +323,9 @@ pub struct ObjectInstance {
     /// Share of the picture that is left beside a grown plant. At zero it only
     /// takes the clicks.
     picture: f32,
+    /// A plant that has no picture. Its mesh is never drawn and takes the clicks
+    /// as long as the grown plant is there.
+    pictureless: bool,
     distance: f32,
 }
 
@@ -1304,18 +1307,23 @@ impl LotObjects {
         self.tree_fading
     }
 
-    /// Positions of the loaded plants that have no picture.
+    /// Placement IDs and positions of the loaded plants that have no picture, the
+    /// densest last.
     #[cfg(test)]
-    pub(super) fn plants_without_picture(&self) -> Vec<Vec3> {
-        let bare = |placement: &&Placement| {
-            matches!(self.models.get(&placement.key).map(Handle::state), Some(AssetState::Ready(model))
-                if model.lods[0].vertical_billboard.as_ref().is_some_and(|atlas| atlas.frames.is_empty()))
+    pub(super) fn plants_without_picture(&self) -> Vec<(u32, Vec3)> {
+        let bare = |placement: &Placement| {
+            let state = self.models.get(&placement.key).map(Handle::state);
+            let Some(AssetState::Ready(model)) = state else {
+                return None;
+            };
+            let lod = &model.lods[0];
+            let plant = lod.vertical_billboard.as_ref()?;
+            let plant = plant.frames.is_empty().then_some(lod.mesh.vertices.len())?;
+            Some((plant, (placement.id, placement.position)))
         };
-        self.placements
-            .iter()
-            .filter(bare)
-            .map(|placement| placement.position)
-            .collect()
+        let mut plants: Vec<_> = self.placements.iter().filter_map(bare).collect();
+        plants.sort_by_key(|&(density, _)| density);
+        plants.into_iter().map(|(_, plant)| plant).collect()
     }
 
     #[cfg(test)]
@@ -1641,6 +1649,27 @@ impl LotObjects {
                         }
                     }
                     if atlas.is_some_and(|atlas| atlas.frames.is_empty()) {
+                        if plant_status == ObjectStatus::Ready {
+                            add_to_group(
+                                &mut grouped,
+                                None,
+                                model,
+                                0,
+                                distance,
+                                self.surface(placement, kind),
+                                ObjectInstance {
+                                    id: placement.id,
+                                    model: placement.key,
+                                    transform: placement.transform,
+                                    placement_index,
+                                    opacity: opacity * faded,
+                                    clickable,
+                                    picture: 0.,
+                                    pictureless: true,
+                                    distance,
+                                },
+                            );
+                        }
                         frame.objects.insert(placement.id, plant_status);
                         continue;
                     }
@@ -1707,6 +1736,7 @@ impl LotObjects {
                             opacity: opacity * faded,
                             clickable,
                             picture,
+                            pictureless: false,
                             distance,
                         },
                     );
@@ -1737,6 +1767,7 @@ impl LotObjects {
                             opacity: faded,
                             clickable: true,
                             picture: 1.,
+                            pictureless: false,
                             distance: eye.distance(placement.position),
                         },
                     );

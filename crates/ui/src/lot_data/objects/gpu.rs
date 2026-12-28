@@ -121,6 +121,8 @@ struct Picture {
     placement_index: usize,
     /// How much of the picture the grown plant leaves.
     share: f32,
+    /// There is only a mesh for the clicks.
+    pictureless: bool,
 }
 
 impl DrawPlan {
@@ -128,6 +130,9 @@ impl DrawPlan {
     /// into this frame shows its whole picture instead.
     fn place_pictures(&mut self, dropped: &BTreeSet<usize>) {
         for picture in std::mem::take(&mut self.pictures) {
+            if picture.pictureless && dropped.contains(&picture.placement_index) {
+                continue;
+            }
             let share = if dropped.contains(&picture.placement_index) {
                 1.
             } else {
@@ -280,6 +285,7 @@ impl<'a> CachePlan<'a> {
                     object: object((index, instance)),
                     placement_index: instance.placement_index,
                     share: instance.picture,
+                    pictureless: instance.pictureless,
                 }));
             if !opaque.is_empty() {
                 plan.batches.insert(key, start..end);
@@ -1168,6 +1174,7 @@ mod tests {
             opacity,
             clickable,
             picture: 1.,
+            pictureless: false,
             distance: 0.,
         };
         let frame = ObjectFrame {
@@ -1188,6 +1195,11 @@ mod tests {
                     ObjectInstance {
                         picture: 0.5,
                         ..instance(10, 0.8, true)
+                    },
+                    ObjectInstance {
+                        picture: 0.,
+                        pictureless: true,
+                        ..instance(11, 1., true)
                     },
                 ],
                 lod_index: 0,
@@ -1231,13 +1243,14 @@ mod tests {
         // The picture behind a grown plant only takes clicks.
         let (fading, clicks) = plan(&[]);
         assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4), (5, 0.4)]);
-        assert_eq!(clicks, [(4..5, 1.)]);
+        assert_eq!(clicks, [(4..5, 1.), (6..7, 1.)]);
         // Without room for the triangles the pictures are back in the same frame.
-        let (fading, clicks) = plan(&[9, 10]);
+        // A plant that has none is not there at all.
+        let (fading, clicks) = plan(&[9, 10, 11]);
         assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4), (4, 1.), (5, 0.8)]);
         assert!(clicks.is_empty());
         let skip = crate::lot_data::objects::UNCLICKABLE;
-        assert_eq!(placements, [6, skip, 7, skip, 9, 10]);
+        assert_eq!(placements, [6, skip, 7, skip, 9, 10, 11]);
         Ok(())
     }
 
