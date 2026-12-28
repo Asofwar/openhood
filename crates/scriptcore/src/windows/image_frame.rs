@@ -556,6 +556,21 @@ pub(super) fn control_regions(
     control.image_regions(&parts)
 }
 
+/// The width of the widest part of an upright scroll bar's artwork.
+pub(super) fn bar_breadth(windows: &std::sync::Mutex<WindowRegistry>, handle: u32) -> Option<f32> {
+    let parts = lock(windows)
+        .snapshot(handle, &|key| {
+            crate::resources::image_resource_exists(key) == Some(true)
+        })?
+        .parts;
+    parts
+        .iter()
+        .filter_map(|(_, image)| {
+            Some(controls::dimensions(image.key)?[0] * (image.uv[2] - image.uv[0]))
+        })
+        .reduce(f32::max)
+}
+
 pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option<()>> {
     if let Some(bytes) = super::image_services::owned_bytes(key) {
         send(&bytes);

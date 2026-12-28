@@ -190,6 +190,10 @@ impl Window {
             }
             _ => "",
         };
+        let hidden = edit
+            .then(|| text_edit::typing::shown(self, caption))
+            .flatten();
+        let caption = hidden.as_deref().unwrap_or(caption);
         let silent = !drawable && !edit && caption.is_empty();
         if !self.scene_manager && !self.camera_flash && fill == 0 && silent {
             return None;
@@ -212,6 +216,9 @@ impl Window {
             _ if edit => [4.; 4],
             _ => [0.0; 4],
         };
+        if edit {
+            text_border[2] += registry.text_bar_room(handle);
+        }
         let buttons = self.state_word().unwrap_or(self.draw_state);
         if button && buttons & 6 != 0 && self.flags & 2 != 0 {
             if let Some(PropertyValue::Point([x, y])) = self.properties.get(&0xeec1_d00a) {

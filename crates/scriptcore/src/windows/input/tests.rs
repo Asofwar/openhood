@@ -943,3 +943,97 @@ fn a_frame_without_a_lot_hands_over_the_queued_input() {
     crate::windows::oh_ui_menu_frame_v1();
     assert!(lock(&WINDOWS).input.queue.is_empty());
 }
+
+/// The state of four buttons and the group each belongs to.
+fn radio_panel(groups: [u32; 4], kinds: [u32; 4]) -> (Mutex<WindowRegistry>, Vec<u32>) {
+    let mut r = WindowRegistry::new();
+    r.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., 100., 100.]);
+    let parent = child(&mut r, MAIN_WINDOW, WINDOW_CLASS, [0., 0., 100., 100.]);
+    let buttons = (0..4)
+        .map(|at| {
+            let left = at as f32 * 25.;
+            let b = child(&mut r, parent, BUTTON_CLASS, [left, 0., left + 25., 100.]);
+            let window = r.windows.get_mut(&b).unwrap();
+            window.properties.extend([
+                (BUTTON_TYPE, PropertyValue::Unsigned(kinds[at])),
+                (0xeec1_d005, PropertyValue::Unsigned(groups[at])),
+            ]);
+            b
+        })
+        .collect();
+    (Mutex::new(r), buttons)
+}
+
+fn selected(windows: &Mutex<WindowRegistry>, buttons: &[u32]) -> Vec<bool> {
+    let r = lock(windows);
+    let state = |b| r.windows[b].state_word().unwrap_or(0);
+    buttons.iter().map(|b| state(b) & 4 != 0).collect()
+}
+
+fn select(windows: &Mutex<WindowRegistry>, button: u32) {
+    let state = lock(windows).windows[&button].state_word().unwrap_or(0);
+    set_uint32_with(windows, &|_| {}, button, BUTTON_STATE_PROPERTY, state | 4);
+}
+
+#[test]
+fn a_chosen_radio_button_clears_the_others_of_its_group_on_the_next_frame() {
+    let (windows, buttons) = radio_panel([0xce, 0xce, 0xce, 0xcf], [3, 3, 1, 3]);
+    for &b in &buttons[1..] {
+        select(&windows, b);
+    }
+    // Only a radio button clears, and the buttons were set in this order.
+    lock(&windows)
+        .windows
+        .get_mut(&buttons[1])
+        .unwrap()
+        .loaded_state = false;
+    settle_buttons(&windows, &|_| {});
+    assert_eq!(selected(&windows, &buttons), [false, true, true, true]);
+    let router = Router {
+        windows: &windows,
+        callback: &|_| 0,
+    };
+    router.pointer(mouse(DOWN, 0.1));
+    router.pointer(mouse(UP, 0.1));
+    assert_eq!(selected(&windows, &buttons), [true, true, true, true]);
+    settle_buttons(&windows, &|_| {
+        assert!(windows.try_lock().is_ok());
+    });
+    // A button of another type in the group is cleared too.
+    assert_eq!(selected(&windows, &buttons), [true, false, false, true]);
+    // The voice panel only sets `Selected` of the new button.
+    select(&windows, buttons[1]);
+    settle_buttons(&windows, &|_| {});
+    assert_eq!(selected(&windows, &buttons), [false, true, false, true]);
+}
+
+#[test]
+fn radio_buttons_without_a_group_or_with_another_parent_keep_their_state() {
+    let (windows, buttons) = radio_panel([0; 4], [3; 4]);
+    for &b in &buttons {
+        select(&windows, b);
+    }
+    settle_buttons(&windows, &|_| {});
+    assert_eq!(selected(&windows, &buttons), [true; 4]);
+    let (windows, buttons) = radio_panel([7; 4], [3; 4]);
+    let other = child(
+        &mut lock(&windows),
+        MAIN_WINDOW,
+        BUTTON_CLASS,
+        [0., 0., 9., 9.],
+    );
+    let group = PropertyValue::Unsigned(7);
+    lock(&windows)
+        .windows
+        .get_mut(&other)
+        .unwrap()
+        .properties
+        .insert(0xeec1_d005, group);
+    select(&windows, other);
+    select(&windows, buttons[2]);
+    settle_buttons(&windows, &|_| {});
+    assert_eq!(
+        selected(&windows, &[other, buttons[2], buttons[0]]),
+        [true, true, false]
+    );
+}

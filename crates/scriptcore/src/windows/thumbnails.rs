@@ -625,6 +625,17 @@ pub(crate) fn cancel_household_invalidations() {
 
 impl WindowRegistry {
     fn register_thumbnail(&mut self, mut image: Thumbnail) -> Option<u32> {
+        // An image that got no picture stands for its own placeholder.
+        while let Some(ImageObject::Thumbnail(old)) = self
+            .images
+            .get(&image.request.placeholder)
+            .map(|old| &old.source)
+        {
+            if old.variants[0].state != State::Failed || old.request.placeholder == 0 {
+                break;
+            }
+            image.request.placeholder = old.request.placeholder;
+        }
         let placeholder = image.request.placeholder;
         if placeholder != 0 {
             if matches!(
@@ -648,10 +659,16 @@ impl WindowRegistry {
         for (targets, state) in completed {
             for (handle, index) in targets {
                 // The script can release an image while the read is pending.
-                if let Some(ImageObject::Thumbnail(image)) =
+                let Some(ImageObject::Thumbnail(image)) =
                     self.images.get_mut(&handle).map(|v| &mut v.source)
-                {
-                    image.variants[index].state = state.clone();
+                else {
+                    continue;
+                };
+                image.variants[index].state = state.clone();
+                // An image with a picture of its own lets the older one go.
+                if index == 0 && matches!(state, State::Packed(_)) {
+                    let old = std::mem::take(&mut image.request.placeholder);
+                    self.release_image(old);
                 }
             }
         }

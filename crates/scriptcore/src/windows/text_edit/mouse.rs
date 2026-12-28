@@ -23,12 +23,24 @@ fn double_press() -> Duration {
     Duration::from_millis(500)
 }
 
-/// Where the characters of a field stood when it was last drawn, and its last
-/// press.
+/// Where the characters of a field stood when it was last drawn, how far its
+/// text is moved, and its last press.
 #[derive(Default)]
 pub(in crate::windows) struct Pointer {
-    places: Vec<UiEditPlaceV1>,
+    pub(super) places: Vec<UiEditPlaceV1>,
+    pub(super) view: scroll::View,
+    /// Where the steps from row to row began, until the caret moves otherwise.
+    pub(super) column: Option<f32>,
     pressed: Option<Instant>,
+}
+
+impl Pointer {
+    /// The places of the characters of `text`, unless it changed since it was
+    /// drawn.
+    pub(super) fn places_of(&self, text: &[u16]) -> Option<&[UiEditPlaceV1]> {
+        let drawn = self.places.len() == characters(text, text.len()) + 1;
+        drawn.then_some(&self.places)
+    }
 }
 
 #[cfg(test)]
@@ -36,7 +48,7 @@ impl Pointer {
     pub(in crate::windows) fn drawn(places: Vec<UiEditPlaceV1>) -> Self {
         Self {
             places,
-            pressed: None,
+            ..Self::default()
         }
     }
 }
@@ -83,24 +95,24 @@ fn word(text: &[u16], place: usize) -> std::ops::Range<usize> {
 impl WindowRegistry {
     fn place_at(&self, handle: u32, point: [f32; 2]) -> Option<usize> {
         let window = self.windows.get(&handle)?;
-        let places = &self.input.pointers.get(&handle)?.places;
+        let pointer = self.input.pointers.get(&handle)?;
         let several_lines = typing::several_lines(window);
-        let characters = nearest(places, point, several_lines)?;
-        // Positions count UTF-16 units.
-        let text = Content::read(window).text;
-        let units = char::decode_utf16(text.iter().copied())
-            .take(characters)
-            .map(|unit| unit.map_or(1, char::len_utf16));
-        Some(units.sum())
+        let [x, y] = pointer.view.offset;
+        let point = [point[0] + x, point[1] + y];
+        let characters = nearest(&pointer.places, point, several_lines)?;
+        Some(units(&Content::read(window).text, characters))
     }
 
-    fn select(&mut self, handle: u32, caret: usize, anchor: usize) {
+    pub(super) fn select(&mut self, handle: u32, caret: usize, anchor: usize) {
         let Some(window) = self.windows.get_mut(&handle) else {
             return;
         };
         for (property, place) in [(CURSOR, caret), (ANCHOR, anchor)] {
             let place = PropertyValue::Unsigned(place as u32);
             window.properties.insert(property, place);
+        }
+        if let Some(pointer) = self.input.pointers.get_mut(&handle) {
+            pointer.column = None;
         }
         self.invalidate(handle);
     }
@@ -170,6 +182,7 @@ pub unsafe extern "C" fn oh_ui_edit_places_v1(
     handle: u32,
     places: *const UiEditPlaceV1,
     len: usize,
+    caret_width: f32,
 ) {
     if places.is_null() {
         return;
@@ -182,5 +195,7 @@ pub unsafe extern "C" fn oh_ui_edit_places_v1(
         let pointer = registry.input.pointers.entry(handle).or_default();
         pointer.places.clear();
         pointer.places.extend_from_slice(places);
+        pointer.view.caret_width = caret_width;
+        pointer.view.lines_changed();
     }
 }

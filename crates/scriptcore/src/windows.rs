@@ -206,6 +206,8 @@ static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
 pub(crate) fn advance_ui_frame() {
     input::process();
     tick::process();
+    input::settle_buttons(&WINDOWS, &send_to_script);
+    text_edit::scroll::advance(&WINDOWS, &send_to_script);
     uint32::scroll::advance();
     grid::refresh_stale(&WINDOWS, &send_to_script);
     effects::advance_ui_frame();

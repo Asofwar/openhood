@@ -25,6 +25,41 @@ pub(super) struct Fonts {
     packaged: packaged::Faces,
     /// Where the characters of the field drawn last begin.
     places: Vec<UiEditPlaceV1>,
+    sent: SentPlaces,
+}
+
+/// The places that each field drawn in this frame or the last one has.
+#[derive(Default)]
+struct SentPlaces(HashMap<u32, (Vec<UiEditPlaceV1>, bool)>);
+
+impl SentPlaces {
+    /// Whether the places of a drawn field differ from the ones it has.
+    fn change(&mut self, handle: u32, places: &[UiEditPlaceV1]) -> bool {
+        let (sent, used) = self.0.entry(handle).or_default();
+        *used = true;
+        let changed = sent != places;
+        if changed {
+            sent.clear();
+            sent.extend_from_slice(places);
+        }
+        changed
+    }
+
+    /// A field that was not drawn is told its places again.
+    fn finish_frame(&mut self) {
+        self.0.retain(|_, (_, used)| std::mem::take(used));
+    }
+}
+
+/// The caret grows with the font.
+pub(super) fn caret_width(font_pixels: f32) -> f32 {
+    if font_pixels < 20. {
+        1.
+    } else if font_pixels < 40. {
+        2.
+    } else {
+        font_pixels * 0.05
+    }
 }
 
 fn fallback(
@@ -87,8 +122,14 @@ impl Fonts {
         Ok(FontFamily::Proportional)
     }
 
-    pub(super) fn places(&self) -> &[UiEditPlaceV1] {
-        &self.places
+    /// The places of the field drawn last, when its window has others.
+    pub(super) fn changed_places(&mut self, handle: u32) -> Option<&[UiEditPlaceV1]> {
+        let changed = self.sent.change(handle, &self.places);
+        changed.then_some(&self.places)
+    }
+
+    pub(super) fn finish_frame(&mut self) {
+        self.sent.finish_frame();
     }
 
     pub(super) fn draw(
@@ -139,14 +180,22 @@ impl Fonts {
         };
         let family = read(window.font_family, window.font_family_len)?;
         let face = self.resolve(painter, family, window, visit)?;
-        let text = read(window.text, window.text_len)?;
+        let mut text = read(window.text, window.text_len)?;
+        let font = FontId::new(window.font_pixels, face);
+        if edit.is_some_and(|edit| edit.hidden != 0)
+            && !painter.fonts_mut(|fonts| fonts.has_glyphs(&font, &text))
+        {
+            text = "*".repeat(text.chars().count());
+        }
         let ellipsis = window.overflow == 2;
+        let caret_width = caret_width(window.font_pixels);
         let width = if wrap || ellipsis {
-            area.width()
+            // The caret behind a full row still fits.
+            area.width() - if edit.is_some() { caret_width } else { 0. }
         } else {
             f32::INFINITY
         };
-        let mut job = LayoutJob::simple(text, FontId::new(window.font_pixels, face), color, width);
+        let mut job = LayoutJob::simple(text, font, color, width);
         let line_height = window.line_spacing;
         if line_height > 0. {
             job.sections[0].format.line_height = Some(line_height);
@@ -178,10 +227,12 @@ impl Fonts {
         };
         // Keep row UVs in atlas texels until epaint tessellates the frame.
         // The atlas can grow after another label is laid out.
-        let local_origin = egui::vec2(x, y);
+        let mut local_origin = egui::vec2(x, y);
         let marks = edit.map(|edit| {
+            local_origin = field_origin(area, galley.rect, local_origin);
             places(&galley, local_origin, &mut self.places);
-            marks(&galley, local_origin, edit)
+            local_origin -= Vec2::from(edit.scroll);
+            marks(&galley, local_origin, edit, caret_width)
         });
         let g = Arc::make_mut(&mut galley);
         g.mesh_bounds = Rect::NOTHING;
@@ -221,6 +272,18 @@ impl Fonts {
         }
         Ok(true)
     }
+}
+
+/// A text larger than its field begins at the field's edge, however it is
+/// aligned, and scrolls from there.
+fn field_origin(area: Rect, text: Rect, mut origin: Vec2) -> Vec2 {
+    if text.width() > area.width() {
+        origin.x = area.left() - text.left();
+    }
+    if text.height() > area.height() {
+        origin.y = area.top() - text.top();
+    }
+    origin
 }
 
 /// Splits the only section of a text around its selection.
@@ -268,7 +331,12 @@ fn places(galley: &Galley, origin: Vec2, places: &mut Vec<UiEditPlaceV1>) {
 }
 
 /// The areas behind selected characters, one a row, and the caret's.
-fn marks(galley: &Galley, origin: Vec2, edit: UiEditV1) -> (Vec<Rect>, Option<Rect>) {
+fn marks(
+    galley: &Galley,
+    origin: Vec2,
+    edit: UiEditV1,
+    caret_width: f32,
+) -> (Vec<Rect>, Option<Rect>) {
     let place = |character: u32, prefer_next_row| {
         let cursor = CCursor {
             index: (character as usize).into(),
@@ -302,7 +370,7 @@ fn marks(galley: &Galley, origin: Vec2, edit: UiEditV1) -> (Vec<Rect>, Option<Re
         let mut caret = place(edit.caret, true);
         // It covers the end of the character before it.
         caret.min.x -= f32::from(u8::from(edit.caret > 0));
-        caret.max.x = caret.min.x + 1.;
+        caret.max.x = caret.min.x + caret_width;
         caret
     });
     (selection, caret)

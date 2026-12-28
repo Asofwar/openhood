@@ -280,3 +280,87 @@ fn the_caret_blinks_with_the_keyboard_and_counts_characters() {
     assert_eq!((edit.selection, edit.caret), ([1, 2], u32::MAX));
     assert_eq!(edit.selection_color, 0xffc0_c0ff);
 }
+
+/// A field that wraps `ab\u{1f600}d ` in front of `efgh`, with a short row
+/// under them.
+fn rows(state: u32) -> Field {
+    let field = Field::new(&[(WRAP, 2), (STATE, state)]);
+    field.paste("ab\u{1f600}d efgh\nij");
+    let place = |row: usize, column: usize| UiEditPlaceV1 {
+        left: column as f32 * 10.,
+        top: row as f32 * 12.,
+        bottom: (row + 1) as f32 * 12.,
+    };
+    let row = |row, count| (0..count).map(move |column| place(row, column));
+    // The last places are the line break and the end of the text.
+    let places = row(0, 5).chain(row(1, 5)).chain(row(2, 3)).collect();
+    let pointer = mouse::Pointer::drawn(places);
+    lock(&field.windows)
+        .input
+        .pointers
+        .insert(field.handle, pointer);
+    field
+}
+
+const UP: i32 = 38;
+const DOWN: i32 = 40;
+
+#[test]
+fn up_and_down_keep_their_column_over_a_short_row() {
+    let field = rows(INITIAL_STATE);
+    field.key(UP, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d ef|gh\nij");
+    field.key(END, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d efgh|\nij");
+    field.key(DOWN, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d efgh\nij|");
+    // The step began in the fifth column.
+    field.key(UP, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d efgh|\nij");
+    field.key(UP, SHIFT);
+    assert_eq!(field.text(), "ab\u{1f600}d| efgh^\nij");
+    // The first row has nothing above it and reports nothing.
+    assert!(field.key(UP, 0).is_empty());
+    assert_eq!(field.text(), "ab\u{1f600}d| efgh\nij");
+    // Another step begins a new column.
+    field.key(LEFT, 0);
+    field.key(DOWN, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d efg|h\nij");
+}
+
+#[test]
+fn home_and_end_stay_in_their_row() {
+    let field = rows(INITIAL_STATE);
+    field.key(HOME, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d efgh\n|ij");
+    field.key(END, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d efgh\nij|");
+    field.key(HOME, CONTROL);
+    // The row that wraps ends in front of its last character.
+    field.key(END, SHIFT);
+    assert_eq!(field.text(), "^ab\u{1f600}d| efgh\nij");
+}
+
+#[test]
+fn a_text_that_is_not_drawn_yet_has_no_rows() {
+    let field = rows(INITIAL_STATE);
+    field.typed("k");
+    assert!(field.key(UP, 0).is_empty());
+    field.key(HOME, 0);
+    assert_eq!(field.text(), "ab\u{1f600}d efgh\nijk|");
+}
+
+#[test]
+fn a_hidden_text_shows_one_sign_a_character() {
+    let field = rows(INITIAL_STATE | HIDDEN);
+    let registry = lock(&field.windows);
+    let window = &registry.windows[&field.handle];
+    let sign = shown(window, "a\u{1f600}").unwrap();
+    assert_eq!(sign, "\u{25cf}\u{25cf}");
+    let edit = drawn(&registry, field.handle, Instant::now()).unwrap();
+    assert_ne!(edit.hidden, 0);
+    drop(registry);
+    let open = rows(INITIAL_STATE);
+    let registry = lock(&open.windows);
+    assert_eq!(shown(&registry.windows[&open.handle], "a"), None);
+}
