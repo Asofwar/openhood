@@ -67,6 +67,12 @@ impl Ended {
         let part = ticket.map(Part::from).unwrap_or_default();
         Box::new(Self { actor, part })
     }
+
+    /// Whether the last pose stays on the track. A clip a script plays
+    /// itself always holds it.
+    pub(super) fn holds_pose(&self) -> bool {
+        self.actor.paced || self.part.holds_pose
+    }
 }
 
 /// The object whose tracks are written.

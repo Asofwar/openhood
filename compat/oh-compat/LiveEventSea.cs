@@ -33,6 +33,8 @@ namespace OpenHood.Compat
         private static readonly LiveMember LevelUp = LiveMember.Method(Skill, "ForceSkillLevelUp", "Int32");
         private static readonly LiveMember LevelNeeded = LiveMember.Value("Core.Lot", "RequiredDivingLevel");
         private static readonly LiveMember StartDive = LiveMember.Value("Scuba.ScubaDive", "Singleton");
+        private static readonly LiveMember MayDive = LiveMember.Method("Scuba.ScubaDiving", "ScubaTest",
+            "Actors.Sim", "Core.Lot");
         private static readonly LiveMember PostureOf = LiveMember.Value("Actors.Sim", "Posture");
 
         private static readonly LiveMember NewShark = LiveMember.Method(Marine, "MakeRandomShark");
@@ -61,6 +63,8 @@ namespace OpenHood.Compat
 
         // The entry of a diving lot lies on the water. A visitor goes to the
         // bottom at once and dives from there with the game's own interaction.
+        // Its menu offers that only at the surface. The game too starts it
+        // without the menu when a swimmer arrives.
         internal static void Dive(LiveEvent run, object lot)
         {
             LiveEventSteps.Pack(run, Pack);
@@ -68,6 +72,7 @@ namespace OpenHood.Compat
             object sim = LiveEventSteps.Selected(run);
             var place = new[] { sim, 0, game.Call(Middle, lot), game.Get(Forward, sim), "AllowOnSlopes, AllowInSea" };
             LiveEventSteps.Require(run, (bool)game.Call(OnLevel, null, place), "no room on the bottom of the diving lot");
+            LiveEventSteps.Require(run, (bool)game.Call(MayDive, null, sim, lot), "this Sim may not dive");
             object skill = game.Call(Learn, game.Get(SkillsOf, sim), "ScubaDiving");
             int needed = (int)game.Get(LevelNeeded, lot);
             LiveEventSteps.Require(run, skill != null
@@ -93,7 +98,11 @@ namespace OpenHood.Compat
                 if (!asked)
                 {
                     asked = true;
-                    run.InTask(() => dive = LiveEventSteps.Interact(run, StartDive, sim, sim));
+                    run.InTask(() =>
+                    {
+                        dive = LiveEventSteps.Create(run, game.Get(StartDive), sim, sim);
+                        LiveEventSteps.Enqueue(run, dive, sim);
+                    });
                 }
                 return dive == null || queue.Contains(dive) ? "is about to dive" : run.End("the dive ended before it began");
             });

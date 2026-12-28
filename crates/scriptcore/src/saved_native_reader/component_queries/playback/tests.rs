@@ -442,6 +442,39 @@ fn non_yielding_replaces_the_track_and_keeps_its_final_pose() {
     assert!(!owner.has_pose());
 }
 
+/// A mermaid puts on her tail with a clip above the clips of her body. She
+/// dived with that clip's last pose, which kept her at the surface.
+#[test]
+fn a_clip_above_the_others_leaves_with_its_last_pose_unless_it_holds_it() {
+    let shown = |holds_pose, below: bool| {
+        let mut tracks = AnimationTracks::default();
+        if below {
+            tracks.hold(10_000, key(7));
+        }
+        let ticket = ActiveClip {
+            holds_pose,
+            ..ActiveClip::default()
+        };
+        let mut clip = actor(8, 1., false);
+        clip.paced = false;
+        tracks.queue_sacs(20_000, clip, 5, Arc::new(ticket));
+        // The clip is over on this update and its pose is still drawn.
+        tracks.advance(0.6);
+        assert!(tracks.has(20_000));
+        tracks.advance(0.1);
+        assert_eq!(
+            tracks.has(20_000),
+            tracks.playback.tracks.contains_key(&20_000)
+        );
+        let shown = tracks.samples.iter().map(|sample| sample.priority);
+        shown.collect::<Vec<_>>()
+    };
+    assert_eq!(shown(false, true), [10_000]);
+    assert_eq!(shown(true, true), [10_000, 20_000]);
+    // Nothing else to show: the pose waits for another track.
+    assert_eq!(shown(false, false), [20_000]);
+}
+
 #[test]
 fn yielding_queues_one_successor_and_reports_replaced_waiters_once() {
     let mut tracks = AnimationTracks::default();
