@@ -146,11 +146,27 @@ namespace OpenHood.Compat
             object instance = game.Call(CreateFrom, definition, new[] { parameters });
             Require(run, instance != null, Owner(definition) + " made no interaction");
             if (!game.Type("Interactions.IImmediateInteraction").IsInstanceOfType(instance))
-                Require(run, (bool)game.Call(AddToQueue, game.Get(Queue, actor), instance),
-                    "the queue of " + game.Name(actor) + " did not take " + Owner(definition));
+                Enqueue(run, instance, actor);
             else if (!(bool)game.Call(RunNow, instance))
                 throw run.Refuse(Owner(definition) + " passed its test, ran and returned False");
             return instance;
+        }
+
+        // For an interaction whose test wants the player's click.
+        internal static object Create(LiveEvent run, object definition, object target, object actor)
+        {
+            var game = run.Game;
+            object pair = game.Call(NewPair, null, definition, target);
+            object instance = game.Call(CreateFrom, definition, game.Call(NewParameters, null, pair, actor,
+                game.Call(NewPriority, null, "UserDirected"), false, true));
+            Require(run, instance != null, Owner(definition) + " made no interaction");
+            return instance;
+        }
+
+        internal static void Enqueue(LiveEvent run, object instance, object actor)
+        {
+            Require(run, (bool)run.Game.Call(AddToQueue, run.Game.Get(Queue, actor), instance),
+                "the queue of " + run.Game.Name(actor) + " did not take " + instance.GetType().Name);
         }
 
         internal static object Interact(LiveEvent run, LiveMember singleton, object target, object actor)
@@ -278,7 +294,8 @@ namespace OpenHood.Compat
         }
 
         // Interactions of one type that the call put into the queue of any Sim.
-        internal static void Interactions(LiveEvent run, string type, Action start)
+        // The action over runs once they are gone.
+        internal static void Interactions(LiveEvent run, string type, Action start, Action over = null)
         {
             var game = run.Game;
             var kind = game.Type(type);
@@ -305,6 +322,8 @@ namespace OpenHood.Compat
                     if (now.ContainsKey(item.Key))
                         left.Add(game.Name(item.Value) + (ReferenceEquals(Entries(game, item.Value)[0], item.Key)
                             ? " runs " : " waits for ") + kind.Name);
+                if (left.Count == 0 && over != null)
+                    over();
                 return left.Count == 0 ? run.End(kind.Name + " left the queue") : string.Join(", ", left.ToArray());
             });
         }

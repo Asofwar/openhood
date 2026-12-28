@@ -380,7 +380,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         Ok(None)
     };
     match built {
-        Ok(None) => {}
+        Ok(None) => staged.reader.shape_decks(),
         Ok(Some(rebuilt)) => {
             let refused = &rebuilt.refused;
             let _ = writeln!(

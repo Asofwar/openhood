@@ -63,7 +63,7 @@ fn cell([width, depth, count]: [u32; 3], [x, z]: [u32; 2], layer: u32) -> Result
 }
 
 impl Workspace {
-    fn mask(&mut self, at: [u32; 2], layer: u32, sectors: u8, add: bool) -> Result<()> {
+    pub(super) fn mask(&mut self, at: [u32; 2], layer: u32, sectors: u8, add: bool) -> Result<()> {
         let data = self.stream(floors::floor_mask_key(self.lot))?;
         let dimensions = FloorMask::parse(data)?.dimensions();
         let offset = 16 + cell(dimensions, at, layer)?;

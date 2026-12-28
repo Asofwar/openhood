@@ -31,6 +31,7 @@ const OBJECT_PRODUCT: u32 = 4;
 const CEILING_PRODUCT: u32 = 21;
 const PRICE: u32 = 5;
 const FIRE_TYPE: u32 = 7;
+const MODEL_KEY: u32 = 23;
 const INSTANCE_NAME: u32 = 24;
 const WALL_PLACEMENT_FLAGS: u32 = 31;
 const PET_CANNOT_SIT_UNDER: u32 = 32;
@@ -403,6 +404,34 @@ pub(crate) unsafe fn generic(
             };
             unsafe { instance.cast::<u64>().write_unaligned(mask) };
         }
+        MODEL_KEY if key.type_id != types::OBJD => {}
+        MODEL_KEY
+            if [word, instance, group, type_id]
+                .iter()
+                .all(|p| !p.is_null()) =>
+        {
+            drop(products);
+            let model = match model_key(&object) {
+                Ok(model) => model,
+                Err(error) => {
+                    eprintln!("{GENERIC}: model of product {key}: {error:#}");
+                    record_unimplemented(GENERIC);
+                    return ptr::null_mut();
+                }
+            };
+            // Without a model the caller keeps its key.
+            unsafe {
+                word.cast::<u32>()
+                    .write_unaligned(u32::from(model.is_some()))
+            };
+            if let Some(model) = model {
+                unsafe {
+                    instance.cast::<u64>().write_unaligned(model.instance);
+                    group.cast::<u32>().write_unaligned(model.group);
+                    type_id.cast::<u32>().write_unaligned(model.type_id);
+                }
+            }
+        }
         // Pattern-only getters leave output arguments intact on objects.
         15 | 16 => {}
         25 | 27 if !word.is_null() => {
@@ -420,6 +449,17 @@ pub(crate) unsafe fn generic(
         _ => record_unimplemented(GENERIC),
     }
     ptr::null_mut()
+}
+
+/// The model that the product's script object (OBJK) names.
+fn model_key(object: &objd::Object) -> Result<Option<Tgi>> {
+    let Some(link) = object.model_link else {
+        return Ok(None);
+    };
+    let Some(bytes) = crate::object_factory::saved_or_catalog(link)? else {
+        return Ok(None);
+    };
+    Ok(objd::parse_objk(&bytes)?)
 }
 
 fn product_word(operation: u32, object: &objd::Object) -> Option<u32> {
@@ -750,6 +790,73 @@ mod tests {
             assert_eq!(check_object_placement(handle, 21), 0);
             assert_eq!(check_object_placement(handle, 0), 0);
         }
+    }
+
+    /// `RelicStoreRegister` of the holiday towns asks for the model when it is
+    /// created. Without the operation each register ends in a refusal.
+    #[test]
+    #[cfg(native_stubs)]
+    fn a_product_names_the_model_of_its_script_object() -> Result<()> {
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0x0800_0000,
+            instance,
+        };
+        let words = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let model = key(types::VPXY, 0x2_0000_0005);
+        let mut writer = oh_dbpf::PackageWriter::new();
+        for (instance, name) in [(5, b"modelKey"), (6, b"otherKey")] {
+            let mut body = vec![0, 1];
+            body.extend(words(&[8]));
+            body.extend(name);
+            body.push(1);
+            body.extend(words(&[0]));
+            let mut objk = words(&[7, 4 + body.len() as u32, 20]);
+            objk.extend(body);
+            objk.extend(words(&[1, model.type_id, model.group, 5, 2]));
+            writer.add(key(types::OBJK, instance), &objk, false)?;
+        }
+        let package = oh_dbpf::Package::from_bytes(writer.finish()?)?;
+        let _mount = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let ask = |kind, link| {
+            let object = objd::Object {
+                model_link: link,
+                ..Default::default()
+            };
+            let product = Product::new(key(kind, 1), object);
+            let handle = PRODUCTS.lock().unwrap().retain(product).unwrap();
+            let (mut word, mut id, mut group, mut type_id) = (9_u32, 10_u64, 11_u32, 12_u32);
+            unsafe {
+                generic(
+                    handle,
+                    MODEL_KEY,
+                    ptr::from_mut(&mut word).cast(),
+                    ptr::from_mut(&mut id).cast(),
+                    ptr::from_mut(&mut group).cast(),
+                    ptr::from_mut(&mut type_id).cast(),
+                    ptr::null_mut(),
+                )
+            };
+            PRODUCTS.lock().unwrap().live.remove(&handle);
+            (word, id, group, type_id)
+        };
+        let link = |instance| Some(key(types::OBJK, instance));
+        let found = (1, model.instance, model.group, model.type_id);
+        assert_eq!(ask(types::OBJD, link(5)), found);
+        // An object without a model clears only the word.
+        for absent in [link(6), None] {
+            assert_eq!(ask(types::OBJD, absent), (0, 10, 11, 12));
+        }
+        assert_eq!(ask(types::ROOF_STYLE, link(5)), (9, 10, 11, 12));
+        Ok(())
     }
 
     #[test]

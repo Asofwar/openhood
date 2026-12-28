@@ -54,6 +54,37 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         Ok(rebuild(reader, moved))
     }
+
+    /// Builds the areas of the pools and platforms that a world of the original
+    /// keeps without a shape.
+    pub(crate) fn shape_decks(&self) {
+        let start = std::time::Instant::now();
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let active = readers.active.as_mut();
+        let Some(reader) = active.filter(|reader| reader.handle == self.handle) else {
+            return;
+        };
+        let built = shape_decks(reader);
+        if built != EditedLots::default() {
+            eprintln!(
+                "Built the shapes of pools and platforms in {:.0?}: lots {:016X?}, refused {:016X?}",
+                start.elapsed(),
+                built.rebuilt,
+                built.refused
+            );
+        }
+    }
+}
+
+/// The original builds the areas of the pools and platforms of every lot that it
+/// loads. A saved shape shows them, but Hidden Springs came without those of its
+/// pools: as long as one is unknown, nothing can be placed on its lot.
+pub(in crate::saved_native_reader) fn shape_decks(reader: &mut Reader) -> EditedLots {
+    let mut built = EditedLots::default();
+    settle_decks(reader, &mut built, deck_owners::shape);
+    built
 }
 
 pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]) -> EditedLots {
@@ -114,7 +145,7 @@ pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]
     }
     edited.refused.extend(close_shapes(reader, &edited.removed));
     follow_doors(reader, moved, &mut edited);
-    settle_decks(reader, &mut edited);
+    settle_decks(reader, &mut edited, deck_owners::restore);
     edited
 }
 
@@ -217,9 +248,13 @@ fn follow_doors(reader: &mut Reader, moved: &[u64], edited: &mut EditedLots) {
     }
 }
 
-/// Lays the passages and areas of the platforms and pools, whose saved ones are of an
-/// earlier moment. A lot that cannot be built with them gets its passages back.
-fn settle_decks(reader: &mut Reader, edited: &mut EditedLots) {
+/// Brings the platforms and pools of each lot up to date with `settle`, which tells
+/// whether something was not there yet. A lot that cannot be built with them gets its passages back.
+fn settle_decks(
+    reader: &mut Reader,
+    edited: &mut EditedLots,
+    settle: fn(&mut Reader, u64) -> Result<bool>,
+) {
     let lots = deck_owners::lots(reader).unwrap_or_else(|error| {
         eprintln!("Cannot find the saved platforms and pools: {error:#}");
         Vec::new()
@@ -233,7 +268,7 @@ fn settle_decks(reader: &mut Reader, edited: &mut EditedLots) {
         }
         let portals = routing.portals_on(lot);
         let edits = reader.portal_edits.lot_edits(lot);
-        let table = match deck_owners::restore(reader, lot) {
+        let table = match settle(reader, lot) {
             Ok(false) => continue,
             Ok(true) => query_world(reader, RouteFilter::default(), |world| {
                 prepare_lot(world, lot, true)

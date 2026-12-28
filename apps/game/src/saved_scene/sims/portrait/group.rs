@@ -259,10 +259,7 @@ impl Scene {
         for member in poses::resolve(request.members, vfs)? {
             let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
             let mut model = member.model;
-            let style = occult::Style {
-                state: member.occult,
-                shaders: std::mem::take(&mut model.shaders),
-            };
+            let look = (member.occult, std::mem::take(&mut model.shaders));
             let palette = member.palette;
             for (vertex, influence) in model.mesh.vertices.iter().zip(&model.influences) {
                 let position = influence.position(vertex.position, &palette)?;
@@ -275,7 +272,7 @@ impl Scene {
             pipelines
                 .skinning
                 .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
-            models.push((mesh, Some(actor.skin), Some(style)));
+            models.push((mesh, Some(actor.skin), Some(look)));
         }
         if let Some(object) = request.backdrop {
             let (mesh, lower, upper) = backdrop(object, vfs, gpu, preview)?;
@@ -297,8 +294,12 @@ impl Scene {
             10 => "ThumbnailServobot",
             _ => "ThumbnailSim",
         };
-        for (mesh, _, style) in &mut models {
-            if let Some(style) = style {
+        for (mesh, _, look) in &mut models {
+            if let Some((state, shaders)) = look {
+                let style = occult::Style {
+                    state: *state,
+                    shaders,
+                };
                 style.apply(mesh, profile, &view, vfs, gpu, preview)?;
             }
         }

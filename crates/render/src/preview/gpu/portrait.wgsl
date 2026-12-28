@@ -53,7 +53,15 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
         }
         case 4u: { t[1] = vec4(n.z); }
         case 5u: { t[4] = uv; }
-        case 6u: { t[1] = vec4(base.a); }
+        case 6u: {
+            // The coat lies flat, like the one of a living animal: a strand
+            // stays at its root and nothing covers the skin.
+            t[0] = vec4(0.);
+            t[1] = view;
+            t[4] = vec4(input.uv, 0.75, 1.);
+            t[5] = vec4(input.uv, 1., 1.);
+            t[6] = normal;
+        }
         default: {}
     }
     if style != 3u && base.a < 0.3 { discard; }
@@ -76,13 +84,17 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
             case 7u: { v = vec4(inverseSqrt(max(abs(a.x), 1e-20))); }
             case 8u: { v = vec4(dot(a.xyz, b.xyz)); }
             case 18u: { v = mix(c, b, a); }
+            case 32u: { v = vec4(pow(abs(a.x), b.x)); }
             case 36u: { v = vec4(normalize(a.xyz), 1.); }
             case 65u: {
                 if any(r[dst & 7u].xyz < vec3(0.)) { discard; }
                 continue;
             }
             case 66u: {
-                if (ins.w & 1u) == 0u && portrait.header.w == 3u {
+                if style == 6u && (ins.w & 2u) != 0u {
+                    // The place along a strand, then the depth of the layers.
+                    v = vec4(select(1., 0., (ins.w & 1u) != 0u));
+                } else if (ins.w & 1u) == 0u && portrait.header.w == 3u {
                     v = textureSampleLevel(portrait_probe, diffuse_sampler, a.xyz, 0.);
                 } else if (ins.w & 1u) == 0u && style == 3u {
                     v = textureSampleLevel(portrait_pattern, diffuse_sampler, a.xy, 0.);
@@ -102,5 +114,8 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
             r[dst & 7u] = select(r[dst & 7u], v, mask);
         }
     }
-    return vec4(encode_lighting(color.rgb).rgb, saturate(color.a));
+    // The programs write how much a surface glows into alpha, most of them
+    // none. A portrait needs its shape there. The eyes of an alien are plain
+    // black with no glow and stay black.
+    return vec4(encode_lighting(color.rgb).rgb, 1.);
 }

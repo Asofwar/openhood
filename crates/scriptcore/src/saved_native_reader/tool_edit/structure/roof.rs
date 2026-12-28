@@ -335,6 +335,7 @@ mod tests {
             size: [12; 2],
             levels: [0, 2],
             version: 69,
+            buildable: true,
             heights: Vec::new(),
             keys: Default::default(),
             key_data,

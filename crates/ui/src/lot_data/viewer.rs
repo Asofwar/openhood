@@ -2651,6 +2651,12 @@ impl OpenLot {
         self.characters.get_mut(&id).map(|(mesh, _)| mesh)
     }
 
+    /// The character stream together with the files that its materials need.
+    pub fn actor_mesh_and_assets(&mut self, id: u32) -> Option<(&mut GpuMesh, &Vfs)> {
+        let (mesh, _) = self.characters.get_mut(&id)?;
+        Some((mesh, self.assets.vfs()))
+    }
+
     /// Drops both the GPU geometry and the corresponding simulation snapshot.
     pub fn remove_actor(&mut self, id: u32) {
         self.characters.remove(&id);

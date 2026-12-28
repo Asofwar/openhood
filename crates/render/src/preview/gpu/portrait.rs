@@ -1,5 +1,6 @@
 //! Bounded register programs used by the installed portrait materials.
-//! Only straight-line arithmetic and two texture samplers are supported.
+//! Only straight-line arithmetic and two texture samplers are supported. The
+//! coat of a pet has two more, for the strands and the depth of its layers.
 //! Source tokens never become executable code or shader source.
 use super::*;
 
@@ -34,13 +35,15 @@ fn register(token: u32) -> (u32, usize) {
     )
 }
 
-fn operand(token: u32) -> bool {
+fn operand(token: u32, samplers: usize) -> bool {
     token & 0x2000 == 0
         && token >> 24 & 15 <= 1
-        && matches!(
-            register(token),
-            (0 | 1 | 3, 0..=7) | (2, 0..=15) | (10, 0..=1)
-        )
+        && match register(token) {
+            (0 | 1 | 3, slot) => slot < 8,
+            (2, slot) => slot < 16,
+            (10, slot) => slot < samplers,
+            _ => false,
+        }
 }
 
 impl PortraitProgram {
@@ -68,6 +71,8 @@ impl PortraitProgram {
         let mut rest = data.get(12..)?;
         let mut result = Self::zeroed();
         result.header[1] = surface as u32;
+        let coat = surface == PortraitSurface::GhostFur;
+        let samplers = if coat { 4 } else { 2 };
         let mut color = 0;
         while !rest.is_empty() {
             let header = word(rest)?;
@@ -109,6 +114,7 @@ impl PortraitProgram {
                 65 => 1,
                 1 | 6 | 7 | 36 => 2,
                 2 | 5 | 8 | 66 => 3,
+                32 if coat => 3,
                 4 | 18 | 88 | 90 => 4,
                 _ => return None,
             };
@@ -125,7 +131,12 @@ impl PortraitProgram {
                 (8, 0) if code != 65 => color |= op[1] >> 16 & 15,
                 _ => return None,
             }
-            if !op[2..=n].iter().copied().all(operand) || code == 66 && register(op[3]).0 != 10 {
+            if !op[2..=n]
+                .iter()
+                .copied()
+                .all(|token| operand(token, samplers))
+                || code == 66 && register(op[3]).0 != 10
+            {
                 return None;
             }
             result.header[0] += 1;
@@ -299,6 +310,13 @@ impl PreviewRenderer {
     }
 }
 
+impl GpuMesh {
+    /// Gives every part its own material back in portraits.
+    pub fn clear_portrait_effects(&mut self) {
+        self.portrait.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +346,33 @@ mod tests {
         assert_eq!(program.constants[1], [3.; 4]);
         data[36] = 0xff;
         assert!(PortraitProgram::parse(&data, PortraitSurface::Eyes).is_none());
+    }
+
+    #[test]
+    fn only_a_coat_has_strands_and_a_power() {
+        let program = |sampler: u32| {
+            let words = [
+                0xffff0200u32,
+                0x03000042,
+                0x800f0000,
+                0xb0e40000,
+                0xa0e40800 | sampler,
+                0x03000020,
+                0x800f0000,
+                0x80000000,
+                0x80000000,
+                0x02000001,
+                0x800f0800,
+                0x80e40000,
+                0xffff,
+            ];
+            let mut data = b"PSHD".to_vec();
+            data.extend((words.len() as u32 * 4).to_le_bytes());
+            data.extend(words.into_iter().flat_map(u32::to_le_bytes));
+            data
+        };
+        assert!(PortraitProgram::parse(&program(3), PortraitSurface::GhostFur).is_some());
+        assert!(PortraitProgram::parse(&program(4), PortraitSurface::GhostFur).is_none());
+        assert!(PortraitProgram::parse(&program(1), PortraitSurface::GhostHorse).is_none());
     }
 }

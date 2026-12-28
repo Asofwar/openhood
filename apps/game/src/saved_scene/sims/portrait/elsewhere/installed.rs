@@ -145,6 +145,21 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
             let seen = pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
             assert!(seen > 0 && seen < 64 * 64, "{seen} pixels");
 
+            // After a death the queue shows the ghost. The living look of the
+            // same model must come back for the next portrait.
+            let dead = UiImageV1 { pose: 11, ..layer };
+            let dead = Request::new(&dead, &models).context("no model for the ghost")?;
+            let ghost = portraits.portrait(dead, vfs, gpu, &render.preview)?;
+            assert!(ghost != pixels);
+            let shape = |pixels: &[u8]| pixels.chunks_exact(4).filter(|p| p[3] == 255).count();
+            let (dead, living) = (shape(&ghost), shape(&pixels));
+            assert!(
+                dead * 2 > living,
+                "{dead} pixels of a ghost, {living} of the living"
+            );
+            let again = portraits.portrait(request, vfs, gpu, &render.preview)?;
+            assert!(again == pixels, "the ghost left its look on the model");
+
             // A lot opens with the second Sim, then the HUD drops the first.
             let (_, models) = frame(&mut portraits, &[FIRST, SECOND], &HashSet::from([SECOND.0]))?;
             assert_eq!(models.len(), 1);

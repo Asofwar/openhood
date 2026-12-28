@@ -5,6 +5,8 @@ use oh_render::preview::{prepare_texture, GhostSurface, PortraitProgram, Portrai
 use oh_scriptcore::thumbnail_frame::ghost;
 use oh_ui::lot_data::installed::portrait_lights;
 
+#[cfg(test)]
+mod installed;
 mod programs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,12 +60,19 @@ fn surface(change: Change, shader: u32) -> Option<PortraitSurface> {
     None
 }
 
-pub(super) struct Style {
+pub(super) struct Style<'a> {
     pub state: u32,
-    pub shaders: Vec<u32>,
+    pub shaders: &'a [u32],
 }
 
-impl Style {
+impl<'a> Style<'a> {
+    pub(super) fn ghost(kind: u16, shaders: &'a [u32]) -> Self {
+        Self {
+            state: u32::from(kind) | 1 << 16,
+            shaders,
+        }
+    }
+
     pub(super) fn apply(
         &self,
         mesh: &mut GpuMesh,
@@ -112,7 +121,10 @@ impl Style {
                 program.set_constant(9, material.colors[1]);
                 // LightingTweaks.w scales the cubemap. The private CAS
                 // probe is already authored at the desired exposure.
-                if kind == PortraitSurface::GhostHorse {
+                if matches!(
+                    kind,
+                    PortraitSurface::GhostHorse | PortraitSurface::GhostFur
+                ) {
                     program.set_constant(10, material.tint);
                     program.set_constant(11, [0., 0., 0., 1.]);
                 } else {
