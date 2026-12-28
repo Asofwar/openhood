@@ -44,6 +44,8 @@ enum Action {
     Wheel(f32),
     Key(Key, bool),
     Modifier(Modifiers, bool),
+    /// Characters as the keyboard gives them, one after the other.
+    Text(String),
     Picture(String),
     /// What the close button of the window and Alt+F4 do for a player.
     CloseButton,
@@ -126,6 +128,7 @@ fn parse_step(line: &str) -> Result<Step> {
         ),
         ["press", key] => parse_key(key, true)?,
         ["release", key] => parse_key(key, false)?,
+        ["text", ..] if words.len() > 1 => Action::Text(words[1..].join(" ")),
         ["picture", name] => {
             ensure!(
                 name.bytes()
@@ -261,6 +264,10 @@ impl Player {
                     };
                     raw.events.push(Event::ModifiersChanged(self.modifiers));
                 }
+                Action::Text(text) => raw.events.extend(
+                    text.chars()
+                        .map(|character| Event::Text(character.to_string())),
+                ),
                 Action::Picture(name) => {
                     orders.push(Order::Picture(self.folder.join(name + ".png")));
                 }
@@ -415,6 +422,13 @@ mod tests {
     }
 
     #[test]
+    fn text_is_typed_one_character_after_the_other() {
+        let mut player = Player::new(script("0 text Ян Ли  # a name"));
+        let typed = ["Я", "н", " ", "Л", "и"].map(|text| Event::Text(text.into()));
+        assert_eq!(feed(&mut player, 0, vec![]).0, typed);
+    }
+
+    #[test]
     fn a_script_with_a_mistake_is_refused_with_its_line() {
         for (text, line) in [
             ("0 move 1", 1),
@@ -428,6 +442,7 @@ mod tests {
             ("0 press Hyper", 1),
             ("0 picture ../a", 1),
             ("0 type hello", 1),
+            ("0 text", 1),
         ] {
             let error = format!("{:#}", parse(text).unwrap_err());
             assert!(

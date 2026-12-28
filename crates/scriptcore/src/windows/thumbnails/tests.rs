@@ -356,6 +356,30 @@ fn the_placeholder_survives_its_script_handle_and_its_references_are_released() 
     assert!(registry.images.is_empty());
 }
 
+/// Two quick changes of a look leave a picture behind that was never drawn.
+#[test]
+fn an_unfinished_placeholder_shows_its_own() {
+    let mut registry = WindowRegistry::new();
+    let mut add = |instance, placeholder, state| {
+        let mut req = request();
+        req.source.instance = instance;
+        req.placeholder = placeholder;
+        let mut image = Thumbnail::new(0, req, &Sizes::default(), None).unwrap();
+        image.variants[0].state = state;
+        registry.register_thumbnail(image).unwrap()
+    };
+    let drawn = add(1, 0, State::Packed(Arc::from(&[1u8][..])));
+    let skipped = add(2, drawn, State::NeedsRender);
+    let failed = add(3, skipped, State::Failed);
+    let first = add(4, 0, State::Pending);
+    let instance = |handle| registry.shown_key(handle).unwrap().instance;
+    for handle in [drawn, skipped, failed] {
+        assert_eq!(instance(handle), 1);
+    }
+    assert_eq!(instance(first), 4);
+    assert!(registry.shown_key(0).is_none());
+}
+
 #[test]
 fn malformed_and_truncated_ini_data_stays_bounded() {
     for bytes in [

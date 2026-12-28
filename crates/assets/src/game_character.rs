@@ -25,7 +25,7 @@ use crate::{
 mod eyes;
 mod pelt;
 mod stand_in;
-pub use eyes::{EyePaint, EyeTint, FaceLayer};
+pub use eyes::{EyePaint, EyeTint, SkinLayer, TattooPaint, TattooPicture};
 pub use pelt::{AnimalBody, Hair, PetCoat};
 pub use stand_in::replace_missing_parts;
 

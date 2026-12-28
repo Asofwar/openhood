@@ -8,7 +8,7 @@ use std::{
 
 use oh_assets::{character_assembly, game_character, AssetServer};
 use oh_dbpf::Package;
-use oh_formats::{clip, lot, saved_outfits, sim_presets, types};
+use oh_formats::{character_materials::SkinRegion, clip, lot, saved_outfits, sim_presets, types};
 use oh_render::preview::Vertex;
 use oh_vfs::GameInstall;
 
@@ -142,7 +142,7 @@ fn installed_saved_models() -> Result<()> {
             hair += usize::from(character.human_hair(vfs, *key).is_some());
         }
         coat += character.pet_coat(vfs)?.layers.len();
-        face += character.face_layers(vfs)?.len();
+        face += character.skin_layers(vfs, SkinRegion::Face)?.len();
         for key in &character.material_issues {
             let category = character
                 .outfit

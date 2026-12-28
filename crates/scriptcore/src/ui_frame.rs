@@ -201,6 +201,24 @@ pub type GetUiEditV1 = unsafe extern "C" fn(u32, *mut UiEditV1) -> i32;
 pub const UI_EDIT_SYMBOL_V1: &[u8] = b"oh_ui_edit_v1\0";
 pub const TEXT_EDIT_CLASS: u32 = 0x6f42_b4f0;
 
+/// Where one character of a drawn text field begins, in units of its window.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiEditPlaceV1 {
+    pub left: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+/// A window and one place more than its text has characters.
+pub type SetUiEditPlacesV1 = unsafe extern "C" fn(u32, *const UiEditPlaceV1, usize);
+pub const UI_EDIT_PLACES_SYMBOL_V1: &[u8] = b"oh_ui_edit_places_v1\0";
+
+/// Writes the selected text of the active field in UTF-8 and returns its
+/// length, zero without one. A first argument of one cuts it. Text that does
+/// not fit is neither written nor cut.
+pub type CopyUiTextV1 = unsafe extern "C" fn(u8, *mut u8, usize) -> usize;
+pub const COPY_UI_TEXT_SYMBOL_V1: &[u8] = b"oh_ui_copy_text_v1\0";
+
 /// Typed characters, or with a last argument of one the pasted clipboard, in
 /// UTF-8. Returns 0 on invalid text, 1 on admission, 2 when a text field takes
 /// it.

@@ -3,6 +3,7 @@
 //! one.
 use super::*;
 
+pub(super) mod mouse;
 pub(super) mod typing;
 
 #[cfg(test)]

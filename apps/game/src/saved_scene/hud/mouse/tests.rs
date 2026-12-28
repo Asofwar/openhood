@@ -537,3 +537,23 @@ fn text_and_held_keys_reach_a_field_in_order() -> Result<()> {
     assert_eq!(SENT.take(), ["65:1", "\u{444}:0", "65:2", "Goth:1"]);
     Ok(())
 }
+
+/// The host asks for the selected text and holds the clipboard.
+#[test]
+fn a_copy_and_a_cut_ask_for_the_selected_text() -> Result<()> {
+    thread_local! {
+        static SENT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    unsafe extern "C" fn copy(cut: u8, out: *mut u8, len: usize) -> usize {
+        SENT.with_borrow_mut(|sent| sent.push(cut));
+        assert!(len >= 4);
+        // SAFETY: the layer lends `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(b"Goth".as_ptr(), out, 4) };
+        4
+    }
+    let mut layer = layer(true);
+    layer.source.copy_text = Some(copy);
+    submit(&mut layer, vec![egui::Event::Copy, egui::Event::Cut])?;
+    assert_eq!(SENT.take(), [0, 1]);
+    Ok(())
+}

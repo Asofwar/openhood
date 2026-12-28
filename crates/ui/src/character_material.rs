@@ -2,13 +2,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use oh_assets::game_character::{self, EyeTint, FaceLayer, GameCharacter, Hair};
+use oh_assets::game_character::{self, EyeTint, GameCharacter, Hair, SkinLayer};
 use oh_dbpf::Tgi;
-use oh_formats::character_materials::{Complate, PatternColor};
+use oh_formats::character_materials::{Complate, PatternColor, SkinRegion};
 use oh_render::{
     character_material::{
         apply_animal_body, apply_eye_mask, apply_face_detail, apply_face_tint, apply_hair,
-        paint_pelt, prepare_fabric, prepare_solid_eye, Fabric, FabricColor, Marking, PeltLayer,
+        apply_tattoo, paint_pelt, prepare_fabric, prepare_solid_eye, Fabric, FabricColor, Marking,
+        PeltLayer, TattooLayer,
     },
     preview::{prepare_texture, PreparedTexture},
 };
@@ -122,20 +123,44 @@ impl CharacterPaint<'_> {
         Ok(None)
     }
 
-    /// Apply eye, brow, facial hair and makeup layers over the TONE detail.
-    pub fn paint_face(&self, game: &GameCharacter, base: &mut PreparedTexture) -> Result<()> {
+    /// Apply the layers of one skin atlas over the TONE detail: eyes, brows,
+    /// facial hair and makeup, or tattoos and body hair.
+    pub fn paint_skin(
+        &self,
+        game: &GameCharacter,
+        region: SkinRegion,
+        base: &mut PreparedTexture,
+    ) -> Result<()> {
         let read = |key| self.image(key);
-        for layer in game.face_layers(self.0)? {
+        for layer in game.skin_layers(self.0, region)? {
             match layer {
-                FaceLayer::Hair(hair) => apply_face_detail(base, &self.prepare_hair(&hair)?)?,
-                FaceLayer::Tint {
+                SkinLayer::Hair(hair) => apply_face_detail(base, &self.prepare_hair(&hair)?)?,
+                SkinLayer::Tint {
                     overlay,
                     color,
                     opacity,
                 } => {
                     apply_face_tint(base, &read(overlay)?, color, opacity)?;
                 }
-                FaceLayer::Overlay(paint) => {
+                SkinLayer::Tattoo(paint) => {
+                    let masks = paint
+                        .pictures
+                        .iter()
+                        .map(|picture| read(picture.mask))
+                        .collect::<Result<Vec<_>>>()?;
+                    let layers: Vec<_> = paint
+                        .pictures
+                        .iter()
+                        .zip(&masks)
+                        .map(|(picture, mask)| TattooLayer {
+                            mask,
+                            colors: picture.colors,
+                            area: picture.area,
+                        })
+                        .collect();
+                    apply_tattoo(base, &layers, (paint.opacity, paint.area))?;
+                }
+                SkinLayer::Overlay(paint) => {
                     let overlay = read(paint.overlay)?;
                     match paint.tint {
                         EyeTint::Solid(color) => {

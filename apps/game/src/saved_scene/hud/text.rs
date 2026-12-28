@@ -11,7 +11,7 @@ use eframe::egui::{
     text::{CCursor, LayoutJob},
     Align, Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Vec2,
 };
-use oh_scriptcore::ui_frame::{UiEditV1, UiWindowV1, VisitUiFontV1};
+use oh_scriptcore::ui_frame::{UiEditPlaceV1, UiEditV1, UiWindowV1, VisitUiFontV1};
 
 use super::geometry::{tint, Plane};
 
@@ -23,6 +23,8 @@ mod system;
 pub(super) struct Fonts {
     families: HashMap<(String, bool, bool), Option<FontFamily>>,
     packaged: packaged::Faces,
+    /// Where the characters of the field drawn last begin.
+    places: Vec<UiEditPlaceV1>,
 }
 
 fn fallback(
@@ -83,6 +85,10 @@ impl Fonts {
             }
         }
         Ok(FontFamily::Proportional)
+    }
+
+    pub(super) fn places(&self) -> &[UiEditPlaceV1] {
+        &self.places
     }
 
     pub(super) fn draw(
@@ -173,7 +179,10 @@ impl Fonts {
         // Keep row UVs in atlas texels until epaint tessellates the frame.
         // The atlas can grow after another label is laid out.
         let local_origin = egui::vec2(x, y);
-        let marks = edit.map(|edit| marks(&galley, local_origin, edit));
+        let marks = edit.map(|edit| {
+            places(&galley, local_origin, &mut self.places);
+            marks(&galley, local_origin, edit)
+        });
         let g = Arc::make_mut(&mut galley);
         g.mesh_bounds = Rect::NOTHING;
         for row in &mut g.rows {
@@ -240,13 +249,36 @@ fn color_selection(job: &mut LayoutJob, [start, end]: [u32; 2], color: Color32) 
     }
 }
 
+/// Where each character begins and the last one ends. A character that a wrap
+/// brought to a new row begins there and not at the end of the row before.
+fn places(galley: &Galley, origin: Vec2, places: &mut Vec<UiEditPlaceV1>) {
+    places.clear();
+    let last = galley.rows.len().saturating_sub(1);
+    for (index, row) in galley.rows.iter().enumerate() {
+        let area = row.rect().translate(origin);
+        let begins = row.glyphs.iter().map(|glyph| glyph.pos.x);
+        // The line break and the end of the text have no glyph.
+        let end = (row.ends_with_newline || index == last).then_some(row.size.x);
+        places.extend(begins.chain(end).map(|x| UiEditPlaceV1 {
+            left: x + row.pos.x + origin.x,
+            top: area.min.y,
+            bottom: area.max.y,
+        }));
+    }
+}
+
 /// The areas behind selected characters, one a row, and the caret's.
 fn marks(galley: &Galley, origin: Vec2, edit: UiEditV1) -> (Vec<Rect>, Option<Rect>) {
-    let place = |character: u32| {
-        let cursor = CCursor::new(character as usize);
+    let place = |character: u32, prefer_next_row| {
+        let cursor = CCursor {
+            index: (character as usize).into(),
+            prefer_next_row,
+        };
         galley.pos_from_cursor(cursor).translate(origin)
     };
-    let [first, last] = edit.selection.map(place);
+    // At a wrap a selection begins on the new row and ends on the old one.
+    let [first, last] = edit.selection;
+    let (first, last) = (place(first, true), place(last, false));
     let selection = if edit.selection[0] >= edit.selection[1] {
         Vec::new()
     } else {
@@ -267,7 +299,7 @@ fn marks(galley: &Galley, origin: Vec2, edit: UiEditV1) -> (Vec<Rect>, Option<Re
             .collect()
     };
     let caret = (edit.caret != u32::MAX).then(|| {
-        let mut caret = place(edit.caret);
+        let mut caret = place(edit.caret, true);
         // It covers the end of the character before it.
         caret.min.x -= f32::from(u8::from(edit.caret > 0));
         caret.max.x = caret.min.x + 1.;

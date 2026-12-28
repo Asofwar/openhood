@@ -13,6 +13,7 @@ mod scroll;
 mod slider;
 #[cfg(test)]
 mod tests;
+mod text_field;
 mod trigger_dispatch;
 
 pub(crate) use focus::{get_capture, get_focus, release_capture, set_capture, set_focus};
@@ -54,6 +55,7 @@ pub(super) struct Input {
     scroll_press: Option<scroll::Press>,
     popup: Option<Box<combo_box::Popup>>,
     pub(super) edits: BTreeMap<u32, text_edit::History>,
+    pub(super) pointers: BTreeMap<u32, text_edit::mouse::Pointer>,
     /// When the keyboard reached its window, which starts a caret's blinking.
     pub(super) caret_since: Option<std::time::Instant>,
     pick_wait: Option<pick_wait::PickWait>,
@@ -94,6 +96,7 @@ impl Input {
     pub(super) fn forget(&mut self, handle: u32) {
         self.cancel_scroll(handle);
         self.edits.remove(&handle);
+        self.pointers.remove(&handle);
         if self.trigger_capture == Some(handle) {
             self.trigger_capture = None;
         }
@@ -262,6 +265,7 @@ impl Router<'_> {
                 || self.scroll_control(event)
                 || self.grid_control(event)
                 || self.slider_control(event)
+                || self.text_field(event)
                 || self.button(window, input.kind)
                 || self.combo_control(event)
             {

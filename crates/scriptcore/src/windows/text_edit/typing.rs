@@ -6,15 +6,17 @@ use crate::ui_frame::UiEditV1;
 mod tests;
 
 const STATE: u32 = 0x0ff1_1730;
-const WRAP: u32 = 0x0ff1_1734;
+pub(super) const WRAP: u32 = 0x0ff1_1734;
 const BLINK: u32 = 0x0ff1_1733;
-const READ_ONLY: u32 = 1;
+pub(super) const READ_ONLY: u32 = 1;
 const ACCEPTS_RETURN: u32 = 2;
 const ACCEPTS_INSERT: u32 = 4;
 const OVERWRITE: u32 = 8;
 const HIDE_INACTIVE_SELECTION: u32 = 0x10;
 const HIDE_CARET: u32 = 0x20;
-const CLIPBOARD: u32 = 0x40;
+pub(super) const CLIPBOARD: u32 = 0x40;
+/// Nobody may read the text, as with a password.
+pub(super) const HIDDEN: u32 = 0x80;
 /// Read-only off, the insert key, a hidden inactive selection, the clipboard.
 const INITIAL_STATE: u32 = 0x154;
 
@@ -30,8 +32,13 @@ const SHIFT: i32 = 1;
 const CONTROL: i32 = 2;
 const ALT: i32 = 4;
 
-fn state(window: &Window) -> u32 {
+pub(super) fn state(window: &Window) -> u32 {
     window.word_or(STATE, INITIAL_STATE)
+}
+
+/// Any wrap mode allows line breaks. Only 2 also breaks a line that is full.
+pub(super) fn several_lines(window: &Window) -> bool {
+    window.word_or(WRAP, 0) != 0
 }
 
 pub(super) fn report_error(
@@ -59,7 +66,7 @@ pub(in crate::windows) fn accepted(registry: &WindowRegistry, handle: u32) -> Op
     })
 }
 
-fn is_space(unit: u16) -> bool {
+pub(super) fn is_space(unit: u16) -> bool {
     char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace)
 }
 
@@ -148,7 +155,7 @@ pub(in crate::windows) fn paste(
             return;
         }
         let breaks = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
-        let text = if window.word_or(WRAP, 0) == 0 {
+        let text = if !several_lines(window) {
             text.split(breaks).next().unwrap_or_default()
         } else {
             text
@@ -174,7 +181,7 @@ fn step(window: &Window, content: &Content, code: i32, modifiers: i32) -> Step {
     let state = state(window);
     // Only a field whose text cannot even be copied keeps its caret still.
     let moves = state & (READ_ONLY | CLIPBOARD) != READ_ONLY;
-    let several_lines = window.word_or(WRAP, 0) != 0;
+    let several_lines = several_lines(window);
     let end = text.len();
     match code {
         36 if modifiers & (CONTROL | ALT) != 0 => Step::To(0),
@@ -220,7 +227,7 @@ pub(in crate::windows) fn keeps_key(
         13 => state & ACCEPTS_RETURN != 0,
         45 => state & ACCEPTS_INSERT != 0,
         // Up and Down.
-        38 | 40 => window.word_or(WRAP, 0) != 0 && state & (READ_ONLY | CLIPBOARD) != READ_ONLY,
+        38 | 40 => several_lines(window) && state & (READ_ONLY | CLIPBOARD) != READ_ONLY,
         8 | 32..=37 | 39 | 46 | 48..=57 | 65..=90 => true,
         // The signs of the digit block and of the main keys, except `]`.
         106 | 107 | 109..=111 | 186..=192 | 219 | 220 | 222 => true,
@@ -290,6 +297,13 @@ pub(in crate::windows) fn key(
                 return error(CURSOR_LIMIT);
             }
             replace(windows, events, handle, range, &[], true);
+        }
+        // The host has taken the copy of a cut text.
+        88 if modifiers & (SHIFT | CONTROL | ALT) == CONTROL
+            && state & (READ_ONLY | CLIPBOARD | HIDDEN) == CLIPBOARD =>
+        {
+            drop(registry);
+            replace(windows, events, handle, selection, &[], true);
         }
         90 | 89 if modifiers & (CONTROL | ALT) == CONTROL => {
             drop(registry);
