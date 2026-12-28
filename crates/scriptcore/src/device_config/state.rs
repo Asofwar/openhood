@@ -75,6 +75,8 @@ pub(super) struct State {
     values: Store,
     /// Whether mirrors show the scene, as the options were last applied.
     reflections: bool,
+    /// Whether the scene casts shadows, applied the same way.
+    shadows: bool,
     error: u32,
     line: i32,
 }
@@ -115,6 +117,7 @@ impl State {
             current: BTreeMap::new(),
             values: Store::new(),
             reflections: true,
+            shadows: true,
             error,
             line,
         };
@@ -142,6 +145,7 @@ impl State {
     /// The scene keeps its settings while the player only tries out options.
     pub(super) fn apply(&mut self) {
         self.reflections = self.flag("RenderReflectionsEnabled", true);
+        self.shadows = self.flag("RenderShadowsEnabled", true);
     }
 
     fn flag(&self, name: &str, default: bool) -> bool {
@@ -227,6 +231,12 @@ pub extern "system" fn oh_mirror_reflections_v1() -> i8 {
     i8::from(state().reflections)
 }
 
+/// Asked for each frame like [`oh_mirror_reflections_v1`].
+#[no_mangle]
+pub extern "system" fn oh_scene_shadows_v1() -> i8 {
+    i8::from(state().shadows)
+}
+
 pub(crate) fn config(name: &str, default: i32) -> i32 {
     state().lookup("Config", name).map_or(default, decimal)
 }
@@ -301,6 +311,7 @@ mod tests {
             current: Default::default(),
             values: Default::default(),
             reflections: true,
+            shadows: true,
             error: 0,
             line: -1,
         };

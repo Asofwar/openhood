@@ -131,20 +131,36 @@ mod tests {
         assert_eq!(merged("", &BTreeMap::new()), "[Options]\r\n");
     }
 
-    const SESSION: &str = "OPENHOOD_TEST_REFLECTION_SESSION";
+    const SESSION: &str = "OPENHOOD_TEST_SCENE_OPTION_SESSION";
 
     /// One run of the game: `first` is shown at the start, then the player
     /// chooses `next` in the options window. Does nothing in an ordinary run.
     #[test]
-    fn a_session_changes_the_reflections() {
+    fn a_session_changes_an_option_of_the_scene() {
         let Ok(session) = std::env::var(SESSION) else {
             return;
         };
-        let (first, next) = session.split_once(' ').expect("two settings");
+        let (option, settings) = session.split_once(' ').expect("an option");
+        let (first, next) = settings.split_once(' ').expect("two settings");
         let [first, next] = [first, next].map(|n| n.parse::<u8>().expect("a setting"));
-        let shown = || u8::from(super::super::state::oh_mirror_reflections_v1() != 0);
+        let shown = || {
+            use super::super::state;
+            let [asked, other] = match option {
+                "GeneralReflections" => [
+                    state::oh_mirror_reflections_v1(),
+                    state::oh_scene_shadows_v1(),
+                ],
+                "LightingQuality" => [
+                    state::oh_scene_shadows_v1(),
+                    state::oh_mirror_reflections_v1(),
+                ],
+                _ => panic!("unknown option {option}"),
+            };
+            assert_eq!(other, 1, "the options do not touch each other");
+            u8::from(asked != 0)
+        };
         assert_eq!(shown(), first);
-        let name = Some("GeneralReflections".into());
+        let name = Some(option.into());
         assert_eq!(super::super::state::set_option(name, next.into()), 1);
         assert_eq!(shown(), first, "the option is not applied yet");
         commit(true);
@@ -154,28 +170,39 @@ mod tests {
 
     #[test]
     fn mirrors_follow_the_applied_option_now_and_after_a_restart() -> anyhow::Result<()> {
+        follows_the_applied_option("GeneralReflections", "RenderReflectionsEnabled")
+    }
+
+    #[test]
+    fn shadows_follow_the_applied_option_now_and_after_a_restart() -> anyhow::Result<()> {
+        follows_the_applied_option("LightingQuality", "RenderShadowsEnabled")
+    }
+
+    fn follows_the_applied_option(option: &str, property: &str) -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let bin = root.path().join("Game/Bin");
         fs::create_dir_all(&bin)?;
         fs::write(
             bin.join("GraphicsRules.sgr"),
-            "set ConfigGroup Config
-option GeneralReflections
+            format!(
+                "set ConfigGroup Config
+option {option}
     setting 0
-        prop $ConfigGroup RenderReflectionsEnabled false
+        prop $ConfigGroup {property} false
     setting 1
-        prop $ConfigGroup RenderReflectionsEnabled true
+        prop $ConfigGroup {property} true
 end
-setOption GeneralReflections 1
-",
+setOption {option} 1
+"
+            ),
         )?;
-        let options = "[options]\ngeneralreflections = 0\n";
-        fs::write(root.path().join("Options.ini"), options)?;
+        let options = format!("[options]\n{} = 0\n", option.to_ascii_lowercase());
+        fs::write(root.path().join("Options.ini"), &options)?;
         for session in ["0 1", "1 0", "0 0"] {
             let run = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "--nocapture"])
-                .arg("device_config::profile::tests::a_session_changes_the_reflections")
-                .env(SESSION, session)
+                .arg("device_config::profile::tests::a_session_changes_an_option_of_the_scene")
+                .env(SESSION, format!("{option} {session}"))
                 .env("OPENHOOD_GAME_DIR", root.path())
                 .env("OPENHOOD_USER_DIR", root.path())
                 .env("OPENHOOD_BOOT_SCRATCH", root.path().join("scratch"))

@@ -136,6 +136,7 @@ struct LiveSceneSources {
     present_recording: oh_scriptcore::recording_frame::PresentSceneV1,
     scene_settings: oh_scriptcore::ui_frame::GetSceneSettingsV1,
     mirror_reflections: oh_scriptcore::ui_frame::MirrorReflectionsV1,
+    scene_shadows: oh_scriptcore::ui_frame::SceneShadowsV1,
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
@@ -299,6 +300,13 @@ impl LiveSceneSources {
                 )
             }
             .context("find the reflections option")?,
+            // SAFETY: this versioned export takes nothing and returns a flag.
+            scene_shadows: *unsafe {
+                library.get::<oh_scriptcore::ui_frame::SceneShadowsV1>(
+                    oh_scriptcore::ui_frame::SCENE_SHADOWS_SYMBOL_V1,
+                )
+            }
+            .context("find the shadows option")?,
             sims: sims::load(library)?,
             // SAFETY: the versioned symbol takes the node GUID and returns one float.
             pool_surface: *unsafe {
@@ -1554,22 +1562,13 @@ fn active_lot_high_lod(game: &Path) -> Result<bool> {
     )
 }
 
-fn frame_light(
-    live: bool,
-    cached: &mut Option<bool>,
-    load: impl FnOnce() -> Result<Option<bool>>,
-) -> SceneLight {
-    let mut light = SceneLight::default();
-    if live {
-        light.shadows = *cached.get_or_insert_with(|| match load() {
-            Ok(value) => value.unwrap_or(light.shadows),
-            Err(error) => {
-                eprintln!("Could not select live scene shadows: {error:#}");
-                light.shadows
-            }
-        });
+/// The light of a frame. `shadows` is the option of the running game.
+fn frame_light(shadows: Option<bool>) -> SceneLight {
+    let light = SceneLight::default();
+    SceneLight {
+        shadows: shadows.unwrap_or(light.shadows),
+        ..light
     }
-    light
 }
 
 /// The live state that a lot is opened from. Finishes and object recipes
@@ -1625,7 +1624,6 @@ struct SavedSceneRenderer {
     /// The lot is only being made ready: it loads, but draws no picture.
     unseen: bool,
     lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
-    live_shadows: Option<bool>,
     /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
     active_lot_high_lod: Option<bool>,
     particles: particles::SceneParticles,
@@ -1680,7 +1678,6 @@ impl Rebuild for SavedSceneRenderer {
         self.sim_colors = Arc::new(Compositor::new(&self.device, budget));
         self.bad_images = old.bad_images;
         self.portraits = Elsewhere::sharing(&self.device, &self.sim_colors)?;
-        self.live_shadows = old.live_shadows;
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
         self.last_view = old.last_view;
@@ -1740,7 +1737,6 @@ impl SavedSceneRenderer {
             detail_target: None,
             unseen: false,
             lots: BTreeMap::new(),
-            live_shadows: None,
             active_lot_high_lod: None,
             particles: Default::default(),
             portraits,
@@ -2222,13 +2218,8 @@ impl SavedSceneRenderer {
             )
         });
         lot.set_wall_cutaway_focus(wall_focus);
-        let mut light = frame_light(live.is_some(), &mut self.live_shadows, || {
-            let Some(user) = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty())
-            else {
-                return Ok(None);
-            };
-            oh_assets::camera_profile::render_shadows_enabled(game, Path::new(&user))
-        });
+        // The player can change the option during the game.
+        let mut light = frame_light(live.map(|(sources, _)| (sources.scene_shadows)() != 0));
         if let Some(toward) = lot.toward_light().filter(|_| !cas) {
             light.toward_light = toward;
         }
@@ -2766,30 +2757,15 @@ mod tests {
     }
 
     #[test]
-    fn live_shadow_selection_is_cached_and_does_not_leak_into_other_frames() {
+    fn only_the_shadows_of_the_light_follow_the_option_of_the_game() {
         let default = SceneLight::default();
-        let mut cached = None;
-        let standalone = frame_light(false, &mut cached, || unreachable!());
-        assert_eq!(standalone.shadows, default.shadows);
-        assert!(cached.is_none());
-        let live = frame_light(true, &mut cached, || Ok(Some(!default.shadows)));
-        assert_ne!(live.shadows, default.shadows);
-        assert_eq!(live.toward_light, default.toward_light);
-        assert_eq!(live.timestamps, default.timestamps);
-        assert_eq!(
-            frame_light(true, &mut cached, || unreachable!()).shadows,
-            live.shadows
-        );
-        assert_eq!(
-            frame_light(false, &mut cached, || unreachable!()).shadows,
-            default.shadows
-        );
-    }
-
-    #[test]
-    fn missing_live_shadow_property_preserves_the_scene_default() {
-        let light = frame_light(true, &mut None, || Ok(None));
-        assert_eq!(light.shadows, SceneLight::default().shadows);
+        assert_eq!(frame_light(None).shadows, default.shadows);
+        for shadows in [false, true, false] {
+            let live = frame_light(Some(shadows));
+            assert_eq!(live.shadows, shadows);
+            assert_eq!(live.toward_light, default.toward_light);
+            assert_eq!(live.timestamps, default.timestamps);
+        }
     }
 
     #[test]
