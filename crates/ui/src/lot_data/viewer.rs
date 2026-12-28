@@ -2057,6 +2057,17 @@ fn read_live_paint(
         *budget -= chain.iter().map(|image| image.data.len()).sum::<usize>();
         mips.push(chain);
     }
+    let used: usize = mips
+        .iter()
+        .map(|chain| installed::paint_mip::bytes(chain))
+        .sum();
+    let whole = *budget + used;
+    installed::paint_mip::match_sizes(&mut mips, whole)?;
+    *budget = whole
+        - mips
+            .iter()
+            .map(|chain| installed::paint_mip::bytes(chain))
+            .sum::<usize>();
     Ok((mask_size, mips))
 }
 
@@ -2079,6 +2090,8 @@ mod precipitation;
 mod room_light;
 mod sky;
 mod terrain_update;
+#[cfg(test)]
+mod towns_tests;
 mod weather;
 pub use super::installed::LiveLight;
 pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};

@@ -6,6 +6,8 @@ use oh_formats::{texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 
+use super::world_ground::{linear_to_srgb, srgb_to_linear};
+
 const LOCAL_AXES: [[f32; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]];
 
 /// Authored mip levels needed to sample a terrain color texture.
@@ -132,6 +134,144 @@ pub(super) fn prepare_chain(bytes: &[u8], budget: usize) -> Result<Vec<PreparedT
         .collect()
 }
 
+/// Bytes of the levels of one image.
+pub(in crate::lot_data) fn bytes(chain: &[PreparedTexture]) -> usize {
+    chain.iter().map(|level| level.data.len()).sum()
+}
+
+/// Gives color images one size and every level down to one texel, as a texture
+/// array needs them. The worlds mix sizes from 16 to 2048 texels and some
+/// images end early, while the game binds each image on its own.
+///
+/// All take the largest size that leaves half of the `budget` to the rest. An
+/// authored level stays as it is. A level above the largest authored one looks
+/// like that one magnified, and a level that the image lacks is averaged.
+pub(in crate::lot_data) fn match_sizes(
+    chains: &mut [Vec<PreparedTexture>],
+    budget: usize,
+) -> Result<()> {
+    let mut side = 0;
+    for level in chains.iter().flatten() {
+        let [width, height] = level.size;
+        ensure!(
+            level.layout == PixelLayout::Rgba8 && level.row_pitch == width * 4,
+            "terrain color image is not packed RGBA"
+        );
+        side = side.max(width.max(height));
+    }
+    let whole = |chain: &Vec<PreparedTexture>| {
+        chain.first().map(|level| level.size) == Some([side; 2])
+            && chain.len() == side.ilog2() as usize + 1
+    };
+    if chains.is_empty() || side > 0 && chains.iter().all(whole) {
+        return Ok(());
+    }
+    ensure!(
+        (chains.iter()).all(|chain| {
+            chain
+                .first()
+                .is_some_and(|top| top.size[0] == top.size[1] && top.size[0].is_power_of_two())
+        }),
+        "terrain color images of different shapes need square powers of two"
+    );
+    let total = |side: u32| {
+        let levels = (0..=side.ilog2()).map(|level| ((side >> level) as usize).pow(2) * 4);
+        levels.sum::<usize>() * chains.len()
+    };
+    while side > 1 && total(side) > budget / 2 {
+        side /= 2;
+    }
+    ensure!(
+        total(side) <= budget,
+        "terrain color images exceed the budget"
+    );
+    let colors = Colors::new();
+    for chain in chains {
+        while let Some(last) = chain.last().filter(|last| last.size[0] > 1) {
+            chain.push(colors.halve(last));
+        }
+        while chain[0].size[0] > side {
+            chain.remove(0);
+        }
+        while chain[0].size[0] < side {
+            chain.insert(0, colors.double(&chain[0]));
+        }
+    }
+    Ok(())
+}
+
+/// Filters sRGB images in linear light, as the card does.
+struct Colors {
+    linear: [f32; 256],
+    encoded: Vec<u8>,
+}
+
+impl Colors {
+    fn new() -> Self {
+        Self {
+            linear: std::array::from_fn(|byte| srgb_to_linear(byte as u8)),
+            encoded: (0..=1 << 14)
+                .map(|step| linear_to_srgb(step as f32 / (1 << 14) as f32))
+                .collect(),
+        }
+    }
+
+    fn halve(&self, image: &PreparedTexture) -> PreparedTexture {
+        let taps = [(0, 0.5), (1, 0.5)];
+        self.resize(image, image.size[0] / 2, |texel| {
+            taps.map(|(offset, weight)| (texel * 2 + offset, weight))
+        })
+    }
+
+    fn double(&self, image: &PreparedTexture) -> PreparedTexture {
+        let side = image.size[0];
+        // The image repeats, so its last texel lies before the first one.
+        self.resize(image, side * 2, |texel| {
+            let next = if texel % 2 == 0 { side - 1 } else { 1 };
+            [(texel / 2, 0.75), ((texel / 2 + next) % side, 0.25)]
+        })
+    }
+
+    /// Weighs two texels of `image` along each axis for a texel of the result.
+    fn resize(
+        &self,
+        image: &PreparedTexture,
+        side: u32,
+        taps: impl Fn(u32) -> [(u32, f32); 2],
+    ) -> PreparedTexture {
+        let mut data = Vec::with_capacity((side * side * 4) as usize);
+        for y in 0..side {
+            let rows = taps(y);
+            for x in 0..side {
+                let mut sum = [0.; 4];
+                for (column, across) in taps(x) {
+                    for (row, down) in rows {
+                        let start = ((row * image.size[0] + column) * 4) as usize;
+                        let texel = &image.data[start..start + 4];
+                        for (channel, (sum, &byte)) in sum.iter_mut().zip(texel).enumerate() {
+                            let value = if channel < 3 {
+                                self.linear[usize::from(byte)]
+                            } else {
+                                f32::from(byte)
+                            };
+                            *sum += value * across * down;
+                        }
+                    }
+                }
+                let color = |value: f32| self.encoded[(value * (1 << 14) as f32).round() as usize];
+                let [r, g, b, a] = sum;
+                data.extend([color(r), color(g), color(b), a.round() as u8]);
+            }
+        }
+        PreparedTexture {
+            size: [side; 2],
+            row_pitch: side * 4,
+            layout: PixelLayout::Rgba8,
+            data,
+        }
+    }
+}
+
 fn parse_2d(bytes: &[u8]) -> Result<texture::Texture<'_>> {
     let image = texture::parse(bytes)?;
     // DDSCAPS2_CUBEMAP also marks legacy cubemaps with just one stored face.
@@ -155,7 +295,91 @@ fn decode(image: &texture::Texture<'_>, level: usize) -> Result<PreparedTexture>
 
 #[cfg(test)]
 mod tests {
-    use super::{prepare, prepare_chain, PixelLayout, LOCAL_AXES};
+    use super::{
+        match_sizes, prepare, prepare_chain, srgb_to_linear, PixelLayout, PreparedTexture,
+        LOCAL_AXES,
+    };
+
+    /// Bilinear sample of a repeating image in linear light.
+    fn sample(image: &PreparedTexture, [u, v]: [f32; 2]) -> [f32; 4] {
+        let side = image.size[0] as i32;
+        let [x, y] = [u, v].map(|at| at * side as f32 - 0.5);
+        std::array::from_fn(|channel| {
+            let texel = |x: i32, y: i32| {
+                let start = (y.rem_euclid(side) * side + x.rem_euclid(side)) as usize * 4;
+                let byte = image.data[start + channel];
+                if channel < 3 {
+                    srgb_to_linear(byte)
+                } else {
+                    f32::from(byte) / 255.
+                }
+            };
+            let (left, top) = (x.floor(), y.floor());
+            let row = |y: i32| {
+                let next = x - left;
+                texel(left as i32, y) * (1. - next) + texel(left as i32 + 1, y) * next
+            };
+            row(top as i32) * (1. - (y - top)) + row(top as i32 + 1) * (y - top)
+        })
+    }
+
+    /// Moonlight Falls mixes 512 and 1024 texels, Starlight Shores has an image
+    /// of four levels, and Sims University one of 16 texels.
+    #[test]
+    fn images_of_any_size_share_an_array_and_keep_their_look() {
+        let image = |side: u32| PreparedTexture {
+            size: [side; 2],
+            row_pitch: side * 4,
+            layout: PixelLayout::Rgba8,
+            data: (0..side * side)
+                .flat_map(|at| [at * 37, at * 91 + 40, at * 5 + 200, at * 53].map(|v| v as u8))
+                .collect(),
+        };
+        let chain = |side: u32, levels: u32| -> Vec<_> {
+            (0..levels).map(|level| image(side >> level)).collect()
+        };
+        let authored = [chain(16, 5), chain(4, 3), chain(16, 2)];
+        let shapes = |chains: &[Vec<PreparedTexture>]| -> Vec<Vec<u32>> {
+            let sides = |chain: &Vec<PreparedTexture>| chain.iter().map(|l| l.size[0]).collect();
+            chains.iter().map(sides).collect()
+        };
+        let mut chains = authored.clone();
+        match_sizes(&mut chains, 1 << 20).unwrap();
+        assert_eq!(shapes(&chains), vec![vec![16, 8, 4, 2, 1]; 3]);
+        // What the images have stays, at the footprint it was made for.
+        for (level, given) in authored[0].iter().enumerate() {
+            assert_eq!(chains[0][level].data, given.data);
+        }
+        for (level, given) in authored[1].iter().enumerate() {
+            assert_eq!(chains[1][level + 2].data, given.data);
+        }
+        for (level, given) in authored[2].iter().enumerate() {
+            assert_eq!(chains[2][level].data, given.data);
+        }
+        // The new upper level is the small image magnified. Between its texels
+        // the card draws straight lines, at them it meets the small image.
+        for texel in [[0, 0], [3, 7], [7, 2]] {
+            let at = texel.map(|texel| (texel as f32 + 0.5) / 8.);
+            let (new, old) = (sample(&chains[1][1], at), sample(&authored[1][0], at));
+            for (new, old) in new.iter().zip(old) {
+                assert!((new - old).abs() < 0.006, "{new} instead of {old}");
+            }
+        }
+        // Without room for the largest size every image gives up the same levels.
+        let mut chains = authored.clone();
+        let half: usize = [8usize, 4, 2, 1]
+            .iter()
+            .map(|side| side * side * 4 * 3)
+            .sum();
+        match_sizes(&mut chains, half * 2).unwrap();
+        assert_eq!(shapes(&chains), vec![vec![8, 4, 2, 1]; 3]);
+        assert_eq!(chains[0][0].data, authored[0][1].data);
+        assert!(match_sizes(&mut authored.clone(), 4).is_err());
+        // Whole images of one size are left alone, whatever the budget.
+        let mut chains = vec![chain(16, 5); 2];
+        match_sizes(&mut chains, 0).unwrap();
+        assert_eq!(shapes(&chains), vec![vec![16, 8, 4, 2, 1]; 2]);
+    }
 
     fn distinct_mips() -> Vec<u8> {
         let mut bytes = vec![0; 128];
