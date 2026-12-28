@@ -2485,18 +2485,26 @@ pub(super) fn has_scene_object(guid: u64) -> bool {
 #[cfg(native_stubs)]
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let private = crate::windows::scene::attached_objects();
-    sim_nodes(|reader, guid| {
+    let eye = camera::position();
+    let mut nodes = sim_nodes(|reader, guid| {
         if private.contains(&guid) || !scene_entry::model_present(reader, guid) {
             return None;
         }
         // Slot parents and global placement groups can change the rendering lot.
-        let (level, _) = scene_entry::draw_floor(reader, guid, lot)?;
+        let (level, _) = scene_entry::object_floor(reader, guid, lot)?;
         let world = reader
             .world
             .world_pose(guid)
             .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]);
         Some((level, world, scene_entry::opacity(reader, guid)))
-    })
+    })?;
+    // Models are prepared in this order, one after the other.
+    let distance = |node: &crate::sim_frame::publish::Node| {
+        let place = node.world.map_or(eye, |[.., place]| place);
+        (0..3).map(|i| (place[i] - eye[i]).powi(2)).sum::<f32>()
+    };
+    nodes.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+    Some(nodes)
 }
 
 #[cfg(native_stubs)]

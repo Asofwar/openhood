@@ -55,7 +55,7 @@ extern "system" fn source(
 fn reports_unready_nodes_and_rejects_incomplete_or_invalid_frames() -> Result<()> {
     let source = Source::V2(source);
     let active = |_, _| false;
-    let rooted = |level: i32| (0..=2).contains(&level);
+    let rooted = |level: i32, _: [f32; 3]| (0..=2).contains(&level);
     let (ready, stats) = read_frame(source, 1, &active, &rooted)?;
     assert!(
         !stats.detail_pending,
@@ -185,7 +185,9 @@ fn held_clip_in(scratch: &std::path::Path, group: u32) -> Result<Vfs> {
 
 fn read_cached(source: Source, frame: u64) -> Result<PoseSignature> {
     let (mut inputs, stats) =
-        read_frame(source, frame, &|id, guid| id == 4 && guid == 12, &|_| true)?;
+        read_frame(source, frame, &|id, guid| id == 4 && guid == 12, &|_, _| {
+            true
+        })?;
     assert_eq!(stats.placed, 1);
     let input = inputs.remove(&4).context("missing cached Sim frame")?;
     assert!(input.model.is_none());
@@ -370,7 +372,9 @@ fn v4_reposes_a_cached_model_when_only_the_final_joint_position_changes() -> Res
 #[test]
 fn invalid_v4_records_discard_even_previously_collected_actors() -> Result<()> {
     for frame in 6..=8 {
-        let result = read_frame(Source::V4(complete_source), frame, &|_, _| true, &|_| true);
+        let result = read_frame(Source::V4(complete_source), frame, &|_, _| true, &|_, _| {
+            true
+        });
         let error = result.err().context("incomplete V4 frame accepted")?;
         if frame == 8 {
             assert!(format!("{error:#}").contains("invalid array"));
@@ -414,7 +418,7 @@ extern "system" fn faded_source(
 fn v5_keeps_the_place_of_a_transparent_sim_and_does_not_wait_for_its_model() -> Result<()> {
     let read = |frame| {
         let source = Source::V5(faded_source);
-        read_frame(source, frame, &|_, _| true, &|_| true)
+        read_frame(source, frame, &|_, _| true, &|_, _| true)
     };
     for (frame, opacity) in [(1, 0.5), (2, 0.)] {
         let (inputs, stats) = read(frame)?;
@@ -463,7 +467,7 @@ extern "system" fn ghost_source(
 fn v6_brings_the_ghost_look_and_its_clock() -> Result<()> {
     let read = |frame| {
         let source = Source::V6(ghost_source);
-        read_frame(source, frame, &|_, _| true, &|_| true)
+        read_frame(source, frame, &|_, _| true, &|_, _| true)
     };
     let (inputs, _) = read(1)?;
     let expected = ghosts::Look {

@@ -2812,11 +2812,13 @@ impl OpenLot {
     pub fn particle_position(&self, world: [f32; 3], require_inside: bool) -> Option<[f32; 3]> {
         let relative = Vec3::from_array(world) - Vec3::from_array(self.world_origin?);
         let local = self.world_vector_to_lot(relative);
+        (local.is_finite() && (!require_inside || self.contains(local))).then_some(local.to_array())
+    }
+
+    /// Whether a point in lot coordinates is over the lot and not beside it.
+    pub fn contains(&self, local: Vec3) -> bool {
         let [width, depth] = self.lot_extent;
-        (local.is_finite()
-            && (!require_inside
-                || ((0. ..=width).contains(&local.x) && (0. ..=depth).contains(&local.z))))
-        .then_some(local.to_array())
+        (0. ..=width).contains(&local.x) && (0. ..=depth).contains(&local.z)
     }
 
     /// Rotates a world-space velocity into lot coordinates without applying translation.

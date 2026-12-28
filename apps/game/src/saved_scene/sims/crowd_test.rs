@@ -219,7 +219,7 @@ impl Stage {
             selected,
         )?;
         let camera = CameraView::look_at([-1., 1., 0.], [9., 1., 0.], 1., [0.1, 1000.])?;
-        self.scene.see(&camera);
+        self.scene.see(&camera, &mut self.lot);
         gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
         Ok(())
     }
@@ -306,6 +306,22 @@ fn a_crowd_beyond_the_budget_loses_detail_far_away_and_gets_it_back() -> Result<
     assert_eq!(stage.colors.resident_bytes(), 7 * FULL);
     stage.settle(&[], None)?;
     assert_eq!(stage.colors.resident_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_sim_on_the_street_ends_at_a_kilometre() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(64 * MIB)?;
+    let mut sims = row(3);
+    // One on the lot and two beside it. The camera is at x = -1.
+    for (sim, x) in sims.iter_mut().zip([4., 998., 1001.]) {
+        sim.place = [x, 0., 1.];
+    }
+    stage.settle(&sims, None)?;
+    assert_eq!(stage.scene.actors.len(), 3);
+    assert_eq!(stage.drawn(), [1, 2]);
     Ok(())
 }
 

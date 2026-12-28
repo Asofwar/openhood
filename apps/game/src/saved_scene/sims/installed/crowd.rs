@@ -226,7 +226,7 @@ fn frames_with_a_crowd() -> Result<()> {
                     .map(|point| lot.world_vector_to_lot(Vec3::from_array(point)).to_array());
                 let camera =
                     oh_render::preview::CameraView::look_at(eye, target, 1.5, [0.1, 1000.])?;
-                scene.see(&camera);
+                scene.see(&camera, lot);
                 gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
                 if !scene.crowd.waiting {
                     ready.get_or_insert(start.elapsed());

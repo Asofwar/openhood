@@ -28,6 +28,9 @@ const CLOSE: f32 = 25.;
 const HEADROOM: usize = 64 << 20;
 /// The farthest reach of a Sim or a horse from its middle, in meters.
 const REACH: f32 = 2.;
+/// The original draws a Sim up to this distance at its best detail of Sims,
+/// and those of the lot that is played at any distance.
+const FARTHEST: f32 = 1000.;
 /// Pauses before a failed Sim is tried again.
 pub(super) const FULL_PAUSE: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
@@ -378,11 +381,15 @@ impl Crowd {
     }
 
     /// Notes which Sims the camera of this frame sees.
-    pub fn see(&mut self, camera: &CameraView) {
+    pub fn see(&mut self, camera: &CameraView, lot: &mut OpenLot) {
         let eye = Vec3::from_array(camera.eye());
-        for look in self.looks.values_mut() {
+        for (&handle, look) in &mut self.looks {
             look.distance = eye.distance(look.place);
-            look.seen = look.shown && camera.sphere_visible(look.place.to_array(), REACH);
+            let drawn = look.shown && (look.distance <= FARTHEST || lot.contains(look.place));
+            look.seen = drawn && camera.sphere_visible(look.place.to_array(), REACH);
+            if !drawn {
+                lot.set_actor_visible(handle, false);
+            }
         }
     }
 

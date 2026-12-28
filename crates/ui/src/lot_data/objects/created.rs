@@ -252,6 +252,80 @@ mod tests {
         Ok(())
     }
 
+    /// A lamp beside the lot disappears in the distance and never keeps the lot
+    /// waiting. The same model on the lot is drawn from anywhere.
+    #[test]
+    fn what_stands_on_the_street_ends_at_its_draw_distance() -> Result<()> {
+        use super::super::ObjectStatus;
+        use crate::lot_data::demo;
+        use oh_assets::{AssetServer, LoadedAsset};
+        use oh_render::preview::CameraView;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let key = lot.objects[0].model.0;
+        lot.objects[0].position = [5., 0., 5.];
+        let width = lot.size[0] as f32 * lot.cell_size;
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let lamp = CreatedPlacement {
+            guid: 9,
+            handle: 4,
+            key,
+            catalog: None,
+            parent: None,
+            position: Vec3::new(width + 6., 0., 5.),
+            scale: 1.,
+            yaw: 0.,
+            tilt: None,
+            level: lot.levels[0].id,
+            in_room: false,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let count = objects.set_created_models(&[lamp])?;
+        let [own, street] = [count - 2, count - 1].map(|index| objects.placements[index].id);
+        let server = |loads: bool| -> Result<AssetServer> {
+            let mut server = AssetServer::new(oh_vfs::Vfs::new(Vec::new())?, 1, 1 << 20)?;
+            server.register(move |_, key| {
+                ensure!(loads, "no model");
+                let mut lods = demo::model(key)?.context("no demo model")?;
+                for lod in &mut lods {
+                    lod.colors.iter_mut().for_each(Vec::clear);
+                    lod.mesh.radius = 1.;
+                }
+                Ok(LoadedAsset::new(
+                    super::super::ObjectModel { lods, radius: 2. },
+                    1,
+                ))
+            })?;
+            Ok(server)
+        };
+        let ready = server(true)?;
+        let seen = |objects: &mut LotObjects, away: f32| -> Result<[bool; 2]> {
+            let eye = [width, 3., 5. + away];
+            let camera = CameraView::look_at(eye, [width, 0., 5.], 1., [0.1, 3000.])?;
+            let start = std::time::Instant::now();
+            loop {
+                let frame = objects.update(&ready, &camera);
+                if !frame.models.is_empty() {
+                    let hidden = |id| frame.objects[&id] == ObjectStatus::Hidden;
+                    return Ok([!hidden(own), !hidden(street)]);
+                }
+                ensure!(start.elapsed().as_secs() < 5, "the model never loaded");
+                std::thread::yield_now();
+            }
+        };
+        assert_eq!(seen(&mut objects, 190.)?, [true, true]);
+        assert_eq!(seen(&mut objects, 210.)?, [true, false]);
+        // Only the object of the lot is waited for.
+        let mut waiting = LotObjects::new(&lot, 50.)?;
+        waiting.placements.clear();
+        waiting.set_created_models(&[lamp])?;
+        let camera = CameraView::look_at([width, 3., 15.], [width, 0., 5.], 1., [0.1, 90.])?;
+        let frame = waiting.update(&server(false)?, &camera);
+        assert!(frame.pending_levels.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn a_preview_moves_one_saved_model_and_cancel_restores_its_pose() -> Result<()> {
         let lot = crate::lot_data::demo::courtyard();

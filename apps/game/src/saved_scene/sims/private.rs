@@ -196,7 +196,7 @@ impl Scene {
     ) -> Result<Images> {
         let cache = &mut self.private;
         let mut collector = Collector {
-            has_root: &|_| false,
+            waits: &|_, _| false,
             active: &|handle, guid| {
                 cache
                     .actors

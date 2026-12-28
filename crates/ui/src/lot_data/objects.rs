@@ -301,6 +301,13 @@ impl CullVolume {
     }
 }
 
+/// How far from the camera the original still draws a model outside the lot
+/// that is played: at the best of its three draw distances, 200 times the
+/// radius of the model and at least 100 metres.
+fn draw_distance(mesh: &oh_render::preview::PreparedMesh, scale: f32) -> f32 {
+    200. * (mesh.radius * scale).max(0.5)
+}
+
 /// Visibility and load state keyed by the authored instance ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectStatus {
@@ -548,6 +555,9 @@ pub struct LotObjects {
     placements: Vec<Placement>,
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
+    /// The size of the lot in metres. What the world publishes beyond it
+    /// belongs to the street.
+    extent: [f32; 2],
     /// By object and number of the placement among those of the object: each
     /// plant of a group has one.
     authored_indices: BTreeMap<(u64, u32), usize>,
@@ -627,6 +637,7 @@ impl LotObjects {
             placements: Vec::new(),
             media: media::Bindings::default(),
             created_count: 0,
+            extent: lot.size.map(|side| side as f32 * lot.cell_size),
             authored_indices: BTreeMap::new(),
             authored_poses: BTreeMap::new(),
             clock_bindings: ClockBindings::default(),
@@ -742,6 +753,16 @@ impl LotObjects {
                 }
             }
         }
+    }
+
+    /// Whether a placement follows an object of the world outside the lot. The
+    /// lot is complete without it, and it disappears in the distance.
+    fn on_the_street(&self, index: usize) -> bool {
+        let position = self.placements[index].position;
+        let live = index >= self.placements.len() - self.created_count
+            || self.authored_poses.contains_key(&index);
+        let [width, depth] = self.extent;
+        live && !((0. ..=width).contains(&position.x) && (0. ..=depth).contains(&position.z))
     }
 
     pub(super) fn set_focus_visibility(&mut self, visible: bool) {
@@ -1620,7 +1641,8 @@ impl LotObjects {
                 primary: Some(primary),
                 ..ModelNode::default()
             };
-            if node.blocks_lot() {
+            let street = self.on_the_street(placement_index);
+            if node.blocks_lot() && !street {
                 frame.pending_levels.insert(placement.level);
             }
             let faded = self.materials.opacity(placement.native_id);
@@ -1666,7 +1688,11 @@ impl LotObjects {
                 // A meteor can project into view even from outside the camera volume.
                 // Probe captures have no dynamic shadow map of their own.
                 let meteor = placement.transform.is_meteor_shadow();
-                if (meteor && world_direction.is_some()) || (!meteor && visible(volume)) {
+                let far = street
+                    && atlas.is_none()
+                    && !meteor
+                    && distance > draw_distance(&model.lods[0].mesh, placement.scale);
+                if (meteor && world_direction.is_some()) || (!meteor && !far && visible(volume)) {
                     // Shadow and probe frames keep the pictures.
                     let grown = atlas
                         .filter(|_| assets.fade.is_some())
@@ -1729,7 +1755,7 @@ impl LotObjects {
                     }
                     let lod = if self.exterior_lod {
                         model.lods.len() - 1
-                    } else if self.force_high_lod {
+                    } else if self.force_high_lod && !street {
                         0
                     } else {
                         select_lod(

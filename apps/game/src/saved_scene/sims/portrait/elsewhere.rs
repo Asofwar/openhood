@@ -91,7 +91,7 @@ impl Elsewhere {
             })
         };
         let mut collector = Collector {
-            has_root: &|_| false,
+            waits: &|_, _| false,
             active: &|handle, guid| {
                 let held = open(handle, guid)
                     || actors.get(&handle).is_some_and(|(a, _)| a.guid == guid)

@@ -1,6 +1,7 @@
 //! The pose that a clip gives an object. The lid of a grill opens by one, and a
-//! guitar, which hangs on the pelvis of a Sim, comes into the hands by one: the
-//! link alone leaves it upright in front of the chest.
+//! guitar comes into the hands by one. It hangs on the carry slot, a bone in the
+//! Sim's spine that the clothes push in front of the body, and the link alone
+//! leaves it upright in front of the chest.
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use anyhow::Result;
@@ -58,17 +59,6 @@ impl ClipPose {
     pub(super) fn translations(&self) -> Vec<(u32, [f32; 3])> {
         self.moved(|local| local.translation.to_array())
     }
-}
-
-/// Whether the object hangs on a Sim, itself or through what it stands in.
-pub(super) fn is_held(reader: &Reader, guid: u64) -> bool {
-    let state = |guid| {
-        let handle = reader.world.handle_for_guid(guid)?;
-        reader.world.get(handle)
-    };
-    let parent = |guid| Some(state(guid)?.transform?.parent?.guid);
-    std::iter::successors(parent(guid), |&holder| parent(holder))
-        .any(|holder| state(holder).is_some_and(|holder| holder.spatial.sim))
 }
 
 fn source(reader: &Reader, guid: u64) -> Option<Source> {
