@@ -496,3 +496,159 @@ fn a_pool_of_the_editor_is_drawn_on_its_storey() -> Result<()> {
     }
     Ok(())
 }
+
+/// The weather of a game whose sky has this hour, and its next reflection.
+fn weather_at(hour: f32, next: f32) -> oh_world::lot_weather::Snapshot {
+    use oh_world::lot_weather::{Environment, SkyLight, Snapshot};
+    let sky = |hour: f32| {
+        let night = !(6.0..=18.).contains(&hour);
+        let toward = Vec3::new(0.8, if night { 0.9 } else { 0.4 }, 0.3).normalize();
+        let shade = if night { 0.1 } else { 0.5 };
+        SkyLight {
+            known: 1,
+            night: night.into(),
+            hour,
+            light: [shade, shade * 0.8, shade * 0.6],
+            toward_light: toward.to_array(),
+            toward_sun: toward.to_array(),
+            horizon: [[shade; 3]; 2],
+            zenith: [[shade * 0.5; 3], [shade; 3]],
+            ambient: [[shade; 3]; 2],
+            bloom: 0.,
+        }
+    };
+    Snapshot {
+        environment: Environment {
+            hour,
+            sky: [sky(hour), sky(next)],
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A furnished house of Sunset Valley with windows.
+const HOUSE: u64 = 0x6C11_001B_A64B_DAF0;
+
+fn open_house(bench: &Bench) -> Result<OpenLot> {
+    let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let world = format!("{game}/GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    bench.open_in(&world, HOUSE, Vec::new())
+}
+
+/// The game changes the openings of the building or clears it.
+fn change(
+    bench: &Bench,
+    lot: &mut OpenLot,
+    cleared: bool,
+    openings: Vec<lot_build::Opening>,
+) -> Result<()> {
+    lot.refresh_build(&bench.device, &bench.queue, &bench.preview, |revision| {
+        Ok(Some(lot_build::Snapshot {
+            revision: revision + 1,
+            cleared,
+            openings,
+        }))
+    })
+}
+
+/// The next reflection is hours away. A change of the building must not wait
+/// for it, least of all in build mode, where the clock stands still.
+#[test]
+#[ignore = "requires the installed game and a wgpu adapter"]
+fn a_changed_building_is_reflected_at_once() -> Result<()> {
+    let bench = Bench::new()?;
+    let mut lot = open_house(&bench)?;
+    lot.set_weather(weather_at(10., 13.75));
+    let rest = |lot: &mut OpenLot| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            bench.settle(lot)?;
+            let probe = lot.exterior_probe.as_ref().context("no reflection")?;
+            if !probe.target.is_pending() && !probe.until_capture().is_zero() {
+                return Ok(());
+            }
+            ensure!(Instant::now() < deadline, "the reflection never rests");
+        }
+    };
+    let due = |lot: &OpenLot| {
+        let probe = lot.exterior_probe.as_ref();
+        probe.is_some_and(|probe| probe.until_capture().is_zero())
+    };
+    let mut late = Vec::new();
+
+    rest(&mut lot)?;
+    let building = rebuilt(&bench, &mut lot, Vec::new())?;
+    assert!(!due(&lot));
+    lot.install(&bench.device, *building)?;
+    late.extend((!due(&lot)).then_some("a rebuilt building"));
+
+    rest(&mut lot)?;
+    let gpu = (&bench.device, &bench.queue, &bench.preview);
+    lot.refresh_finishes(gpu, |revision| (revision + 1, Vec::new()), |_| Ok(None))?;
+    late.extend((!due(&lot)).then_some("new finishes"));
+
+    rest(&mut lot)?;
+    let hole = lot_build::Opening {
+        owner: 1,
+        kind: lot_build::Opening::CLEAR_FLOOR,
+        a: [5.5, 5.5],
+        b: [1., 1.],
+        ..Default::default()
+    };
+    change(&bench, &mut lot, false, vec![hole])?;
+    late.extend((!due(&lot)).then_some("an opening"));
+
+    rest(&mut lot)?;
+    change(&bench, &mut lot, true, Vec::new())?;
+    late.extend((!due(&lot)).then_some("a cleared lot"));
+    assert!(late.is_empty(), "not reflected at once: {late:?}");
+    Ok(())
+}
+
+/// A new solver of the rooms has the daylight of its start or none. It takes
+/// that of the hour in its first frame.
+#[test]
+#[ignore = "requires the installed game and a wgpu adapter"]
+fn the_rooms_of_a_new_building_have_the_daylight_of_the_hour() -> Result<()> {
+    let bench = Bench::new()?;
+    let mut lot = open_house(&bench)?;
+    // The color of every room, once the solver is done.
+    let light = |lot: &mut OpenLot| -> Result<Vec<_>> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            bench.settle(lot)?;
+            let rooms = lot.lot_lighting.as_ref().context("no light")?;
+            if rooms.settled() {
+                let all = (0..rooms.level_count())
+                    .flat_map(|level| (0..64).map(move |room| (level, room)));
+                return Ok(all
+                    .filter_map(|(level, room)| rooms.room_ambient(level, room))
+                    .collect());
+            }
+            ensure!(Instant::now() < deadline, "the rooms never settle");
+        }
+    };
+    lot.set_weather(weather_at(17., 18.));
+    let evening = light(&mut lot)?;
+    assert!(!evening.is_empty());
+
+    // The lot was empty for a while, so there is no light to go on from.
+    change(&bench, &mut lot, true, Vec::new())?;
+    bench.frame(&mut lot)?;
+    assert!(lot.lot_lighting.is_none());
+    let building = rebuilt(&bench, &mut lot, Vec::new())?;
+    lot.install(&bench.device, *building)?;
+    let after_clearing = light(&mut lot)?;
+
+    // Night falls while the building is made.
+    let building = rebuilt(&bench, &mut lot, Vec::new())?;
+    lot.set_weather(weather_at(18.1, 19.));
+    let night = light(&mut lot)?;
+    assert!(night != evening, "the windows do not light the rooms");
+    lot.install(&bench.device, *building)?;
+    let after_dusk = light(&mut lot)?;
+    let stale = [after_clearing != evening, after_dusk != night];
+    assert_eq!(stale, [false; 2], "cleared before, begun by day");
+    Ok(())
+}

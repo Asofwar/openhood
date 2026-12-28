@@ -2194,7 +2194,11 @@ impl SavedSceneRenderer {
             };
             (target, camera, BuildingView::Exterior, false)
         };
-        let camera = lot.weather_camera(camera)?;
+        let camera = if cas {
+            lot.studio_camera(camera)?
+        } else {
+            lot.weather_camera(camera)?
+        };
         sims.see(&camera);
         let view = lot.weather_view(view);
         let wall_focus = live.filter(|_| cut).and_then(|(sources, _)| {
@@ -2206,13 +2210,16 @@ impl SavedSceneRenderer {
             )
         });
         lot.set_wall_cutaway_focus(wall_focus);
-        let light = frame_light(live.is_some(), &mut self.live_shadows, || {
+        let mut light = frame_light(live.is_some(), &mut self.live_shadows, || {
             let Some(user) = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty())
             else {
                 return Ok(None);
             };
             oh_assets::camera_profile::render_shadows_enabled(game, Path::new(&user))
         });
+        if let Some(toward) = lot.toward_light().filter(|_| !cas) {
+            light.toward_light = toward;
+        }
         let particle_pass = match live.filter(|_| !cas) {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
@@ -2383,7 +2390,11 @@ impl SavedSceneRenderer {
         // not read again while a step may be changing it.
         let (target, camera, view, _) =
             viewport.prepare(lot, last.camera, last.focus, last.live_view, false)?;
-        let camera = lot.weather_camera(camera)?;
+        let camera = if cas {
+            lot.studio_camera(camera)?
+        } else {
+            lot.weather_camera(camera)?
+        };
         let options = LotFrameOptions {
             view: lot.weather_view(view),
             roofs: last.roofs,

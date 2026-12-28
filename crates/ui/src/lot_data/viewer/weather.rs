@@ -1,12 +1,15 @@
 //! Apply live lot state to the main and reflection passes. Neither the
 //! script callback nor a pointer into its data is retained here.
 use anyhow::Result;
-use glam::{Quat, Vec3};
+use std::time::Instant;
+
+use glam::Vec3;
 use oh_render::preview::{CameraView, GammaCurve, PartLighting, SceneLight, WaterLight};
+use oh_world::lot_lighting_lights::LightingSun;
 use oh_world::lot_weather::{AreaFog, Environment, Haze, Snapshot};
 
 use super::{
-    interior_lightmaps::LightmapRooms, BuildingView, CharacterFrame, LotProjection, OpenLot,
+    interior_lightmaps::LightmapRooms, sky, BuildingView, CharacterFrame, LotProjection, OpenLot,
     Structures,
 };
 
@@ -19,6 +22,7 @@ pub(super) struct Weather {
     pub(super) state: Snapshot,
     overlays: overlays::Overlays,
     black_light: Option<[[f32; 4]; 2]>,
+    pub(super) glow: sky::Glow,
 }
 
 /// Whether the reflection has to be taken again. It is not for the light of
@@ -28,6 +32,29 @@ fn shows_other_parts(old: &Environment, new: &Environment) -> bool {
 }
 
 impl Weather {
+    /// Game hour, noon without a running game.
+    pub(super) fn hour(&self) -> f32 {
+        let [now, _] = self.state.environment.sky;
+        if now.known != 0 {
+            now.hour
+        } else {
+            12.
+        }
+    }
+
+    /// The light of the hour on the windows of a lot that is turned by `yaw`.
+    pub(super) fn window_sun(&self, yaw: f32) -> Option<LightingSun> {
+        let environment = &self.state.environment;
+        let [now, _] = environment.sky;
+        let [dark, light] = now.zenith;
+        (now.known != 0).then(|| LightingSun {
+            direction: sky::to_lot(now.toward_light, yaw).to_array(),
+            color: (now.light).map(|channel| channel * environment.lighting.sunlight),
+            sky: Some([light, dark]),
+            hour: now.hour,
+        })
+    }
+
     pub(super) fn exterior(&self) -> bool {
         self.state.environment.show_exterior != 0
     }
@@ -123,9 +150,11 @@ impl OpenLot {
                 .target
                 .set_diffuse_filter([env.lighting.probe_saturation, env.lighting.probe_intensity]);
             if shows_other_parts(&old, &env) {
-                probe.requested_at = None;
+                probe.scene_changed();
             }
         }
+        self.weather.glow.follow(&env.sky[0], Instant::now());
+        self.follow_sky(env.sky);
         self.weather
             .overlays
             .invalidate(&self.weather.state, &state);
@@ -158,7 +187,16 @@ impl OpenLot {
 
     /// Apply script lighting to a newly projected view. Fog emitters are
     /// in world coordinates while the scene camera is lot-local.
-    pub fn weather_camera(&self, mut camera: CameraView) -> Result<CameraView> {
+    pub fn weather_camera(&self, camera: CameraView) -> Result<CameraView> {
+        self.script_light(self.sky_camera(camera)?)
+    }
+
+    /// The same without the light of the sky, for the Sim in Create a Sim.
+    pub fn studio_camera(&self, camera: CameraView) -> Result<CameraView> {
+        self.script_light(camera)
+    }
+
+    fn script_light(&self, mut camera: CameraView) -> Result<CameraView> {
         let state = &self.weather.state;
         if let Some(coefficients) = self.weather.black_light {
             camera = camera.with_black_light(coefficients);
@@ -212,7 +250,7 @@ impl OpenLot {
 
 /// The light of the water in the axes of a lot that is turned by `yaw`.
 fn water_light(world: &oh_world::lot_weather::WaterLight, yaw: f32) -> WaterLight {
-    let local = |direction| (Quat::from_rotation_y(-yaw) * Vec3::from_array(direction)).to_array();
+    let local = |direction| sky::to_lot(direction, yaw).to_array();
     WaterLight {
         tint: world.tint,
         horizon: world.horizon,

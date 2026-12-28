@@ -369,6 +369,7 @@ pub(crate) fn snapshot(id: u64) -> Result<Snapshot> {
     let state = &reader.presentation;
     let empty = Lot::default();
     let lot = reader.lot_state.get(&id).map_or(&empty, |s| &s.weather);
+    let scene = weather::sky(hour, &values);
     let environment = Environment {
         show_interior: u8::from(force || !lot.hide_levels),
         show_exterior: u8::from(force || lot.outside_override.unwrap_or(!basement)),
@@ -385,8 +386,9 @@ pub(crate) fn snapshot(id: u64) -> Result<Snapshot> {
         leaf_loss: values[index::LEAF_LOSS],
         foliage_color: values[index::FOLIAGE_COLOR],
         precipitation: precipitation(reader, &values),
-        haze: crate::clouds::haze(values[index::FOG], values[index::PRECIPITATION_FOG]),
-        water: weather::water(hour, &values),
+        haze: scene.haze,
+        water: scene.water,
+        sky: scene.sky,
     };
     Ok(Snapshot {
         environment,

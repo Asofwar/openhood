@@ -30,11 +30,12 @@ pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
-    BurntFloor, BurntMaterial, BurntVertex, GhostFrame, GhostMaterial, GhostSurface, IndicatorDraw,
-    ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
-    PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial,
-    PoolMaterialSource, PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances,
-    SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
+    BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial, GhostSurface,
+    IndicatorDraw, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    ParticleVelocityBasis, PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart,
+    PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow, SceneBatches,
+    SceneEffects, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
+    TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};

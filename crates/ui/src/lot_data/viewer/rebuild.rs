@@ -395,7 +395,7 @@ impl OpenLot {
         self.objects.replace_saved(new.objects);
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.replace_saved(new.probe);
-            probe.requested_at = None;
+            probe.scene_changed();
         }
         self.build = Some(new.build);
         self.finishes_live = Some(new.finishes);

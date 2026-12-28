@@ -8,10 +8,8 @@
 
 use std::sync::Mutex;
 
-use oh_world::lot_weather::{Haze, WaterLight};
-
-mod noon;
-mod water;
+mod day;
+pub(crate) use day::{Moment, Scene};
 
 /// Sky hours between two random cloudiness values, unless the sky settings
 /// say otherwise.
@@ -318,59 +316,29 @@ impl Clouds {
 
 static CLOUDS: Mutex<Option<Clouds>> = Mutex::new(None);
 
-/// The sky states of the mounted world, none until one mounts.
-static NOON: Mutex<Option<[Result<noon::Noon, String>; 5]>> = Mutex::new(None);
+/// The sky of the mounted world, none until one mounts.
+static SKY: Mutex<Option<day::Sky>> = Mutex::new(None);
 
-/// The day of the water under the clear sky of the mounted world.
-static WATER: Mutex<Option<water::Day>> = Mutex::new(None);
-
-/// A world mounted: reads the day of its water. No weather changes it here.
-pub(crate) fn read_water(
+/// A world mounted: reads the day under each of its sky states. `map` reads an
+/// environment map and `ini` a settings file, both by name.
+pub(crate) fn read_sky(
     files: &[StateFiles; 5],
     map: impl Fn(&str) -> Option<Vec<u8>>,
     ini: impl Fn(&str) -> Option<Vec<u8>>,
 ) {
-    let day = water::read(&files[0], map, ini)
-        .inspect_err(|error| eprintln!("SKY_WATER_FAIL {error}"))
-        .ok();
-    *WATER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = day;
-}
-
-/// What the sky gives the water at game hour `hours` of a day between the
-/// `sunrise` and `sunset` of the season.
-pub(crate) fn water(hours: f32, sunrise: f32, sunset: f32) -> WaterLight {
-    let day = WATER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    (day.as_ref())
-        .and_then(|day| day.at(hours, sunrise, sunset))
-        .unwrap_or_default()
-}
-
-/// A world mounted: reads what each of its sky states does to the distance.
-/// `map` reads an environment map and `ini` a settings file, both by name.
-pub(crate) fn read_haze(
-    files: &[StateFiles; 5],
-    map: impl Fn(&str) -> Option<Vec<u8>>,
-    ini: impl Fn(&str) -> Option<Vec<u8>>,
-) {
-    let states = noon::read(files, map, ini);
-    for error in states.iter().filter_map(|state| state.as_ref().err()) {
-        eprintln!("SKY_HAZE_FAIL {error}");
+    let sky = day::Sky::read(files, map, ini);
+    for error in sky.errors() {
+        eprintln!("SKY_FAIL {error}");
     }
-    *NOON.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(states);
+    *SKY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sky);
 }
 
-/// The haze of this moment for the `FOG` and `PRECIPITATION_FOG` values of
-/// the scripts. Unknown without a world or a sky state that it needs.
-pub(crate) fn haze(fog: f32, falling: f32) -> Haze {
+/// What the sky gives the scene at this moment.
+pub(crate) fn scene(moment: Moment) -> Scene {
     let cloudiness = with(|clouds| clouds.shown);
-    let states = NOON.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    (states.as_ref())
-        .and_then(|states| noon::haze(states, cloudiness, fog, falling))
-        .unwrap_or_default()
+    let sky = SKY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    sky.as_ref()
+        .map_or_else(Scene::default, |sky| sky.at(cloudiness, moment))
 }
 
 /// Run `f` on the sky's cloud controller, made with no weights until a
@@ -502,16 +470,35 @@ mod tests {
                     .and_then(|entry| package.read(entry).ok().map(|bytes| bytes.into_owned()))
             };
             let loose = game.join("GameData/Shared/NonPackaged/Ini");
-            for state in noon::read(
+            let sky = day::Sky::read(
                 &files,
                 |name| read(ENVIRONMENT_TEXTURE_TYPE, name),
                 |name| {
                     read(SKY_INI_TYPE, name)
                         .or_else(|| std::fs::read(loose.join(format!("{name}.ini"))).ok())
                 },
-            ) {
-                state.map_err(|error| anyhow::anyhow!("{}: {error}", world.display()))?;
-            }
+            );
+            assert_eq!(sky.errors(), [""; 0], "{}", world.display());
+            // Every world is brighter at noon than at midnight.
+            let light = |hour| {
+                let [now, _] = sky
+                    .at(
+                        0.,
+                        Moment {
+                            hour,
+                            sunrise: 6.,
+                            sunset: 18.,
+                            ..Default::default()
+                        },
+                    )
+                    .sky;
+                now.light
+                    .iter()
+                    .chain(now.zenith.iter().flatten())
+                    .sum::<f32>()
+            };
+            println!("{}: {} {}", world.display(), light(12.), light(0.));
+            assert!(light(12.) > 1.5 * light(0.), "{}", world.display());
             own += usize::from(weights.iter().any(|w| *w > 0.));
         }
         let weighted = own;

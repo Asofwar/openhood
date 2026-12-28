@@ -39,7 +39,7 @@ mod resources;
 mod sky;
 mod snapshot;
 mod timing;
-pub use probe::SceneProbe;
+pub use probe::{CaptureLight, SceneProbe};
 pub(super) use resources::ShadowView;
 use resources::{
     set_opacity, FadedModel, FadedSim, LightParameters, MaterialPipelines, Resources, SimPipelines,
@@ -549,7 +549,7 @@ impl SceneRenderer {
                 u32::from(diffuse.is_some()) as f32,
                 world_sin,
                 world_cos,
-                0.,
+                camera.night_glow,
             ],
             raw_color: [
                 u8::from(gamma.is_some()) as f32,

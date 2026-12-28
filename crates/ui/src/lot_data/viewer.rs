@@ -18,10 +18,10 @@ use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, GammaCurve, GpuImage, GpuMesh, MirrorMode, PendingSceneTiming,
-        PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer, RenderTarget,
-        SceneBatches, SceneLight, SceneProbe, SceneRenderer, SeaMaterialSource, SeaProfile,
-        SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera,
+        wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode,
+        PendingSceneTiming, PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer,
+        RenderTarget, SceneBatches, SceneLight, SceneProbe, SceneRenderer, SeaMaterialSource,
+        SeaProfile, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera,
         TerrainShadowFrame, ViewFrustum, WorldFarTerrainSource, WorldTerrainChunk,
         WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
@@ -61,6 +61,8 @@ struct ExteriorProbe {
     requested_at: Option<Instant>,
     /// Views, light and next face of a capture that takes one face a frame.
     capture: Option<([CameraView; 6], SceneLight, usize)>,
+    /// Which hours the captures are for, once the sky of the world is known.
+    clock: Option<sky::ReflectionClock>,
 }
 
 struct WorldTerrainSelection {
@@ -180,9 +182,20 @@ impl WorldTerrainSelection {
 }
 
 impl ExteriorProbe {
+    /// The reflection no longer shows the scene: it is taken again at once.
+    fn scene_changed(&mut self) {
+        self.requested_at = None;
+        if let Some(clock) = &mut self.clock {
+            clock.restart();
+        }
+    }
+
     fn until_capture(&self) -> Duration {
         if self.capture.is_some() {
             return Duration::ZERO;
+        }
+        if let Some(clock) = &self.clock {
+            return clock.until_due();
         }
         self.requested_at.map_or(Duration::ZERO, |requested_at| {
             EXTERIOR_PROBE_INTERVAL.saturating_sub(requested_at.elapsed())
@@ -1409,6 +1422,7 @@ fn prepare_open_lot(
                 objects,
                 requested_at: None,
                 capture: None,
+                clock: None,
             })
         })();
         match result {
@@ -2048,6 +2062,7 @@ mod pond;
 mod pools;
 mod precipitation;
 mod room_light;
+mod sky;
 mod terrain_update;
 mod weather;
 pub use super::installed::LiveLight;
@@ -2279,7 +2294,7 @@ impl OpenLot {
     pub fn set_lights(&mut self, lights: &[LiveLight]) -> Option<usize> {
         let (job, lamps) = (self.lot_lighting.as_mut()?, self.lamps.as_mut()?);
         let vfs = self.assets.vfs();
-        lamps.show(lights, job, |key| {
+        lamps.show((lights, self.weather.hour()), job, |key| {
             installed::room_lights::installed_lights(vfs, key)
         })
     }
@@ -2304,14 +2319,18 @@ impl OpenLot {
                 .and_then(|id| self.lot_lighting_lowest_level.checked_add_unsigned(id))
                 .unwrap_or(self.lot_lighting_display_level);
             job.set_shown_level(shown);
-            let direction = Vec3::from_array(options.light.toward_light)
-                .try_normalize()
-                .context("invalid room sunlight direction")?;
-            let sky = camera.sky_gradient().map(|sky| {
-                let [_, _, dark, light] = sky.colors();
-                [light, dark]
-            });
-            job.set_window_daylight(direction.to_array(), camera.sun_color(), sky);
+            if let Some(sun) = self.weather.window_sun(self.probe_yaw) {
+                job.follow_sun(&sun);
+            } else if !job.follows_sun() {
+                let direction = Vec3::from_array(options.light.toward_light)
+                    .try_normalize()
+                    .context("invalid room sunlight direction")?;
+                let sky = camera.sky_gradient().map(|sky| {
+                    let [_, _, dark, light] = sky.colors();
+                    [light, dark]
+                });
+                job.set_window_daylight(direction.to_array(), camera.sun_color(), sky);
+            }
             if let Err(error) = job.advance(self.watched) {
                 self.structure_issues
                     .push(format!("Room lighting: {error:#}"));
@@ -3038,7 +3057,9 @@ impl OpenLot {
         // Every building view keeps the exterior probe: exterior surfaces of an opened
         // level are lit like those of the full building, while room surfaces choose
         // their own model in the shader.
-        let exterior = !cas && options.view != BuildingView::SavedExterior;
+        // The saved shell has it only from the sky of a running game.
+        let sky_lit = (self.exterior_probe.as_ref()).is_some_and(|probe| probe.clock.is_some());
+        let exterior = !cas && (sky_lit || options.view != BuildingView::SavedExterior);
         if let Some(probe) = self.exterior_probe.as_mut().filter(|_| live) {
             if exterior {
                 if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {
@@ -3051,9 +3072,24 @@ impl OpenLot {
                     probe.requested_at = None;
                 }
             }
-            if let Err(error) = probe.target.poll(gpu, preview) {
-                self.structure_issues
-                    .push(format!("Exterior probe filter: {error:#}"));
+            if let Some(clock) = &probe.clock {
+                probe.target.set_capture_blend(clock.weight());
+            }
+            let polled = probe.target.poll(gpu, preview, || {
+                probe.clock.as_mut().map_or(1., |clock| {
+                    clock.arrived();
+                    clock.weight()
+                })
+            });
+            match polled {
+                Ok(_) => {}
+                Err(error) => {
+                    if let Some(clock) = &mut probe.clock {
+                        clock.failed();
+                    }
+                    self.structure_issues
+                        .push(format!("Exterior probe filter: {error:#}"));
+                }
             }
         }
         if let Some(probe) = self.exterior_probe.as_mut().filter(|probe| {
@@ -3063,7 +3099,23 @@ impl OpenLot {
                 // A change of the scene has cleared the time: start again.
                 let (views, light, face) = match probe.capture.take() {
                     Some(begun) if probe.requested_at.is_some() => begun,
-                    _ => (SceneProbe::views(camera, self.probe_yaw)?, options.light, 0),
+                    _ => {
+                        let mut light = options.light;
+                        if let Some(sky) = probe.clock.as_mut().and_then(|clock| clock.begin()) {
+                            light.toward_light =
+                                sky::to_lot(sky.toward_light, self.probe_yaw).to_array();
+                            let sunlight = self.weather.state.environment.lighting.sunlight;
+                            probe.target.set_capture_light(CaptureLight {
+                                dome: sky.ambient,
+                                sun: Some(sky.light.map(|channel| channel * sunlight)),
+                            });
+                            let origin = self.world_origin.unwrap_or_default();
+                            let sea = self.sea.as_ref().map(|sea| sea.surface_y);
+                            let gradient = sky::gradient(&sky, (origin, self.probe_yaw), sea)?;
+                            probe.target.set_capture_gradient(gradient);
+                        }
+                        (SceneProbe::views(camera, self.probe_yaw)?, light, 0)
+                    }
                 };
                 let mut frame = probe
                     .objects
@@ -3160,6 +3212,9 @@ impl OpenLot {
                 self.structure_issues
                     .push(format!("Exterior reflection probe: {error:#}"));
                 probe.requested_at = Some(Instant::now());
+                if let Some(clock) = &mut probe.clock {
+                    clock.failed();
+                }
                 probe.objects.release_probe_resources();
             }
         }

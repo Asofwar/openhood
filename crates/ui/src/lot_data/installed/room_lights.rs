@@ -701,6 +701,8 @@ pub(in crate::lot_data) struct LiveLights {
     dimmers: BTreeMap<u64, f32>,
     /// The state that the job lists, unless it still has the saved one.
     shown: Option<Vec<LiveLight>>,
+    /// Game hour of that state.
+    hour: f32,
 }
 
 impl LiveLights {
@@ -711,18 +713,23 @@ impl LiveLights {
             sunny: sunny.clone(),
             dimmers: BTreeMap::new(),
             shown: None,
+            hour: NOON.hour,
         }
     }
 
-    /// Lists `now` in the rooms of `job`. Returns how many rooms have to be
-    /// solved for it, or `None` while nothing changed.
+    /// Lists `now` in the rooms of `job`. The game hour tells whether it is the
+    /// indoor or the outdoor side of a window that gives light. Returns how
+    /// many rooms have to be solved for it, or `None` while nothing changed.
     pub(in crate::lot_data) fn show(
         &mut self,
-        now: &[LiveLight],
+        (now, hour): (&[LiveLight], f32),
         job: &mut LotLightingJob,
         installed: impl FnMut(Tgi) -> Lookup,
     ) -> Option<usize> {
-        if self.shown.as_deref() == Some(now) {
+        let night = |hour| LightingSun { hour, ..NOON }.night();
+        let turned = night(hour) != night(self.hour);
+        self.hour = hour;
+        if !turned && self.shown.as_deref() == Some(now) {
             return None;
         }
         self.shown = Some(now.to_vec());
@@ -738,6 +745,7 @@ impl LiveLights {
     ) {
         self.dimmers = old.dimmers;
         self.shown = old.shown;
+        self.hour = old.hour;
         if self.shown.is_some() {
             self.list(job, installed);
         }
@@ -778,8 +786,12 @@ impl LiveLights {
                 &mut BuildReport::default(),
             ));
         }
+        let sun = LightingSun {
+            hour: self.hour,
+            ..NOON
+        };
         job.relist(|level| {
-            fill_level(level, &self.sunny, &placed, &NOON);
+            fill_level(level, &self.sunny, &placed, &sun);
         })
     }
 }
@@ -1011,7 +1023,7 @@ mod tests {
             let ambient = |job: &LotLightingJob| [7, 8].map(|room| job.room_ambient(0, room));
             let before = ambient(&job);
             let mut show = |now: &[LiveLight], job: &mut LotLightingJob| {
-                lamps.show(now, job, |_| Lookup::Missing)
+                lamps.show((now, 12.), job, |_| Lookup::Missing)
             };
             assert_eq!(show(&now, &mut job), Some(rooms), "{name}");
             assert_eq!(job.settled(), rooms == 0, "{name}");
@@ -1066,7 +1078,7 @@ mod tests {
                 }
             })
             .collect();
-        lamps.show(&now, &mut job, |_| Lookup::Missing);
+        lamps.show((&now, 12.), &mut job, |_| Lookup::Missing);
         job.settle();
         let average = |name: &str, mut run: Box<dyn FnMut() + '_>| {
             let begin = std::time::Instant::now();
@@ -1076,14 +1088,14 @@ mod tests {
         average(
             "unchanged frame",
             Box::new(|| {
-                assert_eq!(lamps.show(&now, &mut job, |_| Lookup::Missing), None);
+                assert_eq!(lamps.show((&now, 12.), &mut job, |_| Lookup::Missing), None);
                 job.rest();
                 assert!(job.work().is_none());
             }),
         );
         let begin = std::time::Instant::now();
         now[0].dimmer = 0.0;
-        let rooms = lamps.show(&now, &mut job, |_| Lookup::Missing);
+        let rooms = lamps.show((&now, 12.), &mut job, |_| Lookup::Missing);
         println!("one change, {rooms:?} rooms: {:?}", begin.elapsed());
         (0..5).for_each(|_| job.rest());
         let begin = std::time::Instant::now();
@@ -1105,7 +1117,7 @@ mod tests {
                 dimmer,
                 ..live(21, 0.5)
             };
-            lamps.show(&[now, live(22, 1.5)], &mut job, |_| Lookup::Missing)
+            lamps.show((&[now, live(22, 1.5)], 12.), &mut job, |_| Lookup::Missing)
         };
         assert_eq!(show(0.5), Some(1));
         for small in [0.505, 0.509] {
@@ -1119,7 +1131,7 @@ mod tests {
     fn a_rebuilt_building_has_the_lamps_of_the_game() {
         let (mut job, mut lamps) = open_lot();
         let now = [live(22, 1.5), live(23, 0.25)];
-        lamps.show(&now, &mut job, |_| Lookup::Missing);
+        lamps.show((&now, 12.), &mut job, |_| Lookup::Missing);
         job.settle();
         let (mut rebuilt, mut new) = open_lot();
         new.follow(lamps, &mut rebuilt, |_| Lookup::Missing);
@@ -1128,7 +1140,10 @@ mod tests {
         for room in [7, 8] {
             assert_eq!(rebuilt.room_ambient(0, room), job.room_ambient(0, room));
         }
-        assert_eq!(new.show(&now, &mut rebuilt, |_| Lookup::Missing), None);
+        assert_eq!(
+            new.show((&now, 12.), &mut rebuilt, |_| Lookup::Missing),
+            None
+        );
     }
 
     #[test]

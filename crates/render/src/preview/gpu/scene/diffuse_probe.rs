@@ -33,7 +33,7 @@ pub(super) fn prepare(
         dome_top
             .into_iter()
             .chain(dome_bottom)
-            .all(|channel| (0.0..=1.0).contains(&channel)),
+            .all(|channel| channel.is_finite() && channel >= 0.0),
         "invalid diffuse probe dome color"
     );
     let dome_top = Vec3::from_array(dome_top);
@@ -275,6 +275,8 @@ mod tests {
         assert!(prepare(&faces, 0, [0.0; 3], [0.0; 3], STOCK_FILTER).is_err());
         assert!(prepare(&faces, 3, [0.0; 3], [0.0; 3], STOCK_FILTER).is_err());
         assert!(prepare(&faces, 2, [f32::NAN; 3], [0.0; 3], STOCK_FILTER).is_err());
-        assert!(prepare(&faces, 2, [0.0; 3], [1.5; 3], STOCK_FILTER).is_err());
+        assert!(prepare(&faces, 2, [0.0; 3], [-0.5; 3], STOCK_FILTER).is_err());
+        // The evening of the stock sky is brighter than one.
+        assert!(prepare(&faces, 2, [0.0; 3], [1.2; 3], STOCK_FILTER).is_ok());
     }
 }
