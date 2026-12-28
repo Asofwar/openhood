@@ -61,7 +61,10 @@ namespace OpenHood.Compat
         {
             var known = new List<string>(names);
             string wanted = Plain(run.Argument ?? missing ?? "");
-            string found = known.Find(name => Plain(name) == wanted);
+            // The names of lots begin with their pack: "EP8_Festival".
+            string found = known.Find(name => Plain(name) == wanted)
+                ?? known.Find(name => name.StartsWith("EP", StringComparison.Ordinal)
+                    && Plain(name.Substring(name.IndexOf('_') + 1)) == wanted);
             if (found == null)
                 throw run.Refuse((run.Argument == null ? "it takes an argument" : "'" + run.Argument + "' is unknown")
                     + "; known are " + string.Join(", ", known.ToArray()));

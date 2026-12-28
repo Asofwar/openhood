@@ -533,6 +533,19 @@ public static class LiveEventsTests
         Observe(events, 4);
         Simulator.RunTasks();
         RequireOnly("EVENT_REFUSED 3 watch:x@4 no situation goes on; needs ");
+
+        // The name of the pack before a name can be left out.
+        events = Request("watch:fair");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Add(new EP8_Fair());
+        Observe(events, 1);
+        Simulator.RunTasks();
+        RequireOnly("EVENT_START 1 watch:fair in game minute 1: EP8_Fair");
+        Sims3.Gameplay.Autonomy.Situation.sAllSituations.Clear();
+    }
+
+    private sealed class EP8_Fair : Sims3.Gameplay.Autonomy.Situation
+    {
+        public EP8_Fair() : base(ada.LotHome) { }
     }
 
     // The first alarm due that calls the method rings, in the town or on a lot.
