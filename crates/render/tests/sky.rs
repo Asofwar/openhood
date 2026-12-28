@@ -274,6 +274,29 @@ fn the_clouds_lie_in_two_layers_that_drift() -> Result<()> {
         look(Vec3::Y, clouds(0.75, 0.75))?,
         [0.65, 0., 0.35],
     );
+    // Colours brighter than one are cut before the layers are mixed, the shadow
+    // is not: half of the upper layer lies over the lower one.
+    let mut bright = clouds(0.75, 0.75);
+    if let Some([lower, upper]) = &mut bright.clouds {
+        lower.tints = [[0., 1.5, 0.4]; 5];
+        *upper = SkyClouds {
+            threshold: 1. - 1. / 255.,
+            tints: [
+                [1.5, 0., 0.4],
+                [1.5, 0., 0.4],
+                [0.; 3],
+                [0.; 3],
+                [2., 0., 0.4],
+            ],
+            ..*upper
+        };
+    }
+    let shadow = 0.35 * 0.25;
+    assert_color(
+        "bright",
+        look(Vec3::Y, bright)?,
+        [0.5 * (1. + shadow), 0.5, 0.4],
+    );
     // They thin out towards the horizon and go nowhere below it.
     assert_color("horizon", look(Vec3::X, clouds(0.75, 0.75))?, [SKY; 3]);
     assert_color("ground", look(Vec3::NEG_Y, clouds(0.75, 0.75))?, [SKY; 3]);

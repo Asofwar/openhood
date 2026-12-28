@@ -85,7 +85,7 @@ pub(super) struct Sky {
 pub(crate) enum Place {
     #[default]
     Ordinary,
-    /// Its moon is always full and of the plain size.
+    /// Its moon is full in every phase but the new one, and of the plain size.
     LunarLakes,
     /// Its evenings last two hours longer.
     IslaParadiso,
@@ -396,7 +396,7 @@ impl State {
         };
         let stars = |bytes: Option<Vec<u8>>| {
             (bytes.and_then(|bytes| ini_number(&bytes, "StarIntensity")))
-                .map_or(1., |stars| (stars / 255.).clamp(0., 1.))
+                .map_or(1., |stars| stars / 255.)
         };
         if let Some(bytes) = map(&files.texture) {
             let colors = || {
@@ -595,6 +595,7 @@ impl Orbit {
     /// halos with the sun at a height. The moon is as far on the other side.
     fn bodies(self, height: f32, phase: Option<i32>) -> (u8, [f32; 4]) {
         let [sun, halo, moon] = self.sizes;
+        let new_moon = phase == Some(NEW_MOON);
         let cycle = phase.filter(|_| !self.full_moon);
         let phase = cycle.unwrap_or(0);
         let mut sizes = [sun, halo, moon, 0.];
@@ -607,7 +608,7 @@ impl Orbit {
         if height < LOWEST_BODY {
             [sizes[0], sizes[1]] = [0.; 2];
         }
-        if -height < LOWEST_BODY || phase == NEW_MOON {
+        if -height < LOWEST_BODY || new_moon {
             [sizes[2], sizes[3]] = [0.; 2];
         }
         ((phase & 7) as u8, sizes)

@@ -160,8 +160,9 @@ fn cloud_vertex(@builtin(vertex_index) index: u32) -> CloudVertex {
         2.0 * uv + sky.clouds[0].numbers.xy,
         upper_uv,
         upper_uv - uv / 8.0,
-        vec4(colors[0], fades[place.x]),
-        vec4(colors[1], low),
+        // The colours of a vertex end at one, that of the shadow does not.
+        vec4(clamp(colors[0], vec3(0.0), vec3(1.0)), fades[place.x]),
+        vec4(clamp(colors[1], vec3(0.0), vec3(1.0)), low),
     );
 }
 

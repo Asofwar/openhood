@@ -299,13 +299,30 @@ fn two_worlds_have_a_moon_and_an_evening_of_their_own() {
         // The mornings are the same.
         assert_eq!((night(name, 4.99), night(name, 5.)), (1, 0), "{name}");
     }
-    let moment = Moment {
-        phase: Some(4),
-        ..hour(0.)
+    // Lunar Lakes shows any phase as a full moon, but a new moon nowhere.
+    let lakes = |phase| {
+        let moment = Moment {
+            phase: Some(phase),
+            ..hour(0.)
+        };
+        world("Lunar Lakes").at(0., moment).sky[0].dome
     };
-    let dome = world("Lunar Lakes").at(0., moment).sky[0].dome;
-    assert_eq!(dome.phase, 0);
-    close(dome.sizes, [0., 0., 200. / 4800., 0.]);
+    assert_eq!(lakes(3).phase, 0);
+    close(lakes(3).sizes, [0., 0., 200. / 4800., 0.]);
+    close(lakes(4).sizes, [0.; 4]);
+}
+
+#[test]
+fn a_world_may_have_stars_brighter_than_one() {
+    let mut sky = sky(|name| {
+        let text = String::from_utf8(sky_file(name)?).ok()?;
+        let bright = text.replace("StarIntensity=255\n", "StarIntensity=510\n");
+        Some(bright.into_bytes())
+    });
+    let mut at = |clouds, time| sky.at(clouds, hour(time)).sky[0].dome;
+    close([at(0., 0.).stars, at(0., 0.).moon], [1., 2.]);
+    // The mean with the next state is not limited either.
+    close([at(0.5, 0.).moon], [(2. + 127. / 255.) / 2.]);
 }
 
 #[test]
