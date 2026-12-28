@@ -17,6 +17,9 @@ use oh_formats::{
 
 mod tattoo;
 
+/// The category of the outfit of a Sim that wears nothing.
+const BARE_OUTFIT: u32 = 1;
+
 const EMPTY: Tgi = Tgi {
     type_id: 0,
     group: 0,
@@ -54,7 +57,7 @@ fn category(key: Tgi) -> Option<u32> {
         .then(|| u32::from_le_bytes(record[20..24].try_into().expect("body type")))
 }
 
-fn sample_key(wanted: u32) -> Option<Tgi> {
+fn sample_key(wanted: u32, category_wanted: u32) -> Option<Tgi> {
     let vfs = resources::player_vfs().ok()?;
     let load = |key: Tgi| {
         let row = vfs.get(&key)?;
@@ -86,7 +89,7 @@ fn sample_key(wanted: u32) -> Option<Tgi> {
         };
         for key in categories
             .iter()
-            .filter(|set| set.category == sim_presets::EVERYDAY_OUTFIT)
+            .filter(|set| set.category == category_wanted)
             .flat_map(|set| set.outfits.iter().copied())
         {
             match load(key) {
@@ -97,6 +100,10 @@ fn sample_key(wanted: u32) -> Option<Tgi> {
                 None => {}
             }
         }
+    }
+    // A loose outfit does not say what it is for.
+    if category_wanted != sim_presets::EVERYDAY_OUTFIT {
+        return fallback;
     }
     for row in vfs.iter_type(types::SIMO) {
         let key = row.tgi();
@@ -112,8 +119,13 @@ fn sample_key(wanted: u32) -> Option<Tgi> {
 }
 
 pub(crate) fn build_cas_sample(age_gender: u32) -> Option<Outfit> {
-    static SAMPLES: OnceLock<Mutex<BTreeMap<u32, Option<Tgi>>>> = OnceLock::new();
-    let flags = age_gender & 0xff7f;
+    sample_outfit(age_gender, sim_presets::EVERYDAY_OUTFIT)
+}
+
+fn sample_outfit(age_gender: u32, category: u32) -> Option<Outfit> {
+    type Found = BTreeMap<(u32, u32), Option<Tgi>>;
+    static SAMPLES: OnceLock<Mutex<Found>> = OnceLock::new();
+    let flags = (age_gender & 0xff7f, category);
     let samples = SAMPLES.get_or_init(Default::default);
     let previous = samples
         .lock()
@@ -121,7 +133,7 @@ pub(crate) fn build_cas_sample(age_gender: u32) -> Option<Outfit> {
         .get(&flags)
         .copied();
     let key = previous.unwrap_or_else(|| {
-        let selected = sample_key(flags);
+        let selected = sample_key(flags.0, category);
         samples
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -134,6 +146,45 @@ pub(crate) fn build_cas_sample(age_gender: u32) -> Option<Outfit> {
 
 fn conflicts(slot: u32, replace: u32) -> bool {
     slot == replace || matches!((slot, replace), (4, 5 | 6) | (5 | 6, 4))
+}
+
+/// The slots of the clothes that lie over the hair of the body.
+fn over_hair(body: u32) -> &'static [u32] {
+    match body {
+        39..=44 => &[4, 5],
+        45 | 46 => &[4, 6, 7],
+        _ => &[],
+    }
+}
+
+/// Takes off the clothes in `slots` and puts the bare parts of the body in
+/// every slot that is left empty.
+fn undress(sample: &mut Outfit, slots: &[u32], bare: Outfit) {
+    let slot_of = |part: &OutfitPart| part.category.or_else(|| part.key.and_then(category));
+    for part in &mut sample.parts {
+        if slot_of(part).is_some_and(|slot| slots.contains(&slot)) {
+            part.key = None;
+        }
+    }
+    let worn = |slot| {
+        let mut parts = sample.parts.iter().filter(|part| part.key.is_some());
+        parts.any(|part| slot_of(part) == Some(slot))
+    };
+    let whole = worn(4);
+    let added = bare.parts.into_iter().filter(|part| {
+        slot_of(part).is_some_and(|slot| match slot {
+            5 | 6 => !whole && !worn(slot),
+            7 => !worn(slot),
+            _ => false,
+        })
+    });
+    let added = added.map(|part| OutfitPart {
+        category: slot_of(&part),
+        material_pairs: Vec::new(),
+        ..part
+    });
+    let added = added.collect::<Vec<_>>();
+    sample.parts.extend(added);
 }
 
 /// Body types of a part whose picture shows no body.
@@ -196,6 +247,12 @@ fn draw_part(
             .is_some_and(|slot| conflicts(slot, body))
         {
             existing.key = None;
+        }
+    }
+    let covering = over_hair(body);
+    if !covering.is_empty() {
+        if let Some(bare) = sample_outfit(flags, BARE_OUTFIT) {
+            undress(&mut sample, covering, bare);
         }
     }
     let index = sample.parts.len();
@@ -423,6 +480,33 @@ pub(super) fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clothes_over_the_hair_of_the_body_give_way_to_bare_parts() {
+        let outfit = |parts: &[(u32, u64)]| {
+            let part = |&(slot, instance)| OutfitPart {
+                key: Some(Tgi { instance, ..EMPTY }),
+                category: Some(slot),
+                material_pairs: Vec::new(),
+            };
+            Outfit {
+                parts: parts.iter().map(part).collect(),
+                ..crate::outfit_cache::tests::parsed(0x2010, &[])
+            }
+        };
+        let worn = |clothes: &[(u32, u64)], hair| {
+            let mut sample = outfit(clothes);
+            let bare = outfit(&[(1, 90), (5, 95), (6, 96), (7, 97)]);
+            undress(&mut sample, over_hair(hair), bare);
+            let keys = sample.parts.iter().filter_map(|part| part.key);
+            keys.map(|key| key.instance).collect::<Vec<_>>()
+        };
+        let pair = [(1, 10), (5, 15), (6, 16), (7, 17)];
+        assert_eq!(worn(&pair, 39), [10, 16, 17, 95]);
+        assert_eq!(worn(&pair, 46), [10, 15, 96, 97]);
+        assert_eq!(worn(&[(1, 10), (4, 14)], 43), [10, 95, 96, 97]);
+        assert!(over_hair(34).is_empty() && over_hair(5).is_empty());
+    }
 
     #[test]
     fn a_preset_is_found_by_its_number() {
