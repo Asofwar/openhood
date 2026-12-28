@@ -222,6 +222,19 @@ impl WindowRegistry {
         Some(key.into())
     }
 
+    /// The picture that an image shows as a placeholder. An image that is not
+    /// drawn yet shows its own placeholder, so the last good one stays.
+    pub(super) fn shown_key(&self, mut handle: u32) -> Option<UiImageKeyV1> {
+        while let ImageObject::Thumbnail(image) = &self.images.get(&handle)?.source {
+            let drawn = matches!(image.variants.first()?.state, State::Packed(_));
+            if drawn || image.request.placeholder == 0 {
+                break;
+            }
+            handle = image.request.placeholder;
+        }
+        self.registered_key(handle)
+    }
+
     fn layer(&self, field: Field) -> UiImageV1 {
         let mut layer = UiImageV1 {
             image: field.handle,
@@ -243,7 +256,7 @@ impl WindowRegistry {
         {
             image.describe(&mut layer);
             layer.placeholder = self
-                .registered_key(image.request.placeholder)
+                .shown_key(image.request.placeholder)
                 .unwrap_or_default();
         }
         layer
