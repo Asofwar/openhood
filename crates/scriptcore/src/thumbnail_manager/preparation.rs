@@ -51,8 +51,12 @@ impl Request {
     }
 
     /// A part or a preset of the character editor. The scripts put it on a Sim
-    /// that suits `age_gender`.
-    pub(crate) fn part(key: Tgi, preset: i32, age_gender: u32, size: u32) -> Self {
+    /// that suits `age_gender`. They dress a human only when the species says so,
+    /// but most installed parts for humans leave it out.
+    pub(crate) fn part(key: Tgi, preset: i32, mut age_gender: u32, size: u32) -> Self {
+        if age_gender & 0xcf00 == 0 {
+            age_gender |= 0x100;
+        }
         Self {
             template: key.type_id.into(),
             target: key.instance,
@@ -294,6 +298,21 @@ pub(crate) fn advance() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_without_a_species_is_put_on_a_human() {
+        // A top of the base game.
+        let key = Tgi {
+            type_id: oh_formats::types::CASP,
+            group: 0,
+            instance: 0x0092_3FBB_2C10_C55E,
+        };
+        let flags = |age_gender| Request::part(key, 0, age_gender, 0).values[0];
+        assert_eq!(flags(0x1_2030), 0x1_2130);
+        for named in [0x2130, 0x0320, 0x0420] {
+            assert_eq!(flags(named), named);
+        }
+    }
 
     #[test]
     fn an_urgent_portrait_goes_before_a_list_but_not_into_a_begun_batch() {
