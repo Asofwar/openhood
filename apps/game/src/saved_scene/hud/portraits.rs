@@ -3,6 +3,7 @@
 use super::super::sims::portrait::{subject, ModelId, Request};
 use super::*;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Cache {
@@ -10,12 +11,18 @@ pub(super) struct Cache {
     /// Sims whose models this and the last painted frame need.
     wanted: BTreeSet<u64>,
     pub(super) subjects: BTreeSet<u64>,
-    /// Frames in a row that an image had no model, by its handle.
-    unresolved: HashMap<u32, (u32, bool)>,
+    /// Images that have no picture yet, by their handles.
+    unresolved: HashMap<u32, Missing>,
     images: HashMap<Request, Picture>,
     /// What each image shows, with the time it was last painted.
     pub(super) shown: HashMap<u32, (Request, u64)>,
     frame: u64,
+}
+
+struct Missing {
+    since: Instant,
+    named: bool,
+    used: bool,
 }
 
 /// An image keeps its picture while it is out of sight, up to this many.
@@ -51,7 +58,7 @@ impl Cache {
         let Some(request) = Request::new(image, &self.models)
             .or_else(|| self.shown.get(&image.image).and_then(kept))
         else {
-            self.wait(image);
+            self.wait(image, Instant::now());
             return Ok(State::Unresolved);
         };
         ensure!(
@@ -110,13 +117,19 @@ impl Cache {
         })
     }
 
-    /// Names a portrait once when no model has come for it in a while.
-    fn wait(&mut self, image: &UiImageV1) {
-        const FRAMES: u32 = 120;
-        let (frames, used) = self.unresolved.entry(image.image).or_default();
-        *frames = frames.saturating_add(1);
-        *used = true;
-        if *frames == FRAMES {
+    /// Names an image once when no picture has come for it in a while. The time
+    /// counts, not the frames: a slow window may show an action for a few only.
+    fn wait(&mut self, image: &UiImageV1, now: Instant) -> bool {
+        const PATIENCE: Duration = Duration::from_secs(2);
+        let missing = self.unresolved.entry(image.image).or_insert(Missing {
+            since: now,
+            named: false,
+            used: true,
+        });
+        missing.used = true;
+        let late = !missing.named && now.duration_since(missing.since) >= PATIENCE;
+        if late {
+            missing.named = true;
             let models: Vec<_> = self
                 .models
                 .iter()
@@ -125,14 +138,16 @@ impl Cache {
                 .collect();
             let _ = writeln!(
                 std::io::stdout().lock(),
-                "BOOT_STAGE\tHUD portrait without a model: object {:016X}, outfit {:?}, pose {}, camera {}, geometry {:08X}, age {:08X}, its models {models:?}",
+                "BOOT_STAGE\tHUD picture without a model: object {:016X}, source {:?}, pose {}, camera {}, geometry {:08X}, age {:08X}, its models {models:?}",
                 image.template, image.source, image.pose, image.camera, image.geometry, image.age_gender,
             );
         }
+        late
     }
 
     pub(super) fn finish_frame(&mut self) {
-        self.unresolved.retain(|_, (_, used)| std::mem::take(used));
+        self.unresolved
+            .retain(|_, missing| std::mem::take(&mut missing.used));
         self.subjects = std::mem::take(&mut self.wanted);
         self.frame += 1;
         while self.shown.len() > KEPT {
@@ -148,4 +163,26 @@ impl Cache {
             !picture.masks.is_empty() || shown.values().any(|(r, _)| r == request)
         });
     }
+}
+
+#[test]
+fn an_image_without_a_picture_is_named_once_by_time() {
+    let mut cache = Cache::default();
+    let image = UiImageV1 {
+        image: 7,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let after = |cache: &mut Cache, seconds| {
+        let late = cache.wait(&image, start + Duration::from_secs(seconds));
+        cache.finish_frame();
+        late
+    };
+    // Three frames are enough when they are slow.
+    assert_eq!(
+        [0, 1, 3, 4].map(|at| after(&mut cache, at)),
+        [false, false, true, false]
+    );
+    cache.finish_frame();
+    assert!(!after(&mut cache, 9), "it was out of sight");
 }

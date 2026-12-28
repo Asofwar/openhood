@@ -12,7 +12,7 @@ use crate::resources;
 
 mod catalog;
 mod render;
-pub(crate) use render::design_scene;
+pub(crate) use render::{design_scene, picture};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Target {

@@ -669,7 +669,7 @@ pub(crate) fn process_thumbnails() {
         if matches!(state, State::NeedsRender) {
             if let Some(rendered) = super::image_services::complete_cas(targets) {
                 *state = rendered;
-            } else {
+            } else if !super::image_services::request_product(targets) {
                 super::image_services::request_outfit(targets);
             }
         }
@@ -677,6 +677,7 @@ pub(crate) fn process_thumbnails() {
     if !completed.is_empty() {
         lock(&WINDOWS).publish_thumbnails(completed);
     }
+    super::image_services::draw_product();
 }
 
 /// Native ABI order, including both single-byte booleans and the managed key.
