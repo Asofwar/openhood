@@ -95,6 +95,25 @@ interpolation factor runs from 0 to 1 over `[0, 100)` and over
 `[100, 200]`, and stays at 1 beyond 200. The installed butterflies
 (`butterflyMonarchFree` and its child visuals) take this path.
 
+Placement flag bit 20 replaces the distance by a measure of the place in the
+view, with three weights of the visual. The first weight is added in full
+for a visual straight behind the camera and not at all for one straight
+ahead. The second would weigh the direction of the visual itself and is zero
+in the whole library, so OpenHood refuses other values. The third multiplies
+the distance. Fireworks use `[200, 0, 1]` or `[100, 0, 1]`: behind the camera
+they count as farther away.
+
+Commands of one kind can carry a selection group and a chance. The runtime
+rolls one number below 65 536 when the group changes and starts the first
+command at which the running sum of chances passes the roll. The sums are
+per kind of component. A full sum is 65 535, so all commands after it start
+as well: a lightning strike draws one of its ribbons and every metaparticle.
+The roll happens when the LOD reaches the group.
+
+A nested visual takes only the size from its LOD scales. It is interpolated
+within the band like the scales of an emitter, and scales the visual about
+its origin.
+
 ## Runtime input and output
 
 The installed sparkle uses stationary particles from a toroidal source
@@ -130,7 +149,7 @@ The frame trace reports submitted particles, unsupported rows and active
 emitters lacking a resolved parent pose. A standalone scene renderer with
 no mounted managed world reports the native visitor as unavailable. Version
 one supplies the decoded base image level. Version four includes explicit
-four-corner segments for camera-facing ribbons. Each edge carries its own
+four-corner segments for ribbons. Each edge carries its own
 colour values. The draw mode selects either additive or source-over blending.
 
 ## Metaparticles and sequences
@@ -164,7 +183,8 @@ particle owns a running child visual.
   cycle ends, the component stops softly. Flag bit 31 instead keeps the
   frame time inside the current cycle.
 - **Particle setup.** Setup draws, in order:
-  1. the lifetime;
+  1. the lifetime, which may come out below zero: such a particle ends at its
+     first step;
   2. the source point (torus, inscribed ellipsoid by rejection, or box);
   3. the direction box and the speed;
   4. the size, alpha and colour variations.
@@ -192,6 +212,13 @@ particle owns a running child visual.
   by the heading. Alignments 2 to 4 point local X, Y or Z along the
   velocity. The alpha curve and the clamped colour curve tint everything
   the child draws.
+
+  Curves for roll, pitch and heading then turn the child, in that order.
+  All three are multiplied by one factor of the particle: each authored
+  variation draws it anew, so the last one decides. Alignment 1 multiplies
+  the curves by the heading of the component. A damping value makes the
+  heading of the flight follow a turn in steps of 1/15 s. The screw rate
+  turns the child about the axis of its component as it turns a sprite.
 - **Death.** When a particle dies, its child is stopped and
   kept until it finishes. The death visual starts at the particle
   position.
@@ -213,6 +240,10 @@ particle owns a running child visual.
 - **Snow.** Surface `0xD567204E` never hits. When one of its flags `0x0E` is
   set, a birth gets the height of the ground below it: lot floor, bridge or
   terrain, plus the snow depth, plus the first number of its first point.
+- **Water.** Surface `0x0DB63D03` never hits either. The emitter takes the
+  level of the open water, or of the terrain if that is higher, once at its
+  first update, adds the first number of the first point and gives this
+  height to every birth. Splashes and wakes of swimmers use it.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
   edges. On the emitter's first update the corners go
   through the component placement as particles are born, and the normal
@@ -347,10 +378,30 @@ yet. The data have no flag for local coordinates.
   keeps its model key, and a model missing from the resources draws nothing.
 - **Not reproduced.** OpenHood leaves out the rows of a visual (and plays
   the others) that have world gravity or wind,
-  surfaces other than the two building-level colliders, planes and snow, hit
+  surfaces other than the two building-level colliders, planes, snow and
+  water (terrain collision `0x0E2A3A26` and `0xCE9F4D94` among them), hit
   effects, loop boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
   no known effect on the emitter and is accepted.
+
+## Ribbons
+
+A ribbon lays points behind its component, one per segment length, or takes
+them from parameter 14. The flags choose the strip:
+
+| Bit | Meaning |
+| ---: | --- |
+| 0 | the points come from the script |
+| 1, 2 | the two edges have their own colour, alpha; the strip is drawn in two halves with the base values in the middle |
+| 3 | the strip faces the camera; with bit 7 every segment does, without it the first one does and the others carry its side around bends |
+| 4 | the curves over the length slip along the strip; taper and fade do not |
+| 5, 6 | without bit 3, the strip widens along the X axis, or along the X axis that the component had when it laid the point; with neither, along the vertical axis |
+| 8 | the ribbon holds its last state |
+| 9 | the directional force carries the points, and each is then pulled to one segment length from the point before it |
+| 13 | the points stay in the world while the component moves |
+
+The start and end alpha curves fade the two ends. Lit colour (bit 12), wind,
+gravity and the two maps are not reproduced and leave the ribbon out.
 
 ## Component records
 
