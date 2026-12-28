@@ -173,7 +173,10 @@ fn a_trail_stays_where_its_owner_went() -> Result<()> {
 
 /// Corners of a strip along world X that then turns away from the camera.
 fn turning(flags: u32) -> Result<Vec<RibbonQuad>> {
-    let mut row = row();
+    turning_row(row(), flags)
+}
+
+fn turning_row(mut row: Ribbon, flags: u32) -> Result<Vec<RibbonQuad>> {
     row.flags = flags | EXPLICIT_POINTS;
     row.taper = 0.;
     row.length_alpha = vec![];
@@ -201,6 +204,93 @@ fn a_strip_that_faces_the_camera_once_carries_its_side_around_a_bend() -> Result
     assert_eq!([width(&facing[0]), width(&facing[1])], [0., 0.]);
     let carried = turning(CAMERA_STRIP)?;
     assert_eq!([width(&carried[0]), width(&carried[1])], [2., 2.]);
+    Ok(())
+}
+
+/// The three choices of a strip that does not look at the camera.
+#[test]
+fn a_strip_without_a_camera_side_widens_along_one_axis() -> Result<()> {
+    let reach = |flags| -> Result<[f32; 3]> {
+        let [near, far, ..] = turning(flags)?[1].corners;
+        Ok(sub(near, far))
+    };
+    // The texture starts above, and on the far side of the turned world X.
+    assert_eq!(reach(0)?, [0., 2., 0.]);
+    assert_eq!(reach(ALONG_X)?, [-2., 0., 0.]);
+    assert_eq!(reach(ALONG_OWN_X)?, [-2., 0., 0.]);
+
+    let mut turned = Trail::new(source(row()).effect.clone(), 0, &placement())?;
+    turned.start(&mut ParticleRandom::new(14));
+    let local = [[0., 0., 1., 0.], [0., 1., 0., 0.], [-1., 0., 0., 0.]];
+    let view = View {
+        eye: [0.; 3],
+        forward: [0., 0., -1.],
+    };
+    turned.advance(0.1, IDENTITY, local, view, [1.; 3]);
+    assert_eq!(turned.history.marks[0].side, [0., 0., 1.]);
+    Ok(())
+}
+
+#[test]
+fn a_strip_with_edges_of_their_own_is_drawn_in_two_halves() -> Result<()> {
+    let mut row = row();
+    row.length_color = vec![];
+    row.color = vec![[1., 0., 0.]];
+    row.edge_color = vec![[0., 1., 0.]];
+    row.edge_alpha = vec![0.25];
+    let quads = turning_row(row, CAMERA_STRIP | EDGE_COLOR | EDGE_ALPHA)?;
+    assert_eq!(quads.len(), 4);
+    let ([first, second], end) = ([&quads[0], &quads[1]], 0.5);
+    assert_eq!(first.corners[1], second.corners[0]);
+    let (edge, middle) = ([0., 1., 0., 0.25 * end], [1., 0., 0., end]);
+    assert_eq!(first.colors[..2], [edge, middle]);
+    assert_eq!(second.colors[..2], [middle, edge]);
+    Ok(())
+}
+
+/// Hanging drool: the head stays, the laid points fall by the force and keep
+/// one segment between them.
+#[test]
+fn a_flowing_strip_falls_and_keeps_its_segments() {
+    let mut row = row();
+    row.flags |= FLOWS;
+    row.segment_length = 0.5;
+    row.directional_force = [0., 0., -1.];
+    let mut history = History::default();
+    for x in [0., 1., 2.] {
+        history.update(&row, [x, 0., 0.], 0.1);
+    }
+    assert_eq!(history.head, [2., 0., 0.]);
+    let near = |a: [f32; 3], b: [f32; 3]| {
+        assert!(dot(sub(a, b)).sqrt() < 1e-4, "{a:?} is not {b:?}");
+    };
+    let [a, b, c, tail] = [0, 1, 2, 3].map(|i| history.marks[i].center);
+    near(a, [2., -0.1, 0.]);
+    for (from, to) in [(a, b), (b, c)] {
+        assert!((dot(sub(from, to)).sqrt() - 0.5).abs() < 1e-4);
+        assert!(to[1] < 0. && to[0] < from[0]);
+    }
+    near(c, tail);
+    assert!((history.fraction - 0.2).abs() < 1e-4);
+}
+
+#[test]
+fn the_curves_over_the_length_slip_and_wrap() -> Result<()> {
+    assert_eq!([slipped(0.5, 0.25), slipped(0.1, 0.35)], [0.25, 0.75]);
+    let mut row = row();
+    row.flags |= CURVE_SLIP | EXPLICIT_POINTS;
+    row.slip_curve_speed = 1.5;
+    let mut trail = Trail::new(source(row).effect.clone(), 0, &placement())?;
+    trail.start(&mut ParticleRandom::new(14));
+    trail.floats(14, &[0., 0., 0., -1., 0., 0.]);
+    let view = View {
+        eye: [0.; 3],
+        forward: [0., 0., -1.],
+    };
+    for _ in 0..2 {
+        trail.advance(0.01, IDENTITY, IDENTITY, view, [1.; 3]);
+    }
+    assert!((trail.curve_slip - 0.15).abs() < 1e-5);
     Ok(())
 }
 
@@ -284,7 +374,7 @@ fn a_nested_visual_zooms_with_the_size_of_its_band() -> Result<()> {
 #[test]
 fn unknown_strip_controls_fail_before_drawing() {
     let mut row = row();
-    row.flags |= 1 << 6;
+    row.flags |= 1 << 12;
     let effect = source(row).effect.clone();
     assert!(Trail::new(effect, 0, &placement()).is_err());
 }
