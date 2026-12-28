@@ -206,10 +206,65 @@ fn lod_distances(own: &[f32]) -> &[f32] {
     }
 }
 
+/// What the LOD of a visual is measured by.
+#[derive(Clone)]
+struct Bounds {
+    distances: Arc<[f32]>,
+    /// Weights of a visual whose place in the view counts too: one for a
+    /// place behind the camera and one for the distance.
+    view: Option<[f32; 2]>,
+}
+
+impl Bounds {
+    fn root(effect: &ParticleEffect) -> Result<Self> {
+        Self::new(
+            effect.flags,
+            &effect.lod_distances,
+            effect.extended_lod_weights,
+        )
+    }
+
+    fn nested(node: &VisualNode) -> Result<Self> {
+        Self::new(node.flags, &node.lod_distances, node.extended_lod_weights)
+    }
+
+    fn new(flags: u32, distances: &[f32], [behind, turned, far]: [f32; 3]) -> Result<Self> {
+        let view = if flags & VIEW_LOD == 0 {
+            None
+        } else {
+            ensure!(turned == 0., "unsupported visual LOD by its own direction");
+            ensure!(
+                behind.is_finite() && far.is_finite(),
+                "invalid visual LOD weights"
+            );
+            Some([behind, far])
+        };
+        Ok(Self {
+            distances: checked_distances(distances)?.into(),
+            view,
+        })
+    }
+
+    /// The value that the bounds divide into levels.
+    fn measure(&self, origin: [f32; 3], view: View) -> f32 {
+        let away: [f32; 3] = std::array::from_fn(|i| origin[i] - view.eye[i]);
+        let distance = away.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let Some([behind, far]) = self.view else {
+            return distance;
+        };
+        let depth = away
+            .iter()
+            .zip(view.forward)
+            .map(|(a, b)| a * b)
+            .sum::<f32>();
+        behind * 0.5 * (1. - depth / (distance + 1e-6)) + far * distance
+    }
+}
+
 #[derive(Clone)]
 struct Gate {
     parent: ParticlePose,
-    distances: Arc<[f32]>,
+    bounds: Bounds,
     range: [u8; 2],
     scales: Vec<[f32; 3]>,
     /// Parameter 257 supplies the two endpoints of the active distance band.
@@ -217,26 +272,21 @@ struct Gate {
 }
 
 impl Gate {
-    fn sample(&self, owner: ParticlePose, eye: [f32; 3]) -> Option<[f32; 3]> {
+    fn sample(&self, owner: ParticlePose, view: View) -> Option<[f32; 3]> {
         let origin = compose(owner, self.parent).map(|row| row[3]);
-        let distance = origin
-            .into_iter()
-            .zip(eye)
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f32>()
-            .sqrt();
-        let last = self.distances.len().saturating_sub(1);
+        let distance = self.bounds.measure(origin, view);
+        let distances = &self.bounds.distances;
+        let last = distances.len().saturating_sub(1);
         let mut lod = 1;
-        while lod < last && distance >= self.distances[lod] {
+        while lod < last && distance >= distances[lod] {
             lod += 1
         }
         let [lo, hi] = self.range.map(usize::from);
         if !(lo..hi).contains(&lod) {
             return None;
         }
-        let weight = ((distance - self.distances[lod - 1])
-            / (self.distances[lod] - self.distances[lod - 1]))
-            .clamp(0., 1.);
+        let weight =
+            ((distance - distances[lod - 1]) / (distances[lod] - distances[lod - 1])).clamp(0., 1.);
         let [a, b] = match self.band {
             Some(band) => band,
             None => match self.scales.as_slice() {
@@ -372,10 +422,6 @@ impl Graph {
         describe: bool,
     ) -> Result<Self> {
         let effect = source.effect.clone();
-        ensure!(
-            effect.flags & (1 << 20) == 0,
-            "unsupported Swarm distance mode"
-        );
         let mut result = Self {
             source,
             occurrences: Vec::new(),
@@ -412,7 +458,7 @@ impl Graph {
             IDENTITY,
             effect.flags & ALWAYS_HARD_STOP != 0,
             &[],
-            &effect.lod_distances,
+            Bounds::root(&effect)?,
             result.accepts_parameters(),
             &mut left_out,
         )?;
@@ -583,11 +629,10 @@ impl Graph {
         parent: ParticlePose,
         force_hard_stop: bool,
         parents: &[Gate],
-        distances: &[f32],
+        bounds: Bounds,
         accepts_parameters: bool,
         left_out: &mut Vec<LeftOut>,
     ) -> Result<()> {
-        let distances: Arc<[f32]> = checked_distances(distances)?.into();
         // The emitter whose deaths the next linked emitter receives.
         let mut chain: Option<ChainEnd> = None;
         let mut state_group: Option<StateGroup> = None;
@@ -602,7 +647,7 @@ impl Graph {
             }
             let own_gate = Gate {
                 parent,
-                distances: distances.clone(),
+                bounds: bounds.clone(),
                 range: placement.lod,
                 scales: placement.lod_scales.clone(),
                 band: None,
@@ -741,7 +786,7 @@ impl Graph {
                     frame,
                     force_hard_stop || node.flags & 0x40 != 0,
                     &gates,
-                    &node.lod_distances,
+                    Bounds::nested(node)?,
                     receives && node.flags & (1 << 8) == 0,
                     left_out,
                 )?;
@@ -1027,7 +1072,7 @@ impl Graph {
             let scales = occurrence
                 .gates
                 .iter()
-                .try_fold([1.; 3], |_, gate| gate.sample(pose, view.eye));
+                .try_fold([1.; 3], |_, gate| gate.sample(pose, view));
             let holder = &self.scopes[occurrence.scope];
             let zoom = holder.zoom;
             let scales = scales.filter(|_| holder.running && occurrence.chosen);
@@ -1113,7 +1158,7 @@ impl Graph {
                 && self.scopes[index]
                     .gates
                     .iter()
-                    .all(|gate| gate.sample(pose, view.eye).is_some());
+                    .all(|gate| gate.sample(pose, view).is_some());
             let scope = &mut self.scopes[index];
             // A start forgets the selection but not what ran before it.
             if selected != scope.selected || !selected && scope.running {
@@ -1135,7 +1180,7 @@ impl Graph {
         let scope = &self.scopes[index];
         let Some(parent) = scope.parent else { return };
         let outer = self.scopes[parent].zoom;
-        let band = scope.gates.last().and_then(|g| g.sample(pose, view.eye));
+        let band = scope.gates.last().and_then(|g| g.sample(pose, view));
         let size = band.map_or(1., |[_, size, _]| size);
         self.scopes[index].zoom = if size == 1. {
             outer
@@ -1165,7 +1210,7 @@ impl Graph {
         let running = self.scopes[scope].running;
         let mut roll = Roll::default();
         for choice in self.choices.iter_mut().filter(|c| c.scope == scope) {
-            let reached = running && choice.gate.sample(pose, view.eye).is_some();
+            let reached = running && choice.gate.sample(pose, view).is_some();
             let before = std::mem::replace(&mut choice.reached, reached);
             if before || !reached {
                 continue;
@@ -1645,11 +1690,7 @@ fn nested_visual<'a>(
         .get(index)
         .context("invalid nested visual reference")?;
     ensure!(node.seed == 0, "unsupported nested visual random seed");
-    ensure!(
-        node.flags & (1 << 20) == 0,
-        "unsupported nested Swarm distance mode"
-    );
-    checked_distances(&node.lod_distances)?;
+    Bounds::nested(node)?;
     Ok(node)
 }
 
@@ -1769,6 +1810,8 @@ const PLACEMENT_OPTIONAL: u32 = 1;
 const STATE: u32 = 1 << 3;
 const LAST_STATE: u32 = 1 << 4;
 /// Visual flag: the visual keeps running after its last component finished.
+/// The LOD of the visual depends on its place in the view.
+const VIEW_LOD: u32 = 1 << 20;
 const PERSISTENT: u32 = 1 << 5;
 /// Visual flag: every stop is a hard one.
 const ALWAYS_HARD_STOP: u32 = 1 << 6;
@@ -1995,18 +2038,58 @@ pub(super) mod tests {
         Ok(())
     }
 
+    fn from(eye: [f32; 3]) -> View {
+        View {
+            eye,
+            forward: [0., 0., 1.],
+        }
+    }
+
+    fn bounds(distances: &[f32]) -> Bounds {
+        Bounds::new(0, distances, [0.; 3]).unwrap()
+    }
+
+    #[test]
+    fn a_visual_behind_the_camera_counts_as_a_farther_one() -> Result<()> {
+        // The bounds of the fireworks: the origin is 100 ahead, abeam, behind.
+        let gate = Gate {
+            parent: IDENTITY,
+            bounds: Bounds::new(VIEW_LOD, &[0., 150., 250., 400.], [200., 0., 1.])?,
+            range: [1, 4],
+            scales: [0., 1., 2., 3.].map(|x| [x; 3]).to_vec(),
+            band: None,
+        };
+        let at = |eye| gate.sample(IDENTITY, from(eye)).map(|s| s[0]);
+        for (eye, expected) in [
+            ([0., 0., -100.], 100. / 150.),
+            ([100., 0., 0.], 1.5),
+            ([0., 0., 100.], 2. + 50. / 150.),
+        ] {
+            let scale = at(eye).context("a level")?;
+            assert!((scale - expected).abs() < 1e-4, "{eye:?}: {scale}");
+        }
+        assert!(Bounds::new(VIEW_LOD, &[0., 1.], [0., 1., 1.]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn lod_end_is_exclusive_and_scales_interpolate_inside_each_distance_band() {
         let gate = Gate {
             parent: IDENTITY,
-            distances: Arc::from([10., 40., 120., 200.]),
+            bounds: bounds(&[10., 40., 120., 200.]),
             range: [1, 3],
             scales: vec![[1.; 3], [0.5, 1., 1.5], [0., 1., 2.]],
             band: None,
         };
-        assert_eq!(gate.sample(IDENTITY, [25., 0., 0.]), Some([0.75, 1., 1.25]));
-        assert_eq!(gate.sample(IDENTITY, [40., 0., 0.]), Some([0.5, 1., 1.5]));
-        assert_eq!(gate.sample(IDENTITY, [120., 0., 0.]), None);
+        assert_eq!(
+            gate.sample(IDENTITY, from([25., 0., 0.])),
+            Some([0.75, 1., 1.25])
+        );
+        assert_eq!(
+            gate.sample(IDENTITY, from([40., 0., 0.])),
+            Some([0.5, 1., 1.5])
+        );
+        assert_eq!(gate.sample(IDENTITY, from([120., 0., 0.])), None);
     }
 
     #[test]
@@ -2015,22 +2098,22 @@ pub(super) mod tests {
         assert_eq!(lod_distances(&[10., 40.]), [10., 40.]);
         let gate = Gate {
             parent: IDENTITY,
-            distances: Arc::from(MANAGER_LOD_DISTANCES),
+            bounds: bounds(&[]),
             range: [1, 2],
             scales: vec![[1.; 3], [0.; 3]],
             band: None,
         };
-        assert_eq!(gate.sample(IDENTITY, [50., 0., 0.]), Some([0.5; 3]));
-        assert!(gate.sample(IDENTITY, [99.9, 0., 0.]).is_some());
-        assert_eq!(gate.sample(IDENTITY, [100., 0., 0.]), None);
+        assert_eq!(gate.sample(IDENTITY, from([50., 0., 0.])), Some([0.5; 3]));
+        assert!(gate.sample(IDENTITY, from([99.9, 0., 0.])).is_some());
+        assert_eq!(gate.sample(IDENTITY, from([100., 0., 0.])), None);
         let far = Gate {
             range: [2, 3],
             scales: vec![[2.; 3]],
             ..gate
         };
-        assert_eq!(far.sample(IDENTITY, [100., 0., 0.]), Some([2.; 3]));
-        assert_eq!(far.sample(IDENTITY, [5000., 0., 0.]), Some([2.; 3]));
-        assert_eq!(far.sample(IDENTITY, [10., 0., 0.]), None);
+        assert_eq!(far.sample(IDENTITY, from([100., 0., 0.])), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, from([5000., 0., 0.])), Some([2.; 3]));
+        assert_eq!(far.sample(IDENTITY, from([10., 0., 0.])), None);
     }
 
     /// Exercise each branch independently, including the sounds and the
