@@ -278,6 +278,11 @@ pub(super) fn outfit(target: Target, scene: &Scene) -> Option<Vec<u8>> {
     portraits::render(frame, &bytes, scene)
 }
 
+/// One picture of a product outside the startup pass.
+pub(crate) fn picture(target: Target) -> Option<Vec<u8>> {
+    images()(target)
+}
+
 // Each job expands one source, geometry and material into several sizes.
 // Keep its composed atlas alive only until the last size has been drawn.
 pub(super) fn images() -> impl Fn(Target) -> Option<Vec<u8>> {

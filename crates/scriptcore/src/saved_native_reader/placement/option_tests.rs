@@ -165,7 +165,10 @@ fn an_object_in_a_doorway_is_skipped_only_in_front_of_doors() {
 /// A plant has no model, but its Tree component has a box all the same.
 #[test]
 fn a_tree_keeps_its_tile() {
-    use crate::saved_native_reader::placement::{areas::placed_box, subject::joined_box};
+    use crate::saved_native_reader::placement::{
+        areas::placed_box,
+        subject::{joined_box, missing_plant},
+    };
     use crate::saved_native_reader::plant_bounds::GroupBounds;
     const SPOT: [f32; 3] = [1.5, 5., 0.5];
     const CROWN: [[f32; 3]; 2] = [[-2., -0.5, -2.], [2., 3., 2.]];
@@ -182,8 +185,16 @@ fn a_tree_keeps_its_tile() {
             let handle = reader.world.handle_for_guid(tree).unwrap();
             let world = &mut reader.world;
             assert!(world.configure_dynamic_receivers(handle, false, false, true, false));
+            // Without its template it has no box, which the check names.
+            let named = missing_plant(reader, reader.world.get(handle).unwrap());
+            let named = named.expect("a plant without a box");
+            assert!(named.contains(&format!("object={tree:016X}")), "{named}");
             let crown = GroupBounds::of_box(CROWN);
             reader.tree_bounds.insert(tree, crown);
+            assert_eq!(
+                missing_plant(reader, reader.world.get(handle).unwrap()),
+                None
+            );
             assert!(reader.world.set_dynamic_position(handle, SPOT));
             let object = reader.world.get(handle).unwrap();
             assert_eq!(joined_box(reader, object), Ok(Some(CROWN)));
@@ -1928,6 +1939,32 @@ fn lot_object() -> u64 {
     let location = reader.world.get(handle).unwrap().location.unwrap();
     reader.world.set_placement(object, LOT, location).unwrap();
     object
+}
+
+/// A script makes a plant or a meal out of the world, where only the global
+/// manager is. The slot brings it, and what is in its own slots, to the
+/// manager of the holder, and a save writes it into the table of that lot.
+#[test]
+fn an_object_in_a_slot_joins_the_manager_of_its_holder() {
+    use crate::saved_native_reader::{
+        detach_from_parent, move_object_to_manager, object_manager_id, slot_links,
+    };
+    with_lot(|_| {
+        let [soil, tray, fruit] = [(); 3].map(|()| slot_holder(None));
+        let mut readers = READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().lot_ids.insert(LOT);
+        drop(readers);
+        move_object_to_manager(soil, LOT);
+        assert_eq!(slot_links::attach_to_slot(fruit, tray, 45, 0, 0), 0);
+        let global = object_manager_id(tray);
+        assert_ne!(global, LOT);
+        assert_eq!([soil, fruit].map(object_manager_id), [LOT, global]);
+        assert_eq!(slot_links::attach_to_slot(tray, soil, 45, 0, 0), 0);
+        assert_eq!([soil, tray, fruit].map(object_manager_id), [LOT; 3]);
+        // Taking it out changes nothing until it is put somewhere.
+        assert_eq!(detach_from_parent(tray), 1);
+        assert_eq!([tray, fruit].map(object_manager_id), [LOT; 2]);
+    });
 }
 
 /// Whether the lot search takes the empty tile (1, 0) for the Sim.

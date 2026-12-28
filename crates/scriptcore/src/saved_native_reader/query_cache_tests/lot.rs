@@ -2918,7 +2918,9 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     other.guid = ELSEWHERE;
     other.managed_record = Some(ELSEWHERE as u32);
     let mut space = stage(Default::default());
-    for (stage, x) in [(&mut space, 26.5), (&mut other, 56.5)] {
+    for (stage, lot, x) in [(&mut space, 5, 26.5), (&mut other, 99, 56.5)] {
+        // A parked vehicle joins the manager of its space.
+        stage.group = lot;
         if let Some(transform) = &mut stage.transform {
             // Their slots stand on the lots.
             transform.position = [x, 0., 39.5];

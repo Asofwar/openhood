@@ -195,9 +195,7 @@ fn shape(reader: &mut Reader, owner: &Owner) -> Tree {
 /// The size of a new plant against the average of its model. A model that
 /// cannot be read leaves the plant as it is drawn.
 fn new_size(reader: &mut Reader, model: Tgi) -> f32 {
-    let data = crate::object_factory::saved_or_catalog(model)
-        .ok()
-        .flatten();
+    let data = plant_bounds::template(model);
     let Some([average, variance]) = data.and_then(|data| speedtree::size(&data, model).ok()) else {
         return 1.;
     };
@@ -310,9 +308,7 @@ fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>, announced: &[u64]) ->
             let owner = &groups[&key];
             update(reader, owner);
             // The files of the lot do not have the plants that joined.
-            if !reader.dynamic.contains_key(&owner.guid) {
-                reader.tool_history.relocated.insert(owner.guid);
-            }
+            reader.world.displace(owner.guid);
         }
         super::worth::invalidate(reader, lot);
     }
@@ -418,6 +414,10 @@ fn owners(reader: &Reader, lot: u64) -> Option<(u32, Vec<Owner>)> {
 }
 
 pub(crate) fn cluster(lot: u64, enabled: bool) {
+    plant_bounds::with_templates(|| regroup(lot, enabled));
+}
+
+fn regroup(lot: u64, enabled: bool) {
     let present = || {
         let readers = READERS.lock().ok()?;
         owners(readers.active.as_ref()?, lot)
@@ -537,6 +537,20 @@ mod tests {
             assert_eq!(components.tree.as_ref().unwrap().key, model);
             components.transfer.as_ref().unwrap().plants.clone()
         };
+        // Many plants of one kind need its file once, others read it again.
+        let reads = || plant_bounds::TEMPLATE_READS.replace(0);
+        reads();
+        plant_bounds::with_templates(|| {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let sizes = [(); 3].map(|()| new_size(reader, model));
+            assert!(sizes.iter().all(|size| (0.75..=1.25).contains(size)));
+        });
+        assert_eq!(reads(), 1);
+        for _ in 0..2 {
+            assert!(plant_bounds::template(model).is_some());
+        }
+        assert_eq!(reads(), 2);
         let mut sizes = Vec::new();
         let mut last = 0;
         for _ in 0..8 {

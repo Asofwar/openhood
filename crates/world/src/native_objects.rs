@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Mutex,
 };
 
@@ -443,6 +443,8 @@ pub struct NativeObjects {
     /// Saved placement data by saved index, unchanged by later edits.
     saved: Vec<SavedPlacement>,
     links: slot_links::Links,
+    /// Saved objects that no longer look as their row in the save says.
+    displaced: BTreeSet<u64>,
     /// Children that a call attached after the load, by handle.
     attached: HashSet<u32>,
     dynamic: BTreeMap<u32, DynamicObject>,
@@ -619,6 +621,7 @@ impl NativeObjects {
             record_frames: HashMap::new(),
             saved,
             links,
+            displaced: BTreeSet::new(),
             attached: HashSet::new(),
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
@@ -800,6 +803,7 @@ impl NativeObjects {
             self.forget_link(handle, guid, parent);
         }
         self.by_guid.remove(&guid);
+        self.displaced.remove(&guid);
         self.world_poses[index] = None;
         true
     }
@@ -822,6 +826,24 @@ impl NativeObjects {
     /// Resolves a GUID in this world's native handle table.
     pub fn handle_for_guid(&self, guid: u64) -> Option<u32> {
         self.by_guid.get(&guid).copied()
+    }
+
+    /// Marks a saved object whose row does not tell how it looks now. A change
+    /// of its pose does the same.
+    pub fn displace(&mut self, guid: u64) {
+        if self.saved_order(guid).is_some() {
+            self.displaced.insert(guid);
+        }
+    }
+
+    /// The saved objects that have to be shown from their live state.
+    pub fn displaced(&self) -> impl Iterator<Item = u64> + '_ {
+        self.displaced.iter().copied()
+    }
+
+    /// Whether the row of a saved object no longer tells how it looks.
+    pub fn is_displaced(&self, guid: u64) -> bool {
+        self.displaced.contains(&guid)
     }
 
     /// Position of a saved placement in input order; `None` for an object

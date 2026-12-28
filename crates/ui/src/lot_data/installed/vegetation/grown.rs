@@ -3,7 +3,10 @@ use std::ops::Range;
 
 use anyhow::Result;
 use oh_dbpf::Tgi;
-use oh_formats::speedtree::{self, Detail, Recipe};
+use oh_formats::{
+    rcol::{Mesh, MeshPart},
+    speedtree::{self, Detail, Recipe},
+};
 use oh_render::preview::PlantVertex;
 
 /// Texture alpha, out of 255, that a level cuts away before it dissolves.
@@ -66,6 +69,47 @@ impl Grown {
             leaves: surface.leaves,
             textures,
         }))
+    }
+
+    /// Triangles in full detail that take the clicks of a plant without a
+    /// picture, with the texture of every part. A leaf turns to the camera, which
+    /// this mesh cannot do, so it stands in all three planes instead.
+    pub(super) fn click_mesh(&self) -> (Mesh, Vec<Vec<Tgi>>) {
+        const PLANES: [fn([f32; 2]) -> [f32; 3]; 3] = [
+            |[x, y]| [x, y, 0.],
+            |[x, y]| [0., y, x],
+            |[x, y]| [x, 0., y],
+        ];
+        let mut mesh = Mesh::default();
+        let mut colors = Vec::new();
+        for portion in self.portions(1.).0 {
+            let start = mesh.indices.len();
+            let range = portion.indices.start as usize..portion.indices.end as usize;
+            for corners in self.indices[range].as_chunks::<3>().0 {
+                let vertices = corners.map(|index| &self.vertices[index as usize]);
+                let flat = vertices.iter().all(|vertex| vertex.corner == [0.; 2]);
+                for plane in &PLANES[..if flat { 1 } else { PLANES.len() }] {
+                    for vertex in vertices {
+                        let offset = plane(vertex.corner);
+                        mesh.indices.push(mesh.positions.len() as u32);
+                        mesh.positions
+                            .push(std::array::from_fn(|i| vertex.position[i] + offset[i]));
+                        mesh.normals.push(vertex.normal);
+                        mesh.uvs.push(vertex.uv);
+                    }
+                }
+            }
+            mesh.parts.push(MeshPart {
+                name: 0,
+                indices: start..mesh.indices.len(),
+                flags: 0,
+                materials: Vec::new(),
+                textures: Vec::new(),
+            });
+            let texture = self.textures[usize::from(!portion.bark)];
+            colors.push(texture.into_iter().collect());
+        }
+        (mesh, colors)
     }
 
     /// Whether both grew from one definition with the same textures.

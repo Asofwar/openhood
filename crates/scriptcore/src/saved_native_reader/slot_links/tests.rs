@@ -481,6 +481,88 @@ fn object_location_fields_follow_the_root_across_managers_and_detach() -> anyhow
     Ok(())
 }
 
+/// An object of the save that a Sim or a script takes from one lot to a slot
+/// on another is drawn there, not where the files have it.
+#[cfg(native_stubs)]
+#[test]
+fn a_saved_object_in_a_slot_on_another_lot_is_drawn_and_kept_there() -> anyhow::Result<()> {
+    use super::super::{object_manager_id, scene_entry, SavedLotBinding};
+    const LOTS: [u64; 2] = [0x8000_0002_0000_0003, 0x8000_0002_0000_0004];
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let on = |guid, parent, group| {
+        let mut state = object(guid, parent);
+        state.group = group;
+        state.spatial.model = true;
+        state
+    };
+    let states = [
+        on(1, None, LOTS[0]),
+        on(2, None, LOTS[1]),
+        on(3, Some(2), LOTS[1]),
+        on(4, None, LOTS[1]),
+    ];
+    let mut world = NativeObjects::from_saved_with_slots(states, [((2, SEAT), FRAME)])?;
+    let model = oh_dbpf::Tgi {
+        type_id: oh_formats::types::MODL,
+        group: 8,
+        instance: 17,
+    };
+    for guid in 1..=4 {
+        world.restore_appearance(
+            guid,
+            Appearance {
+                model_source: Some(model),
+                ..Appearance::from_catalog(true, true)
+            },
+        );
+    }
+    let lots = LOTS.map(|id| SavedLotBinding {
+        id,
+        editable: 1,
+        reserved: 0,
+    });
+    let place = |lot| SavedPlacedLocation {
+        lot,
+        level: 0,
+        room: Some(0),
+    };
+    let places = [(1, LOTS[0]), (2, LOTS[1]), (3, LOTS[1]), (4, LOTS[1])];
+    let places = places.map(|(guid, lot)| (guid, place(lot)));
+    let _mount = SavedNativeReader::mount(world, [], vec![], 42, lots.into(), places.into(), None)?;
+    let drawn = |lot| {
+        let nodes = scene_entry::frame(lot).unwrap();
+        nodes.iter().map(|n| n.model.guid).collect::<Vec<_>>()
+    };
+    let left = || scene_entry::suppressed_models(&[1, 2, 3, 4]).unwrap();
+    // The files show what stands where they say.
+    assert_eq!(LOTS.map(drawn), [Vec::<u64>::new(), vec![]]);
+    assert!(left().is_empty());
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let slot = NativeParent {
+            guid: 1,
+            slot_hash: SEAT,
+            flags: [0; 2],
+        };
+        let status = reader.world.attach_to_slot(2, slot, FRAME, true);
+        assert_eq!(
+            status,
+            Some(oh_world::native_objects::SlotAttachment::Attached)
+        );
+        super::attach::attached(reader, 2, 1, None);
+    }
+    assert_eq!(
+        [1, 2, 3, 4].map(object_manager_id),
+        [LOTS[0], LOTS[0], LOTS[0], LOTS[1]]
+    );
+    assert_eq!(LOTS.map(drawn), [vec![2, 3], vec![]]);
+    assert_eq!(left(), [2, 3]);
+    Ok(())
+}
+
 #[cfg(native_stubs)]
 #[test]
 fn object_location_fields_distinguish_an_unknown_room_from_no_location() -> anyhow::Result<()> {

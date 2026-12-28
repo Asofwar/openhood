@@ -189,7 +189,16 @@ impl NativeObjects {
             .world_poses
             .get_mut((handle - self.first_handle) as usize)
         {
+            let moved = saved.map(|old| old.matrix) != Some(pose.matrix);
             *saved = Some(pose);
+            let entity = self.by_handle[(handle - self.first_handle) as usize];
+            if let Some(object) = self
+                .world
+                .get::<NativeObjectState>(entity)
+                .filter(|_| moved)
+            {
+                self.displaced.insert(object.guid);
+            }
         } else {
             self.dynamic
                 .get_mut(&handle)

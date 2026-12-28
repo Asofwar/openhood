@@ -690,9 +690,31 @@ fn own_floor_cut(
 /// Whether the Model component has a box, or `None` when it cannot be read.
 pub(super) fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<bool> {
     if !subject.spatial.model {
-        return Some(plant_box(reader, subject).is_some());
+        let found = plant_box(reader, subject).is_some();
+        if !found {
+            if let Some(detail) = missing_plant(reader, subject) {
+                super::trace("neighbour_plant", || detail);
+            }
+        }
+        return Some(found);
     }
     map_tag::local_bounds(reader, subject).ok().map(|_| true)
+}
+
+/// Names a plant that is in nobody's way because its template gives no box.
+pub(super) fn missing_plant(reader: &Reader, object: &NativeObjectState) -> Option<String> {
+    if !object.spatial.tree || plant_box(reader, object).is_some() {
+        return None;
+    }
+    let tree = reader
+        .components
+        .get(&object.guid)
+        .and_then(|own| own.tree.as_ref());
+    Some(format!(
+        "object={:016X} plant={:?} reason=template",
+        object.guid,
+        tree.map(|tree| tree.key)
+    ))
 }
 
 /// The box around all plants of a Tree component, in the frame of its owner.

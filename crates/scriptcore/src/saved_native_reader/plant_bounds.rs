@@ -82,6 +82,50 @@ pub(super) fn from_saved(
 }
 
 #[cfg(native_stubs)]
+type Templates = std::collections::HashMap<oh_dbpf::Tgi, Option<std::rc::Rc<[u8]>>>;
+
+#[cfg(native_stubs)]
+thread_local! {
+    static TEMPLATES: std::cell::RefCell<Option<Templates>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    pub(super) static TEMPLATE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps every template read during `run`, so that an edit of many plants
+/// reads the file of each kind once.
+#[cfg(native_stubs)]
+pub(super) fn with_templates<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Templates>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEMPLATES.set(self.0.take());
+        }
+    }
+    let _restore = Restore(TEMPLATES.replace(Some(Templates::new())));
+    run()
+}
+
+/// The template of a plant, `None` when it cannot be read.
+#[cfg(native_stubs)]
+pub(super) fn template(key: oh_dbpf::Tgi) -> Option<std::rc::Rc<[u8]>> {
+    let known = TEMPLATES.with_borrow(|kept| kept.as_ref()?.get(&key).cloned());
+    if let Some(known) = known {
+        return known;
+    }
+    #[cfg(test)]
+    TEMPLATE_READS.set(TEMPLATE_READS.get() + 1);
+    let read = crate::object_factory::saved_or_catalog(key).ok().flatten();
+    let read = read.map(|data| std::rc::Rc::from(&*data));
+    TEMPLATES.with_borrow_mut(|kept| {
+        if let Some(kept) = kept {
+            kept.insert(key, read.clone());
+        }
+    });
+    read
+}
+
+#[cfg(native_stubs)]
 pub(super) fn imported(
     plants: &oh_formats::lot::PlantGroup,
     tree: &super::route_candidates::Tree,
@@ -92,7 +136,7 @@ pub(super) fn imported(
         type_id: types::SPT2,
         ..plants.model
     };
-    let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
+    let bytes = template(key)?;
     let collision = speedtree::collision(&bytes, key).ok();
     let reach = collision.and_then(|shape| bound(&plants.instances, shape));
     let cluster = pose.and_then(|pose| {

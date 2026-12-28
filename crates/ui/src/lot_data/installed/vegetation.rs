@@ -193,7 +193,8 @@ fn share(plant: Tgi, grown: Grown) -> Arc<Grown> {
 }
 
 /// Grows a plant and builds a camera-facing plane with its original vertical atlas
-/// frames for the distance. A plant without such a picture gets an empty plane.
+/// frames for the distance. A plant without such a picture gets a mesh that is
+/// never drawn and takes the clicks.
 pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
     let requested = model;
     let (model, plant, failure) = drawn_plant(requested, |model| {
@@ -220,7 +221,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         Ok((picture.frames, vec![picture.texture]))
     });
     let (frames, colors) = match picture.transpose() {
-        Ok(Some(picture)) => picture,
+        Ok(Some((frames, colors))) => (frames, vec![colors]),
         // The grown form alone is enough.
         _ if plant.grown.is_some() => Default::default(),
         Ok(None) => bail!("SpeedTree model {model} has no baked vertical billboard"),
@@ -232,18 +233,23 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         .with_context(|| format!("missing SpeedTree metadata {model}"))?;
     let bounds = speedtree::bounds(&vfs.read(&entry)?, model)?;
     let [[left, base, _], [right, top, _]] = bounds;
-    let mesh = prepare_mesh(&Mesh {
-        positions: vec![
-            [right, top, 0.],
-            [left, top, 0.],
-            [left, base, 0.],
-            [right, base, 0.],
-        ],
-        normals: vec![[0., 0., 1.]; 4],
-        uvs: frames.first().copied().unwrap_or_default().to_vec(),
-        indices: vec![0, 1, 2, 0, 2, 3],
-        ..Mesh::default()
-    })?;
+    let clicks = plant.grown.as_ref().filter(|_| frames.is_empty());
+    let (mesh, colors) = clicks.map(Grown::click_mesh).unwrap_or_else(|| {
+        let plane = Mesh {
+            positions: vec![
+                [right, top, 0.],
+                [left, top, 0.],
+                [left, base, 0.],
+                [right, base, 0.],
+            ],
+            normals: vec![[0., 0., 1.]; 4],
+            uvs: frames.first().copied().unwrap_or_default().to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Mesh::default()
+        };
+        (plane, colors)
+    });
+    let mesh = prepare_mesh(&mesh)?;
     Ok(ColorLod {
         media_parts: Box::default(),
         source: model,
@@ -255,8 +261,8 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         geometry_states: Box::default(),
         lit_room: None,
         mesh,
-        colors: vec![colors],
-        placement_diffuse: vec![false],
+        placement_diffuse: vec![false; colors.len()],
+        colors,
         mirror_parts: Vec::new(),
         blends: Vec::new(),
         fullbright_parts: Box::default(),
@@ -456,11 +462,18 @@ mod tests {
             vec![vec!["00B2D882:00000000:EB549544D3DEE627".parse()?]]
         );
         let hedge = load(&vfs, model("319E4F1D:00000000:0000000000000471")?)?;
+        let (hedge_mesh, hedge_colors) = (hedge.mesh, hedge.colors);
         let hedge = hedge.vertical_billboard.context("missing prepared hedge")?;
         assert!(hedge.frames.is_empty());
         let grown = hedge.grown.context("the hedge did not grow")?;
         let (near, picture) = grown.portions(1.);
         assert!(!near.is_empty() && picture == 0.);
+        // Every part takes clicks through the holes of its own texture only.
+        assert_eq!(hedge_mesh.parts.len(), near.len());
+        let textures: Vec<_> = (near.iter())
+            .map(|part| Vec::from_iter(grown.textures[usize::from(!part.bark)]))
+            .collect();
+        assert_eq!(hedge_colors, textures);
         assert!(grown.portions(0.).0.is_empty());
         Ok(())
     }

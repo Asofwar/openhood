@@ -1123,6 +1123,10 @@ impl SavedNativeReader {
             unimplemented: BTreeMap::new(),
             unresolved: UnresolvedPayloads::default(),
         });
+        #[cfg(native_stubs)]
+        if let Some(reader) = readers.active.as_mut() {
+            scene_entry::find_rows_elsewhere(reader);
+        }
         Ok(Self {
             handle,
             bindings,

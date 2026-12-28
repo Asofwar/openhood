@@ -937,3 +937,25 @@ fn a_flood_that_remembers_its_cells_links_every_area_alike() {
         });
     });
 }
+
+/// Two things of the save stand in slots on the home lot while their rows are
+/// in the table of the town. The files of the lot do not have them.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_lot_draws_what_the_table_of_the_town_holds() {
+    use crate::saved_native_reader::scene_entry;
+    const HOME: u64 = 0xAE66_0050_4969_0AF0;
+    const TOWN: u64 = 0xEB58_004F_9F9F_E770;
+    options::with_p01(|_| {
+        let held = [0x880F_00E0_85F2_F510, 0x8B09_0051_4BB8_1540];
+        {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            assert_eq!(world.displaced().collect::<Vec<_>>(), held);
+            assert_eq!(held.map(|id| world.saved_group(id)), [Some(TOWN); 2]);
+        }
+        let drawn = scene_entry::frame(HOME).unwrap();
+        let drawn: Vec<_> = drawn.iter().map(|node| node.model.guid).collect();
+        assert!(held.iter().all(|id| drawn.contains(id)), "{drawn:X?}");
+    });
+}
