@@ -56,8 +56,15 @@ impl Plane {
 }
 
 impl ObjectFrame {
-    /// The glass that reflects the scene to this camera, by its planes.
-    pub(super) fn mirrors(&self, placements: &[Placement], camera: &CameraView) -> Vec<Plane> {
+    /// The glass that can reflect the scene to this camera, and the planes of
+    /// what is not known to be `hidden` behind other things.
+    pub(super) fn mirrors(
+        &self,
+        placements: &[Placement],
+        camera: &CameraView,
+        hidden: &[MirrorGlass],
+    ) -> (Vec<MirrorGlass>, Vec<Plane>) {
+        let mut faced = Vec::new();
         let mut planes = Vec::<Plane>::new();
         for (glass, placement) in self.glass() {
             if !camera.sphere_visible(glass.center.to_array(), glass.radius) {
@@ -66,6 +73,10 @@ impl ObjectFrame {
             let Some(share) = glass.probe_share(camera.eye()) else {
                 continue;
             };
+            faced.push(glass);
+            if hidden.contains(&glass) {
+                continue;
+            }
             let outdoors = !placements[placement].in_room;
             let plane = planes
                 .iter_mut()
@@ -78,7 +89,7 @@ impl ObjectFrame {
                 }),
             }
         }
-        planes
+        (faced, planes)
     }
 
     /// The flat glass of the frame, each with the index of its placement.

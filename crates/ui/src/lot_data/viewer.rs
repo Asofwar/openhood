@@ -528,6 +528,7 @@ pub struct OpenLot {
     reflections: bool,
     /// What the mirrors of the last frame showed, one for each plane.
     mirror_pictures: Vec<RenderTarget>,
+    glass_watch: mirrors::GlassWatch,
     /// Created models already reported as impossible to place.
     unplaced_models: BTreeSet<u64>,
     structure_issues: Vec<String>,
@@ -1534,6 +1535,7 @@ fn prepare_open_lot(
         exterior_probe,
         reflections: true,
         mirror_pictures: Vec::new(),
+        glass_watch: Default::default(),
         unplaced_models: BTreeSet::new(),
         structure_issues,
         expected_missing,
@@ -2064,6 +2066,7 @@ use furnish::Furnished;
 pub use rebuild::{LiveSurfaces, LotRebuild, Rebuilt, RebuiltBuilding};
 mod floor_marks;
 mod indicators;
+mod mirrors;
 mod photo;
 mod picking;
 mod pond;
@@ -3263,10 +3266,12 @@ impl OpenLot {
             Default::default()
         };
         self.objects.set_rain(live && precipitation.falls());
+        let watches_glass = self.reflections && (live || cas);
         let objects::ViewFrames {
             casters,
             main: mut frame,
             mut reflections,
+            glass: faced,
         } = if options.view == BuildingView::SavedExterior {
             objects::ViewFrames {
                 casters: shadow_frustum
@@ -3274,6 +3279,7 @@ impl OpenLot {
                     .map(|_| objects::ObjectFrame::default()),
                 main: objects::ObjectFrame::default(),
                 reflections: Vec::new(),
+                glass: Vec::new(),
             }
         } else {
             let lowered = (options.view.opened_level())
@@ -3283,11 +3289,14 @@ impl OpenLot {
                     from_outer: (self.structures.as_ref())
                         .map(|(structures, _)| structures.slopes_from_outer_walls(level, &lowered))
                         .unwrap_or_default(),
-                    walls: lowered,
+                    walls: lowered.clone(),
                     all: matches!(options.view, BuildingView::WallsDown(_)),
                 });
             self.objects.set_lowered_walls(lowered);
-            let reflect = self.reflections && (live || cas);
+            let reflect = watches_glass.then(|| {
+                let shown = (options.view, options.roofs, cas);
+                self.glass_watch.hidden(gpu.0, shown)
+            });
             self.objects.update_views(
                 &self.assets,
                 (camera, shadow_frustum.as_ref(), reflect),
@@ -3314,7 +3323,6 @@ impl OpenLot {
         for reflection in &reflections {
             let mut parts = Vec::new();
             if let Some((structures, _)) = self.structures.as_ref().filter(|_| !cas) {
-                let lowered = structures.lowered_walls(gaze, options.view);
                 structures.visible_parts_from(
                     structures::Gaze {
                         eye: reflection.view.eye(),
@@ -3623,6 +3631,9 @@ impl OpenLot {
                     }),
             );
         }
+        let sight = (watches_glass)
+            .then(|| self.glass_watch.ask(gpu.0, faced))
+            .flatten();
         let timing = renderer.draw_with_effects(
             gpu,
             preview,
@@ -3642,6 +3653,7 @@ impl OpenLot {
                     water_seconds,
                     plants: prepared.plants(),
                     mirrors: &mirrors,
+                    sight: sight.as_ref(),
                 },
             ),
         )?;
@@ -3657,6 +3669,10 @@ impl OpenLot {
         )?;
         drop(mirrors);
         self.mirror_pictures = pictures;
+        self.glass_watch.asked(sight, camera);
+        let glass_redraw = (watches_glass)
+            .then(|| self.glass_watch.redraw(camera))
+            .flatten();
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
             actors_drawn,
@@ -3692,6 +3708,7 @@ impl OpenLot {
                 .chain(probe_redraw)
                 .chain(lighting_redraw)
                 .chain(others_redraw)
+                .chain(glass_redraw)
                 .chain(pools_drawn.then_some(Duration::from_millis(16)))
                 .min(),
             used_exterior_probe: captured_probe.is_some(),

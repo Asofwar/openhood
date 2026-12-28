@@ -7,6 +7,7 @@ use super::resources::uniform;
 use super::{CameraView, GpuCube, GpuMesh, InstanceDraw, PreviewRenderer, RenderTarget};
 use crate::preview::MirrorMode;
 use glam::Vec3;
+use std::sync::{Arc, OnceLock};
 use wgpu::*;
 
 /// Glass farther than this many of its radii shows less and less of the scene,
@@ -50,10 +51,101 @@ pub struct SceneMirror<'a> {
     pub probe_share: f32,
 }
 
+/// Asks which glass shows in the picture of a scene and is not behind other
+/// things. The answer comes from the GPU some pictures later.
+pub struct GlassSight {
+    glass: Vec<MirrorGlass>,
+    queries: QuerySet,
+    resolved: Buffer,
+    counts: Buffer,
+    /// Whether the counts can be read, once the scene has been drawn.
+    arrived: Arc<OnceLock<bool>>,
+    asked: OnceLock<()>,
+}
+
+impl GlassSight {
+    /// A question for one drawing, or none without glass.
+    pub fn new(device: &Device, mut glass: Vec<MirrorGlass>) -> Option<Self> {
+        glass.truncate(QUERY_SET_MAX_QUERIES as usize);
+        let count = glass.len() as u32;
+        if count == 0 {
+            return None;
+        }
+        let buffer = |label, usage| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: u64::from(count) * u64::from(QUERY_SIZE),
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Some(Self {
+            queries: device.create_query_set(&QuerySetDescriptor {
+                label: Some("Seen glass"),
+                ty: QueryType::Occlusion,
+                count,
+            }),
+            resolved: buffer(
+                "Seen glass resolved",
+                BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+            ),
+            counts: buffer(
+                "Seen glass readback",
+                BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            ),
+            glass,
+            arrived: Arc::default(),
+            asked: OnceLock::new(),
+        })
+    }
+
+    /// Whether a drawing has taken the question. Without it no answer comes.
+    pub fn is_asked(&self) -> bool {
+        self.asked.get().is_some()
+    }
+
+    /// The glass that the drawing did not show, once the answer is there. The
+    /// caller polls the device. Glass counts as seen if the answer is lost.
+    pub fn hidden(&self) -> Option<Vec<MirrorGlass>> {
+        if !*self.arrived.get()? {
+            return Some(Vec::new());
+        }
+        let Ok(bytes) = self.counts.slice(..).get_mapped_range() else {
+            return Some(Vec::new());
+        };
+        let (counts, _) = bytes.as_chunks::<{ QUERY_SIZE as usize }>();
+        let pieces = self.glass.iter().zip(counts);
+        Some(
+            pieces
+                .filter(|(_, &count)| u64::from_le_bytes(count) == 0)
+                .map(|(glass, _)| *glass)
+                .collect(),
+        )
+    }
+
+    pub(super) fn queries(&self) -> &QuerySet {
+        &self.queries
+    }
+
+    /// Reads the counts back after the pass that has drawn the glass.
+    pub(super) fn resolve(&self, encoder: &mut CommandEncoder) {
+        let count = self.glass.len() as u32;
+        encoder.resolve_query_set(&self.queries, 0..count, &self.resolved, 0);
+        encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.counts, 0, self.counts.size());
+        let arrived = Arc::clone(&self.arrived);
+        encoder.map_buffer_on_submit(&self.counts, MapMode::Read, .., move |mapped| {
+            let _ = arrived.set(mapped.is_ok());
+        });
+        let _ = self.asked.set(());
+    }
+}
+
 pub(super) struct MirrorPass {
     layout: BindGroupLayout,
     sharp: RenderPipeline,
     exterior: RenderPipeline,
+    sight_layout: BindGroupLayout,
+    sight: RenderPipeline,
 }
 
 const GLASS_BYTES: u64 = std::mem::size_of::<[[f32; 4]; 3]>() as u64;
@@ -71,6 +163,20 @@ impl MirrorPass {
                 .into(),
             ),
         });
+        let glass_entry = BindGroupLayoutEntry {
+            binding: 1,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: BufferSize::new(GLASS_BYTES),
+            },
+            count: None,
+        };
+        let sight_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Seen glass layout"),
+            entries: &[glass_entry],
+        });
         let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Mirror scene layout"),
             entries: &[
@@ -84,16 +190,7 @@ impl MirrorPass {
                     },
                     count: None,
                 },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(GLASS_BYTES),
-                    },
-                    count: None,
-                },
+                glass_entry,
             ],
         });
         let probe = &preview.mirrors.sharp;
@@ -107,23 +204,30 @@ impl MirrorPass {
             ],
             immediate_size: 0,
         });
+        let sight_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Seen glass pipeline layout"),
+            bind_group_layouts: &[Some(&preview.view_layout), None, None, Some(&sight_layout)],
+            immediate_size: 0,
+        });
         // The probe pass before this one has written the alpha.
         let rgb = ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE;
-        let glass = |fragment| {
+        let glass = |layout, fragment, writes| {
             pipeline(
                 device,
-                &pipeline_layout,
+                layout,
                 &shader,
                 PrimitiveTopology::TriangleList,
                 fragment,
                 false,
-                rgb,
+                writes,
             )
         };
         Self {
-            sharp: glass("scene_mirror"),
-            exterior: glass("scene_mirror_exterior"),
+            sharp: glass(&pipeline_layout, "scene_mirror", rgb),
+            exterior: glass(&pipeline_layout, "scene_mirror_exterior", rgb),
+            sight: glass(&sight_pipeline_layout, "glass_sight", ColorWrites::empty()),
             layout,
+            sight_layout,
         }
     }
 
@@ -131,13 +235,7 @@ impl MirrorPass {
         let SceneMirror {
             glass, probe_share, ..
         } = mirror;
-        let bytes = [
-            glass.plane(),
-            glass.center.extend(glass.radius).to_array(),
-            [*probe_share, 0., 0., 0.],
-        ];
-        let buffer = uniform(device, "Mirror glass", GLASS_BYTES);
-        queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&bytes));
+        let buffer = glass_buffer((device, queue), glass, *probe_share);
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("Mirror scene"),
             layout: &self.layout,
@@ -152,6 +250,38 @@ impl MirrorPass {
                 },
             ],
         })
+    }
+
+    /// One binding for each piece of glass that `sight` asks for.
+    pub fn bind_sight(&self, device: &Device, queue: &Queue, sight: &GlassSight) -> Vec<BindGroup> {
+        let pieces = sight.glass.iter().map(|glass| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("Seen glass"),
+                layout: &self.sight_layout,
+                entries: &[BindGroupEntry {
+                    binding: 1,
+                    resource: glass_buffer((device, queue), glass, 0.).as_entire_binding(),
+                }],
+            })
+        });
+        pieces.collect()
+    }
+
+    /// Counts the pixels of the bound glass in a mesh.
+    pub fn draw_sight(
+        &self,
+        preview: &PreviewRenderer,
+        pass: &mut RenderPass<'_>,
+        (mesh, parts, instances): (&GpuMesh, Option<&[usize]>, InstanceDraw),
+        glass: &BindGroup,
+    ) {
+        let Some(mirrors) = &mesh.mirrors else {
+            return;
+        };
+        pass.set_pipeline(&self.sight);
+        pass.set_bind_group(0, &preview.view, &[]);
+        pass.set_bind_group(3, glass, &[]);
+        draw_glass(pass, mesh, &mirrors.ordinals, parts, instances);
     }
 
     /// Draws the glass of a mesh that is the one of the bound mirror.
@@ -176,12 +306,33 @@ impl MirrorPass {
         pass.set_bind_group(1, &cube.0, &[]);
         pass.set_bind_group(2, &preview.mirrors.camera, &[]);
         pass.set_bind_group(3, scene, &[]);
-        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-        for &part in &mirrors.ordinals {
-            if parts.is_none_or(|parts| parts.contains(&part)) {
-                instances.encode(pass, &mesh.draws[part]);
-            }
+        draw_glass(pass, mesh, &mirrors.ordinals, parts, instances);
+    }
+}
+
+fn glass_buffer((device, queue): (&Device, &Queue), glass: &MirrorGlass, share: f32) -> Buffer {
+    let bytes = [
+        glass.plane(),
+        glass.center.extend(glass.radius).to_array(),
+        [share, 0., 0., 0.],
+    ];
+    let buffer = uniform(device, "Mirror glass", GLASS_BYTES);
+    queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&bytes));
+    buffer
+}
+
+fn draw_glass(
+    pass: &mut RenderPass<'_>,
+    mesh: &GpuMesh,
+    ordinals: &[usize],
+    parts: Option<&[usize]>,
+    instances: InstanceDraw,
+) {
+    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+    pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+    for &part in ordinals {
+        if parts.is_none_or(|parts| parts.contains(&part)) {
+            instances.encode(pass, &mesh.draws[part]);
         }
     }
 }

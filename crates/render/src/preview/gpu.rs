@@ -31,11 +31,11 @@ pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
     mirror_view, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial,
-    GhostSurface, IndicatorDraw, MirrorGlass, ParticleModel, ParticleModelDraw, ParticlePass,
-    ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw, PlantInstances,
-    PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow,
-    SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
-    SceneTimes, StaticBatch, TerrainShadowFrame,
+    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ParticleModel, ParticleModelDraw,
+    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw,
+    PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
+    PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror,
+    SceneProbe, SceneRenderer, SceneTimes, StaticBatch, TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};

@@ -14,7 +14,8 @@ use oh_assets::{
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
 use oh_render::preview::{
-    CameraView, Instance, MipLevels, PrecipitationDraw, PreparedTexture, ViewFrustum, SHADOWLESS,
+    CameraView, Instance, MipLevels, MirrorGlass, PrecipitationDraw, PreparedTexture, ViewFrustum,
+    SHADOWLESS,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
@@ -601,6 +602,8 @@ pub(super) struct ViewFrames {
     pub casters: Option<ObjectFrame>,
     pub main: ObjectFrame,
     pub reflections: Vec<mirrors::Reflection>,
+    /// The glass that faces the main camera, also where something covers it.
+    pub glass: Vec<MirrorGlass>,
 }
 
 impl LotObjects {
@@ -1419,17 +1422,17 @@ impl LotObjects {
         levels: Option<&[u32]>,
         now: Instant,
     ) -> ObjectFrame {
-        self.update_views(server, (view, None, false), levels, now, None)
+        self.update_views(server, (view, None, None), levels, now, None)
             .main
     }
 
     /// Updates the batches of the main view, of the light that `frustum` belongs
-    /// to and, if `reflect` is set, of the mirrors that the main view sees. They
-    /// have one image request lifetime.
+    /// to and, if `reflect` is set, of the mirrors that the main view sees. It
+    /// names the glass known to be hidden. They have one image request lifetime.
     pub(super) fn update_views(
         &mut self,
         server: &AssetServer,
-        (view, frustum, reflect): (&CameraView, Option<&ViewFrustum>, bool),
+        (view, frustum, reflect): (&CameraView, Option<&ViewFrustum>, Option<&[MirrorGlass]>),
         levels: Option<&[u32]>,
         now: Instant,
         gpu: Option<&LotObjectGpu>,
@@ -1468,11 +1471,9 @@ impl LotObjects {
             images.extend(shadow_images);
             frame
         });
-        let planes = if reflect {
-            main.mirrors(&self.placements, view)
-        } else {
-            Vec::new()
-        };
+        let (glass, planes) = reflect
+            .map(|hidden| main.mirrors(&self.placements, view, hidden))
+            .unwrap_or_default();
         let reflections = planes.into_iter().filter_map(|plane| {
             let mirrored = plane.seen_by(view)?;
             let assets = FrameAssets {
@@ -1492,6 +1493,7 @@ impl LotObjects {
             casters,
             main,
             reflections,
+            glass,
         }
     }
 
@@ -2270,20 +2272,25 @@ mod tests {
                 .collect()
         };
         let mut objects = LotObjects::new(&lot, 32.)?;
-        let mut views = |camera: &CameraView, reflect| {
+        let mut hidden = Vec::new();
+        let mut views = |camera: &CameraView, reflect: bool, hidden: &[MirrorGlass]| {
+            let reflect = reflect.then_some(hidden);
             objects.update_views(&server, (camera, None, reflect), None, Instant::now(), None)
         };
         let start = Instant::now();
         // The mirrors come first, and then what they show.
-        while (views(&toward(5.)?, true).reflections.iter())
+        while (views(&toward(5.)?, true, &[]).reflections.iter())
             .all(|reflection| !drawn(&reflection.frame).contains(&behind))
         {
             ensure!(start.elapsed() < Duration::from_secs(5), "never loaded");
             std::thread::sleep(Duration::from_millis(1));
         }
         let ViewFrames {
-            main, reflections, ..
-        } = views(&toward(5.)?, true);
+            main,
+            reflections,
+            glass,
+            ..
+        } = views(&toward(5.)?, true, &[]);
         assert!(drawn(&main).contains(&left) && !drawn(&main).contains(&behind));
         let [reflection] = reflections.as_slice() else {
             panic!("{} views of one plane", reflections.len());
@@ -2291,16 +2298,26 @@ mod tests {
         assert_eq!(reflection.glass.len(), 2);
         assert!(!reflection.outdoors);
         assert_eq!(reflection.view.eye(), [11., 1.5, 3.]);
+        // Glass behind other things needs no view, but is still asked about.
+        assert_eq!(glass.len(), 2);
+        hidden.push(glass[0]);
+        let half = views(&toward(5.)?, true, &hidden);
+        assert_eq!(half.reflections[0].glass.len(), 1);
+        assert_eq!(half.reflections[0].glass[0].0, glass[1]);
+        hidden.push(glass[1]);
+        let none = views(&toward(5.)?, true, &hidden);
+        assert!(none.reflections.is_empty());
+        assert_eq!(none.glass, glass);
         // The option is off, or no mirror is in the picture.
-        assert!(views(&toward(5.)?, false).reflections.is_empty());
-        assert!(views(&toward(12.)?, true).reflections.is_empty());
+        assert!(views(&toward(5.)?, false, &[]).reflections.is_empty());
+        assert!(views(&toward(12.)?, true, &[]).reflections.is_empty());
         // A mirror that is placed outdoors shows the land too.
         lot.objects[2].room = None;
         let mut objects = LotObjects::new(&lot, 32.)?;
         let camera = toward(5.)?;
         let start = Instant::now();
         let outdoors = loop {
-            let view = (&camera, None, true);
+            let view = (&camera, None, Some(&[][..]));
             let frames = objects.update_views(&server, view, None, Instant::now(), None);
             if frames.reflections.len() == 2 {
                 break frames
