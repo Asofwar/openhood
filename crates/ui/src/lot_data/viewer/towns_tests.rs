@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::{lot, types};
 use oh_vfs::GameInstall;
@@ -20,16 +20,22 @@ use super::{
 /// the baked ground and say so.
 const ABSENT_IMAGE: &str = "00B2D882:08000000:EA629B2614D3E631";
 
-/// Draws until every model is there, for a minute at most.
+/// Draws until every model is there, for five minutes at most.
 fn settle(stage: &mut Stage, pose: [[f32; 3]; 2]) -> Result<LotFrameStatus> {
     let begin = Instant::now();
     loop {
         let (status, _) = stage.render(pose, BuildingView::Exterior, false)?;
         stage.device.poll(wgpu::PollType::wait_indefinitely())?;
         let ready = status.pending_resources == 0 && status.loading == 0;
-        if ready && begin.elapsed().as_secs() >= 2 || begin.elapsed().as_secs() > 60 {
+        if ready && begin.elapsed().as_secs() >= 2 {
             return Ok(status);
         }
+        ensure!(
+            begin.elapsed().as_secs() <= 300,
+            "{} resources and {} models never came",
+            status.pending_resources,
+            status.loading
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -97,13 +103,15 @@ fn every_town_has_its_land_its_streets_and_sharp_ground() -> Result<()> {
                 [[middle[0], 9., depth + 4.], [middle[0], 0., depth - 4.]],
             ),
         ] {
-            let status = settle(&mut stage, pose)?;
+            let status =
+                settle(&mut stage, pose).with_context(|| format!("{name} {lot:016X} {view}"))?;
             eprintln!(
-                "{name} {lot:016X} {view}: {} drawn, {} failed, {} left out, {} tiles of land",
+                "{name} {lot:016X} {view}: {} drawn, {} failed, {} left out, {} tiles of land, streets {}",
                 status.drawn,
                 status.detail_load_failures,
                 status.over_budget,
-                status.world_terrain_mesh_draws
+                status.world_terrain_mesh_draws,
+                status.streets_drawn
             );
             if status.world_terrain_mesh_draws == 0 {
                 wrong.push(format!("{name} {lot:016X} {view}: no land"));
@@ -112,6 +120,9 @@ fn every_town_has_its_land_its_streets_and_sharp_ground() -> Result<()> {
                 &format!("{name}-{lot:016X}-{view}").replace(' ', "-"),
                 &stage.picture()?,
             )?;
+        }
+        if !stage.lot.has_streets() {
+            wrong.push(format!("{name} {lot:016X}: no streets"));
         }
         for issue in stage.lot.structure_issues() {
             let kind = issue.split(':').next().unwrap_or_default();
