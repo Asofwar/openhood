@@ -2673,7 +2673,7 @@ fn a_load_sets_every_restored_role_in_motion() {
     };
     // On the way to a target, with and without the next edge chosen.
     // An older build wrote the target before that edge.
-    for [pending, target] in [[2, 3], [0, 3], [3, 2]] {
+    for [pending, target] in [[2, 3], [0, 3], [3, 2], [3, 0]] {
         let mut driver = resumed([1, 1, 0, pending, 3, target], 0, NORMAL);
         let mut out = Frame::default();
         assert!(driver.needs_update());
@@ -2706,6 +2706,40 @@ fn a_load_sets_every_restored_role_in_motion() {
     let completed = step(&mut driver, &mut out);
     assert_eq!(completed, [(7, 2), (5, 22), (11, 22), (11, 3)]);
     assert!(!driver.needs_update());
+}
+
+/// State 1 leads to 2 only, and 3 lies behind it.
+#[test]
+fn a_load_tells_the_word_order_of_older_builds() {
+    let queue = [(5, NORMAL)];
+    for (words, flags, queue, expected) in [
+        // As the game and OpenHood write them.
+        ([2, 3], NORMAL, &[][..], [2, 3]),
+        ([0, 3], NORMAL, &[], [0, 3]),
+        ([0, 2], NORMAL, &[], [0, 2]),
+        ([0, 2], 0, &queue, [0, 2]),
+        ([2, 0], 0, &[], [2, 0]),
+        ([2, 0], NORMAL, &[], [2, 0]),
+        ([1, 0], NORMAL, &[], [1, 0]),
+        // As older builds wrote them.
+        ([3, 2], NORMAL, &[], [2, 3]),
+        ([3, 0], NORMAL, &[], [0, 3]),
+        ([2, 0], NORMAL, &queue, [0, 2]),
+        ([0, 2], 0, &[], [2, 0]),
+    ] {
+        let mut driver = restored([1, 1, 0, words[0], 1, words[1]], 0, flags);
+        let DriverSource::Saved(saved) = &mut driver.source else {
+            unreachable!()
+        };
+        saved.actors[0].queued_states = queue.to_vec();
+        let role = driver.playback(22);
+        let target = role.destination.map_or(0, |request| request.state);
+        assert_eq!(
+            [role.pending, target],
+            expected,
+            "{words:?} {flags} {queue:?}"
+        );
+    }
 }
 
 #[test]

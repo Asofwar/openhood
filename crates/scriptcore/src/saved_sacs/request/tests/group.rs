@@ -308,6 +308,40 @@ fn a_save_keeps_the_wait_for_the_others() {
     assert_eq!(standing(&restored), [LAST, LAST]);
 }
 
+/// A role that is led has a target but takes no step of its own.
+#[cfg(native_stubs)]
+#[test]
+fn a_save_keeps_the_requests_of_a_role_that_is_led() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, 3, &mut out);
+    ask(&mut driver, 22, LAST, &mut out);
+    ask(&mut driver, 23, 3, &mut out);
+    while standing(&driver) != [2, 2] {
+        assert!(driver.needs_update());
+        step(&mut driver, &mut out);
+    }
+    let saved = driver.persisted(|_| None).unwrap();
+    let led = &saved.actors[0];
+    assert_eq!((led.states, led.flags), ([2, 0, 0, 0, 3, 3], NORMAL));
+    assert_eq!(led.queued_states, [(LAST, NORMAL)]);
+    let mut older = saved.clone();
+    for actor in &mut older.actors {
+        actor.states.swap(3, 5);
+    }
+    let mut unflagged = saved.clone();
+    unflagged.actors[0].flags = 0;
+    for saved in [saved, older, unflagged] {
+        let mut restored = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
+        subscribe(&mut restored);
+        restored.resume_restored(&mut |_| None);
+        settle(&mut restored, &mut out);
+        assert_eq!(standing(&restored), [3, 3]);
+        ask(&mut restored, 23, LAST, &mut out);
+        settle(&mut restored, &mut out);
+        assert_eq!(standing(&restored), [LAST, LAST]);
+    }
+}
+
 #[test]
 fn the_group_shares_the_return_state_from_the_moment_it_forms() {
     let (mut driver, mut out) = gathering(vec![]);

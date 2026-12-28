@@ -389,6 +389,28 @@ pub(super) fn unscheduled(
         .collect()
 }
 
+/// Whether an older OpenHood build wrote the actor. Those had the state entered
+/// next and the target in each other's place.
+///
+/// The state entered next follows the current one. Where only one of the two
+/// words is set, the flags and the queue help: OpenHood writes neither without
+/// a target. A role that is led has a target and enters nothing by itself. The
+/// game may leave flags behind, so they alone prove nothing.
+fn older_order(actor: &oh_formats::save_native::sacs::Actor, graph: &GraphDefinitions) -> bool {
+    let [current, _, _, pending, _, target] = actor.states;
+    let Some(state) = graph.transitions.get(&current) else {
+        return false;
+    };
+    let follows = |next| state.successors.contains(&next);
+    let queued = !actor.queued_states.is_empty();
+    match (pending, target) {
+        (0, _) => actor.flags == 0 && !queued && follows(target),
+        (_, _) if pending == current => false,
+        (_, 0) => queued || actor.flags != 0 && !follows(pending),
+        _ => !follows(pending) && follows(target),
+    }
+}
+
 impl Playback {
     fn waits_for_bridge(&self) -> bool {
         self.destination.is_some_and(|r| r.flags & WAIT_BRIDGE != 0)
@@ -417,13 +439,7 @@ impl Playback {
 
     fn from_saved(actor: &oh_formats::save_native::sacs::Actor, graph: &GraphDefinitions) -> Self {
         let [current, last_played, loop_state, mut pending, returning, mut target] = actor.states;
-        // Older OpenHood builds wrote these two in the other order. The state
-        // entered next always follows the current one.
-        let follows = |state| {
-            let current = graph.transitions.get(&current);
-            current.is_some_and(|current| current.successors.contains(&state))
-        };
-        if target != 0 && pending != current && !follows(pending) && follows(target) {
+        if older_order(actor, graph) {
             std::mem::swap(&mut pending, &mut target);
         }
         // The answer to a bridge, and a clip that replaces the wait, change

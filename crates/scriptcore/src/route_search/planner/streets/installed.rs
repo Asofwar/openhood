@@ -212,6 +212,7 @@ fn installed_lot_exits_resolve_to_world_vertices() -> Result<()> {
     let mut exits = 0;
     let mut mapped = 0;
     let mut shifted = 0;
+    let mut absent = 0;
     for &id in &lot_ids {
         let lot = search.lot(id).context("missing lot")?;
         let [a, _, c, _] = lot.corners();
@@ -223,6 +224,13 @@ fn installed_lot_exits_resolve_to_world_vertices() -> Result<()> {
         let tables = search
             .lot_portals(id, Some(params.path_type))
             .with_context(|| format!("lot {id} has no readable routing tables"))?;
+        let area = &tables.lot.connectivity.areas[usize::from(tables.lot.lot_area)];
+        for portal in area.portals.iter().flatten() {
+            let packed = portal.waypoint;
+            let key = [(packed & 0x3fff) as u16, ((packed >> 14) & 0x3ff) as u16];
+            let leads_out = portal.shared_ends() && packed & (1 << 29) == 0;
+            absent += usize::from(leads_out && routing.components.get(key).is_err());
+        }
         let roots = tables
             .node_portals(tables.lot.lot_area)
             .map_err(|_| anyhow::anyhow!("lot {id} roots"))?;
@@ -260,7 +268,7 @@ fn installed_lot_exits_resolve_to_world_vertices() -> Result<()> {
             exits += 1;
         }
     }
-    eprintln!("{} installed lots, {centres} centre vertices, {active} connected lots, {exits} usable exits, {mapped} portal coordinates, {shifted} shifted",lot_ids.len());
+    eprintln!("{} installed lots, {centres} centre vertices, {active} connected lots, {exits} usable exits, {mapped} portal coordinates, {shifted} shifted, {absent} exits to absent vertices",lot_ids.len());
     assert!(centres > 0 && active > 0 && exits >= active && mapped >= active);
     Ok(())
 }
