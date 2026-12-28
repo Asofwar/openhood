@@ -87,6 +87,20 @@ impl Controls {
         }
     }
 
+    /// The point of parameter 10 or 12 where the metaparticles of a frame live.
+    /// TS3W takes it through the whole frame, with its scale, while an emitter
+    /// only allows for the position of the frame.
+    pub(super) fn attractor_in(&self, frame: &Frame) -> Option<[f32; 3]> {
+        let point = self.attractor?;
+        let owner = from_swarm(frame.pose);
+        Some(if self.line.is_some() {
+            // [`Self::motion_frame`] left only the position to take away.
+            std::array::from_fn(|i| point[i] - owner[i][3])
+        } else {
+            local_point(&owner, point)
+        })
+    }
+
     /// Directional parameters arrive in world Swarm coordinates. Re-evaluate
     /// them from the original placement, so a moving owner does not accumulate
     /// the previous frame's aiming rotation.

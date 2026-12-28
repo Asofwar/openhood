@@ -32,6 +32,8 @@ pub(super) trait Host {
     fn snow_ground(&self, position: [f32; 3]) -> Result<f32>;
     /// Height of the sea, a pond or the bare terrain at a world point.
     fn water_height(&self, position: [f32; 3]) -> Result<f32>;
+    /// Height of the ground floor of a lot or of the terrain at a world point.
+    fn terrain_height(&self, position: [f32; 3]) -> Result<f32>;
 }
 
 /// When named visuals end, by lowercase name and graphics quality.
@@ -2107,6 +2109,9 @@ pub(super) mod tests {
         fn water_height(&self, position: [f32; 3]) -> Result<f32> {
             self.snow_ground(position)
         }
+        fn terrain_height(&self, position: [f32; 3]) -> Result<f32> {
+            self.snow_ground(position)
+        }
     }
 
     /// The texture instance of every sprite the graph would draw.
@@ -3646,6 +3651,9 @@ pub(super) mod tests {
             }
             fn water_height(&self, position: [f32; 3]) -> Result<f32> {
                 self.inner.water_height(position)
+            }
+            fn terrain_height(&self, position: [f32; 3]) -> Result<f32> {
+                self.inner.terrain_height(position)
             }
         }
         let vfs = crate::resources::player_vfs()?;

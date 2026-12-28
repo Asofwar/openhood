@@ -425,6 +425,8 @@ pub(super) enum Level {
     Snow,
     /// The sea, a pond or the bare terrain.
     Water,
+    /// The floor of the ground storey or the terrain, without bridges.
+    Terrain,
 }
 
 type Heights<'a> = dyn Fn(Level, [f32; 3]) -> Result<f32> + 'a;
@@ -443,6 +445,14 @@ pub(super) fn level_height(
                 world.open_water_height([x, z])
             })
             .map_err(|_| anyhow::anyhow!("unresolved Swarm water"))
+        }
+        Level::Terrain => {
+            let package = crate::save_resource_scope::active_package()?;
+            let [x, _, z] = position;
+            super::lot_queries::with_world(reader, package.as_deref(), |world| {
+                world.ground_sample([x, z], 0, true, false, false)
+            })
+            .map_err(|_| anyhow::anyhow!("unresolved Swarm terrain"))
         }
     }
 }
@@ -529,6 +539,10 @@ impl graph::Host for SceneHost<'_> {
 
     fn water_height(&self, position: [f32; 3]) -> Result<f32> {
         self.ground.context("Swarm point without a ground")?(Level::Water, position)
+    }
+
+    fn terrain_height(&self, position: [f32; 3]) -> Result<f32> {
+        self.ground.context("Swarm point without a ground")?(Level::Terrain, position)
     }
 }
 

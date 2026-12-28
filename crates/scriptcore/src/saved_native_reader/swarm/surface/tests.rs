@@ -73,11 +73,14 @@ fn roll_back_the_substep_and_reflect_velocity_in_the_particle_basis() -> Result<
     assert!(floors
         .collide(
             &[surface(LEVEL_FLOOR_SURFACE), surface(WALL_SURFACE)],
-            previous,
-            &mut next,
-            &mut velocity,
-            1.,
+            Substep {
+                from: previous,
+                position: &mut next,
+                velocity: &mut velocity,
+                size: 1.,
+            },
             &mut random,
+            &TestHost::default(),
         )?
         .is_none());
     assert_eq!(next, previous);
@@ -87,7 +90,17 @@ fn roll_back_the_substep_and_reflect_velocity_in_the_particle_basis() -> Result<
     kill.death_probability = 1.;
     next[2] = 0.01;
     assert_eq!(
-        floors.collide(&[kill], previous, &mut next, &mut velocity, 1., &mut random)?,
+        floors.collide(
+            &[kill],
+            Substep {
+                from: previous,
+                position: &mut next,
+                velocity: &mut velocity,
+                size: 1.,
+            },
+            &mut random,
+            &TestHost::default(),
+        )?,
         Some(0)
     );
     assert_eq!(next, previous);
@@ -229,6 +242,148 @@ fn a_zoomed_nested_visual_is_born_on_the_snow_and_the_water() -> Result<()> {
         assert!((places[0][0] - 3.25).abs() < 1e-4, "{places:?}");
         assert!((places[0][1] - height).abs() < 1e-4, "{places:?}");
     }
+    Ok(())
+}
+
+/// Where one step ends and with what velocity, or `None` for a death.
+fn step(
+    surface: Surface,
+    frame: Frame,
+    [from, to]: [[f32; 3]; 2],
+    mut velocity: [f32; 3],
+    host: &mut TestHost,
+) -> Result<Option<[[f32; 3]; 2]>> {
+    let authored = [surface];
+    let surfaces = Surfaces::resolve(&frame, &authored, host)?;
+    let mut position = to;
+    let killed = surfaces.collide(
+        &authored,
+        Substep {
+            from,
+            position: &mut position,
+            velocity: &mut velocity,
+            size: 1.,
+        },
+        &mut ParticleRandom::new(1),
+        host,
+    )?;
+    Ok(killed.is_none().then_some([position, velocity]))
+}
+
+fn assert_near(found: Option<[[f32; 3]; 2]>, wanted: [[f32; 3]; 2]) {
+    let close = found.is_some_and(|found| {
+        (found.iter().flatten())
+            .zip(wanted.iter().flatten())
+            .all(|(a, b)| (a - b).abs() < 1e-4)
+    });
+    assert!(close, "{found:?} {wanted:?}");
+}
+
+#[test]
+fn a_step_into_the_terrain_ends_where_its_way_meets_the_ground() -> Result<()> {
+    let mut host = TestHost::default();
+    let frame = Frame {
+        pose: IDENTITY,
+        local: IDENTITY,
+        lod: [1.; 3],
+    };
+    let terrain = |radius| Surface {
+        collision_radius: radius,
+        ..surface(TERRAIN_SURFACE)
+    };
+    let down = [0.4, 0., -2.];
+    // A short step takes the ground of its start as level.
+    host.ground = Some([2., 1., 0.]);
+    let short = [[0., 0., 2.02], [0., 0.04, 1.98]];
+    assert_near(
+        step(terrain(0.), frame, short, down, &mut host)?,
+        [[0., 0.02, 2.], [0.1, 0., 1.]],
+    );
+    // A long one meets the line between the ground at its two ends. World X
+    // runs against the X of the particles, so the ground falls ahead.
+    let long = [[0., 0., 3.], [2., 0., -1.]];
+    assert_near(
+        step(terrain(0.), frame, long, down, &mut host)?,
+        [[1., 0., 1.], [0.1, 0., 1.]],
+    );
+    // A radius lengthens the step, a negative one lets the body sink in.
+    let above = [[0., 0., 2.5], [0., 0., 2.1]];
+    assert_near(
+        step(terrain(0.2), frame, above, down, &mut host)?,
+        [[0., 0., 2.], [0.1, 0., 1.]],
+    );
+    let below = [[0., 0., 2.5], [0., 0., 1.9]];
+    assert_near(
+        step(terrain(-0.165), frame, below, down, &mut host)?,
+        [below[1], down],
+    );
+    // Nobody knows the ground: the particle flies on.
+    host.ground = None;
+    assert_near(
+        step(terrain(0.), frame, long, down, &mut host)?,
+        [long[1], down],
+    );
+    Ok(())
+}
+
+#[test]
+fn a_ball_keeps_particles_outside_and_stays_where_the_effect_began() -> Result<()> {
+    let mut host = TestHost::default();
+    let ball = |flags| Surface {
+        flags,
+        points: vec![[0., 0., 1.], [0.5, 7e22, 1e-10]],
+        ..surface(SPHERE_SURFACE)
+    };
+    // Twice the size, turned a quarter about the vertical, 10 m along X.
+    let frame = Frame {
+        pose: IDENTITY,
+        local: [[0., -2., 0., 10.], [2., 0., 0., 0.], [0., 0., 2., 0.]],
+        lod: [1.; 3],
+    };
+    let inside = [[12., 0., 2.], [10.5, 0., 2.]];
+    let toward = [-1., 0., 1.];
+    // The skin is 0.5 * 2 m from the centre at [10, 0, 2].
+    assert_near(
+        step(ball(0x41), frame, inside, toward, &mut host)?,
+        [[11., 0., 2.], [0.5, 0., 0.25]],
+    );
+    // Without the bit the centre is a point of the world.
+    assert_near(
+        step(ball(1), frame, inside, toward, &mut host)?,
+        [inside[1], toward],
+    );
+    assert_near(
+        step(ball(1), frame, [[0.; 3], [0., 0.25, 1.]], toward, &mut host)?,
+        [[0., 0.5, 1.], [-0.25, 0., 0.25]],
+    );
+    // A ball that does not collide is only listed.
+    assert_near(
+        step(ball(0x40), frame, inside, toward, &mut host)?,
+        [inside[1], toward],
+    );
+    let deadly = Surface {
+        death_probability: 1.,
+        ..ball(0x41)
+    };
+    assert_eq!(step(deadly, frame, inside, toward, &mut host)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_falling_particle_stays_on_the_ground_below_it() -> Result<()> {
+    let mut host = TestHost::default();
+    host.ground = Some([10., 0., 0.]);
+    let mut row = single(Surface {
+        bounce: 0.,
+        slide: 1.,
+        ..surface(TERRAIN_SURFACE)
+    });
+    row.emitter.emit_direction = [[0., 0., -1.]; 2];
+    row.emitter.emit_speed = [1.; 2];
+    let places = zoomed_flight(row, [2., 10.25, 3.], &[40.; 6], &mut host)?;
+    assert_eq!(places.len(), 6);
+    assert!((places[5][1] - 10.).abs() < 1e-3, "{places:?}");
+    assert!((places[0][1] - 10.).abs() > 0.05, "{places:?}");
     Ok(())
 }
 

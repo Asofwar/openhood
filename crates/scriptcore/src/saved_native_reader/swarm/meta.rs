@@ -15,8 +15,7 @@ use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 use super::emitter::{frame_heading, screw, smoothed_heading, NO_HEADING};
 use super::graph::{compose, Graph, Host, View};
 use super::surface::{
-    place_on_ground, report_groundless, supported_ground, supported_storey, Surfaces,
-    PLANE_SURFACE, SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_contact, supported_ground, Substep, Surfaces,
 };
 
 /// Integration steps never exceed one fifteenth of a second.
@@ -94,12 +93,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     );
     for surface in &env.surfaces {
         ensure!(
-            (supported_storey(surface)
-                || supported_ground(surface)
-                || surface.id == PLANE_SURFACE
-                    && surface.points.len() == 3
-                    && surface.flags == SURFACE_COLLIDES)
-                && surface.collision_radius >= 0.
+            (supported_contact(surface) || supported_ground(surface))
                 && surface.hit_effect.is_empty(),
             "unsupported metaparticle surface {:#x}",
             surface.id
@@ -612,9 +606,8 @@ impl Meta {
         self.alpha = self.scales[2] * lod_alpha * self.controls.alpha;
         if m.flags & ATTRACTOR_ORIGIN != 0 {
             self.attractor = transform_point(&frame.local, m.attractor_origin);
-        } else if let Some([x, y, z]) = self.controls.attractor {
-            let [ox, oy, oz] = frame.pose.map(|row| row[3]);
-            self.attractor = [x + ox, y - oz, z - oy];
+        } else if let Some(point) = self.controls.attractor_in(frame) {
+            self.attractor = point;
         }
         // Gravity and wind are zero in every accepted row.
         self.force = m.directional_force;
@@ -631,7 +624,7 @@ impl Meta {
         let mut index = self.particles.len();
         while index > 0 {
             index -= 1;
-            if !self.step(index, dt, rng)? {
+            if !self.step(index, dt, rng, host)? {
                 let particle = self.particles.remove(index);
                 self.die(particle, frame, rng, mixer, host)?;
             }
@@ -682,7 +675,13 @@ impl Meta {
 
     /// Advances one particle and returns `false` when it dies.
     #[allow(clippy::needless_range_loop)]
-    fn step(&mut self, index: usize, dt: f32, rng: &mut ParticleRandom) -> Result<bool> {
+    fn step(
+        &mut self,
+        index: usize,
+        dt: f32,
+        rng: &mut ParticleRandom,
+        host: &dyn Host,
+    ) -> Result<bool> {
         let effect = self.effect.clone();
         let m = &effect.metaparticles[self.index];
         let force = self.force;
@@ -779,11 +778,14 @@ impl Meta {
             if let Some(surfaces) = &self.surfaces {
                 if let Some(surface) = surfaces.collide(
                     &m.environment.surfaces,
-                    before,
-                    &mut particle.position,
-                    &mut particle.velocity,
-                    particle.size * sample(&m.size, particle.age / particle.lifetime, 1.),
+                    Substep {
+                        from: before,
+                        position: &mut particle.position,
+                        velocity: &mut particle.velocity,
+                        size: particle.size * sample(&m.size, particle.age / particle.lifetime, 1.),
+                    },
                     rng,
+                    host,
                 )? {
                     particle.killed_by = Some(surface);
                     return Ok(false);
@@ -939,7 +941,7 @@ impl Meta {
         };
         self.particles.push(particle);
         let index = self.particles.len() - 1;
-        if !self.step(index, age, rng)? {
+        if !self.step(index, age, rng, host)? {
             let particle = self.particles.remove(index);
             self.die(particle, frame, rng, mixer, host)?;
         }
@@ -1500,7 +1502,7 @@ pub(super) fn velocity_frame(mode: u8, velocity: [f32; 3]) -> [[f32; 3]; 3] {
 pub(super) mod tests {
     use super::super::graph::tests::TestHost;
     use super::super::graph::IDENTITY;
-    use super::super::surface::LEVEL_FLOOR_SURFACE;
+    use super::super::surface::{LEVEL_FLOOR_SURFACE, SURFACE_COLLIDES};
     use super::*;
     use oh_formats::swarm::{Attractor, EmitParams, Environment};
 
@@ -2077,7 +2079,7 @@ pub(super) mod tests {
             let p = &mut meta.particles[0];
             p.position = [-0.25, 0.1, 0.02];
             p.velocity = [0., 0., -1.];
-            assert_eq!(meta.step(0, 0.05, &mut rng)?, !active);
+            assert_eq!(meta.step(0, 0.05, &mut rng, &host)?, !active);
             let p = &meta.particles[0];
             assert_eq!(p.killed_by, active.then_some(1));
             if !active {
@@ -2105,9 +2107,9 @@ pub(super) mod tests {
         let p = &mut meta.particles[0];
         p.position = [2., 0., 3.25];
         p.velocity = [0., 0., -4.];
-        assert!(meta.step(0, 0.05, &mut rng)?, "outside the quad");
+        assert!(meta.step(0, 0.05, &mut rng, &host)?, "outside the quad");
         meta.particles[0].position = [0., 0., 3.25];
-        assert!(!meta.step(0, 0.05, &mut rng)?);
+        assert!(!meta.step(0, 0.05, &mut rng, &host)?);
         let p = meta.particles.remove(0);
         assert_eq!(p.position, [0., 0., 3.125]);
         meta.die(p, &frame, &mut rng, &mut mixer, &mut host)?;
@@ -2131,9 +2133,9 @@ pub(super) mod tests {
         let p = &mut meta.particles[0];
         p.position = [0., 0., 0.25];
         p.velocity = [2., 0., -4.];
-        assert!(meta.step(0, 0.05, &mut rng)?);
+        assert!(meta.step(0, 0.05, &mut rng, &host)?);
         assert_eq!(meta.particles[0].velocity, [0.5, 0., 2.]);
-        assert!(!meta.step(0, 1., &mut rng)?);
+        assert!(!meta.step(0, 1., &mut rng, &host)?);
         let p = meta.particles.remove(0);
         meta.die(p, &FRAME, &mut rng, &mut mixer, &mut host)?;
         assert!(meta.lingering.is_empty());
@@ -2182,9 +2184,9 @@ pub(super) mod tests {
         assert_eq!(particle.position, [0., 3., 0.]);
         assert_eq!(particle.lifetime, 2.);
         meta.particles.push(particle);
-        assert!(meta.step(0, 1., &mut rng)?);
+        assert!(meta.step(0, 1., &mut rng, &host)?);
         assert_eq!(meta.particles[0].position, [1., 3., 0.]);
-        assert!(!meta.step(0, 1., &mut rng)?);
+        assert!(!meta.step(0, 1., &mut rng, &host)?);
         Ok(())
     }
 
