@@ -662,7 +662,7 @@ fn known_box(saved: lot::ModelBounds) -> lot::ModelBounds {
 pub(crate) mod tests {
     use super::*;
     use oh_dbpf::PackageWriter;
-    use oh_formats::{save_objects, types};
+    use oh_formats::{save_metadata, save_objects, types};
 
     pub(super) const GROUP: u64 = 31;
     pub(super) const OBJECT: u64 = 1_000_000_001;
@@ -778,10 +778,122 @@ pub(crate) mod tests {
         )
     }
 
-    /// The bytes of a world with objects of one class and the records of
-    /// their scripts. The graph has only record 2 for them.
+    /// Records of [`world_graph`] that a loader looks for.
     #[cfg(native_stubs)]
-    pub(crate) fn world_bytes(objects: &[(u64, u32)]) -> Result<Vec<u8>> {
+    pub(crate) const LOT_RECORD: usize = 5;
+    #[cfg(native_stubs)]
+    pub(crate) const HOUSEHOLD_RECORD: usize = 6;
+    #[cfg(native_stubs)]
+    pub(crate) const MEMBER_RECORD: usize = 10;
+    #[cfg(native_stubs)]
+    pub(crate) const PLAYED: save_metadata::ActiveHousehold = save_metadata::ActiveHousehold {
+        household_id: 31,
+        lot_id: 44,
+    };
+
+    /// The graph of a world without described lots that [`PLAYED`] is played
+    /// in. Each `lost` record is a null, as for an object whose fields threw.
+    #[cfg(native_stubs)]
+    fn world_graph(lost: &[usize]) -> Vec<u8> {
+        const LIST: &str = "System.Collections.Generic.List`1";
+        const SIM: &str = "Sims3.Gameplay.CAS.SimDescription";
+        type Class<'a> = (&'a [&'a str], &'a [(&'a str, u8)]);
+        let classes: [Class<'_>; 10] = [
+            (&[GROUP_CLASS], &[]),
+            (&[GROUP_DATA_CLASS], &[("mObjects", 1)]),
+            (&[CLASS], &[]),
+            (&[LIST, "System.Object"], &[]),
+            (&["System.Object"], &[]),
+            (&["Sims3.Gameplay.Core.Lot+SavedData"], &[]),
+            (
+                &["Sims3.Gameplay.CAS.Household"],
+                &[("mHouseholdId", 15), ("mLotId", 15), ("mMembers", 1)],
+            ),
+            (
+                &["Sims3.Gameplay.CAS.Household+Members"],
+                &[("mAllSimDescriptions", 1)],
+            ),
+            (&[LIST, SIM], &[]),
+            (&[SIM], &[("mSimDescriptionId", 15), ("mHousehold", 1)]),
+        ];
+        let object = |class: u32, fields: &[u32]| {
+            let mut record = vec![0x10];
+            put_word(&mut record, class);
+            fields.iter().for_each(|&word| put_word(&mut record, word));
+            record
+        };
+        let array = |class: u32, item: u32| {
+            let mut record = vec![0x11];
+            put_word(&mut record, 1);
+            record.push(0x10);
+            put_word(&mut record, class);
+            put_word(&mut record, item);
+            record
+        };
+        // References count from one.
+        let mut records = [
+            object(0, &[GROUP as u32, 0, 2]),
+            object(1, &[4]),
+            object(2, &[]),
+            object(3, &[5]),
+            array(4, 6),
+            object(5, &[]),
+            object(
+                6,
+                &[PLAYED.household_id as u32, 0, PLAYED.lot_id as u32, 0, 8],
+            ),
+            object(7, &[9]),
+            object(8, &[10]),
+            array(9, 11),
+            object(9, &[71, 0, 7]),
+        ];
+        for &index in lost {
+            records[index] = vec![0];
+        }
+
+        let mut bytes = b"\0\x05\0\0OBJS".to_vec();
+        put_word(&mut bytes, classes.len() as u32);
+        put_word(&mut bytes, records.len() as u32);
+        bytes.resize(28, 0);
+        let mut offsets = Vec::new();
+        for record in records {
+            put_word(&mut offsets, bytes.len() as u32);
+            bytes.extend(record);
+        }
+        let index_start = bytes.len() as u32;
+        bytes.extend(offsets);
+        let class_start = bytes.len() as u32;
+        let put_name = |bytes: &mut Vec<u8>, name: &str| {
+            bytes.push(name.len() as u8);
+            bytes.extend(name.as_bytes());
+        };
+        for (names, fields) in classes {
+            if names.len() > 1 {
+                bytes.push(0x20);
+            }
+            for name in names {
+                bytes.push(0);
+                put_name(&mut bytes, name);
+            }
+            bytes.push(fields.len() as u8);
+            for &(name, kind) in fields {
+                put_name(&mut bytes, name);
+                bytes.push(kind);
+            }
+        }
+        let key_start = bytes.len() as u32;
+        put_word(&mut bytes, 0);
+        for (offset, word) in [(16, class_start), (20, index_start), (24, key_start)] {
+            bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The bytes of a world with objects of one class and the records of
+    /// their scripts. The graph has only record 2 for them, and the scripts
+    /// failed to save its `lost` records.
+    #[cfg(native_stubs)]
+    pub(crate) fn world_bytes(objects: &[(u64, u32)], lost: &[usize]) -> Result<Vec<u8>> {
         let guids: Vec<_> = objects.iter().map(|(guid, _)| *guid).collect();
         let mut placements = placement_bytes(CLASS, &guids, &[]);
         let link = [CLASS.as_bytes(), &[1, 2, 0, 0, 0, 0, 0, 0, 0]].concat();
@@ -798,10 +910,29 @@ pub(crate) mod tests {
         }
         let world = package_of(&placements, &key_bytes(), LOT_KEYS_GROUP)?;
         let mut writer = PackageWriter::new();
-        for entry in world.entries() {
+        for entry in world
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi != manager_order::ROOT_LIST)
+        {
             writer.add(entry.tgi, &world.read(entry)?, false)?;
         }
-        writer.add(crate::save_slot::SAVE_OBJECTS_KEY, &graph_bytes(), false)?;
+        // The only group is a layer, so it can be the one outside the lots.
+        let mut roots = [2u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        roots.extend(GROUP.to_le_bytes());
+        roots.extend(2u32.to_le_bytes());
+        writer.add(manager_order::ROOT_LIST, &roots, false)?;
+        let layer = Tgi {
+            type_id: manager_order::LAYER,
+            group: 0,
+            instance: GROUP,
+        };
+        writer.add(layer, &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0], false)?;
+        writer.add(
+            crate::save_slot::SAVE_OBJECTS_KEY,
+            &world_graph(lost),
+            false,
+        )?;
         Ok(writer.finish()?)
     }
 
@@ -809,12 +940,13 @@ pub(crate) mod tests {
     #[cfg(native_stubs)]
     #[test]
     fn an_object_saved_without_its_script_gets_a_new_one() -> Result<()> {
-        let bytes = world_bytes(&[
+        let objects = [
             (OBJECT, NO_RECORD),
             (OBJECT + 1, 2),
             (OBJECT + 2, NO_RECORD),
-        ])?;
-        let graph_bytes = graph_bytes();
+        ];
+        let bytes = world_bytes(&objects, &[])?;
+        let graph_bytes = world_graph(&[]);
         let graph = save_objects::parse(&graph_bytes)?;
         let saved = parse(&Package::from_bytes(bytes)?, &graph)?;
         let bound: Vec<_> = saved.script_bindings().map(|row| row.guid).collect();

@@ -3020,7 +3020,7 @@ fn world_routing(
 }
 
 /// The lots that a world describes, with the frame and size of each.
-struct DescribedLots {
+pub(crate) struct DescribedLots {
     ids: std::collections::BTreeSet<u64>,
     /// `None` for a lot whose description cannot be read.
     frames: HashMap<u64, Option<NativeGroupFrame>>,
@@ -3051,6 +3051,30 @@ impl DescribedLots {
         }
         Ok(lots)
     }
+}
+
+/// The described lots of a saved world and its group outside all of them. A
+/// world where the scripts and the descriptions disagree is not loaded.
+pub(crate) fn read_saved_lots(
+    saved: &SavedWorldObjects,
+    world: &oh_dbpf::Package,
+    graph: &save_objects::SavedObjects<'_>,
+) -> Result<(DescribedLots, u64)> {
+    let lots = DescribedLots::read(world)?;
+    ensure!(
+        saved.lot_added.len() == lots.ids.len()
+            && saved.lot_added.iter().all(|id| lots.ids.contains(id)),
+        "saved lot manager list and lot descriptors disagree"
+    );
+    let global = saved_lot_groups::global_group(
+        graph,
+        saved
+            .groups
+            .iter()
+            .map(|group| (group.key.instance, group.data_record)),
+        &lots.ids,
+    )?;
+    Ok((lots, global))
 }
 
 /// The registry entries of the placed objects. `groups` holds the frame of
@@ -3376,16 +3400,12 @@ pub(crate) fn stage_native_world(
             );
         }
     }
+    let (lots, global_object_group) = read_saved_lots(&saved, slot.active_world(), graph)?;
     let DescribedLots {
-        ids: lot_ids,
         frames: lot_frames,
         footprints: lot_footprints,
-    } = DescribedLots::read(slot.active_world())?;
-    ensure!(
-        saved.lot_added.len() == lot_ids.len()
-            && saved.lot_added.iter().all(|id| lot_ids.contains(id)),
-        "saved lot manager list and lot descriptors disagree"
-    );
+        ..
+    } = lots;
     // The explicit save path uses the stock normal startup mode, in which lots are editable.
     let saved_lots = saved
         .lot_added
@@ -3396,14 +3416,6 @@ pub(crate) fn stage_native_world(
             reserved: 0,
         })
         .collect::<Vec<_>>();
-    let global_object_group = saved_lot_groups::global_group(
-        graph,
-        saved
-            .groups
-            .iter()
-            .map(|group| (group.key.instance, group.data_record)),
-        &lot_ids,
-    )?;
     let groups: HashMap<_, _> = saved
         .groups
         .iter()

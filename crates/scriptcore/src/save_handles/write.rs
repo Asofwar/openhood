@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, PackageWriter, Tgi};
 use oh_formats::{
-    save_metadata::{self, WORLD_FILE_KEY},
+    save_metadata::{self, ActiveHousehold, WORLD_FILE_KEY},
     save_native::NATIVE_PAYLOAD_KEY,
 };
 use std::{
@@ -160,7 +160,12 @@ impl Active {
             .unwrap_or_else(|| self.source.clone())
     }
 
-    fn serialize(&self, base: &Package, stage: &mut u32) -> Result<Changes> {
+    /// The changed resources and the household that is played.
+    fn serialize(
+        &self,
+        base: &Package,
+        stage: &mut u32,
+    ) -> Result<(Changes, Option<ActiveHousehold>)> {
         let resource = |key: Tgi| -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
             let mut entries = base.entries().iter();
             let entry = entries.find(|e| e.tgi == key && e.has_stream());
@@ -177,7 +182,7 @@ impl Active {
         let mut groups = BTreeMap::new();
         *stage = 12;
         let new_game = self.started.is_some();
-        let objects = native_writer::placements::graph(
+        let (objects, household) = native_writer::placements::graph(
             base,
             player_signatures()?,
             self.reader,
@@ -196,7 +201,7 @@ impl Active {
         changes
             .resources
             .insert(lunar_cycle::WORLD_STATE_KEY, state);
-        Ok(changes)
+        Ok((changes, household))
     }
 
     fn check_package(&self) -> Result<()> {
@@ -235,7 +240,7 @@ impl Active {
         };
         let start = Instant::now();
         let base = self.base()?;
-        let changes = self.serialize(&base, stage)?;
+        let (changes, household) = self.serialize(&base, stage)?;
         let collected = start.elapsed();
         let companions = save_resource_scope::companions().context("lost companion databases")?;
         *stage = 15;
@@ -260,7 +265,7 @@ impl Active {
             if self.started.is_some() {
                 std::fs::write(dir.join(WORLD_MARKER), world_marker(&self.file)?)?;
             }
-            save_changes::write_world(&dir.join(&self.file), &bytes)?;
+            save_changes::write_world(&dir.join(&self.file), &bytes, household)?;
             *stage = 13;
             companions
                 .read()
@@ -301,7 +306,7 @@ impl Active {
         let source = IndexedSaveSlot::open(&self.source)?;
         let base = source.installed_base()?;
         let mut phase = 0;
-        let changes = self.serialize(&self.package, &mut phase)?;
+        let (changes, _) = self.serialize(&self.package, &mut phase)?;
         let name = save_metadata::parse_world_file_name(&changes.resources[&WORLD_FILE_KEY])?;
         let bytes = encode_world(&self.package, Some(base), &changes)?;
         // A second World Builder save can be reading its first output. Its

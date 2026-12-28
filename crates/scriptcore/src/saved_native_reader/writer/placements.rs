@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{lot, save_objects::SavedObjects, types};
+use oh_formats::{lot, save_metadata::ActiveHousehold, save_objects::SavedObjects, types};
 use oh_world::native_objects::NativeObjectState;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -37,7 +37,8 @@ struct Link {
     task: i32,
 }
 
-type WriteGraph = extern "system" fn(u32, u32, u32, *mut Link, i32) -> i32;
+/// The last argument takes the ID of the played household and that of its lot.
+type WriteGraph = extern "system" fn(u32, u32, u32, *mut Link, i32, *mut [u64; 2]) -> i32;
 static WRITE_GRAPH: OnceLock<WriteGraph> = OnceLock::new();
 
 /// Register the host's synchronous graph exporter. Its rows are borrowed
@@ -446,19 +447,23 @@ fn visit_groups(
     Ok(())
 }
 
-/// The answers of the graph exporter besides a failure.
-const WRITTEN: i32 = 1;
-const WRITTEN_WITHOUT_HOUSEHOLD: i32 = 2;
-
-fn check_graph(status: i32, needs_household: bool) -> Result<()> {
-    match status {
-        WRITTEN => Ok(()),
-        WRITTEN_WITHOUT_HOUSEHOLD if !needs_household => Ok(()),
-        WRITTEN_WITHOUT_HOUSEHOLD => {
-            anyhow::bail!("no household is played yet, and such a save cannot be loaded")
-        }
-        _ => anyhow::bail!("managed object save failed"),
-    }
+/// The household that the save goes on with, by the answer of the graph
+/// exporter. Its ID is zero while none is played.
+fn played_household(
+    status: i32,
+    [household_id, lot_id]: [u64; 2],
+    needs_household: bool,
+) -> Result<Option<ActiveHousehold>> {
+    ensure!(status == 1, "managed object save failed");
+    let household = (household_id != 0).then_some(ActiveHousehold {
+        household_id,
+        lot_id,
+    });
+    ensure!(
+        household.is_some() || !needs_household,
+        "no household is played yet, and such a save cannot be loaded"
+    );
+    Ok(household)
 }
 
 /// The record or task number of a script that a save does not have.
@@ -500,6 +505,18 @@ impl<'a> WrittenScripts<'a> {
             link.guid
         );
         Ok(link.record)
+    }
+
+    /// Gives the placements of `group`, whose objects are `current` now, what the
+    /// scripts answered for the `asked` ones. A handler that ran in between can
+    /// have made or destroyed objects, so only the GUID says which is which.
+    fn link(&mut self, group: &mut Group, current: &[Link], asked: &HashMap<u64, (i32, i32)>) {
+        for ((at, class), link) in group.scripts.iter().zip(current) {
+            let answer = asked.get(&link.guid).copied();
+            let (record, task) = self.keep(link.guid, class, answer);
+            group.head[*at..at + 4].copy_from_slice(&record.to_le_bytes());
+            group.head[at + 4..at + 8].copy_from_slice(&task.to_le_bytes());
+        }
     }
 
     /// The record and the task that the placement of a script of `class` gets
@@ -545,7 +562,19 @@ impl<'a> WrittenScripts<'a> {
     }
 }
 
-/// `needs_household` refuses a world that no household is played in.
+/// What the scripts answered for each object, by GUID. The rows at `headers`
+/// stand for the groups.
+fn answers(links: &[Link], headers: &HashSet<usize>) -> HashMap<u64, (i32, i32)> {
+    links
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !headers.contains(index))
+        .map(|(_, link)| (link.guid, (link.record, link.task)))
+        .collect()
+}
+
+/// The managed graph and the household that is played in it. `needs_household`
+/// refuses a world that no household is played in.
 pub(crate) fn graph(
     package: &Package,
     installed: &InstalledSignatures,
@@ -553,7 +582,7 @@ pub(crate) fn graph(
     session: &Session,
     changes: &mut BTreeMap<Tgi, Vec<u8>>,
     needs_household: bool,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Option<ActiveHousehold>)> {
     let write = *WRITE_GRAPH
         .get()
         .context("managed save callback not registered")?;
@@ -565,6 +594,7 @@ pub(crate) fn graph(
     let mut links = Vec::new();
     visit_groups(&mut groups, &mut rows, &mut links, reader, None)?;
     let stream = GraphOutput::create().context("cannot open object graph stream")?;
+    let mut household = [0; 2];
     // No registry, native reader or resource lock may span a CLR callback.
     let status = write(
         reader,
@@ -572,24 +602,19 @@ pub(crate) fn graph(
         stream.id(),
         links.as_mut_ptr(),
         i32::try_from(links.len())?,
+        &mut household,
     );
-    check_graph(status, needs_household)?;
+    let household = played_household(status, household, needs_household)?;
     let graph = stream
         .finish()
         .context("managed writer did not close the graph")?;
     let mut written = WrittenScripts::new(oh_formats::save_objects::parse(&graph)?);
-    // The handlers that ran since can have made or destroyed objects.
     let group_records = groups
         .iter()
         .map(|group| written.group(&links[group.group_index]))
         .collect::<Result<Vec<_>>>()?;
     let headers: HashSet<_> = groups.iter().map(|group| group.group_index).collect();
-    let answers: HashMap<_, _> = links
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !headers.contains(index))
-        .map(|(_, link)| (link.guid, (link.record, link.task)))
-        .collect();
+    let asked = answers(&links, &headers);
     let mut current = Vec::with_capacity(links.len());
     visit_groups(&mut groups, &mut rows, &mut current, reader, Some(session))?;
     for (mut group, record) in groups.into_iter().zip(group_records) {
@@ -597,16 +622,12 @@ pub(crate) fn graph(
         if group.head[start - 20..start - 16] == [0; 4] {
             group.head[start - 12..start - 8].copy_from_slice(&record.to_le_bytes());
         }
-        for ((at, class), link) in group.scripts.iter().zip(&current[group.group_index + 1..]) {
-            let answer = answers.get(&link.guid).copied();
-            let (record, task) = written.keep(link.guid, class, answer);
-            group.head[*at..at + 4].copy_from_slice(&record.to_le_bytes());
-            group.head[at + 4..at + 8].copy_from_slice(&task.to_le_bytes());
-        }
+        let objects = &current[group.group_index + 1..];
+        written.link(&mut group, objects, &asked);
         changes.insert(objn(group.id), group.head);
         changes.insert(table(group.id), group.keys.encode()?);
     }
-    Ok(graph)
+    Ok((graph, household))
 }
 
 #[cfg(test)]
@@ -653,11 +674,15 @@ mod tests {
     /// The game loads no slot whose menu data name no household.
     #[test]
     fn a_new_game_is_not_saved_before_a_household_is_played() {
-        assert!(check_graph(WRITTEN, true).is_ok());
-        assert!(check_graph(WRITTEN_WITHOUT_HOUSEHOLD, false).is_ok());
-        let refusal = check_graph(WRITTEN_WITHOUT_HOUSEHOLD, true).unwrap_err();
+        let played = ActiveHousehold {
+            household_id: 31,
+            lot_id: 44,
+        };
+        assert_eq!(played_household(1, [31, 44], true).unwrap(), Some(played));
+        assert_eq!(played_household(1, [0, 0], false).unwrap(), None);
+        let refusal = played_household(1, [0, 0], true).unwrap_err();
         assert!(refusal.to_string().contains("no household"));
-        assert!(check_graph(0, false).is_err());
+        assert!(played_household(0, [31, 44], false).is_err());
     }
 
     fn put(out: &mut Vec<u8>, value: u32) {
@@ -715,6 +740,51 @@ mod tests {
             let error = written.group(&group(record)).unwrap_err().to_string();
             assert!(error.contains("0000000000000009"), "{error}");
         }
+        Ok(())
+    }
+
+    /// The handler of the first object destroyed itself and made another one in
+    /// front of the last. Matched by order, each would get the script of its
+    /// neighbour.
+    #[test]
+    fn answers_stay_with_their_objects_when_a_handler_changes_the_world() -> Result<()> {
+        let link = |guid, record, task| Link { guid, record, task };
+        let links = [
+            link(7, 2, -1),
+            link(11, 0, 3),
+            link(12, 1, 4),
+            link(8, 2, -1),
+            link(13, -1, -1),
+        ];
+        // A group and an object can have the same number.
+        let asked = answers(&links, &HashSet::from([0, 3]));
+        assert_eq!(asked.len(), 3);
+
+        let table = lot::KeyTable {
+            keys: Default::default(),
+            tail: &[],
+        };
+        let mut group = Group {
+            id: 7,
+            keys: Keys::new(&[], table),
+            versions: BTreeMap::new(),
+            head: vec![0xaa; 26],
+            tail: Vec::new(),
+            start: 0,
+            count: 0,
+            scripts: [1, 9, 17].map(|at| (at, "Sample".to_owned())).to_vec(),
+            group_index: 0,
+        };
+        let current = [12, 14, 13].map(|guid| link(guid, -1, -1));
+        let graph = sample_graph();
+        let mut written = WrittenScripts::new(oh_formats::save_objects::parse(&graph)?);
+        written.link(&mut group, &current, &asked);
+        let words: Vec<_> = group.head[1..25]
+            .chunks_exact(4)
+            .map(|word| i32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        assert_eq!(words, [1, 4, -1, -1, -1, -1]);
+        assert_eq!((group.head[0], group.head[25]), (0xaa, 0xaa));
         Ok(())
     }
 
