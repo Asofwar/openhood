@@ -180,6 +180,7 @@ impl PlantFrame {
                 let request = requests
                     .entry(key)
                     .or_insert_with(|| server.load_at_distance(key, wanted.distance));
+                server.renew(request);
                 match request.state() {
                     AssetState::Loading => waiting = true,
                     AssetState::Ready(image) => {

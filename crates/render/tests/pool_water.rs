@@ -295,19 +295,18 @@ fn a_pool_shows_what_is_in_it_through_moving_ripples() -> Result<()> {
     let middle = |pixels: &[[u8; 4]], x: u32| pixels[(SIDE / 2 * SIDE + x) as usize];
     let sides = [20, 44].map(|x| middle(&dry, x));
     assert!(sides[0][1] > 40 && sides[1][0] > 40, "{sides:?}");
-    // Away from the glint of the sun, still water outdoors changes nothing.
+    // Away from the glint of the sun, still water changes nothing.
     let still = stage.shot(ABOVE)?;
     for x in [8, 20, 44, 56] {
         let [a, b] = [&dry, &still].map(|shot| middle(shot, x));
         assert!((0..3).all(|i| a[i].abs_diff(b[i]) <= 8), "{a:?} {b:?}");
     }
-    // Indoors the ripples bend what lies below them, and they move.
-    let indoors = Look {
-        indoors: true,
+    // The ripples bend what lies below them, and they move.
+    let waving = Look {
         steep: true,
         ..ABOVE
     };
-    let bent = stage.shot(indoors)?;
+    let bent = stage.shot(waving)?;
     let red = |pixels: &[[u8; 4]]| pixels.iter().filter(|p| p[0] > p[1]).count();
     assert!(
         differing(&dry, &bent) > 20,
@@ -317,7 +316,7 @@ fn a_pool_shows_what_is_in_it_through_moving_ripples() -> Result<()> {
     );
     let later = stage.shot(Look {
         seconds: 12.,
-        ..indoors
+        ..waving
     })?;
     assert!(differing(&bent, &later) > 20);
     Ok(())
@@ -387,6 +386,29 @@ fn rings_of_drops_lie_on_open_water_until_the_rain_is_over() -> Result<()> {
     for (look, calm) in views.iter().zip(&calm) {
         assert_eq!(&stage.shot(*look)?, calm.as_ref().unwrap());
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn rain_takes_the_ripples_from_the_pools_outdoors() -> Result<()> {
+    let stage = Stage::new()?;
+    // How many points the ripples of the pool change.
+    let rippled = |indoors| -> Result<usize> {
+        let [flat, steep] = [false, true].map(|steep| {
+            stage.shot(Look {
+                indoors,
+                steep,
+                ..ABOVE
+            })
+        });
+        Ok(differing(&flat?, &steep?))
+    };
+    let dry = [rippled(false)?, rippled(true)?];
+    assert!(dry[0] > 20 && dry[1] > 20, "{dry:?}");
+    stage.rain(30)?;
+    let wet = [rippled(false)?, rippled(true)?];
+    assert_eq!(wet, [0, dry[1]]);
     Ok(())
 }
 

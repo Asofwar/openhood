@@ -7,7 +7,7 @@ struct PoolView {
     toward_sun: vec4<f32>,
     sun_color: vec4<f32>,
     // The sine and cosine of the lot's heading, then 1 for a target whose
-    // alpha is the bloom mask.
+    // alpha is the bloom mask, then 1 while it rains.
     yaw_bloom: vec4<f32>,
 }
 
@@ -66,11 +66,12 @@ fn shaded_pool(input: PoolVertex) -> @location(0) vec4<f32> {
     let mirror = reflect(-eye, normalize(wave));
     let sky = textureSample(sky_strength, edge_sampler, mirror).x
         * textureSample(mirror_probe, mirror_sampler, mirror).rgb;
-    // Outdoors only the rings of raindrops bend the light.
-    let indoor_wave = normalize(wave + vec3(0.0, 2.0, 0.0));
+    // In the rain the rings of the drops take the place of these ripples outdoors.
+    let waves = normalize(wave + vec3(0.0, 2.0, 0.0));
     let rings = 2.0 * textureSample(rain_rings, ripple_sampler, 0.25 * input.coarse_uv).xzy
         - vec3(1.0, 0.0, 1.0);
-    let bend = select(normalize(rings), indoor_wave, input.indoors != 0.0);
+    let ringed = pool.yaw_bloom.w != 0.0 && input.indoors == 0.0;
+    let bend = select(waves, normalize(rings), ringed);
 
     let screen = input.position.xy / vec2<f32>(textureDimensions(snapshot));
     let below = scene_below(screen + 0.06 * bend.xz);

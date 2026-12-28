@@ -286,19 +286,25 @@ pub extern "system" fn oh_save_stop_thumbnails() {
     crate::thumbnail_manager::shutdown();
 }
 
+/// The record of a save in which no household is played.
+const NO_HOUSEHOLD: i32 = -1;
+
 pub(super) fn read_objects(
     stream: &SaveStream,
     native_reader: Option<&SavedNativeReader>,
     expected: ActiveHousehold,
-    household: &SavedHousehold,
+    household: Option<&SavedHousehold>,
     deferred_catalog_changes: Option<i32>,
     scripts: &[NewScript],
 ) -> AnyResult<i32> {
     let (read, _) = OBJECT_CALLBACKS
         .get()
         .context("managed saved object reader is not registered")?;
-    let record = i32::try_from(household.record_index).context("saved household index")?;
-    let count = i32::try_from(household.member_ids.len()).context("saved household size")?;
+    let record = household
+        .map_or(Ok(NO_HOUSEHOLD), |saved| i32::try_from(saved.record_index))
+        .context("saved household index")?;
+    let members = household.map_or(&[][..], |saved| &saved.member_ids);
+    let count = i32::try_from(members.len()).context("saved household size")?;
     let bindings = native_reader.map_or(&[][..], SavedNativeReader::bindings);
     let binding_count = i32::try_from(bindings.len()).context("saved script binding count")?;
     let lots = native_reader.map_or(&[][..], SavedNativeReader::lots);
@@ -311,7 +317,7 @@ pub(super) fn read_objects(
         record,
         expected.household_id,
         expected.lot_id,
-        household.member_ids.as_ptr(),
+        members.as_ptr(),
         count,
         bindings.as_ptr(),
         binding_count,

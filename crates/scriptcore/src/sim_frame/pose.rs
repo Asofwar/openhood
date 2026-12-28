@@ -3,6 +3,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     io::{self, Write as _},
     sync::Once,
 };
@@ -86,8 +87,56 @@ pub fn sample_pose<'a>(
     adjustments: &[(BoneDelta, f32)],
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
 ) -> Result<Pose> {
-    let (pose, _) = evaluate::<false>(skeleton, samples, adjustments, read)?;
+    let (pose, _) = evaluate::<false>(skeleton, samples, adjustments, read, None)?;
     Ok(pose)
+}
+
+/// The decoded clips and masks that one skeleton plays. A clip runs for many
+/// steps, so [`Self::sample_pose`] reads it when it starts and drops it after
+/// the first pose without it. The resources must not change meanwhile.
+#[derive(Default)]
+pub struct Playing {
+    clips: HashMap<Tgi, Kept<Clip>>,
+    masks: HashMap<Tgi, Kept<Vec<f32>>>,
+}
+
+struct Kept<T> {
+    value: T,
+    used: bool,
+}
+
+impl Playing {
+    /// [`sample_pose`] for the skeleton of all earlier calls. A failed read
+    /// is not kept.
+    pub fn sample_pose<'a>(
+        &mut self,
+        skeleton: &Skeleton,
+        samples: &[SimSampleV1],
+        adjustments: &[(BoneDelta, f32)],
+        read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    ) -> Result<Pose> {
+        let (pose, _) = evaluate::<false>(skeleton, samples, adjustments, read, Some(&mut *self))?;
+        self.clips.retain(|_, clip| std::mem::take(&mut clip.used));
+        self.masks.retain(|_, mask| std::mem::take(&mut mask.used));
+        Ok(pose)
+    }
+}
+
+fn keep<T>(
+    kept: &mut HashMap<Tgi, Kept<T>>,
+    key: Tgi,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<&T> {
+    use std::collections::hash_map::Entry;
+    let entry = match kept.entry(key) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(Kept {
+            value: load()?,
+            used: true,
+        }),
+    };
+    entry.used = true;
+    Ok(&entry.value)
 }
 
 /// Evaluate the ordinary pose and retain every input CLIP for IK in sample
@@ -98,7 +147,7 @@ pub fn sample_pose_with_tracks<'a>(
     adjustments: &[(BoneDelta, f32)],
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
 ) -> Result<(Pose, Vec<SampledTrack>)> {
-    evaluate::<true>(skeleton, samples, adjustments, read)
+    evaluate::<true>(skeleton, samples, adjustments, read, None)
 }
 
 fn evaluate<'a, const RETAIN: bool>(
@@ -106,6 +155,7 @@ fn evaluate<'a, const RETAIN: bool>(
     samples: &[SimSampleV1],
     adjustments: &[(BoneDelta, f32)],
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    mut playing: Option<&mut Playing>,
 ) -> Result<(Pose, Vec<SampledTrack>)> {
     let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
     let mut tracks = Vec::with_capacity(if RETAIN { samples.len() } else { 0 });
@@ -118,9 +168,19 @@ fn evaluate<'a, const RETAIN: bool>(
                 group: sample.clip_group,
                 instance: sample.clip_instance,
             };
-            let bytes = read(key)?;
-            let clip = Clip::from_resource(clip::parse(&bytes)?, skeleton)
-                .with_context(|| format!("bind animation {key}"))?;
+            let load = || {
+                let bytes = read(key)?;
+                Clip::from_resource(clip::parse(&bytes)?, skeleton)
+                    .with_context(|| format!("bind animation {key}"))
+            };
+            let fresh;
+            let clip = match &mut playing {
+                Some(playing) => keep(&mut playing.clips, key, load)?,
+                None => {
+                    fresh = load()?;
+                    &fresh
+                }
+            };
             let mut next = local.clone();
             // Unkeyed channels keep the lower pose: it is mirrored twice.
             let mirrored = sample.mirror != 0;
@@ -131,19 +191,27 @@ fn evaluate<'a, const RETAIN: bool>(
             if mirrored {
                 skeleton.mirror(&mut next)?;
             }
-            let mut mask = sample
+            let mask = sample
                 .mask
                 .key()
-                .map(|mask| {
+                .map(|name| {
                     ensure!(
-                        mask.type_id == types::TRACK_MASK,
-                        "unexpected animation mask {mask}"
+                        name.type_id == types::TRACK_MASK,
+                        "unexpected animation mask {name}"
                     );
-                    let mask = read(mask)
-                        .and_then(|bytes| Ok(clip::parse_track_mask(&bytes)?))
-                        .with_context(|| format!("read mask {mask} of animation {key}"))?;
+                    let load = || {
+                        read(name)
+                            .and_then(|bytes| Ok(clip::parse_track_mask(&bytes)?))
+                            .with_context(|| format!("read mask {name} of animation {key}"))
+                    };
+                    let mask = match &mut playing {
+                        Some(playing) => {
+                            Cow::Borrowed(keep(&mut playing.masks, name, load)?.as_slice())
+                        }
+                        None => Cow::Owned(load()?),
+                    };
                     Ok::<_, anyhow::Error>(if mirrored {
-                        skeleton.mirror_mask(&mask)
+                        Cow::Owned(skeleton.mirror_mask(&mask))
                     } else {
                         mask
                     })
@@ -154,9 +222,11 @@ fn evaluate<'a, const RETAIN: bool>(
                 .with_context(|| format!("mix animation {key}"))?;
             if RETAIN {
                 // A control bone that the mask lacks gives no IK target.
-                if let Some(mask) = &mut mask {
+                let mask = mask.map(|mask| {
+                    let mut mask = mask.into_owned();
                     mask.resize(next.len(), 0.);
-                }
+                    mask
+                });
                 tracks.push(SampledTrack::new(sample, next, mask));
             }
         }
@@ -378,6 +448,46 @@ pub(crate) mod tests {
         bytes[12..16].copy_from_slice(&44u32.to_le_bytes());
         bytes.extend(body);
         Ok((skeleton, bytes))
+    }
+
+    #[test]
+    fn a_playing_clip_is_read_once_and_poses_as_a_fresh_one() -> Result<()> {
+        let (skeleton, bytes) = linear_clip()?;
+        let reads = std::cell::Cell::new(0);
+        let read = |_| {
+            reads.set(reads.get() + 1);
+            Ok(Cow::Borrowed(bytes.as_slice()))
+        };
+        let at = |clip_instance, seconds| SimSampleV1 {
+            clip_instance,
+            seconds,
+            weight: 1.,
+            ..Default::default()
+        };
+        let mut playing = Playing::default();
+        for seconds in [0., 0.25, 0.5, 1.] {
+            let kept = playing.sample_pose(&skeleton, &[at(1, seconds)], &[], read)?;
+            let fresh = sample_pose(&skeleton, &[at(1, seconds)], &[], |_| {
+                Ok(Cow::Borrowed(bytes.as_slice()))
+            })?;
+            assert_eq!(kept.local(), fresh.local());
+            assert_eq!(kept.world(), fresh.world());
+        }
+        assert_eq!(reads.replace(0), 1);
+        // A crossfade keeps both, and the one that ends is let go.
+        playing.sample_pose(&skeleton, &[at(1, 0.), at(2, 0.)], &[], read)?;
+        playing.sample_pose(&skeleton, &[at(2, 0.5)], &[], read)?;
+        assert_eq!(reads.replace(0), 1);
+        playing.sample_pose(&skeleton, &[at(1, 0.)], &[], read)?;
+        assert_eq!(reads.replace(0), 1);
+        // A clip that cannot be read is asked for again.
+        let missing = |_| anyhow::bail!("missing clip");
+        assert!(playing
+            .sample_pose(&skeleton, &[at(3, 0.)], &[], missing)
+            .is_err());
+        playing.sample_pose(&skeleton, &[at(3, 0.)], &[], read)?;
+        assert_eq!(reads.get(), 1);
+        Ok(())
     }
 
     #[test]

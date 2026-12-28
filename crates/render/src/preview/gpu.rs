@@ -146,6 +146,7 @@ pub struct GpuMesh {
     particle_jets: Vec<particle_jet::Part>,
     draws: Vec<std::ops::Range<u32>>,
     drop_shadows: Vec<drop_shadow::Part>,
+    rugs: Vec<usize>,
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
     sea_surface: Option<sea::SeaSurface>,
@@ -245,6 +246,8 @@ pub(crate) struct SpecialPipelines<'a> {
     pub fullbright: &'a RenderPipeline,
     pub interior: &'a RenderPipeline,
     pub regular: &'a RenderPipeline,
+    /// The regular pipeline a step nearer, where the batch can hold a rug.
+    pub rug: Option<&'a RenderPipeline>,
 }
 
 /// Parameters of a verified authored FullBright part.
@@ -2051,6 +2054,7 @@ impl PreviewRenderer {
             particle_jets: Vec::new(),
             draws: mesh.parts.clone(),
             drop_shadows: self.bind_drop_shadows(device, mesh, materials, part_images),
+            rugs: mesh.rugs.clone(),
             mirrors: None,
             terrain_paint: None,
             sea_surface: None,
@@ -2412,7 +2416,16 @@ impl PreviewRenderer {
             }
             let binding = self.solid_binding(mesh, part, use_bloom);
             pass.set_bind_group(1, binding, &[]);
+            let rug = special
+                .filter(|_| mesh.rugs.contains(&part))
+                .and_then(|special| Some((special.rug?, special.regular)));
+            if let Some((rug, _)) = rug {
+                pass.set_pipeline(rug);
+            }
             instances.encode(pass, &mesh.draws[part]);
+            if let Some((_, regular)) = rug {
+                pass.set_pipeline(regular);
+            }
         };
         if let Some(parts) = parts {
             parts.iter().copied().for_each(draw_part);

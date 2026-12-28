@@ -39,12 +39,9 @@ fn actor(guid: u64, skin: Skinning) -> Result<Actor> {
             instance: 1,
         },
         center: Vec3::ZERO,
-        rig: pose::Rig {
-            skeleton: oh_anim::Skeleton::from_json(
-                br#"{"version":1,"joints":[{"id":23,"name":"b__Spine1__"}]}"#,
-            )?,
-            adjustments: Vec::new(),
-        },
+        rig: pose::Rig::new(oh_anim::Skeleton::from_json(
+            br#"{"version":1,"joints":[{"id":23,"name":"b__Spine1__"}]}"#,
+        )?),
         shaders: vec![name_hash("SimSkin")],
         ghost: [0; 2],
         skin,

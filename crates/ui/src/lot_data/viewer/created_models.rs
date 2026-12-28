@@ -144,7 +144,9 @@ fn meteor_pose(data: [f32; 8], basis: Mat3, axis: Vec3) -> Result<(f32, Mat3)> {
 
 /// Splits a rotation with a uniform scale into the scale, the yaw of its
 /// forward axis and the tilt applied before it. An unscaled upright model
-/// keeps exactly the instance it had before scales and tilts existed.
+/// keeps exactly the instance it had before scales and tilts existed. The
+/// rotation of a car that follows a sloping road is a quaternion shorter than
+/// one, and its basis is off by some percent. The nearest rotation stands for it.
 fn instance_pose(basis: Mat3) -> Result<(f32, f32, Option<Quat>)> {
     let mut scale = basis.determinant().cbrt();
     ensure!(
@@ -156,7 +158,7 @@ fn instance_pose(basis: Mat3) -> Result<(f32, f32, Option<Quat>)> {
     }
     let rotation = basis * scale.recip();
     ensure!(
-        (rotation.transpose() * rotation).abs_diff_eq(Mat3::IDENTITY, 0.001),
+        (rotation.transpose() * rotation).abs_diff_eq(Mat3::IDENTITY, 0.09),
         "the model basis is not a rotation with a uniform scale"
     );
     let yaw = rotation.z_axis.x.atan2(rotation.z_axis.z);
@@ -310,6 +312,16 @@ mod tests {
         let tilt = tilt.context("a vertical model needs a tilt")?;
         assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt))
             .abs_diff_eq(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2), 1e-5));
+        // A car on a sloping road, as the world has published it.
+        let slope = Mat3::from_cols(
+            Vec3::new(0.44054466, -0.0011482313, 0.8917579),
+            Vec3::new(-0.17265874, 0.98114985, 0.084698334),
+            Vec3::new(-0.8748842, -0.19231103, 0.4321419),
+        );
+        let (scale, yaw, tilt) = instance_pose(slope)?;
+        let tilt = tilt.context("a climbing car needs a tilt")?;
+        let drawn = Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt) * scale;
+        assert!(drawn.abs_diff_eq(slope, 0.01), "{drawn}");
         let stretched = Mat3::from_diagonal(Vec3::new(0.95, 1., 1. / 0.95));
         assert!(instance_pose(stretched).is_err());
         assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.))).is_err());

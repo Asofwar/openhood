@@ -111,6 +111,11 @@ impl RainRings {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether raindrops fall on the water.
+    pub(super) fn is_falling(&self) -> bool {
+        self.state().is_some()
+    }
+
     /// The normals of the rings; flat while it does not rain.
     pub(super) fn normals(&self) -> &TextureView {
         &self.normals

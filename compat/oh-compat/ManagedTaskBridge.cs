@@ -561,7 +561,7 @@ namespace OpenHood.Compat
             }
         }
 
-        private sealed class WaitRefused : Exception
+        internal sealed class WaitRefused : Exception
         {
             internal WaitRefused() : base("Attempting to yield in a non-yielding context!") { }
         }
@@ -572,7 +572,7 @@ namespace OpenHood.Compat
         /// </summary>
         public static bool RefusesWait(bool shouldThrow)
         {
-            if (initializing == null)
+            if (initializing == null && !creating && !TaskFrameCapture.RefusesWait())
                 return false;
             if (shouldThrow)
                 throw new WaitRefused();
@@ -581,6 +581,18 @@ namespace OpenHood.Compat
 
         [ThreadStatic]
         private static Initialization initializing;
+        [ThreadStatic]
+        private static bool creating;
+
+        /// The script of an object that another script creates. The original runs it inside the call and lets
+        /// nothing wait there, although the creator itself may wait.
+        internal static bool RunCreation(Func<bool> create)
+        {
+            bool outer = creating;
+            creating = true;
+            try { return create(); }
+            finally { creating = outer; }
+        }
 
         /// <summary>Runs a PostLoad on its own task. False when it waited and was cut there.</summary>
         internal static bool RunInitialization(ulong id, Action callback)

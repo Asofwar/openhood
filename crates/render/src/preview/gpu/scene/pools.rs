@@ -34,7 +34,7 @@ struct Uniform {
     toward_sun: [f32; 4],
     sun_color: [f32; 4],
     /// The sine and cosine of the lot's heading, then 1 for a target whose
-    /// alpha is the bloom mask.
+    /// alpha is the bloom mask, then 1 while it rains.
     yaw_bloom: [f32; 4],
 }
 
@@ -162,6 +162,7 @@ pub(super) struct View<'a> {
     pub seconds: f32,
     pub linear: bool,
     pub bloom: bool,
+    pub raining: bool,
 }
 
 impl View<'_> {
@@ -178,7 +179,7 @@ impl View<'_> {
                 .to_array(),
             toward_sun: toward_sun.extend(flag(self.linear)).to_array(),
             sun_color: Vec3::from_array(glint).extend(0.).to_array(),
-            yaw_bloom: [sin, cos, flag(self.bloom), 0.],
+            yaw_bloom: [sin, cos, flag(self.bloom), flag(self.raining)],
         }
     }
 }

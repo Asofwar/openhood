@@ -1,6 +1,6 @@
 //! Typing in a `TextEdit`: characters, editing keys and the caret.
 use super::*;
-use crate::ui_frame::UiEditV1;
+use crate::ui_frame::{UiEditPlaceV1, UiEditV1};
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +17,7 @@ const HIDE_CARET: u32 = 0x20;
 pub(super) const CLIPBOARD: u32 = 0x40;
 /// Nobody may read the text, as with a password.
 pub(super) const HIDDEN: u32 = 0x80;
+const HIDDEN_SIGN: &str = "\u{25cf}";
 /// Read-only off, the insert key, a hidden inactive selection, the clipboard.
 const INITIAL_STATE: u32 = 0x154;
 
@@ -169,13 +170,21 @@ pub(in crate::windows) fn paste(
 /// Where a key leaves the caret.
 enum Step {
     To(usize),
+    /// Up or Down, with the column that the next such step starts from.
+    Row(usize, f32),
     /// There is nothing further in that direction.
     Limit,
     /// The key does nothing here.
     None,
 }
 
-fn step(window: &Window, content: &Content, code: i32, modifiers: i32) -> Step {
+fn step(
+    window: &Window,
+    pointer: Option<&mouse::Pointer>,
+    content: &Content,
+    code: i32,
+    modifiers: i32,
+) -> Step {
     let Content { text, caret, .. } = content;
     let caret = *caret;
     let state = state(window);
@@ -186,14 +195,15 @@ fn step(window: &Window, content: &Content, code: i32, modifiers: i32) -> Step {
     match code {
         36 if modifiers & (CONTROL | ALT) != 0 => Step::To(0),
         35 if modifiers & (CONTROL | ALT) != 0 => Step::To(end),
-        35 | 36 if several_lines => unestablished(code, "a line of a text with several"),
-        36 => Step::To(0),
-        35 => Step::To(end),
         38 | 40 if !several_lines => Step::None,
         33 | 34 | 37 | 39 | 38 | 40 if !moves => Step::None,
+        35 | 36 | 38 | 40 if several_lines => pointer
+            .and_then(|pointer| row_step(pointer, content, code))
+            .unwrap_or_else(|| skipped(code, "the changed text is not drawn yet")),
+        36 => Step::To(0),
+        35 => Step::To(end),
         33 | 34 => Step::Limit,
-        38 | 40 => unestablished(code, "a line of a text with several"),
-        37 | 39 if modifiers & ALT != 0 => unestablished(code, "a step with Alt"),
+        37 | 39 if modifiers & ALT != 0 => skipped(code, "a step with Alt"),
         37 if modifiers & CONTROL != 0 => Step::To(previous_word(text, caret)),
         37 => Step::To(previous(text, caret)),
         39 if modifiers & CONTROL != 0 => Step::To(next_word(text, caret)),
@@ -202,8 +212,36 @@ fn step(window: &Window, content: &Content, code: i32, modifiers: i32) -> Step {
     }
 }
 
-/// These steps need the lines as they are drawn or another kind of word.
-fn unestablished(code: i32, what: &str) -> Step {
+/// The places in the row of one of them.
+fn row(places: &[UiEditPlaceV1], at: usize) -> std::ops::Range<usize> {
+    let other = |place: &UiEditPlaceV1| place.top != places[at].top;
+    let start = places[..at].iter().rposition(other).map_or(0, |at| at + 1);
+    let end = places[at..].iter().position(other);
+    start..end.map_or(places.len(), |count| at + count)
+}
+
+/// Home, End, Up and Down in a text of several rows. End stops in front of the
+/// last character of a row that the text only wraps after. Up in the first row
+/// and Down in the last one stay in it.
+fn row_step(pointer: &mouse::Pointer, content: &Content, code: i32) -> Option<Step> {
+    let places = pointer.places_of(&content.text)?;
+    let at = characters(&content.text, content.caret);
+    let current = row(places, at);
+    let to = |character| units(&content.text, character);
+    let next = match code {
+        36 => return Some(Step::To(to(current.start))),
+        35 => return Some(Step::To(to(current.end - 1))),
+        38 if current.start > 0 => row(places, current.start - 1),
+        40 if current.end < places.len() => row(places, current.end),
+        _ => current,
+    };
+    let column = pointer.column.unwrap_or(places[at].left);
+    let distance = |at: &usize| (places[*at].left - column).abs();
+    let nearest = next.min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+    Some(Step::Row(to(nearest), column))
+}
+
+fn skipped(code: i32, what: &str) -> Step {
     if crate::saved_native_reader::sacs::query_trace() {
         eprintln!("TEXT_EDIT_KEY code={code} skipped={what:?}");
     }
@@ -244,7 +282,8 @@ pub(in crate::windows) fn key(
     modifiers: i32,
 ) {
     let error = |error| report_error(windows, events, handle, error);
-    let mut registry = lock(windows);
+    let mut guard = lock(windows);
+    let registry = &mut *guard;
     let Some(window) = registry.windows.get_mut(&handle) else {
         return;
     };
@@ -256,19 +295,19 @@ pub(in crate::windows) fn key(
         // The character that follows breaks the line.
         13 if state & ACCEPTS_RETURN != 0 => {}
         13 => {
-            let event = accepted(&registry, handle);
-            drop(registry);
+            let event = accepted(registry, handle);
+            drop(guard);
             if let Some(event) = event {
                 ask(windows, events, event, &content.text);
             }
         }
         9 => {
-            drop(registry);
+            drop(guard);
             ask(windows, events, window_event(handle, TEXT_TAB, 0), &[]);
         }
         // Escape empties the field. The script is not told of the change.
         27 => {
-            drop(registry);
+            drop(guard);
             replace(windows, events, handle, 0..usize::MAX, &[], false);
         }
         45 if state & ACCEPTS_INSERT != 0 => {
@@ -292,7 +331,7 @@ pub(in crate::windows) fn key(
             } else {
                 content.caret..next(&content.text, content.caret)
             };
-            drop(registry);
+            drop(guard);
             if range.is_empty() {
                 return error(CURSOR_LIMIT);
             }
@@ -302,30 +341,37 @@ pub(in crate::windows) fn key(
         88 if modifiers & (SHIFT | CONTROL | ALT) == CONTROL
             && state & (READ_ONLY | CLIPBOARD | HIDDEN) == CLIPBOARD =>
         {
-            drop(registry);
+            drop(guard);
             replace(windows, events, handle, selection, &[], true);
         }
         90 | 89 if modifiers & (CONTROL | ALT) == CONTROL => {
-            drop(registry);
+            drop(guard);
             if !travel(windows, events, handle, code == 90) {
                 error(UNDO_LIMIT_REACHED);
             }
         }
-        33..=40 => match step(window, &content, code, modifiers) {
-            Step::To(caret) => {
+        33..=40 => match step(
+            window,
+            registry.input.pointers.get(&handle),
+            &content,
+            code,
+            modifiers,
+        ) {
+            step @ (Step::To(caret) | Step::Row(caret, _)) => {
                 let anchor = if modifiers & SHIFT != 0 {
                     content.anchor
                 } else {
                     caret
                 };
-                for (property, place) in [(CURSOR, caret), (ANCHOR, anchor)] {
-                    let place = PropertyValue::Unsigned(place as u32);
-                    window.properties.insert(property, place);
+                registry.select(handle, caret, anchor);
+                if let Step::Row(_, column) = step {
+                    if let Some(pointer) = registry.input.pointers.get_mut(&handle) {
+                        pointer.column = Some(column);
+                    }
                 }
-                registry.invalidate(handle);
             }
             Step::Limit => {
-                drop(registry);
+                drop(guard);
                 error(CURSOR_LIMIT);
             }
             Step::None => {}
@@ -394,11 +440,8 @@ pub(in crate::windows) fn drawn(
     } else if !focused && state & HIDE_INACTIVE_SELECTION != 0 {
         selection.end = selection.start;
     }
-    // The host counts characters.
-    let place = |units: usize| {
-        let units = &content.text[..units.min(content.text.len())];
-        char::decode_utf16(units.iter().copied()).count() as u32
-    };
+    let place = |units: usize| characters(&content.text, units) as u32;
+    let pointer = registry.input.pointers.get(&handle);
     let colors = colors(window);
     Some(UiEditV1 {
         selection: [place(selection.start), place(selection.end)],
@@ -410,7 +453,14 @@ pub(in crate::windows) fn drawn(
         caret_color: colors[7],
         selected_text_color: colors[4],
         selection_color: colors[5],
+        hidden: state & HIDDEN,
+        scroll: pointer.map_or([0.; 2], |pointer| pointer.view.offset),
     })
+}
+
+/// What the host draws for the text: a sign for every hidden character.
+pub(in crate::windows) fn shown(window: &Window, text: &str) -> Option<String> {
+    (state(window) & HIDDEN != 0).then(|| HIDDEN_SIGN.repeat(text.chars().count()))
 }
 
 /// The host breaks lines between words with 4 and keeps them with 0.

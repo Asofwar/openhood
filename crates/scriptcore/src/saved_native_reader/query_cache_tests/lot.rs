@@ -3226,7 +3226,18 @@ fn a_script_contour_follows_its_sim_through_the_routing_tables() -> anyhow::Resu
     let around = |x: f32| {
         [[-0.2, -0.3], [-0.2, 0.3], [0.2, 0.3], [0.2, -0.3]].map(|[u, v]| [x + u, 0., 40.5 + v])
     };
-    let add = |x| change_dynamic_footprint(SIM, kind, Some((around(x).to_vec(), false)));
+    // Horses put contours down in every step. Each names the horse, so the
+    // query caches keep the records of all others.
+    let change = |kind, contour| {
+        let key = READERS.lock().unwrap().active.as_ref().unwrap().query_key();
+        let changed = change_dynamic_footprint(SIM, kind, contour);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let named = reader.changed_since(key, &Default::default());
+        assert_eq!(named, Some([SIM].into()));
+        changed
+    };
+    let add = |x| change(kind, Some((around(x).to_vec(), false)));
     let registered = || {
         let readers = READERS.lock().unwrap();
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
@@ -3268,7 +3279,7 @@ fn a_script_contour_follows_its_sim_through_the_routing_tables() -> anyhow::Resu
     hide(false);
     expect(31.);
 
-    assert!(change_dynamic_footprint(SIM, kind, None));
+    assert!(change(kind, None));
     assert_eq!(registered(), None);
     hide(true);
     hide(false);
@@ -3291,7 +3302,7 @@ fn a_script_contour_follows_its_sim_through_the_routing_tables() -> anyhow::Resu
     assert_eq!(strip(), None);
     let add_strip = || {
         let strip = Some((around(31.).to_vec(), false));
-        change_dynamic_footprint(SIM, Private, strip)
+        change(Private, strip)
     };
     assert!(add_strip());
     assert!(near(0.8));
@@ -3303,7 +3314,7 @@ fn a_script_contour_follows_its_sim_through_the_routing_tables() -> anyhow::Resu
     assert!(near(0.3));
     hide(false);
     assert!(near(0.8));
-    assert!(change_dynamic_footprint(SIM, Private, None));
+    assert!(change(Private, None));
     assert_eq!(strip(), None);
     expect(31.);
     assert!(add_strip());

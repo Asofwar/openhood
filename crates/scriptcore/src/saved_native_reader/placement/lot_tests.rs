@@ -2927,20 +2927,22 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
         // The next search sees an edit of a passage. The cached tables and
         // those of a search from before do not, although they share the rest.
         edit(&|reader| {
-            let of_search = |reader: &super::Reader| {
-                let world = super::SavedSearchWorld::from_routing(
-                    reader,
-                    package,
-                    &reader.routes.cache,
-                    &|_, _| None,
-                    Default::default(),
-                    Default::default(),
-                    None,
-                )
-                .unwrap();
-                let tables = world.lot_portals(LOT, None).unwrap().lot;
-                Arc::clone(&tables.connectivity)
-            };
+            let search_with =
+                |reader: &super::Reader, cache: &crate::route_search::world::SearchCache| {
+                    let world = super::SavedSearchWorld::from_routing(
+                        reader,
+                        package,
+                        cache,
+                        &|_, _| None,
+                        Default::default(),
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                    let tables = world.lot_portals(LOT, None).unwrap().lot;
+                    Arc::clone(&tables.connectivity)
+                };
+            let of_search = |reader: &super::Reader| search_with(reader, &reader.routes.cache);
             let of_cache = |reader: &super::Reader| {
                 let routing = reader.routing.as_ref().unwrap();
                 let tables = reader.routes.cache.edited_portals(routing).unwrap();
@@ -2949,8 +2951,16 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
             };
             let (older, cached) = (of_search(reader), of_cache(reader));
             let before = [&older, &cached].map(|tables| (**tables).clone());
+            // Without an edit in between, the searches share one table.
+            assert!(Arc::ptr_eq(&of_search(reader), &older));
             reader.portal_edits.set_cost(LOT, 8, 9.);
-            assert_ne!(of_search(reader), older);
+            let newer = of_search(reader);
+            assert_ne!(newer, older);
+            assert_eq!(newer, search_with(reader, &Default::default()));
+            // A shape is no part of it.
+            let routing = reader.routing.as_mut().unwrap();
+            routing.set_footprint_registration(8, false);
+            assert!(Arc::ptr_eq(&of_search(reader), &newer));
             assert!(Arc::ptr_eq(&of_cache(reader), &cached));
             assert_eq!([&older, &cached].map(|tables| (**tables).clone()), before);
         });

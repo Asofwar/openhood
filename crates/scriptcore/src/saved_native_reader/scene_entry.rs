@@ -161,6 +161,14 @@ pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocatio
     (*position == reader.world.world_pose(guid)?.position).then_some(placed)
 }
 
+/// Whether an object has a placement of its own on another lot. A new game
+/// creates every object of the town and each frame asks about one lot, so this
+/// passes over the others with a single lookup. The rest needs [`location`],
+/// also what stands outside every lot: that belongs to the view of each.
+fn placed_elsewhere(reader: &Reader, guid: u64, lot: u64) -> bool {
+    (reader.locations.get(&guid)).is_some_and(|at| at.lot != lot && at.lot != 0)
+}
+
 pub(super) fn forget(reader: &mut Reader, guid: u64) {
     reader.scene_media.forget(guid);
     crate::design::forget(guid);
@@ -227,6 +235,20 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
     Some((at.level, i32::from(at.room.unwrap_or(-1))))
 }
 
+/// The floor and the room in which a view of the lot draws an object. A view
+/// shows one lot and the world around it, so what stands outside every lot
+/// belongs to all of them, on the ground. A Sim has [`draw_floor`]: outside
+/// every lot it is not drawn, and neither is what hangs on it.
+pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
+    draw_floor(reader, guid, lot).or_else(|| {
+        let outside = !reader.cas_scene.camera()
+            && !reader.unmanaged.contains_key(&guid)
+            && location(reader, guid).is_some_and(|at| at.lot == 0)
+            && !super::held_pose::is_held(reader, guid);
+        outside.then_some((0, -1))
+    })
+}
+
 /// Whether the object of a saved placement was destroyed or sold. The files of
 /// the lot list it for as long as the lot is open.
 fn is_gone(reader: &Reader, guid: u64) -> bool {
@@ -273,6 +295,9 @@ pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
     let mut created: Vec<_> = (reader.dynamic.iter())
         .filter_map(|(&guid, object)| {
             let lite = object.lite?;
+            if placed_elsewhere(reader, guid, lot) && !held.is_some_and(|(_, id, _)| id == guid) {
+                return None;
+            }
             Some((reader.world.handle_for_guid(guid)?, guid, lite))
         })
         .collect();
@@ -528,12 +553,15 @@ fn number_plants(reader: &mut Reader) -> Option<()> {
     };
     let grown: Vec<_> = (reader.dynamic.keys().copied())
         .chain(reader.world.displaced())
-        .filter(|&guid| reader.world.handle_for_guid(guid).is_some())
         .filter_map(|guid| {
             let count = extra(reader, guid);
+            if count == 0 {
+                return None;
+            }
             let known = reader.plant_nodes.get(&guid).map_or(0, |&(_, count)| count);
             (count > known).then_some((guid, count))
         })
+        .filter(|&(guid, _)| reader.world.handle_for_guid(guid).is_some())
         .collect();
     for (guid, count) in grown {
         let first = reader.world.reserve_scene_nodes(count)?;
@@ -597,6 +625,11 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                 .map(|(_, id, ..)| id)
                 .filter(|id| !reader.dynamic.contains_key(id) && !reader.world.is_displaced(*id)),
         )
+        .filter(|&guid| {
+            !placed_elsewhere(reader, guid, lot)
+                || preview.is_some_and(|(_, id, ..)| id == guid)
+                || reader.cas_scene.camera()
+        })
         .filter_map(|guid| {
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;
@@ -628,7 +661,7 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                     let world = axes(&pose);
                     (world, level, i32::from(room.unwrap_or(-1)))
                 } else {
-                    let (level, room) = draw_floor(reader, guid, lot)?;
+                    let (level, room) = object_floor(reader, guid, lot)?;
                     if !model_visible(reader, guid) {
                         return None;
                     }

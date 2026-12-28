@@ -149,12 +149,9 @@ fn an_uploaded_sim_hides_its_back_faces_and_mixes_the_edges_of_its_hair() -> Res
     let mesh = squares()?;
     let bone = Influence::new([0; 4], [1., 0., 0., 0.], 2)?;
     let model = model::Model {
-        rig: pose::Rig {
-            skeleton: oh_anim::Skeleton::from_json(
-                br#"{"version":1,"joints":[{"id":23,"name":"root"}]}"#,
-            )?,
-            adjustments: Vec::new(),
-        },
+        rig: pose::Rig::new(oh_anim::Skeleton::from_json(
+            br#"{"version":1,"joints":[{"id":23,"name":"root"}]}"#,
+        )?),
         shaders: vec![0, 0, 0, 0x9D9D_A161],
         influences: vec![bone; mesh.vertices.len()],
         mesh,

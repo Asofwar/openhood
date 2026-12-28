@@ -37,7 +37,8 @@ impl PosedClock {
     }
 }
 
-type Binding = std::result::Result<Arc<ObjectSkin>, Arc<str>>;
+/// `None` for a model that cannot follow the rig. It is drawn at rest.
+type Binding = Option<Arc<ObjectSkin>>;
 
 #[derive(Clone, Default)]
 pub(super) struct ClockBindings {
@@ -68,13 +69,16 @@ impl ClockBindings {
             .by_lod
             .entry(key)
             .or_insert_with(|| {
-                load_skin(vfs, lod, pose.rig)
-                    .map(Arc::new)
-                    .map_err(|error| {
-                        Arc::from(format!("Clock skin {} on {}: {error:#}", pose.rig, lod.key))
-                    })
+                let skin = load_skin(vfs, lod, pose.rig).map(Arc::new);
+                skin.map_err(|error| {
+                    eprintln!("{} stays at rest on {}: {error:#}", lod.key, pose.rig);
+                })
+                .ok()
             })
-            .clone()?;
+            .clone();
+        let Some(skin) = skin else {
+            return Ok(None);
+        };
         let matrices = skin
             .palette_with_positions(&pose.rotations, &pose.translations)
             .map_err(|error| Arc::from(format!("Clock pose {:016X}: {error:#}", pose.guid)))?;

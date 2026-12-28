@@ -6,7 +6,7 @@ fn field(text: &str, edit: UiEditV1) -> (Vec<Rect>, Option<Rect>, Vec<Rect>) {
         let font = FontId::new(12., FontFamily::Proportional);
         let job = LayoutJob::simple(text.to_owned(), font, Color32::BLACK, f32::INFINITY);
         let galley = ui.painter().layout_job(job);
-        let (selection, caret) = marks(&galley, egui::vec2(4., 5.), edit);
+        let (selection, caret) = marks(&galley, egui::vec2(4., 5.), edit, 1.);
         let rows = galley.rows.iter().map(|row| row.rect()).collect();
         result = Some((selection, caret, rows));
     });
@@ -80,7 +80,7 @@ fn placed(text: &str, width: f32, caret: u32) -> (Vec<UiEditPlaceV1>, Rect) {
             caret,
             ..Default::default()
         };
-        result = Some((found, marks(&galley, origin, edit).1.unwrap()));
+        result = Some((found, marks(&galley, origin, edit, 1.).1.unwrap()));
     });
     output.textures_delta.clear();
     result.unwrap()
@@ -106,4 +106,41 @@ fn every_character_and_the_end_have_a_place_on_their_row() {
     assert!(result[0].left < result[1].left && result[1].left < result[2].left);
     assert_eq!((result[3].left, result[4].top), (4., result[3].top));
     assert!(result[3].top >= result[0].bottom);
+}
+
+#[test]
+fn a_text_larger_than_its_field_begins_at_the_edge_of_the_field() {
+    let area = Rect::from_min_max(egui::pos2(4., 5.), egui::pos2(104., 25.));
+    // Centred lines reach to both sides of their origin.
+    let fits = Rect::from_min_max(egui::pos2(-30., 0.), egui::pos2(30., 10.));
+    let origin = egui::vec2(54., 10.);
+    assert_eq!(field_origin(area, fits, origin), origin);
+    let large = Rect::from_min_max(egui::pos2(-80., 0.), egui::pos2(80., 40.));
+    let placed = field_origin(area, large, egui::vec2(54., -5.));
+    assert_eq!(large.min + placed, area.min);
+}
+
+#[test]
+fn places_are_told_once_until_they_change_or_the_field_was_away() {
+    let place = |left| UiEditPlaceV1 {
+        left,
+        top: 0.,
+        bottom: 9.,
+    };
+    let mut sent = SentPlaces::default();
+    assert!(sent.change(7, &[place(1.)]));
+    sent.finish_frame();
+    assert!(!sent.change(7, &[place(1.)]));
+    assert!(sent.change(8, &[place(1.)]));
+    sent.finish_frame();
+    assert!(sent.change(7, &[place(1.), place(2.)]));
+    sent.finish_frame();
+    sent.finish_frame();
+    assert!(sent.change(7, &[place(1.), place(2.)]));
+}
+
+#[test]
+fn the_caret_grows_with_the_font() {
+    let widths = [12., 19.5, 20., 39., 80.].map(caret_width);
+    assert_eq!(widths, [1., 1., 2., 2., 4.]);
 }

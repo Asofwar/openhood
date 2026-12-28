@@ -464,6 +464,7 @@ impl Layer {
         }
         // Old handles drop when a window disappears or changes its image.
         self.portraits.finish_frame();
+        self.fonts.finish_frame();
         self.textures
             .retain(|_, texture| std::mem::take(&mut texture.used));
         if self.last.replace(counts) != Some(counts) {
@@ -644,9 +645,11 @@ impl Frame<'_> {
             )? {
                 self.counts.text += 1;
                 if let Some(send) = self.layer.source.edit_places.filter(|_| edit.is_some()) {
-                    let places = self.layer.fonts.places();
-                    // SAFETY: the DLL copies the places during the call.
-                    unsafe { send(window.handle, places.as_ptr(), places.len()) };
+                    if let Some(places) = self.layer.fonts.changed_places(window.handle) {
+                        let caret = text::caret_width(window.font_pixels);
+                        // SAFETY: the DLL copies the places during the call.
+                        unsafe { send(window.handle, places.as_ptr(), places.len(), caret) };
+                    }
                 }
             }
         }

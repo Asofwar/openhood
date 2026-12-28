@@ -166,7 +166,7 @@ fn installed_saved_models() -> Result<()> {
             );
             std::thread::sleep(Duration::from_millis(1));
         };
-        let model = abi::with_model(
+        let mut model = abi::with_model(
             &character,
             &outfits[&sim.outfit],
             &scene,

@@ -10,11 +10,15 @@ impl Router<'_> {
             .windows
             .get(&handle)
             .is_some_and(|w| w.attached && family(w) == Family::TextEdit);
+        let captured = registry.input.slots[MOUSE].capture == Some(handle);
+        if field && event.kind == UiMouseV1::WHEEL && !captured {
+            // The windows around the field hear the wheel too.
+            text_edit::scroll::wheel(&mut registry, handle, event.argument);
+        }
         if !field || !matches!(event.kind, DOWN | MOVE | UP) {
             return false;
         }
         let point = [event.area[0], event.area[1]];
-        let captured = registry.input.slots[MOUSE].capture == Some(handle);
         match event.kind {
             DOWN => {
                 let extend = event.third & 1 != 0;
