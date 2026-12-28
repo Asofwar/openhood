@@ -32,7 +32,7 @@ namespace OpenHood.Compat
             if (sceneReady == null)
                 throw new ArgumentNullException("sceneReady");
             var householdType = gameplay.GetType("Sims3.Gameplay.CAS.Household", true);
-            // A new game has no household yet, so only its scene is checked.
+            // A game without a played home has no household to keep, so only its scene is checked.
             if (savedHousehold != null && !householdType.IsInstanceOfType(savedHousehold))
                 throw new ArgumentException("Expected the exact restored household object.", "savedHousehold");
 
@@ -195,13 +195,14 @@ namespace OpenHood.Compat
             Func<bool> ready = () => sceneReady() && inState();
             var driver = new SavedProfileFrameDriver(lotId, ready);
             var controls = profile ? null : SavedProfileSpeed.BindSpeed(gameplay, simInterface, "User");
-            // The choice of a household pauses the game itself.
-            Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface)
-                : newGame ? new Action(() => { }) : new Action(() =>
-                {
-                    LiveSave.NameOpenedSlot(gameplay, simInterface);
+            var isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
+            // The choice of a household and the town editor pause the game themselves.
+            Action start = profile ? SavedProfileSpeed.Bind(gameplay, simInterface) : new Action(() =>
+            {
+                LiveSave.NameOpenedSlot(gameplay, simInterface);
+                if (isLive())
                     controls(1);
-                });
+            });
             Register(gameplay, savedHousehold, ready, start, () =>
             {
                 driver.AdvanceFrame();

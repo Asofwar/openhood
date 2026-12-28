@@ -48,6 +48,8 @@ pub struct PreparedMesh {
     pub parts: Vec<Range<u32>>,
     /// Ordinals drawn after the opaque scene with the DropShadow blend state.
     drop_shadows: Vec<usize>,
+    /// Parts that lie in the plane of the floor and cover it.
+    rugs: Vec<usize>,
     /// Parts that are black where they have no image.
     black_parts: Vec<usize>,
     /// Refractive actor indicator parts and their material parameters.
@@ -146,6 +148,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
     let lines = face_lines(mesh.indices.as_chunks::<3>().0).collect();
     let mut parts = Vec::with_capacity(mesh.parts.len().max(1));
     let mut drop_shadows = Vec::new();
+    let mut rugs = Vec::new();
     for (index, part) in mesh.parts.iter().enumerate() {
         let range = &part.indices;
         ensure!(
@@ -168,6 +171,9 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
                 ];
             }
         }
+        if mesh.part_shader(index) == Some(oh_formats::rcol::RUG_SHADER) {
+            rugs.push(index);
+        }
         parts.push(range.start as u32..range.end as u32);
     }
     if parts.is_empty() {
@@ -179,6 +185,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
         lines,
         parts,
         drop_shadows,
+        rugs,
         black_parts: mesh.black_parts.clone(),
         indicators: mesh.indicators.clone(),
         center,

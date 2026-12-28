@@ -218,6 +218,8 @@ impl Stage {
                 ..Default::default()
             },
         };
+        // Whole pictures are compared, so the water stands still.
+        self.lot.pools.ripples = Default::default();
         self.lot.draw(
             (&self.device, &self.queue),
             &self.preview,
@@ -445,6 +447,56 @@ fn snow_falls_after_a_start_that_fills_the_memory() -> Result<()> {
     }
     assert!(refused, "the memory was never full");
     assert!(stage.lot.rain.held());
+    Ok(())
+}
+
+/// The images of a whole home are asked for at once, more than the memory holds,
+/// and the far ones find no room. When the camera came to the mailbox, its flag
+/// was drawn and its body stayed away for good.
+#[test]
+#[ignore = "requires the Aurora Skies P01 save, the game and a wgpu adapter"]
+fn a_start_that_fills_the_memory_leaves_no_object_torn() -> Result<()> {
+    const FULL: usize = 3;
+    // The first picture of the reflections needs about 250 MiB of images.
+    const BUDGET: usize = 160 << 20;
+    let mut stage = Stage::open_within(BUDGET)?;
+    let far = ([1041.93, 44.97, 1740.67], [1038.93, 40.97, 1737.67]);
+    let mailbox = ([981.93, 14.97, 1680.67], [978.93, 10.97, 1677.67]);
+    let options = LotFrameOptions {
+        view: BuildingView::Exterior,
+        roofs: RoofVisibility::ExteriorOnly,
+        light: SceneLight::default(),
+    };
+    let start = Instant::now();
+    let mut most = 0;
+    for frame in 0.. {
+        let (eye, target) = if frame <= FULL { far } else { mailbox };
+        let camera = stage.lot.view_from_world_pose(eye, target, SIZE)?;
+        let (status, _) = stage.lot.draw(
+            (&stage.device, &stage.queue),
+            &stage.preview,
+            &stage.renderer,
+            &stage.target,
+            &camera,
+            &options,
+        )?;
+        stage.device.poll(wgpu::PollType::wait_indefinitely())?;
+        most = most.max(status.cpu_cache_bytes);
+        let refused = |issue: &&String| issue.contains("budget exceeded");
+        let torn: Vec<_> = status.issues.iter().filter(refused).collect();
+        while frame <= FULL && stage.lot.assets.metrics().pending > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let settled = status.loading == 0 && status.pending_resources == 0;
+        if frame > 4 * FULL && settled {
+            save("mailbox", &stage.picture()?)?;
+            assert!(torn.is_empty(), "{torn:#?}");
+            break;
+        }
+        ensure!(start.elapsed().as_secs() < 400, "the lot did not load");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(most > BUDGET / 10 * 9, "the memory was never full");
     Ok(())
 }
 

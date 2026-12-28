@@ -440,6 +440,10 @@ pub struct ObjectFrame {
     pub(super) pending_levels: BTreeSet<u32>,
     /// A tree is changing its opacity, so the next frame differs without input.
     trees_fading: bool,
+    /// The card has no room for more, so no image leaves the memory.
+    card_full: bool,
+    /// An object waits for the memory that drawn images leave.
+    pub(super) waits_for_memory: bool,
     plants: plants::PlantFrame,
     pub groups: Vec<ObjectGroup>,
     pub objects: BTreeMap<u32, ObjectStatus>,
@@ -586,6 +590,8 @@ pub struct LotObjects {
     trees_faded_at: Option<Instant>,
     /// Trees take the opacity of the view at once instead of fading to it.
     trees_settled: bool,
+    /// The last draw left objects out for want of memory on the card.
+    card_full: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -649,6 +655,7 @@ impl LotObjects {
             tree_opacity: BTreeMap::new(),
             trees_faded_at: None,
             trees_settled: false,
+            card_full: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -1348,6 +1355,12 @@ impl LotObjects {
         self.world_heading = heading;
     }
 
+    /// Notes how many objects the last draw left out for want of memory on the
+    /// card. Their images stay with the CPU.
+    pub(super) fn set_left_out(&mut self, objects: usize) {
+        self.card_full = objects > 0;
+    }
+
     pub(super) fn release_probe_resources(&mut self) {
         self.models.clear();
         self.images.clear();
@@ -1552,6 +1565,7 @@ impl LotObjects {
     ) -> (ObjectFrame, BTreeSet<Tgi>) {
         let mut frame = ObjectFrame {
             designs: self.materials.images.clone(),
+            card_full: self.card_full,
             ..Default::default()
         };
         let server = assets.server;
@@ -1574,7 +1588,8 @@ impl LotObjects {
                 .insert(key, server.load_at_distance(key, distance));
         }
         let mut missing_models = BTreeMap::new();
-        for (&key, handle) in &self.models {
+        for (&key, handle) in &mut self.models {
+            server.renew(handle);
             match handle.state() {
                 AssetState::Loading => {}
                 AssetState::Failed(error) => {
@@ -2014,6 +2029,11 @@ fn resolve_colors(
             light(part).or_else(|| group.surface.overlay(lod, part))
         })
         .collect();
+    // Drawn images move to the card and leave their memory to the others. Only
+    // when the card is full too, nothing comes free, and the rest is drawn alone.
+    let frees = assets.gpu.is_some() && !frame.card_full;
+    let mut refused = false;
+    let mut held = Vec::new();
     let base_count = lod.colors.len() + lod.particle_jets.len();
     let layers = overlays.iter().map(|key| (key.as_slice(), false));
     for (index, (candidates, placement_diffuse)) in parts.chain(ramps).chain(layers).enumerate() {
@@ -2072,9 +2092,15 @@ fn resolve_colors(
                     handle: assets.server.load_at_distance(key, group.distance),
                     started: None,
                 });
+                assets.server.renew(&mut request.handle);
                 match request.handle.state() {
                     AssetState::Loading => {
                         ready = false;
+                        break;
+                    }
+                    AssetState::Failed(_) if frees && request.handle.is_refused() => {
+                        ready = false;
+                        refused = true;
                         break;
                     }
                     AssetState::Failed(error) => {
@@ -2083,7 +2109,10 @@ fn resolve_colors(
                     }
                     AssetState::Ready(image) => {
                         let (index, next_frame) = match &*image {
-                            ObjectImage::Static(..) => (0, None),
+                            ObjectImage::Static(..) => {
+                                held.push(key);
+                                (0, None)
+                            }
                             ObjectImage::Animated(sequence) => {
                                 let start = *request.started.get_or_insert(assets.now);
                                 let elapsed = assets.now.saturating_duration_since(start);
@@ -2113,6 +2142,14 @@ fn resolve_colors(
         } else if color.is_some() && group.colors[index - base_count].is_some() {
             group.overlays.resize(lod.mesh.parts.len(), None);
             group.overlays[index - base_count] = color;
+        }
+    }
+    if refused {
+        frame.waits_for_memory = true;
+        // Objects that keep one image and wait for another could fill the
+        // memory for good. The cache keeps these while nobody needs the room.
+        for key in held {
+            handles.remove(&key);
         }
     }
     ready
@@ -2454,6 +2491,69 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
+    }
+
+    /// Everything a lot shows is asked for at once when it opens, more than the
+    /// memory holds. What found no room has to come when the rest is drawn.
+    #[test]
+    fn an_object_without_memory_becomes_whole_when_there_is_room() -> Result<()> {
+        use crate::lot_data::demo;
+        const PART: usize = 4;
+        let tgi = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let id = lot.objects[0].id;
+        let mut server = AssetServer::with_resident_limit(Vfs::new(Vec::new())?, 1, 2 * PART)?;
+        server.register(|_, key| Ok(LoadedAsset::new((), key.instance as usize)))?;
+        server.register(move |_, key| {
+            let mut lods = demo::model(key)?.context("no demo model")?;
+            for colors in &mut lods[0].colors {
+                *colors = vec![tgi(types::DDS, 1)];
+            }
+            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, PART))
+        })?;
+        server.register(|_, _| {
+            let image = PreparedTexture {
+                size: [1, 1],
+                row_pitch: 4,
+                layout: oh_render::preview::PixelLayout::Rgba8,
+                data: vec![0; 4],
+            };
+            Ok(LoadedAsset::new(ObjectImage::still(image), PART))
+        })?;
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let object = &objects.placements[0];
+        let eye = object.position + Vec3::new(0., 2., 8.);
+        let view = CameraView::look_at(eye.into(), object.position.into(), 1., [0.1, 50.])?;
+        let start = Instant::now();
+        let mut until = |done: &dyn Fn(&ObjectFrame) -> bool| -> Result<()> {
+            while !done(&objects.update(&server, &view)) {
+                ensure!(start.elapsed() < Duration::from_secs(5), "nothing changed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        // First there is no room for the model, then none for its image.
+        for bytes in [2 * PART, PART] {
+            let others = server.load::<()>(tgi(0, bytes as u64));
+            while matches!(others.state(), AssetState::Loading) {
+                std::thread::yield_now();
+            }
+            assert!(matches!(others.state(), AssetState::Ready(_)));
+            until(&|frame| {
+                matches!(frame.objects[&id], ObjectStatus::Missing(_))
+                    || !frame.missing_textures.is_empty()
+            })?;
+        }
+        until(&|frame| {
+            frame.objects[&id] == ObjectStatus::Ready
+                && frame.missing_textures.is_empty()
+                && frame.groups[0].colors.iter().all(Option::is_some)
+        })
     }
 
     #[test]

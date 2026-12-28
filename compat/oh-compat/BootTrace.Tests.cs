@@ -157,6 +157,7 @@ public static class BootTraceTests
         VerifyNewGameGroups();
         VerifyNewGameScripts();
         VerifyNewGameConfirmation();
+        VerifyFirstLot();
         VerifySavedSpatialTargets(fixture);
         VerifyEventQueueFactory(fixture);
         VerifyRandomGenerator(fixture);
@@ -1326,6 +1327,43 @@ public static class BootTraceTests
         finally { scopeField.SetValue(null, null); }
     }
 
+    private sealed class HomeFixture
+    {
+        public ulong mLotId;
+    }
+
+    // The game saves without a played household and with one that has no lot.
+    private static void VerifyFirstLot()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var scopeField = typeof(BootTrace).GetField("postLoadProxyScope", statics);
+        var scope = Activator.CreateInstance(scopeField.FieldType, instance, null,
+            new object[] { new Dictionary<ulong, object>(), typeof(NewScriptProxy).GetProperty("Target") }, null);
+        scope.GetType().GetField("StartLot", instance).SetValue(scope, 5UL);
+        Func<object, ulong> lot = household =>
+        {
+            scope.GetType().GetField("Household", instance).SetValue(scope, household);
+            return (ulong)typeof(BootTrace).GetMethod("SavedHouseholdLot", statics).Invoke(null, null);
+        };
+        scopeField.SetValue(null, scope);
+        try
+        {
+            Require(lot(new HomeFixture { mLotId = 9 }) == 9, "the first frames show the home");
+            Require(lot(new HomeFixture()) == 5 && lot(null) == 5, "and without one the first lot of the world");
+        }
+        finally { scopeField.SetValue(null, null); }
+
+        typeof(BootTrace).GetMethod("StartLikeTheMenu", statics).Invoke(null, new object[] { typeof(ForcedStart) });
+        Require(!ForcedStart.ForceStateChange, "a save without a home is not forced into the live mode");
+    }
+
+    private static class ForcedStart
+    {
+        static ForcedStart() { ForceStateChange = true; }
+        public static bool ForceStateChange { get; set; }
+    }
+
     private static void VerifyNewGameConfirmation()
     {
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -1334,7 +1372,7 @@ public static class BootTraceTests
         var activation = Activator.CreateInstance(type, true);
         var barrierType = assembly.GetType("OpenHood.Compat.WorldReadyBarrier", true);
         var barrier = Activator.CreateInstance(barrierType, true);
-        Func<bool, bool> confirm = state => (bool)type.GetMethod("ConfirmNewGame", instance)
+        Func<bool, bool> confirm = state => (bool)type.GetMethod("ConfirmWithoutHousehold", instance)
             .Invoke(activation, new object[] { state });
         Require(!confirm(true), "a state before the end of the load starts no game");
         barrierType.GetMethod("Block", instance).Invoke(barrier, null);

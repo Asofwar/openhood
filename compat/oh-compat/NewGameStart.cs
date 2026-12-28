@@ -321,11 +321,7 @@ namespace OpenHood.Compat
         {
             Type world = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
             Type gameStates = Assembly.Load("Sims3GameplaySystems").GetType("Sims3.Gameplay.GameStates", true);
-            // The start state is the choice of a household. The switch that turns it
-            // off leads to the live mode or, without an active Sim, to the town editor.
-            var states = new[] { StateCheck(gameStates, "IsPlayFlowState"), StateCheck(gameStates, "IsEditTownState"),
-                StateCheck(gameStates, "IsLiveState") };
-            Func<bool> entered = () => Array.Exists(states, state => state());
+            var entered = EnteredWorld(gameStates);
             if (entered())
                 throw new InvalidOperationException("The original game state was entered before the world was ready.");
             // Event 9 took the place of event 10 before the objects started.
@@ -338,11 +334,13 @@ namespace OpenHood.Compat
                 return false;
             return DispatchActivation(scope, entered, reached =>
             {
-                if (!scope.Activation.ConfirmNewGame(reached))
+                if (!scope.Activation.ConfirmWithoutHousehold(reached))
                     return false;
                 Volatile.Write(ref scope.Prepared, false);
-                Stage("entered original InWorld state of a new game (household choice " + states[0]() + ", town editor "
-                    + states[1]() + ", live " + states[2]() + ")");
+                Stage("entered original InWorld state of a new game (household choice "
+                    + StateCheck(gameStates, "IsPlayFlowState")() + ", town editor "
+                    + StateCheck(gameStates, "IsEditTownState")() + ", live "
+                    + StateCheck(gameStates, "IsLiveState")() + ")");
                 StageHouseholds();
                 DescribeTown(world, gameStates);
                 return true;
@@ -389,6 +387,16 @@ namespace OpenHood.Compat
                 if (home != null && ReferenceEquals(lives, family)) ++living;
             }
             Stage("households of the town (" + all + ", " + homes + " with a house, " + living + " living in it)");
+        }
+
+        // The start state is the choice of a household. The switch that turns it
+        // off leads to the live mode or, without an active Sim, to the town editor.
+        // A save goes to the live mode or, without an active Sim, to the town editor.
+        private static Func<bool> EnteredWorld(Type gameStates)
+        {
+            var states = Array.ConvertAll(new[] { "IsPlayFlowState", "IsEditTownState", "IsLiveState" },
+                name => StateCheck(gameStates, name));
+            return () => Array.Exists(states, state => state());
         }
 
         private static Func<bool> StateCheck(Type gameStates, string name)

@@ -698,6 +698,7 @@ mod tests {
             lines: vec![0, 1],
             parts: vec![0..6, 6..12],
             drop_shadows: Vec::new(),
+            rugs: Vec::new(),
             black_parts: Vec::new(),
             indicators: Vec::new(),
             center: [0., 30., 8.],

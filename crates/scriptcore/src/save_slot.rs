@@ -63,11 +63,7 @@ impl SavedLotSelection {
     /// Resolves the lot from the slot's world marker and active household metadata.
     pub fn open(path: &Path) -> Result<Self> {
         let slot = IndexedSaveSlot::open(path)?;
-        let household = slot.active_household()?;
-        let key = slot
-            .active_lot_key(household.lot_id)
-            .filter(|_| household.household_id != 0 && household.lot_id != 0)
-            .context("no active household or matching active lot")?;
+        let key = slot.start_lot(slot.active_household()?)?;
         Ok(Self {
             world: slot.worlds[slot.active_world].path.clone(),
             key,
@@ -78,12 +74,7 @@ impl SavedLotSelection {
     /// active yet, so the session starts with the first lot of the file.
     pub fn first_lot(world: PathBuf) -> Result<Self> {
         let package = Package::open(&world).context("open the installed world")?;
-        let key = package
-            .entries()
-            .iter()
-            .filter(|entry| entry.tgi.type_id == types::LDES)
-            .find_map(|entry| lot_key(&package, entry.tgi.instance))
-            .context("the installed world has no lot")?;
+        let key = first_lot_key(&package).context("the installed world has no lot")?;
         Ok(Self { world, key })
     }
 
@@ -333,6 +324,17 @@ impl IndexedSaveSlot {
         lot_key(self.active_world(), lot_id)
     }
 
+    /// The lot that a session starts with: the home of the played household.
+    /// The game also saves while no household is played, or one without a home.
+    /// Such a session starts like a new game, with the first lot of the world.
+    pub(crate) fn start_lot(&self, household: save_metadata::ActiveHousehold) -> Result<Tgi> {
+        if household.household_id == 0 || household.lot_id == 0 {
+            return first_lot_key(self.active_world()).context("the saved world has no lot");
+        }
+        self.active_lot_key(household.lot_id)
+            .context("the saved world has no lot of the active household")
+    }
+
     #[cfg(native_stubs)]
     pub(crate) fn companion_packages(
         &self,
@@ -371,6 +373,14 @@ impl IndexedSaveSlot {
     pub(crate) fn package_count(&self) -> usize {
         self.worlds.len() + self.companions.len()
     }
+}
+
+fn first_lot_key(world: &Package) -> Option<Tgi> {
+    world
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES)
+        .find_map(|entry| lot_key(world, entry.tgi.instance))
 }
 
 fn lot_key(world: &Package, lot_id: u64) -> Option<Tgi> {
@@ -527,6 +537,20 @@ mod tests {
         assert_eq!(selected.world, home);
         assert_eq!(selected.key, lot);
         assert!(selected.world_lots().is_err());
+
+        // A save without a household or without its home starts like a new game.
+        let slot = IndexedSaveSlot::open(&slot_path)?;
+        let start = |household_id, lot_id| {
+            slot.start_lot(save_metadata::ActiveHousehold {
+                household_id,
+                lot_id,
+            })
+        };
+        assert_eq!(start(20, 0)?, lot);
+        assert_eq!(start(0, 0)?, lot);
+        assert!(start(20, 41).is_err(), "a lot with half of its records");
+        drop(slot);
+
         fs::write(slot_path.join(WORLD_MARKER), b"Travel_0x00000002")?;
         assert!(SavedLotSelection::open(&slot_path).is_err());
         Ok(())

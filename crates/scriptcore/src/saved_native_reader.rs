@@ -341,6 +341,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
+    held_poses: held_pose::Cache,
+    #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
     #[cfg(native_stubs)]
     components: HashMap<u64, component_queries::SavedComponents>,
@@ -532,6 +534,8 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod footsteps;
+#[cfg(native_stubs)]
+mod held_pose;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -539,6 +543,8 @@ pub(crate) mod location_events;
 pub(crate) mod look_at;
 #[cfg(native_stubs)]
 mod look_target;
+#[cfg(all(test, native_stubs))]
+pub(crate) use look_target::tests::rig as look_target_rig;
 #[cfg(native_stubs)]
 pub(crate) mod lot_focus;
 #[cfg(any(native_stubs, test))]
@@ -990,6 +996,8 @@ impl SavedNativeReader {
             light_updates_disabled: false,
             #[cfg(native_stubs)]
             look_bindings: Default::default(),
+            #[cfg(native_stubs)]
+            held_poses: Default::default(),
             #[cfg(native_stubs)]
             slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2586,6 +2594,18 @@ pub(super) fn clock_frame(lot: u64, seconds: f32) -> Option<Vec<crate::clock_fra
             controller.frame_tracks(guid, seconds, &mut tracks);
         }
     }
+    for held in held_pose::frame(reader, lot) {
+        let turned = held.rotations();
+        tracks.extend(turned.into_iter().map(|(bone, rotation)| {
+            crate::clock_frame::ClockTrackV1 {
+                guid: held.guid,
+                rig_instance: held.rig.instance,
+                rig_group: held.rig.group,
+                bone,
+                rotation,
+            }
+        }));
+    }
     Some(tracks)
 }
 
@@ -3562,7 +3582,10 @@ enum FrameSide {
 #[cfg(native_stubs)]
 fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> FrameSide {
     let (width, depth) = (max_x - 0.5, max_z - 0.5);
-    if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+    // A cast and not `fract`, which calls the C library here. Every lot of the
+    // town is compared for each point.
+    let whole = |side: f32| side as i32 as f32 == side;
+    if min_x != -0.5 || min_z != -0.5 || !whole(width) || !whole(depth) {
         return FrameSide::Open(None);
     }
     let sides = [x, width - x, z, depth - z];
@@ -6545,7 +6568,7 @@ fn route_dynamic_footprint(
 ) {
     use oh_world::native_objects::DynamicFootprintKind;
     if kind == DynamicFootprintKind::Private {
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(owner);
         if reader.world.dynamic_footprint(owner, true).is_some() {
             motion::place_private(reader, owner, anywhere);
         } else if let Some(routing) = reader.routing.as_mut() {
@@ -6561,7 +6584,7 @@ fn route_dynamic_footprint(
         motion::contour_changed(reader, owner, anywhere, had);
         return;
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(owner);
     // Either change shows a hidden footprint again.
     if footprints::is_hidden(reader, owner) {
         footprints::set_registered(reader, owner, true);

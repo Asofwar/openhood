@@ -62,15 +62,18 @@ namespace OpenHood.Compat
             internal int QueriesWaitingForCreatedProxy;
             internal int QueriesWaitingForPlacement;
             internal string FirstSavedPostLoadQuery;
-            // A new game has no stacks to continue, and its clock stands until the world is entered.
+            // A world without a save. It has no stacks to continue, and its clock stands until it is entered.
             internal bool NewGame;
             internal string Origin { get { return NewGame ? "the new game" : "the loaded save"; } }
             // The class of every script that is created in its turn.
             internal Dictionary<ulong, string> NewScripts;
-            // The lot of the first frames of a new game, which has no household yet.
+            // The lot of the first frames while the played household has none, or none is played.
             internal ulong StartLot;
             // Objects whose new script did not start, by class.
             internal readonly SortedDictionary<string, int> FailedScripts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+
+            // Whether the played household lives on a lot. The game plays, and saves, without one too.
+            internal bool HasHome { get { return Household != null && (ulong)ReadField(Household, "mLotId") != 0; } }
 
             internal SavedProxyScope(Dictionary<ulong, object> proxies, PropertyInfo target)
             {
@@ -790,6 +793,13 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the object graph writer.");
         }
 
+        // The host names the save on the command line of the game, which forces
+        // the live mode. The menu does not: without a selected Sim it opens the town.
+        private static void StartLikeTheMenu(Type gameStates)
+        {
+            gameStates.GetProperty("ForceStateChange", BindingFlags.Public | BindingFlags.Static).SetValue(null, false, null);
+        }
+
         private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)
         {
             EnableWorldObjects(scriptCore);
@@ -809,7 +819,14 @@ namespace OpenHood.Compat
                     throw new InvalidOperationException("The managed saved object reader stopped.", savedObjectReadFailure);
                 if (HasPreparedSave())
                 {
-                    if (TryActivatePreparedSave(Volatile.Read(ref postLoadProxyScope)))
+                    var scope = Volatile.Read(ref postLoadProxyScope);
+                    // The scripts can wait for a frame before the world is entered.
+                    if (!scope.HasHome)
+                    {
+                        scope.StartLot = StartLot();
+                        StartLikeTheMenu(Assembly.Load("Sims3GameplaySystems").GetType("Sims3.Gameplay.GameStates", true));
+                    }
+                    if (TryActivatePreparedSave(scope))
                     {
                         RegisterLiveSavedProfile();
                         return new byte[0];
@@ -831,14 +848,14 @@ namespace OpenHood.Compat
             if (!profile && !LiveWindowRequested())
                 return;
             var scope = Volatile.Read(ref postLoadProxyScope);
-            if (scope == null || Volatile.Read(ref scope.Prepared) || (scope.Household == null && !scope.NewGame))
-                throw new InvalidOperationException("The selected save has no active restored household.");
+            if (scope == null || Volatile.Read(ref scope.Prepared))
+                throw new InvalidOperationException("The selected save is not active.");
             var gameplay = Assembly.Load("Sims3GameplaySystems");
             var lotId = SavedHouseholdLot();
-            if (lotId == 0 && scope.NewGame)
-                throw new InvalidOperationException("The world of the new game has no lot to show.");
-            liveDriver = SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"), scope.Household,
-                lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
+            if (lotId == 0)
+                throw new InvalidOperationException("The world has no lot to show.");
+            liveDriver = SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"),
+                scope.HasHome ? scope.Household : null, lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
                     && !Volatile.Read(ref scope.Prepared),
                 () =>
                 {
@@ -888,18 +905,20 @@ namespace OpenHood.Compat
             try { producer = HasSavedFrameProducer() == 1; }
             catch (EntryPointNotFoundException) { return false; }
             if (!producer || scope == null || !ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
-                || !Volatile.Read(ref scope.Prepared) || scope.Household == null)
+                || !Volatile.Read(ref scope.Prepared))
                 return false;
 
-            Type gameStates = scope.Household.GetType().Assembly.GetType("Sims3.Gameplay.GameStates", true);
-            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
-            var liveProperty = gameStates.GetProperty("IsLiveState", flags);
-            var householdProperty = scope.Household.GetType().GetProperty("ActiveHousehold", flags);
-            if (liveProperty == null || liveProperty.PropertyType != typeof(bool) || liveProperty.GetGetMethod() == null
-                || householdProperty == null || householdProperty.GetGetMethod() == null)
+            Assembly gameplay = scope.Household == null ? Assembly.Load("Sims3GameplaySystems")
+                : scope.Household.GetType().Assembly;
+            Type gameStates = gameplay.GetType("Sims3.Gameplay.GameStates", true);
+            var householdProperty = gameplay.GetType("Sims3.Gameplay.CAS.Household", true)
+                .GetProperty("ActiveHousehold", BindingFlags.Public | BindingFlags.Static);
+            if (householdProperty == null || householdProperty.GetGetMethod() == null)
                 throw new InvalidOperationException("The original live household state is unavailable.");
-            var isLive = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), liveProperty.GetGetMethod());
-            if (isLive())
+            var isLive = StateCheck(gameStates, "IsLiveState");
+            // Without a selected Sim the scripts open the town editor in place of the live mode.
+            var entered = scope.HasHome ? isLive : EnteredWorld(gameStates);
+            if (entered())
                 throw new InvalidOperationException("The original live state was entered before saved-world activation.");
 
             long payload = SaveCompletionPayload(scope.Reader);
@@ -918,12 +937,15 @@ namespace OpenHood.Compat
                 }))
                 return false;
 
-            return DispatchActivation(scope, isLive, live =>
+            return DispatchActivation(scope, entered, reached =>
             {
-                if (!scope.Activation.ConfirmLive(live, scope.Household, live ? householdProperty.GetValue(null, null) : null))
+                bool live = reached && scope.Household != null && isLive();
+                if (!(live ? scope.Activation.ConfirmLive(true, scope.Household, householdProperty.GetValue(null, null))
+                    : scope.Activation.ConfirmWithoutHousehold(reached)))
                     return false;
                 Volatile.Write(ref scope.Prepared, false);
-                Stage("entered original InWorld live state with the restored active household");
+                Stage(live ? "entered original InWorld live state with the restored active household"
+                    : "entered original InWorld state of a save without a played home");
                 ScoutStep("live");
                 if (SavedTaskResume.Accepted != 0)
                     Stage("saved task continuations during activation (" + SavedTaskResume.Continued + "/"
@@ -1089,7 +1111,8 @@ namespace OpenHood.Compat
                 MethodInfo item;
                 int count;
                 object reader = GetSavedObjectReader(out item, out count);
-                object household = VerifyHousehold(reader, item, count, householdRecord,
+                // The town editor can save while no household is played.
+                object household = householdId == 0 ? null : VerifyHousehold(reader, item, count, householdRecord,
                     householdId, lotId, memberIds, memberCount);
                 object invalidContext;
                 Array taskContexts = ReadSavedTaskState(out invalidContext);
@@ -1328,7 +1351,7 @@ namespace OpenHood.Compat
             if (target == null || !target.CanRead)
                 throw new InvalidOperationException("The original script proxy target is unavailable.");
             var scope = new SavedProxyScope(proxies, target) { Reader = nativeReaderHandle, Readiness = readiness, Household = household,
-                NewGame = household == null, NewScripts = newScripts };
+                NewGame = globalAlarm == null, NewScripts = newScripts };
             if (Interlocked.CompareExchange(ref postLoadProxyScope, scope, null) != null)
                 throw new InvalidOperationException("A saved proxy lookup is already in scope.");
             bool retained = false;
@@ -1370,6 +1393,8 @@ namespace OpenHood.Compat
                     retained = true;
                     return true;
                 }
+                if (household == null)
+                    throw new InvalidOperationException("The probe needs a save with a played household.");
                 var marker = ProbeSavedFamilySelection(endLoadObjects.DeclaringType.Assembly, gameplay, proxies, household);
                 PublishSavedProxies(scope, new[] { marker });
                 if (SavedTaskResume.Enabled)
@@ -1401,8 +1426,7 @@ namespace OpenHood.Compat
         internal static ulong SavedHouseholdLot()
         {
             var scope = Volatile.Read(ref postLoadProxyScope);
-            return scope == null ? 0
-                : scope.Household == null ? scope.StartLot : (ulong)ReadField(scope.Household, "mLotId");
+            return scope == null ? 0 : scope.HasHome ? (ulong)ReadField(scope.Household, "mLotId") : scope.StartLot;
         }
 
         internal static bool HasPreparedSave()
@@ -2024,7 +2048,8 @@ namespace OpenHood.Compat
                 // The original notes what a script throws here and destroys the object.
                 try
                 {
-                    if (!new ScriptErrorObserver(proxy).CreateLogic(createLogic, className, guid))
+                    if (!ManagedTaskBridge.RunCreation(() =>
+                        new ScriptErrorObserver(proxy).CreateLogic(createLogic, className, guid)))
                         return 0;
                 }
                 catch (TargetInvocationException error)
@@ -2425,7 +2450,7 @@ namespace OpenHood.Compat
             object household = item.Invoke(reader, new object[] { record });
             if (household == null || household.GetType().FullName != "Sims3.Gameplay.CAS.Household"
                 || !Equals(ReadField(household, "mHouseholdId"), householdId)
-                || !Equals(ReadField(household, "mLotId"), lotId))
+                || (lotId != 0 && !Equals(ReadField(household, "mLotId"), lotId)))
                 throw new InvalidOperationException("The managed household identity does not match the selected save.");
 
             object holder = ReadField(household, "mMembers");

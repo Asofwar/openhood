@@ -44,6 +44,7 @@ pub(crate) use effects::{
 };
 use effects::{EffectFields, EffectId, Effects};
 pub(crate) use image_frame::{image_layers, visit_image_bytes};
+pub(crate) use image_services::Late;
 #[cfg(native_stubs)]
 pub(crate) use images::{composited_image, composited_png, replace_composited_image, retain_image};
 pub(crate) use images::{destroy_drawable, destroy_image, image_property, set_image_property};
@@ -206,6 +207,8 @@ static SCRIPT_EVENTS: OnceLock<ScriptEventSink> = OnceLock::new();
 pub(crate) fn advance_ui_frame() {
     input::process();
     tick::process();
+    input::settle_buttons(&WINDOWS, &send_to_script);
+    text_edit::scroll::advance(&WINDOWS, &send_to_script);
     uint32::scroll::advance();
     grid::refresh_stale(&WINDOWS, &send_to_script);
     effects::advance_ui_frame();

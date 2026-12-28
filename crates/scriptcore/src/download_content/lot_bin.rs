@@ -170,7 +170,7 @@ pub(crate) fn to_library(id: u64) -> *mut c_void {
 
 fn import(name: OsString) -> Option<(u64, u64)> {
     let package = export_bin::package(&name)?;
-    let source = Source::Library(&package);
+    let source = Source::library(&package);
     let files = source.keys();
     let old = files.iter().find(|k| k.type_id == HEADER)?.instance;
     let id = relocate::fresh_id()?;

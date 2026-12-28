@@ -12,6 +12,8 @@ use super::{mark_unrestored, READERS};
 pub(crate) struct Image {
     pub(crate) layer: UiImageV1,
     pub(crate) bytes: Option<Arc<[u8]>>,
+    /// The picture of a product that is drawn after this image was made.
+    pub(crate) late: Option<crate::windows::Late>,
 }
 
 impl Image {
@@ -26,19 +28,22 @@ impl Image {
                 ..Default::default()
             },
             bytes: None,
+            late: None,
         }
     }
 
     pub(super) fn packet(&self) -> ParticleImageV1 {
+        let late = self.late.as_ref().and_then(|late| late.get());
+        let mut image = self.layer;
+        if let Some(late) = late {
+            image.thumbnail_state = if late.is_some() { 2 } else { 4 };
+        }
         let (bytes, len) = self
             .bytes
             .as_deref()
+            .or_else(|| late?.as_deref())
             .map_or((std::ptr::null(), 0), |b| (b.as_ptr(), b.len()));
-        ParticleImageV1 {
-            image: self.layer,
-            bytes,
-            len,
-        }
+        ParticleImageV1 { image, bytes, len }
     }
 }
 
@@ -358,6 +363,25 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_is_drawn_later_reaches_the_effect_that_waits_for_it() {
+        let late = [(); 2].map(|()| crate::windows::Late::default());
+        let [shown, failed] = [0, 1].map(|i: usize| {
+            let mut image = Image::texture(5, 0);
+            image.layer.thumbnail_state = 1;
+            image.late = Some(Arc::clone(&late[i]));
+            image
+        });
+        let state = |image: &Image| {
+            let packet = image.packet();
+            (packet.image.thumbnail_state, packet.len)
+        };
+        assert_eq!([state(&shown), state(&failed)], [(1, 0); 2]);
+        late[0].set(Some(Arc::from([1, 2, 3]))).unwrap();
+        late[1].set(None).unwrap();
+        assert_eq!([state(&shown), state(&failed)], [(2, 3), (4, 0)]);
+    }
+
+    #[test]
     fn thumbnails_are_separate_parameters_and_snapshots_outlive_changes() {
         let mut state = Overrides::default();
         let thumb = |instance| {
@@ -372,6 +396,7 @@ mod tests {
                     ..Default::default()
                 },
                 bytes: Some(Arc::from([instance as u8])),
+                late: None,
             })
         };
         state.set_thumbnail(2, thumb(22));

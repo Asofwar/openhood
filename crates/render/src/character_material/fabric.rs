@@ -55,16 +55,14 @@ pub fn prepare_fabric(
         *target = fabric.map(PreparedFabric::new).transpose()?;
     }
     let mut data = multiplier.data.clone();
-    for y in 0..height {
-        for x in 0..width {
+    paint_rows(&mut data, width, |y, row| {
+        for (x, rgba) in row.iter_mut().enumerate() {
             let uv = [
                 (x as f32 + 0.5) / width as f32,
                 (y as f32 + 0.5) / height as f32,
             ];
             let coverage = sample(mask, uv, false);
             let overlay = overlay.map_or([0.; 4], |texture| sample(texture, uv, false));
-            let index = 4 * (y * width + x);
-            let rgba = &mut data[index..index + 4];
             let mut color = [1.; 3];
             for (fabric, alpha) in prepared.iter().zip(coverage) {
                 if let Some(fabric) = fabric.as_ref().filter(|_| alpha != 0.) {
@@ -86,7 +84,7 @@ pub fn prepare_fabric(
             rgba[..3].copy_from_slice(&color.map(byte));
             rgba[3] = byte(f32::from(rgba[3]) / 255. + overlay[3] * overlay[3]);
         }
-    }
+    });
     Ok(PreparedTexture {
         size: multiplier.size,
         row_pitch: multiplier.row_pitch,
@@ -172,6 +170,39 @@ impl<'a> PreparedFabric<'a> {
         }
         color
     }
+}
+
+/// Calls `paint` for every row of an RGBA image of `width` pixels. The rows of a
+/// large image are shared among threads: a Sim who appears waits for its atlases,
+/// and with it the frame and the simulation step.
+pub(super) fn paint_rows(
+    data: &mut [u8],
+    width: usize,
+    paint: impl Fn(usize, &mut [[u8; 4]]) + Sync,
+) {
+    /// Below this many bytes starting the threads costs about what they save.
+    const LARGE: usize = 4 * 128 * 128;
+    let threads = if data.len() < LARGE {
+        1
+    } else {
+        (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 8)
+    };
+    let pitch = 4 * width;
+    let share = (data.len() / pitch).div_ceil(threads);
+    let run = |(part, rows): (usize, &mut [u8])| {
+        for (y, row) in rows.chunks_exact_mut(pitch).enumerate() {
+            paint(part * share + y, row.as_chunks_mut::<4>().0);
+        }
+    };
+    let run = &run;
+    std::thread::scope(|scope| {
+        let mut parts = data.chunks_mut(share * pitch).enumerate();
+        let own = parts.next();
+        for part in parts {
+            scope.spawn(move || run(part));
+        }
+        own.map(run);
+    });
 }
 
 pub(super) fn size(texture: &PreparedTexture) -> Result<[usize; 2]> {
@@ -329,6 +360,63 @@ mod tests {
         let stencils = [rgba([255, 0, 0, 255]), rgba([0, 0, 255, 128])];
         let prepared = prepare_fabric(&outer, &multiplier, None, &stencils, [None; 4]).unwrap();
         assert_eq!(prepared.data, [127, 0, 128, 64]);
+    }
+
+    /// The bytes were recorded from the loop that painted on one thread. A row
+    /// painted at the place of another one changes the sum.
+    #[test]
+    fn an_atlas_painted_on_several_threads_keeps_every_byte() {
+        let noise = |width: u32, height: u32, mut seed: u32| PreparedTexture {
+            size: [width, height],
+            row_pitch: 4 * width,
+            layout: PixelLayout::Rgba8,
+            data: (0..4 * width * height)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect(),
+        };
+        let sum = |texture: &PreparedTexture| {
+            texture.data.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &b| {
+                (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+            })
+        };
+        let (pattern, picture) = (noise(16, 16, 1), noise(32, 8, 2));
+        let shift = [0.3, 0.1, -0.2];
+        let layers = [
+            (0, FabricColor::Solid([0.2, 0.5, 0.9])),
+            (
+                2,
+                FabricColor::Hsv {
+                    image: &picture,
+                    shift,
+                },
+            ),
+        ];
+        let fabric = Fabric {
+            base: [0.7, 0.4, 0.1],
+            mask: Some(&pattern),
+            layers: &layers,
+            tiling: [3., 5.],
+        };
+        let mut atlas = prepare_fabric(
+            &noise(64, 64, 3),
+            &noise(128, 259, 4),
+            Some(&noise(32, 32, 5)),
+            &[noise(48, 20, 6)],
+            [Some(fabric), None, Some(fabric), None],
+        )
+        .unwrap();
+        assert_eq!(sum(&atlas), 416_343_784_506_757_864);
+        crate::character_material::apply_face_tint(
+            &mut atlas,
+            &noise(64, 32, 7),
+            [0.3, 0.6, 0.9],
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(sum(&atlas), 10_349_462_353_487_399_935);
     }
 
     #[test]

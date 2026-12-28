@@ -233,12 +233,27 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<PositionV1>> {
     let Some(reader) = readers.active.as_ref() else {
         return Some(out);
     };
+    let held = super::super::held_pose::frame(reader, lot);
+    for held in &held {
+        let moved = held.translations();
+        out.extend(moved.into_iter().map(|(bone, translation)| PositionV1 {
+            guid: held.guid,
+            rig_instance: held.rig.instance,
+            rig_group: held.rig.group,
+            bone,
+            translation,
+        }));
+    }
     for (&guid, component) in &reader.components {
+        // The pose of a held object has the moves of its controller in it.
+        if held.iter().any(|held| held.guid == guid) {
+            continue;
+        }
         let Some(controller) = component.controller() else {
             continue;
         };
         if component.is_sim()
-            || !super::super::scene_entry::location(reader, guid).is_some_and(|p| p.lot == lot)
+            || super::super::scene_entry::object_floor(reader, guid, lot).is_none()
         {
             continue;
         }

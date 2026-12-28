@@ -40,6 +40,8 @@ pub const OVERLAY_SPEC: u32 = 0x31FD_8F0A;
 
 /// MATD material and texture parameter of the projected contact shadow.
 pub const DROP_SHADOW_SHADER: u32 = 0xC09C_7582;
+/// The surface of a rug, which lies in the plane of the floor.
+pub const RUG_SHADER: u32 = 0x2A72_B9A1;
 pub const DROP_SHADOW_ATLAS: u32 = 0x22AD_8507;
 
 /// MATD shader hash for the FlatMirror material.

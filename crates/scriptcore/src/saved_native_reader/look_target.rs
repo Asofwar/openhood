@@ -12,13 +12,18 @@ use oh_world::native_objects::{
 use super::{display_pose, queried_pose_in, swarm::attachment::Binding, Reader};
 use crate::{
     estimates::{inverse_sqrt, reciprocal},
-    sim_frame::{pose::sample_pose, SimSampleV1},
+    sim_frame::{
+        pose::{sample_pose, Playing},
+        SimSampleV1,
+    },
 };
 
 #[derive(Default)]
 pub(super) struct Target {
     slot: Option<(Tgi, u32, Option<StaticSlot>)>,
     sim: Option<Arc<Sample>>,
+    /// The clips of the skeleton in `sim`.
+    playing: Playing,
 }
 
 struct Sample {
@@ -44,10 +49,11 @@ impl Target {
             Some(sample) => Arc::clone(&sample.binding),
             None => {
                 self.sim = None;
+                self.playing = Playing::default();
                 Arc::new(Binding::load(guid, rig, model)?)
             }
         };
-        let pose = binding.full_pose(&tracks)?;
+        let pose = binding.full_pose(&tracks, &mut self.playing)?;
         let sample = Arc::new(Sample {
             binding,
             tracks,
@@ -75,6 +81,7 @@ pub(super) fn with_pose<T>(
     let Some(((tracks, &(rig, _)), model)) = input else {
         if let Some(cached) = reader.look_bindings.borrow_mut().get_mut(&guid) {
             cached.sim = None;
+            cached.playing = Playing::default();
         }
         return Ok(None);
     };
@@ -181,7 +188,7 @@ pub(super) fn resolve(
 
 type Frame = [[f32; 4]; 3];
 
-fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
+pub(super) fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
     crate::object_factory::saved_or_catalog(key)?
         .with_context(|| format!("missing LookAt animation resource {key}"))
 }
@@ -384,7 +391,7 @@ pub(super) mod tests {
         instance: 7,
     };
 
-    fn owner() -> NativeObjectState {
+    pub(in crate::saved_native_reader) fn owner() -> NativeObjectState {
         NativeObjectState {
             guid: 11,
             group: 1,
@@ -454,7 +461,7 @@ pub(super) mod tests {
     }
 
     /// Bones 2 and 3. Bone 2 is the opposite of both.
-    pub(in crate::saved_native_reader) fn rig() -> Vec<u8> {
+    pub(crate) fn rig() -> Vec<u8> {
         let mut data: Vec<_> = [4u32, 2, 2]
             .into_iter()
             .flat_map(u32::to_le_bytes)

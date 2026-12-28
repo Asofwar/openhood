@@ -296,14 +296,14 @@ fn read_saved_objects(id: u32) -> Result<()> {
     let household = slot
         .active_household()
         .context("read active household metadata")?;
-    let lot_key = slot
-        .active_lot_key(household.lot_id)
-        .filter(|_| household.household_id != 0 && household.lot_id != 0)
-        .context("no active household or matching active lot")?;
+    let lot_key = slot.start_lot(household)?;
     let package = slot.active_world_package();
     let objects = slot.active_world_objects()?;
     let graph = save_objects::parse(&objects).context("index saved script objects")?;
-    let saved_household = save_objects::household::read_active_household(&graph, household)
+    // The town editor saves a game that no household is played in.
+    let saved_household = (household.household_id != 0)
+        .then(|| save_objects::household::read_active_household(&graph, household))
+        .transpose()
         .context("match active household in saved script objects")?;
     let _ = writeln!(
         io::stdout().lock(),
@@ -311,7 +311,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         graph.record_count(),
         graph.class_count(),
         graph.resource_key_count(),
-        saved_household.member_ids.len(),
+        saved_household.as_ref().map_or(0, |saved| saved.member_ids.len()),
     );
     let staged = saved_world_objects::parse(&package, &graph)
         .and_then(|saved| stage_native_world(saved, slot, &graph))
@@ -427,7 +427,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
             &stream,
             Some(&staged.reader),
             household,
-            &saved_household,
+            saved_household.as_ref(),
             staged.deferred_catalog_changes,
             &staged.new_scripts,
         )?;
@@ -443,7 +443,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
             let handle = reader.handle();
             *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
                 source,
-                household_lot: household.lot_id,
+                household_lot: lot_key.instance,
                 managed,
                 reader,
                 objn_substitutions: objn_substitutions.filter(|_| verification.is_ok()),
@@ -735,9 +735,20 @@ fn saved_lot_point(
     position: [f32; 3],
     for_room: bool,
 ) -> Result<([f32; 2], [u32; 3], i32, i32)> {
+    let read = |key| read_lot_resource(package, key);
+    saved_lot_point_of(package, lot_id, position, for_room, read)
+}
+
+/// As [`saved_lot_point`] with the resources of the lot that `read` gives.
+fn saved_lot_point_of<B: std::ops::Deref<Target = [u8]>>(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    for_room: bool,
+    read: impl Fn(Tgi) -> Result<B>,
+) -> Result<([f32; 2], [u32; 3], i32, i32)> {
     use lot::floors;
 
-    let read = |key| read_lot_resource(package, key);
     let bytes = read(Tgi {
         type_id: types::LDES,
         group: 0,
@@ -2266,42 +2277,103 @@ pub(super) fn door_rooms_on_lot(
     Ok(pairs)
 }
 
+/// What tells whether a point of one lot is outside. The scripts ask this of
+/// hundreds of points in one step.
+#[derive(Default)]
+struct OutsideLot {
+    resources: std::cell::RefCell<HashMap<Tgi, std::sync::Arc<[u8]>>>,
+    roofs: Option<Roofs>,
+}
+
+/// The lots asked about so far and the package they come from, as in
+/// [`LotFrames`].
+#[derive(Default)]
+struct OutsideLots {
+    owner: std::sync::Weak<oh_dbpf::Package>,
+    lots: HashMap<u64, OutsideLot>,
+}
+
+static OUTSIDE: Mutex<Option<OutsideLots>> = Mutex::new(None);
+
 /// Classifies a point inside an ordinary saved lot using its terrain, roof and room resources.
 pub(super) fn position_is_outside_on_lot(
-    package: &oh_dbpf::Package,
+    package: &std::sync::Arc<oh_dbpf::Package>,
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<bool> {
-    use lot::rooms;
+    let mut kept = OUTSIDE.lock().unwrap_or_else(PoisonError::into_inner);
+    let kept = kept.get_or_insert_with(OutsideLots::default);
+    kept.is_outside(package, lot_id, position)
+}
 
-    let ([x, z], [width, depth, levels], lowest, level) =
-        saved_lot_point(package, lot_id, position, false)?;
-    let read = |key| read_lot_resource(package, key);
-    // Only the roofs of the point's own storey count, without their eaves.
-    if Roofs::read(package, lot_id, [width, depth])?.covers(package, [x, z], level, false) {
-        return Ok(false);
+impl OutsideLots {
+    fn is_outside(
+        &mut self,
+        package: &std::sync::Arc<oh_dbpf::Package>,
+        lot_id: u64,
+        position: [f32; 3],
+    ) -> Result<bool> {
+        if self.owner.as_ptr() != std::sync::Arc::as_ptr(package) {
+            *self = Self {
+                owner: std::sync::Arc::downgrade(package),
+                ..Self::default()
+            };
+        }
+        let lot = self.lots.entry(lot_id).or_default();
+        lot.is_outside(package, lot_id, position)
     }
+}
 
-    let primary_bytes = read(rooms::resource_key(lot_id))?;
-    let secondary_bytes = read(rooms::upper_scan_key(lot_id))?;
-    let primary = rooms::parse(&primary_bytes)?;
-    let secondary = rooms::parse(&secondary_bytes)?;
-    ensure!(
-        primary.dimensions() == [width, depth, levels]
-            && secondary.dimensions() == primary.dimensions(),
-        "room grids do not match LDES"
-    );
-    for layer in u32::try_from(level - lowest)?..levels {
-        let room = primary.room([x, z], layer).unwrap_or(0);
-        if room != 0 {
-            let classification = read(rooms::classification_key(lot_id))?;
-            return Ok(rooms::ExteriorRooms::parse(&classification)?.contains(room));
+impl OutsideLot {
+    fn is_outside(
+        &mut self,
+        package: &oh_dbpf::Package,
+        lot_id: u64,
+        position: [f32; 3],
+    ) -> Result<bool> {
+        use lot::rooms;
+
+        let resources = &self.resources;
+        let read = |key| -> Result<std::sync::Arc<[u8]>> {
+            if let Some(bytes) = resources.borrow().get(&key) {
+                return Ok(std::sync::Arc::clone(bytes));
+            }
+            let bytes: std::sync::Arc<[u8]> = read_lot_resource(package, key)?.into();
+            let kept = std::sync::Arc::clone(&bytes);
+            resources.borrow_mut().insert(key, kept);
+            Ok(bytes)
+        };
+        let ([x, z], [width, depth, levels], lowest, level) =
+            saved_lot_point_of(package, lot_id, position, false, read)?;
+        // Only the roofs of the point's own storey count, without their eaves.
+        let roofs = match &mut self.roofs {
+            Some(roofs) => roofs,
+            unread => unread.insert(Roofs::read(package, lot_id, [width, depth])?),
+        };
+        if roofs.covers(package, [x, z], level, false) {
+            return Ok(false);
         }
-        if secondary.room([x, z], layer).unwrap_or(0) == 0 {
-            break;
+        let primary_bytes = read(rooms::resource_key(lot_id))?;
+        let secondary_bytes = read(rooms::upper_scan_key(lot_id))?;
+        let primary = rooms::parse(&primary_bytes)?;
+        let secondary = rooms::parse(&secondary_bytes)?;
+        ensure!(
+            primary.dimensions() == [width, depth, levels]
+                && secondary.dimensions() == primary.dimensions(),
+            "room grids do not match LDES"
+        );
+        for layer in u32::try_from(level - lowest)?..levels {
+            let room = primary.room([x, z], layer).unwrap_or(0);
+            if room != 0 {
+                let classification = read(rooms::classification_key(lot_id))?;
+                return Ok(rooms::ExteriorRooms::parse(&classification)?.contains(room));
+            }
+            if secondary.room([x, z], layer).unwrap_or(0) == 0 {
+                break;
+            }
         }
+        Ok(true)
     }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -2309,7 +2381,7 @@ pub(super) fn position_is_outside_on_lot(
 #[ignore = "requires the Aurora Skies P01 saved world"]
 fn junkyard_room_and_roof_query_resolves_saved_levels() -> Result<()> {
     let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
-    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
     let lot = 0xae66_0050_4969_0af0;
     assert!(position_is_outside_on_lot(
         &package,
