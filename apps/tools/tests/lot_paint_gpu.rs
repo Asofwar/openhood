@@ -409,7 +409,7 @@ fn sky_gradient_uses_the_world_dome_triangle_directions() -> anyhow::Result<()> 
     let origin = Vec3::new(820., 64., -310.);
     let yaw = 0.63;
     let world_to_lot = Quat::from_rotation_y(-yaw);
-    let eye = Vec3::new(1500., -60., 1000.);
+    let eye = Vec3::new(-600., 60., -1200.);
     let sun = Vec3::new(0.8, 0.2, 0.45).normalize();
     // Keep altitude and sun heading in separate channels.
     let colors = [[0., 0., 0.3], [0., 1., 0.3], [1., 0., 0.3], [1., 1., 0.3]];
