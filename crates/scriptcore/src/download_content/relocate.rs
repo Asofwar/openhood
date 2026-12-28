@@ -86,6 +86,7 @@ fn relocate_inner(
     let mut pending: Vec<_> = keys.into_iter().collect();
     let mut remapped = BTreeMap::new();
     let mut data = BTreeMap::new();
+    let mut installed = None;
     while let Some(old) = pending.pop() {
         if old.type_id == 0 || remapped.contains_key(&old) {
             continue;
@@ -97,7 +98,8 @@ fn relocate_inner(
         {
             old
         } else {
-            remap::fresh(old, |key| reserved.contains(key))?
+            let installed = installed.get_or_insert_with(remap::installed_keys);
+            remap::fresh_beside(old, installed, |key| reserved.contains(key))?
         };
         remapped.insert(old, key);
         reserved.insert(key);
