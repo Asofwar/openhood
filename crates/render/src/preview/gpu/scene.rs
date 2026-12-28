@@ -876,6 +876,7 @@ impl SceneRenderer {
                     seconds: effects.water_seconds,
                     linear: gamma.is_some(),
                     bloom: bloom.is_some(),
+                    raining: preview.rain_rings.is_falling(),
                 };
                 pass.prepare(queue, &pools, &view);
                 Some((pass, cube))

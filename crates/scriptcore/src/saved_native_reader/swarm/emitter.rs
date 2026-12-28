@@ -13,7 +13,7 @@ use anyhow::{ensure, Result};
 use oh_assets::swarm::{particle_model, LoadedParticleEffect, MODEL_PARTICLES};
 use oh_dbpf::Tgi;
 use oh_formats::{
-    swarm::{ComponentPlacement, ParticleEffect, ParticleRecord, PathPoint},
+    swarm::{ComponentPlacement, ParticleEffect, ParticleRecord, PathPoint, Wiggle},
     types,
 };
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
@@ -22,12 +22,12 @@ use oh_audio::ObjectSounds;
 
 use super::graph::{resolve_ownerless, Host, View};
 use super::meta::{
-    box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
-    transform_point, velocity_frame, Child, Frame, Walk,
+    box_sample, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus, transform_point,
+    velocity_frame, Child, Frame, Walk,
 };
 use super::surface::{
-    place_on_ground, report_groundless, supported_ground, supported_storey, Surfaces,
-    PLANE_SURFACE, SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_contact, supported_ground, world_point, Substep,
+    Surfaces,
 };
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
@@ -138,12 +138,8 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     );
     if e.flags & SURFACES != 0 {
         for surface in &env.surfaces {
-            let plane = surface.id == PLANE_SURFACE
-                && surface.flags == SURFACE_COLLIDES
-                && surface.points.len() == 3
-                && surface.collision_radius >= 0.;
             ensure!(
-                (supported_storey(surface) || supported_ground(surface) || plane)
+                (supported_contact(surface) || supported_ground(surface))
                     && surface.hit_effect.is_empty(),
                 "unsupported particle surface {:#x}",
                 surface.id
@@ -566,7 +562,7 @@ impl Emitter {
         let mut index = self.particles.len();
         while index > 0 {
             index -= 1;
-            if !self.step(index, dt, frame, rng)? {
+            if !self.step(index, dt, frame, rng, host)? {
                 let particle = self.particles.remove(index);
                 self.retire(particle);
             }
@@ -633,6 +629,7 @@ impl Emitter {
         dt: f32,
         frame: &Frame,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<bool> {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
@@ -647,6 +644,7 @@ impl Emitter {
             rng,
             size: self.draw_size,
             struck: &mut self.struck,
+            host,
         };
         match e.physics_type {
             2 => Ok(path_step(
@@ -738,7 +736,7 @@ impl Emitter {
         }
         self.particles.push(particle);
         let index = self.particles.len() - 1;
-        if !self.step(index, age, frame, rng)? {
+        if !self.step(index, age, frame, rng, host)? {
             let particle = self.particles.remove(index);
             self.retire(particle);
         }
@@ -1011,7 +1009,7 @@ impl Emitter {
         else {
             return;
         };
-        let sort_center = world_point(&frame, center);
+        let sort_center = world_point(&frame.pose, center);
         let (_, zoom) = split(&frame.pose);
         for particle in &self.particles {
             let t = particle.age / particle.lifetime;
@@ -1031,7 +1029,7 @@ impl Emitter {
                 (world.map(|row| row[3]), Some(world))
             } else {
                 let local = displaced(e, particle.position, origin, self.clock);
-                (world_point(&frame, local), None)
+                (world_point(&frame.pose, local), None)
             };
             let aspect = sample(&e.aspect, t, 1.) * particle.aspect;
             visit(
@@ -1081,6 +1079,7 @@ struct Motion<'a> {
     /// The emitter's draw size multiplier, which scales collision radii.
     size: f32,
     struck: &'a mut Vec<([f32; 3], usize)>,
+    host: &'a dyn Host,
 }
 
 /// A placed quad shared by particle and metaparticle emitters.
@@ -1207,6 +1206,7 @@ fn detailed(
         rng,
         size,
         struck,
+        host,
     } = motion;
     particle.age += dt;
     if particle.age >= particle.lifetime {
@@ -1254,11 +1254,14 @@ fn detailed(
             let size = sample(&e.size, t, 1.) * particle.size * size;
             if let Some(index) = surfaces.collide(
                 &e.environment.surfaces,
-                from,
-                &mut particle.position,
-                &mut particle.velocity,
-                size,
+                Substep {
+                    from,
+                    position: &mut particle.position,
+                    velocity: &mut particle.velocity,
+                    size,
+                },
                 rng,
+                host,
             )? {
                 struck.push((particle.position, index));
                 return Ok(false);
@@ -1382,18 +1385,6 @@ pub(super) fn path_segment(
     (position, velocity)
 }
 
-/// The world image of an effect-space point.
-fn world_point(frame: &Frame, p: [f32; 3]) -> [f32; 3] {
-    let at: ParticlePose = std::array::from_fn(|i| {
-        std::array::from_fn(|j| match j {
-            3 => p[i],
-            _ if i == j => 1.,
-            _ => 0.,
-        })
-    });
-    child_pose(frame.pose, &at).map(|row| row[3])
-}
-
 /// The world image of an effect-space direction.
 fn world_vector(frame: &Frame, v: [f32; 3]) -> [f32; 3] {
     let [x, y, z] = v;
@@ -1416,19 +1407,23 @@ pub(super) fn screw(rate: f32, radial: bool, p: &mut [f32; 3], origin: [f32; 3])
 /// Offsets the rendered position with screw and wiggle motion.
 fn displaced(e: &ParticleRecord, mut p: [f32; 3], origin: [f32; 3], clock: f64) -> [f32; 3] {
     screw(e.screw_rate, e.flags & RADIAL_SCREW != 0, &mut p, origin);
-    if !e.environment.wiggles.is_empty() {
-        let time = (f64::from(e.rate_period) * clock) as f32;
-        let d: [f32; 3] = std::array::from_fn(|i| p[i] - origin[i]);
-        for wiggle in &e.environment.wiggles {
-            let phase =
-                wiggle.rate * time + (0..3).map(|i| wiggle.rate_direction[i] * d[i]).sum::<f32>();
-            let s = phase.sin();
-            for axis in 0..3 {
-                p[axis] += wiggle.direction[axis] * s;
-            }
+    let time = (f64::from(e.rate_period) * clock) as f32;
+    wiggle(&e.environment.wiggles, time, &mut p, origin);
+    p
+}
+
+/// Swings a drawn position. The phase depends on the place it has in the
+/// component. Both kinds of particles share this step.
+pub(super) fn wiggle(wiggles: &[Wiggle], time: f32, p: &mut [f32; 3], origin: [f32; 3]) {
+    let d: [f32; 3] = std::array::from_fn(|i| p[i] - origin[i]);
+    for wiggle in wiggles {
+        let phase =
+            wiggle.rate * time + (0..3).map(|i| wiggle.rate_direction[i] * d[i]).sum::<f32>();
+        let s = phase.sin();
+        for axis in 0..3 {
+            p[axis] += wiggle.direction[axis] * s;
         }
     }
-    p
 }
 
 /// Selects a tiled sprite's atlas cell by particle age.
@@ -1599,7 +1594,9 @@ pub(super) mod tests {
     use super::super::graph::tests::TestHost;
     use super::super::graph::{Graph, IDENTITY};
     use super::super::meta::tests::{effect_with, placement};
-    use super::super::surface::{LEVEL_FLOOR_SURFACE, WALL_SURFACE};
+    use super::super::surface::{
+        LEVEL_FLOOR_SURFACE, PLANE_SURFACE, SURFACE_COLLIDES, WALL_SURFACE,
+    };
     use super::*;
     use oh_formats::swarm::{
         Attractor, CommandTarget, Environment, ParticleDraw, ParticleEmitter, PathPoint,
@@ -2491,11 +2488,14 @@ pub(super) mod tests {
             assert_eq!(
                 surfaces.collide(
                     &authored,
-                    [0., 0., 0.4],
-                    &mut position,
-                    &mut velocity,
-                    1.,
-                    &mut random
+                    Substep {
+                        from: [0., 0., 0.4],
+                        position: &mut position,
+                        velocity: &mut velocity,
+                        size: 1.,
+                    },
+                    &mut random,
+                    &host,
                 )?,
                 killed
             );

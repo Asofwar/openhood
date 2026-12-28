@@ -15,6 +15,7 @@ pub(in crate::saved_native_reader) struct Queue {
     pub(super) tasks: BTreeMap<u32, Task>,
     tracks: BTreeMap<u64, Track>,
     pub(super) motion: BTreeMap<u64, super::motion::Motion>,
+    pub(super) stands: BTreeMap<u64, super::ground::Stand>,
     pub(super) events: Vec<(u32, Event)>,
     refused: BTreeSet<u64>,
 }
@@ -131,6 +132,12 @@ impl Queue {
         count
     }
 
+    /// Note who stands on the ground in this step.
+    pub(super) fn stand(&mut self, reader: &super::Reader) {
+        self.stands = super::ground::stands(reader);
+    }
+
+    /// Mounts come before their riders.
     pub(super) fn owners(&self) -> Vec<u64> {
         let mut owners: Vec<_> = self.tracks.keys().copied().collect();
         owners.extend(
@@ -139,6 +146,14 @@ impl Queue {
                 .filter(|owner| !self.tracks.contains_key(*owner))
                 .copied(),
         );
+        owners.extend(
+            (self.stands.keys())
+                .filter(|owner| {
+                    !self.tracks.contains_key(*owner) && !self.motion.contains_key(*owner)
+                })
+                .copied(),
+        );
+        owners.sort_by_key(|owner| self.stands.get(owner).is_some_and(|s| s.mount().is_some()));
         owners
     }
 

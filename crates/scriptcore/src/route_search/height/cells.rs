@@ -126,11 +126,7 @@ impl SavedSearchWorld<'_> {
         None
     }
 
-    pub(in crate::route_search) fn lots_near(
-        &self,
-        x: f32,
-        z: f32,
-    ) -> impl Iterator<Item = &LotView> {
+    pub(crate) fn lots_near(&self, x: f32, z: f32) -> impl Iterator<Item = &LotView> {
         self.lot_cells().near([x, z]).map(|i| &self.lots[i])
     }
 

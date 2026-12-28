@@ -59,6 +59,7 @@ namespace OpenHood.Compat
         private static readonly LiveMember Position = LiveMember.Value(GameObject, "Position");
         private static readonly LiveMember Near = LiveMember.Method("GlobalFunctions", "FindGoodLocationNearby",
             Target, "&Vector3", "&Vector3");
+        private static readonly LiveMember DivingLot = LiveMember.Value("Core.Lot", "IsDivingLot");
         private static readonly LiveMember Forward = LiveMember.Value(GameObject, "ForwardVector");
         private static readonly LiveMember TeleportTo = LiveMember.Value(Teleport, "Singleton");
         private static readonly LiveMember Reserve = LiveMember.Method(Teleport, "SetAndReserveDestination", "Vector3");
@@ -315,6 +316,11 @@ namespace OpenHood.Compat
             }
             LiveEventSteps.Require(run, lots.Count != 0, "the town has no community lot");
             object chosen = lots[LiveEventSteps.Choose(run, lots.Keys, null)];
+            if (game.Is(DivingLot, chosen))
+            {
+                LiveEventSea.Dive(run, chosen);
+                return;
+            }
             LiveEventSteps.Interactions(run, Teleport, () =>
             {
                 object go = LiveEventSteps.Create(run, game.Get(TeleportTo), game.Get(TerrainOf), sim);

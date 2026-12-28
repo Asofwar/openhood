@@ -81,9 +81,9 @@ impl PoolWater {
         self.meshes.is_empty()
     }
 
-    /// Moves the ripples on and returns how long they have run.
-    pub(super) fn run(&mut self, now: Instant) -> f32 {
-        self.ripples.run(now)
+    /// Moves the ripples on. Returns how long they have run and the last step.
+    pub(super) fn run(&mut self, now: Instant) -> [f32; 2] {
+        [self.ripples.run(now), self.ripples.step]
     }
 
     /// The water of the levels on view.
@@ -104,6 +104,7 @@ impl PoolWater {
 #[derive(Default)]
 pub(super) struct Ripples {
     seconds: f32,
+    step: f32,
     last: Option<Instant>,
 }
 
@@ -111,7 +112,8 @@ impl Ripples {
     fn run(&mut self, now: Instant) -> f32 {
         let last = self.last.replace(now).unwrap_or(now);
         let step = now.saturating_duration_since(last).as_secs_f32();
-        self.seconds += step.min(1. / 6.);
+        self.step = step.min(1. / 6.);
+        self.seconds += self.step;
         if self.seconds > 50_000. {
             self.seconds = 0.;
         }
@@ -128,10 +130,10 @@ mod tests {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
         let mut water = PoolWater::default();
-        assert_eq!(water.run(start), 0.);
-        assert!((water.run(at(100)) - 0.1).abs() < 1e-5);
-        assert!((water.run(at(5_100)) - 0.1 - 1. / 6.).abs() < 1e-5);
+        assert_eq!(water.run(start), [0.; 2]);
+        assert!((water.run(at(100))[0] - 0.1).abs() < 1e-5);
+        assert!((water.run(at(5_100))[0] - 0.1 - 1. / 6.).abs() < 1e-5);
         water.ripples.seconds = 50_000.;
-        assert_eq!(water.run(at(5_200)), 0.);
+        assert_eq!(water.run(at(5_200))[0], 0.);
     }
 }

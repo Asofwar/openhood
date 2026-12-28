@@ -1004,6 +1004,7 @@ impl AnimationTracks {
         }
         self.bind_pose = false;
         let mut steps = Vec::new();
+        let mut over = Vec::new();
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
                 continue;
@@ -1047,6 +1048,13 @@ impl AnimationTracks {
                 );
             }
             let Some(actor) = &mut track.current else {
+                if track
+                    .ended
+                    .as_ref()
+                    .is_some_and(|ended| !ended.holds_pose())
+                {
+                    over.push(priority);
+                }
                 continue;
             };
             let Some(end) = actor.duration else { continue };
@@ -1087,6 +1095,19 @@ impl AnimationTracks {
             }
         }
         self.carry(&steps);
+        self.uncover(&over);
+    }
+
+    /// Takes away the last poses of clips that do not hold them, so that the
+    /// tracks below show again. What an object without any other track shows
+    /// then is not established: there the pose stays until one plays.
+    fn uncover(&mut self, over: &[u32]) {
+        let others = |sample: &SimSampleV1| !over.contains(&sample.priority);
+        if self.samples.iter().any(others) {
+            for &priority in over {
+                self.stop(priority);
+            }
+        }
     }
 }
 

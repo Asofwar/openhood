@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
     catalog_foundation,
-    lot::{self, floors},
+    lot::{self, floors, room_grid},
     rcol::Mesh,
     texture, types,
 };
@@ -21,6 +21,8 @@ const BELOW_FLOOR: f32 = 0.25;
 /// keep the pools there on it, although the bottom lies in the storey below.
 /// The first edit of the foundations gives such a lot a layer for each storey.
 const LAYERS_WITH_BASEMENTS: u16 = 40;
+/// Group and instance of the drops, which only the pack with weather has.
+const RAINDROPS: (u32, u64) = (0x7800_0000, 0x9c3d_83f9_d218_469f);
 /// `pool_layer1_n` and `pool_layer2_n`.
 const RIPPLES: [u64; 2] = [0x4c5d_2ae8_690a_de75, 0x4c59_2ae8_6906_f52a];
 
@@ -39,9 +41,10 @@ struct Cell {
     products: [i32; 4],
     /// Height of the floor of that storey.
     floor: f32,
+    indoors: bool,
 }
 
-/// Reads the foundations below each storey.
+/// Reads the foundations below each storey, with the rooms above them.
 pub(super) fn read(
     package: &Package,
     lot: &lot::Description<'_>,
@@ -89,15 +92,30 @@ pub(super) fn read(
                 at,
                 products,
                 floor,
+                indoors: false,
             });
+        }
+    }
+    if !pools.cells.is_empty() {
+        let read = |type_id, group| {
+            let key = lot::companion_key(key, type_id);
+            super::resource(package, Tgi { group, ..key })
+        };
+        let index = room_grid::parse_index(&read(types::ROOM_INDEX, room_grid::INDEX_GROUP)?)?;
+        let rooms = read(types::LOT_GRID, room_grid::GROUP)?;
+        let rooms = room_grid::parse(&rooms)?;
+        for cell in &mut pools.cells {
+            cell.indoors = rooms
+                .cell(cell.level, cell.at[0], cell.at[1])
+                .is_some_and(|ids| ids.iter().all(|id| !index.exterior.contains(id)));
         }
     }
     Ok(pools)
 }
 
 impl Pools {
-    /// The water by storey: positions in the frame of the lot and UVs in
-    /// world XZ.
+    /// The water by storey: positions in the frame of the lot, UVs in world XZ
+    /// and 1 in normal.x indoors.
     pub(in crate::lot_data) fn meshes(&self, vfs: &Vfs) -> Result<BTreeMap<u32, PreparedMesh>> {
         if self.cells.is_empty() {
             return Ok(BTreeMap::new());
@@ -123,7 +141,8 @@ impl Pools {
             for [x, z] in [[x, z], [x, z + 1], [x + 1, z + 1], [x + 1, z]] {
                 let [x, z] = [x as f32, z as f32];
                 mesh.positions.push([x, cell.floor - BELOW_FLOOR, z]);
-                mesh.normals.push([0., 1., 0.]);
+                mesh.normals
+                    .push([f32::from(u8::from(cell.indoors)), 0., 0.]);
                 mesh.uvs.push(super::lot_water::world_xz(
                     self.origin,
                     self.heading,
@@ -144,39 +163,53 @@ pub(in crate::lot_data) struct Material {
 
 /// The same in every world: no settings of a world change the water of pools.
 pub(in crate::lot_data) fn load_material(vfs: &Vfs, max_dimension: u32) -> Result<Material> {
-    let ripples = |instance| -> Result<_> {
-        let key = Tgi {
-            type_id: types::DDS,
-            group: 0,
-            instance,
-        };
-        let entry = vfs
-            .get(&key)
-            .with_context(|| format!("missing pool ripples {key}"))?;
-        let bytes = vfs.read(&entry)?;
-        let image = texture::parse(&bytes)?;
-        ensure!(image.face_count() == 1, "pool ripples {key} are a cube");
-        (image.mips().iter().enumerate())
-            .map(|(level, mip)| {
-                let (width, height) = mip.dimensions();
-                ensure!(
-                    width.max(height) <= max_dimension,
-                    "pool ripples {key} exceed the GPU dimension limit"
-                );
-                Ok(PreparedTexture {
-                    size: [width, height],
-                    row_pitch: width * 4,
-                    layout: PixelLayout::Rgba8,
-                    data: image.to_rgba8_face(0, level)?,
-                })
-            })
-            .collect()
-    };
+    let ripples = |instance| load_map(vfs, (0, instance), max_dimension);
     let (sky, _) = load_sky_reflection_placeholder(vfs, max_dimension, 16 << 20)?;
     Ok(Material {
         ripples: [ripples(RIPPLES[0])?, ripples(RIPPLES[1])?],
         sky,
     })
+}
+
+/// The map of the drops that fall on any water in the rain.
+pub(in crate::lot_data) fn load_raindrops(
+    vfs: &Vfs,
+    max_dimension: u32,
+) -> Result<Vec<PreparedTexture>> {
+    load_map(vfs, RAINDROPS, max_dimension)
+}
+
+fn load_map(
+    vfs: &Vfs,
+    (group, instance): (u32, u64),
+    max_dimension: u32,
+) -> Result<Vec<PreparedTexture>> {
+    let key = Tgi {
+        type_id: types::DDS,
+        group,
+        instance,
+    };
+    let entry = vfs
+        .get(&key)
+        .with_context(|| format!("missing water map {key}"))?;
+    let bytes = vfs.read(&entry)?;
+    let image = texture::parse(&bytes)?;
+    ensure!(image.face_count() == 1, "water map {key} is a cube");
+    (image.mips().iter().enumerate())
+        .map(|(level, mip)| {
+            let (width, height) = mip.dimensions();
+            ensure!(
+                width.max(height) <= max_dimension,
+                "water map {key} exceeds the GPU dimension limit"
+            );
+            Ok(PreparedTexture {
+                size: [width, height],
+                row_pitch: width * 4,
+                layout: PixelLayout::Rgba8,
+                data: image.to_rgba8_face(0, level)?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -195,7 +228,7 @@ mod tests {
     }
 
     /// A lot of two cells by one with a cellar, whose foundations are `decks`,
-    /// layer by layer.
+    /// layer by layer. The second cell of the ground floor is a room.
     fn pools(version: u16, decks: &[[[i32; 4]; 2]]) -> Result<Pools> {
         let mut writer = PackageWriter::new();
         let layers = decks.len() as u32;
@@ -206,6 +239,15 @@ mod tests {
             .flat_map(|p| p.to_le_bytes());
         let key = floors::deck_foundation_key(LOT);
         writer.add(key, &grid([2, 1, layers], cells), false)?;
+        let labels = [[0_u16; 4], [0; 4], [0; 4], [7; 4], [0; 4], [0; 4]];
+        let labels = labels.into_iter().flatten().flat_map(u16::to_le_bytes);
+        let group = room_grid::GROUP;
+        let room = lot::companion_key(key, types::LOT_GRID);
+        writer.add(Tgi { group, ..room }, &grid([2, 1, 3], labels), false)?;
+        let index = [9, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0];
+        let group = room_grid::INDEX_GROUP;
+        let room = lot::companion_key(key, types::ROOM_INDEX);
+        writer.add(Tgi { group, ..room }, &index, false)?;
         let package = Package::from_bytes(writer.finish()?)?;
         let heights = grid(
             [3, 2, 3],
@@ -243,6 +285,8 @@ mod tests {
         );
         assert!(yard.positions.iter().all(|&[_, y, _]| y == 2.75));
         assert_eq!(yard.uvs[2], [101., 201.]);
+        let indoors: Vec<_> = yard.normals.iter().map(|normal| normal[0]).collect();
+        assert_eq!(indoors, [0., 0., 0., 0., 1., 1., 1., 1.]);
         // Another storey keeps its own mesh, without the platform beside it.
         assert_eq!(levels[&2].positions[0], [1., 5.75, 0.]);
         assert_eq!(levels[&2].indices.len(), 6);
@@ -308,6 +352,21 @@ mod tests {
             }
         }
         assert!(basements > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with the installed game"]
+    fn the_installed_map_of_drops_dents_the_water_in_places() -> Result<()> {
+        let (_, sources, _) = super::super::installed_worlds()?;
+        let drops = load_raindrops(&Vfs::new(sources)?, 8192)?;
+        let red: Vec<_> = drops[0].data.iter().step_by(4).collect();
+        let dented = red.iter().filter(|red| ***red < 128).count();
+        assert!(
+            dented > 0 && dented < red.len() / 4,
+            "{dented} of {}",
+            red.len()
+        );
         Ok(())
     }
 }

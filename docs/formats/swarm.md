@@ -111,7 +111,8 @@ as well: a lightning strike draws one of its ribbons and every metaparticle.
 The roll happens when the LOD reaches the group.
 A roll over the first states of a metaparticle picks the one it begins with,
 and the states without a group keep the numbers after it: this is how a fish
-in a bowl gets its place.
+in a bowl gets its place. Sequences are rolled like every other component:
+the love tester of World Adventures shows one of its four lamps this way.
 
 The time scale of a placement multiplies the seconds that its component gets
 in each step, whatever its kind.
@@ -201,6 +202,9 @@ particle owns a running child visual.
   transform with the game's polynomial arctangent. With flag
   bit 20, setup also starts both random walks. Flag bit 19 starts one pair of
   walks for the whole component instead and bends its force with them.
+  Flag bit 3 moves the newborn ahead by half of the first size key along its
+  velocity divided by the drawn speed. A particle born on a path or without
+  speed has no such lead.
 - **Motion.** Rows without collision, walks, attractor or
   heavy drag use one trapezoidal step. Other rows use substeps of at most
   1/15 s: position, walks (re-drawn when their timers run out), global
@@ -226,6 +230,8 @@ particle owns a running child visual.
   the curves by the heading of the component. A damping value makes the
   heading of the flight follow a turn in steps of 1/15 s. The screw rate
   turns the child about the axis of its component as it turns a sprite.
+  Wiggles then move the drawn child, not the particle, with the formula and
+  the emission clock of a particle emitter.
 - **Death.** When a particle dies, its child is stopped and
   kept until it finishes. The death visual starts at the particle
   position.
@@ -273,6 +279,16 @@ particle owns a running child visual.
   so the bubbles vanish at the top. The fishing spot effects such as
   `fishanchovyactive` let jumping fish fall back through a water plane
   with a radius of 0.05, and each one starts a splash.
+- **Ground.** Surface `0x0E2A3A26` is the ground of the world: terrain and
+  lot floors at level zero, without bridges. A step hits when the ground
+  below its start, seen from above, is higher than its end. A step of less
+  than a tenth of a unit across meets level ground. A longer one meets the
+  line between the gaps at its two ends. The normal is always vertical. The
+  ocean fish of Island Paradise turn back from the sea floor with it.
+- **Balls.** Surface `0xCE9F4D94` is a ball that the row gives by a point and
+  a radius. It is placed once, on the first update, through the component
+  and stays there. A particle that meets it is put back on the ball and
+  bounces if flag bit 0 is set. The bubbles of a diver carry such a ball.
 - **Metaparticle impacts.** A metaparticle uses the same finite quad and
   moving sphere. Placement happens once on the first update, including
   when the emitter is off a lot. Surfaces run in authored order within each
@@ -366,8 +382,10 @@ yet. The data have no flag for local coordinates.
   lifetime, and the receiver starts if it was idle. When a linked emitter
   finishes, the receiver stops softly too. A receiver never bears particles
   of its own, whatever its rate says. Metaparticles form chains in the same
-  way and keep the visual that they carry. OpenHood refuses a chain whose
-  members name different visuals, and a chain with other components.
+  way and keep the visual that they carry, unless the next row names another
+  one. The old visual then vanishes at once and the new one starts in its
+  place: coloured eyes blink this way. OpenHood refuses a chain with other
+  components.
 - **Size and alpha.** Without flag bit 25 the size scale applies at birth.
   With bit 25 it applies to every draw. Bit 11 also applies the transform
   scale at birth.
@@ -387,9 +405,8 @@ yet. The data have no flag for local coordinates.
   uses a material draws the material's diffuse map. A model particle always
   keeps its model key, and a model missing from the resources draws nothing.
 - **Not reproduced.** OpenHood leaves out the rows of a visual (and plays
-  the others) that have world gravity or wind,
-  surfaces other than the two building-level colliders, planes, snow and
-  water (terrain collision `0x0E2A3A26` and `0xCE9F4D94` among them), hit
+  the others) that have world gravity or wind, surfaces with an identifier
+  that is not described above, hit
   effects, loop boxes and terrain maps. Placement flag 8 has
   no known effect on the emitter and is accepted.
 

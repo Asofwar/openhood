@@ -903,6 +903,14 @@ impl VisualGraphReader<'_> {
                 };
                 Ok(CommandTarget::Beam(id))
             }
+            // `swarm::components` reads these rows, nothing runs them yet.
+            3 => Err(Error::Unsupported("decal component of the visual")),
+            6 => Err(Error::Unsupported("camera shake component of the visual")),
+            7 => Err(Error::Unsupported("camera component of the visual")),
+            9 => Err(Error::Unsupported("screen filter component of the visual")),
+            11 => Err(Error::Unsupported("game component of the visual")),
+            12 => Err(Error::Unsupported("fast particle component of the visual")),
+            13 => Err(Error::Unsupported("distribute component of the visual")),
             _ => Err(Error::Unsupported("selected visual component")),
         }
     }

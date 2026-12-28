@@ -25,10 +25,10 @@ pub(super) const PIE_MENU_POSE: u32 = 1 << 12;
 pub(super) const LOOK_ATS_HIDDEN: u32 = 1 << 13;
 pub(super) const RUNS_IN_REALTIME: u32 = 1 << 31;
 const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
-const LARGE_ANIMAL_OFF: u32 = 1 << 18;
-const SCUBA: u32 = 1 << 19;
-const SCUBA_ROUTE: u32 = 1 << 20;
-const SCUBA_NON_SIMPLE_BODY: u32 = 1 << 21;
+pub(super) const LARGE_ANIMAL_OFF: u32 = 1 << 18;
+pub(super) const SCUBA: u32 = 1 << 19;
+pub(super) const SCUBA_ROUTE: u32 = 1 << 20;
+pub(super) const SCUBA_NON_SIMPLE_BODY: u32 = 1 << 21;
 
 /// Track state of a native Animation component.
 #[derive(Clone, Debug, PartialEq)]

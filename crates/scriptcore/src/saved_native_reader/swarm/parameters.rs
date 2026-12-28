@@ -87,6 +87,20 @@ impl Controls {
         }
     }
 
+    /// The point of parameter 10 or 12 where the metaparticles of a frame live.
+    /// TS3W takes it through the whole frame, with its scale, while an emitter
+    /// only allows for the position of the frame.
+    pub(super) fn attractor_in(&self, frame: &Frame) -> Option<[f32; 3]> {
+        let point = self.attractor?;
+        let owner = from_swarm(frame.pose);
+        Some(if self.line.is_some() {
+            // [`Self::motion_frame`] left only the position to take away.
+            std::array::from_fn(|i| point[i] - owner[i][3])
+        } else {
+            local_point(&owner, point)
+        })
+    }
+
     /// Directional parameters arrive in world Swarm coordinates. Re-evaluate
     /// them from the original placement, so a moving owner does not accumulate
     /// the previous frame's aiming rotation.
@@ -362,6 +376,25 @@ fn send_integers(guid: u64, entry: &'static str, id: i32, values: &[i32]) -> i8 
 mod tests {
     use super::super::graph::IDENTITY;
     use super::*;
+
+    /// Metaparticles live in the frame with its scale, so the point has to be
+    /// taken through the scale as well.
+    #[test]
+    fn the_attractor_of_metaparticles_goes_through_a_scaled_frame() {
+        let mut pose = IDENTITY.map(|row| row.map(|value| value * 2.));
+        for (row, place) in pose.iter_mut().zip([10., 20., 30.]) {
+            row[3] = place;
+        }
+        let frame = Frame {
+            pose: from_swarm(pose),
+            local: IDENTITY,
+            lod: [1.; 3],
+        };
+        let mut controls = Controls::default();
+        assert_eq!(controls.attractor_in(&frame), None);
+        controls.attractor = Some([14., 20., 24.]);
+        assert_eq!(controls.attractor_in(&frame), Some([2., 0., -3.]));
+    }
 
     #[cfg(native_stubs)]
     #[test]

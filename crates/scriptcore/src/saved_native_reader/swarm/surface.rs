@@ -1,6 +1,7 @@
-//! Metaparticle contacts. Building surfaces bind to one storey. Placed
-//! planes instead live in the effect coordinate system, even off a lot. The
-//! snow surface only sets the height at which a particle is born.
+//! Contacts of particles and metaparticles. Building surfaces bind to one
+//! storey. Placed planes and spheres live in the effect coordinate system,
+//! even off a lot. The terrain is asked under every step. The snow and water
+//! surfaces only set the height at which a particle is born.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -10,8 +11,9 @@ use oh_world::particles::{ParticlePose, ParticleRandom};
 
 use super::{
     emitter::Plane,
-    graph::Host,
-    meta::{split, transform_point, Frame},
+    graph::{from_swarm, Host},
+    meta::{rotate, split, transform_point, Frame},
+    parameters::local_point,
 };
 use crate::{
     lot_walls::STOREY,
@@ -30,7 +32,16 @@ pub(super) const SNOW_SURFACE: u64 = 0xd567_204e;
 /// The level water below the emitter.
 pub(super) const WATER_SURFACE: u64 = 0x0db6_3d03;
 
+/// The floor of the ground storey on a lot and the terrain elsewhere.
+pub(super) const TERRAIN_SURFACE: u64 = 0x0e2a_3a26;
+
+/// A ball given by its centre and the first number of its second point.
+pub(super) const SPHERE_SURFACE: u64 = 0xce9f_4d94;
+
 pub(super) const SURFACE_COLLIDES: u32 = 1;
+/// A sphere lies where the component was at its first update. Without this
+/// bit its centre is a point of the coordinate system of the particles.
+const SURFACE_FOLLOWS: u32 = 1 << 6;
 /// Any of these places a particle on the surface at its birth.
 const SURFACE_PLACES: u32 = 0x0e;
 
@@ -40,7 +51,28 @@ pub(super) fn supported_ground(surface: &Surface) -> bool {
         && surface.flags & !(SURFACE_COLLIDES | SURFACE_PLACES) == 0
 }
 
-/// Says once per reason that particles are not born for want of a ground.
+/// A surface that stops particles and can be tested as authored. Only the
+/// terrain has negative radii, which let a body sink in.
+pub(super) fn supported_contact(surface: &Surface) -> bool {
+    match surface.id {
+        WALL_SURFACE | LEVEL_FLOOR_SURFACE => supported_storey(surface),
+        PLANE_SURFACE => {
+            surface.points.len() == 3
+                && surface.flags == SURFACE_COLLIDES
+                && surface.collision_radius >= 0.
+        }
+        SPHERE_SURFACE => {
+            surface.points.len() == 2
+                && surface.flags & !(SURFACE_COLLIDES | SURFACE_FOLLOWS) == 0
+                && surface.collision_radius >= 0.
+        }
+        TERRAIN_SURFACE => surface.points.is_empty() && surface.flags == SURFACE_COLLIDES,
+        _ => false,
+    }
+}
+
+/// Says once per reason that a particle did not find its ground: it is not
+/// born, or passes through the terrain.
 pub(super) fn report_groundless(error: &anyhow::Error) {
     static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let reason = format!("{error:#}");
@@ -48,7 +80,7 @@ pub(super) fn report_groundless(error: &anyhow::Error) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !reported.contains(&reason) {
-        eprintln!("SWARM_GROUND particles left out: {reason}");
+        eprintln!("SWARM_GROUND unknown to particles: {reason}");
         reported.push(reason);
     }
 }
@@ -88,7 +120,7 @@ pub(super) fn place_on_ground(
 }
 
 /// The world image of a point in the Swarm basis of a frame.
-fn world_point(pose: &ParticlePose, [x, y, z]: [f32; 3]) -> [f32; 3] {
+pub(super) fn world_point(pose: &ParticlePose, [x, y, z]: [f32; 3]) -> [f32; 3] {
     transform_point(pose, [-x, z, y])
 }
 
@@ -291,8 +323,71 @@ fn crossed(from: [f32; 2], to: [f32; 2], a: [f32; 2], b: [f32; 2]) -> Option<[f3
     Some([-edge[1] / length, edge[0] / length])
 }
 
+/// A ball that keeps particles outside.
+struct Sphere {
+    centre: [f32; 3],
+    radius: f32,
+    /// The component at its first update, if the ball belongs to it.
+    local: Option<ParticlePose>,
+}
+
+impl Sphere {
+    fn new(surface: &Surface, frame: &Frame) -> Self {
+        Self {
+            centre: surface.points[0],
+            radius: surface.points[1][0],
+            local: (surface.flags & SURFACE_FOLLOWS != 0).then_some(frame.local),
+        }
+    }
+
+    /// Moves a particle that is inside to the skin of the ball. `reach` is its
+    /// own radius, in the units of the ball. Returns the outward normal.
+    fn contact(&self, position: &mut [f32; 3], reach: f32) -> Option<[f32; 3]> {
+        let inside = match &self.local {
+            Some(local) => local_point(local, *position),
+            None => *position,
+        };
+        let mut offset: [f32; 3] = std::array::from_fn(|i| inside[i] - self.centre[i]);
+        // A particle in the very centre leaves upwards.
+        offset[2] += 1e-6;
+        let distance = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let reach = self.radius + reach;
+        if reach <= distance {
+            return None;
+        }
+        let normal = offset.map(|v| v / distance);
+        let skin = std::array::from_fn(|i| self.centre[i] + normal[i] * reach);
+        match &self.local {
+            Some(local) => {
+                *position = transform_point(local, skin);
+                Some(rotate(&split(local).0, normal))
+            }
+            None => {
+                *position = skin;
+                Some(normal)
+            }
+        }
+    }
+}
+
+/// A surface with a place of its own in the effect.
+enum Shape {
+    Plane(Plane),
+    Sphere(Sphere),
+}
+
+/// One substep of a particle: where it came from and what it carries on.
+pub(super) struct Substep<'a> {
+    pub(super) from: [f32; 3],
+    pub(super) position: &'a mut [f32; 3],
+    pub(super) velocity: &'a mut [f32; 3],
+    /// The drawn size, which scales the authored radius.
+    pub(super) size: f32,
+}
+
 pub(super) struct Surfaces {
-    planes: Vec<Option<Plane>>,
+    /// By surface; empty for those that have no shape.
+    shapes: Vec<Option<Shape>>,
     water: Option<f32>,
     building: Option<(Arc<Building>, i32)>,
     /// The frame of the particles at the last update.
@@ -307,19 +402,20 @@ impl Surfaces {
     ) -> Result<Self> {
         let origin = world_point(&frame.pose, frame.local.map(|row| row[3]));
         let mut building = None;
-        if surfaces
-            .iter()
-            .any(|s| !(s.id == PLANE_SURFACE || supported_ground(s)))
-        {
+        if surfaces.iter().any(supported_storey) {
             let lot = host.lot_at(origin)?;
             if lot != 0 {
                 building = host.building(lot)?;
             }
         }
         let mut contacts = Self::register(frame.pose, origin, building)?;
-        contacts.planes = surfaces
+        contacts.shapes = surfaces
             .iter()
-            .map(|s| (s.id == PLANE_SURFACE).then(|| Plane::new(s, frame)))
+            .map(|s| match s.id {
+                PLANE_SURFACE => Some(Shape::Plane(Plane::new(s, frame))),
+                SPHERE_SURFACE => Some(Shape::Sphere(Sphere::new(s, frame))),
+                _ => None,
+            })
             .collect();
         if surfaces.iter().any(|s| s.id == WATER_SURFACE) {
             contacts.water = host
@@ -350,39 +446,52 @@ impl Surfaces {
             None => None,
         };
         Ok(Self {
-            planes: Vec::new(),
+            shapes: Vec::new(),
             water: None,
             building,
             pose,
         })
     }
 
-    /// A storey contact rolls the step back; a quad moves the centre to
-    /// the first point of contact. The next surface sees the new position.
+    /// A storey contact rolls the step back; a quad, a ball and the terrain
+    /// move the centre to the point of contact. The next surface sees the new
+    /// position.
     pub(super) fn collide(
         &self,
         surfaces: &[Surface],
-        from: [f32; 3],
-        position: &mut [f32; 3],
-        velocity: &mut [f32; 3],
-        size: f32,
+        step: Substep<'_>,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<Option<usize>> {
+        let Substep {
+            from,
+            position,
+            velocity,
+            size,
+        } = step;
         for (index, surface) in surfaces.iter().enumerate() {
             if surface.flags & SURFACE_COLLIDES == 0 || supported_ground(surface) {
                 continue;
             }
-            let normal = if let Some(Some(plane)) = self.planes.get(index) {
-                let Some(normal) = plane.contact(from, position, size) else {
-                    continue;
-                };
-                normal
-            } else {
-                let Some(normal) = self.storey_hit(surface, from, *position, size)? else {
-                    continue;
-                };
-                *position = from;
-                normal
+            let contact = match self.shapes.get(index) {
+                Some(Some(Shape::Plane(plane))) => plane.contact(from, position, size),
+                Some(Some(Shape::Sphere(sphere))) => {
+                    let radius = surface.collision_radius * size * split(&self.pose).1;
+                    sphere.contact(position, radius)
+                }
+                _ if surface.id == TERRAIN_SURFACE => {
+                    self.terrain_contact(surface, from, position, size, host)
+                }
+                _ => {
+                    let hit = self.storey_hit(surface, from, *position, size)?;
+                    if hit.is_some() {
+                        *position = from;
+                    }
+                    hit
+                }
+            };
+            let Some(normal) = contact else {
+                continue;
             };
             let probability = surface.death_probability;
             if probability == 1. || probability != 0. && rng.unit() < f64::from(probability) {
@@ -403,25 +512,82 @@ impl Surfaces {
         let Some((building, level)) = &self.building else {
             return Ok(None);
         };
-        let (rotation, scale) = split(&self.pose);
-        let start = world_point(&self.pose, from);
-        let mut end = world_point(&self.pose, position);
-        let travel: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
-        if travel.iter().any(|v| v.abs() > f32::EPSILON) {
-            let length = travel.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let radius = surface.collision_radius * size * scale;
-            end = std::array::from_fn(|i| end[i] + travel[i] / length * radius);
-        }
+        let [start, end] = self.world_step(surface, from, position, size);
         let hit = if surface.id == WALL_SURFACE {
             building.edge_hit(*level, start, end)
         } else {
             let lift = surface.points.first().map_or(0., |p| p[0]);
             building.level_hit(*level, end, lift)?
         };
-        Ok(hit.map(|normal| {
-            let axis = |i: usize| (0..3).map(|j| rotation[j][i] * normal[j]).sum::<f32>();
-            [-axis(0), axis(2), axis(1)]
-        }))
+        Ok(hit.map(|normal| self.particle_normal(normal)))
+    }
+
+    /// The step in the world, longer by the radius of the particle.
+    fn world_step(
+        &self,
+        surface: &Surface,
+        from: [f32; 3],
+        position: [f32; 3],
+        size: f32,
+    ) -> [[f32; 3]; 2] {
+        let start = world_point(&self.pose, from);
+        let mut end = world_point(&self.pose, position);
+        let travel: [f32; 3] = std::array::from_fn(|i| end[i] - start[i]);
+        if travel.iter().any(|v| v.abs() > f32::EPSILON) {
+            let length = travel.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let radius = surface.collision_radius * size * split(&self.pose).1;
+            end = std::array::from_fn(|i| end[i] + travel[i] / length * radius);
+        }
+        [start, end]
+    }
+
+    /// A world direction in the basis of the particles.
+    fn particle_normal(&self, normal: [f32; 3]) -> [f32; 3] {
+        let (rotation, _) = split(&self.pose);
+        let axis = |i: usize| (0..3).map(|j| rotation[j][i] * normal[j]).sum::<f32>();
+        [-axis(0), axis(2), axis(1)]
+    }
+
+    /// Stops a step that ends below the ground of its start. The particle goes
+    /// to the point where the way meets the ground, which is level over a
+    /// short step and a straight line between its two ends over a longer one.
+    /// Its velocity turns about the vertical whatever the slope.
+    fn terrain_contact(
+        &self,
+        surface: &Surface,
+        from: [f32; 3],
+        position: &mut [f32; 3],
+        size: f32,
+        host: &dyn Host,
+    ) -> Option<[f32; 3]> {
+        const LEVEL_STEP: f32 = 0.1;
+        let ground = |point: [f32; 3]| {
+            host.terrain_height(point)
+                .map_err(|error| report_groundless(&error))
+                .ok()
+        };
+        let [start, end] = self.world_step(surface, from, *position, size);
+        let below = ground(start)?;
+        if below <= end[1] {
+            return None;
+        }
+        let across = [end[0] - start[0], end[2] - start[2]];
+        let gap = start[1] - below;
+        // How much of the gap the whole step closes.
+        let closed = if across[0] * across[0] + across[1] * across[1] < LEVEL_STEP * LEVEL_STEP {
+            start[1] - end[1]
+        } else {
+            gap - (end[1] - ground(end)?)
+        };
+        *position = if closed.abs() <= f32::EPSILON {
+            from
+        } else {
+            let share = gap / closed;
+            let [x, y, z]: [f32; 3] =
+                std::array::from_fn(|i| start[i] + (end[i] - start[i]) * share);
+            local_point(&from_swarm(self.pose), [-x, z, y])
+        };
+        Some(self.particle_normal([0., 1., 0.]))
     }
 }
 

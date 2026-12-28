@@ -11,6 +11,8 @@ pub mod ik;
 pub mod look_at;
 mod object_skin;
 mod skeleton;
+/// The pose of divers, animals and riders on a slope.
+pub mod slope;
 
 pub use clip::{Clip, Playback};
 pub use object_skin::ObjectSkin;
