@@ -150,8 +150,16 @@ fn tattoo(vfs: &Vfs, material: &Complate) -> Option<TattooPaint> {
         for (color, channel) in colors.iter_mut().zip(['R', 'G', 'B', 'A']) {
             *color = material.color(&format!("{layer}Color{channel}"))?;
         }
+        let name = format!("{layer}Mask");
+        let Some(mask) = image(vfs, material, &name) else {
+            oh_vfs::log_once(format!(
+                "tattoo layer skipped: {name} {:?} is not an installed picture",
+                material.texture(&name)
+            ));
+            continue;
+        };
         pictures.push(TattooPicture {
-            mask: image(vfs, material, &format!("{layer}Mask"))?,
+            mask,
             colors,
             area: area(&layer)?,
         });
@@ -282,10 +290,16 @@ fn eye_paint(vfs: &Vfs, material: &Complate) -> Result<Option<EyePaint>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_dbpf::PackageWriter;
+    use oh_vfs::Source;
 
     fn material(part: &str) -> Complate {
+        template(&format!(r#"<value key="partType" value="{part}"/>"#))
+    }
+
+    fn template(values: &str) -> Complate {
         let xml = format!(
-            r#"<preset><complate name="Tattoo" reskey="key:0333406C:00000000:0000000000000001"><value key="partType" value="{part}"/></complate></preset>"#
+            r#"<preset><complate name="Tattoo" reskey="key:0333406C:00000000:0000000000000001">{values}</complate></preset>"#
         );
         let bytes: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
         parse_complate(&bytes).unwrap().unwrap()
@@ -296,5 +310,42 @@ mod tests {
         assert_eq!(atlas(&material("Body")), SkinRegion::Body);
         assert_eq!(atlas(&material("Face")), SkinRegion::Face);
         assert_eq!(atlas(&material("Scalp")), SkinRegion::Scalp);
+    }
+
+    #[test]
+    fn a_tattoo_layer_without_its_mask_leaves_the_other_layers() {
+        let mask = |instance| Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tattoo.package");
+        let mut package = PackageWriter::new();
+        for present in [1, 3] {
+            package.add(mask(present), b"image", false).unwrap();
+        }
+        std::fs::write(&path, package.finish().unwrap()).unwrap();
+        let vfs = Vfs::with_cache(vec![Source::new(path, 0)], &dir.path().join("index")).unwrap();
+        let layer = |number: u64| {
+            let colors: String = ['R', 'G', 'B', 'A']
+                .map(|channel| {
+                    format!(r#"<value key="Layer{number}Color{channel}" value="1,0,0,1"/>"#)
+                })
+                .concat();
+            format!(
+                r#"<value key="Layer{number}Enabled" value="true"/><value key="Layer{number}Mask" value="key:{}"/><value key="Layer{number}UpperLeft" value="0,0"/><value key="Layer{number}LowerRight" value="1,1"/>{colors}"#,
+                mask(number)
+            )
+        };
+        let whole = r#"<value key="ColorAlphaMultiply" value="1,1,1,1"/><value key="UpperLeft" value="0,0"/><value key="LowerRight" value="1,1"/>"#;
+        let masks = |numbers: &[u64]| {
+            let layers: String = numbers.iter().map(|&number| layer(number)).collect();
+            let paint = tattoo(&vfs, &template(&format!("{layers}{whole}"))).unwrap();
+            let pictures = paint.pictures.iter();
+            pictures.map(|picture| picture.mask).collect::<Vec<_>>()
+        };
+        assert_eq!(masks(&[1, 3]), [mask(1), mask(3)]);
+        assert_eq!(masks(&[1, 2, 3]), [mask(1), mask(3)]);
     }
 }
