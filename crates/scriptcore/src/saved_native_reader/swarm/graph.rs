@@ -30,6 +30,8 @@ pub(super) trait Host {
     fn building(&mut self, lot: u64) -> Result<Option<Arc<super::surface::Building>>>;
     /// Height of the ground, with its snow, on the storey of a world point.
     fn snow_ground(&self, position: [f32; 3]) -> Result<f32>;
+    /// Height of the sea, a pond or the bare terrain at a world point.
+    fn water_height(&self, position: [f32; 3]) -> Result<f32>;
 }
 
 /// When named visuals end, by lowercase name and graphics quality.
@@ -1935,6 +1937,9 @@ pub(super) mod tests {
             let [height, along_x, along_z] = self.ground.context("no ground")?;
             Ok(height + along_x * x + along_z * z)
         }
+        fn water_height(&self, position: [f32; 3]) -> Result<f32> {
+            self.snow_ground(position)
+        }
     }
 
     /// The texture instance of every sprite the graph would draw.
@@ -3382,6 +3387,9 @@ pub(super) mod tests {
             }
             fn snow_ground(&self, position: [f32; 3]) -> Result<f32> {
                 self.inner.snow_ground(position)
+            }
+            fn water_height(&self, position: [f32; 3]) -> Result<f32> {
+                self.inner.water_height(position)
             }
         }
         let vfs = crate::resources::player_vfs()?;

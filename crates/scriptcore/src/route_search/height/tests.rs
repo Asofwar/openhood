@@ -350,6 +350,7 @@ fn mounted_roads_without_route_slots_still_block_the_pond() {
     assert_eq!(world.bridge_at(15., 16.), Ok(false));
     assert_eq!(world.water_level_at(15., 8., true), Ok(None));
     assert_eq!(world.water_level_at(15., 8., false), Ok(Some(8.)));
+    assert_eq!(world.open_water_height([15., 8.]), Ok(8.));
     assert_eq!(world.routing_height(15., 8., 0, true, true), 3.);
     assert_eq!(world.last_stage(), "goal.height");
     assert_eq!(world.routing_height(15., 16., 0, true, true), 8.);

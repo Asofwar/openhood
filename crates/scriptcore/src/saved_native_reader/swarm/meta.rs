@@ -15,8 +15,8 @@ use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 use super::emitter::{frame_heading, screw, smoothed_heading, NO_HEADING};
 use super::graph::{compose, Graph, Host, View};
 use super::surface::{
-    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
-    SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_ground, supported_storey, Surfaces,
+    PLANE_SURFACE, SURFACE_COLLIDES,
 };
 
 /// Integration steps never exceed one fifteenth of a second.
@@ -92,7 +92,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     for surface in &env.surfaces {
         ensure!(
             (supported_storey(surface)
-                || supported_snow(surface)
+                || supported_ground(surface)
                 || surface.id == PLANE_SURFACE
                     && surface.points.len() == 3
                     && surface.flags == SURFACE_COLLIDES)
@@ -809,7 +809,8 @@ impl Meta {
         position = transform_point(&frame.local, position);
         if m.flags & SURFACES != 0 {
             let surfaces = &m.environment.surfaces;
-            if let Err(error) = place_on_ground(surfaces, frame, &mut position, host) {
+            let water = self.surfaces.as_ref().and_then(Surfaces::water);
+            if let Err(error) = place_on_ground(surfaces, water, frame, &mut position, host) {
                 report_groundless(&error);
                 return Ok(None);
             }

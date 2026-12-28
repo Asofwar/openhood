@@ -26,8 +26,8 @@ use super::meta::{
     transform_point, velocity_frame, Child, Frame, Walk,
 };
 use super::surface::{
-    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
-    SURFACE_COLLIDES,
+    place_on_ground, report_groundless, supported_ground, supported_storey, Surfaces,
+    PLANE_SURFACE, SURFACE_COLLIDES,
 };
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
@@ -143,7 +143,7 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
                 && surface.points.len() == 3
                 && surface.collision_radius >= 0.;
             ensure!(
-                (supported_storey(surface) || supported_snow(surface) || plane)
+                (supported_storey(surface) || supported_ground(surface) || plane)
                     && surface.hit_effect.is_empty(),
                 "unsupported particle surface {:#x}",
                 surface.id
@@ -725,7 +725,9 @@ impl Emitter {
         let e = self.desc();
         if e.flags & SURFACES != 0 {
             let surfaces = &e.environment.surfaces;
-            if let Err(error) = place_on_ground(surfaces, frame, &mut particle.position, host) {
+            let water = self.surfaces.as_ref().and_then(Surfaces::water);
+            let position = &mut particle.position;
+            if let Err(error) = place_on_ground(surfaces, water, frame, position, host) {
                 report_groundless(&error);
                 return Ok(());
             }
@@ -2275,6 +2277,36 @@ pub(super) mod tests {
         heavy.emitter.gravity = 1.;
         assert!(emitter(heavy).is_err());
         assert!(emitter(row(1 << 26)).is_err());
+    }
+
+    /// Ripples stay level on the water that was below the emitter at first.
+    #[test]
+    fn a_water_surface_keeps_every_birth_at_the_first_level_of_the_emitter() -> Result<()> {
+        let mut row = row(SURFACES);
+        row.emitter.rate = vec![4.];
+        row.emitter.lifetime = [10.; 2];
+        row.environment.surfaces = vec![Surface {
+            id: super::super::surface::WATER_SURFACE,
+            ..snow(2, Some(0.125))
+        }];
+        let mut host = TestHost::default();
+        host.ground = Some([10., 0.5, 0.25]);
+        let mut graph = Graph::new(visual(row), &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        let owner = |x| [[1., 0., 0., x], [0., 1., 0., 1.], [0., 0., 1., 4.]];
+        graph.start(&mut mixer, Some(owner(2.)), &mut rng)?;
+        for x in [2., 6.] {
+            graph.advance(0.5, owner(x), VIEW, &mut rng, &mut mixer, &mut host)?;
+        }
+        let mut heights = Vec::new();
+        graph.visit([1.; 4], &mut |_, d| heights.push(d.position[1]));
+        assert!(heights.len() >= 3, "{heights:?}");
+        // 10 + 0.5 * 2 + 0.25 * 4 below the first place, and the lift.
+        assert!(
+            heights.iter().all(|h| (h - 12.125).abs() < 1e-4),
+            "{heights:?}"
+        );
+        Ok(())
     }
 
     pub(in super::super) fn snow(flags: u32, lift: Option<f32>) -> Surface {

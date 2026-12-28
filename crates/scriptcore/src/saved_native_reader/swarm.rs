@@ -418,6 +418,35 @@ pub(super) fn snow_ground(reader: &super::Reader, position: [f32; 3]) -> Result<
     Ok(support + snow)
 }
 
+/// What a visual asks the height of.
+#[derive(Clone, Copy)]
+pub(super) enum Level {
+    /// The floor, bridge or terrain with its snow.
+    Snow,
+    /// The sea, a pond or the bare terrain.
+    Water,
+}
+
+type Heights<'a> = dyn Fn(Level, [f32; 3]) -> Result<f32> + 'a;
+
+pub(super) fn level_height(
+    reader: &super::Reader,
+    level: Level,
+    position: [f32; 3],
+) -> Result<f32> {
+    match level {
+        Level::Snow => snow_ground(reader, position),
+        Level::Water => {
+            let package = crate::save_resource_scope::active_package()?;
+            let [x, _, z] = position;
+            super::lot_queries::with_world(reader, package.as_deref(), |world| {
+                world.open_water_height([x, z])
+            })
+            .map_err(|_| anyhow::anyhow!("unresolved Swarm water"))
+        }
+    }
+}
+
 /// Loads named visuals for graphs and answers where a point lies.
 struct SceneHost<'a> {
     sources: &'a mut Sources,
@@ -426,7 +455,7 @@ struct SceneHost<'a> {
     gaps: &'a mut HashMap<String, graph::Gaps>,
     ends: &'a mut graph::NamedEnds,
     lot_at: Option<&'a dyn Fn([f32; 3]) -> Option<u64>>,
-    ground: Option<&'a dyn Fn([f32; 3]) -> Result<f32>>,
+    ground: Option<&'a Heights<'a>>,
 }
 
 impl graph::Host for SceneHost<'_> {
@@ -495,7 +524,11 @@ impl graph::Host for SceneHost<'_> {
     }
 
     fn snow_ground(&self, position: [f32; 3]) -> Result<f32> {
-        self.ground.context("Swarm point without a ground")?(position)
+        self.ground.context("Swarm point without a ground")?(Level::Snow, position)
+    }
+
+    fn water_height(&self, position: [f32; 3]) -> Result<f32> {
+        self.ground.context("Swarm point without a ground")?(Level::Water, position)
     }
 }
 
@@ -723,18 +756,18 @@ impl Scene {
         mixer: &mut oh_audio::ObjectSounds,
         lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
     ) {
-        let ground = |_| anyhow::bail!("no ground in this test");
+        let ground = |_, _| anyhow::bail!("no ground in this test");
         self.advance_over(seconds, world, mixer, lot_at, &ground);
     }
 
-    /// Advances every effect. `ground` is [`snow_ground`] of the reader.
+    /// Advances every effect. `ground` is [`level_height`] of the reader.
     pub(super) fn advance_over(
         &mut self,
         seconds: impl Into<FrameSeconds>,
         world: &NativeObjects,
         mixer: &mut oh_audio::ObjectSounds,
         lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
-        ground: &dyn Fn([f32; 3]) -> Result<f32>,
+        ground: &Heights<'_>,
     ) {
         let Some(eye) = self.view else { return };
         let seconds = seconds.into();

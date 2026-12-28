@@ -4423,7 +4423,7 @@ pub(crate) fn process_sound_completions() {
             let mut sounds = reader.idle_sounds.take().unwrap_or_default();
             std::mem::swap(&mut reader.sounds, &mut sounds);
             let shared: &Reader = reader;
-            let ground = |position| swarm::snow_ground(shared, position);
+            let ground = |level, position| swarm::level_height(shared, level, position);
             scene.advance_over(clocks, &shared.world, &mut sounds, &lot_at, &ground);
             std::mem::swap(&mut reader.sounds, &mut sounds);
             reader.idle_sounds = Some(sounds);

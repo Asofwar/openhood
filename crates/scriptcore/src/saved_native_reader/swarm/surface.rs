@@ -4,7 +4,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context as _, Result};
 use oh_formats::{swarm::Surface, types};
 use oh_world::particles::{ParticlePose, ParticleRandom};
 
@@ -27,12 +27,15 @@ pub(super) const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 /// The ground with the snow on it. It neither stops nor kills particles.
 pub(super) const SNOW_SURFACE: u64 = 0xd567_204e;
 
+/// The level water below the emitter.
+pub(super) const WATER_SURFACE: u64 = 0x0db6_3d03;
+
 pub(super) const SURFACE_COLLIDES: u32 = 1;
 /// Any of these places a particle on the surface at its birth.
 const SURFACE_PLACES: u32 = 0x0e;
 
-pub(super) fn supported_snow(surface: &Surface) -> bool {
-    surface.id == SNOW_SURFACE
+pub(super) fn supported_ground(surface: &Surface) -> bool {
+    matches!(surface.id, SNOW_SURFACE | WATER_SURFACE)
         && surface.points.len() <= 1
         && surface.flags & !(SURFACE_COLLIDES | SURFACE_PLACES) == 0
 }
@@ -50,23 +53,30 @@ pub(super) fn report_groundless(error: &anyhow::Error) {
     }
 }
 
-/// Puts a newborn particle on the ground below it. Particles live in world
+/// Puts a newborn particle on the ground below it or on the water that its
+/// emitter found at its first update. Particles live in world
 /// coordinates here; a moving frame has no known ground.
 pub(super) fn place_on_ground(
     surfaces: &[Surface],
+    water: Option<f32>,
     frame: &Frame,
     position: &mut [f32; 3],
     host: &dyn Host,
 ) -> Result<()> {
     for surface in surfaces {
-        if surface.id == SNOW_SURFACE && surface.flags & SURFACE_PLACES != 0 {
+        if supported_ground(surface) && surface.flags & SURFACE_PLACES != 0 {
             ensure!(
                 frame.pose == super::graph::IDENTITY,
-                "unsupported snow surface in a moving frame"
+                "unsupported snow or water surface in a moving frame"
             );
             let [x, y, z] = *position;
+            let level = if surface.id == WATER_SURFACE {
+                water.context("unresolved Swarm water")?
+            } else {
+                host.snow_ground([-x, z, y])?
+            };
             let lift = surface.points.first().map_or(0., |point| point[0]);
-            position[2] = host.snow_ground([-x, z, y])? + lift;
+            position[2] = level + lift;
         }
     }
     Ok(())
@@ -273,6 +283,7 @@ fn crossed(from: [f32; 2], to: [f32; 2], a: [f32; 2], b: [f32; 2]) -> Option<[f3
 
 pub(super) struct Surfaces {
     planes: Vec<Option<Plane>>,
+    water: Option<f32>,
     building: Option<(Arc<Building>, i32)>,
     owner: ParticlePose,
     scale: f32,
@@ -293,7 +304,7 @@ impl Surfaces {
         let mut building = None;
         if surfaces
             .iter()
-            .any(|s| !matches!(s.id, PLANE_SURFACE | SNOW_SURFACE))
+            .any(|s| !(s.id == PLANE_SURFACE || supported_ground(s)))
         {
             let lot = host.lot_at(origin)?;
             if lot != 0 {
@@ -305,7 +316,18 @@ impl Surfaces {
             .iter()
             .map(|s| (s.id == PLANE_SURFACE).then(|| Plane::new(s, frame)))
             .collect();
+        if surfaces.iter().any(|s| s.id == WATER_SURFACE) {
+            contacts.water = host
+                .water_height(origin)
+                .map_err(|error| report_groundless(&error))
+                .ok();
+        }
         Ok(contacts)
+    }
+
+    /// The height of the water below the emitter at its first update.
+    pub(super) fn water(&self) -> Option<f32> {
+        self.water
     }
 
     fn register(
@@ -322,6 +344,7 @@ impl Surfaces {
             std::array::from_fn(|i| [rotation[i][0], rotation[i][1], rotation[i][2], pose[i][3]]);
         Ok(Self {
             planes: Vec::new(),
+            water: None,
             building,
             owner,
             scale,
@@ -340,7 +363,7 @@ impl Surfaces {
         rng: &mut ParticleRandom,
     ) -> Result<Option<usize>> {
         for (index, surface) in surfaces.iter().enumerate() {
-            if surface.flags & SURFACE_COLLIDES == 0 || surface.id == SNOW_SURFACE {
+            if surface.flags & SURFACE_COLLIDES == 0 || supported_ground(surface) {
                 continue;
             }
             let normal = if let Some(Some(plane)) = self.planes.get(index) {
