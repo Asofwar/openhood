@@ -639,6 +639,8 @@ impl Graph {
     ) -> Result<()> {
         // The emitter whose deaths the next linked emitter receives.
         let mut chain: Option<ChainEnd> = None;
+        // The metaparticle that the next command may continue, by command and place.
+        let mut last_meta: Option<(usize, usize)> = None;
         let mut state_group: Option<StateGroup> = None;
         let chooses = commands.iter().any(|c| c.placement.selection_group != 0);
         for (index, command) in commands.iter().enumerate() {
@@ -808,13 +810,13 @@ impl Graph {
             let certain = !state
                 && plain_timing(command)
                 && chain.as_ref().map_or(true, |before| before.exact);
-            let passes_on = linked && placement.flags & emitter::LINK_END == 0;
+            let passes_on = linked && hands_over(command);
             let alone = if state {
                 check_state_placement(command)
             } else {
-                check_link(commands, index)
+                check_link(effect, commands, index)
             };
-            let child = match alone.and_then(|()| build_child(host, effect, command)) {
+            let mut child = match alone.and_then(|()| build_child(host, effect, command)) {
                 Ok(child) => child,
                 Err(error) => {
                     let release_end = linked.then_some(release);
@@ -833,6 +835,7 @@ impl Graph {
             };
             let this = self.occurrences.len();
             let upstream = chain.take().filter(|_| linked);
+            let received = upstream.is_some();
             let (orphan, released) = match &upstream {
                 Some(ChainEnd {
                     held: None,
@@ -853,9 +856,29 @@ impl Graph {
                 release,
                 exact: certain,
             });
+            let is_meta = matches!(child, Child::Meta(_)) && placement.flags & emitter::LINK != 0;
+            let source = last_meta
+                .take()
+                .filter(|&(at, _)| is_meta && at + 1 == index);
+            if let Some((_, source)) = source {
+                let source = &mut self.occurrences[source];
+                source.link = Some(this);
+                if let Child::Meta(source) = &mut source.child {
+                    source.linked = true;
+                }
+            }
+            last_meta = (is_meta && hands_over(command)).then_some((index, this));
+            match &mut child {
+                Child::Particles(next) => next.receiver = received,
+                Child::Meta(next) => next.receiver = source.is_some(),
+                _ => {}
+            }
             let ends = match &child {
                 Child::Sound { prepared, .. } => prepared.ends(),
-                _ => own_end.is_some() || release.is_some(),
+                _ => match source {
+                    Some((_, source)) => self.occurrences[source].ends,
+                    None => own_end.is_some() || release.is_some(),
+                },
             };
             if state && !last {
                 state_group = Some(StateGroup::Held(this));
@@ -936,16 +959,34 @@ impl Graph {
         self.started = false;
         for index in 0..self.occurrences.len() {
             self.occurrences[index].stop(hard, mixer);
-            self.pass_on(index, None);
+            self.pass_on(index, None, mixer);
         }
     }
 
     /// Moves particles an emitter passed on, and its wind-down, to the
     /// emitter it is linked to.
-    fn pass_on(&mut self, index: usize, rng: Option<&mut ParticleRandom>) {
+    fn pass_on(
+        &mut self,
+        index: usize,
+        rng: Option<&mut ParticleRandom>,
+        mixer: &mut ObjectSounds,
+    ) {
         let Some(target) = self.occurrences[index].link else {
             return;
         };
+        if let Child::Meta(source) = &mut self.occurrences[index].child {
+            let handoff = std::mem::take(&mut source.handoff);
+            let release = std::mem::take(&mut source.release_link);
+            if let Child::Meta(next) = &mut self.occurrences[target].child {
+                if let Some(rng) = rng {
+                    next.receive(handoff, rng);
+                }
+                if release {
+                    next.stop(false, mixer);
+                }
+            }
+            return;
+        }
         let (handoff, release) = match &mut self.occurrences[index].child {
             Child::Particles(source) => (
                 std::mem::take(&mut source.handoff),
@@ -1152,7 +1193,7 @@ impl Graph {
                     random,
                 ),
             }
-            self.pass_on(index, Some(random));
+            self.pass_on(index, Some(random), mixer);
         }
         if self.is_running() {
             self.end_finished(mixer);
@@ -1255,7 +1296,7 @@ impl Graph {
                     if self.is_within(self.occurrences[member].scope, index) {
                         self.occurrences[member].selected = false;
                         self.occurrences[member].stop(true, mixer);
-                        self.pass_on(member, None);
+                        self.pass_on(member, None, mixer);
                     }
                 }
             }
@@ -1559,7 +1600,10 @@ fn plain_timing(command: &VisualCommand) -> bool {
         PLACEMENT_OPTIONAL | emitter::LINK | emitter::LINK_END | STATE | LAST_STATE | (1 << 5);
     let placement = &command.placement;
     let scale = placement.time_scale;
+    let chained = placement.flags & emitter::LINK != 0
+        && matches!(command.target, CommandTarget::Metaparticle(_));
     placement.flags & !KNOWN == 0
+        && !chained
         && placement.app_flags_mask == 0
         && placement.selection_group == 0
         && (scale == 1. || scale > 0. && !matches!(command.target, CommandTarget::Visual(_)))
@@ -1648,22 +1692,43 @@ fn checked_distances(own: &[f32]) -> Result<&[f32]> {
     Ok(distances)
 }
 
-/// A link that joins a metaparticle to another component. One alone has
-/// nobody to hand its particles to, and the bit does nothing.
-fn check_link(commands: &[VisualCommand], index: usize) -> Result<()> {
+/// Whether the component passes its particles on to a linked one after it.
+fn hands_over(command: &VisualCommand) -> bool {
+    command.placement.flags & (emitter::LINK | emitter::LINK_END) == emitter::LINK
+}
+
+/// Checks the whole chain of a metaparticle: its members are metaparticles
+/// that carry one visual, and each of them can be reproduced.
+fn check_link(effect: &ParticleEffect, commands: &[VisualCommand], index: usize) -> Result<()> {
     let linked = |i: usize| {
         let command = commands.get(i)?;
         (command.placement.flags & emitter::LINK != 0).then_some(command)
     };
-    let passes_on = |i: usize| linked(i).filter(|c| c.placement.flags & emitter::LINK_END == 0);
-    let command = &commands[index];
-    ensure!(
-        !matches!(command.target, CommandTarget::Metaparticle(_))
-            || linked(index).is_none()
-            || index.checked_sub(1).and_then(passes_on).is_none()
-                && (passes_on(index).is_none() || linked(index + 1).is_none()),
-        "unsupported chain of metaparticles"
-    );
+    let CommandTarget::Metaparticle(row) = commands[index].target else {
+        return Ok(());
+    };
+    if linked(index).is_none() {
+        return Ok(());
+    }
+    let visual = &effect.metaparticles[row].component;
+    let mut first = index;
+    while first > 0 && linked(first - 1).is_some_and(hands_over) {
+        first -= 1;
+    }
+    for command in (first..).map_while(linked) {
+        let CommandTarget::Metaparticle(row) = command.target else {
+            anyhow::bail!("unsupported chain of metaparticles and other components");
+        };
+        let row = &effect.metaparticles[row];
+        ensure!(
+            row.component.eq_ignore_ascii_case(visual) || row.component.is_empty(),
+            "unsupported change of the visual in a chain of metaparticles"
+        );
+        meta::validate(row, &command.placement).context("chain of metaparticles")?;
+        if !hands_over(command) {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -2815,15 +2880,40 @@ pub(super) mod tests {
     #[test]
     fn a_metaparticle_linked_to_nobody_plays_alone() {
         use emitter::{LINK, LINK_END};
+        let mut row = super::super::meta::tests::row(0, "child");
+        row.flags = 0;
+        let mut effect = super::super::meta::tests::effect_with(vec![row], Vec::new());
+        effect.emitters = vec![];
         let check = |flags: &[u32]| {
             let commands: Vec<_> = flags.iter().map(|&flags| burst(flags, 3)).collect();
-            (0..commands.len())
-                .map(|index| check_link(&commands, index).is_ok())
-                .collect::<Vec<_>>()
+            (0..commands.len()).all(|index| check_link(&effect, &commands, index).is_ok())
         };
-        assert_eq!(check(&[LINK, 0]), [true, true]);
-        assert_eq!(check(&[LINK | LINK_END, LINK]), [true, true]);
-        assert_eq!(check(&[LINK, LINK | LINK_END]), [false, false]);
+        assert!(check(&[LINK, 0]) && check(&[LINK | LINK_END, LINK]) && check(&[LINK, LINK]));
+        let mut commands = vec![burst(LINK, 3), burst(LINK | LINK_END, 3)];
+        commands[1].target = CommandTarget::Ribbon(0);
+        assert!(check_link(&effect, &commands, 0).is_err());
+    }
+
+    /// The first metaparticle passes its visuals on when they have lived out; the second bears none and winds down after the first.
+    #[test]
+    fn linked_metaparticles_pass_on_their_visuals() -> Result<()> {
+        use emitter::{LINK, LINK_END};
+        let chain = vec![burst(LINK, 3), burst(LINK | LINK_END, 3)];
+        let mut stage = started(0, chain, vec![]);
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            stage.step(NEAR);
+            let held = |index: usize| match &stage.graph.occurrences[index].child {
+                Child::Meta(meta) => meta.rocks(),
+                _ => 0,
+            };
+            seen.push([held(0), held(1)]);
+        }
+        // The second one would bear its first visual together with the first one.
+        let first = |index: usize| seen.iter().position(|held| held[index] > 0);
+        assert!(first(0) < first(1) && first(1).is_some(), "{seen:?}");
+        assert!(!stage.graph.is_live(), "{seen:?}");
+        Ok(())
     }
 
     #[test]

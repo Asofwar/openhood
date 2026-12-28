@@ -226,6 +226,8 @@ pub(super) struct Emitter {
     /// Set when the linked emitter must wind down too.
     pub(super) release_link: bool,
     linked: bool,
+    /// Whether it only continues the particles of another emitter.
+    pub(super) receiver: bool,
 }
 
 /// When the last particle of the row is dead at the latest, or `None` if only
@@ -312,6 +314,7 @@ impl Emitter {
             handoff: Vec::new(),
             release_link: false,
             linked: false,
+            receiver: false,
         })
     }
 
@@ -566,7 +569,7 @@ impl Emitter {
                 self.retire(particle);
             }
         }
-        if !self.stopping {
+        if !self.stopping && !self.receiver {
             self.emit_for(dt, [previous, origin], frame, view, rng, host)?;
         }
         if self.particles.is_empty() && self.stopping {
@@ -2173,6 +2176,37 @@ pub(super) mod tests {
         // own rate is zero, and the finished first emitter winds it down.
         assert_eq!(counts, [vec![2, 0], vec![0, 2], vec![0, 2]]);
         assert!(graph.is_live());
+        Ok(())
+    }
+
+    /// The rate of a receiver counts for nothing: it only continues what the
+    /// emitter before it passes on.
+    #[test]
+    fn a_linked_emitter_bears_no_particles_of_its_own() -> Result<()> {
+        let command = |flags| VisualCommand {
+            placement: ComponentPlacement {
+                flags,
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(0),
+        };
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        let mut lone = row(MAINTAIN);
+        lone.emitter.rate = vec![3.];
+        effect.emitters = vec![lone];
+        effect.commands = vec![command(LINK), command(LINK | LINK_END), command(0)];
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(source, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(graph.particle_counts(), [3, 0, 3]);
         Ok(())
     }
 

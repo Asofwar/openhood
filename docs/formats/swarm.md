@@ -110,6 +110,9 @@ per kind of component. A full sum is 65 535, so all commands after it start
 as well: a lightning strike draws one of its ribbons and every metaparticle.
 The roll happens when the LOD reaches the group.
 
+The time scale of a placement multiplies the seconds that its component gets
+in each step, whatever its kind.
+
 A nested visual takes only the size from its LOD scales. It is interpolated
 within the band like the scales of an emitter, and scales the visual about
 its origin.
@@ -193,7 +196,8 @@ particle owns a running child visual.
   through the component transform. Flag bit 11 scales the size by the
   transform scale. For alignment 0, the heading is taken from the
   transform with the game's polynomial arctangent. With flag
-  bit 20, setup also starts both random walks.
+  bit 20, setup also starts both random walks. Flag bit 19 starts one pair of
+  walks for the whole component instead and bends its force with them.
 - **Motion.** Rows without collision, walks, attractor or
   heavy drag use one trapezoidal step. Other rows use substeps of at most
   1/15 s: position, walks (re-drawn when their timers run out), global
@@ -357,7 +361,10 @@ yet. The data have no flag for local coordinates.
   of a linked emitter that lives out its life, or is killed by a cycle,
   continues in the next emitter. It starts again from age zero with a new
   lifetime, and the receiver starts if it was idle. When a linked emitter
-  finishes, the receiver stops softly too.
+  finishes, the receiver stops softly too. A receiver never bears particles
+  of its own, whatever its rate says. Metaparticles form chains in the same
+  way and keep the visual that they carry. OpenHood refuses a chain whose
+  members name different visuals, and a chain with other components.
 - **Size and alpha.** Without flag bit 25 the size scale applies at birth.
   With bit 25 it applies to every draw. Bit 11 also applies the transform
   scale at birth.

@@ -31,6 +31,8 @@ const EMIT_BY_AREA: u64 = 1 << 9;
 const EMIT_BY_VOLUME: u64 = 1 << 10;
 const SIZE_BY_SCALE: u64 = 1 << 11;
 pub(super) const SURFACES: u64 = 1 << 12;
+/// Both walks bend the force of the whole component.
+const COMMON_WALKS: u64 = 1 << 19;
 const PARTICLE_WALKS: u64 = 1 << 20;
 const RANDOM_WALK_START: u64 = 1 << 21;
 const ATTRACTOR: u64 = 1 << 23;
@@ -49,6 +51,7 @@ const SUPPORTED: u64 = BURST
     | EMIT_BY_VOLUME
     | SIZE_BY_SCALE
     | SURFACES
+    | COMMON_WALKS
     | PARTICLE_WALKS
     | RANDOM_WALK_START
     | ATTRACTOR
@@ -102,6 +105,10 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
             surface.id
         );
     }
+    ensure!(
+        m.flags & COMMON_WALKS == 0 || m.random_walks.iter().all(|walk| walk.time[1] > 0.),
+        "metaparticle random walk without a period"
+    );
     ensure!(
         m.flags & SURFACES == 0 || !env.surfaces.is_empty(),
         "metaparticle surface flag without surfaces"
@@ -246,7 +253,7 @@ impl Walk {
     }
 }
 
-struct Particle {
+pub(super) struct Particle {
     /// Queued state changes select the path for the next birth only.
     born_in: usize,
     age: f32,
@@ -337,6 +344,13 @@ pub(super) struct Meta {
     death: Option<Arc<LoadedParticleEffect>>,
     surface_deaths: Vec<Option<Arc<LoadedParticleEffect>>>,
     active: bool,
+    /// Particles for the linked metaparticle since the graph last looked.
+    pub(super) handoff: Vec<Particle>,
+    /// Set when the linked metaparticle must wind down too.
+    pub(super) release_link: bool,
+    pub(super) linked: bool,
+    /// Whether it only continues the particles of another metaparticle.
+    pub(super) receiver: bool,
     stopping: bool,
     hard_stop: bool,
     phase: f64,
@@ -348,6 +362,7 @@ pub(super) struct Meta {
     lingering: Vec<Child>,
     /// Resolved once, on the first update with surfaces.
     surfaces: Option<Surfaces>,
+    walks: [Walk; 2],
     // Per-update state.
     emit: f32,
     size: f32,
@@ -394,6 +409,10 @@ impl Meta {
             death,
             surface_deaths,
             active: false,
+            handoff: Vec::new(),
+            release_link: false,
+            linked: false,
+            receiver: false,
             stopping: false,
             hard_stop: false,
             phase: 0.,
@@ -403,6 +422,7 @@ impl Meta {
             particles: Vec::new(),
             lingering: Vec::new(),
             surfaces: None,
+            walks: [Walk::default(); 2],
             emit: 1.,
             size: 1.,
             alpha: 1.,
@@ -488,6 +508,13 @@ impl Meta {
         self.cycle = 0;
         self.credit = 0.;
         self.force = m.directional_force;
+        if m.flags & COMMON_WALKS != 0 {
+            let direction = box_sample(m.emit.direction[0], m.emit.direction[1], rng);
+            let scheduled = m.flags & RANDOM_WALK_START != 0;
+            for (walk, desc) in self.walks.iter_mut().zip(&m.random_walks) {
+                *walk = Walk::new(desc, direction, scheduled, rng);
+            }
+        }
         self.delay = if m.emit.delay[0] >= 0. {
             rng.uniform(m.emit.delay)
         } else if m.emit.retrigger[0] >= 0. {
@@ -523,6 +550,20 @@ impl Meta {
 
     pub(super) fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Continues particles of the metaparticle before it with their visuals,
+    /// at zero age and with a new lifetime.
+    pub(super) fn receive(&mut self, particles: Vec<Particle>, rng: &mut ParticleRandom) {
+        for mut particle in particles {
+            particle.age = 0.;
+            particle.lifetime = rng.uniform(self.desc().emit.lifetime) * self.controls.life;
+            particle.born_in = self.index;
+            if !self.active {
+                self.start(rng);
+            }
+            self.particles.push(particle);
+        }
     }
 
     /// Advances existing particles before emitting new ones and updating their children.
@@ -571,6 +612,11 @@ impl Meta {
         }
         // Gravity and wind are zero in every accepted row.
         self.force = m.directional_force;
+        if m.flags & COMMON_WALKS != 0 {
+            for walk in &self.walks {
+                walk.apply(&mut self.force);
+            }
+        }
         if m.flags & SURFACES != 0 && self.surfaces.is_none() {
             self.surfaces = Some(Surfaces::resolve(frame, &m.environment.surfaces, host)?);
         }
@@ -582,7 +628,7 @@ impl Meta {
                 self.die(particle, frame, rng, mixer, host)?;
             }
         }
-        if !self.stopping {
+        if !self.stopping && !self.receiver {
             let mut time = dt;
             let mut emit = true;
             if self.delay > 0. {
@@ -611,8 +657,17 @@ impl Meta {
             child.advance(dt, view, rng, mixer, host)?;
         }
         self.lingering.retain(|child| child.graph.is_live());
+        if m.flags & COMMON_WALKS != 0 {
+            for (walk, desc) in self.walks.iter_mut().zip(&m.random_walks) {
+                walk.timer -= dt;
+                while walk.timer < 0. {
+                    walk.reroll(desc, rng);
+                }
+            }
+        }
         if self.stopping && self.particles.is_empty() && self.lingering.is_empty() {
             self.active = false;
+            self.release_link = self.linked;
         }
         Ok(())
     }
@@ -892,6 +947,12 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
+        if self.linked
+            && (particle.age >= particle.lifetime || self.desc().flags & KILL_ON_CYCLE != 0)
+        {
+            self.handoff.push(particle);
+            return Ok(());
+        }
         // The surface can start a visual in addition to the generic death
         // component. Expiry, a hard stop and an attractor do not trigger it.
         if let Some(source) = particle
@@ -1774,6 +1835,33 @@ pub(super) mod tests {
         // Two units up are a quarter turn; so are two units from the axis.
         near(place(0, [1., 0., 2.])?, [0., 1., 2.]);
         near(place(RADIAL_SCREW, [2., 0., 5.])?, [0., 2., 5.]);
+        Ok(())
+    }
+
+    /// One walk goes for the whole component: what is born later moves alike.
+    #[test]
+    fn a_common_walk_bends_the_force_of_all_particles() -> Result<()> {
+        let speeds = |flags: u64| -> Result<Vec<[f32; 3]>> {
+            let mut host = drawn_child();
+            let mut m = row(BURST | flags, "child");
+            (m.rate, m.rate_cycles) = (vec![3.], 1);
+            (m.emit.speed, m.random_walks[1].strength) = ([0.; 2], [0.; 2]);
+            for walk in &mut m.random_walks {
+                walk.time = [100.; 2];
+            }
+            m.random_walks[0].strength = [2.; 2];
+            let mut meta = meta(m, &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            meta.start(&mut rng);
+            for _ in 0..3 {
+                meta.advance(0.05, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            }
+            Ok(meta.particles.iter().map(|p| p.velocity).collect())
+        };
+        assert!(speeds(0)?.iter().all(|v| *v == [0.; 3]));
+        let bent = speeds(COMMON_WALKS)?;
+        assert!(bent.len() == 3 && bent[0] != [0.; 3], "{bent:?}");
+        assert!(bent.iter().all(|v| *v == bent[0]), "{bent:?}");
         Ok(())
     }
 
