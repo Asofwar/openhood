@@ -734,7 +734,7 @@ mod tests {
         let roads = Network::read(&bytes)?;
         assert_eq!(
             (roads.roads.len(), roads.nodes.len(), roads.sets.len()),
-            (94, 26, 2)
+            (94, 26, 3)
         );
         let centre = roads
             .nodes
@@ -791,6 +791,11 @@ mod tests {
             (54, 55, 142, 37)
         );
         assert_eq!(roads.materials.len(), 6);
+        // The unread table of the file names the road that the game knows itself.
+        let textures = Network::read(&bytes)?.textures(0)?;
+        assert_eq!(textures.asphalt, roads.materials[0].texture);
+        assert_eq!(textures.sidewalk, roads.materials[1].texture);
+        assert_eq!(textures.markings, roads.materials[4].texture);
         let descriptor = super::super::resource(
             &package,
             Tgi {
@@ -804,7 +809,7 @@ mod tests {
         let frame = Frame::new(lot.origin, lot.heading);
         let (mesh, sets) = build(&Network::read(&bytes)?, &|point| heights.at(point), frame)?
             .context("no streets")?;
-        assert_eq!(sets, [1]);
+        assert_eq!(sets, [0]);
         // The street in front of the lot: its sidewalk ends on the lot's x = 0 edge.
         let sidewalk = part_points(&mesh, SIDEWALK);
         let [width, depth] = lot.dimensions.map(|side| side as f32);
