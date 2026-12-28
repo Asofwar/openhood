@@ -744,6 +744,10 @@ namespace OpenHood.Compat
                 for (int local = 0; local < plan.Locals.Length; ++local)
                     il.DeclareLocal(plan.Locals[local], plan.Pinned[local]);
                 EmitDepth();
+                // The marks of the finally blocks keep their places behind the depth.
+                int marks = plan.Method.GetMethodBody().LocalVariables.Count(local => local.LocalType == typeof(CaptureDepth));
+                for (int mark = 1; mark < marks; ++mark)
+                    il.DeclareLocal(typeof(CaptureDepth));
                 resuming = il.DeclareLocal(typeof(bool));
                 foreach (var block in path)
                     entries[block] = il.DefineLabel();

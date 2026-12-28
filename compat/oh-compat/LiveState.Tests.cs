@@ -186,6 +186,17 @@ public static class LiveStateTests
         Require(Gameflow.CurrentGameSpeed == Sims3.SimIFace.Gameflow.GameSpeed.Pause, "the choice stays paused");
         Finish();
 
+        // A save without a played home opens in the town editor, or in the live mode with its household.
+        foreach (bool live in new[] { false, true })
+        {
+            RegisterDriver(false, null);
+            GameStates.Sub = live ? InWorldState.SubState.LiveMode : InWorldState.SubState.EditTown;
+            Prepare();
+            Require(Gameflow.CurrentGameSpeed == (live ? Sims3.SimIFace.Gameflow.GameSpeed.Normal
+                : Sims3.SimIFace.Gameflow.GameSpeed.Pause), "only the live mode starts the clock, live " + live);
+            Finish();
+        }
+
         Register(false, null);
         PlumbBob.SelectedActor = null;
         GameStates.Sub = InWorldState.SubState.PlayFlow;

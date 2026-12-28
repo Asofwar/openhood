@@ -178,8 +178,8 @@ namespace OpenHood.Compat
             return true;
         }
 
-        /// A new game has no household yet. It has started once the scripts show one of their own screens.
-        internal bool ConfirmNewGame(bool originalState)
+        /// A new game, or a save that no home is played in, has started once the scripts show one of their own screens.
+        internal bool ConfirmWithoutHousehold(bool originalState)
         {
             if (!ScenePending || !originalState || active)
                 return false;

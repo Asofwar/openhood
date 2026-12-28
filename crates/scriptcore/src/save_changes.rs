@@ -15,7 +15,7 @@ use std::{
     io::{self, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -828,6 +828,20 @@ impl Slots {
         self.publish()
     }
 
+    /// The slot whose current revision is this folder.
+    fn name_of(&self, save: &Path) -> Option<&str> {
+        let folder = save.parent()?;
+        let number = folder.file_name()?.to_str()?.strip_prefix("version-")?;
+        let revision = number.parse().ok()?;
+        (fs::canonicalize(folder.parent()?).ok()? == fs::canonicalize(&self.root).ok()?)
+            .then(|| {
+                self.entries
+                    .values()
+                    .find(|entry| entry.revision == Some(revision) && is_slot(&entry.name))
+            })?
+            .map(|entry| entry.name.as_str())
+    }
+
     fn revision(&self, name: &str) -> Result<u64> {
         match self
             .entries
@@ -895,7 +909,9 @@ impl Slots {
 fn run(operation: impl FnOnce(&mut Slots) -> Result<bool>) -> i8 {
     let changed = Change::begin().and_then(|_change| {
         // From here on the player may give a slot another content.
-        *SAVED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+        saved.values_mut().for_each(|place| *place = None);
+        drop(saved);
         operation(&mut Slots::load()?)
     });
     i8::from(changed.unwrap_or(false))
@@ -1086,17 +1102,9 @@ pub(crate) fn write_world(
         saved_world_objects::parse(&world, &graph).context("the written world cannot be loaded")?;
     save_handles::read_saved_lots(&saved, &world, &graph)
         .context("the written lots cannot be loaded")?;
-    match household {
-        // The menu data get a zero for its lot, whatever the graph has.
-        Some(household) if household.lot_id == 0 => eprintln!(
-            "SAVED_WITHOUT_LOT household {:016X} is played without a lot, and such a save is not loaded yet",
-            household.household_id
-        ),
-        Some(household) => {
-            read_active_household(&graph, household)
-                .context("the written household cannot be loaded")?;
-        }
-        None => {}
+    if let Some(household) = household {
+        read_active_household(&graph, household)
+            .context("the written household cannot be loaded")?;
     }
     Ok(())
 }
@@ -1114,10 +1122,18 @@ pub(crate) fn slot_name(name: &OsStr) -> Option<std::borrow::Cow<'_, str>> {
     // The main menu opens a revision of the store, whose folder does not carry
     // the name of the save.
     let opened = std::env::var("OPENHOOD_BOOT_SLOT").unwrap_or_default();
-    if opened.is_empty() {
-        return slot_file(Path::new(name).file_name()?.to_str()?);
+    if !opened.is_empty() {
+        return slot_file(&opened).map(|name| name.into_owned().into());
     }
-    slot_file(&opened).map(|name| name.into_owned().into())
+    // A revision that was opened without its name keeps the one of its slot.
+    // It is asked for once: the first save gives the slot another revision.
+    static LISTED: OnceLock<Option<String>> = OnceLock::new();
+    let listed =
+        LISTED.get_or_init(|| Slots::load().ok()?.name_of(Path::new(name)).map(Into::into));
+    match listed {
+        Some(listed) => slot_file(listed),
+        None => slot_file(Path::new(name).file_name()?.to_str()?),
+    }
 }
 
 fn slot_file(value: &str) -> Option<std::borrow::Cow<'_, str>> {
@@ -1152,7 +1168,9 @@ fn find(name: &OsStr, current: impl FnOnce(&Slots) -> Result<Option<PathBuf>>) -
         Err(_) if configured => return Some(name.into()),
         Err(_) => return None,
     };
-    if configured && !slots.entries.contains_key(&leaf.to_lowercase()) {
+    // The session goes on with its own saves. Until the first one it plays the
+    // folder that it was told to open, whatever slot has the same name.
+    if configured && !has_saved(&leaf) {
         return Some(name.into());
     }
     if leaf.eq_ignore_ascii_case(CURRENT) {
@@ -1186,12 +1204,18 @@ pub(crate) fn save_game(
     Ok(saved)
 }
 
-/// The last slot that this process saved, and where its files are.
-static SAVED: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+/// The slots that this process saved, and where their files are. A slot that
+/// the player may have changed since has no place.
+static SAVED: Mutex<BTreeMap<String, Option<PathBuf>>> = Mutex::new(BTreeMap::new());
 
 fn remember_saved(name: &str, slot: &Path) {
-    *SAVED.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some((name.to_lowercase(), slot.to_owned()));
+    let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+    saved.insert(name.to_lowercase(), Some(slot.to_owned()));
+}
+
+fn has_saved(name: &str) -> bool {
+    let saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+    saved.contains_key(&name.to_lowercase())
 }
 
 /// The path under which another process can open a save. An index of an older
@@ -1260,8 +1284,8 @@ fn replaced_by_another(name: &str, slot: &Path) -> bool {
     SAVED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|(saved, path)| *saved == name.to_lowercase() && path != slot)
+        .get(&name.to_lowercase())
+        .is_some_and(|place| place.as_deref().is_some_and(|path| path != slot))
 }
 
 /// The file work of one game save and its menu data, below `root`.
@@ -1349,13 +1373,15 @@ mod tests {
         use saved_world_objects::tests::{world_bytes, HOUSEHOLD_RECORD, PLAYED};
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("World.nhd");
-        let world = world_bytes(&[(7, 2)], &[HOUSEHOLD_RECORD])?;
-        write_world(&path, &world, None)?;
         let homeless = ActiveHousehold {
             lot_id: 0,
             ..PLAYED
         };
-        write_world(&path, &world, Some(homeless))?;
+        write_world(&path, &world_bytes(&[(7, 2)], &[])?, Some(homeless))?;
+        // The household itself must be there, or the save would not open.
+        let world = world_bytes(&[(7, 2)], &[HOUSEHOLD_RECORD])?;
+        write_world(&path, &world, None)?;
+        assert!(write_world(&path, &world, Some(homeless)).is_err());
         assert!(write_world(&path, &world, Some(PLAYED)).is_err());
         Ok(())
     }
@@ -1627,6 +1653,62 @@ mod tests {
                 "{world} has the menu data of {menu}"
             );
         }
+        Ok(())
+    }
+
+    /// A session that was told to open one folder of a store with other slots.
+    #[test]
+    fn a_program_that_opens_a_revision() -> Result<()> {
+        if std::env::var_os("OPENHOOD_TEST_OPENS_REVISION").is_none() {
+            return Ok(());
+        }
+        let opened = std::env::var_os("OPENHOOD_BOOT_SAVE").context("the opened save")?;
+        let world = |name: &OsStr| -> Result<Vec<u8>> {
+            Ok(fs::read(
+                resolve(name).context("no save")?.join("world.nhd"),
+            )?)
+        };
+        assert_eq!(slot_name(&opened).as_deref(), Some("Family.sims3"));
+        assert_eq!(resolve(&opened).as_deref(), Some(Path::new(&opened)));
+        assert_eq!(world(&opened)?, b"family");
+        for text in ["first", "second"] {
+            save_game(Origin::New(&["world.nhd"]), &opened, |dir| {
+                Ok(fs::write(dir.join("world.nhd"), text)?)
+            })?;
+            assert_eq!(world(&opened)?, text.as_bytes());
+            assert_eq!(world(OsStr::new("Family"))?, text.as_bytes());
+        }
+        assert_eq!(world(OsStr::new("data"))?, b"another");
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_opened_by_its_path_is_not_taken_for_a_slot_of_that_name() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut slots = Slots::open(None, tmp.path().join("saved-slots"))?;
+        for (name, text) in [("Family.sims3", "family"), ("data.sims3", "another")] {
+            slots.publish_from(Origin::New(&["world.nhd"]), name, true, |dir| {
+                Ok(fs::write(dir.join("world.nhd"), text)?)
+            })?;
+        }
+        let family = slots.lookup("Family.sims3")?.context("no family")?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "save_changes::tests::a_program_that_opens_a_revision",
+                "--nocapture",
+            ])
+            .env("OPENHOOD_TEST_OPENS_REVISION", "1")
+            .env("OPENHOOD_BOOT_SCRATCH", tmp.path())
+            .env("OPENHOOD_BOOT_SAVE", family)
+            .env_remove("OPENHOOD_BOOT_SLOT")
+            .env_remove("OPENHOOD_USER_DIR")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 

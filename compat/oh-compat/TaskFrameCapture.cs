@@ -10,7 +10,8 @@ namespace OpenHood.Compat
 {
     /// <summary>
     /// The number of calls that were pending when a method began. A captured method and its restored
-    /// copy keep it in their last local, which is not a slot of the saved frame.
+    /// copy keep it behind the locals of the script, so it is not a slot of the saved frame. The locals
+    /// after it tell with a count of one that a finally block runs because its try block was left.
     /// </summary>
     public struct CaptureDepth
     {
@@ -31,6 +32,8 @@ namespace OpenHood.Compat
             internal IntPtr[] Addresses;
             internal object[] Writes;
             internal SavedTaskFrame Restored;
+            // The call stands in a constructor or in a finally block, where the original lets nothing wait.
+            internal bool RefusesWait;
 
             internal MethodBase Method
             {
@@ -57,6 +60,9 @@ namespace OpenHood.Compat
         private static readonly HashSet<int> delegateSites = new HashSet<int>();
         // What can wait: methods, virtual calls by name, delegate types.
         private static readonly HashSet<string> waiting = new HashSet<string>(StringComparer.Ordinal);
+        // The same with the queries and notifications that wait themselves or through each other. Only the calls
+        // in the places that refuse a wait ask for them.
+        private static readonly HashSet<string> reaching = new HashSet<string>(StringComparer.Ordinal);
         // From each of these to what waits when it does. Emptied with the input metadata.
         private static readonly Dictionary<string, HashSet<string>> callers =
             new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -181,6 +187,8 @@ namespace OpenHood.Compat
             return "d:" + method.DeclaringType.GetElementType().FullName;
         }
 
+        private const string Quiet = "q:";
+
         // A direct call reaches the named method, and a virtual one any method with that name.
         private static string[] Names(MethodReference method, bool dispatched)
         {
@@ -196,11 +204,10 @@ namespace OpenHood.Compat
             if (Sleep(method))
                 return new[] { "sleep" };
             string name = method.Name.Substring(method.Name.LastIndexOf('.') + 1);
-            // Nearly every caller takes the short PlayReaction, which starts a task of its own and never
-            // waits. The longer ones can wait for the end of the gesture.
-            if (name == "ctor" || name == "cctor" || name == "RestoreSavedTaskContext"
-                || (quiet.IsMatch(name) && !(name == "PlayReaction" && method.Parameters.Count > 2)))
+            if (name == "ctor" || name == "cctor" || name == "RestoreSavedTaskContext")
                 return new string[0];
+            if (quiet.IsMatch(name) && !Gesture(method))
+                return new[] { Quiet + name + "/" + method.Parameters.Count };
             string direct = method.DeclaringType.GetElementType().FullName + "::" + method.Name + "/"
                 + method.Parameters.Count;
             if (!dispatched)
@@ -241,7 +248,7 @@ namespace OpenHood.Compat
                     var target = op.Operand as MethodReference;
                     if (target == null)
                         continue;
-                    if (Calls(op) && self.Length != 0)
+                    if (Calls(op) && self.Length != 0 && !StartsOnly(op))
                         foreach (string name in Names(target, op.OpCode == OpCodes.Callvirt))
                             Reach(name, self);
                     else if (op.OpCode == OpCodes.Newobj && op.Previous != null
@@ -261,12 +268,20 @@ namespace OpenHood.Compat
             found.UnionWith(to);
         }
 
-        // A method that waits in a gesture is captured, but the gesture alone makes no caller of it wait.
-        // The game plays gestures in so many places that following them by name would reach ToString, and
-        // with it the writer of a save, which would then take three times as long.
-        private static bool Gesture(string name)
+        // A gesture of the overlay, whose third argument says whether the caller waits for its end. The
+        // other methods with this name queue an action and never wait.
+        private static bool Gesture(MethodReference method)
         {
-            return name.Contains("PlayReaction/");
+            return method.Name == "PlayReaction" && method.Parameters.Count > 2
+                && method.Parameters[2].ParameterType.MetadataType == MetadataType.Boolean;
+        }
+
+        // Most callers do not wait. Following them by name would reach ToString, and with it the writer
+        // of a save, which would then take three times as long.
+        private static bool StartsOnly(Instruction op)
+        {
+            var target = (MethodReference)op.Operand;
+            return Gesture(target) && target.Parameters.Count == 3 && op.Previous.OpCode == OpCodes.Ldc_I4_0;
         }
 
         // Walk back from every sleep to the calls that can reach it. An implementation may come in
@@ -289,20 +304,40 @@ namespace OpenHood.Compat
                 }
             if (!found)
                 return;
+            Follow(waiting, false);
+            Follow(reaching, true);
+        }
+
+        // Beyond a quiet name only quiet names follow, or most of the game would seem to wait.
+        private static void Follow(HashSet<string> found, bool quietToo)
+        {
+            Func<string, bool> isQuiet = name => name.StartsWith(Quiet, StringComparison.Ordinal);
             var next = new Queue<string>(new[] { "sleep", "v:Simulate/0" });
-            waiting.UnionWith(next);
+            found.UnionWith(next);
             var seen = new HashSet<string>(next, StringComparer.Ordinal);
             while (next.Count != 0)
             {
                 HashSet<string> reached;
                 string wait = next.Dequeue();
+                bool only = isQuiet(wait);
                 if (callers.TryGetValue(wait, out reached))
-                    foreach (string name in reached.Where(name => (!Gesture(wait) || Gesture(name)) && seen.Add(name)))
+                    foreach (string name in reached.Where(name =>
+                        (isQuiet(name) ? quietToo : !only) && seen.Add(name)))
                     {
-                        waiting.Add(name);
+                        found.Add(name);
                         next.Enqueue(name);
                     }
             }
+        }
+
+        // Every foreach disposes its enumerator in a finally block, and none of them waits.
+        private static bool OfFramework(MethodDefinition owner, Instruction call)
+        {
+            var target = (MethodReference)call.Operand;
+            var type = target.Name != "Dispose" || call.Previous == null ? target.DeclaringType
+                : call.Previous.OpCode == OpCodes.Constrained ? (TypeReference)call.Previous.Operand
+                : OperandTypeOf(owner, call.Previous) ?? target.DeclaringType;
+            return type.Namespace == "System" || type.GetElementType().FullName.StartsWith("System.", StringComparison.Ordinal);
         }
 
         // The image that is loaded keeps its own code, so no offset map may stay for it.
@@ -405,10 +440,17 @@ namespace OpenHood.Compat
             if (AssemblyRewriter.IsUnread(module))
                 return false;
             bool changed = false;
-            foreach (var method in Bodies(module).Where(method => !method.IsConstructor))
+            foreach (var method in Bodies(module))
             {
-                var calls = new HashSet<Instruction>(method.Body.Instructions.Where(op => Calls(op)
-                    && Names((MethodReference)op.Operand, op.OpCode == OpCodes.Callvirt).Any(waiting.Contains)));
+                var calls = new HashSet<Instruction>(method.Body.Instructions.Where(op =>
+                {
+                    if (!Calls(op) || StartsOnly(op))
+                        return false;
+                    var names = Names((MethodReference)op.Operand, op.OpCode == OpCodes.Callvirt);
+                    return !method.IsConstructor && names.Any(waiting.Contains)
+                        || (method.IsConstructor || Finals(method.Body, op).Any()) && names.Any(reaching.Contains)
+                            && !OfFramework(method, op);
+                }));
                 if (calls.Count != 0)
                     changed |= Instrument(method, calls, image);
             }
@@ -417,6 +459,19 @@ namespace OpenHood.Compat
             dispatchedNames.Clear();
             helperModule = null;
             return changed;
+        }
+
+        // The finally blocks that an instruction stands in.
+        private static IEnumerable<ExceptionHandler> Finals(Mono.Cecil.Cil.MethodBody body, Instruction op)
+        {
+            return body.ExceptionHandlers.Where(handler => handler.HandlerType == ExceptionHandlerType.Finally
+                && Within(op, handler.HandlerStart, handler.HandlerEnd));
+        }
+
+        // The offsets are those of the input image.
+        private static bool Within(Instruction op, Instruction start, Instruction end)
+        {
+            return op.Offset >= start.Offset && (end == null || op.Offset < end.Offset);
         }
 
         private static bool Unsupported(TypeReference type)
@@ -484,10 +539,24 @@ namespace OpenHood.Compat
                 return false;
             var depth = new VariableDefinition(method.Module.ImportReference(typeof(CaptureDepth)));
             body.Variables.Add(depth);
+            var left = new Dictionary<ExceptionHandler, VariableDefinition>();
             foreach (var pair in captures)
             {
                 var call = original[ordinals[pair.Key]];
-                targets.Add(Head(call), InstrumentCall(method, slots, depth, call, pair.Key, before, after));
+                var refusing = new List<Instruction>();
+                if (method.IsConstructor)
+                    refusing.Add(Instruction.Create(OpCodes.Call, Helper(method.Module, "Left")));
+                foreach (var final in Finals(body, call))
+                {
+                    VariableDefinition flag;
+                    if (!left.TryGetValue(final, out flag))
+                    {
+                        left.Add(final, flag = new VariableDefinition(depth.VariableType));
+                        body.Variables.Add(flag);
+                    }
+                    refusing.Add(Instruction.Create(OpCodes.Ldloc, flag));
+                }
+                targets.Add(Head(call), InstrumentCall(method, slots, depth, call, pair.Key, refusing, before, after));
             }
             // A throw bypasses the normal Leave after the call, here or below a call that is not followed.
             // The exception object, when present, stays below the helper argument.
@@ -497,6 +566,23 @@ namespace OpenHood.Compat
                 Lead(before, handler.HandlerStart, new List<Instruction>
                     { load, Instruction.Create(OpCodes.Call, Helper(method.Module, "Unwind")) });
                 targets[handler.HandlerStart] = load;
+            }
+            // The original marks a finally block that a leave runs, and not the last one that an exception runs.
+            foreach (var pair in left)
+            {
+                var final = pair.Key;
+                var clear = Instruction.Create(OpCodes.Ldloca, pair.Value);
+                Lead(before, final.TryStart, new List<Instruction>
+                    { clear, Instruction.Create(OpCodes.Initobj, pair.Value.VariableType) });
+                targets[final.TryStart] = clear;
+                foreach (var leave in original.Where(op => (op.OpCode == OpCodes.Leave || op.OpCode == OpCodes.Leave_S)
+                    && Within(op, final.TryStart, final.TryEnd)
+                    && !Within((Instruction)op.Operand, final.TryStart, final.TryEnd)))
+                {
+                    var set = Instruction.Create(OpCodes.Call, Helper(method.Module, "Left"));
+                    Lead(before, leave, new List<Instruction> { set, Instruction.Create(OpCodes.Stloc, pair.Value) });
+                    targets[leave] = set;
+                }
             }
             body.Instructions.Clear();
             // No branch leads here, so a loop to the first instruction keeps the depth.
@@ -736,8 +822,8 @@ namespace OpenHood.Compat
         }
 
         private static Instruction InstrumentCall(MethodDefinition method, TypeReference[] slots,
-            VariableDefinition depth, Instruction call, int site, Dictionary<Instruction, List<Instruction>> before,
-            Dictionary<Instruction, List<Instruction>> after)
+            VariableDefinition depth, Instruction call, int site, List<Instruction> refusing,
+            Dictionary<Instruction, List<Instruction>> before, Dictionary<Instruction, List<Instruction>> after)
         {
             var module = method.Module;
             var il = new List<Instruction>();
@@ -783,6 +869,11 @@ namespace OpenHood.Compat
                 il.Add(Instruction.Create(OpCodes.Ldnull));
             il.Add(Instruction.Create(OpCodes.Ldloc, depth));
             il.Add(Instruction.Create(OpCodes.Call, Helper(module, "Enter")));
+            foreach (var load in refusing)
+            {
+                il.Add(load);
+                il.Add(Instruction.Create(OpCodes.Call, Helper(module, "Refuse")));
+            }
 
             // The pending call's return value stays beneath the write-back arguments.
             Lead(before, Head(call), il);
@@ -836,6 +927,28 @@ namespace OpenHood.Compat
             }
             active.Add(new Activation { Site = site, Handle = method, Owner = owner,
                 Receiver = receiver, Values = values, Addresses = addresses, Evaluation = collected });
+        }
+
+        /// <summary>The mark of a finally block that runs because its try block was left.</summary>
+        public static CaptureDepth Left()
+        {
+            return new CaptureDepth { Count = 1 };
+        }
+
+        /// <summary>Lets nothing wait below the call that was entered last, if the mark is set.</summary>
+        public static void Refuse(CaptureDepth left)
+        {
+            active[active.Count - 1].RefusesWait |= left.Count != 0;
+        }
+
+        /// <summary>Whether a constructor or a finally block is among the pending calls.</summary>
+        internal static bool RefusesWait()
+        {
+            if (active != null)
+                foreach (var entry in active)
+                    if (entry.RefusesWait)
+                        return true;
+            return false;
         }
 
         /// <summary>Restore the caller's record when execution starts inside a nested pending call.</summary>

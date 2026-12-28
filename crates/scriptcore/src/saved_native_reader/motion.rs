@@ -1233,8 +1233,9 @@ fn keeps_manager(object: &super::NativeObjectState, into_world: bool) -> Option<
 }
 
 /// An object that was hung on a holder goes over to the manager of the holder
-/// and takes along what hangs on it. A holder in no manager leaves the choice
-/// to the place of the object. The Location has followed the holder already.
+/// and takes along what hangs on it, also when no manager held it. A holder in
+/// no manager leaves the choice to the place of the object. The Location has
+/// followed the holder already. This does not bring the object into the scene.
 #[cfg(native_stubs)]
 pub(super) fn join_holder(reader: &mut Reader, guid: u64, holder: u64) {
     let destination = |reader: &Reader| {
@@ -1264,15 +1265,8 @@ pub(super) fn join_holder(reader: &mut Reader, guid: u64, holder: u64) {
     let Some(children) = joining_children(reader, guid, manager) else {
         return;
     };
-    let held = super::manager_of_object(reader, guid);
-    if held == Some(0) {
-        // Entering a manager would also be what brings it into the scene.
-        super::placement::trace("attach", || {
-            format!("object={guid:016X} reason=no_manager holder={holder:016X}")
-        });
-        return;
-    }
-    let own = (held != Some(manager)).then_some(guid);
+    let own = (super::manager_of_object(reader, guid) != Some(manager)).then_some(guid);
+    reader.unmanaged.remove(&guid);
     for id in own.into_iter().chain(children) {
         let object = (reader.world.handle_for_guid(id)).and_then(|handle| reader.world.get(handle));
         let Some(location) = object.and_then(|object| object.location) else {

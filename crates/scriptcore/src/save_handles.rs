@@ -296,14 +296,14 @@ fn read_saved_objects(id: u32) -> Result<()> {
     let household = slot
         .active_household()
         .context("read active household metadata")?;
-    let lot_key = slot
-        .active_lot_key(household.lot_id)
-        .filter(|_| household.household_id != 0 && household.lot_id != 0)
-        .context("no active household or matching active lot")?;
+    let lot_key = slot.start_lot(household)?;
     let package = slot.active_world_package();
     let objects = slot.active_world_objects()?;
     let graph = save_objects::parse(&objects).context("index saved script objects")?;
-    let saved_household = save_objects::household::read_active_household(&graph, household)
+    // The town editor saves a game that no household is played in.
+    let saved_household = (household.household_id != 0)
+        .then(|| save_objects::household::read_active_household(&graph, household))
+        .transpose()
         .context("match active household in saved script objects")?;
     let _ = writeln!(
         io::stdout().lock(),
@@ -311,7 +311,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         graph.record_count(),
         graph.class_count(),
         graph.resource_key_count(),
-        saved_household.member_ids.len(),
+        saved_household.as_ref().map_or(0, |saved| saved.member_ids.len()),
     );
     let staged = saved_world_objects::parse(&package, &graph)
         .and_then(|saved| stage_native_world(saved, slot, &graph))
@@ -427,7 +427,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
             &stream,
             Some(&staged.reader),
             household,
-            &saved_household,
+            saved_household.as_ref(),
             staged.deferred_catalog_changes,
             &staged.new_scripts,
         )?;
@@ -443,7 +443,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
             let handle = reader.handle();
             *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
                 source,
-                household_lot: household.lot_id,
+                household_lot: lot_key.instance,
                 managed,
                 reader,
                 objn_substitutions: objn_substitutions.filter(|_| verification.is_ok()),

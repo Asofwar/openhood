@@ -1967,6 +1967,39 @@ fn an_object_in_a_slot_joins_the_manager_of_its_holder() {
     });
 }
 
+/// An effect that a script has just made, and an object that a script took out
+/// of its manager, are in none until they are hung on something.
+#[test]
+fn an_object_in_no_manager_joins_that_of_its_holder() {
+    use crate::saved_native_reader::{
+        move_object_to_manager, object_manager_id, remove_object_from_manager, slot_links, swarm,
+        writer,
+    };
+    with_lot(|_| {
+        let [holder, removed] = [(); 2].map(|()| slot_holder(None));
+        let effect = swarm::create(Some("clothesChangeChild".to_owned()));
+        let mut readers = READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().lot_ids.insert(LOT);
+        drop(readers);
+        move_object_to_manager(holder, LOT);
+        remove_object_from_manager(removed);
+        for object in [effect, removed] {
+            assert_eq!(object_manager_id(object), 0);
+            assert_eq!(slot_links::attach_to_slot(object, holder, 45, 0, 0), 0);
+            assert_eq!(object_manager_id(object), LOT);
+        }
+        // The script makes its effect anew after a load, so a save has none.
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let written = |guid| {
+            let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+            writer::placements::writing_manager(reader, object)
+        };
+        assert_eq!(written(effect), None);
+        assert_eq!(written(removed).map(|(manager, _)| manager), Some(LOT));
+    });
+}
+
 /// Whether the lot search takes the empty tile (1, 0) for the Sim.
 fn tile_is_empty(package: &Package) -> bool {
     let mut query = request();
