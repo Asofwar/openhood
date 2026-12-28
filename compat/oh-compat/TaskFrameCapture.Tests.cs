@@ -227,6 +227,49 @@ public sealed class GestureAct : Act
     }
 }
 
+// Waits in the places where the original refuses them, and next to those places.
+public sealed class RefusedWaits
+{
+    private sealed class Built
+    {
+        internal Built(uint ticks) { Sims3.SimIFace.Simulator.Sleep(ticks); }
+    }
+
+    private static void Rest(uint ticks) { Sims3.SimIFace.Simulator.Sleep(ticks); }
+    // A name that the capture does not follow for a save.
+    private static void Cleanup(uint ticks) { Rest(ticks); }
+
+    private static void Leave(bool fail)
+    {
+        try
+        {
+            Rest(1);
+            if (fail)
+                throw new InvalidOperationException();
+        }
+        finally { Rest(fail ? 2u : 102u); Cleanup(fail ? 2u : 102u); }
+        Rest(3);
+    }
+
+    public void Simulate()
+    {
+        for (int lap = 0; lap < 4; ++lap)
+        {
+            try { Leave(lap % 2 == 1); }
+            catch (InvalidOperationException) { Rest(4); }
+        }
+        new Built(105);
+        try { Rest(6); }
+        finally
+        {
+            try { Rest(107); }
+            finally { Rest(108); }
+            Rest(109);
+        }
+        Rest(10);
+    }
+}
+
 // An action that runs two more through the same guarded method: one that never waits, one that does.
 [Serializable]
 public sealed class NestedAct : Act
@@ -863,6 +906,28 @@ public static class TaskFrameCaptureTests
         var catching = Activator.CreateInstance(loaded.GetType("CatchingWorker"));
         catching.GetType().GetMethod("Simulate").Invoke(catching, null);
         Require(handled && snapshot.Invoke(null, new object[] { true }) == null, "no abandoned frame after catch");
+        var refuses = typeof(TaskFrameCapture).GetMethod("RefusesWait", BindingFlags.Static | BindingFlags.NonPublic);
+        var order = new List<string>();
+        loaded.GetType("Sims3.SimIFace.Simulator").GetField("OnSleep").SetValue(null, (Action<uint>)(ticks =>
+        {
+            order.Add(ticks.ToString());
+            Require((bool)refuses.Invoke(null, null) == ticks > 100, "the original lets nothing wait at " + ticks);
+        }));
+        var refused = Activator.CreateInstance(loaded.GetType("RefusedWaits"));
+        refused.GetType().GetMethod("Simulate").Invoke(refused, null);
+        Require(string.Join(",", order.ToArray()) == "1,102,102,3,1,2,2,4,1,102,102,3,1,2,2,4,105,6,107,108,109,10",
+            "every wait ran: " + string.Join(",", order.ToArray()));
+        // An object that a script creates runs inside that call. The creator may wait again after it.
+        var create = typeof(ManagedTaskBridge).GetMethod("RunCreation", BindingFlags.Static | BindingFlags.NonPublic);
+        Func<Func<bool>, object> creation = body => create.Invoke(null, new object[] { body });
+        Require(!ManagedTaskBridge.RefusesWait(true), "a script may wait");
+        creation(() =>
+        {
+            creation(() => ManagedTaskBridge.RefusesWait(false));
+            Require(ManagedTaskBridge.RefusesWait(false), "a created script may not, also after it created another");
+            return true;
+        });
+        Require(!ManagedTaskBridge.RefusesWait(true), "its creator still may");
         Kept(loaded, "PlainAct", 3, "[012]");
         Kept(loaded, "DelegateAct", 3, "[sFast0sFast1sFast2]");
         Kept(loaded, "RestAct", 2, "[rr]");

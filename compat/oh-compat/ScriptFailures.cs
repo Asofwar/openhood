@@ -115,7 +115,7 @@ namespace OpenHood.Compat
 
         private static bool IsRefusedWait(Exception cause)
         {
-            return cause.GetType() == typeof(Exception)
+            return (cause.GetType() == typeof(Exception) || cause is ManagedTaskBridge.WaitRefused)
                 && cause.Message.StartsWith("Attempting to yield in a non-yielding context", StringComparison.Ordinal);
         }
 

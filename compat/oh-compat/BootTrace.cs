@@ -2048,7 +2048,8 @@ namespace OpenHood.Compat
                 // The original notes what a script throws here and destroys the object.
                 try
                 {
-                    if (!new ScriptErrorObserver(proxy).CreateLogic(createLogic, className, guid))
+                    if (!ManagedTaskBridge.RunCreation(() =>
+                        new ScriptErrorObserver(proxy).CreateLogic(createLogic, className, guid)))
                         return 0;
                 }
                 catch (TargetInvocationException error)
