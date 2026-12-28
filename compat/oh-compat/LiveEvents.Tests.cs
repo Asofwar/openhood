@@ -1047,7 +1047,7 @@ public static class LiveEventsTests
         foreach (byte[] image in images)
             assemblies.Add(Assembly.Load(AssemblyRewriter.Rewrite(image)));
         var compat = typeof(BootTrace).Assembly;
-        foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable", "LiveEventWorld", "LiveEventHousehold" })
+        foreach (string name in new[] { "LiveGame", "LiveEventSteps", "LiveEventTable", "LiveEventWorld", "LiveEventSea", "LiveEventHousehold" })
             RuntimeHelpers.RunClassConstructor(compat.GetType("OpenHood.Compat." + name, true).TypeHandle);
         object game = Activator.CreateInstance(compat.GetType("OpenHood.Compat.LiveGame", true), Any, null,
             new object[] { assemblies.ToArray(), null }, null);
@@ -1081,7 +1081,8 @@ public static class LiveEventsTests
             "ProductVersion/EP1 EP2 EP3 EP4 EP5 EP6 EP7 EP8 EP9 EP10 EP11", "Weather/Rain", "Season/Summer",
             "GameObjectHitType/Terrain", "Utilities.TimeUnit/Hours Minutes", "OutfitCategories/Everyday",
             "Situations.Party+PartyType/NpcParty", "Careers.OccupationNames/Business", "Interactions.InteractionPriorityLevel/UserDirected High",
-            "Core.Terrain+TeleportMeHere", "Interfaces.IMagicGnomeEvil",
+            "Core.Terrain+TeleportMeHere", "Interfaces.IMagicGnomeEvil", "Objects.MarineLife.Shark", "Scuba.ScubaDiving",
+            "Skills.SkillNames/ScubaDiving", "FindGoodLocationBooleans/AllowOnSlopes AllowInSea",
             "Objects.HobbiesSkills.ChemistryLab+DiscoverPotion", "Objects.HobbiesSkills.Inventing.InventionWorkbench+Invent",
             "Objects.Miscellaneous.TimePortal", "Services.TimeTravelerSituation", "PrecipitationIntensity/Light Moderate Heavy", "Weather/Snow RevivingSprinkle",
             "Seasons.SeasonsDebugFlag/TemperatureOverride", "Autonomy.CommodityKind/Temperature", "Roles.Role+RoleType/Deer Raccoon Tourist Paparazzi",

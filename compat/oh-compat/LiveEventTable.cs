@@ -188,23 +188,12 @@ namespace OpenHood.Compat
         private static readonly LiveMember Spawned = LiveMember.Value("Abstracts.ObjectSpawner", "mObjectSet");
 
         // 8. The sea.
-        private static readonly LiveMember NewAttack = LiveMember.Constructor("Controllers.KrakenAttackParams",
-            "Interfaces.IBoat");
-        private static readonly LiveMember KrakenAttack = LiveMember.Method("Controllers.KrakenManager",
-            "KrakenAttackOneShot", "Object");
-        private static readonly LiveMember AttackSucceeded = LiveMember.Value("Controllers.KrakenAttackParams",
-            "AttackSucceeded");
-        private static readonly LiveMember InWorldNow = LiveMember.Value(GameObject, "InWorld");
-        private static readonly LiveMember Closed = LiveMember.Value(GameObject, "InteractionsDisabled");
-        private static readonly LiveMember Driver = LiveMember.Value("Objects.Vehicles.Boat", "Driver");
         private static readonly LiveMember DivingLot = LiveMember.Value("Core.Lot", "IsDivingLot");
         private static readonly LiveMember RequestMermaid = LiveMember.Method(Mermaids, "RequestNPCMermaidToDiveLot",
             "Core.Lot", "Single");
         private static readonly LiveMember MermaidRequests = LiveMember.Value(Mermaids, "sNPCMermaidDiveLotRequests");
         private static readonly LiveMember MermaidHousehold = LiveMember.Value("CAS.Household", "MermaidHousehold");
         private static readonly LiveMember Members = LiveMember.Value("CAS.Household", "SimDescriptions");
-        private static readonly LiveMember SharkAttack = LiveMember.Value(
-            "Objects.MarineLife.Shark+DEBUG_AttackAndKillMySim", "Singleton");
 
         // 9. Health, life and work.
         private static readonly LiveMember HealthOf = LiveMember.Value(Description, "HealthManager");
@@ -397,9 +386,9 @@ namespace OpenHood.Compat
                 object sim = LiveEventSteps.Selected(run);
                 LiveEventSteps.Interact(run, NeighborLitter, sim, sim);
             }),
-            new LiveEventEntry("kraken", 8, "EP10 and a boat over deep water", Kraken),
+            new LiveEventEntry("kraken", 8, "EP10, a boat and deep water near it", LiveEventSea.Kraken),
             new LiveEventEntry("mermaid", 8, "EP10 and a diving lot", Mermaid),
-            new LiveEventEntry("shark", 8, "EP10 and a shark in the world: a diving lot with a diver", Shark),
+            new LiveEventEntry("shark", 8, "EP10 and a selected Sim that dives, see go:diving", Shark),
             new LiveEventEntry("alarm", 9, "an alarm of the game whose method has this name", RingAlarm),
             new LiveEventEntry("buff-end", 9, "a moodlet of the selected Sim that ends by itself", EndBuff),
             new LiveEventEntry("illness", 9, "EP8 and a Sim that is no toddler, immune, vaccinated or sick lately", Illness),
@@ -910,32 +899,6 @@ namespace OpenHood.Compat
             return LiveGame.Items(((IDictionary)game.Get(Spawned, spawner)).Keys);
         }
 
-        private static void Kraken(LiveEvent run)
-        {
-            LiveEventSteps.Pack(run, "EP10");
-            var game = run.Game;
-            var boats = new List<object>(game.Objects("Objects.Vehicles.Boat")).FindAll(item => game.Is(InWorldNow, item)
-                && !game.Is(Closed, item) && !game.Type("Objects.Vehicles.BoatTaxi").IsInstanceOfType(item));
-            LiveEventSteps.Require(run, boats.Count != 0, "no boat in the world, apart from the taxi");
-            // The game says nothing when it finds no place for the attack. A
-            // boat it takes is closed for other interactions first.
-            foreach (object boat in boats)
-            {
-                object attack = game.Call(NewAttack, null, boat);
-                game.Call(KrakenAttack, null, attack);
-                if (!game.Is(AttackSucceeded, attack) && !game.Is(Closed, boat))
-                    continue;
-                run.Follow(() => new[] { game.Get(Driver, boat) }, () =>
-                    LiveEventSteps.IsDestroyed(run, boat) ? run.End("the boat is gone")
-                    : game.Is(AttackSucceeded, attack) ? "the kraken took the boat"
-                    : game.Is(Closed, boat) ? "the driver brings the boat to the place of the attack"
-                    : run.End("the driver did not reach the place of the attack"));
-                return;
-            }
-            throw run.Refuse("none of " + boats.Count
-                + " boats lies in water deep enough or has a driver to bring it there");
-        }
-
         private static void Mermaid(LiveEvent run)
         {
             LiveEventSteps.Pack(run, "EP10");
@@ -963,13 +926,7 @@ namespace OpenHood.Compat
 
         private static void Shark(LiveEvent run)
         {
-            LiveEventSteps.Pack(run, "EP10");
-            object sim = LiveEventSteps.Selected(run);
-            object shark = new List<object>(run.Game.Objects("Objects.MarineLife.Shark")).Find(item =>
-                ReferenceEquals(run.Game.Get(LiveEventSteps.LotCurrent, item),
-                    run.Game.Get(LiveEventSteps.LotCurrent, sim)));
-            LiveEventSteps.Require(run, shark != null, "no shark on the lot of the selected Sim");
-            LiveEventSteps.Interact(run, SharkAttack, shark, sim);
+            object sim = LiveEventSea.Shark(run);
             Dying(run, sim, run.Game.Description(sim));
         }
 
