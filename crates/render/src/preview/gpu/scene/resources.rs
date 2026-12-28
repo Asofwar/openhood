@@ -52,12 +52,20 @@ pub(super) struct MaterialPipelines {
     /// The main colour pass draws the solid parts of a Sim without back faces.
     pub sims: Option<SimPipelines>,
     pub billboards: RenderPipeline,
+    /// `regular` and `billboards` for the rugs of the main colour pass.
+    pub rugs: [Option<RenderPipeline>; 2],
     pub meteor_shadow: Option<RenderPipeline>,
     pub terrain: Option<RenderPipeline>,
     pub baked_terrain_fog: Option<RenderPipeline>,
     pub baked_lot: Option<RenderPipeline>,
     pub depth_only: bool,
 }
+
+/// A rug has the height of its floor, and the game draws it one step of the
+/// depth buffer nearer. Here the clip space depths of a wide lot are rounded
+/// by up to 1.5e-5, so one step would leave holes. This is about a millimetre
+/// for a camera five metres away.
+const RUG_NEARER: f64 = 4e-5;
 
 /// Mixes a fading surface with the scene by the opacity in the blend constant.
 /// The target alpha stays the bloom mask of the scene behind.
@@ -122,15 +130,28 @@ pub(super) struct Mixing {
     /// The faces it leaves out.
     cull: Option<Face>,
     writes_depth: bool,
+    /// See `nearer` of the shader.
+    nearer: f64,
+}
+
+impl Mixing {
+    /// Replaces the target where it is nearer, like a pipeline without mixing.
+    fn solid() -> Self {
+        Self {
+            blend: None,
+            stencil: StencilState::default(),
+            cull: None,
+            writes_depth: true,
+            nearer: 0.,
+        }
+    }
 }
 
 impl From<BlendState> for Mixing {
     fn from(blend: BlendState) -> Self {
         Self {
             blend: Some(blend),
-            stencil: StencilState::default(),
-            cull: None,
-            writes_depth: true,
+            ..Self::solid()
         }
     }
 }
@@ -330,6 +351,7 @@ impl Resources {
                 stencil,
                 cull,
                 writes_depth,
+                ..Mixing::solid()
             };
             scene_pipeline(
                 device,
@@ -361,6 +383,20 @@ impl Resources {
         };
         let color = MaterialPipelines {
             sims: Some(sims(None, no_stencil())),
+            rugs: [false, true].map(|billboards| {
+                Some(scene_pipeline(
+                    device,
+                    &color_layout,
+                    &shader,
+                    ("shaded_scene", vertex_entry(billboards)),
+                    None,
+                    &vertex_layouts(billboards),
+                    Some(Mixing {
+                        nearer: RUG_NEARER,
+                        ..Mixing::solid()
+                    }),
+                ))
+            }),
             baked_lot: Some(baked_lot.clone()),
             baked_terrain_fog: Some(scene_pipeline(
                 device,
@@ -424,7 +460,7 @@ impl Resources {
                 blend: Some(FADED),
                 stencil: once_per_pixel(),
                 cull: Some(hidden),
-                writes_depth: true,
+                ..Mixing::solid()
             })
         };
         let faded_model = FadedModel {
@@ -839,6 +875,7 @@ fn scene_pipelines(
 ) -> MaterialPipelines {
     MaterialPipelines {
         sims: None,
+        rugs: [None, None],
         meteor_shadow: None,
         regular: scene_pipeline(
             device,
@@ -894,13 +931,21 @@ pub(super) fn scene_pipeline(
     } else {
         (DEPTH, &color[..], DepthBiasState::default())
     };
+    // The other vertex programs do not use this constant.
+    let nearer = (mixing.as_ref())
+        .filter(|mixing| mixing.nearer != 0.)
+        .map(|mixing| ("nearer", mixing.nearer));
+    let nearer: Vec<_> = nearer.into_iter().collect();
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(entry),
         layout: Some(layout),
         vertex: VertexState {
             module: shader,
             entry_point: Some(vertex),
-            compilation_options: Default::default(),
+            compilation_options: PipelineCompilationOptions {
+                constants: &nearer,
+                ..Default::default()
+            },
             buffers,
         },
         primitive: PrimitiveState {

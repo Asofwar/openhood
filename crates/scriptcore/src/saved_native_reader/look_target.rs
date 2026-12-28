@@ -181,7 +181,7 @@ pub(super) fn resolve(
 
 type Frame = [[f32; 4]; 3];
 
-fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
+pub(super) fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
     crate::object_factory::saved_or_catalog(key)?
         .with_context(|| format!("missing LookAt animation resource {key}"))
 }
@@ -384,7 +384,7 @@ pub(super) mod tests {
         instance: 7,
     };
 
-    fn owner() -> NativeObjectState {
+    pub(in crate::saved_native_reader) fn owner() -> NativeObjectState {
         NativeObjectState {
             guid: 11,
             group: 1,
@@ -454,7 +454,7 @@ pub(super) mod tests {
     }
 
     /// Bones 2 and 3. Bone 2 is the opposite of both.
-    pub(in crate::saved_native_reader) fn rig() -> Vec<u8> {
+    pub(crate) fn rig() -> Vec<u8> {
         let mut data: Vec<_> = [4u32, 2, 2]
             .into_iter()
             .flat_map(u32::to_le_bytes)

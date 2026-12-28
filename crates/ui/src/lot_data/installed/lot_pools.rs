@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
     catalog_foundation,
-    lot::{self, floors, room_grid},
+    lot::{self, floors},
     rcol::Mesh,
     texture, types,
 };
@@ -39,10 +39,9 @@ struct Cell {
     products: [i32; 4],
     /// Height of the floor of that storey.
     floor: f32,
-    indoors: bool,
 }
 
-/// Reads the foundations below each storey, with the rooms above them.
+/// Reads the foundations below each storey.
 pub(super) fn read(
     package: &Package,
     lot: &lot::Description<'_>,
@@ -90,30 +89,15 @@ pub(super) fn read(
                 at,
                 products,
                 floor,
-                indoors: false,
             });
-        }
-    }
-    if !pools.cells.is_empty() {
-        let read = |type_id, group| {
-            let key = lot::companion_key(key, type_id);
-            super::resource(package, Tgi { group, ..key })
-        };
-        let index = room_grid::parse_index(&read(types::ROOM_INDEX, room_grid::INDEX_GROUP)?)?;
-        let rooms = read(types::LOT_GRID, room_grid::GROUP)?;
-        let rooms = room_grid::parse(&rooms)?;
-        for cell in &mut pools.cells {
-            cell.indoors = rooms
-                .cell(cell.level, cell.at[0], cell.at[1])
-                .is_some_and(|ids| ids.iter().all(|id| !index.exterior.contains(id)));
         }
     }
     Ok(pools)
 }
 
 impl Pools {
-    /// The water by storey: positions in the frame of the lot, UVs in world XZ
-    /// and 1 in normal.x indoors.
+    /// The water by storey: positions in the frame of the lot and UVs in
+    /// world XZ.
     pub(in crate::lot_data) fn meshes(&self, vfs: &Vfs) -> Result<BTreeMap<u32, PreparedMesh>> {
         if self.cells.is_empty() {
             return Ok(BTreeMap::new());
@@ -139,8 +123,7 @@ impl Pools {
             for [x, z] in [[x, z], [x, z + 1], [x + 1, z + 1], [x + 1, z]] {
                 let [x, z] = [x as f32, z as f32];
                 mesh.positions.push([x, cell.floor - BELOW_FLOOR, z]);
-                mesh.normals
-                    .push([f32::from(u8::from(cell.indoors)), 0., 0.]);
+                mesh.normals.push([0., 1., 0.]);
                 mesh.uvs.push(super::lot_water::world_xz(
                     self.origin,
                     self.heading,
@@ -212,7 +195,7 @@ mod tests {
     }
 
     /// A lot of two cells by one with a cellar, whose foundations are `decks`,
-    /// layer by layer. The second cell of the ground floor is a room.
+    /// layer by layer.
     fn pools(version: u16, decks: &[[[i32; 4]; 2]]) -> Result<Pools> {
         let mut writer = PackageWriter::new();
         let layers = decks.len() as u32;
@@ -223,15 +206,6 @@ mod tests {
             .flat_map(|p| p.to_le_bytes());
         let key = floors::deck_foundation_key(LOT);
         writer.add(key, &grid([2, 1, layers], cells), false)?;
-        let labels = [[0_u16; 4], [0; 4], [0; 4], [7; 4], [0; 4], [0; 4]];
-        let labels = labels.into_iter().flatten().flat_map(u16::to_le_bytes);
-        let group = room_grid::GROUP;
-        let room = lot::companion_key(key, types::LOT_GRID);
-        writer.add(Tgi { group, ..room }, &grid([2, 1, 3], labels), false)?;
-        let index = [9, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0];
-        let group = room_grid::INDEX_GROUP;
-        let room = lot::companion_key(key, types::ROOM_INDEX);
-        writer.add(Tgi { group, ..room }, &index, false)?;
         let package = Package::from_bytes(writer.finish()?)?;
         let heights = grid(
             [3, 2, 3],
@@ -269,8 +243,6 @@ mod tests {
         );
         assert!(yard.positions.iter().all(|&[_, y, _]| y == 2.75));
         assert_eq!(yard.uvs[2], [101., 201.]);
-        let indoors: Vec<_> = yard.normals.iter().map(|normal| normal[0]).collect();
-        assert_eq!(indoors, [0., 0., 0., 0., 1., 1., 1., 1.]);
         // Another storey keeps its own mesh, without the platform beside it.
         assert_eq!(levels[&2].positions[0], [1., 5.75, 0.]);
         assert_eq!(levels[&2].indices.len(), 6);

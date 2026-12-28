@@ -24,12 +24,11 @@ struct PoolVertex {
     @location(0) coarse_uv: vec2<f32>,
     @location(1) fine_uv: vec2<f32>,
     @location(2) toward_eye: vec3<f32>,
-    @location(3) @interpolate(flat) indoors: f32,
 }
 
 @vertex
 fn pool_vertex(
-    @location(0) position: vec3<f32>, @location(1) room: vec3<f32>, @location(2) world_xz: vec2<f32>,
+    @location(0) position: vec3<f32>, @location(2) world_xz: vec2<f32>,
 ) -> PoolVertex {
     let seconds = pool.eye.w;
     return PoolVertex(
@@ -37,7 +36,6 @@ fn pool_vertex(
         world_xz * vec2(1.0, 1.2) + seconds * vec2(0.02, 0.03),
         world_xz * vec2(0.6, 0.8) + seconds * vec2(0.043, 0.03),
         rotate_y(pool.eye.xyz - position, pool.yaw_bloom.xy),
-        room.x,
     );
 }
 
@@ -65,9 +63,9 @@ fn shaded_pool(input: PoolVertex) -> @location(0) vec4<f32> {
     let mirror = reflect(-eye, normalize(wave));
     let sky = textureSample(sky_strength, edge_sampler, mirror).x
         * textureSample(mirror_probe, mirror_sampler, mirror).rgb;
-    // Outdoors only raindrops bend the light, and none are drawn on the water.
-    let indoor_wave = normalize(wave + vec3(0.0, 2.0, 0.0));
-    let bend = select(vec3(0.0, 1.0, 0.0), indoor_wave, input.indoors != 0.0);
+    // The rings of raindrops take the place of these ripples outdoors in the
+    // rain, and none are drawn yet.
+    let bend = normalize(wave + vec3(0.0, 2.0, 0.0));
 
     let screen = input.position.xy / vec2<f32>(textureDimensions(snapshot));
     let below = scene_below(screen + 0.06 * bend.xz);

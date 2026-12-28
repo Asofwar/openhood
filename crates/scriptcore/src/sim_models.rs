@@ -434,6 +434,8 @@ struct Pending {
     request: character_assembly::CharacterRequest,
     character: game_character::GameCharacter,
     rig: bool,
+    #[cfg(native_stubs)]
+    pose: Option<Arc<crate::sim_builder::bones::Pose>>,
 }
 
 /// Opens an outfit, resolves its parts and queues their geometry.
@@ -483,12 +485,17 @@ fn queue(
         .rig_key()
         .is_some_and(|rig| server.vfs().find(&rig).is_some());
     let request = character_assembly::request_installed(server, &character.spec)?;
+    // The parts of an outfit also place the bones that things hang on.
+    #[cfg(native_stubs)]
+    let pose = crate::sim_builder::bones::build(server.vfs(), &character).map(Arc::new);
     Ok(Pending {
         guid,
         outfit_bytes,
         request,
         character,
         rig,
+        #[cfg(native_stubs)]
+        pose,
     })
 }
 
@@ -537,7 +544,7 @@ fn drain(mut pending: Vec<Pending>, summary: &mut Summary, mut deliver: impl FnM
                     character: Arc::new(queued.character),
                     scene: Arc::new(scene),
                     #[cfg(native_stubs)]
-                    pose: None,
+                    pose: queued.pose,
                     #[cfg(native_stubs)]
                     cas_material: None,
                 }))
@@ -894,6 +901,64 @@ pub(crate) mod tests {
             &root.path().join("idx"),
         )?;
         visit_retained_model(model, &vfs)?;
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn the_parts_of_a_saved_outfit_place_the_bones_things_hang_on() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let package = root.path().join("parts.package");
+        let (body, bond) = (key(types::CASP, 1), key(types::BONE_DELTA, 1));
+        let rig = key(types::RIG, 15_012_745_806_786_706_619);
+        let mut writer = PackageWriter::new();
+        // The part has a mesh, and its last links name the bone table.
+        let mut part = part_bytes(5, key(types::GEOM, 1));
+        let bones = part.len() - 17 - 2;
+        part.splice(bones..=bones, [1, 1]);
+        part[4] += 1;
+        part[bones + 3] = 2;
+        part.extend(bond.instance.to_le_bytes());
+        words(&mut part, &[bond.group, bond.type_id]);
+        writer.add(body, &part, false)?;
+        writer.add(key(types::GEOM, 1), &mesh_bytes(), false)?;
+        // Bone 3 rests at (1, 0.5, 0).
+        writer.add(rig, &crate::saved_native_reader::look_target_rig(), false)?;
+        let mut table = Vec::new();
+        words(
+            &mut table,
+            &[3, 1, 0, 0, 1, 1, 0, types::BONE_DELTA, 0, 44, 52],
+        );
+        words(&mut table, &[1, 1, 3]);
+        let moved = [1f32, 0.25, 0.5];
+        table.extend(moved.into_iter().chain([0.; 7]).flat_map(f32::to_le_bytes));
+        writer.add(bond, &table, false)?;
+        std::fs::write(&package, writer.finish()?)?;
+        let vfs = Vfs::with_cache(vec![Source::new(package, 0)], &root.path().join("idx"))?;
+        let mut server = AssetServer::new(vfs, 1, 1 << 20)?;
+        character_assembly::register(&mut server)?;
+
+        let queued = queue(
+            &server,
+            1,
+            key(types::SIMO, 2),
+            outfit(vec![body]),
+            Vec::new(),
+        )?;
+        let mut built = None;
+        drain(vec![queued], &mut Summary::default(), |_, state| {
+            built = Some(state)
+        });
+        let Some(State::Built(model)) = built else {
+            anyhow::bail!("the model is not built");
+        };
+        assert_eq!(model.rig(None), Some(rig));
+        let offsets: Vec<_> = model
+            .adjustments(server.vfs())
+            .into_iter()
+            .map(|item| (item.delta.hash, item.weight, item.delta.translation))
+            .collect();
+        assert_eq!(offsets, [(3, 1., [0., -0.25, 0.5])]);
         Ok(())
     }
 

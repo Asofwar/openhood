@@ -1,4 +1,5 @@
-//! Borrowed snapshot of a saved object's local clock-bone rotations.
+//! Borrowed snapshot of the bones that clocks, transform channels and the clips
+//! of held objects move.
 use std::ffi::c_void;
 
 /// A single animated bone evaluated for the frame's stock world time.
