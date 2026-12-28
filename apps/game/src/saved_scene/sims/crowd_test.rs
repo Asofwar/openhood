@@ -35,12 +35,9 @@ fn has(list: &Mutex<BTreeSet<u64>>, outfit: u64) -> bool {
 }
 
 fn rig() -> Result<pose::Rig> {
-    Ok(pose::Rig {
-        skeleton: oh_anim::Skeleton::from_json(
-            br#"{"version":1,"joints":[{"id":23,"name":"root"}]}"#,
-        )?,
-        adjustments: Vec::new(),
-    })
+    Ok(pose::Rig::new(oh_anim::Skeleton::from_json(
+        br#"{"version":1,"joints":[{"id":23,"name":"root"}]}"#,
+    )?))
 }
 
 /// What the worker builds instead of reading a rig and an outfit.

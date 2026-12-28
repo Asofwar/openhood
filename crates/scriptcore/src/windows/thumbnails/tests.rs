@@ -380,6 +380,37 @@ fn an_unfinished_placeholder_shows_its_own() {
     assert!(registry.shown_key(0).is_none());
 }
 
+/// The script asks for one picture after another, each with the one it shows
+/// as the placeholder, and drops the old image.
+#[test]
+fn a_long_edit_keeps_only_the_pictures_it_still_shows() {
+    let mut registry = WindowRegistry::new();
+    let mut shown = 0;
+    let request_next = |registry: &mut WindowRegistry, shown: &mut u32| {
+        let mut req = request();
+        req.placeholder = *shown;
+        let image = Thumbnail::new(0, req, &Sizes::default(), None).unwrap();
+        let next = registry.register_thumbnail(image).unwrap();
+        registry.release_image(*shown);
+        *shown = next;
+    };
+    let picture = State::Packed(Arc::from(&[1u8][..]));
+    for _ in 0..5 {
+        request_next(&mut registry, &mut shown);
+        assert!(registry.images.len() <= 2);
+        registry.publish_thumbnails(vec![(vec![(shown, 0)], picture.clone())]);
+        assert_eq!(registry.images.len(), 1);
+    }
+    for _ in 0..5 {
+        request_next(&mut registry, &mut shown);
+        registry.publish_thumbnails(vec![(vec![(shown, 0)], State::Failed)]);
+        // The last good picture stays behind the one that failed.
+        assert_eq!(registry.images.len(), 2);
+    }
+    registry.release_image(shown);
+    assert!(registry.images.is_empty());
+}
+
 #[test]
 fn malformed_and_truncated_ini_data_stays_bounded() {
     for bytes in [

@@ -193,22 +193,19 @@ fn read_cached(source: Source, frame: u64) -> Result<PoseSignature> {
 }
 
 fn root_rig() -> Result<pose::Rig> {
-    Ok(pose::Rig {
-        skeleton: oh_anim::Skeleton::from_json(
-            br#"{"version":1,"joints":[{"id":23,"name":"root"}]}"#,
-        )?,
-        adjustments: Vec::new(),
-    })
+    Ok(pose::Rig::new(oh_anim::Skeleton::from_json(
+        br#"{"version":1,"joints":[{"id":23,"name":"root"}]}"#,
+    )?))
 }
 
 #[test]
 fn cached_live_actor_reposes_when_only_its_joint_rotation_changes() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let vfs = held_clip(scratch.path())?;
-    let rig = root_rig()?;
+    let mut rig = root_rig()?;
     let read = |frame| read_cached(Source::V3(live_source), frame);
     let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
-    let palette = |signature: &PoseSignature| {
+    let mut palette = |signature: &PoseSignature| {
         rig.palette(
             &vfs,
             &signature.samples,
@@ -335,10 +332,10 @@ extern "system" fn complete_source(
 fn v4_reposes_a_cached_model_when_only_the_final_joint_position_changes() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let vfs = held_clip(scratch.path())?;
-    let rig = root_rig()?;
+    let mut rig = root_rig()?;
     let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
     let read = |frame| read_cached(Source::V4(complete_source), frame);
-    let palette =
+    let mut palette =
         |s: &PoseSignature| rig.palette(&vfs, &s.samples, &s.rotations, &s.translations, placement);
     let first = read(1)?;
     let second = read(2)?;

@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{error::Error, fmt};
 
 use crate::scheduler::{CreatedWorker, FirstPermit, Phase, ScheduleError, Scheduler, TaskId};
@@ -52,9 +53,14 @@ struct Shared {
     state: Mutex<State>,
     /// Signalled when the running task gives up its permit.
     released: Condvar,
+    /// Counts the signals of `released`, so the engine loop can watch for one
+    /// without the lock.
+    releases: AtomicU64,
+    /// How long the engine loop watches before it sleeps.
+    watch: Duration,
     /// Returns of a parked worker from its wait, granted or not.
     #[cfg(test)]
-    wakeups: std::sync::atomic::AtomicU64,
+    wakeups: AtomicU64,
 }
 
 struct State {
@@ -70,7 +76,26 @@ struct Registration {
     permit: Arc<Condvar>,
 }
 
+/// Most tasks of a pass give their permit back within microseconds, and a
+/// thread that went to sleep takes longer than that to come back.
+const WATCH: Duration = Duration::from_micros(50);
+
 impl Shared {
+    /// Tells the engine loop that the permit may be free.
+    fn release(&self) {
+        self.releases.fetch_add(1, Ordering::Release);
+        self.released.notify_all();
+    }
+
+    /// Returns soon after a release later than the `seen` ones, or when the
+    /// time to watch is over. Only a hint: the state decides.
+    fn watch_release(&self, seen: u64, limit: Duration) {
+        let start = Instant::now();
+        while self.releases.load(Ordering::Acquire) == seen && start.elapsed() < limit {
+            std::hint::spin_loop();
+        }
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
         self.state.lock().map_err(|_| TaskRuntimeError::Poisoned)
     }
@@ -94,6 +119,13 @@ impl TaskRuntime {
                     registrations: BTreeMap::new(),
                 }),
                 released: Condvar::new(),
+                releases: AtomicU64::new(0),
+                // The task needs a processor of its own meanwhile, and so do
+                // the renderer and the window.
+                watch: match std::thread::available_parallelism() {
+                    Ok(processors) if processors.get() >= 4 => WATCH,
+                    _ => Duration::ZERO,
+                },
                 #[cfg(test)]
                 wakeups: Default::default(),
             }),
@@ -220,6 +252,13 @@ impl TaskRuntime {
         let (state, _) = {
             #[cfg(feature = "tracy")]
             let _span = wait_span("oh-scripthost::driver_idle_wait");
+            // A release counts after it changed the state, so the one this
+            // waits for is still to come.
+            let seen = self.shared.releases.load(Ordering::Acquire);
+            drop(state);
+            self.shared
+                .watch_release(seen, self.shared.watch.min(timeout));
+            let state = self.shared.lock()?;
             self.shared
                 .released
                 .wait_timeout_while(state, timeout, |state| state.scheduler.running().is_some())
@@ -299,9 +338,7 @@ impl TaskWorker {
                 .wait(state)
                 .map_err(|_| TaskRuntimeError::Poisoned)?;
             #[cfg(test)]
-            self.shared
-                .wakeups
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.shared.wakeups.fetch_add(1, Ordering::Relaxed);
         }
         Ok(state.scheduler.running() == Some(self.id))
     }
@@ -320,7 +357,7 @@ impl Drop for TaskWorker {
             }
             state.registrations.remove(&self.id);
         }
-        self.shared.released.notify_all();
+        self.shared.release();
     }
 }
 
@@ -364,7 +401,7 @@ impl RunningTask {
         {
             let mut state = shared.lock()?;
             state.scheduler.wait_for_external(id)?;
-            shared.released.notify_all();
+            shared.release();
         }
         let result = operation();
         let mut state = shared.lock()?;
@@ -380,7 +417,7 @@ impl RunningTask {
         state.scheduler.finish(self.worker.id)?;
         state.registrations.remove(&self.worker.id);
         self.worker.retired = true;
-        self.worker.shared.released.notify_all();
+        self.worker.shared.release();
         Ok(())
     }
 
@@ -391,7 +428,7 @@ impl RunningTask {
         let shared = &self.worker.shared;
         let mut state = shared.lock()?;
         transition(&mut state.scheduler, self.worker.id)?;
-        shared.released.notify_all();
+        shared.release();
         self.worker.wait_for_permit(state)
     }
 }
@@ -399,7 +436,6 @@ impl RunningTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::{sync::mpsc, thread};
 
     const TIMEOUT: Duration = Duration::from_secs(5);

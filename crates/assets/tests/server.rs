@@ -168,8 +168,9 @@ fn a_refused_request_is_renewed_when_it_fits() -> anyhow::Result<()> {
     assert_eq!(server.metrics().loads, 2, "there is still no room");
     drop(first);
     server.renew(&mut waiting);
-    server.renew(&mut other);
     assert!(matches!(await_state(&waiting), AssetState::Ready(_)));
+    // The value is there by now and fills the budget; it still serves both.
+    server.renew(&mut other);
     assert!(matches!(await_state(&other), AssetState::Ready(_)));
     assert_eq!(server.metrics().loads, 3, "one load for both holders");
     Ok(())

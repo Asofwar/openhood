@@ -3582,7 +3582,10 @@ enum FrameSide {
 #[cfg(native_stubs)]
 fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> FrameSide {
     let (width, depth) = (max_x - 0.5, max_z - 0.5);
-    if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+    // A cast and not `fract`, which calls the C library here. Every lot of the
+    // town is compared for each point.
+    let whole = |side: f32| side as i32 as f32 == side;
+    if min_x != -0.5 || min_z != -0.5 || !whole(width) || !whole(depth) {
         return FrameSide::Open(None);
     }
     let sides = [x, width - x, z, depth - z];
@@ -6565,7 +6568,7 @@ fn route_dynamic_footprint(
 ) {
     use oh_world::native_objects::DynamicFootprintKind;
     if kind == DynamicFootprintKind::Private {
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(owner);
         if reader.world.dynamic_footprint(owner, true).is_some() {
             motion::place_private(reader, owner, anywhere);
         } else if let Some(routing) = reader.routing.as_mut() {
@@ -6581,7 +6584,7 @@ fn route_dynamic_footprint(
         motion::contour_changed(reader, owner, anywhere, had);
         return;
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(owner);
     // Either change shows a hidden footprint again.
     if footprints::is_hidden(reader, owner) {
         footprints::set_registered(reader, owner, true);

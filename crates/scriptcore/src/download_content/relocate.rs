@@ -7,9 +7,9 @@ use super::{
     directory::Directory,
     export_bin, household, inventory, remap,
 };
-use oh_dbpf::{Package, Tgi};
+use oh_dbpf::{IndexEntry, Package, Tgi};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -17,26 +17,34 @@ use std::{
 pub(super) static TRAVEL: Mutex<Entries> = Mutex::new(BTreeMap::new());
 
 pub(super) enum Source<'a> {
-    Library(&'a Package),
+    Library(&'a Package, HashMap<Tgi, &'a IndexEntry>),
     Memory(&'a Entries),
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    /// Notes where each key of `package` lies. An import asks for almost all
+    /// of its many thousand resources one by one.
+    pub(super) fn library(package: &'a Package) -> Self {
+        let mut streams = HashMap::with_capacity(package.entries().len());
+        for entry in package.entries().iter().filter(|e| e.has_stream()) {
+            // Of two streams under one key the first counts.
+            streams.entry(entry.tgi).or_insert(entry);
+        }
+        Self::Library(package, streams)
+    }
+
     pub(super) fn get(&self, key: Tgi) -> Option<Arc<[u8]>> {
         match self {
-            Self::Library(package) => {
-                let entry = package
-                    .entries()
-                    .iter()
-                    .find(|e| e.tgi == key && e.has_stream())?;
-                Some(Arc::from(package.read(entry).ok()?.into_owned()))
+            Self::Library(package, streams) => {
+                let bytes = package.read(streams.get(&key)?).ok()?;
+                Some(Arc::from(bytes))
             }
             Self::Memory(items) => items.get(&key).cloned(),
         }
     }
     pub(super) fn keys(&self) -> Vec<Tgi> {
         match self {
-            Self::Library(package) => package
+            Self::Library(package, _) => package
                 .entries()
                 .iter()
                 .filter(|e| e.has_stream())
@@ -78,6 +86,7 @@ fn relocate_inner(
     let mut pending: Vec<_> = keys.into_iter().collect();
     let mut remapped = BTreeMap::new();
     let mut data = BTreeMap::new();
+    let mut installed = None;
     while let Some(old) = pending.pop() {
         if old.type_id == 0 || remapped.contains_key(&old) {
             continue;
@@ -89,7 +98,8 @@ fn relocate_inner(
         {
             old
         } else {
-            remap::fresh(old, |key| reserved.contains(key))?
+            let installed = installed.get_or_insert_with(remap::installed_keys);
+            remap::fresh_beside(old, installed, |key| reserved.contains(key))?
         };
         remapped.insert(old, key);
         reserved.insert(key);
@@ -176,7 +186,7 @@ fn import(source: Source<'_>) -> Option<u64> {
 }
 pub(crate) fn from_library(name: Option<OsString>) -> u64 {
     name.and_then(|v| export_bin::package(&v))
-        .and_then(|package| import(Source::Library(&package)))
+        .and_then(|package| import(Source::library(&package)))
         .unwrap_or(0)
 }
 pub(crate) fn from_travel() -> u64 {
@@ -190,6 +200,30 @@ pub(crate) fn from_travel() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edited package keeps a key whose stream it took away.
+    #[test]
+    fn a_package_answers_only_for_keys_with_a_stream() {
+        let key = |instance| Tgi {
+            type_id: 11,
+            group: 0,
+            instance,
+        };
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(key(1), b"one", false).unwrap();
+        writer.add(key(2), b"two", true).unwrap();
+        let package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        let package = package
+            .with_overlay([(key(1), None), (key(3), Some(b"three".to_vec()))])
+            .unwrap();
+        let source = Source::library(&package);
+        assert_eq!(source.get(key(1)), None);
+        assert_eq!(source.get(key(2)).as_deref(), Some(&b"two"[..]));
+        assert_eq!(source.get(key(3)).as_deref(), Some(&b"three"[..]));
+        assert_eq!(source.get(key(4)), None);
+        assert_eq!(source.keys(), [key(2), key(3)]);
+    }
+
     #[test]
     fn copy_moves_only_members_of_the_selected_family() {
         let mut src = Entries::new();
