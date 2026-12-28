@@ -398,11 +398,12 @@ mod tests {
                     continue;
                 }
             };
-            let _mount = save_resource_scope::mount_saved_world(
-                std::sync::Arc::new(oh_dbpf::Package::open(&path)?),
-                None,
-                None,
-            )?;
+            let mounted = Arc::new(oh_dbpf::Package::open(&path)?);
+            let identity = Some(crate::world_name::for_world(&mounted, &name)?);
+            let _mount = save_resource_scope::mount_saved_world(mounted.clone(), identity, None)?;
+            // Without the grid every route of the world is refused.
+            let grid = world.reader.initialize_grid(&mounted, identity);
+            grid.with_context(|| format!("water routes of {name}"))?;
             world.reader.shape_decks();
             // The stairs of a test world have other areas than words.
             let unknown = crate::saved_native_reader::placement::tests::unanswered_areas();

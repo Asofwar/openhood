@@ -130,7 +130,36 @@ impl WaterMap<'_> {
     }
 }
 
+/// The hash of the name of Egypt.
+const EGYPT: i32 = 0x0859_db48;
+/// Outlines in Egypt that the original closes for boats and swimmers. They are
+/// part of the game itself, no resource of the world has them.
+const EGYPT_PLACES: [[[f32; 2]; 4]; 3] = [
+    [[666., 1014.], [667., 1010.], [679., 1025.], [679., 1029.]],
+    [
+        [1827., 1171.],
+        [1879., 1156.],
+        [1907., 1207.],
+        [1861., 1215.],
+    ],
+    [
+        [1898., 1167.],
+        [1912., 1150.],
+        [1920., 1160.],
+        [1909., 1176.],
+    ],
+];
+
 impl WorldGrid {
+    /// Remove the water of places that the game closes in the world of the name.
+    pub(super) fn exclude_places(&mut self, world: i32, extents: [f32; 4]) {
+        if world == EGYPT {
+            for outline in &EGYPT_PLACES {
+                self.exclude(extents, outline);
+            }
+        }
+    }
+
     /// Remove water under a world object before numbering the remaining regions.
     pub(super) fn exclude(&mut self, extents: [f32; 4], polygon: &[[f32; 2]]) {
         let Some([x0, z0, x1, z1]) = super::bounds(polygon) else {

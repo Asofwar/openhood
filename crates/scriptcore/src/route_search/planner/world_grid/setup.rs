@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use oh_formats::{objd, types};
 
 use super::{bounds, shore::Coast, water::WaterMap, WorldGrid};
@@ -134,10 +134,6 @@ impl WorldGrid {
         world: &SavedSearchWorld<'_>,
         identity: WorldIdentity,
     ) -> Result<PreparedGrid> {
-        ensure!(
-            identity.name != 0x0859_db48,
-            "missing world-specific water exclusion outline"
-        );
         let routing = world.routing.context("missing world routing data")?;
         let water = WaterMap {
             extents: routing.extents.context("missing water routing extents")?,
@@ -182,6 +178,7 @@ impl WorldGrid {
             .map_err(|_| anyhow::anyhow!("cannot sample water routing coverage"))?;
         grid.widen();
         grid.exclude_objects(world, water.extents)?;
+        grid.exclude_places(identity.name, water.extents);
         grid.label_regions();
         grid.prepare_layers();
         for lot in world.lots.iter().filter(|lot| !lot.special) {
