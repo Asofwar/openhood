@@ -213,6 +213,8 @@ impl Stage {
                 ..Default::default()
             },
         };
+        // Whole pictures are compared, so the water stands still.
+        self.lot.pools.ripples = Default::default();
         self.lot.draw(
             (&self.device, &self.queue),
             &self.preview,

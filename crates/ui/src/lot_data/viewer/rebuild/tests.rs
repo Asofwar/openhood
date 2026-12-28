@@ -101,6 +101,8 @@ impl Bench {
             light: SceneLight::default(),
         };
         let gpu = (&self.device, &self.queue);
+        // Whole pictures are compared, so the water stands still.
+        lot.pools.ripples = Default::default();
         let (status, _) = lot.draw(
             gpu,
             &self.preview,
