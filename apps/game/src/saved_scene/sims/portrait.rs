@@ -411,6 +411,18 @@ fn camera_for_radius(
 }
 
 impl Lens {
+    /// A fitted camera cuts close to the part. A placed one shows all between
+    /// its widest limits, as the body around a part may stand closer.
+    fn depths(&self, distance: f32, radius: f32) -> [f32; 2] {
+        if !self.fit {
+            return [self.near[0], self.far[1]];
+        }
+        [
+            ((distance - radius) * 0.99).clamp(self.near[0], self.near[1]),
+            ((distance + radius) * 1.01).clamp(self.far[0], self.far[1]),
+        ]
+    }
+
     fn view(&self, center: Vec3, radius: f32, size: [u32; 2]) -> Result<CameraView> {
         let (eye, target, distance) = if self.fit {
             let distance = radius / (0.5 * self.fov).sin() * self.scale;
@@ -422,10 +434,7 @@ impl Lens {
                 (center - self.offset).dot(self.direction),
             )
         };
-        let depths = [
-            ((distance - radius) * 0.99).clamp(self.near[0], self.near[1]),
-            ((distance + radius) * 1.01).clamp(self.far[0], self.far[1]),
-        ];
+        let depths = self.depths(distance, radius);
         CameraView::look_at_with_horizontal_fov(
             eye.into(),
             target.into(),

@@ -249,6 +249,20 @@ fn a_part_stands_before_the_camera_with_the_most_exact_name() -> Result<()> {
 }
 
 #[test]
+fn a_placed_camera_sees_all_that_lies_between_its_limits() -> Result<()> {
+    let depths = |fit| -> Result<[f32; 2]> {
+        let ini = format!("[A]\nPositionFromScale = {fit}");
+        let lens = lens(ini.as_bytes(), name_hash("A"))?.context("no section")?;
+        Ok(lens.depths(1.5, 0.5))
+    };
+    // A fitted camera keeps to the part, a placed one also shows the body
+    // that stands closer than the part does.
+    assert_eq!(depths(true)?, [0.99, 2.02]);
+    assert_eq!(depths(false)?, [0.1, 1000.]);
+    Ok(())
+}
+
+#[test]
 fn a_section_without_a_field_of_view_has_the_one_of_the_game() -> Result<()> {
     let fov = |line| -> Result<f32> {
         let ini = format!("[A]\nView = (0,0,-1)\n{line}");
