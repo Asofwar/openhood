@@ -113,10 +113,10 @@ fn moon_color(input: BodyVertex) -> @location(0) vec4<f32> {
     let surface = textureSample(moon_surface, smooth_mips, input.uv);
     let normal = 2.0 * textureSample(moon_normals, clamped, input.uv).b - 1.0;
     if sea_distance(sky_far(input.clip_xyw)) < 0.0 { discard; }
-    // The rim fades into the sky behind it.
+    // The rim fades into the sky behind it, and the picture is clear round it.
     let light = clamp(2.0 * normal, 0.0, 1.0) * sky.halo_and_moon.w;
     let behind = sky_gradient_color(to_scene(normalize(input.world)));
-    return vec4(mix(behind, surface.rgb, light), surface.a * light + light);
+    return vec4(mix(behind, surface.rgb, light), surface.a);
 }
 
 struct CloudVertex {

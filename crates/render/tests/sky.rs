@@ -60,8 +60,11 @@ impl Stage {
         let normals = image(1, &[[128, 128, 255, 255]]);
         let (red, green) = (image(1, &[[255, 0, 0, 255]]), image(1, &[[0, 255, 0, 255]]));
         let clouds = image(2, &[BLACK, WHITE]);
+        // Round the disc the picture is clear, and the normals face the viewer.
+        let clear = image(1, &[[0; 4]]);
         let mut moons = [red.as_slice(); 8];
         moons[2] = &green;
+        moons[3] = &clear;
         self.renderer.upload_sky_material(
             (&self.device, &self.queue),
             &SkyMaterialSource {
@@ -182,6 +185,8 @@ fn the_sun_and_the_moon_stand_opposite_each_other() -> Result<()> {
     };
     assert_color("halo", look(beside, glowing)?, [0.1, 0.1, 0.6]);
     assert_color("moon", look(-toward_sun(), sun)?, [0., 1., 0.]);
+    let clear = SkyBodies { phase: 3, ..sun };
+    assert_color("round the moon", look(-toward_sun(), clear)?, [SKY; 3]);
     let pale = SkyBodies { moon: 0.5, ..sun };
     assert_color("pale moon", look(-toward_sun(), pale)?, [0.05, 0.55, 0.05]);
     let full = SkyBodies { phase: 0, ..sun };
