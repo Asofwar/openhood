@@ -3158,6 +3158,12 @@ impl OpenLot {
                     .any(|state| matches!(state, ObjectStatus::Loading))
                 {
                     probe.capture = (face > 0).then_some((views, light, face));
+                    if frame.waits_for_memory {
+                        // The probe draws once it has everything. Until then its
+                        // images go to the card, or they would fill the memory.
+                        let held = self.object_gpu.prepare(gpu, preview, &frame)?;
+                        probe.objects.set_left_out(held.stats.omitted_by_budget);
+                    }
                     return Ok(());
                 }
                 let view = &views[face];
@@ -3506,6 +3512,10 @@ impl OpenLot {
             casters.as_ref(),
             self.picking.placements(),
         )?;
+        self.objects.set_left_out(
+            prepared.stats.omitted_by_budget
+                + (prepared_casters.as_ref()).map_or(0, |draw| draw.stats.omitted_by_budget),
+        );
         let mut world_terrain_shadow_casters = 0;
         let terrain_shadow = world_shadow
             .zip(prepared_casters)

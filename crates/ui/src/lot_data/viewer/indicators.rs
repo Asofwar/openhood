@@ -105,6 +105,10 @@ impl OpenLot {
             };
             *model = match handle.state() {
                 AssetState::Loading => continue,
+                AssetState::Failed(_) if handle.is_refused() => {
+                    self.assets.renew(handle);
+                    continue;
+                }
                 AssetState::Failed(error) => Model::Failed(error),
                 AssetState::Ready(object) => {
                     let Some(lod) = object

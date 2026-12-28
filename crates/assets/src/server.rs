@@ -18,7 +18,30 @@ use oh_vfs::Vfs;
 type Value = Arc<dyn Any + Send + Sync>;
 type Decoder = Arc<dyn Fn(&Vfs, Tgi) -> Result<LoadedAsset<Value>> + Send + Sync>;
 type Key = (TypeId, Tgi);
-type Entry = OnceLock<std::result::Result<Value, Arc<str>>>;
+type Entry = OnceLock<std::result::Result<Value, Failure>>;
+
+/// Why a request has no value.
+struct Failure {
+    error: Arc<str>,
+    /// Set when the resource is sound and only found no room.
+    refusal: Option<Refusal>,
+}
+
+/// A decoded value that would have fitted beside fewer pinned ones.
+#[derive(Clone, Copy)]
+struct Refusal {
+    bytes: usize,
+    distance: f32,
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self {
+            error: error.into(),
+            refusal: None,
+        }
+    }
+}
 
 /// A decoded asset and the bytes it holds while resident.
 pub struct LoadedAsset<T> {
@@ -97,12 +120,24 @@ impl<T> Handle<T> {
     }
 }
 
+impl<T> Handle<T> {
+    fn refusal(&self) -> Option<Refusal> {
+        self.entry.as_deref()?.get()?.as_ref().err()?.refusal
+    }
+
+    /// Whether the resource only waits for memory. [`AssetServer::renew`] asks
+    /// for it again.
+    pub fn is_refused(&self) -> bool {
+        self.refusal().is_some()
+    }
+}
+
 impl<T: Send + Sync + 'static> Handle<T> {
     /// Returns the current state without waiting for the worker.
     pub fn state(&self) -> AssetState<T> {
         match self.entry.as_deref().and_then(Entry::get) {
             None => AssetState::Loading,
-            Some(Err(error)) => AssetState::Failed(error.clone()),
+            Some(Err(failure)) => AssetState::Failed(failure.error.clone()),
             Some(Ok(value)) => match Arc::clone(value).downcast() {
                 Ok(value) => AssetState::Ready(AssetRef {
                     value,
@@ -180,7 +215,8 @@ impl AssetServer {
     /// Starts workers with a strict limit on admitted decoded payloads.
     ///
     /// Idle entries can be evicted. A decode that cannot fit alongside pinned
-    /// entries reports failure. Worker scratch allocations are outside this limit.
+    /// entries reports failure; [`Self::renew`] asks for it again when they are
+    /// gone. Worker scratch allocations are outside this limit.
     /// These servers load scenery while the game runs, so of the
     /// workers of all of them only one at a time does not yield to it.
     pub fn with_resident_limit(vfs: Vfs, workers: usize, budget_bytes: usize) -> Result<Self> {
@@ -259,7 +295,9 @@ impl AssetServer {
                 key,
                 shared: Weak::new(),
                 entry: Some(Arc::new(OnceLock::from(Err(
-                    "no decoder registered for this asset type".into(),
+                    "no decoder registered for this asset type"
+                        .to_owned()
+                        .into(),
                 )))),
                 kind: PhantomData,
             };
@@ -320,6 +358,32 @@ impl AssetServer {
         }
     }
 
+    /// Repeats a request that found no room, as soon as the assets in use leave
+    /// enough. Every other handle stays as it is.
+    pub fn renew<T: Send + Sync + 'static>(&self, handle: &mut Handle<T>) {
+        let Some(refusal) = handle.refusal() else {
+            return;
+        };
+        {
+            let mut cache = self.shared.cache.lock().unwrap();
+            let pinned: usize = (cache.records.values())
+                .filter(|record| Arc::strong_count(&record.entry) > 1)
+                .map(|record| record.bytes)
+                .sum();
+            if pinned.saturating_add(refusal.bytes) > cache.metrics.budget_bytes {
+                return;
+            }
+            // Others may still hold the refused request; they renew their own.
+            let same = |record: &Record| {
+                (handle.entry.as_ref()).is_some_and(|entry| Arc::ptr_eq(entry, &record.entry))
+            };
+            if cache.records.get(&handle.key).is_some_and(same) {
+                cache.records.remove(&handle.key);
+            }
+        }
+        *handle = self.load_at_distance(handle.key.1, refusal.distance);
+    }
+
     /// Returns a consistent snapshot of the cache counters and accounting.
     pub fn metrics(&self) -> Metrics {
         let cache = self.shared.cache.lock().unwrap();
@@ -336,7 +400,9 @@ impl Drop for AssetServer {
         cache.stopping = true;
         for item in std::mem::take(&mut cache.queue) {
             if let Some(record) = cache.records.remove(&item.key) {
-                let _ = record.entry.set(Err("asset server stopped".into()));
+                let _ = record
+                    .entry
+                    .set(Err("asset server stopped".to_owned().into()));
             }
         }
         self.shared.available.notify_all();
@@ -369,7 +435,7 @@ impl Shared {
     fn run(&self) {
         loop {
             let mut cache = self.cache.lock().unwrap();
-            let (key, entry, decoder) = loop {
+            let (key, distance, entry, decoder) = loop {
                 if cache.stopping {
                     return;
                 }
@@ -379,7 +445,7 @@ impl Shared {
                     let entry = Arc::downgrade(&record.entry);
                     cache.metrics.loads += 1;
                     cache.running += 1;
-                    break (item.key, entry, decoder);
+                    break (item.key, item.distance, entry, decoder);
                 }
                 cache = self.available.wait(cache).unwrap();
             };
@@ -410,6 +476,7 @@ impl Shared {
             }
             let mut evicted = Vec::new();
             let mut rejected = None;
+            let mut refusal = None;
             let value = decoded.and_then(|asset| {
                 if self.strict {
                     if let Some(limit) = cache.metrics.budget_bytes.checked_sub(asset.bytes) {
@@ -420,6 +487,10 @@ impl Shared {
                 let Some(total) =
                     total.filter(|&bytes| !self.strict || bytes <= cache.metrics.budget_bytes)
                 else {
+                    refusal = (asset.bytes <= cache.metrics.budget_bytes).then_some(Refusal {
+                        bytes: asset.bytes,
+                        distance: f32::from_bits(distance),
+                    });
                     rejected = Some(asset.value);
                     anyhow::bail!("resident asset budget exceeded");
                 };
@@ -431,9 +502,10 @@ impl Shared {
             if value.is_err() && Arc::strong_count(&record.entry) == 1 {
                 cache.records.remove(&key);
             } else {
-                let _ = record
-                    .entry
-                    .set(value.map_err(|error| format!("{error:#}").into()));
+                let _ = record.entry.set(value.map_err(|error| Failure {
+                    error: format!("{error:#}").into(),
+                    refusal,
+                }));
             }
             evicted.extend(cache.trim());
             drop(cache);
