@@ -233,20 +233,20 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<PositionV1>> {
     let Some(reader) = readers.active.as_ref() else {
         return Some(out);
     };
-    let held = super::super::held_pose::frame(reader, lot);
-    for held in &held {
-        let moved = held.translations();
+    let posed = super::super::clip_pose::frame(reader, lot);
+    for posed in &posed {
+        let moved = posed.translations();
         out.extend(moved.into_iter().map(|(bone, translation)| PositionV1 {
-            guid: held.guid,
-            rig_instance: held.rig.instance,
-            rig_group: held.rig.group,
+            guid: posed.guid,
+            rig_instance: posed.rig.instance,
+            rig_group: posed.rig.group,
             bone,
             translation,
         }));
     }
     for (&guid, component) in &reader.components {
-        // The pose of a held object has the moves of its controller in it.
-        if held.iter().any(|held| held.guid == guid) {
+        // The pose of a clip has the moves of the controller in it.
+        if posed.iter().any(|posed| posed.guid == guid) {
             continue;
         }
         let Some(controller) = component.controller() else {

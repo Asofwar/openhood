@@ -341,7 +341,7 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
-    held_poses: held_pose::Cache,
+    clip_poses: clip_pose::Cache,
     #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
     #[cfg(native_stubs)]
@@ -529,13 +529,13 @@ pub(crate) use crate::resources::{sim_outfit_rig_key, sim_rig_key};
 #[cfg(native_stubs)]
 pub(super) use created_sim::{stage_sim, CreatedSim};
 #[cfg(native_stubs)]
+mod clip_pose;
+#[cfg(native_stubs)]
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod footsteps;
-#[cfg(native_stubs)]
-mod held_pose;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -997,7 +997,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             look_bindings: Default::default(),
             #[cfg(native_stubs)]
-            held_poses: Default::default(),
+            clip_poses: Default::default(),
             #[cfg(native_stubs)]
             slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2594,13 +2594,13 @@ pub(super) fn clock_frame(lot: u64, seconds: f32) -> Option<Vec<crate::clock_fra
             controller.frame_tracks(guid, seconds, &mut tracks);
         }
     }
-    for held in held_pose::frame(reader, lot) {
-        let turned = held.rotations();
+    for posed in clip_pose::frame(reader, lot) {
+        let turned = posed.rotations();
         tracks.extend(turned.into_iter().map(|(bone, rotation)| {
             crate::clock_frame::ClockTrackV1 {
-                guid: held.guid,
-                rig_instance: held.rig.instance,
-                rig_group: held.rig.group,
+                guid: posed.guid,
+                rig_instance: posed.rig.instance,
+                rig_group: posed.rig.group,
                 bone,
                 rotation,
             }
