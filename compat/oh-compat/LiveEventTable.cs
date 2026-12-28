@@ -686,10 +686,12 @@ namespace OpenHood.Compat
                 kind = LiveEventSteps.Choose(run, names, null);
             object service = services.Find(item => game.Get(ServiceKind, item).ToString() == kind);
             LiveEventSteps.Require(run, service != null, "this town has no service " + kind);
-            LiveEventSteps.Require(run, !(bool)game.Call(Requested, service, lot)
-                && !(bool)game.Call(Assigned, service, lot), kind + " is on the way to the lot already");
+            // The mail and the newspaper of a new day are often on the way by themselves.
+            bool coming = (bool)game.Call(Requested, service, lot) || (bool)game.Call(Assigned, service, lot);
             LiveEventSteps.Situations(run, "Services.ServiceSituation", () =>
             {
+                if (coming)
+                    return;
                 if (kind == "Repoman")
                     game.Set(Delinquent, game.Get(Household, sim), 5000);
                 game.Call(RequestService, service, lot, true, game.Guid(sim));
@@ -698,7 +700,7 @@ namespace OpenHood.Compat
                 // Some services answer only under a condition of their own.
                 : run.End("the game took or kept no request for " + kind),
                 item => ReferenceEquals(game.Get(ServiceOf, item), service)
-                    && ReferenceEquals(game.Get(SituationLot, item), lot));
+                    && ReferenceEquals(game.Get(SituationLot, item), lot), coming);
         }
 
         // The game offers each cause only with its expansion and to its kind of Sim.

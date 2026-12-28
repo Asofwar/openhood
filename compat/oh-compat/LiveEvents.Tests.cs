@@ -114,14 +114,18 @@ public static class LiveEventsTests
         Stop(events);
         Require(Log.Count == 0, "an event ends once");
 
-        // A situation that was there before belongs to nobody's request.
+        // A situation that was there before belongs to nobody's request, but a
+        // service that is on the way already is followed and not asked again.
         events = Request("burglar,repo-man");
         var repo = Service.Add("Repoman");
         new ServiceSituation(repo, ada.LotHome) { Worker = thief };
-        Service.Add("Burglar").IsRequested = true;
+        burglar = Service.Add("Burglar");
+        burglar.IsRequested = true;
+        new BurglarSituation(burglar, ada.LotHome) { Worker = thief };
         Observe(events, 1);
         Simulator.RunTasks();
-        Require(Log.Count == 2 && Logged("EVENT_REFUSED 1 burglar Burglar is on the way to the lot already")
+        Require(burglar.Calls.Count == 0, "do not ask a service twice");
+        Require(Log.Count == 2 && Logged("EVENT_START 1 burglar in game minute 1: BurglarSituation; participants Bo Thief")
             && Logged("EVENT_START 2 repo-man in game minute 1: Repoman is requested for the home lot"),
             "one line for each event");
         Require(home.DelinquentFunds == 5000 && repo.Calls.Count == 1, "the repo man comes for unpaid bills");
