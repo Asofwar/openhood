@@ -116,14 +116,20 @@ pub(super) struct Seen {
 
 /// Where a camera looks. The camera of the scripts moves with its target. The
 /// window's own one keeps a target at a fixed distance, which tells nothing,
-/// unless it is on a Sim: then the place of the Sim counts.
+/// unless it is on a Sim: then the place of the Sim counts. Above the horizon
+/// the ray would meet a far hill, while the target of the game stays near its
+/// camera, over the same lot.
 fn looked_at(
     own: Option<(SavedCameraView, Option<[f32; 3]>)>,
     scripted: Option<SavedCameraView>,
     ground: impl Fn(&SavedCameraView) -> Option<[f32; 3]>,
 ) -> Option<(SavedCameraView, Option<[f32; 3]>)> {
     match own {
-        Some((pose, sim)) => Some((pose, sim.or_else(|| ground(&pose)))),
+        Some((pose, sim)) => {
+            let down = pose.target[1] < pose.eye[1];
+            let ground = || down.then(|| ground(&pose)).flatten();
+            Some((pose, sim.or_else(ground)))
+        }
         None => scripted.map(|pose| (pose, Some(pose.target))),
     }
 }
@@ -499,6 +505,20 @@ mod tests {
             };
             assert_eq!(view.choose(seen, HOME, |_| 0), HOME, "{height} m");
         }
+        // Between the houses the player looks up at a hill behind the next lot.
+        let uphill = SavedCameraView {
+            eye: [15., 5., 10.],
+            target: [44., 12., 10.],
+        };
+        let hill = |_: &SavedCameraView| Some([50., 13., 10.]);
+        let (pose, target) = looked_at(Some((uphill, None)), None, hill).unwrap();
+        let seen = Seen {
+            seconds: 0.02,
+            pose,
+            target,
+            ..Default::default()
+        };
+        assert_eq!(view.choose(seen, HOME, |_| 0), HOME);
         // The scripts move their target themselves.
         let scripted = SavedCameraView {
             eye: [0., 20., 0.],
