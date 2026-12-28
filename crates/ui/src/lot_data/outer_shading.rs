@@ -212,10 +212,10 @@ mod tests {
         fn atlas(&self, _: u32, _: LightmapSurface) -> Option<LightmapAtlas<'_>> {
             None
         }
-        fn texels_per_cell(&self, _: u32) -> u32 {
+        fn texels_per_cell(&self, _: u32, _: LightmapSurface) -> u32 {
             0
         }
-        fn floor_texels(&self, _: u32, _: [u32; 2]) -> Option<[[u32; 2]; 4]> {
+        fn floor_texels(&self, _: u32, _: LightmapSurface, _: [u32; 2]) -> Option<[[u32; 2]; 4]> {
             None
         }
         fn wall_block(&self, _: u32, _: [f32; 2], _: [f32; 2], _: WallSide) -> Option<WallBlock> {
