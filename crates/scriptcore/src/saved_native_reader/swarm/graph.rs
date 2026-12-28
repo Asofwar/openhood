@@ -175,6 +175,8 @@ struct Occurrence {
     chosen: bool,
     /// The LOD multipliers of the last selected frame.
     scales: [f32; 3],
+    /// The time scale of the placement.
+    speed: f32,
     /// The emitter that continues this emitter's dead particles.
     link: Option<usize>,
     /// Whether it ends without a stop.
@@ -807,7 +809,12 @@ impl Graph {
                 && plain_timing(command)
                 && chain.as_ref().map_or(true, |before| before.exact);
             let passes_on = linked && placement.flags & emitter::LINK_END == 0;
-            let child = match build_child(host, effect, command) {
+            let alone = if state {
+                check_state_placement(command)
+            } else {
+                check_link(commands, index)
+            };
+            let child = match alone.and_then(|()| build_child(host, effect, command)) {
                 Ok(child) => child,
                 Err(error) => {
                     let release_end = linked.then_some(release);
@@ -862,6 +869,7 @@ impl Graph {
                 selected: false,
                 chosen: placement.selection_group == 0,
                 scales: [1.; 3],
+                speed: placement.time_scale,
                 link: None,
                 ends,
                 orphan,
@@ -1111,6 +1119,7 @@ impl Graph {
                     }
                 }
             }
+            let seconds = seconds * occurrence.speed;
             match &mut occurrence.child {
                 Child::Particles(emitter) => {
                     emitter.advance(seconds, &frame, view, random, mixer, host)?;
@@ -1544,7 +1553,7 @@ impl<'a> Ends<'a> {
 }
 
 /// Whether the placement lets a component run for the time in its row, or for
-/// that time over a factor. Only a beam is known to take the time scale as one.
+/// that time over the time scale.
 fn plain_timing(command: &VisualCommand) -> bool {
     const KNOWN: u32 =
         PLACEMENT_OPTIONAL | emitter::LINK | emitter::LINK_END | STATE | LAST_STATE | (1 << 5);
@@ -1553,7 +1562,7 @@ fn plain_timing(command: &VisualCommand) -> bool {
     placement.flags & !KNOWN == 0
         && placement.app_flags_mask == 0
         && placement.selection_group == 0
-        && (scale == 1. || scale > 0. && matches!(command.target, CommandTarget::Beam(_)))
+        && (scale == 1. || scale > 0. && !matches!(command.target, CommandTarget::Visual(_)))
 }
 
 /// The commands of the state group around one of its members.
@@ -1639,6 +1648,25 @@ fn checked_distances(own: &[f32]) -> Result<&[f32]> {
     Ok(distances)
 }
 
+/// A link that joins a metaparticle to another component. One alone has
+/// nobody to hand its particles to, and the bit does nothing.
+fn check_link(commands: &[VisualCommand], index: usize) -> Result<()> {
+    let linked = |i: usize| {
+        let command = commands.get(i)?;
+        (command.placement.flags & emitter::LINK != 0).then_some(command)
+    };
+    let passes_on = |i: usize| linked(i).filter(|c| c.placement.flags & emitter::LINK_END == 0);
+    let command = &commands[index];
+    ensure!(
+        !matches!(command.target, CommandTarget::Metaparticle(_))
+            || linked(index).is_none()
+            || index.checked_sub(1).and_then(passes_on).is_none()
+                && (passes_on(index).is_none() || linked(index + 1).is_none()),
+        "unsupported chain of metaparticles"
+    );
+    Ok(())
+}
+
 fn check_lod_scales(placement: &ComponentPlacement) -> Result<()> {
     let width = usize::from(placement.lod[1].saturating_sub(placement.lod[0]));
     ensure!(
@@ -1659,6 +1687,22 @@ fn check_selection(placement: &ComponentPlacement) -> Result<()> {
 }
 
 /// Checks a further alternative of the state group that `slots` belongs to.
+/// The states of a group share one component, which has one time scale and one
+/// place in a chain.
+fn check_state_placement(command: &VisualCommand) -> Result<()> {
+    let placement = &command.placement;
+    ensure!(
+        placement.time_scale == 1.,
+        "unsupported time scale of a Swarm state"
+    );
+    ensure!(
+        placement.flags & emitter::LINK == 0
+            || !matches!(command.target, CommandTarget::Metaparticle(_)),
+        "unsupported chain of metaparticles"
+    );
+    Ok(())
+}
+
 fn check_state(
     effect: &ParticleEffect,
     slots: &[CommandTarget],
@@ -1668,6 +1712,7 @@ fn check_state(
         slots.first().map(std::mem::discriminant) == Some(std::mem::discriminant(&command.target)),
         "mixed command types in a Swarm state group"
     );
+    check_state_placement(command)?;
     check_selection(&command.placement)?;
     match command.target {
         CommandTarget::Particle(i) => emitter::validate(&effect.emitters[i], &command.placement)
@@ -1705,6 +1750,11 @@ fn build_child(
     let placement = &command.placement;
     check_lod_scales(placement)?;
     check_selection(placement)?;
+    let speed = placement.time_scale;
+    ensure!(
+        speed.is_finite() && speed > 0.,
+        "invalid Swarm time scale {speed}"
+    );
     Ok(match command.target {
         CommandTarget::Particle(index) => Child::Particles(Box::new(
             emitter::Emitter::new(effect.clone(), index, placement, host)
@@ -2743,6 +2793,39 @@ pub(super) mod tests {
         assert!(!stage.graph.started && !stage.graph.stopping);
     }
 
+    /// The clock of a component runs at the time scale of its placement: the
+    /// burst that ends after four updates takes two at double speed.
+    #[test]
+    fn a_time_scale_drives_the_clock_of_any_component() {
+        let updates = |scale: f32| {
+            let mut command = burst(0, 3);
+            command.placement.time_scale = scale;
+            let mut stage = started(0, vec![command], vec![]);
+            (1..100)
+                .find(|_| {
+                    stage.step(NEAR);
+                    !stage.graph.is_live()
+                })
+                .unwrap_or(100)
+        };
+        let plain = updates(1.);
+        assert!(updates(2.) < plain && updates(0.5) > plain, "{plain}");
+    }
+
+    #[test]
+    fn a_metaparticle_linked_to_nobody_plays_alone() {
+        use emitter::{LINK, LINK_END};
+        let check = |flags: &[u32]| {
+            let commands: Vec<_> = flags.iter().map(|&flags| burst(flags, 3)).collect();
+            (0..commands.len())
+                .map(|index| check_link(&commands, index).is_ok())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(check(&[LINK, 0]), [true, true]);
+        assert_eq!(check(&[LINK | LINK_END, LINK]), [true, true]);
+        assert_eq!(check(&[LINK, LINK | LINK_END]), [false, false]);
+    }
+
     #[test]
     fn a_component_with_placement_bit_zero_does_not_keep_its_visual() {
         for (flags, last) in [(PLACEMENT_OPTIONAL, false), (0, true)] {
@@ -3101,7 +3184,7 @@ pub(super) mod tests {
         assert_eq!(nested_end(slow, vec![emit(0, 1)])?, (Some(8.), false));
         let mut inner = emit(0, 1);
         slow(&mut inner);
-        assert_eq!(nested_end(|_| (), vec![inner])?, (Some(8.), false));
+        assert_eq!(nested_end(|_| (), vec![inner])?, (Some(8.), true));
         let chosen = |command: &mut VisualCommand| command.placement.selection_group = 1;
         assert!(!nested_end(chosen, vec![emit(0, 1)])?.1);
         // The second one also gets the particles of the first.

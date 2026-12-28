@@ -87,7 +87,6 @@ pub(super) struct Beam {
     fading: bool,
     age: f32,
     fade: f32,
-    rate: f32,
     owner: ParticlePose,
     placement: ParticlePose,
     forward: Point,
@@ -104,7 +103,7 @@ pub(super) struct Beam {
     controls: Controls,
 }
 
-/// How long the row lasts at its own rate, or `None` if only a stop ends it.
+/// How long the row lasts at its own speed, or `None` if only a stop ends it.
 pub(super) fn lifespan(row: &oh_formats::swarm::Sprite) -> Option<f32> {
     let fade = if row.scalars[3] > 0. {
         row.scalars[3].recip()
@@ -135,8 +134,6 @@ impl Beam {
             placement.flags & !(8 | 16 | 32) == 0
                 && placement.app_flags_mask == 0
                 && placement.selection_group == 0
-                && placement.time_scale.is_finite()
-                && placement.time_scale > 0.
                 && placement.size_scale[0] == placement.size_scale[1]
                 && placement.alpha_scale[0] == placement.alpha_scale[1],
             "unsupported beam placement modifiers"
@@ -148,7 +145,6 @@ impl Beam {
             fading: false,
             age: 0.,
             fade: 0.,
-            rate: placement.time_scale,
             owner: IDENTITY,
             placement: IDENTITY,
             forward: [0.; 3],
@@ -210,18 +206,17 @@ impl Beam {
 
     pub(super) fn advance(
         &mut self,
-        seconds: f32,
+        dt: f32,
         owner: ParticlePose,
         placement: ParticlePose,
         view: View,
         lod: [f32; 3],
         rng: &mut ParticleRandom,
     ) {
-        if !self.active || seconds < 0. {
+        if !self.active || dt < 0. {
             return;
         }
         let row = &self.effect.beams[self.index];
-        let dt = seconds * self.rate;
         self.owner = owner;
         self.placement = placement;
         self.forward = view.forward;

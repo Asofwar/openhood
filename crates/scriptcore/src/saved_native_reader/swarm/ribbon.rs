@@ -225,7 +225,6 @@ impl Trail {
         ensure!(
             placement.flags & !(8 | 16 | 32) == 0
                 && placement.app_flags_mask == 0
-                && placement.time_scale == 1.
                 && placement.size_scale[0] == placement.size_scale[1]
                 && placement.alpha_scale[0] == placement.alpha_scale[1],
             "unsupported ribbon placement modifiers"
