@@ -106,15 +106,15 @@ fn a_model_without_memory_is_asked_for_again() -> Result<()> {
     Ok(())
 }
 
-const SIZE: [u32; 2] = [1920, 1080];
+pub(in super::super) const SIZE: [u32; 2] = [1920, 1080];
 
-struct Stage {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    preview: PreviewRenderer,
-    renderer: SceneRenderer,
-    target: RenderTarget,
-    lot: OpenLot,
+pub(in super::super) struct Stage {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub preview: PreviewRenderer,
+    pub renderer: SceneRenderer,
+    pub target: RenderTarget,
+    pub lot: OpenLot,
 }
 
 impl Stage {
@@ -125,6 +125,11 @@ impl Stage {
     /// Opens the lot with a limit on the bytes of its decoded files.
     fn open_within(budget: usize) -> Result<Self> {
         let save = std::env::var("OPENHOOD_TEST_SAVE_WORLD")?;
+        Self::open_lot(&save, "AE66005049690AF0", budget)
+    }
+
+    /// Opens a lot of any saved or installed world.
+    pub fn open_lot(world: &str, lot: &str, budget: usize) -> Result<Self> {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("OPENHOOD_GAME_DIR")?;
         let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(gpu.request_adapter(&wgpu::RequestAdapterOptions {
@@ -141,7 +146,7 @@ impl Stage {
         let preview = PreviewRenderer::new(&device, &queue);
         let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
         let lot = open_lot_with_install(
-            &format!("world:{save}#D063545B:00000000:AE66005049690AF0"),
+            &format!("world:{world}#D063545B:00000000:{lot}"),
             &[],
             (Some(Path::new(&game)), None),
             0,
@@ -197,7 +202,7 @@ impl Stage {
         Ok((status, timing))
     }
 
-    fn render(
+    pub fn render(
         &mut self,
         [eye, aim]: [[f32; 3]; 2],
         view: BuildingView,
@@ -227,7 +232,7 @@ impl Stage {
 
     /// Draws until the view is at rest: every model has arrived, a thread has
     /// worked out the room light, and all faces of the reflections are drawn.
-    fn settle(&mut self, pose: [[f32; 3]; 2], view: BuildingView) -> Result<()> {
+    pub fn settle(&mut self, pose: [[f32; 3]; 2], view: BuildingView) -> Result<()> {
         let start = Instant::now();
         while !self.draw(pose, view)? || !self.rests() {
             ensure!(start.elapsed().as_secs() < 180, "the lot did not load");
@@ -248,7 +253,7 @@ impl Stage {
             })
     }
 
-    fn picture(&self) -> Result<image::RgbaImage> {
+    pub fn picture(&self) -> Result<image::RgbaImage> {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: u64::from(SIZE[0] * SIZE[1] * 4),
@@ -276,7 +281,7 @@ impl Stage {
     }
 }
 
-fn save(name: &str, picture: &image::RgbaImage) -> Result<()> {
+pub(in super::super) fn save(name: &str, picture: &image::RgbaImage) -> Result<()> {
     if let Some(folder) = std::env::var_os("OPENHOOD_TEST_FRAME_OUTPUT") {
         std::fs::create_dir_all(&folder)?;
         picture.save(Path::new(&folder).join(format!("{name}.png")))?;

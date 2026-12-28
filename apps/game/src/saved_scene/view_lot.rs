@@ -105,8 +105,8 @@ pub(super) struct Seen {
     /// Seconds since the previous frame.
     pub seconds: f32,
     pub pose: SavedCameraView,
-    /// The point of the ground that the camera looks at. Without one, as when
-    /// it looks at the sky, the window keeps its lot.
+    /// The point that the camera looks at, see [`looked_at`]. Without one the
+    /// window keeps its lot.
     pub target: Option<[f32; 3]>,
     /// The scripts' active lot, or zero.
     pub active: u64,
@@ -116,14 +116,28 @@ pub(super) struct Seen {
 
 /// Where a camera looks. The camera of the scripts moves with its target. The
 /// window's own one keeps a target at a fixed distance, which tells nothing,
-/// unless it is on a Sim: then the place of the Sim counts.
+/// unless it is on a Sim: then the place of the Sim counts. Above the horizon
+/// the ray would meet a far hill, while the target of the game stays near its
+/// camera. There the place of the camera itself counts when it is `over_lot`.
+/// From the street no lot follows: the scripts' priority would call for the
+/// home, however far away it is.
 fn looked_at(
     own: Option<(SavedCameraView, Option<[f32; 3]>)>,
     scripted: Option<SavedCameraView>,
     ground: impl Fn(&SavedCameraView) -> Option<[f32; 3]>,
+    over_lot: impl Fn([f32; 3]) -> bool,
 ) -> Option<(SavedCameraView, Option<[f32; 3]>)> {
     match own {
-        Some((pose, sim)) => Some((pose, sim.or_else(|| ground(&pose)))),
+        Some((pose, sim)) => {
+            let ground = || {
+                if pose.target[1] < pose.eye[1] {
+                    ground(&pose)
+                } else {
+                    Some(pose.eye).filter(|&eye| over_lot(eye))
+                }
+            };
+            Some((pose, sim.or_else(ground)))
+        }
         None => scripted.map(|pose| (pose, Some(pose.target))),
     }
 }
@@ -214,7 +228,8 @@ impl View {
             let mut point = [0.; 3];
             ((sources.ground_in_view)(Some(pose), Some(&mut point)) == 1).then_some(point)
         };
-        let Some((pose, target)) = looked_at(own, scripted, ground) else {
+        let Some((pose, target)) = looked_at(own, scripted, ground, |eye| self.lots.cover(eye))
+        else {
             return Ok(None);
         };
         let edited = (sources.edited_lot)();
@@ -368,6 +383,19 @@ impl ViewLot {
         }
     }
 
+    /// How far a point lies outside a lot, for a houseboat where it is now.
+    fn outside(&self, lot: u64, place: &Place, mut point: [f32; 3]) -> f32 {
+        if let Some(on_houseboat) = self.on_houseboat.filter(|_| place.houseboat) {
+            on_houseboat(lot, Some(&mut point));
+        }
+        place.outside(point)
+    }
+
+    /// Whether a point is above or below any lot.
+    fn cover(&self, point: [f32; 3]) -> bool {
+        (self.places.iter()).any(|(&lot, place)| self.outside(lot, place, point) == 0.)
+    }
+
     /// The lot to show. `shown` is shown now, `priority` is what the scripts
     /// asked for each lot.
     fn choose(&mut self, seen: Seen, shown: u64, priority: impl Fn(u64) -> u32) -> u64 {
@@ -378,12 +406,7 @@ impl ViewLot {
         for (&lot, place) in &self.places {
             let held = lot == seen.active && (seen.editing || place.houseboat);
             let outside = match seen.target {
-                Some(mut target) => {
-                    if let Some(on_houseboat) = self.on_houseboat.filter(|_| place.houseboat) {
-                        on_houseboat(lot, Some(&mut target));
-                    }
-                    place.outside(target)
-                }
+                Some(target) => self.outside(lot, place, target),
                 None if held => 0.,
                 None => continue,
             };
@@ -490,7 +513,8 @@ mod tests {
                 eye,
                 target: [eye[0] + 21.2, eye[1] - 21.2, eye[2]],
             };
-            let (pose, target) = looked_at(Some((pose, None)), None, ground).unwrap();
+            let (pose, target) =
+                looked_at(Some((pose, None)), None, ground, |eye| view.cover(eye)).unwrap();
             let seen = Seen {
                 seconds: 0.02,
                 pose,
@@ -499,17 +523,69 @@ mod tests {
             };
             assert_eq!(view.choose(seen, HOME, |_| 0), HOME, "{height} m");
         }
+        // Between the houses the player looks up at a hill behind the next lot.
+        let uphill = SavedCameraView {
+            eye: [15., 5., 10.],
+            target: [44., 12., 10.],
+        };
+        let hill = |_: &SavedCameraView| Some([50., 13., 10.]);
+        let (pose, target) =
+            looked_at(Some((uphill, None)), None, hill, |eye| view.cover(eye)).unwrap();
+        let seen = Seen {
+            seconds: 0.02,
+            pose,
+            target,
+            ..Default::default()
+        };
+        assert_eq!(view.choose(seen, HOME, |_| 0), HOME);
+        // On the next lot he looks straight ahead at the wall of its house.
+        let level = SavedCameraView {
+            eye: [41., 1.7, 10.],
+            target: [71., 1.7, 10.],
+        };
+        let wall = |_: &SavedCameraView| Some([48., 1.7, 10.]);
+        let (pose, target) =
+            looked_at(Some((level, None)), None, wall, |eye| view.cover(eye)).unwrap();
+        let seen = Seen {
+            pose,
+            target,
+            ..seen
+        };
+        assert_eq!(view.choose(seen, HOME, |_| 0), NEXT);
         // The scripts move their target themselves.
         let scripted = SavedCameraView {
             eye: [0., 20., 0.],
             target: [50., 0., 10.],
         };
-        let (_, target) = looked_at(None, Some(scripted), ground).unwrap();
+        let (_, target) = looked_at(None, Some(scripted), ground, |_| true).unwrap();
         assert_eq!(target, Some(scripted.target));
         // The window on a Sim goes by the Sim's place.
         let sim = Some([49., 3., 10.]);
-        let (_, target) = looked_at(Some((scripted, sim)), None, ground).unwrap();
+        let (_, target) = looked_at(Some((scripted, sim)), None, ground, |_| true).unwrap();
         assert_eq!(target, sim);
+    }
+
+    #[test]
+    fn a_level_look_or_one_at_the_sky_from_the_street_keeps_the_house_and_not_the_home() {
+        let mut view = town(f32::MAX);
+        assert_eq!(view.choose(at(50.), HOME, home_only), NEXT);
+        // The camera stands 5 m in front of the next lot, over no lot at all.
+        let eye = [35., 1.7, 10.];
+        for (rise, hit) in [(0., Some([48., 1.7, 10.])), (12., None)] {
+            let pose = SavedCameraView {
+                eye,
+                target: [65., 1.7 + rise, 10.],
+            };
+            let own = Some((pose, None));
+            let (pose, target) = looked_at(own, None, |_| hit, |eye| view.cover(eye)).unwrap();
+            let seen = Seen {
+                seconds: 0.02,
+                pose,
+                target,
+                ..Default::default()
+            };
+            assert_eq!(view.choose(seen, NEXT, home_only), NEXT, "{rise} m up");
+        }
     }
 
     #[test]
@@ -539,6 +615,7 @@ mod tests {
         let mut view = town(f32::MAX);
         view.places.get_mut(&NEXT).unwrap().houseboat = true;
         view.on_houseboat = Some(moved);
+        assert!(view.cover([550., 5., 10.]) && !view.cover([50., 5., 10.]));
         assert_eq!(view.choose(at(550.), HOME, home_only), NEXT);
         assert_eq!(view.choose(at(50.), NEXT, home_only), HOME);
     }
@@ -960,7 +1037,7 @@ mod tests {
                     .context("place the camera in the world")?;
                 (SavedCameraView { eye, target }, viewport.on_sim())
             };
-            let (pose, target) = looked_at(Some((pose, sim)), None, |_| None).unwrap();
+            let (pose, target) = looked_at(Some((pose, sim)), None, |_| None, |_| false).unwrap();
             let seen = Seen {
                 seconds: PACE.as_secs_f32(),
                 pose,

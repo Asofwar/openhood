@@ -92,6 +92,7 @@ impl Furnished {
             room_surfaces.wall_classes =
                 installed::wall_classes(vfs, lot, parts.lowest_level, &parts.wall_products);
         }
+        room_surfaces.wall_top = parts.wall_top;
         if let Some(roof) = parts.roof {
             let (notes, details) = roof.apply(lot, vfs);
             issues.extend(notes);

@@ -108,6 +108,21 @@ pub(in crate::lot_data) fn load_distant(
         .collect()
 }
 
+/// Reads one tile in the frame of a lot with the given place and world XZ axes.
+pub(super) fn read_tile(
+    package: &Package,
+    (tile, sparse): ([u32; 2], bool),
+    height_scale: f32,
+    ([x, origin_y, z], axes): ([f32; 3], [Vec2; 2]),
+) -> Result<PreparedMesh> {
+    let frame = LotFrame {
+        origin: Vec2::new(x, z),
+        axes,
+        origin_y,
+    };
+    read_mesh(package, tile, sparse, height_scale, frame)
+}
+
 fn lot_frame(ground: &WorldGround, origin_y: f32) -> Result<LotFrame> {
     let frame = LotFrame {
         origin: Vec2::from_array(ground.lot_origin),

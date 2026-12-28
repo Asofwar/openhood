@@ -18,6 +18,8 @@ use crate::viewer_data::{decode_image, TextureOptions};
 const CHUNK: u32 = 256;
 const CAMERA_CHUNKS: usize = 4;
 const PACKED_MASK_BYTES: usize = CHUNK as usize * CHUNK as usize * 4;
+/// The world stores three blend textures for a chunk at most.
+const CHUNK_LAYERS: usize = 12;
 const DEFAULT_TERRAIN_TILE_SCALE: f32 = 8.;
 const TERRAIN_DETAIL: Tgi = Tgi {
     type_id: types::DDS,
@@ -317,6 +319,7 @@ pub fn camera_paint(vfs: &Vfs, ground: &WorldGround, budget: usize) -> Result<Ca
             masks,
         });
     }
+    paint_mip::match_sizes(&mut colors, budget - mask_bytes)?;
     Ok(CameraPaint {
         origin: ground.lot_origin,
         axes: ground.lot_axes,
@@ -421,9 +424,13 @@ fn full_atlas_origins(
     size: [u32; 2],
     records: &[world_ground::PaintChunk<'_>],
 ) -> Result<Vec<[u32; 2]>> {
+    let [columns, rows] = size.map(|side| side / CHUNK);
     ensure!(
-        size == [ATLAS_SIDE * CHUNK; 2] && records.len() == ATLAS_TILES,
-        "expected a complete 8 by 8 world terrain atlas"
+        size.iter()
+            .all(|side| (CHUNK..=ATLAS_SIDE * CHUNK).contains(side) && side.is_multiple_of(CHUNK))
+            && records.len() == (columns * rows) as usize,
+        "expected a complete world terrain atlas of up to 8 by 8 tiles, got {} for {size:?}",
+        records.len()
     );
     let mut present = [false; ATLAS_TILES];
     for record in records {
@@ -432,7 +439,8 @@ fn full_atlas_origins(
                 && record
                     .origin
                     .iter()
-                    .all(|&coord| coord < ATLAS_SIDE * CHUNK && coord.is_multiple_of(CHUNK)),
+                    .zip(size)
+                    .all(|(&coord, side)| coord < side && coord.is_multiple_of(CHUNK)),
             "invalid distant world terrain tile at {:?}",
             record.origin
         );
@@ -443,8 +451,8 @@ fn full_atlas_origins(
             record.origin
         );
     }
-    Ok((0..ATLAS_SIDE)
-        .flat_map(|z| (0..ATLAS_SIDE).map(move |x| [x * CHUNK, z * CHUNK]))
+    Ok((0..rows)
+        .flat_map(|z| (0..columns).map(move |x| [x * CHUNK, z * CHUNK]))
         .collect())
 }
 
@@ -677,7 +685,7 @@ fn read_close_world(ground: &WorldGround, camera_budget: Option<usize>) -> Resul
                 matches.next().is_none()
                     && record.size == [CHUNK; 2]
                     && record.layers.first() == Some(&0)
-                    && record.layers.len() <= 8,
+                    && record.layers.len() <= CHUNK_LAYERS,
                 "unsupported world terrain chunk bounds or paint order"
             );
             mask_bytes += record.layers.len().div_ceil(4) * PACKED_MASK_BYTES;
@@ -763,17 +771,15 @@ impl PackedMask {
     }
 }
 
+/// The World.ini inside of a world.
+const WORLD_INI: Tgi = Tgi {
+    type_id: 0x1f88_6ead,
+    group: 0,
+    instance: 0x3ec0_cf0c_c4a6_540f,
+};
+
 fn ensure_default_tile_scale(path: &Path, package: &Package) -> Result<()> {
-    let world_ini = Tgi {
-        type_id: 0x1f88_6ead,
-        group: 0,
-        instance: 0x3ec0_cf0c_c4a6_540f,
-    };
-    if let Some(entry) = package
-        .entries()
-        .iter()
-        .find(|entry| entry.tgi == world_ini)
-    {
+    if let Some(entry) = (package.entries().iter()).find(|entry| entry.tgi == WORLD_INI) {
         check_tile_scale(&package.read(entry)?)?;
     }
     for ini in [path.with_extension("ini"), path.with_file_name("World.ini")] {
@@ -788,23 +794,73 @@ fn ensure_default_tile_scale(path: &Path, package: &Package) -> Result<()> {
 }
 
 fn check_tile_scale(bytes: &[u8]) -> Result<()> {
+    if let Some(value) = ini_value(bytes, "WorldSpecificParams", "TerrainTileScale")? {
+        ensure!(
+            value.parse::<f32>()? == DEFAULT_TERRAIN_TILE_SCALE,
+            "world terrain tile scale {value} is unsupported"
+        );
+    }
+    Ok(())
+}
+
+/// The last value of a key in a section of a World.ini.
+fn ini_value<'a>(bytes: &'a [u8], section: &str, key: &str) -> Result<Option<&'a str>> {
     let text = std::str::from_utf8(bytes).context("unsupported World.ini encoding")?;
     ensure!(!text.contains('\0'), "unsupported World.ini encoding");
-    let mut in_world = false;
+    let mut inside = false;
+    let mut found = None;
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.split(';').next().unwrap_or_default().trim();
-        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            in_world = section.trim().eq_ignore_ascii_case("WorldSpecificParams");
-        } else if let Some((key, value)) = line.split_once('=') {
-            if in_world && key.trim().eq_ignore_ascii_case("TerrainTileScale") {
-                ensure!(
-                    value.trim().parse::<f32>()? == DEFAULT_TERRAIN_TILE_SCALE,
-                    "world terrain tile scale {value} is unsupported"
-                );
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inside = name.trim().eq_ignore_ascii_case(section);
+        } else if let Some((name, value)) = line.split_once('=') {
+            if inside && name.trim().eq_ignore_ascii_case(key) {
+                found = Some(value.trim());
             }
         }
     }
-    Ok(())
+    Ok(found)
+}
+
+/// The color of the wall tops that a world sets for its lots, as an sRGB texel.
+/// The game reads it from the World.ini of the world in linear light. A saved
+/// neighborhood leaves the file to its base world.
+pub(in crate::lot_data) fn wall_top_color(
+    package: &Package,
+    base_world: Option<&Path>,
+) -> Result<Option<[u8; 4]>> {
+    let entry = |package: &Package| {
+        let mut entries = package.entries().iter();
+        entries.find(|entry| entry.tgi == WORLD_INI).cloned()
+    };
+    if let Some(entry) = entry(package) {
+        return wall_top(&package.read(&entry)?);
+    }
+    let Some(base_world) = base_world else {
+        return Ok(None);
+    };
+    let base =
+        Package::open(base_world).with_context(|| format!("open {}", base_world.display()))?;
+    match entry(&base) {
+        Some(entry) => wall_top(&base.read(&entry)?),
+        None => Ok(None),
+    }
+}
+
+fn wall_top(bytes: &[u8]) -> Result<Option<[u8; 4]>> {
+    let Some(value) = ini_value(bytes, "LotRenderSettings", "WallTopColor")? else {
+        return Ok(None);
+    };
+    let mut channels = value.split_whitespace().map(str::parse::<f32>);
+    let mut texel = [255; 4];
+    for channel in &mut texel[..3] {
+        let light = channels
+            .next()
+            .context("WallTopColor needs three numbers")??;
+        ensure!(light.is_finite(), "WallTopColor {value} is not a color");
+        *channel = linear_to_srgb(light.clamp(0., 1.));
+    }
+    Ok(Some(texel))
 }
 
 fn read_mask(
@@ -1064,6 +1120,15 @@ mod tests {
         .is_ok());
         assert!(check_tile_scale(b"[WorldSpecificParams]\nTerrainTileScale=5").is_err());
         assert!(check_tile_scale(b"[WorldSpecificParams]\nTerrainTileScale=bad").is_err());
+        // The numbers of a world stand in linear light, like the 0.25 of the game.
+        let color = |numbers: &str| {
+            let ini = format!("[LotRenderSettings]\r\n; r,g,b\r\nWallTopColor={numbers}\r\n");
+            wall_top(ini.as_bytes())
+        };
+        assert_eq!(color("0.25 0.25 0.25").unwrap(), Some([137, 137, 137, 255]));
+        assert_eq!(color("0.08 0.07 0.07").unwrap(), Some([80, 75, 75, 255]));
+        assert!(color("0.08 0.07").is_err());
+        assert_eq!(wall_top(b"[Other]\nWallTopColor=1 1 1").unwrap(), None);
     }
 
     #[test]
@@ -1200,6 +1265,15 @@ mod tests {
         records[0].origin = [1792, 1792];
         records[0].size = [CHUNK / 2, CHUNK];
         assert!(full_atlas_origins([2048; 2], &records).is_err());
+        // Moonlight Falls, Oasis Landing, Appaloosa Plains and Sims University
+        // are smaller than the other worlds.
+        records.retain(|record| record.origin.iter().all(|&at| at < 1536));
+        let origins = full_atlas_origins([1536; 2], &records)?;
+        assert_eq!(origins.len(), 36);
+        assert_eq!(origins[5..7], [[1280, 0], [0, 256]]);
+        assert!(full_atlas_origins([1536; 2], &records[1..]).is_err());
+        assert!(full_atlas_origins([1536 + 1; 2], &records).is_err());
+        assert!(full_atlas_origins([2304; 2], &records).is_err());
         Ok(())
     }
 

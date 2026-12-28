@@ -574,8 +574,7 @@ fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: b
 struct WorldPaintChunk {
     // World origin, source layer count, and first mask array layer.
     info: vec4<u32>,
-    colors_first: vec4<u32>,
-    colors_second: vec4<u32>,
+    colors: array<vec4<u32>, 3>,
 }
 
 struct WorldPaint {
@@ -661,7 +660,7 @@ fn sample_far_world(
         ).rgb;
     } else {
         color = textureSampleGrad(
-            world_paint_colors, world_composite_sampler, uv, world_paint.chunks[index].colors_first.x, dx, dy,
+            world_paint_colors, world_composite_sampler, uv, world_paint.chunks[index].colors[0].x, dx, dy,
         ).rgb;
     }
     let normal_layer = world_paint.normal_layers[index];
@@ -719,9 +718,7 @@ fn sample_world_paint(
                     world_paint_masks, terrain_mask_sampler, chunk_uv, chunk.info.w + layer / 4u, 0.0,
                 )[slot];
                 if mask > -1.0 {
-                    let color_index = select(
-                        chunk.colors_first[slot], chunk.colors_second[slot], layer >= 4u,
-                    );
+                    let color_index = world_paint.chunks[index].colors[layer / 4u][slot];
                     let source = textureSampleGrad(
                         world_paint_colors, terrain_color_sampler, uv, color_index, dx, dy,
                     );

@@ -6,6 +6,7 @@
 //! sees draws nothing, and the steps go on without it.
 
 use std::{
+    collections::BTreeSet,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -189,6 +190,8 @@ pub(super) struct Viewport {
     keyboard_floors: bool,
     pub(super) completed_seconds: Option<f32>,
     last_progress: Option<(bool, bool, usize, Status, Status)>,
+    /// What the log has told about the lots that could not be shown in full.
+    told_issues: BTreeSet<(u64, String)>,
     /// Changes whenever the window's own view input changes the picture.
     view_revision: u64,
     /// The view revision of the image currently in the render target.
@@ -489,6 +492,15 @@ impl Viewport {
                 frame.lot_id, frame.number, status.placed, status.drawn, status.loading,
                 status.pending_resources, status.detail_load_failures, status.issues.len(),
                 frame.wall_geometry, frame.room_lighting, self.pose.is_some());
+            for issue in &status.issues {
+                if self.told_issues.insert((frame.lot_id, issue.clone())) {
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
+                        "BOOT_STAGE\tLive lot {:016X} issue: {issue}",
+                        frame.lot_id
+                    );
+                }
+            }
         }
     }
 

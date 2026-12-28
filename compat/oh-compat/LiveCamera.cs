@@ -9,7 +9,7 @@ namespace OpenHood.Compat
 {
     // Where the scripts' camera looks, one line for each game hour of a live
     // session. A developer request also keeps that camera on one Sim with the
-    // game's own Camera.FollowSim. The camera of the window is another one.
+    // game's own Camera.LockToSim. The camera of the window is another one.
     internal sealed class LiveCamera
     {
         private const string Prefix = "OPENHOOD_LIVE_FOLLOW: ";
@@ -42,6 +42,9 @@ namespace OpenHood.Compat
         private long nextCheck;
         private string said;
         private bool stopped;
+        // Where the followed Sim was when the game last chose the storey for it.
+        private object shownLot;
+        private int shownLevel;
 
         internal LiveCamera(Assembly gameplay, long hourTicks, Action<string> log)
         {
@@ -114,7 +117,10 @@ namespace OpenHood.Compat
             }
             ulong followed;
             View(new float[6], out followed);
-            if (followed == Id(sim))
+            // The game shows the storey of the Sim when the follow begins, like
+            // a click on the portrait. After that it stays, wherever the Sim goes.
+            if (followed == Id(sim) && ReferenceEquals(shownLot, Get(sim, "LotCurrent"))
+                && shownLevel == (int)Get(sim, "Level"))
                 Say("the camera follows " + About(sim));
             else
                 StartScriptTask();
@@ -162,11 +168,13 @@ namespace OpenHood.Compat
             if (sim == null)
                 return;
             var follow = gameplay.GetType("Sims3.Gameplay.Core.Camera", true)
-                .GetMethod("FollowSim", new[] { sim.GetType() });
+                .GetMethod("LockToSim", new[] { sim.GetType() });
             if (follow == null)
-                throw new MissingMethodException("Sims3.Gameplay.Core.Camera", "FollowSim");
-            Say("Camera.FollowSim for " + About(sim));
+                throw new MissingMethodException("Sims3.Gameplay.Core.Camera", "LockToSim");
+            Say("Camera.LockToSim for " + About(sim));
             follow.Invoke(null, new[] { sim });
+            shownLot = Get(sim, "LotCurrent");
+            shownLevel = (int)Get(sim, "Level");
         }
 
         private object Find()

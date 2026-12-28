@@ -89,7 +89,20 @@ public static class LiveCameraTests
         Observe(camera, 10);
         Sims3.SimIFace.Simulator.RunTasks();
         Observe(camera, 12);
-        Require(Camera.Calls == 2 && Log.Count == 2 && Logged("Camera.FollowSim for Ada Lane"), "ask again");
+        Require(Camera.Calls == 2 && Log.Count == 2 && Logged("Camera.LockToSim for Ada Lane"), "ask again");
+
+        // On its way to another storey or house the Sim would walk out of sight.
+        foreach (var move in new Action<Sim>[] { sim => sim.Level = 1, sim => sim.LotCurrent = new object() })
+        {
+            int calls = Camera.Calls;
+            move(LotManager.Actors[0]);
+            Observe(camera, 14);
+            Sims3.SimIFace.Simulator.RunTasks();
+            Require(Camera.Calls == calls + 1, "show the storey the Sim has gone to");
+            Observe(camera, 16);
+            Require(Sims3.SimIFace.Simulator.Tasks.Count == 0, "once for each move");
+            camera.GetType().GetField("nextCheck", Any).SetValue(camera, 0L);
+        }
 
         PlumbBob.SelectedActor = LotManager.Actors[1];
         Observe(camera, 14);
@@ -209,7 +222,8 @@ public static class LiveCameraTests
         var gameplay = load("Sims3GameplaySystems");
         var sim = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
         var description = gameplay.GetType("Sims3.Gameplay.CAS.SimDescription", true);
-        Require(gameplay.GetType("Sims3.Gameplay.Core.Camera", true).GetMethod("FollowSim", new[] { sim }) != null, "FollowSim");
+        Require(gameplay.GetType("Sims3.Gameplay.Core.Camera", true).GetMethod("LockToSim", new[] { sim }) != null, "LockToSim");
+        Require(sim.GetProperty("LotCurrent", Any) != null && sim.GetProperty("Level", Any).PropertyType == typeof(int), "the storey");
         Require(gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true).GetProperty("SelectedActor", Any) != null
             && gameplay.GetType("Sims3.Gameplay.Core.LotManager", true).GetProperty("Actors", Any) != null, "the Sims");
         Require(sim.GetProperty("SimDescription", Any) != null && sim.GetProperty("ObjectId", Any) != null
@@ -315,6 +329,8 @@ namespace Sims3.Gameplay.Actors
 
         public SimIFace.ObjectGuid ObjectId { get; private set; }
         public Description SimDescription { get; private set; }
+        public object LotCurrent { get; set; }
+        public int Level { get; set; }
     }
 }
 
@@ -338,7 +354,7 @@ namespace Sims3.Gameplay.Core
         public static int Calls;
         public static bool Refuse;
 
-        public static void FollowSim(Sim actor)
+        public static void LockToSim(Sim actor)
         {
             if (Refuse)
                 throw new InvalidOperationException("no\r\ncamera");
@@ -346,6 +362,6 @@ namespace Sims3.Gameplay.Core
             Followed = actor.ObjectId.mValue;
         }
 
-        public static void FollowSim(Sim actor, bool smart) { throw new InvalidOperationException("Expected the plain follow."); }
+        public static void FollowSim(Sim actor) { throw new InvalidOperationException("It leaves the storey of the former view."); }
     }
 }

@@ -230,7 +230,7 @@ pub fn parse_blend_map(bytes: &[u8]) -> Result<BlendMap<'_>, Error> {
             .checked_sub(4)
             .ok_or(Error::Invalid("world terrain blend layer size"))?;
         let records = reader.count()?;
-        if records > tile_count || (index == 0 && records != tile_count) {
+        if records > tile_count {
             return Err(Error::Invalid("world terrain blend map tile count"));
         }
         let block = reader.take(block_size)?;
@@ -368,6 +368,15 @@ mod tests {
         paint.extend([1, 0, 1, 0]);
         paint.extend(0..=255);
         paint.resize(paint.len().next_multiple_of(4), 0);
+
+        // Moonlight Falls leaves tiles out of its lowest layer too.
+        let mut sparse = paint.clone();
+        sparse[28..36].copy_from_slice(&[9, 0, 0, 0, 1, 0, 0, 0]);
+        sparse.drain(41..45);
+        let map = parse_blend_map(&sparse).unwrap();
+        assert_eq!(map.sample(0, [15, 0]), Some(255));
+        assert_eq!(map.sample(0, [16, 3]), Some(0));
+        assert_eq!(map.sample(1, [18, 3]), Some(50));
 
         let map = parse_blend_map(&paint).unwrap();
         assert_eq!(map.size, [32, 16]);

@@ -7,7 +7,7 @@ use wgpu::{util::DeviceExt, *};
 use super::{PixelLayout, PreparedTexture};
 
 const MAX_CHUNKS: usize = 4;
-const MAX_LAYERS: usize = 8;
+const MAX_LAYERS: usize = 12;
 const MASK_SIDE: u32 = 256;
 const MASK_BYTES: usize = (MASK_SIDE * MASK_SIDE * 4) as usize;
 pub(super) const PARAMETER_BYTES: usize = std::mem::size_of::<Parameters>();
@@ -130,7 +130,8 @@ impl WorldTerrainLod {
 struct Parameters {
     transform: [f32; 4],
     shape: [f32; 4],
-    chunks: [[[u32; 4]; 3]; MAX_CHUNKS],
+    /// The corner, layer count and first mask of a chunk, then its colors.
+    chunks: [[[u32; 4]; 1 + MAX_LAYERS / 4]; MAX_CHUNKS],
     far_layers: [u32; MAX_CHUNKS],
     light_layers: [u32; MAX_CHUNKS],
     light_params: [f32; 4],
@@ -559,7 +560,7 @@ fn plan_source(limits: &Limits, source: Option<&WorldTerrainPaint<'_>>) -> Resul
             source.detail,
             source.chunks.len() as f32,
         ],
-        chunks: [[[0; 4]; 3]; MAX_CHUNKS],
+        chunks: [[[0; 4]; 1 + MAX_LAYERS / 4]; MAX_CHUNKS],
         far_layers: [u32::MAX; MAX_CHUNKS],
         light_layers: [u32::MAX; MAX_CHUNKS],
         light_params: [0.; 4],
@@ -960,19 +961,19 @@ mod tests {
     #[test]
     fn reserves_inactive_bindings_and_the_fixed_shader_parameter_layout() -> Result<()> {
         let limits = Limits::default();
-        assert_eq!(PARAMETER_BYTES, 288);
-        assert_eq!(std::mem::offset_of!(Parameters, far_layers), 224);
-        assert_eq!(std::mem::offset_of!(Parameters, light_layers), 240);
-        assert_eq!(std::mem::offset_of!(Parameters, light_params), 256);
-        assert_eq!(std::mem::offset_of!(Parameters, normal_layers), 272);
-        let plan = plan_world(&limits, None, None, None, None, 308)?;
+        assert_eq!(PARAMETER_BYTES, 352);
+        assert_eq!(std::mem::offset_of!(Parameters, far_layers), 288);
+        assert_eq!(std::mem::offset_of!(Parameters, light_layers), 304);
+        assert_eq!(std::mem::offset_of!(Parameters, light_params), 320);
+        assert_eq!(std::mem::offset_of!(Parameters, normal_layers), 336);
+        let plan = plan_world(&limits, None, None, None, None, 372)?;
         assert_eq!(plan.colors.size, [1, 1]);
         assert_eq!(plan.mask_count, 1);
         assert_eq!(plan.parameters.shape[3], 0.);
         assert_eq!(plan.parameters.far_layers, [u32::MAX; MAX_CHUNKS]);
         assert_eq!(plan.parameters.light_layers, [u32::MAX; MAX_CHUNKS]);
         assert_eq!(plan.parameters.normal_layers, [u32::MAX; MAX_CHUNKS]);
-        assert!(plan_world(&limits, None, None, None, None, 307).is_err());
+        assert!(plan_world(&limits, None, None, None, None, 371).is_err());
         Ok(())
     }
 
@@ -1010,7 +1011,7 @@ mod tests {
         assert_eq!(plan.parameters.shape[3], 1.);
         assert_eq!(
             plan.parameters.chunks[0],
-            [[256, 512, 0, 0], [1, 0, 0, 0], [0; 4]]
+            [[256, 512, 0, 0], [1, 0, 0, 0], [0; 4], [0; 4]]
         );
         assert_eq!(plan.parameters.far_layers, [u32::MAX; MAX_CHUNKS]);
         assert!(plan_world(&limits, Some(&source), None, None, None, budget - 1).is_err());
@@ -1029,9 +1030,10 @@ mod tests {
 
     #[test]
     fn plans_packed_masks_and_preserves_the_source_layer_order() -> Result<()> {
-        let colors: Vec<_> = (0..5).map(|_| vec![color_texel()]).collect();
-        let layers = [2, 1, 4, 3, 0];
-        let masks = [vec![0; MASK_BYTES], vec![0; MASK_BYTES]];
+        // Sims University and Starlight Shores have chunks of ten layers.
+        let colors: Vec<_> = (0..10).map(|_| vec![color_texel()]).collect();
+        let layers = [2, 1, 4, 3, 0, 9, 8, 7, 6, 5];
+        let masks = [(); 3].map(|()| vec![0; MASK_BYTES]);
         let chunks = [
             WorldTerrainChunk {
                 origin: [0, 256],
@@ -1052,21 +1054,21 @@ mod tests {
             chunks: &chunks,
         };
         let limits = Limits::default();
-        let budget = PARAMETER_BYTES + 5 * 4 + 3 * MASK_BYTES + 12;
+        let budget = PARAMETER_BYTES + 10 * 4 + 4 * MASK_BYTES + 12;
         let plan = plan_world(&limits, Some(&source), None, None, None, budget)?;
-        assert_eq!(plan.mask_count, 3);
+        assert_eq!(plan.mask_count, 4);
         assert_eq!(plan.parameters.transform, [10., 20., 1., 0.]);
         assert_eq!(plan.parameters.shape, [0., 1., 0.5, 2.]);
         assert_eq!(
             plan.parameters.chunks[0],
-            [[0, 256, 5, 0], [2, 1, 4, 3], [0, 0, 0, 0]]
+            [[0, 256, 10, 0], [2, 1, 4, 3], [0, 9, 8, 7], [6, 5, 0, 0]]
         );
-        assert_eq!(plan.parameters.chunks[1][0], [256, 256, 1, 2]);
+        assert_eq!(plan.parameters.chunks[1][0], [256, 256, 1, 3]);
         assert!(plan_world(&limits, Some(&source), None, None, None, budget - 1).is_err());
 
         let invalid_chunks = [WorldTerrainChunk {
             origin: [256, 256],
-            layers: &[5],
+            layers: &[10],
             masks: &masks[..1],
         }];
         let invalid_indices = WorldTerrainPaint {

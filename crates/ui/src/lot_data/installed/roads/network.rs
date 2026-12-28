@@ -1,5 +1,6 @@
-//! Street data used by the lot viewer. Version 7 carries one flat material
-//! table, while version 13 assigns a numbered texture set to each object.
+//! Street data used by the lot viewer. Version 13 assigns a numbered texture
+//! set to each object. Set 0 is the road of the base game, which the game knows
+//! by itself, and the only one of version 7.
 
 use anyhow::{bail, ensure, Context, Result};
 use glam::Vec2;
@@ -16,6 +17,21 @@ pub(super) struct Textures {
     pub markings: Tgi,
 }
 
+const BASE_GAME: Textures = {
+    const fn image(instance: u64) -> Tgi {
+        Tgi {
+            type_id: oh_formats::types::DDS,
+            group: 0,
+            instance,
+        }
+    }
+    Textures {
+        asphalt: image(0x78A5_C93F_C007_FCD8),
+        sidewalk: image(0x737D_FF3D_A3AD_FE19),
+        markings: image(0x1A13_BEF8_8A9F_C51B),
+    }
+};
+
 pub(super) struct Network {
     pub roads: Vec<(Curve, u16)>,
     pub nodes: Vec<(Vec2, u16)>,
@@ -28,28 +44,21 @@ impl Network {
             .first_chunk()
             .context("truncated world roads header")?;
         match u16::from_le_bytes(version) {
-            7 => Self::legacy(legacy::parse(bytes)?),
+            7 => Ok(Self::legacy(legacy::parse(bytes)?)),
             13 => Self::current(world_roads::parse(bytes)?),
             version => bail!("unsupported world roads version {version}"),
         }
     }
 
-    fn legacy(network: legacy::Roads) -> Result<Self> {
-        let [asphalt, sidewalk, _, _, markings, ..] = network.materials.as_slice() else {
-            bail!("world roads lack the asphalt, sidewalk and marking textures");
-        };
-        Ok(Self {
-            roads: network.roads.into_iter().map(|curve| (curve, 1)).collect(),
+    fn legacy(network: legacy::Roads) -> Self {
+        Self {
+            roads: network.roads.into_iter().map(|curve| (curve, 0)).collect(),
             nodes: network.nodes[..network.road_nodes]
                 .iter()
-                .map(|node| (Vec2::from_array(node.position), 1))
+                .map(|node| (Vec2::from_array(node.position), 0))
                 .collect(),
-            sets: vec![Textures {
-                asphalt: asphalt.texture,
-                sidewalk: sidewalk.texture,
-                markings: markings.texture,
-            }],
-        })
+            sets: vec![BASE_GAME],
+        }
     }
 
     fn current(network: world_roads::WorldRoads) -> Result<Self> {
@@ -80,7 +89,7 @@ impl Network {
                 instance,
             }
         };
-        let mut sets = Vec::with_capacity(network.texture_sets.len());
+        let mut sets = vec![BASE_GAME];
         for set in network.texture_sets {
             let [asphalt, sidewalk, _, _, markings, ..] = set.layers.as_slice() else {
                 bail!("world road texture set lacks surface layers");
@@ -94,11 +103,11 @@ impl Network {
         Ok(Self { roads, nodes, sets })
     }
 
-    /// Numbered sets start at one. Do not borrow a neighbouring set for a
-    /// missing or unnumbered material on a visible street.
+    /// The sets of the file are numbered from one. Do not borrow a neighbouring
+    /// set for a missing one on a visible street.
     pub fn textures(&self, id: u16) -> Result<Textures> {
-        id.checked_sub(1)
-            .and_then(|index| self.sets.get(usize::from(index)))
+        self.sets
+            .get(usize::from(id))
             .copied()
             .with_context(|| format!("missing world road texture set {id}"))
     }
@@ -147,7 +156,8 @@ mod tests {
         assert_eq!(second.sidewalk.group, 7);
         assert_eq!(second.sidewalk.instance, (2 << 32) | 1);
         assert_eq!(second.markings.instance, (2 << 32) | 4);
-        assert!(net.textures(0).is_err());
+        // Barnacle Bay has no sets at all, and Bridgeport roads of set 0.
+        assert_eq!(net.textures(0)?, BASE_GAME);
         assert!(net.textures(3).is_err());
         Ok(())
     }
