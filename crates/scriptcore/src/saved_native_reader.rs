@@ -411,6 +411,10 @@ pub(crate) struct Reader {
     /// `Prop` definitions already reported as absent from the install.
     #[cfg(native_stubs)]
     absent_props: BTreeSet<Tgi>,
+    /// The saved objects that are a building of the town. Views of other lots
+    /// show them too.
+    #[cfg(native_stubs)]
+    buildings: BTreeSet<u64>,
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
@@ -1054,6 +1058,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             absent_props: BTreeSet::new(),
             #[cfg(native_stubs)]
+            buildings: BTreeSet::new(),
+            #[cfg(native_stubs)]
             manager_adds: 0,
             #[cfg(native_stubs)]
             listed: HashMap::new(),
@@ -1277,6 +1283,8 @@ impl SavedNativeReader {
             let lites = objects.iter();
             reader.lites = lites.filter_map(|o| Some((o.guid, o.lite?))).collect();
             reader.lot_lites = Default::default();
+            let buildings = objects.iter().filter(|o| scene_entry::is_building(o));
+            reader.buildings = buildings.map(|o| o.guid).collect();
         }
         reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())
