@@ -157,8 +157,8 @@ fn pet_camera_and_clip_resolve_the_species_and_expansion() -> Result<()> {
     Ok(())
 }
 
-/// The camera sections and a table of part views with one row.
-fn whole_resources(row: &str) -> impl Fn(Tgi) -> Result<Vec<u8>> {
+/// A table of part views with one row, a quarter turn to the left side.
+fn part_views(row: &str) -> Vec<u8> {
     let mut table = Vec::new();
     for word in [3u32, 1, 0, 0, 1] {
         table.extend(word.to_le_bytes());
@@ -181,19 +181,29 @@ fn whole_resources(row: &str) -> impl Fn(Tgi) -> Result<Vec<u8>> {
     for value in [4., 1., 0., 1., 1., 1., 0., quarter, 0., quarter] {
         table.extend(f32::to_le_bytes(value));
     }
-    move |key| {
-        Ok(match (key.type_id, key.group) {
-            (types::BONE_DELTA, 1) => table.clone(),
-            (_, PETS) => b"[HorseAdultSideView]\nView = (2,0,0)\nPosition = (-3,1,0)\nFOV = 22\n[HorseChildSideView]\nView = (1,0,0)\nPosition = (-2,1,0)\nFOV = 15".to_vec(),
-            _ => b"[DefaultCASPart]\nPositionFromScale = true\nView = (0,0,-1)\nFOV = 20\n[DefaultSimBody]\nPosition = (0,0.95,10)\nView = (0,0,-1)\nFOV = 12".to_vec(),
-        })
-    }
+    table
+}
+
+/// The camera files, the one of the later pack first.
+const CAMERA_FILES: [&str; 2] = [
+    "[HorseAdultSideView]\nPositionFromScale = false\nView = (2,0,0)\nPosition = (-3,1,0)\nFOV = 22\n\
+     [HorseChildSideView]\nPositionFromScale = false\nView = (1,0,0)\nPosition = (-2,1,0)\nFOV = 15\n\
+     [thumbnail_uuTop]\nPositionFromScale = false\nView = (0,0,-1)\nPosition = (0,2,2)",
+    "[DefaultCASPart]\nPositionFromScale = true\nView = (0,0,-1)\nFOV = 20\n\
+     [DefaultSimBody]\nPositionFromScale = false\nPosition = (0,0.95,10)\nView = (0,0,-1)\nFOV = 12\n\
+     [thumbnail_uuTop]\nPositionFromScale = false\nView = (0,0,-1)\nPosition = (0,7,7)",
+];
+
+fn assert_near(point: [f32; 3], expected: [f32; 3]) {
+    let distance = (Vec3::from(point) - Vec3::from(expected)).length();
+    assert!(distance < 1e-3, "{point:?} is not {expected:?}");
 }
 
 #[test]
 fn whole_bodies_have_the_cameras_of_their_species() -> Result<()> {
+    let views = part_views("thumbnail_adAll");
     let eye = |flags, camera| -> Result<([f32; 3], [f32; 3])> {
-        let lens = whole_lens(flags, camera, whole_resources("thumbnail_adAll"))?;
+        let lens = whole_lens(flags, camera, &CAMERA_FILES, &views)?;
         let view = lens.view(Vec3::Y, 1., [256; 2])?;
         Ok((view.eye(), view.target()))
     };
@@ -202,16 +212,67 @@ fn whole_bodies_have_the_cameras_of_their_species() -> Result<()> {
     // A quarter turn puts the camera of an adult dog on its left side.
     let (dog, target) = eye(0x1420, 2)?;
     assert_eq!(dog, [4., 1., 0.]);
-    assert!((Vec3::from(target) - Vec3::new(3., 1., 0.)).length() < 1e-5);
+    assert_near(target, [3., 1., 0.]);
     // Without a row of its own the animal is fitted into the picture.
     let (puppy, target) = eye(0x1404, 2)?;
     assert_eq!(target, [0., 1., 0.]);
-    assert!((puppy[2] - 1. / 10f32.to_radians().sin()).abs() < 1e-3);
+    assert_near(puppy, [0., 1., 1. / 10f32.to_radians().sin()]);
     // The side view belongs to horses.
     assert_eq!(eye(0x1220, 3)?.0, [-3., 1., 0.]);
     assert_eq!(eye(0x1204, 3)?.0, [-2., 1., 0.]);
     assert!(eye(0x2110, 3).is_err());
     assert!(eye(0x1420, 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_part_stands_before_the_camera_with_the_most_exact_name() -> Result<()> {
+    let eye = |row: &str, flags, part| -> Result<[f32; 3]> {
+        let lens = part_lens(&CAMERA_FILES, &part_views(row), &part_keys(flags, part))?;
+        Ok(lens.view(Vec3::Y, 1., [256; 2])?.eye())
+    };
+    let (table, fitted) = ([4., 1., 0.], [0., 1., 1. / 10f32.to_radians().sin()]);
+    // The woman of 0x2110 finds a row for women and one for both genders, a
+    // part for both genders finds the row for men.
+    assert_near(eye("thumbnail_afHair", 0x2110, "Hair")?, table);
+    assert_near(eye("thumbnail_auHair", 0x2110, "Hair")?, table);
+    assert_near(eye("thumbnail_uuHair", 0x2110, "Hair")?, table);
+    assert_near(eye("thumbnail_amHair", 0x3110, "Hair")?, table);
+    assert_near(eye("thumbnail_amHair", 0x2110, "Hair")?, fitted);
+    assert_near(eye("thumbnail_tuHair", 0x2110, "Hair")?, fitted);
+    assert_near(eye("thumbnail_tuHair", 0x1008, "Hair")?, table);
+    assert_near(eye("thumbnail_acHead", 0x1320, "Head")?, table);
+    // A section with the name is enough, and the latest pack brings it.
+    assert_near(eye("thumbnail_auHair", 0x2110, "Top")?, [0., 2., 2.]);
+    assert_near(eye("thumbnail_auTop", 0x2110, "Top")?, table);
+    Ok(())
+}
+
+#[test]
+fn a_placed_camera_sees_all_that_lies_between_its_limits() -> Result<()> {
+    let depths = |fit| -> Result<[f32; 2]> {
+        let ini = format!("[A]\nPositionFromScale = {fit}");
+        let lens = lens(ini.as_bytes(), name_hash("A"))?.context("no section")?;
+        Ok(lens.depths(1.5, 0.5))
+    };
+    // A fitted camera keeps to the part, a placed one also shows the body
+    // that stands closer than the part does.
+    assert_eq!(depths(true)?, [0.99, 2.02]);
+    assert_eq!(depths(false)?, [0.1, 1000.]);
+    Ok(())
+}
+
+#[test]
+fn a_section_without_a_field_of_view_has_the_one_of_the_game() -> Result<()> {
+    let fov = |line| -> Result<f32> {
+        let ini = format!("[A]\nView = (0,0,-1)\n{line}");
+        Ok(lens(ini.as_bytes(), name_hash("A"))?
+            .context("no section")?
+            .fov)
+    };
+    assert_eq!(fov("")?, 12f32.to_radians());
+    assert_eq!(fov("FOV = 0")?, 25f32.to_radians());
+    assert_eq!(fov("FOV = 40")?, 40f32.to_radians());
     Ok(())
 }
 

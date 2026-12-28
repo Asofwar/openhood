@@ -49,10 +49,29 @@ impl Request {
             kind: 3,
         }
     }
+
+    /// A part or a preset of the character editor. The scripts put it on a Sim
+    /// that suits `age_gender`. They dress a human only when the species says so,
+    /// but most installed parts for humans leave it out.
+    pub(crate) fn part(key: Tgi, preset: i32, mut age_gender: u32, size: u32) -> Self {
+        if age_gender & 0xcf00 == 0 {
+            age_gender |= 0x100;
+        }
+        Self {
+            template: key.type_id.into(),
+            target: key.instance,
+            index: preset,
+            values: [age_gender, 0, key.group],
+            size: size as i32,
+            kind: 1,
+        }
+    }
 }
 
 type Completion = Box<dyn FnOnce(Vec<Scene>) + Send>;
 struct Batch {
+    /// The picture takes the place of one that the player already sees.
+    urgent: bool,
     requests: VecDeque<Request>,
     results: Vec<Scene>,
     finish: Completion,
@@ -64,6 +83,23 @@ struct Queue {
     active: Option<Scene>,
     driving: bool,
     serial: u64,
+}
+
+impl Queue {
+    /// An urgent batch goes before those that wait, but not into the one that
+    /// is under way, nor before an earlier urgent one.
+    fn push(&mut self, batch: Batch) {
+        let begun =
+            self.active.is_some() || self.batches.front().is_some_and(|b| !b.results.is_empty());
+        let place = if batch.urgent {
+            let waiting = self.batches.iter().skip(usize::from(begun));
+            let ahead = waiting.take_while(|other| other.urgent).count();
+            (usize::from(begun) + ahead).min(self.batches.len())
+        } else {
+            self.batches.len()
+        };
+        self.batches.insert(place, batch);
+    }
 }
 
 fn lock() -> MutexGuard<'static, Queue> {
@@ -81,14 +117,19 @@ pub(crate) fn reset() {
 }
 
 pub(crate) fn submit(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
-    enqueue(requests, finish);
+    enqueue(requests, false, finish);
     advance()
 }
 
 /// A fire-and-forget request starts at a simulation boundary, after the
-/// managed caller has regained control.
-pub(crate) fn enqueue(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
-    lock().batches.push_back(Batch {
+/// managed caller has regained control. An urgent one goes before the others.
+pub(crate) fn enqueue(
+    requests: Vec<Request>,
+    urgent: bool,
+    finish: impl FnOnce(Vec<Scene>) + Send + 'static,
+) {
+    lock().push(Batch {
+        urgent,
         requests: requests.into(),
         results: Vec::new(),
         finish: Box::new(finish),
@@ -252,4 +293,54 @@ pub(crate) fn advance() {
         }
     }
     state.driving = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_without_a_species_is_put_on_a_human() {
+        // A top of the base game.
+        let key = Tgi {
+            type_id: oh_formats::types::CASP,
+            group: 0,
+            instance: 0x0092_3FBB_2C10_C55E,
+        };
+        let flags = |age_gender| Request::part(key, 0, age_gender, 0).values[0];
+        assert_eq!(flags(0x1_2030), 0x1_2130);
+        for named in [0x2130, 0x0320, 0x0420] {
+            assert_eq!(flags(named), named);
+        }
+    }
+
+    #[test]
+    fn an_urgent_portrait_goes_before_a_list_but_not_into_a_begun_batch() {
+        let outfit = Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 1,
+        };
+        let batch = |size, urgent| Batch {
+            urgent,
+            requests: [Request::outfit(outfit, 0, size)].into(),
+            results: Vec::new(),
+            finish: Box::new(drop),
+        };
+        let order = |queue: &Queue| -> Vec<i32> {
+            let sizes = |batch: &Batch| batch.requests.iter().map(|r| r.size).next();
+            queue.batches.iter().filter_map(sizes).collect()
+        };
+        let mut queue = Queue::default();
+        for (size, urgent) in [(1, false), (2, false), (10, true), (11, true), (3, false)] {
+            queue.push(batch(size, urgent));
+        }
+        assert_eq!(order(&queue), [10, 11, 1, 2, 3]);
+        queue.active = Some(Scene::default());
+        queue.push(batch(12, true));
+        assert_eq!(order(&queue), [10, 11, 12, 1, 2, 3]);
+        queue.batches.drain(..3);
+        queue.push(batch(13, true));
+        assert_eq!(order(&queue), [1, 13, 2, 3]);
+    }
 }

@@ -41,7 +41,7 @@ fn plan(
 /// Queues the portrait for the next step of the simulation. The images keep
 /// their state until then. False if none of them asks for such a portrait.
 pub(in crate::windows) fn request_outfit(targets: &[(u32, usize)]) -> bool {
-    let Some((scene, mut frame, key, cache, owner)) = ({
+    let Some((scene, mut frame, key, cache, owner, urgent)) = ({
         let registry = lock(&WINDOWS);
         targets.iter().find_map(|&(handle, index)| {
             let ImageObject::Thumbnail(image) = &registry.images.get(&handle)?.source else {
@@ -49,7 +49,10 @@ pub(in crate::windows) fn request_outfit(targets: &[(u32, usize)]) -> bool {
             };
             let item = image.variants.get(index)?;
             let (scene, frame) = plan(&image.request, item.extent)?;
-            Some((scene, frame, item.key, item.cache, image.owner))
+            // The portrait of the Sim in the editor replaces the last one. It
+            // must not wait for a whole list of new faces.
+            let urgent = image.request.placeholder != 0;
+            Some((scene, frame, item.key, item.cache, image.owner, urgent))
         })
     }) else {
         return false;
@@ -69,7 +72,7 @@ pub(in crate::windows) fn request_outfit(targets: &[(u32, usize)]) -> bool {
     }
     let destination = cache.then(|| cas::destination(key)).flatten();
     let targets = targets.to_vec();
-    preparation::enqueue(vec![scene], move |scenes| {
+    preparation::enqueue(vec![scene], urgent, move |scenes| {
         let png = scenes
             .first()
             .and_then(|scene| portraits::render(frame, &bytes, scene));

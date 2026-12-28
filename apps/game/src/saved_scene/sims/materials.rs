@@ -9,8 +9,8 @@ use oh_formats::{
 };
 use oh_render::{
     character_material::{
-        apply_hat, prepare_skin_tone, ComposedMaterial, Compositor, Layer, Map, MaterialSlot,
-        Recipe,
+        apply_hat, enlarge_plain_skin, prepare_skin_tone, ComposedMaterial, Compositor, Layer, Map,
+        MaterialSlot, Recipe,
     },
     preview::{prepare_texture, wgpu, GpuMaterials, PreparedTexture, PreviewRenderer},
 };
@@ -76,6 +76,7 @@ impl Appearance {
             overlay.map(|key| image(vfs, key)).transpose()?.as_ref(),
             position,
         )?;
+        base = enlarge_plain_skin(base)?;
         CharacterPaint(vfs).paint_skin(&self.character, region, &mut base)?;
         Ok(base)
     }

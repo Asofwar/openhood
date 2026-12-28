@@ -2,6 +2,7 @@
 use super::*;
 use oh_formats::{audio_tuning::name_hash, morphs, types};
 use oh_render::preview::{CameraView, RenderTarget};
+use oh_scriptcore::thumbnail_frame::cas_view;
 use oh_scriptcore::ui_image_frame::{UiImageKeyV1, UiImageV1, PRIVATE_THUMBNAIL};
 
 #[cfg(test)]
@@ -236,13 +237,14 @@ fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
     let mut active = false;
     let mut found = false;
     let mut scale = 1f32;
-    let mut direction = None;
+    let mut direction = Vec3::NEG_ONE;
     let mut up = Vec3::Y;
     let mut offset = Vec3::ZERO;
-    let mut fov = None;
+    let mut fov = 12f32;
     let mut near = [0.1, 1.0];
-    let mut far = [0.1, 1000.0];
-    let mut fit = false;
+    let mut far = [1.1, 1000.0];
+    // What a section does not name has the value of the game.
+    let mut fit = true;
     for line in std::str::from_utf8(ini)?
         .trim_start_matches('\u{feff}')
         .lines()
@@ -257,10 +259,10 @@ fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
             };
             let value = value.trim();
             match key.trim().to_ascii_lowercase().as_str() {
-                "view" => direction = Some(Vec3::from_array(vector(value)?)),
+                "view" => direction = Vec3::from_array(vector(value)?),
                 "up" => up = Vec3::from_array(vector(value)?),
                 "position" => offset = Vec3::from_array(vector(value)?),
-                "fov" => fov = Some(value.parse::<f32>()?.to_radians()),
+                "fov" => fov = value.parse()?,
                 "scalemodifier" => scale = value.parse()?,
                 "nearcliprange" => near = vector(value)?,
                 "farcliprange" => far = vector(value)?,
@@ -280,10 +282,8 @@ fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
         scale.is_finite() && scale > 0. && up == Vec3::Y && near[0] <= near[1] && far[0] <= far[1],
         "invalid portrait camera {section}"
     );
-    let direction = direction
-        .and_then(Vec3::try_normalize)
-        .context("missing camera view")?;
-    let fov = fov.context("missing portrait field of view")?;
+    let direction = direction.try_normalize().context("invalid camera view")?;
+    let fov = if fov == 0. { 25. } else { fov }.to_radians();
     Ok(Some(Lens {
         scale,
         direction,
@@ -295,44 +295,72 @@ fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
     }))
 }
 
-/// The cameras `Body` and `Side`. A person has a section of its own for the
-/// body. An animal takes the lens of a catalogue part and stands where the table
-/// of part views puts it, or is fitted into the picture without a row there.
-fn whole_lens(flags: u32, camera: i32, read: impl Fn(Tgi) -> Result<Vec<u8>>) -> Result<Lens> {
-    let section = |key, name: &str| {
-        lens(&read(key)?, name_hash(name))?.with_context(|| format!("missing camera {name}"))
-    };
-    let age = flags & 0x7f;
-    if camera == 3 {
-        ensure!(flags & 0x200 != 0, "no side camera for species {flags:08X}");
-        let pets = Tgi {
-            group: PETS,
-            ..CAMERAS
-        };
-        let name = if age == 4 { "Child" } else { "Adult" };
-        return section(pets, &format!("Horse{name}SideView"));
+/// The camera sections of the installation, those of the latest game pack first.
+/// A section of a later pack takes the place of the same one before it.
+fn camera_files(vfs: &Vfs) -> Result<Vec<Vec<u8>>> {
+    vfs.instance_matches(CAMERAS.type_id, CAMERAS.instance)
+        .iter()
+        .map(|entry| Ok(vfs.read(entry)?.to_vec()))
+        .collect()
+}
+
+fn installed_lens<F: AsRef<[u8]>>(files: &[F], section: u32) -> Result<Option<Lens>> {
+    for file in files {
+        if let Some(lens) = lens(file.as_ref(), section)? {
+            return Ok(Some(lens));
+        }
     }
-    let species = match flags & 0xcf00 {
-        0 | 0x100 => return section(CAMERAS, "DefaultSimBody"),
-        0x200 => "h",
-        0x300 => "c",
-        0x400 => "d",
-        0x500 => "l",
-        0x600 => "b",
-        0x700 => "r",
-        _ => anyhow::bail!("no body camera for species {flags:08X}"),
+    Ok(None)
+}
+
+/// The keys of the camera of a part, the most exact first: for the age and the
+/// kind or the gender, for the age alone, and for any body.
+fn part_keys(flags: u32, part: &str) -> [u32; 3] {
+    let kind = match (flags & 0xcf00, flags & 0x3000) {
+        (0x200, _) => "h",
+        (0x300, _) => "c",
+        (0x400, _) => "d",
+        (0x500, _) => "l",
+        (0x600, _) => "b",
+        (0x700, _) => "r",
+        (0 | 0x100, 0x2000) => "f",
+        // A part for both genders asks for the camera of a man.
+        (0 | 0x100, 0x1000 | 0x3000) => "m",
+        _ => "u",
     };
-    let age = match age {
-        1 => "b",
-        2 => "p",
-        4 => "c",
-        8 => "t",
-        _ => "a",
+    let age = match flags & 0x7f {
+        old if old & 0x70 != 0 => "a",
+        baby if baby & 1 != 0 => "b",
+        toddler if toddler & 2 != 0 => "p",
+        child if child & 4 != 0 => "c",
+        teen if teen & 8 != 0 => "t",
+        _ => "u",
     };
-    let mut lens = section(CAMERAS, "DefaultCASPart")?;
-    let row = name_hash(&format!("thumbnail_{age}{species}All"));
-    let views = morphs::parse_bone_deltas(&read(PART_VIEWS)?)?;
-    if let Some(view) = views.iter().find(|view| view.hash == row) {
+    [(age, kind), (age, "u"), ("u", "u")]
+        .map(|(age, kind)| name_hash(&format!("thumbnail_{age}{kind}{part}")))
+}
+
+/// The camera of a part of the catalogue. The section with its name gives the
+/// lens, or else the one that fits any part into the picture. The table of part
+/// views then puts the camera to the place made for the part.
+fn part_lens<F: AsRef<[u8]>>(files: &[F], views: &[u8], keys: &[u32]) -> Result<Lens> {
+    let mut named = None;
+    for &key in keys {
+        named = installed_lens(files, key)?;
+        if named.is_some() {
+            break;
+        }
+    }
+    let mut lens = match named {
+        Some(lens) => lens,
+        None => installed_lens(files, name_hash("DefaultCASPart"))?
+            .context("missing camera DefaultCASPart")?,
+    };
+    let views = morphs::parse_bone_deltas(views)?;
+    let view = keys
+        .iter()
+        .find_map(|&key| views.iter().find(|view| view.hash == key));
+    if let Some(view) = view {
         lens.fit = false;
         lens.offset = view.translation.into();
         lens.direction = (Quat::from_array(view.rotation) * Vec3::NEG_Z)
@@ -340,6 +368,24 @@ fn whole_lens(flags: u32, camera: i32, read: impl Fn(Tgi) -> Result<Vec<u8>>) ->
             .context("invalid part view")?;
     }
     Ok(lens)
+}
+
+/// The cameras `Body` and `Side`. A person has a section of its own for the
+/// body. An animal stands before the camera of the part `All`.
+fn whole_lens<F: AsRef<[u8]>>(flags: u32, camera: i32, files: &[F], views: &[u8]) -> Result<Lens> {
+    let section = |name: &str| {
+        installed_lens(files, name_hash(name))?.with_context(|| format!("missing camera {name}"))
+    };
+    if camera == 3 {
+        ensure!(flags & 0x200 != 0, "no side camera for species {flags:08X}");
+        let age = if flags & 0x7f == 4 { "Child" } else { "Adult" };
+        return section(&format!("Horse{age}SideView"));
+    }
+    match flags & 0xcf00 {
+        0 | 0x100 => section("DefaultSimBody"),
+        0x200..=0x700 => part_lens(files, views, &part_keys(flags, "All")[..1]),
+        _ => anyhow::bail!("no body camera for species {flags:08X}"),
+    }
 }
 
 fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
@@ -365,6 +411,18 @@ fn camera_for_radius(
 }
 
 impl Lens {
+    /// A fitted camera cuts close to the part. A placed one shows all between
+    /// its widest limits, as the body around a part may stand closer.
+    fn depths(&self, distance: f32, radius: f32) -> [f32; 2] {
+        if !self.fit {
+            return [self.near[0], self.far[1]];
+        }
+        [
+            ((distance - radius) * 0.99).clamp(self.near[0], self.near[1]),
+            ((distance + radius) * 1.01).clamp(self.far[0], self.far[1]),
+        ]
+    }
+
     fn view(&self, center: Vec3, radius: f32, size: [u32; 2]) -> Result<CameraView> {
         let (eye, target, distance) = if self.fit {
             let distance = radius / (0.5 * self.fov).sin() * self.scale;
@@ -376,10 +434,7 @@ impl Lens {
                 (center - self.offset).dot(self.direction),
             )
         };
-        let depths = [
-            ((distance - radius) * 0.99).clamp(self.near[0], self.near[1]),
-            ((distance + radius) * 1.01).clamp(self.far[0], self.far[1]),
-        ];
+        let depths = self.depths(distance, radius);
         CameraView::look_at_with_horizontal_fov(
             eye.into(),
             target.into(),
@@ -488,20 +543,13 @@ impl Scene {
         palette.push(Mat4::IDENTITY);
         let view = if let Some(vertices) = catalog {
             let (center, radius) = catalog_bounds(vertices, &palette)?;
-            if whole(request.camera) {
-                whole_lens(request.age_gender, request.camera, |key| {
-                    Ok(read(vfs, key)?.to_vec())
-                })?
-                .view(center, radius, request.extent)?
-            } else {
-                camera_for_radius(
-                    &read(vfs, CAMERAS)?,
-                    "DefaultCASPart",
-                    center,
-                    request.extent,
-                    radius,
-                )?
-            }
+            let (files, views) = (camera_files(vfs)?, read(vfs, PART_VIEWS)?);
+            let flags = request.age_gender;
+            let lens = match cas_view(request.camera) {
+                Some(view) => part_lens(&files, &views, &part_keys(flags, view.part))?,
+                None => whole_lens(flags, request.camera, &files, &views)?,
+            };
+            lens.view(center, radius, request.extent)?
         } else {
             let joint = rig
                 .skeleton
@@ -544,7 +592,8 @@ impl Scene {
             })??
         };
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-        let catalog = oh_scriptcore::thumbnail_frame::cas_camera_body(request.camera)
+        let catalog = cas_view(request.camera)
+            .map(|view| view.body)
             .or_else(|| whole(request.camera).then_some(0))
             .map(|body| catalog_vertices(&model, body));
         let [low, high, flags] = request.occult;

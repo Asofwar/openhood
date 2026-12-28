@@ -205,6 +205,7 @@ fn sample(target: Target) -> Option<Vec<u8>> {
     } else {
         build_cas_sample(target.age_gender)?
     };
+    let mut region = None;
     match source.type_id {
         types::SKIN_TONE_PRESET => {
             let preset = resources::skin::preset(resources::managed_key_bytes(Some(source)));
@@ -218,6 +219,7 @@ fn sample(target: Target) -> Option<Vec<u8>> {
         }
         types::COMPOUND_BLEND => {
             let blend = compound_blend::parse(&saved_or_catalog(source).ok()??).ok()?;
+            region = Some(blend.region);
             for entry in blend.entries {
                 if !entry.amount.is_finite()
                     || entry.amount == 0.0
@@ -246,10 +248,15 @@ fn sample(target: Target) -> Option<Vec<u8>> {
         COAT => {}
         _ => return None,
     }
-    render_sample(source, &outfit, target.extent)
+    render_sample(source, &outfit, region, target.extent)
 }
 
 pub(super) fn outfit(target: Target, scene: &Scene) -> Option<Vec<u8>> {
+    if target.source.type_id == types::CASP {
+        let Target { source, preset, .. } = target;
+        let flags = target.age_gender;
+        return windows::image_services::render_cas(source, preset, target.extent, flags, scene);
+    }
     if let Some(model) = scene.models.first() {
         let frame = PortraitV1 {
             outfit: model.character.outfit_key.into(),
@@ -298,12 +305,6 @@ fn image(target: Target, scene: &OnceCell<Option<Scene>>) -> Option<Vec<u8>> {
     }
     let source = target.source;
     match source.type_id {
-        types::CASP => windows::image_services::render_cas(
-            source,
-            target.preset,
-            target.extent,
-            target.age_gender,
-        ),
         types::COMPOUND_BLEND | types::SKIN_TONE_PRESET | types::FUR_BLEND | COAT => sample(target),
         objd::build::PAINT => {
             let data = saved_or_catalog(source).ok()??;

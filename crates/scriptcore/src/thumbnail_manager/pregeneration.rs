@@ -182,16 +182,9 @@ fn preparation_request(target: Target) -> Option<Request> {
     let size = target.key.type_id & 3;
     match source.type_id {
         types::SIMO | catalog::COAT => Some(Request::outfit(source, target.preset, size)),
-        types::CASP | types::FUR_BLEND | types::COMPOUND_BLEND | types::SKIN_TONE_PRESET => {
-            Some(Request {
-                template: u64::from(source.type_id),
-                target: source.instance,
-                index: target.preset,
-                values: [target.age_gender, 0, source.group],
-                size: size as i32,
-                kind: 1,
-            })
-        }
+        types::CASP | types::FUR_BLEND | types::COMPOUND_BLEND | types::SKIN_TONE_PRESET => Some(
+            Request::part(source, target.preset, target.age_gender, size),
+        ),
         _ => None,
     }
 }
@@ -223,7 +216,7 @@ fn step() -> i32 {
         job
     };
     if let Some(request) = job.first().copied().and_then(preparation_request) {
-        preparation::enqueue(vec![request], move |scenes| {
+        preparation::enqueue(vec![request], false, move |scenes| {
             finish(&batch, job, |target| {
                 render::outfit(target, scenes.first()?)
             });

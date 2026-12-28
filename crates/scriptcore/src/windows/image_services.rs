@@ -2,10 +2,10 @@
 mod cas;
 mod outfit;
 mod product;
-pub(super) use cas::complete_cas;
 pub(crate) use cas::{
     build_cas_sample, cas_thumbnail, render_cas, render_cas_design, render_sample,
 };
+pub(super) use cas::{draw_cas, request_cas};
 pub(super) use outfit::request_outfit;
 pub(crate) use product::Late;
 pub(super) use product::{draw_product, request_effect, request_product};
@@ -91,16 +91,15 @@ pub(crate) fn capture(args: [u32; 6], callback: *mut c_void) -> u32 {
 }
 
 fn capture_png([style, x, y, width, height, skill]: [u32; 6]) -> Result<Vec<u8>> {
-    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
     let frame = crate::scene_picture::capture(style, x, y, width, height, skill)
         .context("invalid scene capture")?;
+    encode_png(&frame.rgba, [frame.width, frame.height])
+}
+
+fn encode_png(rgba: &[u8], [width, height]: [u32; 2]) -> Result<Vec<u8>> {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
     let mut png = Vec::new();
-    PngEncoder::new(&mut png).write_image(
-        &frame.rgba,
-        frame.width,
-        frame.height,
-        ExtendedColorType::Rgba8,
-    )?;
+    PngEncoder::new(&mut png).write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
     Ok(png)
 }
 
