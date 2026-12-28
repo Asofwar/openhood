@@ -532,6 +532,8 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod footsteps;
+#[cfg(native_stubs)]
+mod held_pose;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -2585,6 +2587,18 @@ pub(super) fn clock_frame(lot: u64, seconds: f32) -> Option<Vec<crate::clock_fra
         if belongs_to_lot {
             controller.frame_tracks(guid, seconds, &mut tracks);
         }
+    }
+    for held in held_pose::frame(reader, lot) {
+        let turned = held.rotations();
+        tracks.extend(turned.into_iter().map(|(bone, rotation)| {
+            crate::clock_frame::ClockTrackV1 {
+                guid: held.guid,
+                rig_instance: held.rig.instance,
+                rig_group: held.rig.group,
+                bone,
+                rotation,
+            }
+        }));
     }
     Some(tracks)
 }

@@ -181,7 +181,7 @@ pub(super) fn resolve(
 
 type Frame = [[f32; 4]; 3];
 
-fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
+pub(super) fn resource(key: Tgi) -> Result<std::borrow::Cow<'static, [u8]>> {
     crate::object_factory::saved_or_catalog(key)?
         .with_context(|| format!("missing LookAt animation resource {key}"))
 }
@@ -384,7 +384,7 @@ pub(super) mod tests {
         instance: 7,
     };
 
-    fn owner() -> NativeObjectState {
+    pub(in crate::saved_native_reader) fn owner() -> NativeObjectState {
         NativeObjectState {
             guid: 11,
             group: 1,
