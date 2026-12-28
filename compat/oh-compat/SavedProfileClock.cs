@@ -336,7 +336,11 @@ namespace OpenHood.Compat
             var workload = installed;
             if (workload == null || workload.camera == null)
                 throw new InvalidOperationException("Following a Sim requires a live interactive window.");
-            workload.camera.Follow(simInterface, id, name);
+            if ("event".Equals(name, StringComparison.OrdinalIgnoreCase))
+                workload.camera.FollowEvents(simInterface,
+                    () => workload.events == null ? 0 : workload.events.Focus);
+            else
+                workload.camera.Follow(simInterface, id, name);
         }
 
         private static Func<long> BindSelection(Assembly gameplay)

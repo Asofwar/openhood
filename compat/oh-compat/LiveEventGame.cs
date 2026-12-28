@@ -253,7 +253,17 @@ namespace OpenHood.Compat
                 object description = Description(value);
                 name = description == null ? "a removed Sim" : Convert.ToString(Get(FullName, description));
             }
-            return name + " 0x" + ((ulong)Get(GuidValue, Guid(value))).ToString("X16");
+            return name + " 0x" + Number(value).ToString("X16");
+        }
+
+        internal ulong Number(object target)
+        {
+            return (ulong)Get(GuidValue, Guid(target));
+        }
+
+        internal bool IsOtherSim(object value)
+        {
+            return Type("Actors.Sim").IsInstanceOfType(value) && !ReferenceEquals(value, Selected);
         }
 
         internal static Exception Unwrap(Exception error)

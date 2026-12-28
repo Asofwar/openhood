@@ -99,6 +99,7 @@ public static class LiveEventsTests
         burglar.IsRequested = false;
         Observe(events, 6);
         RequireOnly("EVENT_STATE 1 burglar@3 BurglarSituation; participants Bo Thief 0x0000000000000002");
+        Require(Focus(events) == 2, "show the Sim that came");
         visit.Child = new BurglarSituation.Steal();
         visit.Helpers.Add(ada);
         Observe(events, 7);
@@ -108,6 +109,7 @@ public static class LiveEventsTests
         Observe(events, 9);
         RequireOnly("EVENT_END 1 burglar@3 after 5 game minutes: the last ServiceSituation is over; participants "
             + "Bo Thief 0x0000000000000002, Ada Lane 0x0000000000000001");
+        Require(Focus(events) == 0, "show nobody of an event that is over");
         Observe(events, 10);
         Stop(events);
         Require(Log.Count == 0, "an event ends once");
@@ -1112,6 +1114,11 @@ public static class LiveEventsTests
             {
                 new[] { typeof(LiveEventsTests).Assembly }, home, value, Minute, new Action<string>(Log.Add)
             }, null);
+    }
+
+    private static ulong Focus(object events)
+    {
+        return (ulong)events.GetType().GetProperty("Focus", Any).GetValue(events, null);
     }
 
     private static void Observe(object events, long minute)

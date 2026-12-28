@@ -29,6 +29,7 @@ public static class LiveCameraTests
         VerifyPlayedSim();
         VerifyNamedSims();
         VerifyLeavingSim();
+        VerifyEventSims();
         VerifyFailures();
         Console.WriteLine("Live camera check passed.");
         return 0;
@@ -148,6 +149,26 @@ public static class LiveCameraTests
         Sims3.SimIFace.Simulator.RunTasks();
         Require(Camera.Calls == 2, "no call for a Sim that has left");
         LotManager.Actors.Add(sim);
+    }
+
+    // The camera goes from one Sim of the events to the next one, and back
+    // to the played Sim when no event has any.
+    private static void VerifyEventSims()
+    {
+        object camera = Start();
+        ulong joined = 0;
+        PlumbBob.SelectedActor = LotManager.Actors[0];
+        Watched.GetMethod("FollowEvents", Any).Invoke(camera,
+            new object[] { typeof(LiveCameraTests).Assembly, new Func<ulong>(() => joined) });
+        long minute = 0;
+        foreach (ulong id in new ulong[] { 0, 0x22, 0 })
+        {
+            joined = id;
+            Observe(camera, minute += 2);
+            Sims3.SimIFace.Simulator.RunTasks();
+            Require(Camera.Followed == (id == 0 ? 0x21 : id), "follow the event's Sim " + id);
+        }
+        PlumbBob.SelectedActor = null;
     }
 
     private static void VerifyFailures()
