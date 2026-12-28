@@ -80,9 +80,15 @@ impl PoolWater {
         self.meshes.is_empty()
     }
 
-    /// Moves the ripples on and returns how long they have run.
+    /// Moves the ripples on and returns how long they have run. Tests compare
+    /// whole pictures, so there they stand still.
     pub(super) fn run(&mut self, now: Instant) -> f32 {
-        self.ripples.run(now)
+        let seconds = self.ripples.run(now);
+        if cfg!(test) {
+            0.
+        } else {
+            seconds
+        }
     }
 
     /// The water of the levels on view.

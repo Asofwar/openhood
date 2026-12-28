@@ -142,7 +142,7 @@ impl PreviewRenderer {
 
 impl GpuMesh {
     /// Makes the mesh the water of a pool. Its texture coordinates carry world
-    /// XZ in metres and normal X is 1 indoors. No pick stops at it.
+    /// XZ in metres. No pick stops at it.
     pub fn set_pool_water(&mut self, material: &PoolMaterial) {
         self.sea_surface = Some(SeaSurface {
             binding: material.binding.clone(),

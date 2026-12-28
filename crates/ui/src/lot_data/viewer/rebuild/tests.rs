@@ -425,7 +425,6 @@ fn a_pool_follows_the_edits_of_the_lot() -> Result<()> {
     };
     let points = water.vertices.iter().map(|v| Vec3::from(v.position));
     let middle = points.sum::<Vec3>() / water.vertices.len() as f32;
-    // From above, where the running ripples cannot be seen.
     lot.start = LotCamera::facing(middle + Vec3::new(1., 9., 1.), middle);
     let first = bench.settle(&mut lot)?;
     let camera = lot.start.view(SIZE)?;
