@@ -662,3 +662,24 @@ fn missing_input_is_distinct_from_a_search_without_a_free_point() {
         Err(Unsupported)
     );
 }
+
+/// The objects of the mounted world that refuse every search near them, because
+/// nothing tells where their routing areas are.
+#[cfg(native_stubs)]
+pub(crate) fn unanswered_areas() -> Vec<u64> {
+    use crate::{route_search::world::SavedSearchWorld, saved_native_reader::READERS};
+    let package = crate::save_resource_scope::active_package();
+    let package = package.unwrap().unwrap();
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::for_lot_queries(reader, &package, cache, &|_, _| None).unwrap();
+    let refused = reader.world.iter().filter(|object| {
+        let place = object.location.filter(|place| place.level != i32::MAX);
+        place.is_some_and(|place| {
+            let areas = world.placement_outlines(object.guid, place.level, 6);
+            areas.is_err()
+        })
+    });
+    refused.map(|object| object.guid).collect()
+}

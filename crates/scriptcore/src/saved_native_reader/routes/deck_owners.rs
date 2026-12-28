@@ -40,7 +40,7 @@ use super::{
 };
 use crate::{
     catalog_products::lists,
-    footprints::{FootprintState, SavedFootprint},
+    footprints::{load_ungenerated, FootprintState, SavedFootprint},
     object_factory,
     route_plan::Unsupported,
     route_search::{
@@ -981,12 +981,15 @@ fn is_unshaped(reader: &Reader, owner: u64) -> bool {
 }
 
 /// Builds the areas of the owners on a lot that came without a shape. Their
-/// passages stay as the world has them. Returns whether there was such an owner.
+/// passages stay as the world has them. A helper that neither list names gets
+/// the areas of its resource. Returns whether there was such an owner.
 pub(super) fn shape(reader: &mut Reader, lot: u64) -> Result<bool> {
     let package = active_package()?.context("no mounted world")?;
     let mut changed = false;
+    let mut named = BTreeSet::new();
     for list in List::ALL {
         let rows = listed(&package, lot, list)?;
+        named.extend(rows.iter().map(|row| row.1));
         if !rows.iter().any(|row| is_unshaped(reader, row.1)) {
             continue;
         }
@@ -1005,7 +1008,31 @@ pub(super) fn shape(reader: &mut Reader, lot: u64) -> Result<bool> {
             }
         }
     }
+    for (owner, ..) in helpers(reader, lot, &[Kind::Platform, Kind::Pool, Kind::Fountain]) {
+        if !named.contains(&owner) {
+            changed |= shape_unnamed(reader, owner)?;
+        }
+    }
     Ok(changed)
+}
+
+/// A helper that no list names, as the pool that an edit left in Moonlight
+/// Falls. The generator goes through the lists only and never comes to it, so
+/// it keeps the areas of its resource. Returns whether it had no shape.
+pub(in crate::saved_native_reader) fn shape_unnamed(
+    reader: &mut Reader,
+    owner: u64,
+) -> Result<bool> {
+    if !is_unshaped(reader, owner) {
+        return Ok(false);
+    }
+    let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&owner) else {
+        return Ok(false);
+    };
+    let files = &reader.resources().footprints;
+    let state = load_ungenerated(files, saved.clone())?.context("no areas of the resource")?;
+    set_areas(reader, owner, state);
+    Ok(true)
 }
 
 /// Lists the owners of a lot that an earlier OpenHood placed from the library

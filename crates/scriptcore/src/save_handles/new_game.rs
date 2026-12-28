@@ -398,6 +398,19 @@ mod tests {
                     continue;
                 }
             };
+            let _mount = save_resource_scope::mount_saved_world(
+                std::sync::Arc::new(oh_dbpf::Package::open(&path)?),
+                None,
+                None,
+            )?;
+            world.reader.shape_decks();
+            // The stairs of a test world have other areas than words.
+            let unknown = crate::saved_native_reader::placement::tests::unanswered_areas();
+            let stairs = 0x6C11_0021_FBCB_6AC0;
+            assert!(
+                unknown.iter().all(|&id| id == stairs),
+                "{name} {unknown:X?}"
+            );
             let [present, absent, unknown] = component_queries::count_animations();
             assert_eq!(present + absent + unknown, world.reader.object_count());
             println!(

@@ -37,7 +37,7 @@ pub(crate) use platform::is_on_platform;
 #[cfg(native_stubs)]
 pub(super) use subject::{support_failure, PlacementSubject, PlacementTest, Refusal};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Package resources the queries of one mounted save read again and again.
 /// They depend on their key until an edit or an import changes the world.
