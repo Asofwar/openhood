@@ -154,6 +154,15 @@ fn level(size: [u32; 2], boxes: &[[i32; 4]], attic: bool) -> LevelInput {
     }
 }
 
+fn wall_shades(
+    rules: &ShadingRules,
+    levels: &[&LevelInput],
+    pieces: &[Piece],
+    profiles: Option<&Profiles>,
+) -> Vec<WallShade> {
+    OuterWalls::new(rules, levels).shades(pieces, profiles)
+}
+
 /// The middle column, from the top, of the wall that faces `normal`.
 fn middle(shade: &WallShade, normal: [f32; 2]) -> Vec<u8> {
     let block = (shade.blocks.iter()).find(|block| block.normal == normal);
@@ -241,6 +250,17 @@ fn eaves_darken_the_top_of_a_wall() {
     // Four metres higher the same roof is out of reach.
     let far = wall_shades(&rules, &[&house()], &[gable(7.)], None);
     assert_eq!(middle(&far[0], [0., -1.]), [255; 13]);
+}
+
+#[test]
+fn walls_that_stay_take_the_shade_of_other_roofs() {
+    let house = level([16, 16], &[[4, 4, 10, 10]], false);
+    let walls = OuterWalls::new(&installed(), &[&house]);
+    let top = |pieces: &[Piece]| middle(&walls.shades(pieces, None)[0], [0., -1.])[0];
+    let bare = top(&[]);
+    assert_eq!(bare, 255);
+    assert!(top(&[gable(3.)]) < 90);
+    assert_eq!(top(&[]), bare);
 }
 
 #[test]

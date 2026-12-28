@@ -351,49 +351,130 @@ fn outer_walls(input: &LevelInput) -> (Vec<WallPart>, Vec<WallOccluder>) {
 }
 
 /// What one level hides from the walls of all.
+#[derive(Debug)]
 struct Storey {
     level: i32,
     walls: Vec<WallOccluder>,
     floor: f32,
 }
 
-/// The shade of every level with outer walls. The heights of `levels` and
-/// `pieces` are those of the lot, whose own ground lies at zero.
-pub fn wall_shades(
+/// One outer wall with its place in the map.
+#[derive(Debug)]
+struct OuterWall {
+    part: WallPart,
+    block: WallShadeBlock,
+    /// What [`opposite`] says about it.
+    hidden: Vec<f32>,
+}
+
+/// The outer walls of one level and the height of their map.
+#[derive(Debug)]
+struct WalledLevel {
+    level: i32,
+    rows: usize,
+    walls: Vec<OuterWall>,
+}
+
+/// The outer walls of a building with what they hide from each other. To find
+/// that takes most of the time, and other roofs do not change it.
+#[derive(Debug, Default)]
+pub struct OuterWalls {
+    rules: ShadingRules,
+    storeys: Vec<Storey>,
+    levels: Vec<WalledLevel>,
+}
+
+impl OuterWalls {
+    /// The heights of `levels` are those of the lot, whose own ground lies at zero.
+    pub fn new(rules: &ShadingRules, levels: &[&LevelInput]) -> Self {
+        let (parts, storeys): (Vec<_>, Vec<_>) = (levels.iter())
+            .map(|input| {
+                let (parts, walls) = outer_walls(input);
+                let heights = input.cells.iter().flatten().map(|cell| cell.height);
+                let floor = heights.min_by(f32::total_cmp).unwrap_or(0.);
+                let level = input.level;
+                (
+                    parts,
+                    Storey {
+                        level,
+                        walls,
+                        floor,
+                    },
+                )
+            })
+            .unzip();
+        let levels = (levels.iter().zip(parts))
+            .filter(|(_, parts)| !parts.is_empty())
+            .map(|(input, parts)| {
+                let above = levels.iter().find(|other| other.level == input.level + 1);
+                walled_level(rules, &storeys, (input, above.copied()), parts)
+            })
+            .collect();
+        Self {
+            rules: *rules,
+            storeys,
+            levels,
+        }
+    }
+
+    /// The shade of every level with outer walls under `pieces`, whose heights
+    /// are those of the lot as well.
+    pub fn shades(&self, pieces: &[Piece], profiles: Option<&Profiles>) -> Vec<WallShade> {
+        let light = Shading {
+            rules: &self.rules,
+            storeys: &self.storeys,
+            pieces,
+            profiles,
+        };
+        self.levels.iter().map(|level| light.level(level)).collect()
+    }
+}
+
+/// Places the walls of the level `input` in its map. A wall that finds no place
+/// is left out.
+fn walled_level(
     rules: &ShadingRules,
-    levels: &[&LevelInput],
-    pieces: &[Piece],
-    profiles: Option<&Profiles>,
-) -> Vec<WallShade> {
-    let (parts, storeys): (Vec<_>, Vec<_>) = (levels.iter())
-        .map(|input| {
-            let (parts, walls) = outer_walls(input);
-            let heights = input.cells.iter().flatten().map(|cell| cell.height);
-            let floor = heights.min_by(f32::total_cmp).unwrap_or(0.);
-            let level = input.level;
-            (
-                parts,
-                Storey {
-                    level,
-                    walls,
-                    floor,
-                },
-            )
+    storeys: &[Storey],
+    (input, above): (&LevelInput, Option<&LevelInput>),
+    parts: Vec<WallPart>,
+) -> WalledLevel {
+    let (origins, rows) = place(parts.iter().map(|part| part.details[2].size[0] as usize));
+    let walls = (parts.into_iter().zip(origins))
+        .filter_map(|(part, origin)| {
+            let origin = origin?;
+            let end = end(&part);
+            let centre = between(part.start, end, 0.5);
+            let bottom = floor_height(input, centre).unwrap_or(part.height);
+            let top = match above {
+                Some(above) => floor_height(above, centre).unwrap_or(0.),
+                None => bottom + STOREY,
+            };
+            let block = WallShadeBlock {
+                origin: origin.map(|v| v as u32),
+                size: [part.details[2].size[0], WALL_ROWS as u32],
+                start: [part.start[0], part.start[2]],
+                end: [end[0], end[2]],
+                normal: [part.normal[0], part.normal[2]],
+                bottom,
+                height: top - bottom,
+            };
+            let hidden = opposite(rules, storeys, &part, (bottom, top));
+            Some(OuterWall {
+                part,
+                block,
+                hidden,
+            })
         })
-        .unzip();
-    let light = Shading {
-        rules,
-        storeys: &storeys,
-        pieces,
-        profiles,
-    };
-    (levels.iter().zip(parts))
-        .filter(|(_, parts)| !parts.is_empty())
-        .map(|(input, parts)| {
-            let above = levels.iter().find(|other| other.level == input.level + 1);
-            light.level(input, above.copied(), &parts)
-        })
-        .collect()
+        .collect();
+    WalledLevel {
+        level: input.level,
+        rows,
+        walls,
+    }
+}
+
+fn end(part: &WallPart) -> V3 {
+    std::array::from_fn(|i| part.start[i] + part.direction[i])
 }
 
 struct Shading<'a> {
@@ -419,47 +500,21 @@ fn between(a: V3, b: V3, t: f32) -> V3 {
 }
 
 impl Shading<'_> {
-    fn level(
-        &self,
-        input: &LevelInput,
-        above: Option<&LevelInput>,
-        parts: &[WallPart],
-    ) -> WallShade {
-        let (origins, rows) = place(parts.iter().map(|part| part.details[2].size[0] as usize));
-        let mut texels = vec![255; WALL_WIDTH * rows];
-        let mut blocks = Vec::with_capacity(parts.len());
-        for (part, origin) in parts.iter().zip(origins) {
-            // A wall that found no place keeps the full light.
-            let Some(origin) = origin else { continue };
-            let columns = part.details[2].size[0] as usize;
-            let end: V3 = std::array::from_fn(|i| part.start[i] + part.direction[i]);
-            let centre = between(part.start, end, 0.5);
-            let bottom = floor_height(input, centre).unwrap_or(part.height);
-            let top = match above {
-                Some(above) => floor_height(above, centre).unwrap_or(0.),
-                None => bottom + STOREY,
-            };
-            let block = WallShadeBlock {
-                origin: origin.map(|v| v as u32),
-                size: [columns as u32, WALL_ROWS as u32],
-                start: [part.start[0], part.start[2]],
-                end: [end[0], end[2]],
-                normal: [part.normal[0], part.normal[2]],
-                bottom,
-                height: top - bottom,
-            };
-            let shade = self.wall(part, end, (bottom, top), columns);
-            for (row, shade) in shade.chunks_exact(columns).enumerate() {
-                let first = (origin[1] + row) * WALL_WIDTH + origin[0];
+    fn level(&self, level: &WalledLevel) -> WallShade {
+        let mut texels = vec![255; WALL_WIDTH * level.rows];
+        for wall in &level.walls {
+            let [x, y] = wall.block.origin.map(|v| v as usize);
+            let columns = wall.block.size[0] as usize;
+            for (row, shade) in self.wall(wall).chunks_exact(columns).enumerate() {
+                let first = (y + row) * WALL_WIDTH + x;
                 texels[first..first + columns].copy_from_slice(shade);
             }
-            blocks.push(block);
         }
         WallShade {
-            level: input.level,
-            size: [WALL_WIDTH as u32, rows as u32],
+            level: level.level,
+            size: [WALL_WIDTH as u32, level.rows as u32],
             texels,
-            blocks,
+            blocks: level.walls.iter().map(|wall| wall.block).collect(),
         }
     }
 
@@ -478,9 +533,17 @@ impl Shading<'_> {
     }
 
     /// Texels of one wall, the top row first.
-    fn wall(&self, part: &WallPart, end: V3, (bottom, top): (f32, f32), columns: usize) -> Vec<u8> {
+    fn wall(&self, wall: &OuterWall) -> Vec<u8> {
+        let OuterWall {
+            part,
+            block,
+            hidden,
+        } = wall;
         let rules = self.rules;
-        let height = top - bottom;
+        let (bottom, height) = (block.bottom, block.height);
+        let top = bottom + height;
+        let end = end(part);
+        let columns = block.size[0] as usize;
         // An attic wall far below its roof is open under the slope.
         let open = if part.layers[4] {
             let roofs = self.roofs(between(part.start, end, 0.5));
@@ -494,7 +557,6 @@ impl Shading<'_> {
         } else {
             (bottom, height)
         };
-        let hidden = self.opposite(part, end, (bottom, top), columns);
         let bands = hidden.len() / columns;
         let last = (WALL_ROWS - 1) as f32;
         let mut out = vec![0; columns * WALL_ROWS];
@@ -535,69 +597,70 @@ impl Shading<'_> {
         }
         out
     }
+}
 
-    /// How much of the sky before the wall other walls hide, of 255: a value
-    /// for every column of each height band, the lowest band first.
-    fn opposite(
-        &self,
-        part: &WallPart,
-        end: V3,
-        (bottom, top): (f32, f32),
-        columns: usize,
-    ) -> Vec<f32> {
-        let (per_sample, rays, blur) = self.rules.wall_detail();
-        let samples = (columns / per_sample as usize).max(1);
-        let bands = self.rules.height_bands as usize;
-        let heights: Vec<f32> = (0..bands)
-            .map(|band| band as f32 * (top - bottom) / (bands - 1) as f32 + bottom)
-            .collect();
-        let normal = [part.normal[0], part.normal[1], part.normal[2]];
-        let length = part.direction.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let along = part.direction.map(|v| v / length);
-        let back = along.map(|v| -v);
-        let turned = |to: V3, count: u32| {
-            (1..count).map(move |ray| between(normal, to, ray as f32 / rays as f32))
-        };
-        let directions: Vec<V3> = turned(along, rays - 1).chain(turned(back, rays)).collect();
-        let mut hidden = vec![0.; samples * bands];
-        for sample in 0..samples {
-            let point = between(part.start, end, (sample + 1) as f32 / (samples + 1) as f32);
-            for direction in &directions {
-                let far = std::array::from_fn(|i| point[i] + REACH * direction[i]);
-                for storey in self.storeys {
-                    let Some(away) = nearest(&storey.walls, point, far) else {
-                        continue;
-                    };
-                    for (band, &y) in heights.iter().enumerate() {
-                        let angle = |to: f32| ((to - y).max(0.) / away).atan();
-                        let share = (angle(storey.floor + STOREY) - angle(storey.floor))
-                            * std::f32::consts::FRAC_2_PI;
-                        hidden[band * samples + sample] += share.clamp(0., 1.);
-                    }
+/// How much of the sky before the wall other walls hide, of 255: a value
+/// for every column of each height band, the lowest band first.
+fn opposite(
+    rules: &ShadingRules,
+    storeys: &[Storey],
+    part: &WallPart,
+    (bottom, top): (f32, f32),
+) -> Vec<f32> {
+    let end = end(part);
+    let columns = part.details[2].size[0] as usize;
+    let (per_sample, rays, blur) = rules.wall_detail();
+    let samples = (columns / per_sample as usize).max(1);
+    let bands = rules.height_bands as usize;
+    let heights: Vec<f32> = (0..bands)
+        .map(|band| band as f32 * (top - bottom) / (bands - 1) as f32 + bottom)
+        .collect();
+    let normal = [part.normal[0], part.normal[1], part.normal[2]];
+    let length = part.direction.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let along = part.direction.map(|v| v / length);
+    let back = along.map(|v| -v);
+    let turned = |to: V3, count: u32| {
+        (1..count).map(move |ray| between(normal, to, ray as f32 / rays as f32))
+    };
+    let directions: Vec<V3> = turned(along, rays - 1).chain(turned(back, rays)).collect();
+    let mut hidden = vec![0.; samples * bands];
+    for sample in 0..samples {
+        let point = between(part.start, end, (sample + 1) as f32 / (samples + 1) as f32);
+        for direction in &directions {
+            let far = std::array::from_fn(|i| point[i] + REACH * direction[i]);
+            for storey in storeys {
+                let Some(away) = nearest(&storey.walls, point, far) else {
+                    continue;
+                };
+                for (band, &y) in heights.iter().enumerate() {
+                    let angle = |to: f32| ((to - y).max(0.) / away).atan();
+                    let share = (angle(storey.floor + STOREY) - angle(storey.floor))
+                        * std::f32::consts::FRAC_2_PI;
+                    hidden[band * samples + sample] += share.clamp(0., 1.);
                 }
             }
         }
-        let scale = 255. / directions.len() as f32;
-        let width = (blur / per_sample).max(1) as usize;
-        let mut out = Vec::with_capacity(columns * bands);
-        for band in hidden.chunks_exact(samples) {
-            let blurred = |sample: usize| {
-                let near = (0..width).map(|i| {
-                    let at = (sample + i).saturating_sub(width / 2).min(samples - 1);
-                    band[at]
-                });
-                near.sum::<f32>() / width as f32 * scale
-            };
-            let blurred: Vec<f32> = (0..samples).map(blurred).collect();
-            out.extend((0..columns).map(|column| {
-                let at = column as f32 / per_sample as f32;
-                let sample = (at as usize).min(samples - 1);
-                let next = (sample + 1).min(samples - 1);
-                blurred[sample] + (blurred[next] - blurred[sample]) * at.fract()
-            }));
-        }
-        out
     }
+    let scale = 255. / directions.len() as f32;
+    let width = (blur / per_sample).max(1) as usize;
+    let mut out = Vec::with_capacity(columns * bands);
+    for band in hidden.chunks_exact(samples) {
+        let blurred = |sample: usize| {
+            let near = (0..width).map(|i| {
+                let at = (sample + i).saturating_sub(width / 2).min(samples - 1);
+                band[at]
+            });
+            near.sum::<f32>() / width as f32 * scale
+        };
+        let blurred: Vec<f32> = (0..samples).map(blurred).collect();
+        out.extend((0..columns).map(|column| {
+            let at = column as f32 / per_sample as f32;
+            let sample = (at as usize).min(samples - 1);
+            let next = (sample + 1).min(samples - 1);
+            blurred[sample] + (blurred[next] - blurred[sample]) * at.fract()
+        }));
+    }
+    out
 }
 
 /// Distance along the ground from `from` to the first wall before `to`.

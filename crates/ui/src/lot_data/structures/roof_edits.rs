@@ -308,7 +308,7 @@ mod tests {
     fn a_new_profile_reprojects_the_original_atlas_and_keeps_other_floor_sectors() -> Result<()> {
         let lot = crate::lot_data::demo::courtyard();
         let floor = &lot.floors[0];
-        let profiles = Profiles::parse("[PagodaGableCurves]\na=(0,0) (1,1)\nb=(0,0) (1,0.5)\n", 0);
+        let curves = Profiles::parse("[PagodaGableCurves]\na=(0,0) (1,1)\nb=(0,0) (1,0.5)\n", 0);
         let shape = Piece::new(
             oh_world::lot_roof::RoofShape {
                 kind: 18,
@@ -323,12 +323,12 @@ mod tests {
         )
         .unwrap();
         let positions = [[9., 10.], [9., 11.], [10., 10.]]
-            .map(|[x, z]| [x, shape.height([x, z], Some(&profiles)).unwrap(), z]);
+            .map(|[x, z]| [x, shape.height([x, z], Some(&curves)).unwrap(), z]);
         let tile = [floor.level, floor.bounds.min[0], floor.bounds.min[1]];
         let details = RoofDetails {
             flat: BTreeMap::from([(floor.id, (tile, 0xf))]),
             pieces: BTreeMap::from([(88, shape)]),
-            profiles: Some(profiles),
+            profiles: Some(curves.clone()),
             surfaces: vec![RoofSurface {
                 id: 88,
                 level: 2,
@@ -353,6 +353,14 @@ mod tests {
             .unwrap();
         let index = structures.mesh.triangles[structures.mesh.parts[roof].start as usize] as usize;
         let original = structures.mesh.vertices[index];
+        // The roofs that the shading maps are made for after an edit.
+        let shown = |structures: &Structures| {
+            let (pieces, profiles) = structures.shown_roofs();
+            let height = |piece: &Piece| piece.height([9., 10.], profiles.as_ref()).unwrap();
+            pieces.iter().map(height).collect::<Vec<_>>()
+        };
+        let authored = shape.height([9., 10.], details.profiles.as_ref()).unwrap();
+        assert_eq!(shown(&structures), [authored]);
         let next = structures
             .project_roofs(|revision, ids, rises, curve, tiles, erased| {
                 assert_eq!(revision, 0);
@@ -369,6 +377,20 @@ mod tests {
         assert!(edited.position[1] < original.position[1]);
         assert_ne!(edited.normal, original.normal);
         assert_eq!(edited.uv, original.uv);
+        let curved = shape.height([9., 10.], Some(&curves.select(1))).unwrap();
+        assert!(curved < authored);
+        assert_eq!(shown(&structures), [curved]);
+        let next = structures
+            .project_roofs(|_, _, rises, _, _, _| {
+                rises.fill(1.);
+                7
+            })?
+            .unwrap();
+        structures.roof_edits.revision = next;
+        let steep = shape.with_rise(1.).unwrap();
+        let steep = steep.height([9., 10.], Some(&curves.select(0))).unwrap();
+        assert!(steep > authored);
+        assert_eq!(shown(&structures), [steep]);
         assert!(structures
             .project_roofs(|prev, _, _, _, _, _| prev)?
             .is_none());
@@ -380,6 +402,7 @@ mod tests {
             })?
             .unwrap();
         structures.roof_edits.revision = next;
+        assert!(shown(&structures).is_empty());
         let mut visible = Vec::new();
         structures.visible_parts(
             [0., 20., 0.],
@@ -401,6 +424,7 @@ mod tests {
         assert_eq!(structures.project_roofs(|_, _, _, _, _, _| 0)?, Some(0));
         assert_eq!(structures.mesh.vertices[index].position, original.position);
         assert_eq!(structures.mesh.vertices[index].normal, original.normal);
+        assert_eq!(shown(&structures), [authored]);
         Ok(())
     }
 }

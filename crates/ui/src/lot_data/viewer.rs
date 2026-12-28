@@ -2618,13 +2618,13 @@ impl OpenLot {
         if let Some((structures, gpu)) = &mut self.structures {
             if structures.refresh_roofs(device, gpu, copy)? {
                 self.weather.changed_structure();
-                if let Some(job) = &self.lot_lighting {
+                if self.lot_lighting.is_some() {
                     let (pieces, profiles) = structures.shown_roofs();
                     let roofs = outer_shading::Roofs {
                         pieces: &pieces,
                         profiles: profiles.as_ref(),
                     };
-                    self.interior_lightmaps.shading.update(job, roofs);
+                    self.interior_lightmaps.shading.update(roofs);
                     self.interior_lightmaps.invalidate();
                 }
             }

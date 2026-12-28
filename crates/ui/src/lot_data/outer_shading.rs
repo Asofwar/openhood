@@ -8,7 +8,7 @@ use oh_vfs::Vfs;
 use oh_world::lot_lighting_job::LotLightingJob;
 use oh_world::lot_roof::{Piece, Profiles};
 use oh_world::lot_shading::{
-    roof_shades, wall_shades, RoofShade, ShadingRules, WallShade, WallShadeBlock,
+    roof_shades, OuterWalls, RoofShade, ShadingRules, WallShade, WallShadeBlock,
 };
 
 use super::interior_lightmaps::LightmapSource;
@@ -22,6 +22,9 @@ const REACH: f32 = 0.5;
 pub(super) struct OuterShading {
     rules: ShadingRules,
     lowest_level: i32,
+    /// Size of the lot in cells.
+    size: [u32; 2],
+    outer: OuterWalls,
     roofs: BTreeMap<i32, RoofShade>,
     walls: BTreeMap<i32, WallShade>,
 }
@@ -39,24 +42,32 @@ impl OuterShading {
         let ini = vfs.find(&ShadingRules::key());
         let rules = (ini.and_then(|entry| vfs.read(&entry).ok()))
             .map_or_else(ShadingRules::default, |ini| ShadingRules::parse(&ini));
+        Self::with_rules(rules, job, lowest_level, roofs)
+    }
+
+    fn with_rules(
+        rules: ShadingRules,
+        job: &LotLightingJob,
+        lowest_level: i32,
+        roofs: Roofs,
+    ) -> Self {
+        let levels: Vec<_> = job.inputs().collect();
         let mut shading = Self {
             rules,
             lowest_level,
+            size: levels.first().map_or([0; 2], |level| level.size),
+            outer: OuterWalls::new(&rules, &levels),
             ..Self::default()
         };
-        shading.update(job, roofs);
+        shading.update(roofs);
         shading
     }
 
-    /// Makes the maps again for other roofs.
-    pub(super) fn update(&mut self, job: &LotLightingJob, Roofs { pieces, profiles }: Roofs) {
-        let levels: Vec<_> = job.inputs().collect();
-        let Some(size) = levels.first().map(|level| level.size) else {
-            return;
-        };
-        let roofs = roof_shades(&self.rules, size, pieces, profiles);
+    /// Makes the maps again for other roofs over the same walls.
+    pub(super) fn update(&mut self, Roofs { pieces, profiles }: Roofs) {
+        let roofs = roof_shades(&self.rules, self.size, pieces, profiles);
         self.roofs = roofs.into_iter().map(|map| (map.level, map)).collect();
-        let walls = wall_shades(&self.rules, &levels, pieces, profiles);
+        let walls = self.outer.shades(pieces, profiles);
         self.walls = walls.into_iter().map(|map| (map.level, map)).collect();
     }
 
@@ -157,6 +168,12 @@ pub(super) fn wall_uv(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use oh_world::lot_lighting::{LightingCell, GLOBAL_DETAIL};
+    use oh_world::lot_lighting_job::LevelInput;
+    use oh_world::lot_roof::RoofShape;
+
     use super::*;
     use crate::lot_data::interior_lightmaps::{LightmapAtlas, LightmapSurface, WallBlock};
     use crate::lot_data::structures::WallSide;
@@ -182,6 +199,50 @@ mod tests {
                 block([9, 13], [2., 2.95], [4., 2.95], [0., -1.]),
             ],
         }
+    }
+
+    #[test]
+    fn a_roof_edit_replaces_the_maps_of_the_roofs() {
+        let cell = LightingCell {
+            rooms: [0; 4],
+            masks: [0; 7],
+            height: 0.,
+        };
+        let ground = LevelInput {
+            level: 0,
+            size: [16, 16],
+            cells: vec![Some(cell); 256],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]],
+            origin_y: 0.,
+            lights: BTreeMap::new(),
+            occluders: Vec::new(),
+            clusters: BTreeMap::new(),
+        };
+        let job = LotLightingJob::new(vec![ground], &BTreeSet::new(), 0, true, GLOBAL_DETAIL);
+        let gable = |start: [f32; 2]| {
+            let shape = RoofShape {
+                kind: 1,
+                start,
+                end: start.map(|v| v + 6.),
+                rise: 0.5,
+                square_ridge_x: true,
+            };
+            Piece::new(shape, 1, 3., [16., 16.]).unwrap()
+        };
+        let roofs = |pieces| Roofs {
+            pieces,
+            profiles: None,
+        };
+        let one = [gable([1., 1.])];
+        let two = [gable([1., 1.]), gable([9., 9.])];
+        let mut shading = OuterShading::with_rules(ShadingRules::default(), &job, 0, roofs(&one));
+        let before = shading.roof(1).cloned().unwrap();
+        shading.update(roofs(&two));
+        assert_ne!(shading.roof(1), Some(&before));
+        shading.update(roofs(&one));
+        assert_eq!(shading.roof(1), Some(&before));
+        shading.update(roofs(&[]));
+        assert_eq!(shading.roof(1), None);
     }
 
     #[test]
