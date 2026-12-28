@@ -2364,6 +2364,22 @@ impl WallOccluder {
     /// Find the parameter along `segment` where the ray `p0 → p1` crosses it
     /// in the XZ plane. Segment 0 is the wall, 1 and 2 are its extensions.
     pub fn intersect(&self, segment: usize, p0: V3, p1: V3) -> Option<f32> {
+        let (_, u) = self.meet(segment, p0, p1)?;
+        let a = self.segments[segment][0];
+        let d = sub(p1, p0);
+        let o = sub(p0, a);
+        if segment != 0 && self.height_test {
+            let raised = [o[0], OCCLUDER_BASE, o[2]];
+            let t = rcp(dot(self.normal, d)) * (0.0 - dot(self.normal, raised));
+            let y = (t * d[1] + p0[1]) - a[1];
+            return (1.0 > y).then_some(u);
+        }
+        Some(u)
+    }
+
+    /// Where the ray `p0 → p1` crosses `segment` in the XZ plane: the share of
+    /// the ray and the share of the segment.
+    fn meet(&self, segment: usize, p0: V3, p1: V3) -> Option<(f32, f32)> {
         let [a, _, e] = self.segments[segment];
         let d = sub(p1, p0);
         let o = sub(p0, a);
@@ -2382,13 +2398,12 @@ impl WallOccluder {
         if outside {
             return None;
         }
-        if segment != 0 && self.height_test {
-            let raised = [o[0], OCCLUDER_BASE, o[2]];
-            let t = rcp(dot(self.normal, d)) * (0.0 - dot(self.normal, raised));
-            let y = (t * d[1] + p0[1]) - a[1];
-            return (1.0 > y).then_some(u);
-        }
-        Some(u)
+        Some((r * n1, u))
+    }
+
+    /// Share of the ray `p0 → p1` before it crosses the wall in the XZ plane.
+    pub(crate) fn crossing(&self, p0: V3, p1: V3) -> Option<f32> {
+        self.meet(0, p0, p1).map(|(share, _)| share)
     }
 
     /// Fraction of light passing a soft wall hit near an endpoint.

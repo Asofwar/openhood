@@ -563,6 +563,11 @@ impl LotLightingJob {
             .flatten()
     }
 
+    /// What the levels are solved from, in the order of their indices.
+    pub fn inputs(&self) -> impl Iterator<Item = &LevelInput> {
+        self.levels.iter().map(|job| &job.input)
+    }
+
     /// Number of solved levels; level indices run `0..level_count()`.
     pub fn level_count(&self) -> usize {
         self.levels.len()
