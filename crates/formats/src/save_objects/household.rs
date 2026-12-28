@@ -39,12 +39,13 @@ pub enum HouseholdError {
 /// Matches the selected metadata to a saved household and verifies its members.
 ///
 /// This reads persisted descriptions and reciprocal household references. It
-/// does not instantiate managed objects or restore the running simulation.
+/// does not instantiate managed objects or restore the running simulation. A
+/// household can be played without a lot. Then only its ID is compared.
 pub fn read_active_household(
     graph: &SavedObjects<'_>,
     active: ActiveHousehold,
 ) -> Result<SavedHousehold, HouseholdError> {
-    if active.household_id == 0 || active.lot_id == 0 {
+    if active.household_id == 0 {
         return Err(HouseholdError::Identity);
     }
     let classes: Vec<_> = graph.classes().collect();
@@ -68,7 +69,8 @@ pub fn read_active_household(
         )
         .ok_or(HouseholdError::InvalidRecord)?;
         if id == active.household_id
-            && (lot != active.lot_id || active_record.replace((index, members)).is_some())
+            && (active.lot_id != 0 && lot != active.lot_id
+                || active_record.replace((index, members)).is_some())
         {
             return Err(HouseholdError::Identity);
         }
@@ -349,6 +351,23 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn finds_a_household_that_is_played_without_a_lot() {
+        let bytes = fixture(1, &[5]);
+        let graph = super::super::parse(&bytes).unwrap();
+        let homeless = ActiveHousehold {
+            lot_id: 0,
+            ..ACTIVE
+        };
+        let found = read_active_household(&graph, homeless).unwrap();
+        assert_eq!((found.record_index, found.member_ids), (0, vec![71]));
+        let nobody = ActiveHousehold {
+            household_id: 0,
+            lot_id: 0,
+        };
+        assert!(read_active_household(&graph, nobody).is_err());
     }
 
     #[test]

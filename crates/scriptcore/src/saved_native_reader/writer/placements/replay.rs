@@ -86,7 +86,7 @@ pub(crate) fn save(path: &Path) -> Result<Vec<u8>> {
     let session = Session::begin(reader, Some(&resource(package, NATIVE_PAYLOAD_KEY)?))?;
     let mut resources = BTreeMap::new();
     let installed = player_signatures()?;
-    let (objects, _) = graph(package, installed, reader, &session, &mut resources, false)?;
+    let (objects, _) = graph(package, installed, reader, &session, &mut resources)?;
     resources.insert(NATIVE_PAYLOAD_KEY, session.finish()?);
     resources.insert(SAVE_OBJECTS_KEY, objects);
     resources.insert(

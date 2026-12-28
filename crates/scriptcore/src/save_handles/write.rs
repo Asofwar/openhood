@@ -181,14 +181,12 @@ impl Active {
         let session = Session::begin(self.reader, original.as_deref())?;
         let mut groups = BTreeMap::new();
         *stage = 12;
-        let new_game = self.started.is_some();
         let (objects, household) = native_writer::placements::graph(
             base,
             player_signatures()?,
             self.reader,
             &session,
             &mut groups,
-            new_game,
         )?;
         let native = session.finish()?;
         *stage = 13;

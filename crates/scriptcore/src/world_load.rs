@@ -161,16 +161,21 @@ pub unsafe extern "system" fn oh_requested_world_v1(
     units.len() as u32
 }
 
-/// The lot whose frames a new game asks for until a household is played, or 0.
-/// The renderer selects the same one from the path of `oh_installed_world_path_v1`.
+/// The lot whose frames a game asks for while no home is played, or 0.
+/// The renderer selects the same one from the same path.
 #[cfg(native_stubs)]
 #[no_mangle]
 pub extern "system" fn oh_world_start_lot() -> u64 {
-    let path = match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
-        Some(Ok(LoadRequest::InstalledWorld(path))) => path.clone(),
+    let (path, saved) = match &*WORLD_LOAD.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(Ok(LoadRequest::InstalledWorld(path))) => (path.clone(), false),
+        Some(Ok(LoadRequest::SelectedSave(slot))) => (slot.path.clone(), true),
         _ => return 0,
     };
-    catch_unwind(|| crate::SavedLotSelection::first_lot(path))
+    let select = || match saved {
+        true => crate::SavedLotSelection::open(&path),
+        false => crate::SavedLotSelection::first_lot(path),
+    };
+    catch_unwind(select)
         .ok()
         .and_then(Result::ok)
         .map_or(0, |lot| lot.key.instance)

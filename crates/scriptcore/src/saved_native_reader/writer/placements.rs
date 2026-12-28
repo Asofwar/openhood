@@ -452,18 +452,12 @@ fn visit_groups(
 fn played_household(
     status: i32,
     [household_id, lot_id]: [u64; 2],
-    needs_household: bool,
 ) -> Result<Option<ActiveHousehold>> {
     ensure!(status == 1, "managed object save failed");
-    let household = (household_id != 0).then_some(ActiveHousehold {
+    Ok((household_id != 0).then_some(ActiveHousehold {
         household_id,
         lot_id,
-    });
-    ensure!(
-        household.is_some() || !needs_household,
-        "no household is played yet, and such a save cannot be loaded"
-    );
-    Ok(household)
+    }))
 }
 
 /// The record or task number of a script that a save does not have.
@@ -573,15 +567,13 @@ fn answers(links: &[Link], headers: &HashSet<usize>) -> HashMap<u64, (i32, i32)>
         .collect()
 }
 
-/// The managed graph and the household that is played in it. `needs_household`
-/// refuses a world that no household is played in.
+/// The managed graph and the household that is played in it, if any is.
 pub(crate) fn graph(
     package: &Package,
     installed: &InstalledSignatures,
     reader: u32,
     session: &Session,
     changes: &mut BTreeMap<Tgi, Vec<u8>>,
-    needs_household: bool,
 ) -> Result<(Vec<u8>, Option<ActiveHousehold>)> {
     let write = *WRITE_GRAPH
         .get()
@@ -604,7 +596,7 @@ pub(crate) fn graph(
         i32::try_from(links.len())?,
         &mut household,
     );
-    let household = played_household(status, household, needs_household)?;
+    let household = played_household(status, household)?;
     let graph = stream
         .finish()
         .context("managed writer did not close the graph")?;
@@ -671,18 +663,16 @@ mod tests {
         Ok(())
     }
 
-    /// The game loads no slot whose menu data name no household.
+    /// The town editor of a new game can save before a household is chosen.
     #[test]
-    fn a_new_game_is_not_saved_before_a_household_is_played() {
+    fn a_new_game_is_saved_before_a_household_is_played() {
         let played = ActiveHousehold {
             household_id: 31,
             lot_id: 44,
         };
-        assert_eq!(played_household(1, [31, 44], true).unwrap(), Some(played));
-        assert_eq!(played_household(1, [0, 0], false).unwrap(), None);
-        let refusal = played_household(1, [0, 0], true).unwrap_err();
-        assert!(refusal.to_string().contains("no household"));
-        assert!(played_household(0, [31, 44], false).is_err());
+        assert_eq!(played_household(1, [31, 44]).unwrap(), Some(played));
+        assert_eq!(played_household(1, [0, 0]).unwrap(), None);
+        assert!(played_household(0, [31, 44]).is_err());
     }
 
     fn put(out: &mut Vec<u8>, value: u32) {
