@@ -7,7 +7,8 @@ pub(crate) use cas::{
     build_cas_sample, cas_thumbnail, render_cas, render_cas_design, render_sample,
 };
 pub(super) use outfit::request_outfit;
-pub(super) use product::{draw_product, request_product};
+pub(crate) use product::Late;
+pub(super) use product::{draw_product, request_effect, request_product};
 use std::{
     ffi::c_void,
     io::Cursor,

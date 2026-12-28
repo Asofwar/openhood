@@ -814,9 +814,16 @@ pub(crate) fn effect_thumbnail(
     };
     let primary = thumb.variants.first_mut()?;
     let bytes = load(thumb.owner, primary.key).ok()?;
-    primary.state = bytes
-        .as_ref()
-        .map_or(State::NeedsRender, |data| State::Packed(Arc::clone(data)));
+    let late = bytes.is_none().then(|| {
+        let picture = (primary.key, primary.extent);
+        super::image_services::request_effect(thumb.owner, &thumb.request, picture)
+    });
+    let late = late.flatten();
+    primary.state = match &bytes {
+        Some(data) => State::Packed(Arc::clone(data)),
+        None if late.is_some() => State::Pending,
+        None => State::NeedsRender,
+    };
     let mut layer = UiImageV1 {
         key: primary.key.into(),
         ..Default::default()
@@ -825,6 +832,7 @@ pub(crate) fn effect_thumbnail(
     Some(Some(crate::saved_native_reader::swarm::textures::Image {
         layer,
         bytes,
+        late,
     }))
 }
 
