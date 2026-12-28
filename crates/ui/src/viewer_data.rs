@@ -219,14 +219,16 @@ impl OverlaySlot {
         const PHONG_ALPHA: u32 = 0xfc5f_c212;
         const LARGE_OBJECT_BODY: u32 = 0x8144_00db;
         const LARGE_OBJECT_FLOOR: u32 = 0xc327_9d7b;
-        const RUG: u32 = 0x2a72_b9a1;
         const COUNTERS: u32 = 0xa417_2f62;
         match mesh.part_shader(part)? {
-            PHONG | PHONG_ALPHA | LARGE_OBJECT_BODY | LARGE_OBJECT_FLOOR | RUG | COUNTERS => {
-                Some(Self {
-                    authored: mesh.part_overlays.get(part).copied().flatten(),
-                })
-            }
+            PHONG
+            | PHONG_ALPHA
+            | LARGE_OBJECT_BODY
+            | LARGE_OBJECT_FLOOR
+            | rcol::RUG_SHADER
+            | COUNTERS => Some(Self {
+                authored: mesh.part_overlays.get(part).copied().flatten(),
+            }),
             _ => None,
         }
     }

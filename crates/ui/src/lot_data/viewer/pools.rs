@@ -9,7 +9,8 @@ use oh_render::preview::{PoolMaterial, PoolMaterialSource};
 pub(super) struct PoolWater {
     pub(super) shown: Shown,
     meshes: BTreeMap<u32, WorldContextMesh>,
-    ripples: Ripples,
+    /// Tests that compare whole pictures start it again for each.
+    pub(super) ripples: Ripples,
 }
 
 /// What another version of the water is compared with and drawn with.
@@ -101,7 +102,7 @@ impl PoolWater {
 /// The clock of the ripples counts real seconds, also while the game is
 /// paused. A slow frame moves them by a sixth of a second at most.
 #[derive(Default)]
-struct Ripples {
+pub(super) struct Ripples {
     seconds: f32,
     last: Option<Instant>,
 }
@@ -126,11 +127,11 @@ mod tests {
     fn a_slow_frame_does_not_make_the_ripples_jump() {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
-        let mut ripples = Ripples::default();
-        assert_eq!(ripples.run(start), 0.);
-        assert!((ripples.run(at(100)) - 0.1).abs() < 1e-5);
-        assert!((ripples.run(at(5_100)) - 0.1 - 1. / 6.).abs() < 1e-5);
-        ripples.seconds = 50_000.;
-        assert_eq!(ripples.run(at(5_200)), 0.);
+        let mut water = PoolWater::default();
+        assert_eq!(water.run(start), 0.);
+        assert!((water.run(at(100)) - 0.1).abs() < 1e-5);
+        assert!((water.run(at(5_100)) - 0.1 - 1. / 6.).abs() < 1e-5);
+        water.ripples.seconds = 50_000.;
+        assert_eq!(water.run(at(5_200)), 0.);
     }
 }

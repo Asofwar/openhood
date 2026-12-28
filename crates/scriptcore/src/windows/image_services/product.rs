@@ -1,23 +1,48 @@
 //! Pictures of catalog products and named models that no package supplies: a
 //! plate of food, a door of a career building, a piece with a design of its own.
 //! They are drawn from the model, as in the startup pass that prepares them.
-use super::{lock, thumbnails, Arc, ImageObject, Mutex, PoisonError, Tgi, WINDOWS};
+use super::{lock, thumbnails, Arc, ImageObject, Mutex, OnceLock, PoisonError, Tgi, WINDOWS};
 use crate::thumbnail_manager::pregeneration::{self, Target};
 use oh_formats::{catalog_foundation, catalog_wall, objd, types};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+type Picture = Option<Arc<[u8]>>;
+/// A picture that comes after the image that shows it. Null if it could not
+/// be drawn.
+pub(crate) type Late = Arc<OnceLock<Picture>>;
+
+enum Show {
+    Images(Vec<(u32, usize)>),
+    /// An effect has no window and holds the picture itself.
+    Effect(Late),
+}
+
+impl Show {
+    fn finish(self, picture: Picture) {
+        match self {
+            Self::Images(images) => {
+                let state = picture.map_or(thumbnails::State::Failed, thumbnails::State::Packed);
+                thumbnails::finish(images, state);
+            }
+            Self::Effect(late) => drop(late.set(picture)),
+        }
+    }
+}
 
 struct Job {
     owner: u32,
     target: Target,
-    images: Vec<(u32, usize)>,
+    show: Show,
 }
 
 #[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
-    /// What this world has drawn. A null picture could not be drawn. None of
-    /// them goes into the save.
-    drawn: BTreeMap<Tgi, Option<Arc<[u8]>>>,
+    /// What this world has drawn, by the size as well: a foundation has one
+    /// key for all of them. None of the pictures goes into the save.
+    drawn: BTreeMap<(Tgi, [u32; 2]), Arc<[u8]>>,
+    /// Products already named as impossible to draw. A new image asks again.
+    failed: BTreeSet<(Tgi, [u32; 2])>,
     owner: u32,
 }
 
@@ -72,7 +97,7 @@ pub(in crate::windows) fn request_product(targets: &[(u32, usize)]) -> bool {
             Some(Job {
                 owner: image.owner,
                 target: plan(&image.request, item.key, item.extent)?,
-                images: targets.to_vec(),
+                show: Show::Images(targets.to_vec()),
             })
         })
     };
@@ -81,6 +106,25 @@ pub(in crate::windows) fn request_product(targets: &[(u32, usize)]) -> bool {
     };
     with_queue(|queue| queue.jobs.push_back(job));
     true
+}
+
+/// The same for an effect, which shows nothing until the picture is there.
+pub(in crate::windows) fn request_effect(
+    owner: u32,
+    request: &thumbnails::Request,
+    (key, extent): (Tgi, [u32; 2]),
+) -> Option<Late> {
+    let target = plan(request, key, extent)?;
+    let late = Late::default();
+    let show = Show::Effect(Arc::clone(&late));
+    with_queue(|queue| {
+        queue.jobs.push_back(Job {
+            owner,
+            target,
+            show,
+        });
+    });
+    Some(late)
 }
 
 /// Draws at most one picture, so that a full inventory does not hold a pass.
@@ -97,21 +141,22 @@ fn draw_next(world: Option<u32>, draw: impl FnOnce(Target) -> Option<Vec<u8>>) {
             if queue.owner != job.owner {
                 queue.owner = job.owner;
                 queue.drawn.clear();
+                queue.failed.clear();
             }
-            let drawn = queue.drawn.get(&job.target.key).cloned();
+            let drawn = queue.drawn.get(&job.target.picture()).cloned();
             Some((job, drawn))
         });
         let Some((job, drawn)) = next else {
             return;
         };
         if world != Some(job.owner) {
-            thumbnails::finish(job.images, thumbnails::State::Failed);
+            job.show.finish(None);
         } else {
             break (job, drawn);
         }
     };
-    let picture = drawn.unwrap_or_else(|| {
-        let picture: Option<Arc<[u8]>> = draw(job.target).map(Into::into);
+    let picture = drawn.or_else(|| {
+        let picture: Picture = draw(job.target).map(Into::into);
         let Target {
             source,
             geometry,
@@ -119,16 +164,22 @@ fn draw_next(world: Option<u32>, draw: impl FnOnce(Target) -> Option<Vec<u8>>) {
             ..
         } = job.target;
         let subject = format!("{source}, geometry {geometry:08X}, material {material:08X}");
-        if picture.is_some() {
+        let name = job.target.picture();
+        if let Some(picture) = &picture {
             println!("BOOT_STAGE\tDrew the picture of {subject}");
-        } else {
+            with_queue(|queue| queue.drawn.insert(name, Arc::clone(picture)));
+        } else if with_queue(|queue| queue.failed.insert(name)) {
             eprintln!("Cannot draw the picture of {subject}");
         }
-        with_queue(|queue| queue.drawn.insert(job.target.key, picture.clone()));
         picture
     });
-    let state = picture.map_or(thumbnails::State::Failed, thumbnails::State::Packed);
-    thumbnails::finish(job.images, state);
+    job.show.finish(picture);
+}
+
+impl Target {
+    fn picture(&self) -> (Tgi, [u32; 2]) {
+        (self.key, self.extent)
+    }
 }
 
 #[cfg(test)]
@@ -164,40 +215,39 @@ mod tests {
 
     #[test]
     fn a_picture_is_drawn_once_for_a_world_and_one_in_a_pass() {
-        let target = |type_id| {
-            let source = key(types::MODL, 1);
-            plan(&request(source), key(type_id, 1), [64; 2]).expect("a model has a picture")
-        };
-        let push = |owner, type_id| {
-            let (target, images) = (target(type_id), Vec::new());
-            with_queue(|queue| {
-                queue.jobs.push_back(Job {
-                    owner,
-                    target,
-                    images,
-                })
-            });
+        let source = key(types::MODL, 1);
+        let push = |owner, type_id, side| {
+            let picture = (key(type_id, 1), [side; 2]);
+            request_effect(owner, &request(source), picture).expect("a model has a picture")
         };
         let drawn = std::cell::RefCell::new(Vec::new());
         let step = |world| {
             draw_next(Some(world), |target| {
                 drawn.borrow_mut().push(target.key.type_id);
-                (target.key.type_id != 2).then(|| vec![1])
+                (target.key.type_id != 2).then(|| vec![target.extent[0] as u8])
             });
         };
-        for (owner, type_id) in [(7, 1), (7, 1), (7, 2), (7, 2), (8, 1)] {
-            push(owner, type_id);
-        }
+        let shown = |late: &Late| late.get().cloned();
+        let whole = |side: u8| Some(Some(Arc::from([side])));
+        let late = [(7, 1), (7, 1), (7, 2), (7, 2), (8, 1)]
+            .map(|(owner, type_id)| push(owner, type_id, 64));
         step(7);
         assert_eq!(*drawn.borrow(), [1]);
+        assert_eq!([shown(&late[0]), shown(&late[1])], [whole(64), None]);
+        step(7);
+        assert_eq!((drawn.borrow().len(), shown(&late[1])), (1, whole(64)));
         step(7);
         step(7);
-        step(7);
-        assert_eq!(*drawn.borrow(), [1, 2], "neither is drawn again");
+        assert_eq!(*drawn.borrow(), [1, 2, 2], "what failed is tried again");
+        assert_eq!(shown(&late[3]), Some(None));
         step(8);
-        assert_eq!(*drawn.borrow(), [1, 2, 1], "another world has its own");
-        push(7, 1);
+        assert_eq!(*drawn.borrow(), [1, 2, 2, 1], "another world has its own");
+        let small = push(8, 1, 32);
         step(8);
-        assert_eq!(drawn.borrow().len(), 3, "a world that is gone");
+        assert_eq!(shown(&small), whole(32), "a size has a picture of its own");
+        let gone = push(7, 1, 64);
+        step(8);
+        assert_eq!(drawn.borrow().len(), 5, "a world that is gone");
+        assert_eq!(shown(&gone), Some(None));
     }
 }

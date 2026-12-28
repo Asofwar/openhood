@@ -56,7 +56,6 @@ struct Stage {
 struct Look {
     eye: [f32; 3],
     water: bool,
-    indoors: bool,
     steep: bool,
     seconds: f32,
     /// The height of a grey ceiling, if any.
@@ -68,7 +67,6 @@ struct Look {
 const ABOVE: Look = Look {
     eye: [0., 5., 0.01],
     water: true,
-    indoors: false,
     steep: false,
     seconds: 0.,
     lid: None,
@@ -123,8 +121,7 @@ impl Stage {
             self.level(-1., [0., 9.], up, [0, 255, 0, 255])?,
         ];
         if look.water {
-            let room = [f32::from(u8::from(look.indoors)), 0., 0.];
-            let mut water = self.level(0., [-9., 9.], room, [0; 4])?;
+            let mut water = self.level(0., [-9., 9.], up, [0; 4])?;
             let ripples = ripples(look.steep);
             let material = self.preview.upload_pool_material(
                 device,
@@ -234,19 +231,18 @@ fn a_pool_shows_what_is_in_it_through_moving_ripples() -> Result<()> {
     let middle = |pixels: &[[u8; 4]], x: u32| pixels[(SIDE / 2 * SIDE + x) as usize];
     let sides = [20, 44].map(|x| middle(&dry, x));
     assert!(sides[0][1] > 40 && sides[1][0] > 40, "{sides:?}");
-    // Away from the glint of the sun, still water outdoors changes nothing.
+    // Away from the glint of the sun, still water changes nothing.
     let still = stage.shot(ABOVE)?;
     for x in [8, 20, 44, 56] {
         let [a, b] = [&dry, &still].map(|shot| middle(shot, x));
         assert!((0..3).all(|i| a[i].abs_diff(b[i]) <= 8), "{a:?} {b:?}");
     }
-    // Indoors the ripples bend what lies below them, and they move.
-    let indoors = Look {
-        indoors: true,
+    // The ripples bend what lies below them, and they move.
+    let waving = Look {
         steep: true,
         ..ABOVE
     };
-    let bent = stage.shot(indoors)?;
+    let bent = stage.shot(waving)?;
     let red = |pixels: &[[u8; 4]]| pixels.iter().filter(|p| p[0] > p[1]).count();
     assert!(
         differing(&dry, &bent) > 20,
@@ -256,7 +252,7 @@ fn a_pool_shows_what_is_in_it_through_moving_ripples() -> Result<()> {
     );
     let later = stage.shot(Look {
         seconds: 12.,
-        ..indoors
+        ..waving
     })?;
     assert!(differing(&bent, &later) > 20);
     Ok(())

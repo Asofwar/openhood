@@ -27,6 +27,10 @@ struct AuthoredMaterial {
 @group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(6) var material_aux: texture_2d<f32>;
 
+// How much nearer to the camera than its place a surface is drawn, in clip
+// space. A pipeline for the rugs sets it.
+override nearer: f32 = 0.0;
+
 fn rotate_y(v: vec3<f32>, sin_cos: vec2<f32>) -> vec3<f32> {
     return vec3(sin_cos.y * v.x + sin_cos.x * v.z, v.y, sin_cos.y * v.z - sin_cos.x * v.x);
 }
@@ -99,6 +103,7 @@ fn vertex(
         output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
     }
     output.interior_flag = interior_light.w;
+    output.position.z -= nearer;
     return output;
 }
 
@@ -127,6 +132,7 @@ fn billboard_vertex(
         output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
     }
     output.interior_flag = interior_light.w;
+    output.position.z -= nearer;
     return output;
 }
 

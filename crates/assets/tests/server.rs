@@ -150,6 +150,46 @@ fn resident_limit_admits_idle_eviction_but_denies_overcommit() -> anyhow::Result
     Ok(())
 }
 
+/// A request that only found no room is no broken resource: it comes as soon
+/// as the assets in use leave enough, and is not decoded in vain before.
+#[test]
+fn a_refused_request_is_renewed_when_it_fits() -> anyhow::Result<()> {
+    let (_root, vfs) = fixture()?;
+    let mut server = AssetServer::with_resident_limit(vfs, 1, 4)?;
+    server.register(read)?;
+    let first = server.load::<Vec<u8>>(key(1));
+    assert!(matches!(await_state(&first), AssetState::Ready(_)));
+    let mut waiting = server.load::<Vec<u8>>(key(2));
+    let mut other = waiting.clone();
+    assert!(matches!(await_state(&waiting), AssetState::Failed(_)));
+    assert!(waiting.is_refused());
+    server.renew(&mut waiting);
+    assert!(waiting.is_refused());
+    assert_eq!(server.metrics().loads, 2, "there is still no room");
+    drop(first);
+    server.renew(&mut waiting);
+    server.renew(&mut other);
+    assert!(matches!(await_state(&waiting), AssetState::Ready(_)));
+    assert!(matches!(await_state(&other), AssetState::Ready(_)));
+    assert_eq!(server.metrics().loads, 3, "one load for both holders");
+    Ok(())
+}
+
+/// What is larger than the whole budget never fits, so nobody waits for it.
+#[test]
+fn an_asset_above_the_whole_budget_is_not_refused_for_now_but_for_good() -> anyhow::Result<()> {
+    let (_root, vfs) = fixture()?;
+    let mut server = AssetServer::with_resident_limit(vfs, 1, 3)?;
+    server.register(read)?;
+    let mut large = server.load::<Vec<u8>>(key(1));
+    assert!(matches!(await_state(&large), AssetState::Failed(_)));
+    assert!(!large.is_refused());
+    server.renew(&mut large);
+    assert!(matches!(large.state(), AssetState::Failed(_)));
+    assert_eq!(server.metrics().loads, 1);
+    Ok(())
+}
+
 #[test]
 fn nearest_queued_decode_runs_first_and_unused_request_is_cancelled() -> anyhow::Result<()> {
     let (_root, vfs) = fixture()?;
