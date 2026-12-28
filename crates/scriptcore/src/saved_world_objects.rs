@@ -662,7 +662,7 @@ fn known_box(saved: lot::ModelBounds) -> lot::ModelBounds {
 pub(crate) mod tests {
     use super::*;
     use oh_dbpf::PackageWriter;
-    use oh_formats::{save_metadata, save_objects, types};
+    use oh_formats::{save_objects, types};
 
     pub(super) const GROUP: u64 = 31;
     pub(super) const OBJECT: u64 = 1_000_000_001;
@@ -786,10 +786,11 @@ pub(crate) mod tests {
     #[cfg(native_stubs)]
     pub(crate) const MEMBER_RECORD: usize = 10;
     #[cfg(native_stubs)]
-    pub(crate) const PLAYED: save_metadata::ActiveHousehold = save_metadata::ActiveHousehold {
-        household_id: 31,
-        lot_id: 44,
-    };
+    pub(crate) const PLAYED: oh_formats::save_metadata::ActiveHousehold =
+        oh_formats::save_metadata::ActiveHousehold {
+            household_id: 31,
+            lot_id: 44,
+        };
 
     /// The graph of a world without described lots that [`PLAYED`] is played
     /// in. Each `lost` record is a null, as for an object whose fields threw.
