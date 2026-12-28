@@ -2381,6 +2381,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "requires the installed Island Paradise Swarm library"]
+    fn installed_ocean_fish_and_bubbles_of_a_diver_are_drawn_over_the_sea_floor() -> Result<()> {
+        for name in [
+            "ep10fishanchovyocean",
+            "ep10fishangelfishocean",
+            "ep10ScubaBubbles",
+        ] {
+            let mut host = TestHost {
+                installed: true,
+                ground: Some([-2., 0.1, 0.]),
+                ..TestHost::default()
+            };
+            let source = resolve(&mut host, name)?.context("Island Paradise effect")?;
+            let mut graph = Graph::new(source, &mut host)?;
+            let mut random = ParticleRandom::new(31);
+            let mut mixer = ObjectSounds::default();
+            graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+            let view = View {
+                eye: [0., 1., -8.],
+                forward: [0., 0., 1.],
+            };
+            let mut seen = 0;
+            for _ in 0..1200 {
+                graph.advance(1. / 60., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+                graph.visit([1.; 4], &mut |_, drawable| {
+                    assert!(drawable.position.iter().all(|v| v.is_finite()));
+                    seen += 1;
+                });
+            }
+            assert!(seen > 0, "{name} draws nothing");
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the installed Ambitions Swarm library and sound"]
     fn installed_meteor_flight_visual() -> Result<()> {
         meteor_child(false)

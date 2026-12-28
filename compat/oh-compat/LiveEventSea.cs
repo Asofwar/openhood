@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace OpenHood.Compat
@@ -13,6 +14,7 @@ namespace OpenHood.Compat
         private const string Boat = "Objects.Vehicles.Boat";
         private const string Attack = "Controllers.KrakenAttackParams";
         private const string Teleport = "Core.Terrain+TeleportMeHere";
+        private const string GoAndDive = "Scuba.GoHereAndScubaDive";
         private const string Skill = "Skills.Skill";
         private const string Skills = "Skills.SkillManager";
         private const string Search = "World+FindGoodLocationParams";
@@ -20,10 +22,16 @@ namespace OpenHood.Compat
 
         // A place to dive and what the game asks of a diver.
         private static readonly LiveMember Middle = LiveMember.Method("Core.Lot", "GetCenterPosition");
+        private static readonly LiveMember Entry = LiveMember.Method("Core.Lot", "EntryPoint");
+        private static readonly LiveMember Outside = LiveMember.Method("Core.LotManager", "FindPlaceOutsideLot",
+            "Core.Lot", "&UInt32", "&Vector3");
         private static readonly LiveMember Position = LiveMember.Value(GameObject, "Position");
-        private static readonly LiveMember Forward = LiveMember.Value(GameObject, "ForwardVector");
-        private static readonly LiveMember OnLevel = LiveMember.Method("GlobalFunctions", "FindGoodLocationNearbyOnLevel",
-            Object, "Int32", "&Vector3", "&Vector3", "FindGoodLocationBooleans");
+        private static readonly LiveMember LevelHeight = LiveMember.Method("World", "GetLevelHeight",
+            "Single", "Single", "Int32");
+        private static readonly LiveMember Point = LiveMember.Constructor("Vector3", "Single", "Single", "Single");
+        private static readonly LiveMember PointX = LiveMember.Value("Vector3", "x");
+        private static readonly LiveMember PointY = LiveMember.Value("Vector3", "y");
+        private static readonly LiveMember PointZ = LiveMember.Value("Vector3", "z");
         private static readonly LiveMember TeleportTo = LiveMember.Value(Teleport, "Singleton");
         private static readonly LiveMember TerrainOf = LiveMember.Value("Core.Terrain", "Singleton");
         private static readonly LiveMember Reserve = LiveMember.Method(Teleport, "SetAndReserveDestination", "Vector3");
@@ -32,7 +40,11 @@ namespace OpenHood.Compat
         private static readonly LiveMember LevelOf = LiveMember.Value(Skill, "SkillLevel");
         private static readonly LiveMember LevelUp = LiveMember.Method(Skill, "ForceSkillLevelUp", "Int32");
         private static readonly LiveMember LevelNeeded = LiveMember.Value("Core.Lot", "RequiredDivingLevel");
-        private static readonly LiveMember StartDive = LiveMember.Value("Scuba.ScubaDive", "Singleton");
+        private static readonly LiveMember StartDive = LiveMember.Value(GoAndDive, "Singleton");
+        private static readonly LiveMember Head = LiveMember.Method(GoAndDive, "SetDestination", "Vector3");
+        private static readonly LiveMember HitOf = LiveMember.Value(GoAndDive, "Hit");
+        private static readonly LiveMember NewHit = LiveMember.Constructor("GameObjectHit", "GameObjectHitType");
+        private static readonly LiveMember HitPoint = LiveMember.Value("GameObjectHit", "mPoint");
         private static readonly LiveMember MayDive = LiveMember.Method("Scuba.ScubaDiving", "ScubaTest",
             "Actors.Sim", "Core.Lot");
         private static readonly LiveMember PostureOf = LiveMember.Value("Actors.Sim", "Posture");
@@ -61,27 +73,24 @@ namespace OpenHood.Compat
         private static readonly LiveMember LookAt = LiveMember.Method("Core.Camera", "FocusOnGivenPosition",
             "Vector3", "Single");
 
-        // The entry of a diving lot lies on the water. A visitor goes to the
-        // bottom at once and dives from there with the game's own interaction.
-        // Its menu offers that only at the surface. The game too starts it
-        // without the menu when a swimmer arrives.
+        // A visitor starts where a mermaid of the game appears, outside the lot,
+        // and swims and dives as the game sends her.
         internal static void Dive(LiveEvent run, object lot)
         {
             LiveEventSteps.Pack(run, Pack);
             var game = run.Game;
             object sim = LiveEventSteps.Selected(run);
-            var place = new[] { sim, 0, game.Call(Middle, lot), game.Get(Forward, sim), "AllowOnSlopes, AllowInSea" };
-            LiveEventSteps.Require(run, (bool)game.Call(OnLevel, null, place), "no room on the bottom of the diving lot");
             LiveEventSteps.Require(run, (bool)game.Call(MayDive, null, sim, lot), "this Sim may not dive");
             object skill = game.Call(Learn, game.Get(SkillsOf, sim), "ScubaDiving");
             int needed = (int)game.Get(LevelNeeded, lot);
             LiveEventSteps.Require(run, skill != null
                 && ((int)game.Get(LevelOf, skill) >= needed || (bool)game.Call(LevelUp, skill, needed)),
                 "the Sim cannot learn to dive");
+            var outside = new[] { lot, 0u, game.Call(Entry, lot) };
+            game.Call(Outside, null, outside);
             object go = LiveEventSteps.Create(run, game.Get(TeleportTo), game.Get(TerrainOf), sim);
-            game.Call(Reserve, go, place[2]);
+            game.Call(Reserve, go, outside[2]);
             LiveEventSteps.Enqueue(run, go, sim);
-            object dive = null;
             bool asked = false, below = false;
             run.Follow(() => new[] { sim }, () =>
             {
@@ -98,14 +107,26 @@ namespace OpenHood.Compat
                 if (!asked)
                 {
                     asked = true;
-                    run.InTask(() =>
-                    {
-                        dive = LiveEventSteps.Create(run, game.Get(StartDive), sim, sim);
-                        LiveEventSteps.Enqueue(run, dive, sim);
-                    });
+                    run.InTask(() => LiveEventSteps.Enqueue(run, DiveAt(run, sim, lot), sim));
+                    return "swims to the middle of the diving lot";
                 }
-                return dive == null || queue.Contains(dive) ? "is about to dive" : run.End("the dive ended before it began");
+                return queue.Count != 0 ? "swims to the middle of the diving lot" : run.End("the dive ended before it began");
             });
+        }
+
+        // The game tests the point under the mouse, here the middle of the lot.
+        private static object DiveAt(LiveEvent run, object sim, object lot)
+        {
+            var game = run.Game;
+            object middle = game.Call(Middle, lot);
+            float x = (float)game.Get(PointX, middle), z = (float)game.Get(PointZ, middle);
+            middle = game.Call(Point, null, x, (float)game.Call(LevelHeight, null, x, z, 1), z);
+            object dive = LiveEventSteps.Create(run, game.Get(StartDive), game.Get(TerrainOf), sim);
+            game.Call(Head, dive, middle);
+            object hit = game.Call(NewHit, null, "WaterSea");
+            game.Set(HitPoint, hit, middle);
+            game.Set(HitOf, dive, hit);
+            return dive;
         }
 
         private static bool IsDiving(LiveEvent run, object sim)
@@ -163,7 +184,7 @@ namespace OpenHood.Compat
             game.Call(Send, null, attack);
             if (!game.Is(Succeeded, attack) && !game.Is(Closed, boat))
                 return false;
-            run.Follow(() => new[] { game.Get(Driver, boat) }, () =>
+            run.Follow(() => new[] { game.Get(Driver, boat) ?? boat }, () =>
                 LiveEventSteps.IsDestroyed(run, boat) ? run.End("the boat is gone")
                 : game.Is(Succeeded, attack) ? "the kraken took the boat" + where
                 : game.Is(Closed, boat) ? "the driver brings the boat to the place of the attack"
@@ -171,13 +192,28 @@ namespace OpenHood.Compat
             return true;
         }
 
-        // The attack wants the boat exactly where its own search ends, so the
-        // boat goes to a place from which the search does not move any more.
+        // The search of the game stays near its start and a boat lies at a
+        // pier, so it begins at the boat and then in wider and wider rings.
         private static bool ToDeepWater(LiveEvent run, object boat)
         {
             var game = run.Game;
             object jig = game.Call(NamedObject, null, "kraken_jig", Pack);
-            object from = game.Get(Position, boat);
+            object at = game.Get(Position, boat);
+            float x = (float)game.Get(PointX, at), y = (float)game.Get(PointY, at), z = (float)game.Get(PointZ, at);
+            bool found = Settles(run, boat, jig, at);
+            for (int ring = 32; ring <= 512 && !found; ring *= 2)
+                for (int i = 0; i < 8 && !found; i++)
+                    found = Settles(run, boat, jig, game.Call(Point, null, x + ring * (float)Math.Cos(i * Math.PI / 4),
+                        y, z + ring * (float)Math.Sin(i * Math.PI / 4)));
+            game.Call(Destroy, jig);
+            return found;
+        }
+
+        // The attack wants the boat exactly where its own search ends, so the
+        // boat goes to a place from which the search does not move any more.
+        private static bool Settles(LiveEvent run, object boat, object jig, object from)
+        {
+            var game = run.Game;
             bool found = false;
             for (int i = 0; i < 4 && !found; i++)
             {
@@ -193,7 +229,6 @@ namespace OpenHood.Compat
                 game.Call(Turn, boat, place[5]);
                 game.Call(LookAt, null, from, 1f);
             }
-            game.Call(Destroy, jig);
             return found;
         }
     }
