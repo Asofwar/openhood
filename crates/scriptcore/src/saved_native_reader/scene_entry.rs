@@ -237,14 +237,30 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
 
 /// The floor and the room in which a view of the lot draws an object. A view
 /// shows one lot and the world around it, so what stands outside every lot
-/// belongs to all of them, on the ground.
+/// belongs to all of them, on the ground, and so do the buildings of others.
 pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
     draw_floor(reader, guid, lot).or_else(|| {
-        let outside = !reader.cas_scene.camera()
+        let around = !reader.cas_scene.camera()
             && !reader.unmanaged.contains_key(&guid)
-            && is_outside(reader, guid);
-        outside.then_some((0, -1))
+            && (is_outside(reader, guid) || building_elsewhere(reader, guid, lot));
+        around.then_some((0, -1))
     })
+}
+
+/// Whether the object is a building or landmark, such as the city hall. The
+/// distance model of a lot has its walls, roofs and fences but not these. In
+/// the installed worlds they have this bit of the saved Model flags, and so do
+/// some smaller things. How the catalog sets the bit is
+/// unknown, so an object created in play does not count.
+pub(super) fn is_building(object: &crate::saved_world_objects::SavedWorldObject) -> bool {
+    const BUILDING: u32 = 1 << 17;
+    (object.transfer.as_ref())
+        .is_some_and(|model| model.model_flags != u32::MAX && model.model_flags & BUILDING != 0)
+}
+
+/// Whether the object is the building of a lot other than the one in view.
+fn building_elsewhere(reader: &Reader, guid: u64, lot: u64) -> bool {
+    reader.buildings.contains(&guid) && placed_elsewhere(reader, guid, lot)
 }
 
 /// Whether the object, or what it hangs on, stands outside every lot. The save
@@ -655,6 +671,11 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                 || preview.is_some_and(|(_, id, ..)| id == guid)
                 || reader.cas_scene.camera()
         })
+        // The view of its own lot has the row of the building. The filter
+        // above has left out all of these, also one that was moved.
+        .chain(reader.buildings.iter().copied().filter(|&guid| {
+            building_elsewhere(reader, guid, lot) && !preview.is_some_and(|(_, id, ..)| id == guid)
+        }))
         .filter_map(|guid| {
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;

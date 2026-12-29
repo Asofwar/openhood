@@ -1601,3 +1601,53 @@ fn a_price_that_is_not_a_number_does_not_spoil_the_next_ones() -> anyhow::Result
     assert_eq!(buy(3, funds::purchase(None).unwrap()), Some(900));
     Ok(())
 }
+
+/// The distance model of a lot lacks a building that is an object. The view of
+/// each other lot shows it instead, and that of its own lot has its row.
+#[test]
+fn a_building_that_is_an_object_is_in_the_view_of_every_other_lot() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    const STATUE: u64 = 1;
+    const BUILDING: u64 = 2;
+    let states = [STATUE, BUILDING].map(|guid| {
+        let mut state = object(guid, None);
+        state.spatial.model = true;
+        state
+    });
+    let mounted = mount(states)?;
+    let mut saved = Vec::new();
+    for (guid, model_flags) in [(STATUE, 0x0100_0000), (BUILDING, 0x0102_0000)] {
+        let mut object = crate::saved_world_objects::tests::recorded(&[])?;
+        object.guid = guid;
+        object
+            .transfer
+            .get_or_insert_with(Default::default)
+            .model_flags = model_flags;
+        saved.push(object);
+    }
+    mounted.set_components(&saved)?;
+    let look = Appearance {
+        model_source: Some(LITE),
+        ..Appearance::from_catalog(true, true)
+    };
+    with(|reader| {
+        for guid in [STATUE, BUILDING] {
+            reader.world.restore_appearance(guid, look);
+        }
+    });
+    let shown = |lot| {
+        let models = scene_entry::frame(lot).unwrap();
+        let models = models.iter().map(|n| (n.model.guid, n.model.level));
+        models.collect::<Vec<_>>()
+    };
+    assert_eq!(shown(OTHER), [(BUILDING, 0)]);
+    assert!(shown(LOT).is_empty(), "its row is there");
+    // A building that was moved to the other lot is shown once in each view.
+    with(|reader| {
+        reader.locations.insert(BUILDING, placed(OTHER, 0, 1));
+        reader.world.displace(BUILDING);
+    });
+    assert_eq!(shown(OTHER), [(BUILDING, 0)]);
+    assert_eq!(shown(LOT), [(BUILDING, 0)]);
+    Ok(())
+}
