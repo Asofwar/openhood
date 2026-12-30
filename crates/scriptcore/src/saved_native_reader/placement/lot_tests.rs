@@ -3246,3 +3246,44 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
         assert_eq!(ask(), (None, None));
     });
 }
+
+/// A street of Lunar Lakes runs through a lot. There the lot decides about an
+/// object, and a refusal of the lot leaves the search without a place.
+#[test]
+fn a_street_through_a_lot_offers_only_the_places_the_lot_allows() {
+    use crate::road_network::Roads;
+    use crate::saved_native_reader::offscreen_road::object_place;
+    use oh_formats::world_roads::{Link, Spline, WorldRoads};
+
+    // The rim of a houseboat allows no Sim.
+    with_lot_kind([0., 5., 0., 0.], true, |_| {
+        let search = |x: f32| {
+            let street = Spline {
+                points: [-7.5, -2.5, 2.5, 7.5].map(|step| [x + step, -4.]),
+                texture_set: 0,
+                flag: false,
+                flag_b: false,
+                flag_c: false,
+                links: vec![Link {
+                    slot: 1,
+                    object: 1,
+                    other_slot: 0,
+                }],
+            };
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut();
+            routing.unwrap().roads = Some(Roads::new(WorldRoads {
+                roads: vec![street],
+                ..Default::default()
+            }));
+            drop(readers);
+            // The pavement lies 5.5 m beside the middle of the street.
+            let place = object_place(7, [x, 5., 5.], 4, 5.5).expect("a refused search");
+            place.map(|place| place.position[0])
+        };
+        assert_eq!(search(2.5), Some(2.5));
+        assert_eq!(search(0.5), None);
+        let readers = READERS.lock().unwrap();
+        assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
+    });
+}
