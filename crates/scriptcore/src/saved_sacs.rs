@@ -82,6 +82,12 @@ pub(crate) struct ActiveClip {
     /// its track takes another clip or stops.
     pub holds_pose: bool,
     pub names: EventNames,
+    /// Why the IK targets of the clip are not known.
+    pub unknown_ik: Option<&'static str>,
+    /// Targets that the state puts in place of those the clip names.
+    pub ik_slots: Vec<[u32; 4]>,
+    /// Roles with what the state adds to the slot names on their objects.
+    pub ik_endings: Vec<(u32, String)>,
     pub(crate) roles: std::sync::OnceLock<BTreeMap<u32, u32>>,
     pub(crate) serial: std::sync::OnceLock<u32>,
     /// Set when the clip leaves the queue of its track.
@@ -124,6 +130,8 @@ impl ActiveClip {
         Self {
             names,
             begun: self.begun.clone(),
+            // What the Play node changed about them is not read from it.
+            unknown_ik: Some("it started before the save"),
             ..Self::restored(self.serial(), self.mask, self.mirrored, self.holds_pose)
         }
     }
@@ -1355,6 +1363,11 @@ pub(crate) mod tests {
         d.set_param_text(13, Some(&[65]))?;
         assert_eq!(d.parameter_name(index), Some(13));
         assert_eq!(d.parameter_value(13), Parameter::Text(String::from("A")));
+        // A slot name can end in the text, but not in a value known by its hash.
+        assert_eq!(d.ik_endings(&[(5, 13)]), (vec![(5, "A".into())], None));
+        d.set_param(13, 25);
+        assert!(d.ik_endings(&[(5, 13)]).1.is_some());
+        assert_eq!(d.ik_endings(&[(5, 99)]), (Vec::new(), None));
         d.set_param(13, 0);
         assert_eq!(d.parameter_value(13), Parameter::Hash(14));
         assert_eq!(d.num_params(), index + 1);

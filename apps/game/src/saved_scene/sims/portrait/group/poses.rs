@@ -1,7 +1,8 @@
 //! Bind the CLIP actor names inside one prepared photograph. A second
 //! couple in the same scene can reuse both role names in another namespace.
 use super::*;
-use oh_anim::{ik, Pose, Transform};
+use crate::saved_scene::sims::pose::after_ik;
+use oh_anim::{ik, Pose};
 use oh_formats::{clip, rig};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,6 +68,7 @@ impl Sample {
                 skeleton,
                 &[sample],
                 &model.rig.adjustments,
+                &chains,
                 |asked| {
                     ensure!(asked == key, "unexpected additional pose resource");
                     Ok(Cow::Borrowed(data.as_ref()))
@@ -147,45 +149,6 @@ impl Sample {
             .chain([self.placement])
             .collect())
     }
-}
-
-/// `pose` with the limbs moved to the `bindings` of each track.
-fn after_ik(
-    skeleton: &oh_anim::Skeleton,
-    pose: &Pose,
-    adjustments: &[(oh_formats::morphs::BoneDelta, f32)],
-    chains: &[rig::IkChain],
-    tracks: &[abi::pose::SampledTrack],
-    bindings: &[Vec<ik::Binding>],
-) -> Result<Pose> {
-    let mut local = pose.local().to_vec();
-    let zero = Transform {
-        translation: Vec3::ZERO,
-        rotation: glam::Quat::from_array([0.; 4]),
-        scale: Vec3::ZERO,
-    };
-    let mut world_deltas = vec![zero; local.len()];
-    for (delta, weight) in adjustments {
-        if let Some(slot) = skeleton.slot(delta.hash) {
-            world_deltas[slot].translation += Vec3::from_array(delta.translation) * *weight;
-            world_deltas[slot].scale += Vec3::from_array(delta.scale) * *weight;
-            world_deltas[slot].rotation += glam::Quat::from_array(delta.rotation) * *weight;
-        }
-    }
-    abi::pose::with_ik_layers(tracks, bindings, |layers| {
-        ik::apply_layers(
-            skeleton,
-            &mut local,
-            chains,
-            layers,
-            ik::Options {
-                world_deltas: Some(&world_deltas),
-                ..Default::default()
-            },
-        )
-    })?;
-    // An outfit may reflect a joint, as on a lot.
-    skeleton.apply_bone_morphs(local, [])
 }
 
 pub(super) struct Resolved {
@@ -323,7 +286,7 @@ fn every_saved_outfit_can_take_a_portrait_pose() -> Result<()> {
             let grown = character.outfit.appearance.age_gender_species() & 0x70 != 0;
             let samples = if grown { &couple[..] } else { &[] };
             let (pose, tracks) =
-                abi::pose::sample_pose_with_tracks(&skeleton, samples, &adjustments, |key| {
+                abi::pose::sample_pose_with_tracks(&skeleton, samples, &adjustments, &[], |key| {
                     Ok(read(&vfs, key)?.into_owned().into())
                 })?;
             let mirrored = pose

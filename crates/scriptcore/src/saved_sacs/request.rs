@@ -1809,6 +1809,7 @@ impl SavedDriver {
                 Action::Animate {
                     actor,
                     clip,
+                    ik,
                     mask,
                     flags,
                     priority,
@@ -1841,6 +1842,7 @@ impl SavedDriver {
                             .resolve_clip(owner, actor, *flags, clip, |key| props.has_clip(*key))
                             .map_err(|check| refuse(Check::Clip { actor, check }))?;
                         self.trace_missing_animation(state, reference, actor, object, clip, key);
+                        let (ik_endings, unknown_ik) = self.ik_endings(&ik.endings);
                         // A prop this pass creates is bound only after it.
                         let names = self.event_names(|role| {
                             let known = self.bindings.contains_key(&role)
@@ -1857,6 +1859,9 @@ impl SavedDriver {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
                                 names,
+                                unknown_ik,
+                                ik_slots: ik.slots.clone(),
+                                ik_endings,
                                 holds_pose: self.graph.flags & HOLD_POSES != 0
                                     || priority == HELD_PRIORITY && props.has_sacs(object),
                                 ..ActiveClip::default()

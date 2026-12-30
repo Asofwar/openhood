@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
-use oh_formats::clip as resource;
+use oh_formats::{clip as resource, rig::IkChain};
 use serde::Deserialize;
 
 use super::{skeleton::unit_rotation, Pose, Skeleton, Transform};
@@ -46,6 +46,8 @@ struct ClipFile {
 pub struct Clip {
     duration: f32,
     tracks: Vec<Track>,
+    /// Skeleton slots whose translation the resource declares without keys.
+    unkeyed: Vec<usize>,
 }
 
 impl Clip {
@@ -67,18 +69,23 @@ impl Clip {
         use resource::Values;
 
         let mut tracks = BTreeMap::<u32, Track>::new();
+        let mut unkeyed = Vec::new();
         let step = decoded.seconds_per_frame;
         let mut duration = f32::from(decoded.frame_count.saturating_sub(1).max(1)) * step;
         for channel in decoded.channels {
             let joint = channel.joint;
-            if skeleton.slot(joint).is_none() {
+            let Some(index) = skeleton.slot(joint) else {
                 continue;
-            }
+            };
             let track = || Track {
                 joint,
                 ..Track::default()
             };
             let last_time = match channel.values {
+                Values::Unkeyed(resource::ZERO_TRANSLATION) => {
+                    unkeyed.push(index);
+                    None
+                }
                 Values::Translation(keys) if !keys.is_empty() => {
                     let slot = &mut tracks.entry(joint).or_insert_with(track).translation;
                     ensure!(
@@ -100,7 +107,8 @@ impl Clip {
                 duration = duration.max(time);
             }
         }
-        Self::from_tracks(duration, tracks.into_values().collect(), skeleton)
+        let clip = Self::from_tracks(duration, tracks.into_values().collect(), skeleton)?;
+        Ok(Self { unkeyed, ..clip })
     }
 
     fn from_tracks(duration: f32, mut tracks: Vec<Track>, skeleton: &Skeleton) -> Result<Self> {
@@ -138,7 +146,11 @@ impl Clip {
                 key.value = unit_rotation(key.value)?;
             }
         }
-        Ok(Self { duration, tracks })
+        Ok(Self {
+            duration,
+            tracks,
+            unkeyed: Vec::new(),
+        })
     }
 
     /// Returns the clip duration in seconds.
@@ -151,6 +163,17 @@ impl Clip {
         let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
         self.sample_onto(skeleton, time, playback, &mut local)?;
         skeleton.evaluate_owned(local)
+    }
+
+    /// Clears the weights of IK targets that the resource declares without keys:
+    /// with the rest pose a target the clip has switched off would still pull.
+    /// What the declaration means for other bones is not known.
+    pub fn clear_unkeyed_weights(&self, chains: &[IkChain], local: &mut [Transform]) {
+        for &index in &self.unkeyed {
+            if chains.iter().any(|chain| chain.info.contains(&Some(index))) {
+                local[index].translation = Vec3::ZERO;
+            }
+        }
     }
 
     /// Replaces only keyed channels, retaining the lower layer's unkeyed transforms.

@@ -34,6 +34,9 @@ pub struct Key<T> {
     pub value: T,
 }
 
+/// A translation of zero in every frame.
+pub const ZERO_TRANSLATION: u16 = 0x010b;
+
 /// Values decoded from a single channel.
 #[derive(Debug)]
 pub enum Values {
@@ -41,7 +44,8 @@ pub enum Values {
     /// XYZW quaternion components.
     Rotation(Vec<Key<[f32; 4]>>),
     Scalar(Vec<Key<f32>>),
-    /// The resource declares a rule of this type without frame data.
+    /// The resource declares a rule of this type without frame data, such as
+    /// [`ZERO_TRANSLATION`].
     Unkeyed(u16),
 }
 
@@ -290,7 +294,7 @@ fn parse_channels(data: &[u8], root_only: bool) -> Result<Clip<'_>, Error> {
         let encoding = half(rule, 18, "channel encoding")?;
         let count = half(rule, 16, "key count")? as usize;
         let values = match (encoding, count) {
-            (0x010b | 0x020c | 0x0211 | 0x0709, 0) => Values::Unkeyed(encoding),
+            (ZERO_TRANSLATION | 0x020c | 0x0211 | 0x0709, 0) => Values::Unkeyed(encoding),
             (0x0103 | 0x0112 | 0x0214 | 0x0705, _) => {
                 let offset = word(rule, 0, "channel key offset")? as usize;
                 let stride = match encoding {

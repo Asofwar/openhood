@@ -345,6 +345,10 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     outdoor_rooms: std::cell::RefCell<scene_entry::OutdoorRooms>,
     #[cfg(native_stubs)]
+    rest_poses: clip_pose::Rests,
+    #[cfg(native_stubs)]
+    ik_roots: ik_targets::Roots,
+    #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
     #[cfg(native_stubs)]
     components: HashMap<u64, component_queries::SavedComponents>,
@@ -542,6 +546,8 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod footsteps;
+#[cfg(native_stubs)]
+mod ik_targets;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -1006,6 +1012,10 @@ impl SavedNativeReader {
             clip_poses: Default::default(),
             #[cfg(native_stubs)]
             outdoor_rooms: Default::default(),
+            #[cfg(native_stubs)]
+            rest_poses: Default::default(),
+            #[cfg(native_stubs)]
+            ik_roots: Default::default(),
             #[cfg(native_stubs)]
             slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2590,6 +2600,7 @@ fn sim_nodes(
                 .get(&guid)
                 .and_then(|item| item.samples())
                 .unwrap_or_default(),
+            ik_targets: ik_targets::of(reader, guid),
             state: state.clone(),
             opacity,
             ghost: reader.world.ghost_state(guid).unwrap_or_default(),

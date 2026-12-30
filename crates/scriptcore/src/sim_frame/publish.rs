@@ -17,6 +17,7 @@ pub(crate) struct Node {
     pub samples: Arc<[SimSampleV1]>,
     pub rotations: Arc<[JointRotationV1]>,
     pub translations: Arc<[JointTranslationV1]>,
+    pub ik_targets: Arc<[SimIkTargetV1]>,
     pub state: State,
     pub opacity: f32,
     /// The ghost type, then the age, gender and species.
@@ -36,6 +37,7 @@ pub(crate) enum Sink {
     V5(SimSinkV5),
     /// With the shader clock of the frame.
     V6(SimSinkV6, f32),
+    V7(SimSinkV7, f32),
 }
 
 pub(crate) fn visit_nodes<'a>(
@@ -45,7 +47,7 @@ pub(crate) fn visit_nodes<'a>(
     sink: Sink,
     context: *mut c_void,
 ) -> Result<i32> {
-    let transparent = matches!(sink, Sink::V5(_) | Sink::V6(..));
+    let transparent = matches!(sink, Sink::V5(_) | Sink::V6(..) | Sink::V7(..));
     publish(
         nodes
             .iter()
@@ -68,13 +70,20 @@ pub(crate) fn visit_nodes<'a>(
                 Sink::V3(sink) => sink(context, &frame.base.base),
                 Sink::V4(sink) => sink(context, &frame.base),
                 Sink::V5(sink) => sink(context, &frame),
-                Sink::V6(sink, shader_seconds) => {
-                    let frame = SimActorV6 {
+                Sink::V6(_, shader_seconds) | Sink::V7(_, shader_seconds) => {
+                    let base = SimActorV6 {
                         base: frame,
                         ghost: node.ghost,
                         shader_seconds,
                     };
-                    sink(context, &frame);
+                    match sink {
+                        Sink::V7(sink, _) => {
+                            let ik_targets = node.ik_targets.as_ref().into();
+                            sink(context, &SimActorV7 { base, ik_targets });
+                        }
+                        Sink::V6(sink, _) => sink(context, &base),
+                        _ => {}
+                    }
                 }
             }
             Ok(())
@@ -331,6 +340,21 @@ pub extern "system" fn oh_saved_visit_sim_pose_v6(
 ) -> i32 {
     let clock = crate::game_time::shader_seconds();
     visit_lot(lot, need, sink.map(|sink| Sink::V6(sink, clock)), context)
+}
+
+/// Both pointers and all nested arrays are borrowed for this call only.
+/// V6 with the IK targets of every Sim.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_sim_pose_v7(
+    lot: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<SimSinkV7>,
+    context: *mut c_void,
+) -> i32 {
+    let clock = crate::game_time::shader_seconds();
+    visit_lot(lot, need, sink.map(|sink| Sink::V7(sink, clock)), context)
 }
 
 /// # Safety
