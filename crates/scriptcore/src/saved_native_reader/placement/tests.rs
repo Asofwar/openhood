@@ -663,6 +663,18 @@ fn missing_input_is_distinct_from_a_search_without_a_free_point() {
     );
 }
 
+/// Whether a missing shape refuses every route past a point of the world.
+#[cfg(native_stubs)]
+pub(crate) fn refuses_routes(at: [f32; 2]) -> bool {
+    use crate::saved_native_reader::READERS;
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let found = routing
+        .blockers
+        .point_overlaps(at, 0.01, true, 0, 0, |_| Ok(true));
+    found.is_err()
+}
+
 /// The objects of the mounted world that refuse every search near them, because
 /// nothing tells where their routing areas are.
 #[cfg(native_stubs)]
