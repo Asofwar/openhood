@@ -967,7 +967,7 @@ pub(crate) mod tests {
         use crate::sim_frame::{
             publish::{visit_nodes, Node, Sink},
             JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4, SimActorV5,
-            SimActorV6, SimSampleV1, READY,
+            SimActorV6, SimActorV7, SimIkTargetV1, SimSampleV1, READY,
         };
         use std::ffi::c_void;
         #[derive(Default)]
@@ -979,6 +979,7 @@ pub(crate) mod tests {
             translations: Vec<JointTranslationV1>,
             opacities: Vec<f32>,
             ghosts: Vec<([u32; 2], f32)>,
+            ik_targets: Vec<SimIkTargetV1>,
         }
         extern "system" fn cached(_: *mut c_void, _: u64, _: u32) -> i32 {
             0
@@ -1042,6 +1043,17 @@ pub(crate) mod tests {
                 (*ctx.cast::<Visits>())
                     .ghosts
                     .push((frame.ghost, frame.shader_seconds));
+            }
+        }
+        extern "system" fn reaching(ctx: *mut c_void, frame: *const SimActorV7) {
+            // SAFETY: visit_nodes borrows the record and its prefix for this call.
+            unsafe {
+                let frame = &*frame;
+                ghostly(ctx, &frame.base);
+                let targets = &frame.ik_targets;
+                (*ctx.cast::<Visits>())
+                    .ik_targets
+                    .extend_from_slice(std::slice::from_raw_parts(targets.data, targets.len));
             }
         }
         let first = JointRotationV1 {
@@ -1142,6 +1154,11 @@ pub(crate) mod tests {
         assert_eq!(visits.translations, [start, end]);
         let mut visits = Visits::default();
         let context = std::ptr::from_mut(&mut visits).cast();
+        let target = SimIkTargetV1 {
+            chain: 5,
+            ..Default::default()
+        };
+        nodes[0].ik_targets = Arc::from([target]);
         let mut visit = |opacity, sink| {
             nodes[0].opacity = opacity;
             visit_nodes(&nodes, || Ok(vfs), None, sink, context)
@@ -1152,10 +1169,12 @@ pub(crate) mod tests {
         assert_eq!(visit(0., Sink::V4(complete))?, 0);
         assert_eq!(visit(0.5, Sink::V6(ghostly, 7.5))?, 1);
         assert_eq!(visit(0., Sink::V6(ghostly, 8.))?, 1);
-        assert_eq!(visits.opacities, [0.5, 0., 0.5, 0.]);
+        assert_eq!(visit(0., Sink::V7(reaching, 9.))?, 1);
+        assert_eq!(visits.opacities, [0.5, 0., 0.5, 0., 0.]);
         let look = [5, 0x2010];
-        assert_eq!(visits.ghosts, [(look, 7.5), (look, 8.)]);
-        assert_eq!(visits.translations, [end; 4]);
+        assert_eq!(visits.ghosts, [(look, 7.5), (look, 8.), (look, 9.)]);
+        assert_eq!(visits.ik_targets, [target]);
+        assert_eq!(visits.translations, [end; 5]);
         // A model that cannot be sent leaves its Sim and the others in the frame.
         let State::Built(good) = &nodes[0].state else {
             unreachable!()
