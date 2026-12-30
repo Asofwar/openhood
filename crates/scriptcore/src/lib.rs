@@ -143,6 +143,9 @@ mod household_thumbnails;
 #[cfg(native_stubs)]
 mod key_search;
 #[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod live_refusals;
+#[cfg(any(native_stubs, test))]
 mod lunar_cycle;
 #[cfg(any(native_stubs, test))]
 mod manager_key;

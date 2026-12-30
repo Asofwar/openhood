@@ -7,6 +7,7 @@ use crate::{
     save_changes::{self, Origin},
     save_resource_scope::{self, Changes},
     save_slot::{IndexedSaveSlot, SAVE_OBJECTS_KEY, WORLD_MARKER},
+    saved_native_reader,
     saved_world_objects::{first_save, resource_substitutions::player_signatures},
 };
 use anyhow::{ensure, Context, Result};
@@ -238,8 +239,9 @@ impl Active {
         };
         let start = Instant::now();
         let base = self.base()?;
-        let (changes, household) = self.serialize(&base, stage)?;
+        let (changes, household) = without_refusals(self.reader, || self.serialize(&base, stage))?;
         let collected = start.elapsed();
+        let refused = saved_native_reader::has_refused(self.reader);
         let companions = save_resource_scope::companions().context("lost companion databases")?;
         *stage = 15;
         let bytes = encode_world(&base, None, &changes)?;
@@ -258,7 +260,7 @@ impl Active {
             "save selection changed during save"
         );
         self.check_package()?;
-        let path = save_changes::save_game(origin, &target, |dir| {
+        let path = save_changes::save_game(origin, &target, refused, |dir| {
             *stage = 15;
             if self.started.is_some() {
                 std::fs::write(dir.join(WORLD_MARKER), world_marker(&self.file)?)?;
@@ -304,7 +306,8 @@ impl Active {
         let source = IndexedSaveSlot::open(&self.source)?;
         let base = source.installed_base()?;
         let mut phase = 0;
-        let (changes, _) = self.serialize(&self.package, &mut phase)?;
+        let (changes, _) =
+            without_refusals(self.reader, || self.serialize(&self.package, &mut phase))?;
         let name = save_metadata::parse_world_file_name(&changes.resources[&WORLD_FILE_KEY])?;
         let bytes = encode_world(&self.package, Some(base), &changes)?;
         // A second World Builder save can be reading its first output. Its
@@ -325,6 +328,18 @@ impl Active {
         self.check_package()?;
         save_changes::publish_world(&name, &bytes)
     }
+}
+
+/// Stops a save during which the scripts made an unsupported call: what they
+/// wrote rests on a refused answer. Nothing has been replaced yet.
+fn without_refusals<T>(reader: u32, collect: impl FnOnce() -> Result<T>) -> Result<T> {
+    let before = saved_native_reader::unsupported_call_count(reader);
+    let collected = collect()?;
+    ensure!(
+        saved_native_reader::unsupported_call_count(reader) == before,
+        "the save made an unsupported native call"
+    );
+    Ok(collected)
 }
 
 /// Names the world that a slot goes on with, as the original does.
@@ -592,6 +607,32 @@ mod tests {
         });
         assert_eq!(full, 15);
         assert_eq!(run_save(name, true, |_| panic!("a broken object")), 2);
+    }
+
+    #[test]
+    fn an_unsupported_call_stops_only_the_save_that_made_it() -> Result<()> {
+        use saved_native_reader::{record_unimplemented, SavedNativeReader, TEST_WORLD};
+        let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+        let world = SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let reader = world.handle();
+        assert!(without_refusals(reader, || Ok(())).is_ok());
+        assert!(!saved_native_reader::has_refused(reader));
+        let refused = without_refusals(reader, || {
+            record_unimplemented("unimplemented test import");
+            Ok(())
+        });
+        assert!(refused.is_err());
+        assert!(saved_native_reader::has_refused(reader));
+        assert!(without_refusals(reader, || Ok(())).is_ok());
+        Ok(())
     }
 
     #[test]
