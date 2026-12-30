@@ -424,6 +424,7 @@ mod tests {
                 procedural: None,
                 root: None,
                 events: None,
+                grips: None,
             }),
         }
     }

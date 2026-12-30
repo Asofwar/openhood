@@ -116,9 +116,26 @@ impl Playing {
         read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
     ) -> Result<Pose> {
         let (pose, _) = evaluate::<false>(skeleton, samples, adjustments, read, Some(&mut *self))?;
+        self.drop_unused();
+        Ok(pose)
+    }
+
+    /// [`sample_pose_with_tracks`] in the same way.
+    pub fn sample_pose_with_tracks<'a>(
+        &mut self,
+        skeleton: &Skeleton,
+        samples: &[SimSampleV1],
+        adjustments: &[(BoneDelta, f32)],
+        read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    ) -> Result<(Pose, Vec<SampledTrack>)> {
+        let sampled = evaluate::<true>(skeleton, samples, adjustments, read, Some(&mut *self))?;
+        self.drop_unused();
+        Ok(sampled)
+    }
+
+    fn drop_unused(&mut self) {
         self.clips.retain(|_, clip| std::mem::take(&mut clip.used));
         self.masks.retain(|_, mask| std::mem::take(&mut mask.used));
-        Ok(pose)
     }
 }
 
@@ -188,8 +205,16 @@ fn evaluate<'a, const RETAIN: bool>(
                 skeleton.mirror(&mut next)?;
             }
             clip.sample_onto(skeleton, sample.seconds, Playback::Clamp, &mut next)?;
+            // What IK reads from this clip, apart from the pose to draw.
+            let mut leaf = if RETAIN { next.clone() } else { Vec::new() };
+            if RETAIN {
+                clip.clear_unkeyed(&mut leaf);
+            }
             if mirrored {
                 skeleton.mirror(&mut next)?;
+                if RETAIN {
+                    skeleton.mirror(&mut leaf)?;
+                }
             }
             let mask = sample
                 .mask
@@ -224,10 +249,10 @@ fn evaluate<'a, const RETAIN: bool>(
                 // A control bone that the mask lacks gives no IK target.
                 let mask = mask.map(|mask| {
                     let mut mask = mask.into_owned();
-                    mask.resize(next.len(), 0.);
+                    mask.resize(leaf.len(), 0.);
                     mask
                 });
-                tracks.push(SampledTrack::new(sample, next, mask));
+                tracks.push(SampledTrack::new(sample, leaf, mask));
             }
         }
         layer.apply(&mut local);

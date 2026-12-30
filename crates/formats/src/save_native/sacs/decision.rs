@@ -86,6 +86,8 @@ pub enum Action {
         actor: Option<u32>,
         /// Source of the clip to play.
         clip: Option<ClipSource>,
+        /// The node points IK targets of the clip at other slots.
+        redirects_ik: bool,
         /// Optional bone weights for this layer.
         mask: Option<Tgi>,
         /// Playback flags.
@@ -125,7 +127,7 @@ fn sentinel(data: &mut Reader<'_>) -> Result<(), rcol::Error> {
     Ok(())
 }
 
-fn clip_source(data: &mut Reader<'_>) -> Result<(ClipSource, Option<Tgi>), rcol::Error> {
+fn clip_source(data: &mut Reader<'_>) -> Result<(ClipSource, Option<Tgi>, bool), rcol::Error> {
     let key = data.itg()?;
     let mask = data.itg()?;
     let mask = match mask.type_id {
@@ -177,7 +179,7 @@ fn clip_source(data: &mut Reader<'_>) -> Result<(ClipSource, Option<Tgi>), rcol:
         return Err(rcol::Error::Invalid("JAZZ secondary clip name"));
     }
     sentinel(data)?;
-    Ok((source, mask))
+    Ok((source, mask, slots + suffixes > 0))
 }
 
 fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
@@ -247,11 +249,11 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
             }
         }
         (PLAY_NODE_TYPE, b"Play", 0x105) | (STOP_TYPE, b"Stop", 0x104) => {
-            let (clip, mask) = if chunk.tgi.type_id == PLAY_NODE_TYPE {
-                let (clip, mask) = clip_source(&mut data)?;
-                (Some(clip), mask)
+            let (clip, mask, redirects_ik) = if chunk.tgi.type_id == PLAY_NODE_TYPE {
+                let (clip, mask, redirects_ik) = clip_source(&mut data)?;
+                (Some(clip), mask, redirects_ik)
             } else {
-                (None, None)
+                (None, None, false)
             };
             let flags = data.word()?;
             let priority = data.word()?;
@@ -266,6 +268,7 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
             Action::Animate {
                 actor,
                 clip,
+                redirects_ik,
                 mask,
                 flags,
                 priority,

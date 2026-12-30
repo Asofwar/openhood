@@ -322,7 +322,16 @@ fn play_node_with_ik_slots_and_suffixes_keeps_its_playback_fields() {
         with_ik_lists(play_words(0x1000_0001, 0), &slots, &suffixes),
         with_ik_lists(play_words(0x1000_0001, 0), &[[0; 4]; 26], &[]),
     ] {
-        let graph = parse(&words);
+        let mut graph = parse(&words);
+        // Only the note that the targets of the clip are not the ones to use.
+        let states = graph.transitions.values_mut();
+        let mut marked = 0;
+        for node in states.flat_map(|state| state.nodes.values_mut()) {
+            if let sacs::Action::Animate { redirects_ik, .. } = node {
+                marked += i32::from(std::mem::take(redirects_ik));
+            }
+        }
+        assert_eq!(marked, 1);
         assert_eq!(graph.transitions, plain.transitions);
         assert_eq!(graph.play_states, plain.play_states);
     }

@@ -1076,6 +1076,7 @@ pub(crate) mod tests {
             rig: Some(key(types::RIG, 23)),
             opacity: 0.5,
             ghost: [5, 0x2010],
+            ik_targets: Arc::default(),
         }];
         let mut visits = Visits::default();
         let context = std::ptr::from_mut(&mut visits).cast();
@@ -1180,6 +1181,7 @@ pub(crate) mod tests {
             rig: bad.rig,
             opacity: 1.,
             ghost: [0; 2],
+            ik_targets: Arc::default(),
         };
         let mut visits = Visits::default();
         let context = std::ptr::from_mut(&mut visits).cast();

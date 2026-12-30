@@ -211,6 +211,7 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         sent: -1,
         seconds: 0.,
         events: None,
+        grips: None,
     }
 }
 
@@ -733,6 +734,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
         nodes: [(
             8,
             Action::Animate {
+                redirects_ik: false,
                 actor: Some(4),
                 clip: Some(ClipSource::Template("a_{AnimClipName}_x".into())),
                 mask: Some(mask),

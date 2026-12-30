@@ -213,6 +213,7 @@ fn cached_live_actor_reposes_when_only_its_joint_rotation_changes() -> Result<()
             &signature.samples,
             &signature.rotations,
             &signature.translations,
+            &[],
             placement,
         )
     };
@@ -251,7 +252,7 @@ fn a_sample_poses_from_a_clip_kept_only_under_the_paired_group() -> Result<()> {
     let sample = held_sample();
     assert_eq!(sample.clip_group, 0);
     let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
-    let palette = root_rig()?.palette(&vfs, &[sample], &[], &[], placement)?;
+    let palette = root_rig()?.palette(&vfs, &[sample], &[], &[], &[], placement)?;
     assert_eq!(
         palette,
         [placement * Mat4::from_translation(Vec3::X), placement]
@@ -259,7 +260,7 @@ fn a_sample_poses_from_a_clip_kept_only_under_the_paired_group() -> Result<()> {
     // A clip no package has under either key still rejects the pose.
     let other = held_clip_in(&scratch.path().join("other"), 0x0200_0000)?;
     assert!(root_rig()?
-        .palette(&other, &[sample], &[], &[], placement)
+        .palette(&other, &[sample], &[], &[], &[], placement)
         .is_err());
     Ok(())
 }
@@ -337,8 +338,16 @@ fn v4_reposes_a_cached_model_when_only_the_final_joint_position_changes() -> Res
     let mut rig = root_rig()?;
     let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
     let read = |frame| read_cached(Source::V4(complete_source), frame);
-    let mut palette =
-        |s: &PoseSignature| rig.palette(&vfs, &s.samples, &s.rotations, &s.translations, placement);
+    let mut palette = |s: &PoseSignature| {
+        rig.palette(
+            &vfs,
+            &s.samples,
+            &s.rotations,
+            &s.translations,
+            &s.ik_targets,
+            placement,
+        )
+    };
     let first = read(1)?;
     let second = read(2)?;
     assert_eq!(first, read(1)?);
@@ -461,6 +470,58 @@ extern "system" fn ghost_source(
     need(ctx, 12, 4);
     sink(ctx, &actor);
     1
+}
+
+extern "system" fn reaching_source(
+    frame: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<abi::SimSinkV7>,
+    ctx: *mut c_void,
+) -> i32 {
+    static TARGET: SimIkTargetV1 = SimIkTargetV1 {
+        priority: 3,
+        chain: 5,
+        index: 1,
+        slot: 9,
+        external: 1,
+        translation: [1., 2., 3.],
+        rotation: [0., 0., 0., 1.],
+    };
+    extern "system" fn add_target(ctx: *mut c_void, actor: *const SimActorV6) {
+        // SAFETY: ghost_source lends the record and gives back this context,
+        // which holds the outer sink and its own context for the whole visit.
+        let (base, (sink, ctx)) = unsafe {
+            (
+                std::ptr::read(actor),
+                *ctx.cast::<(abi::SimSinkV7, *mut c_void)>(),
+            )
+        };
+        let ik_targets = std::slice::from_ref(&TARGET).into();
+        sink(ctx, &SimActorV7 { base, ik_targets });
+    }
+    extern "system" fn all(_: *mut c_void, _: u64, _: u32) -> i32 {
+        1
+    }
+    let (Some(need), Some(sink)) = (need, sink) else {
+        return -1;
+    };
+    need(ctx, 12, 4);
+    let mut inner = (sink, ctx);
+    let inner = std::ptr::from_mut(&mut inner).cast();
+    ghost_source(frame, Some(all), Some(add_target), inner)
+}
+
+#[test]
+fn v7_brings_the_ik_targets_with_the_rest_of_v6() -> Result<()> {
+    let source = Source::V7(reaching_source);
+    let (inputs, _) = read_frame(source, 1, &|_, _| true, &|_, _| true)?;
+    let [target] = inputs[&4].pose.ik_targets[..] else {
+        panic!("one target");
+    };
+    assert_eq!((target.priority, target.chain, target.slot), (3, 5, 9));
+    assert_eq!(target.translation, [1., 2., 3.]);
+    assert_eq!(inputs[&4].look.ghost, [5, 0x2010]);
+    Ok(())
 }
 
 #[test]

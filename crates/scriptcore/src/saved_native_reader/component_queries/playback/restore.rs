@@ -222,6 +222,7 @@ impl AnimationTracks {
                 if let Ok(heard) = Actor::load_for(Some((listener, &ticket)), actor.key, 1., false)
                 {
                     actor.events = heard.events;
+                    actor.grips = heard.grips;
                     actor.skip_sent_events();
                 }
                 if actor

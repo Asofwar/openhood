@@ -378,6 +378,7 @@ fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions(
     let mut driver = fixture();
     driver.set_actor(23, 802);
     let stop = |actor| Action::Animate {
+        redirects_ik: false,
         links: Vec::new(),
         actor: Some(actor),
         clip: None,
@@ -469,6 +470,7 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
     driver.set_actor(23, 802);
     driver.mirrored.insert(23);
     let play = |actor, clip| Action::Animate {
+        redirects_ik: false,
         actor,
         clip,
         mask: None,
@@ -522,6 +524,7 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
 
 fn playback(instance: Option<u64>, links: &[u32]) -> Action {
     Action::Animate {
+        redirects_ik: false,
         actor: None,
         clip: instance.map(|instance| {
             ClipSource::Key(Tgi {
@@ -943,6 +946,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
                 links: vec![1],
             },
             Action::Animate {
+                redirects_ik: false,
                 actor: Some(22),
                 clip: Some(ClipSource::Key(Tgi {
                     type_id: oh_formats::types::CLIP,
@@ -987,6 +991,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
 fn request_priority_is_inherited_unless_the_node_overrides_it() {
     let mut driver = fixture();
     let stop = |flags| Action::Animate {
+        redirects_ik: false,
         actor: Some(22),
         clip: None,
         mask: None,
@@ -1470,6 +1475,7 @@ fn installed_idle_without_a_clip_name_resolves_the_missing_animation_clip() -> R
 #[test]
 fn a_play_whose_name_parameter_has_no_text_looks_up_the_rest_of_the_name() {
     let play = |template: &str| Action::Animate {
+        redirects_ik: false,
         actor: Some(22),
         clip: Some(ClipSource::Template(template.to_owned())),
         mask: None,
@@ -1721,6 +1727,7 @@ fn a_refused_decision_names_its_node_and_check() {
         choices: weights.iter().map(|w| (w.to_bits(), vec![])).collect(),
     };
     let animate = |actor, clip: Option<ClipSource>, speed: f32| Action::Animate {
+        redirects_ik: false,
         actor: Some(actor),
         clip,
         mask: None,
@@ -1859,6 +1866,7 @@ fn a_refusal_prints_every_input_in_one_line() {
 fn playing_in_the_first_state(flags: u32) -> (SavedDriver, Frame) {
     let mut graph = fixture().graph;
     let play = Action::Animate {
+        redirects_ik: false,
         actor: None,
         clip: Some(ClipSource::Key(Tgi {
             type_id: oh_formats::types::CLIP,
@@ -2077,6 +2085,7 @@ fn only_the_leading_clip_of_an_entry_takes_the_place_of_a_queued_bridge_wait() {
 /// A `Play` node of `clip`, or a `Stop` node when `clip` is zero.
 fn animate(actor: Option<u32>, flags: u32, clip: u64) -> Action {
     Action::Animate {
+        redirects_ik: false,
         actor,
         clip: (clip != 0).then_some(ClipSource::Key(Tgi {
             type_id: oh_formats::types::CLIP,

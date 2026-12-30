@@ -135,6 +135,7 @@ fn fixture() -> u32 {
             (
                 2,
                 Action::Animate {
+                    redirects_ik: false,
                     actor: Some(play_actor),
                     clip: Some(ClipSource::Key(CLIP)),
                     mask: None,

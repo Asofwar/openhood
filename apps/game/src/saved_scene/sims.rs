@@ -18,8 +18,8 @@ use oh_render::{
 };
 use oh_scriptcore::sim_frame::{
     self as abi, JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4,
-    SimActorV5, SimActorV6, SimSampleV1, VisitSimFrameV2, VisitSimFrameV3, VisitSimFrameV4,
-    VisitSimFrameV5, VisitSimFrameV6,
+    SimActorV5, SimActorV6, SimActorV7, SimIkTargetV1, SimSampleV1, VisitSimFrameV2,
+    VisitSimFrameV3, VisitSimFrameV4, VisitSimFrameV5, VisitSimFrameV6, VisitSimFrameV7,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_vfs::Vfs;
@@ -38,6 +38,8 @@ pub(super) mod tcc;
 
 #[cfg(test)]
 mod crowd_test;
+#[cfg(test)]
+mod ik_test;
 
 #[cfg(test)]
 mod installed;
@@ -58,12 +60,16 @@ pub(super) enum Source {
     V4(VisitSimFrameV4),
     V5(VisitSimFrameV5),
     V6(VisitSimFrameV6),
+    V7(VisitSimFrameV7),
 }
 
 pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     // SAFETY: Each symbol has its own versioned ABI shared with ScriptCore.
     // The binding keeps the DLL loaded until the renderer's worker exits.
     unsafe {
+        if let Ok(visitor) = library.get::<VisitSimFrameV7>(abi::SYMBOL_V7) {
+            return Ok(Source::V7(*visitor));
+        }
         if let Ok(visitor) = library.get::<VisitSimFrameV6>(abi::SYMBOL_V6) {
             return Ok(Source::V6(*visitor));
         }
@@ -145,7 +151,15 @@ extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
 }
 
 fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimSceneV2>) {
-    receive_frame(context, actor, head, None, None, ghosts::Look::living(1.));
+    receive_frame(
+        context,
+        actor,
+        head,
+        None,
+        None,
+        None,
+        ghosts::Look::living(1.),
+    );
 }
 
 extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
@@ -159,6 +173,7 @@ extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
         None,
         Some(&frame.rotations),
         None,
+        None,
         ghosts::Look::living(1.),
     );
 }
@@ -168,7 +183,7 @@ extern "system" fn accept_complete(context: *mut c_void, frame: *const SimActorV
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_complete(context, frame, ghosts::Look::living(1.));
+    receive_complete(context, frame, None, ghosts::Look::living(1.));
 }
 
 extern "system" fn accept_faded(context: *mut c_void, frame: *const SimActorV5) {
@@ -176,7 +191,12 @@ extern "system" fn accept_faded(context: *mut c_void, frame: *const SimActorV5) 
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_complete(context, &frame.base, ghosts::Look::living(frame.opacity));
+    receive_complete(
+        context,
+        &frame.base,
+        None,
+        ghosts::Look::living(frame.opacity),
+    );
 }
 
 extern "system" fn accept_ghostly(context: *mut c_void, frame: *const SimActorV6) {
@@ -184,21 +204,43 @@ extern "system" fn accept_ghostly(context: *mut c_void, frame: *const SimActorV6
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
+    receive_ghostly(context, frame, None);
+}
+
+extern "system" fn accept_reaching(context: *mut c_void, frame: *const SimActorV7) {
+    // SAFETY: V7 lends the V6 prefix and the IK targets until we return.
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return accept(context, std::ptr::null());
+    };
+    receive_ghostly(context, &frame.base, Some(&frame.ik_targets));
+}
+
+fn receive_ghostly(
+    context: *mut c_void,
+    frame: &SimActorV6,
+    ik_targets: Option<&abi::SimArrayV1<SimIkTargetV1>>,
+) {
     let look = ghosts::Look {
         opacity: frame.base.opacity,
         ghost: frame.ghost,
         shader_seconds: frame.shader_seconds,
     };
-    receive_complete(context, &frame.base.base, look);
+    receive_complete(context, &frame.base.base, ik_targets, look);
 }
 
-fn receive_complete(context: *mut c_void, frame: &SimActorV4, look: ghosts::Look) {
+fn receive_complete(
+    context: *mut c_void,
+    frame: &SimActorV4,
+    ik_targets: Option<&abi::SimArrayV1<SimIkTargetV1>>,
+    look: ghosts::Look,
+) {
     receive_frame(
         context,
         &frame.base.base,
         None,
         Some(&frame.base.rotations),
         Some(&frame.translations),
+        ik_targets,
         look,
     );
 }
@@ -209,6 +251,7 @@ fn receive_frame(
     head: Option<*const abi::UiSimSceneV2>,
     rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
     translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
+    ik_targets: Option<&abi::SimArrayV1<SimIkTargetV1>>,
     look: ghosts::Look,
 ) {
     // SAFETY: read_frame lends this context exclusively to one callback at a time.
@@ -233,7 +276,7 @@ fn receive_frame(
                 state.heads.push((actor.handle, *scene));
             }
         }
-        unsafe { state.push(actor, rotations, translations, look) }
+        unsafe { state.push(actor, rotations, translations, ik_targets, look) }
             .with_context(|| format!("Sim {:016X}", actor.guid))
     }));
     state.error = result
@@ -247,6 +290,7 @@ impl Collector<'_> {
         actor: &SimActorV2,
         rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
         translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
+        ik_targets: Option<&abi::SimArrayV1<SimIkTargetV1>>,
         look: ghosts::Look,
     ) -> Result<()> {
         ensure!(actor.guid != 0 && actor.handle != 0, "invalid Sim identity");
@@ -271,6 +315,10 @@ impl Collector<'_> {
                     Some(values) => unsafe { model::slice(values) }?.to_vec(),
                     None => Vec::new(),
                 };
+                let ik_targets = match ik_targets {
+                    Some(values) => unsafe { model::slice(values) }?.to_vec(),
+                    None => Vec::new(),
+                };
                 let model = unsafe { actor.model.as_ref() }
                     .map(|data| unsafe { portrait::Packed::capture(data) });
                 let prev = self.inputs.insert(
@@ -283,6 +331,7 @@ impl Collector<'_> {
                             samples,
                             rotations,
                             translations,
+                            ik_targets,
                         },
                         model,
                         look,
@@ -323,6 +372,7 @@ fn read_frame(
         Source::V4(visit) => visit(lot, Some(need_model), Some(accept_complete), context),
         Source::V5(visit) => visit(lot, Some(need_model), Some(accept_faded), context),
         Source::V6(visit) => visit(lot, Some(need_model), Some(accept_ghostly), context),
+        Source::V7(visit) => visit(lot, Some(need_model), Some(accept_reaching), context),
     };
     if let Some(error) = collector.error {
         return Err(error);
@@ -476,6 +526,7 @@ struct PoseSignature {
     samples: Vec<SimSampleV1>,
     rotations: Vec<JointRotationV1>,
     translations: Vec<JointTranslationV1>,
+    ik_targets: Vec<SimIkTargetV1>,
 }
 
 struct DrawPose {
@@ -533,6 +584,7 @@ impl Scene {
                     &signature.samples,
                     &signature.rotations,
                     &signature.translations,
+                    &signature.ik_targets,
                     placement,
                 )
             })

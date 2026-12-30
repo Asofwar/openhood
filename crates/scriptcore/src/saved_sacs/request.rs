@@ -1809,6 +1809,7 @@ impl SavedDriver {
                 Action::Animate {
                     actor,
                     clip,
+                    redirects_ik,
                     mask,
                     flags,
                     priority,
@@ -1857,6 +1858,7 @@ impl SavedDriver {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
                                 names,
+                                other_ik: redirects_ik.then_some("its state redirects the targets"),
                                 holds_pose: self.graph.flags & HOLD_POSES != 0
                                     || priority == HELD_PRIORITY && props.has_sacs(object),
                                 ..ActiveClip::default()

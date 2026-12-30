@@ -2,9 +2,11 @@
 //! guitar comes into the hands by one. It hangs on the carry slot, a bone in the
 //! Sim's spine that the clothes push in front of the body, and the link alone
 //! leaves it upright in front of the chest.
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::collections::{hash_map::Entry, HashMap};
+use std::{cell::RefCell, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use glam::Mat4;
 use oh_anim::{Pose, Skeleton};
 use oh_dbpf::Tgi;
 
@@ -16,6 +18,9 @@ use crate::sim_frame::{
 
 /// The last pose of each object that plays a clip.
 pub(super) type Cache = RefCell<HashMap<u64, Memo>>;
+
+/// Models at rest, by their rigs.
+pub(super) type Rests = RefCell<HashMap<Tgi, (Arc<Skeleton>, Pose)>>;
 
 pub(super) struct ClipPose {
     pub(super) guid: u64,
@@ -122,28 +127,61 @@ pub(super) fn frame(reader: &Reader, lot: u64) -> Vec<Arc<ClipPose>> {
     let posed = (reader.components.keys().copied()).filter_map(|guid| {
         let source = source(reader, guid)?;
         scene_entry::object_floor(reader, guid, lot)?;
-        let old = memos.remove(&guid);
-        let memo = match old {
-            Some(memo) if memo.source == source => memo,
-            old => {
-                let mut memo = Memo::new(source, old);
-                memo.pose = match memo.evaluate(guid) {
-                    Ok(pose) => Some(Arc::new(pose)),
-                    Err(error) => {
-                        report(guid, &error);
-                        None
-                    }
-                };
-                memo
-            }
-        };
-        let pose = memo.pose.clone();
-        memos.insert(guid, memo);
-        pose
+        posed(&mut memos, guid, source)
     });
     let mut posed: Vec<_> = posed.collect();
     posed.sort_unstable_by_key(|posed| posed.guid);
     posed
+}
+
+/// The pose of the object, evaluated only if its `source` has changed.
+fn posed(memos: &mut HashMap<u64, Memo>, guid: u64, source: Source) -> Option<Arc<ClipPose>> {
+    let memo = match memos.remove(&guid) {
+        Some(memo) if memo.source == source => memo,
+        old => {
+            let mut memo = Memo::new(source, old);
+            memo.pose = match memo.evaluate(guid) {
+                Ok(pose) => Some(Arc::new(pose)),
+                Err(error) => {
+                    report(guid, &error);
+                    None
+                }
+            };
+            memo
+        }
+    };
+    let pose = memo.pose.clone();
+    memos.insert(guid, memo);
+    pose
+}
+
+/// Where a bone of an object is now, seen from the object. `None` if its rig
+/// has no such bone.
+pub(super) fn joint(reader: &Reader, guid: u64, bone: u32) -> Result<Option<Mat4>> {
+    let &(rig, _) = (reader.animation_rigs.get(&guid)).context("its target has no rig")?;
+    if let Some(source) = source(reader, guid) {
+        if let Some(posed) = posed(&mut reader.clip_poses.borrow_mut(), guid, source) {
+            let slot = posed.skeleton.slot(bone);
+            return Ok(slot.map(|slot| posed.pose.world()[slot]));
+        }
+    }
+    let moved = (reader.components.get(&guid)).is_some_and(|c| !c.positions(rig).is_empty());
+    if moved || reader.time_controllers.contains_key(&guid) {
+        let rows = look_target::object_joint(reader, guid, rig, bone)?;
+        return Ok(rows
+            .map(|[x, y, z]| Mat4::from_cols_array_2d(&[x, y, z, [0., 0., 0., 1.]]).transpose()));
+    }
+    let mut rests = reader.rest_poses.borrow_mut();
+    let rest = match rests.entry(rig) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let skeleton = skeleton(rig)?;
+            let pose = skeleton.bone_morph_pose([])?;
+            entry.insert((skeleton, pose))
+        }
+    };
+    let (skeleton, pose) = &*rest;
+    Ok(skeleton.slot(bone).map(|slot| pose.world()[slot]))
 }
 
 /// Every frame asks again, so an object is named once.

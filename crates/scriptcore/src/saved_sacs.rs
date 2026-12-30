@@ -82,6 +82,8 @@ pub(crate) struct ActiveClip {
     /// its track takes another clip or stops.
     pub holds_pose: bool,
     pub names: EventNames,
+    /// Why the IK targets named in the clip are not the ones to use.
+    pub other_ik: Option<&'static str>,
     pub(crate) roles: std::sync::OnceLock<BTreeMap<u32, u32>>,
     pub(crate) serial: std::sync::OnceLock<u32>,
     /// Set when the clip leaves the queue of its track.
@@ -124,6 +126,8 @@ impl ActiveClip {
         Self {
             names,
             begun: self.begun.clone(),
+            // The save does not say what the Play node does to them.
+            other_ik: Some("it started before the save"),
             ..Self::restored(self.serial(), self.mask, self.mirrored, self.holds_pose)
         }
     }

@@ -68,6 +68,10 @@ impl Ended {
         Box::new(Self { actor, part })
     }
 
+    pub(super) fn actor(&self) -> &Actor {
+        &self.actor
+    }
+
     /// Whether the last pose stays on the track. A clip a script plays
     /// itself always holds it.
     pub(super) fn holds_pose(&self) -> bool {

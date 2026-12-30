@@ -342,6 +342,7 @@ pub(crate) struct Reader {
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
     clip_poses: clip_pose::Cache,
+    rest_poses: clip_pose::Rests,
     #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
     #[cfg(native_stubs)]
@@ -540,6 +541,8 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
 pub(crate) mod footsteps;
+#[cfg(native_stubs)]
+mod ik_targets;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -1002,6 +1005,7 @@ impl SavedNativeReader {
             look_bindings: Default::default(),
             #[cfg(native_stubs)]
             clip_poses: Default::default(),
+            rest_poses: Default::default(),
             #[cfg(native_stubs)]
             slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -2586,6 +2590,7 @@ fn sim_nodes(
                 .get(&guid)
                 .and_then(|item| item.samples())
                 .unwrap_or_default(),
+            ik_targets: ik_targets::of(reader, guid),
             state: state.clone(),
             opacity,
             ghost: reader.world.ghost_state(guid).unwrap_or_default(),
