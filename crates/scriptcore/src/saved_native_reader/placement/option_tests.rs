@@ -452,9 +452,19 @@ pub(super) fn coded_answer(object: u64, point: [f32; 3], angle: f32) -> (i8, Opt
 }
 
 /// The answer with the codes and the objects of the error list.
-#[allow(unsafe_code)]
 fn reported_answer(
     object: u64,
+    point: [f32; 3],
+    angle: f32,
+) -> (i8, Option<Vec<u64>>, Option<Vec<u64>>) {
+    flagged_answer(object, 0, point, angle)
+}
+
+/// As [`reported_answer`], with the option flags of the call.
+#[allow(unsafe_code)]
+fn flagged_answer(
+    object: u64,
+    flags: u32,
     point: [f32; 3],
     angle: f32,
 ) -> (i8, Option<Vec<u64>>, Option<Vec<u64>>) {
@@ -476,7 +486,7 @@ fn reported_answer(
         let answer = placement_pqi::diagnose_automation(
             "World_TestObjectPlacementPQEI",
             object,
-            0,
+            flags,
             null_mut(),
             point.as_ptr().cast(),
             rotation.as_ptr().cast(),
@@ -1024,6 +1034,9 @@ fn an_area_can_leave_out_stairs_and_the_height_above() {
     with_lot_scene(FRAME, false, &slope, |_| {
         assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), NO);
         assert_eq!(pose_answer(on_ground(0x3f, 0.4), 0, FREE_SPOT), YES);
+        // A script that asks for the reason hears about the floor.
+        let reported = reported_answer(on_ground(0x20, 0.4), FREE_SPOT, 0.);
+        assert_eq!(reported, (0, Some(vec![0x3f]), Some(vec![0])));
     });
     let scene = Scene {
         replaced: basement::roof(0, 1.),
@@ -4183,4 +4196,63 @@ fn a_passer_by_and_a_carried_toddler_leave_the_places_of_live_runs_answered() {
             }
         }
     });
+}
+
+/// A horse of Appaloosa Plains that wants to turn on a slope of its lot. The
+/// script asks for the reason, and that is the uneven floor.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with Appaloosa Plains"]
+fn a_horse_on_a_slope_of_appaloosa_plains_hears_about_the_floor() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    const PLOT: u64 = 0x08F3_003C_EC42_7690;
+    const LOCAL: [f32; 2] = [13.657_209, 38.092_27];
+    const ANGLE: f32 = -0.392_677_93;
+    // What the script allows a turning animal, with slopes and leaving the lot.
+    const TURN: u32 = 0x25_A240;
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::resources::oh_xml_enable(Some(no_xml));
+    let game = std::path::PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").unwrap());
+    let world = "EP5/GameData/Shared/NonPackaged/Worlds/AppaloosaPlains.world";
+    let package = Arc::new(Package::open(game.join(world)).unwrap());
+    let _world = mount_saved_world(package.clone(), None, None).unwrap();
+    let mut routing =
+        crate::saved_world_routing::SavedWorldRouting::shoreline_fixture_on(0).unwrap();
+    routing.lots.clear();
+    let plot = package
+        .entries()
+        .iter()
+        .find(|e| e.tgi.type_id == types::LOT_LOCATION && e.tgi.instance == PLOT);
+    routing
+        .add_lot(&package.read(plot.unwrap()).unwrap())
+        .unwrap();
+    let _mount = SavedNativeReader::mount(
+        NativeObjects::from_saved(vec![]).unwrap(),
+        [],
+        vec![],
+        2,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )
+    .unwrap();
+    // The OBJD of `horseRouteDestinationJig`.
+    let jig = installed(Tgi {
+        type_id: types::OBJD,
+        group: 0x4800_0000,
+        instance: 0x98_ABE8,
+    });
+    let lot = LotView::read(&package, PLOT).unwrap();
+    assert_eq!(lot.flat_sector([13, 36], 0, 1), Ok(false));
+    let [a, b] = [[0., 0.], [1., 0.]].map(|point| lot.world_xz(point));
+    let heading = (a[1] - b[1]).atan2(b[0] - a[0]);
+    let [x, z] = LOCAL;
+    let y = lot.floor_at(LotPoint { x, y: 0., z }, 0, false).unwrap();
+    let [x, z] = lot.world_xz(LOCAL);
+    let answer = flagged_answer(jig, TURN, [x, y, z], ANGLE + heading);
+    assert_eq!(answer, (0, Some(vec![0x3f]), Some(vec![0])));
 }
