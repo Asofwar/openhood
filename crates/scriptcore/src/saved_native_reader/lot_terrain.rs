@@ -211,7 +211,7 @@ fn edit(
     }
     if at_pond {
         // Only a lot that is read again shows another pond.
-        reader.scene_media.show_anew(id);
+        super::scene_media::show_anew(reader, id);
     }
     objects::settle(reader, &followers)?;
     Ok(true)

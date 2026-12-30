@@ -236,7 +236,7 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
     reader.terrain_surfaces = Default::default();
     reader.query_revision = reader.query_revision.wrapping_add(1);
     reader.build_changes.built(lot);
-    reader.scene_media.show_anew(lot);
+    super::scene_media::show_anew(reader, lot);
     // The old lot left its stairs, its ground and the shapes that routes go around.
     if let (Some(routing), Ok(Some(package))) = (
         reader.routing.as_mut(),
