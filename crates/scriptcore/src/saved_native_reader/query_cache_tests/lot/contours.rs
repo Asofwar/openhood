@@ -155,6 +155,33 @@ fn a_contour_joins_the_areas_of_a_saved_object_and_leaves_them() -> anyhow::Resu
     Ok(())
 }
 
+/// The boats of Isla Paradiso are saved with the contour of a script as their
+/// shape. Once a script takes the contour away, only the areas are left.
+#[test]
+fn a_saved_contour_does_not_come_back_as_the_shape_of_its_object() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner()?;
+    place_owner();
+    // None of these areas makes the saved shape, and only the second is open.
+    load_areas(&[(0x2, 1), (0x6, 0)])?;
+    let areas = |dx: f32| shifted(1.5 + dx);
+    move_to(30.5);
+    put(17, 30.5, HIGH, false);
+    take(17);
+    assert_outline(&shape_outline(), &areas(0.5));
+    // It leaves no place behind that every route would be refused for.
+    let blockers = |at: f32| world_owners([at, 40.8], 99);
+    assert_eq!(blockers(32.7), [17]);
+    move_to(30.);
+    assert_outline(&shape_outline(), &areas(0.));
+    assert!(blockers(33.1).is_empty());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 /// The scripts take the contour of a boat away before it moves and put it
 /// back where the boat stops.
 #[test]

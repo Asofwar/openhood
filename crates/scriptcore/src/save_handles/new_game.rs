@@ -451,4 +451,56 @@ mod tests {
         ensure!(placed > 0 && refused.is_empty(), "refused: {refused:#?}");
         Ok(())
     }
+
+    /// The speedboat of the played household in the sessions of 28 December.
+    /// Its shape in the world file is a contour that a script takes away when
+    /// the boat casts off. Afterwards routes near that place were refused.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with Island Paradise"]
+    fn a_boat_of_isla_paradiso_casts_off_without_refusing_routes() -> Result<()> {
+        use crate::saved_native_reader::{self as reader, placement::tests::refuses_routes};
+        use oh_world::native_objects::DynamicFootprintKind;
+        const BOAT: u64 = 0x04FC_0055_BF1F_61F0;
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        resources::configure_for_tests()?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("OPENHOOD_GAME_DIR")?;
+        let path =
+            Path::new(&game).join("EP10/GameData/Shared/NonPackaged/Worlds/IslaParadiso.world");
+        let package = Arc::new(oh_dbpf::Package::open(&path)?);
+        let key = crate::save_slot::SAVE_OBJECTS_KEY;
+        let entry = package.entries().iter().find(|entry| entry.tgi == key);
+        let graph = package.read(entry.context("no script graph")?)?;
+        let name = "IslaParadiso";
+        let world = stage(&package, Some(name), &save_objects::parse(&graph)?)?;
+        let identity = Some(crate::world_name::for_world(&package, name)?);
+        let _mount = save_resource_scope::mount_saved_world(package.clone(), identity, None)?;
+        world.reader.initialize_grid(&package, identity)?;
+        world.reader.shape_decks();
+
+        assert_eq!(reader::detach_from_parent(BOAT), 1);
+        let contour = DynamicFootprintKind::Discourage {
+            high_impassable: true,
+            placement: false,
+        };
+        // At the diving lot of `sea-isla7`, then on lot 08F3005353628250,
+        // which the other sessions name.
+        for [x, z] in [[1171., 1392.], [660., 1550.]] {
+            reader::set_object_position(BOAT, [x, 27.381319, z]);
+            let around = [[-2., -4.], [2., -4.], [2., 4.], [-2., 4.]];
+            let around = around.map(|[u, v]| [x + u, 27.381319, z + v]);
+            let added = Some((around.to_vec(), true));
+            assert!(reader::change_dynamic_footprint(BOAT, contour, added));
+            assert!(reader::change_dynamic_footprint(BOAT, contour, None));
+            assert!(!refuses_routes([x + 20., z]), "{x} {z}");
+            reader::set_object_position(BOAT, [410.691, 27.381319, 787.2607]);
+            // The first two are where routes were refused.
+            for at in [[1171.5858, 1392.0067], [641., 1486.625], [x, z]] {
+                assert!(!refuses_routes(at), "{x} {z} {at:?}");
+            }
+        }
+        Ok(())
+    }
 }
