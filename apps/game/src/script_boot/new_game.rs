@@ -230,6 +230,8 @@ fn a_household_of_an_installed_world_is_played() -> Result<()> {
         .env("OPENHOOD_BOOT_RANDOM_SEED", "5")
         .env("OPENHOOD_LIVE_EVENT", event)
         .env(NO_DIALOGS, "1")
+        // A check stops at an unsupported call, although it has a window.
+        .env("OPENHOOD_LIVE_CONTINUE", "0")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)

@@ -386,6 +386,14 @@ pub(super) fn contour_changed(reader: &mut Reader, guid: u64, anywhere: bool, ha
         }
     }
     place_shapes(reader, guid, anywhere);
+    // A saved shape can be the contour itself, as that of a boat on Isla
+    // Paradiso. The areas do not make it up, so it must not come back.
+    let unknown = reader.routing.as_ref().is_some_and(|routing| {
+        routing.stale_shapes().contains(&guid) && !routing.owner_removed(guid)
+    });
+    if had && !contoured && unknown && footprints::forget_saved_shapes(reader, guid) {
+        place_shapes(reader, guid, anywhere);
+    }
 }
 
 /// Registers the footprint of an object together with the contour of a

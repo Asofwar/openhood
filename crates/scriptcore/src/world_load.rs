@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::{lot, save_metadata, types};
-use oh_vfs::GameInstall;
+use oh_vfs::{GameInstall, Source};
 
 #[cfg(native_stubs)]
 use crate::save_slot::IndexedSaveSlot;
@@ -320,7 +320,7 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
         .context("set OPENHOOD_GAME_DIR")?;
     let root = PathBuf::from(root).canonicalize()?;
     let install = GameInstall::discover(&root)?;
-    let world = find_world(name, install.sources().iter().map(|source| source.path()))?;
+    let world = find_world(name, install.sources().iter())?;
     // A world from the store lies in the player's folder.
     #[cfg(native_stubs)]
     if world.is_none() {
@@ -382,24 +382,29 @@ pub(crate) fn installed_world_path(name: &str) -> Result<PathBuf> {
         .filter(|path| !path.is_empty())
         .map(|path| PathBuf::from(path).canonicalize())
         .transpose()?;
-    let user_worlds = user_dir.as_ref().map(|path| path.join("InstalledWorlds"));
-    let install = GameInstall::discover_with_user_content(&root, user_dir.as_deref())?;
-    let paths = install.sources().iter().map(|source| source.path());
+    crate::save_changes::edited_world(&locate_world(name, &root, user_dir.as_deref())?)
+}
+
+/// Finds a world by its name. Both directories are canonical.
+#[cfg(native_stubs)]
+fn locate_world(name: &str, root: &Path, user_dir: Option<&Path>) -> Result<PathBuf> {
+    let user_worlds = user_dir.map(|path| path.join("InstalledWorlds"));
+    let install = GameInstall::discover_with_user_content(root, user_dir)?;
     let path = select_world(
         name,
-        paths.filter(|path| {
-            path.starts_with(&root)
+        install.sources().iter().filter(|source| {
+            source.path().starts_with(root)
                 || user_worlds
                     .as_ref()
-                    .is_some_and(|dir| path.starts_with(dir))
+                    .is_some_and(|dir| source.path().starts_with(dir))
         }),
     )?
     .canonicalize()?;
     ensure!(
-        path.starts_with(&root) || user_worlds.is_some_and(|dir| path.starts_with(dir)),
+        path.starts_with(root) || user_worlds.is_some_and(|dir| path.starts_with(dir)),
         "saved world source is outside the configured world directories"
     );
-    crate::save_changes::edited_world(&path)
+    Ok(path)
 }
 
 /// Counts lot locations and validates each lot descriptor in a world package.
@@ -431,31 +436,32 @@ fn not_found(name: &str) -> String {
 }
 
 #[cfg(any(native_stubs, all(test, windows)))]
-fn select_world<'a>(name: &str, sources: impl Iterator<Item = &'a Path>) -> Result<&'a Path> {
+fn select_world<'a>(
+    name: &str,
+    sources: impl Iterator<Item = &'a Source> + Clone,
+) -> Result<&'a Path> {
     find_world(name, sources)?.with_context(|| not_found(name))
 }
 
-fn find_world<'a>(name: &str, sources: impl Iterator<Item = &'a Path>) -> Result<Option<&'a Path>> {
+fn find_world<'a>(
+    name: &str,
+    sources: impl Iterator<Item = &'a Source> + Clone,
+) -> Result<Option<&'a Path>> {
     let requested = Path::new(name);
     crate::validate_world_selection(requested)?;
     let absolute = requested.is_absolute();
     let key = absolute.then(|| absolute_key(requested));
-    let matches = |path: &&Path| {
-        path.extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("world"))
-            && if let Some(key) = &key {
-                absolute_key(path) == *key
-            } else {
-                [path.file_name(), path.file_stem()]
-                    .into_iter()
-                    .flatten()
-                    .any(|component| component.eq_ignore_ascii_case(name))
-            }
-    };
-    let mut matches = sources.filter(matches);
-    let world = matches.next();
-    ensure!(matches.next().is_none(), "world name {name:?} is ambiguous");
-    Ok(world)
+    oh_vfs::find_world(sources, |path| {
+        if let Some(key) = &key {
+            absolute_key(path) == *key
+        } else {
+            [path.file_name(), path.file_stem()]
+                .into_iter()
+                .flatten()
+                .any(|component| component.eq_ignore_ascii_case(name))
+        }
+    })
+    .with_context(|| format!("find world {name:?}"))
 }
 
 fn absolute_key(path: &Path) -> String {
@@ -597,20 +603,46 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_town_installed_twice_opens_from_the_installation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let (root, user) = (base.join("game"), base.join("user"));
+        let installed = root.join("EP7/GameData/Shared/NonPackaged/Worlds");
+        let store = user.join("InstalledWorlds");
+        for folder in [&root.join("GameData"), &installed, &store] {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(installed.join("Town.world"), b"game")?;
+        std::fs::write(store.join("Town.world"), b"player")?;
+        std::fs::write(store.join("Store.world"), b"player")?;
+        let open = |name: &str| -> Result<Vec<u8>> {
+            Ok(std::fs::read(locate_world(name, &root, Some(&user))?)?)
+        };
+        assert_eq!(open("Town")?, b"game");
+        assert_eq!(open("town.world")?, b"game");
+        assert_eq!(open("Store.world")?, b"player");
+        // A full path still names the copy that it points to.
+        let copy = store.join("Town.world");
+        assert_eq!(open(copy.to_str().context("path")?)?, b"player");
+        Ok(())
+    }
+
     // The fixtures use Windows path semantics (drive letters, verbatim prefixes).
     #[cfg(windows)]
     #[test]
     fn selects_only_one_discovered_world_without_following_requested_paths() {
-        let first = Path::new(r"\\?\D:\Game\Base\Sample.world");
-        let duplicate = Path::new(r"\\?\D:\Game\Addon\Sample.world");
-        let package = Path::new(r"D:\Game\Base\Sample.package");
+        let first = &Source::new(r"\\?\D:\Game\Base\Sample.world", 0);
+        let duplicate = &Source::new(r"\\?\D:\Game\Addon\Sample.world", 0);
+        let package = &Source::new(r"D:\Game\Base\Sample.package", 0);
         assert_eq!(
             select_world("sAmPlE", [first, package].into_iter()).unwrap(),
-            first
+            first.path()
         );
         assert_eq!(
             select_world("d:/game/addon/sample.WORLD", [first, duplicate].into_iter()).unwrap(),
-            duplicate
+            duplicate.path()
         );
         for name in [
             "sample.world",

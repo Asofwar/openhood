@@ -204,6 +204,15 @@ pub(super) fn unsupported_call_count(handle: u32) -> Option<usize> {
     Some(reader.unimplemented.values().sum())
 }
 
+/// Whether this world has met a call without an implementation or lost a payload.
+#[cfg(native_stubs)]
+pub(super) fn has_refused(handle: u32) -> bool {
+    READERS.lock().is_ok_and(|readers| {
+        let reader = readers.active.as_ref().filter(|r| r.handle == handle);
+        reader.is_some_and(|r| !r.unresolved.is_empty() || !r.unimplemented.is_empty())
+    })
+}
+
 pub(super) fn can_post_load(handle: u32) -> bool {
     READERS.lock().is_ok_and(|readers| {
         readers.active.as_ref().is_some_and(|reader| {
@@ -222,7 +231,11 @@ pub(super) fn can_post_load(handle: u32) -> bool {
                 #[cfg(any(native_stubs, test))]
                 scout::observe(&reader.unimplemented);
                 if let Ok(mut last) = LAST_BLOCKED.lock() {
-                    if changed(&mut last, line.clone()) {
+                    #[cfg(native_stubs)]
+                    let played = crate::live_refusals::keeps_playing();
+                    #[cfg(not(native_stubs))]
+                    let played = false;
+                    if changed(&mut last, reader.unimplemented.log_key(&line, played)) {
                         eprintln!("{line}");
                     }
                 }
@@ -512,7 +525,7 @@ pub(crate) struct Reader {
     saved_sacs_resumed: bool,
     sacs_random: crate::route_search::scoring::NativeRandom,
     resolved: BTreeMap<u32, usize>,
-    unimplemented: BTreeMap<&'static str, usize>,
+    unimplemented: crate::live_refusals::Refusals,
     unresolved: UnresolvedPayloads,
 }
 
@@ -1134,7 +1147,7 @@ impl SavedNativeReader {
             saved_sacs_resumed: false,
             sacs_random: sacs::random_stream(),
             resolved: BTreeMap::new(),
-            unimplemented: BTreeMap::new(),
+            unimplemented: crate::live_refusals::Refusals::default(),
             unresolved: UnresolvedPayloads::default(),
         });
         #[cfg(native_stubs)]
@@ -1185,7 +1198,7 @@ impl SavedNativeReader {
             .active
             .as_ref()
             .filter(|reader| reader.handle == self.handle)
-            .map(|reader| reader.unimplemented.clone())
+            .map(|reader| (*reader.unimplemented).clone())
             .context("saved native reader was unmounted")
     }
 
@@ -1340,7 +1353,7 @@ pub(crate) fn global_object_manager_id() -> u64 {
 #[cfg(all(test, native_stubs))]
 pub(crate) fn take_refusals() -> BTreeMap<&'static str, usize> {
     let mut readers = READERS.lock().unwrap();
-    std::mem::take(&mut readers.active.as_mut().unwrap().unimplemented)
+    std::mem::take(&mut *readers.active.as_mut().unwrap().unimplemented)
 }
 
 pub(crate) fn record_unimplemented(entry_point: &'static str) {
