@@ -14,6 +14,8 @@ pub(super) struct Look {
     pub ghost: [u32; 2],
     /// Scaled game time, which stands still while paused.
     pub shader_seconds: f32,
+    /// The bits of `SimActorV7::occult`.
+    pub occult: u32,
 }
 
 impl Look {
@@ -22,6 +24,7 @@ impl Look {
             opacity,
             ghost: [0; 2],
             shader_seconds: 0.,
+            occult: 0,
         }
     }
 }

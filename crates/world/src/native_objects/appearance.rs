@@ -382,6 +382,12 @@ impl NativeObjects {
         Some(self.world.get::<Appearance>(entity)?.visual?.ghost)
     }
 
+    /// Whether the scene model of the object draws with this fixup now.
+    pub fn has_visual_fixup(&self, owner: u64, property: u32) -> bool {
+        self.model_draw_state(owner)
+            .is_some_and(|draw| draw.visual_overrides.contains_key(&property))
+    }
+
     /// The version-eight loader clears the propagate-fade bit before PostLoad.
     pub fn propagate_fade(&mut self, owner: u64, enabled: bool) -> bool {
         self.touch(owner);

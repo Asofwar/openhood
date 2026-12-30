@@ -453,7 +453,14 @@ extern "system" fn ghost_source(
     let (Some(need), Some(sink)) = (need, sink) else {
         return -1;
     };
-    let actor = SimActorV6 {
+    let actor = ghost_actor(frame);
+    need(ctx, 12, 4);
+    sink(ctx, &actor);
+    1
+}
+
+fn ghost_actor(frame: u64) -> SimActorV6 {
+    SimActorV6 {
         base: SimActorV5 {
             base: SimActorV4 {
                 base: SimActorV3 {
@@ -466,10 +473,7 @@ extern "system" fn ghost_source(
         },
         ghost: [5, 0x2010],
         shader_seconds: if frame == 1 { 7.5 } else { f32::NAN },
-    };
-    need(ctx, 12, 4);
-    sink(ctx, &actor);
-    1
+    }
 }
 
 extern "system" fn reaching_source(
@@ -497,7 +501,13 @@ extern "system" fn reaching_source(
             )
         };
         let ik_targets = std::slice::from_ref(&TARGET).into();
-        sink(ctx, &SimActorV7 { base, ik_targets });
+        let occult = abi::ALIEN;
+        let actor = SimActorV7 {
+            base,
+            ik_targets,
+            occult,
+        };
+        sink(ctx, &actor);
     }
     extern "system" fn all(_: *mut c_void, _: u64, _: u32) -> i32 {
         1
@@ -520,6 +530,7 @@ fn v7_brings_the_ik_targets_with_the_rest_of_v6() -> Result<()> {
     };
     assert_eq!((target.priority, target.chain, target.slot), (3, 5, 9));
     assert_eq!(target.translation, [1., 2., 3.]);
+    assert_eq!(inputs[&4].look.occult, abi::ALIEN);
     assert_eq!(inputs[&4].look.ghost, [5, 0x2010]);
     Ok(())
 }
@@ -535,8 +546,41 @@ fn v6_brings_the_ghost_look_and_its_clock() -> Result<()> {
         opacity: 0.5,
         ghost: [5, 0x2010],
         shader_seconds: 7.5,
+        occult: 0,
     };
     assert_eq!(inputs[&4].look, expected);
     assert!(read(2)?.0[&4].check().is_err());
+    Ok(())
+}
+
+/// The frame number is the occult look of its only Sim.
+extern "system" fn occult_source(
+    frame: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<abi::SimSinkV7>,
+    ctx: *mut c_void,
+) -> i32 {
+    let (Some(need), Some(sink)) = (need, sink) else {
+        return -1;
+    };
+    let actor = abi::SimActorV7 {
+        base: ghost_actor(1),
+        ik_targets: [].as_slice().into(),
+        occult: frame as u32,
+    };
+    need(ctx, 12, 4);
+    sink(ctx, &actor);
+    1
+}
+
+#[test]
+fn v7_brings_the_occult_look() -> Result<()> {
+    for look in [0, abi::VAMPIRE, abi::GENIE, abi::WEREWOLF, abi::ALIEN] {
+        let source = Source::V7(occult_source);
+        let (inputs, _) = read_frame(source, look.into(), &|_, _| true, &|_, _| true)?;
+        assert_eq!(inputs[&4].look.occult, look);
+        assert!(inputs[&4].pose.ik_targets.is_empty());
+        assert_eq!(inputs[&4].look.ghost, [5, 0x2010]);
+    }
     Ok(())
 }

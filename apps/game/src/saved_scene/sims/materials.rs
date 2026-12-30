@@ -264,16 +264,16 @@ impl Appearance {
                 opacity: 1.,
             })
             .collect();
-        compositor
-            .compose(
-                device,
-                queue,
-                &Recipe {
-                    slot,
-                    base,
-                    layers: &layers,
-                },
-            )
-            .map(Some)
+        let recipe = Recipe {
+            slot,
+            base,
+            layers: &layers,
+        };
+        let map = if skin_map.is_some() {
+            compositor.compose_skin(device, queue, &recipe)
+        } else {
+            compositor.compose(device, queue, &recipe)
+        };
+        map.map(Some)
     }
 }

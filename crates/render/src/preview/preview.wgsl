@@ -90,6 +90,17 @@ fn vertex(
     @location(13) waterline: f32, @location(14) rotation: vec4<f32>,
     @location(15) opacity: f32,
 ) -> VertexOutput {
+    return instance_vertex(
+        position, normal, uv, position_scale, sin_cos, interior_light, direct, direction,
+        waterline, rotation, opacity,
+    );
+}
+
+fn instance_vertex(
+    position: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, position_scale: vec4<f32>,
+    sin_cos: vec2<f32>, interior_light: vec4<f32>, direct: vec3<f32>, direction: vec3<f32>,
+    waterline: f32, rotation: vec4<f32>, opacity: f32,
+) -> VertexOutput {
     var output = transform_vertex(
         tilt(position, rotation), tilt(normal, rotation), position_scale, sin_cos, uv, uv,
         vec2(0.0, 0.3),

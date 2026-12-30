@@ -1,5 +1,5 @@
-//! Pictures of every kind of ghost, and what a crowd of them costs. The Sims
-//! come from a saved world, the places and the ghost looks from the test.
+//! Pictures of every kind of ghost and occult Sim, and what a crowd of ghosts
+//! costs. The Sims come from a saved world, the places and looks from the test.
 use std::cell::{Cell, RefCell};
 
 use oh_render::preview::{RenderTarget, SceneLight};
@@ -24,6 +24,8 @@ struct Crowd {
     ghosts: usize,
     kind: u32,
     opacity: f32,
+    /// The occult look of all.
+    occult: u32,
 }
 
 const LIVING: Crowd = Crowd {
@@ -31,6 +33,7 @@ const LIVING: Crowd = Crowd {
     ghosts: 0,
     kind: 0,
     opacity: 1.,
+    occult: 0,
 };
 
 thread_local! {
@@ -41,7 +44,7 @@ thread_local! {
 extern "system" fn visit(
     _: u64,
     need: Option<abi::NeedSimModelV1>,
-    sink: Option<abi::SimSinkV6>,
+    sink: Option<abi::SimSinkV7>,
     context: *mut c_void,
 ) -> i32 {
     let (Some(need), Some(sink)) = (need, sink) else {
@@ -61,7 +64,7 @@ extern "system" fn visit(
             world[3][2] += 1.2 * copy as f32 * (actors.len() as f32 / 9.).ceil();
             let state = entry.character.outfit.appearance.age_gender_species();
             let kind = if index < crowd.ghosts { crowd.kind } else { 0 };
-            let mut actor = SimActorV6 {
+            let ghost = SimActorV6 {
                 base: SimActorV5 {
                     base: SimActorV4 {
                         base: SimActorV3 {
@@ -83,6 +86,11 @@ extern "system" fn visit(
                 ghost: [kind, state],
                 shader_seconds: 3.,
             };
+            let mut actor = abi::SimActorV7 {
+                base: ghost,
+                ik_targets: [].as_slice().into(),
+                occult: crowd.occult,
+            };
             if need(context, guid, index as u32 + 1) == 0 {
                 sink(context, &actor);
                 continue;
@@ -94,7 +102,7 @@ extern "system" fn visit(
                 Some(entry.sim.rig),
                 server.vfs(),
                 |model| {
-                    actor.base.base.base.base.model = model;
+                    actor.base.base.base.base.base.model = model;
                     sink(context, &actor);
                 },
             );
@@ -200,7 +208,7 @@ impl Stage {
             self.lot
                 .view_from_world_pose(self.eye.to_array(), self.aim.to_array(), target.size)?;
         let preview = &self.render.preview;
-        let source = Some(Source::V6(visit));
+        let source = Some(Source::V7(visit));
         let validation = gpu.0.push_error_scope(wgpu::ErrorFilter::Validation);
         scene.prepare(source, self.id, &mut self.lot, gpu, preview, None)?;
         let options = LotFrameOptions {
@@ -259,6 +267,7 @@ fn every_kind_of_ghost_is_drawn_and_can_come_back_to_life() -> Result<()> {
         ghosts: usize::MAX,
         kind,
         opacity,
+        occult: 0,
     };
     // Scenery that still loads or moves changes some pixels by itself.
     let noise = changed(&shot(LIVING)?);
@@ -286,6 +295,62 @@ fn every_kind_of_ghost_is_drawn_and_can_come_back_to_life() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires the P01 .nhd, installation, lot ID and wgpu"]
+fn every_occult_look_shows_on_a_face_and_goes_away() -> Result<()> {
+    let output = env::var_os("OPENHOOD_TEST_FRAME_OUTPUT").map(PathBuf::from);
+    // The rig of an adult is that of most Sims.
+    let adult = b"aurig"
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+            hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(*byte)
+        });
+    let mut stage = stage(1, |chosen, sim| {
+        chosen.is_empty() && sim.rig.instance == adult
+    })?;
+    // Its clip could take it out of the picture.
+    ACTORS.with_borrow_mut(|actors| {
+        for actor in actors.iter_mut().flat_map(|(_, actors)| actors) {
+            actor.sim.samples.clear();
+        }
+    });
+    let place = stage.aim - Vec3::Y * 0.8;
+    (stage.eye, stage.aim) = (place + Vec3::new(0.1, 1.68, -0.9), place + Vec3::Y * 1.62);
+    let mut scene = Scene::default();
+    let size = [512; 2];
+    let target = RenderTarget::new(&stage.render.device, size);
+    stage.settle(&mut scene, &target)?;
+    let mut shot = |occult| -> Result<image::RgbImage> {
+        stage.frame(&mut scene, &target, Crowd { occult, ..LIVING })?;
+        read_rgb((&stage.render.device, &stage.render.queue), &target)
+    };
+    let living = shot(0)?;
+    let changed = |image: &image::RgbImage| {
+        let pairs = image.pixels().zip(living.pixels());
+        pairs.filter(|(a, b)| a != b).count()
+    };
+    let noise = changed(&shot(0)?);
+    let mut sheet = image::RgbImage::new(5 * size[0], size[1]);
+    image::imageops::replace(&mut sheet, &living, 0, 0);
+    let mut counts = Vec::new();
+    let looks = [abi::VAMPIRE, abi::GENIE, abi::WEREWOLF, abi::ALIEN];
+    for (index, look) in (1u32..).zip(looks) {
+        let image = shot(look)?;
+        let count = changed(&image);
+        eprintln!("look={look} changed_pixels={count} still={noise}");
+        counts.push(count);
+        image::imageops::replace(&mut sheet, &image, (index * size[0]).into(), 0);
+        assert!(changed(&shot(0)?) <= noise + 50, "after look {look}");
+    }
+    if let Some(path) = &output {
+        std::fs::create_dir_all(path)?;
+        sheet.save(path.join("occult.png"))?;
+    }
+    assert!(counts.iter().all(|&n| n > noise + 50), "{counts:?}");
+    ACTORS.set(None);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the P01 .nhd, installation, lot ID and wgpu; run it optimized"]
 fn the_frame_time_of_a_crowd_with_and_without_ghosts() -> Result<()> {
     let mut stage = stage(9, |chosen, _| chosen.len() < 18)?;
@@ -305,6 +370,7 @@ fn the_frame_time_of_a_crowd_with_and_without_ghosts() -> Result<()> {
         ghosts,
         kind: 1,
         opacity: 1.,
+        occult: 0,
     });
     let mut times: [Vec<f64>; 4] = Default::default();
     // The looks take turns, so that a change of the clocks meets all of them.

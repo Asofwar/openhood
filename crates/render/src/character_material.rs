@@ -77,6 +77,14 @@ pub struct SkippedLayer {
 pub struct ComposedMaterial {
     output: ComposedTexture,
     slot: MaterialSlot,
+    /// What covers the skin, for maps of [`Compositor::compose_skin`].
+    garment: Option<Arc<Garment>>,
+}
+
+/// The coverage of the layers over skin, at half the size of its map.
+struct Garment {
+    texture: Texture,
+    _allocation: Arc<Allocation>,
 }
 
 /// Sampleable composition output and its live GPU budget reservation.
@@ -99,6 +107,8 @@ pub(crate) struct Composition<'a> {
     pub base: &'a PreparedTexture,
     pub layers: &'a [Layer<'a>],
     pub vertex_masks: bool,
+    /// The base is opaque skin, whose layers are wanted apart from it too.
+    pub skin: bool,
 }
 
 impl ComposedMaterial {
@@ -110,6 +120,11 @@ impl ComposedMaterial {
     /// Borrows the output texture while its budget reservation remains live.
     pub fn texture(&self) -> &Texture {
         self.output.texture()
+    }
+
+    /// The coverage of what lies over the skin in red, if this map has skin.
+    pub fn garment(&self) -> Option<&Texture> {
+        self.garment.as_deref().map(|garment| &garment.texture)
     }
 
     /// Lists optional layers omitted because their image was absent.
@@ -124,6 +139,9 @@ pub struct Compositor {
     color: RenderPipeline,
     reduce: RenderPipeline,
     data: RenderPipeline,
+    bare_skin: RenderPipeline,
+    skin: RenderPipeline,
+    garment: RenderPipeline,
     budget: usize,
     resident: Arc<Mutex<usize>>,
 }
@@ -158,6 +176,21 @@ impl Compositor {
                 TextureFormat::Rgba8UnormSrgb,
                 None,
             ),
+            bare_skin: pipeline(
+                device,
+                &shader,
+                "bare_skin",
+                TextureFormat::Rgba16Float,
+                Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+            skin: pipeline(
+                device,
+                &shader,
+                "resolve_skin",
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ),
+            garment: pipeline(device, &shader, "garment", TextureFormat::R8Unorm, None),
             budget: budget_bytes,
             resident: Arc::new(Mutex::new(0)),
         }
@@ -180,7 +213,29 @@ impl Compositor {
         queue: &Queue,
         recipe: &Recipe<'_>,
     ) -> Result<ComposedMaterial> {
-        let output = self.compose_texture(
+        self.compose_slot(device, queue, recipe, false)
+    }
+
+    /// Composes a color map over opaque skin and keeps apart what covers the
+    /// skin. The colors are those of [`Self::compose`].
+    pub fn compose_skin(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        recipe: &Recipe<'_>,
+    ) -> Result<ComposedMaterial> {
+        ensure!(recipe.slot.map == Map::Color, "skin has a color map");
+        self.compose_slot(device, queue, recipe, true)
+    }
+
+    fn compose_slot(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        recipe: &Recipe<'_>,
+        skin: bool,
+    ) -> Result<ComposedMaterial> {
+        let (output, garment) = self.compose_parts(
             device,
             queue,
             &Composition {
@@ -189,11 +244,13 @@ impl Compositor {
                 base: recipe.base,
                 layers: recipe.layers,
                 vertex_masks: false,
+                skin,
             },
         )?;
         Ok(ComposedMaterial {
             output,
             slot: recipe.slot,
+            garment: garment.map(Arc::new),
         })
     }
 
@@ -203,6 +260,15 @@ impl Compositor {
         queue: &Queue,
         recipe: &Composition<'_>,
     ) -> Result<ComposedTexture> {
+        Ok(self.compose_parts(device, queue, recipe)?.0)
+    }
+
+    fn compose_parts(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        recipe: &Composition<'_>,
+    ) -> Result<(ComposedTexture, Option<Garment>)> {
         validate(device, recipe.base)?;
         validate_size(device, recipe.size)?;
         let mut skipped = Vec::new();
@@ -236,6 +302,14 @@ impl Compositor {
         }
         let temporary = self.reserve(temporary_bytes)?;
         let allocation = Arc::new(self.reserve(output_bytes)?);
+        // It outlives the full map once that is reduced.
+        let half = recipe.size.map(|edge| (edge / 2).max(1));
+        let garment_allocation = if recipe.skin {
+            let bytes = half[0] as usize * half[1] as usize;
+            Some(Arc::new(self.reserve(bytes)?))
+        } else {
+            None
+        };
         let srgb = recipe.map == Map::Color;
         let intermediate = image(
             device,
@@ -243,7 +317,9 @@ impl Compositor {
             TextureFormat::Rgba16Float,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
         );
-        let (format, pipeline) = if srgb {
+        let (format, pipeline) = if recipe.skin {
+            (TextureFormat::Rgba8UnormSrgb, &self.skin)
+        } else if srgb {
             (TextureFormat::Rgba8UnormSrgb, &self.color)
         } else {
             (TextureFormat::Rgba8Unorm, &self.data)
@@ -256,14 +332,21 @@ impl Compositor {
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC,
         );
-        let layer_layout = self.layer.get_bind_group_layout(0);
+        let base = if recipe.skin {
+            &self.bare_skin
+        } else {
+            &self.layer
+        };
+        // Each pipeline has a layout of its own.
+        let layouts = [base, &self.layer].map(|pipeline| pipeline.get_bind_group_layout(0));
         let bindings = sources
             .into_iter()
-            .map(|source| {
+            .enumerate()
+            .map(|(index, source)| {
                 layer_binding(
                     device,
                     queue,
-                    &layer_layout,
+                    &layouts[index.min(1)],
                     source,
                     srgb,
                     recipe.vertex_masks,
@@ -278,16 +361,46 @@ impl Compositor {
             entries: &[texture_binding(0, &middle_view)],
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        draw(&mut encoder, &middle_view, &self.layer, &bindings);
-        draw(&mut encoder, &output_view, pipeline, &[resolve]);
+        let (first, layers) = bindings.split_at(1);
+        draw(
+            &mut encoder,
+            &middle_view,
+            &[(base, first), (&self.layer, layers)],
+        );
+        draw(&mut encoder, &output_view, &[(pipeline, &[resolve])]);
+        let garment = garment_allocation.map(|allocation| {
+            let texture = image(
+                device,
+                half,
+                TextureFormat::R8Unorm,
+                TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_SRC,
+            );
+            let binding = device.create_bind_group(&BindGroupDescriptor {
+                label: Some("Garment coverage binding"),
+                layout: &self.garment.get_bind_group_layout(0),
+                entries: &[texture_binding(0, &middle_view)],
+            });
+            let view = texture.create_view(&Default::default());
+            draw(&mut encoder, &view, &[(&self.garment, &[binding])]);
+            Garment {
+                texture,
+                _allocation: allocation,
+            }
+        });
         queue.submit([encoder.finish()]);
-        let submitted_output = allocation.clone();
+        let submitted_output = (
+            allocation.clone(),
+            garment.as_ref().map(|garment| garment._allocation.clone()),
+        );
         queue.on_submitted_work_done(move || drop((temporary, submitted_output)));
-        Ok(ComposedTexture {
+        let output = ComposedTexture {
             texture: output,
             skipped,
             _allocation: allocation,
-        })
+        };
+        Ok((output, garment))
     }
 
     /// Produce a separately bindable half-size map from a composed color slot.
@@ -327,14 +440,14 @@ impl Compositor {
         draw(
             &mut encoder,
             &texture.create_view(&Default::default()),
-            &self.reduce,
-            &[binding],
+            &[(&self.reduce, &[binding])],
         );
         queue.submit([encoder.finish()]);
         let submitted = (source.output._allocation.clone(), allocation.clone());
         queue.on_submitted_work_done(move || drop(submitted));
         Ok(ComposedMaterial {
             slot: source.slot,
+            garment: source.garment.clone(),
             output: ComposedTexture {
                 texture,
                 skipped: source
@@ -408,8 +521,7 @@ fn pipeline(
 fn draw(
     encoder: &mut CommandEncoder,
     view: &TextureView,
-    pipeline: &RenderPipeline,
-    bindings: &[BindGroup],
+    steps: &[(&RenderPipeline, &[BindGroup])],
 ) {
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -423,10 +535,12 @@ fn draw(
         })],
         ..Default::default()
     });
-    pass.set_pipeline(pipeline);
-    for binding in bindings {
-        pass.set_bind_group(0, binding, &[]);
-        pass.draw(0..3, 0..1);
+    for (pipeline, bindings) in steps {
+        pass.set_pipeline(pipeline);
+        for binding in *bindings {
+            pass.set_bind_group(0, binding, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 

@@ -31,6 +31,7 @@ mod ghosts;
 mod materials;
 mod model;
 mod mosaic;
+mod occults;
 pub(super) mod portrait;
 mod pose;
 pub(super) mod private;
@@ -204,26 +205,29 @@ extern "system" fn accept_ghostly(context: *mut c_void, frame: *const SimActorV6
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_ghostly(context, frame, None);
+    receive_looks(context, frame, None, 0);
 }
 
 extern "system" fn accept_reaching(context: *mut c_void, frame: *const SimActorV7) {
-    // SAFETY: V7 lends the V6 prefix and the IK targets until we return.
+    // SAFETY: V7 lends the V6 prefix, the IK targets and the occult looks
+    // until we return.
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_ghostly(context, &frame.base, Some(&frame.ik_targets));
+    receive_looks(context, &frame.base, Some(&frame.ik_targets), frame.occult);
 }
 
-fn receive_ghostly(
+fn receive_looks(
     context: *mut c_void,
     frame: &SimActorV6,
     ik_targets: Option<&abi::SimArrayV1<SimIkTargetV1>>,
+    occult: u32,
 ) {
     let look = ghosts::Look {
         opacity: frame.base.opacity,
         ghost: frame.ghost,
         shader_seconds: frame.shader_seconds,
+        occult,
     };
     receive_complete(context, &frame.base.base, ik_targets, look);
 }
@@ -495,6 +499,7 @@ impl Pipelines {
             rig: model.rig,
             shaders: model.shaders,
             ghost: [0; 2],
+            occult: 0,
             skin,
             last: None,
             shown: false,
@@ -513,6 +518,8 @@ struct Actor {
     shaders: Vec<u32>,
     /// The ghost look the mesh has now.
     ghost: [u32; 2],
+    /// The occult looks the mesh has now.
+    occult: u32,
     skin: Skinning,
     last: Option<PoseSignature>,
     /// Its opacity leaves something of the model to draw.
@@ -853,6 +860,7 @@ impl Scene {
             opacity,
             ghost,
             shader_seconds,
+            occult,
         } = input.look;
         actor.shown = opacity >= TRANSPARENT;
         let shown = actor.shown;
@@ -907,6 +915,12 @@ impl Scene {
             let palette = self.ghosts.get(ghost[0], lot.asset_vfs(), gpu, preview);
             let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
             actor.dress(gpu.0, mesh, palette);
+        }
+        if actor.occult != occult {
+            actor.occult = occult;
+            let parts = occults::parts(occult, &actor.shaders);
+            let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
+            mesh.set_occult(&parts, Some(&actor.skin));
         }
         let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
         mesh.set_character_light(gpu.0, gpu.1, light, waterline)?;

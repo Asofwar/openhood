@@ -5,6 +5,7 @@ use std::{
 
 use super::super::{particle_jet, precipitation, sea};
 use super::gamma::GammaBlit;
+use super::occults::{OccultSurface, SURFACES};
 use super::plants::PlantPipelines;
 use super::sky::{SkyMaterial, SkyPass};
 use super::{
@@ -179,6 +180,8 @@ pub(super) struct SimPipelines {
     pub body: RenderPipeline,
     pub two_sided: RenderPipeline,
     pub hair: RenderPipeline,
+    /// By [`OccultSurface`], once the lot has such a Sim.
+    pub occult: OnceLock<[RenderPipeline; 3]>,
 }
 
 /// The two draws of a fading Sim. The first leaves only its nearest surface.
@@ -232,6 +235,7 @@ pub(super) struct Resources {
     pub depth: MaterialPipelines,
     pub terrain_depth: MaterialPipelines,
     pub shadow_views: [ShadowView; CASCADES],
+    shader: ShaderModule,
     pub lighting_buffer: Buffer,
     pub lighting: BindGroup,
     pub gamma_blit: Mutex<Option<GammaBlit>>,
@@ -281,6 +285,8 @@ impl Resources {
                     include_str!("../../preview.wgsl"),
                     "\n",
                     include_str!("../scene.wgsl"),
+                    "\n",
+                    include_str!("occults.wgsl"),
                     "\n",
                     include_str!("../sea.wgsl"),
                     "\n",
@@ -368,6 +374,7 @@ impl Resources {
             body: sim_pipeline("shaded_scene", back, blend, stencil.clone(), true),
             two_sided: sim_pipeline("shaded_scene", None, blend, stencil.clone(), true),
             hair: sim_pipeline("shaded_hair", back, blend, stencil, true),
+            occult: OnceLock::new(),
         };
         let no_stencil = StencilState::default;
         let faded_sim = FadedSim {
@@ -580,7 +587,45 @@ impl Resources {
             diffuse_lighting: Mutex::new(None),
             sky: OnceLock::new(),
             sky_material: OnceLock::new(),
+            shader,
         }
+    }
+
+    /// Makes the pipelines of occult Sims for the first of them.
+    pub fn prepare_occults(&self, device: &Device, preview: &PreviewRenderer) {
+        let make = |blend: Option<BlendState>, stencil: StencilState| {
+            SURFACES.map(|surface| {
+                let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                    label: Some("Occult Sim layout"),
+                    bind_group_layouts: &[
+                        Some(&self.view_layout),
+                        Some(&preview.material_layout),
+                        Some(&self.lighting_bindings.layout),
+                        (surface == OccultSurface::Skin).then_some(&preview.garment_layout),
+                    ],
+                    immediate_size: 0,
+                });
+                scene_pipeline(
+                    device,
+                    &layout,
+                    &self.shader,
+                    surface.entries(),
+                    None,
+                    &surface.vertex_layouts(),
+                    Some(Mixing {
+                        blend,
+                        stencil: stencil.clone(),
+                        cull: Some(Face::Back),
+                        ..Mixing::solid()
+                    }),
+                )
+            })
+        };
+        if let Some(sims) = &self.color.sims {
+            sims.occult
+                .get_or_init(|| make(None, StencilState::default()));
+        }
+        (self.faded_sim.color.occult).get_or_init(|| make(Some(FADED), once_per_pixel()));
     }
 
     pub fn precipitation(

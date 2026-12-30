@@ -2600,6 +2600,21 @@ fn sim_nodes(
             state: state.clone(),
             opacity,
             ghost: reader.world.ghost_state(guid).unwrap_or_default(),
+            occult: {
+                use crate::sim_frame::{ALIEN, GENIE, VAMPIRE, WEREWOLF};
+                use oh_world::native_objects::appearance::{
+                    ALIEN_FIXUP, GENIE_FIXUP, VAMPIRE_FIXUP, WEREWOLF_FIXUP,
+                };
+                [
+                    (VAMPIRE_FIXUP, VAMPIRE),
+                    (GENIE_FIXUP, GENIE),
+                    (WEREWOLF_FIXUP, WEREWOLF),
+                    (ALIEN_FIXUP, ALIEN),
+                ]
+                .into_iter()
+                .filter(|&(fixup, _)| reader.world.has_visual_fixup(guid, fixup))
+                .fold(0, |looks, (_, look)| looks | look)
+            },
         })
     }))
 }

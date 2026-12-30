@@ -25,6 +25,9 @@ mod indicator;
 pub use indicator::IndicatorDraw;
 mod mirror;
 pub use mirror::{mirror_view, GlassSight, MirrorGlass, SceneMirror};
+mod occults;
+pub use occults::OccultSurface;
+pub(super) use occults::{garment_layout, Occult};
 mod particles;
 pub use particles::{
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
@@ -692,6 +695,9 @@ impl SceneRenderer {
                 pass.set_scissor_rect(left, top, width, height);
             }
         };
+        if (scene.surfaces.iter()).any(|batch| batch.mesh.visible_occult().is_some()) {
+            self.resources.prepare_occults(device, preview);
+        }
         let ghosts: Vec<_> = scene
             .surfaces
             .iter()
@@ -1245,6 +1251,9 @@ fn draw_sim(
         pass.set_pipeline(pipeline);
         let instances = InstanceDraw::Batched(0..1);
         preview.draw_solid(pass, mesh, Some(parts), instances, bloom, None);
+    }
+    if let Some(occult) = mesh.visible_occult() {
+        occult.draw(preview, pass, mesh, pipelines, bloom);
     }
 }
 
