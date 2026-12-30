@@ -675,8 +675,8 @@ pub fn open_lot_until(
         } else if sources.is_empty() {
             issues.push("Set OPENHOOD_GAME_DIR to load models from the installed catalog".into());
         }
-        let installed_paths: Vec<_> = mounts.iter().map(|s| s.path().to_owned()).collect();
-        let (base_world, explicit_index) = select_base_world(world, sources, &installed_paths);
+        let installed = mounts.clone();
+        let (base_world, explicit_index) = select_base_world(world, sources, &installed);
         base_world_index = explicit_index;
         let imported = installed::read_lot_edit(world, key.parse()?, base_world, edits)?;
         origin = Some(rebuild::Origin {
@@ -689,8 +689,11 @@ pub fn open_lot_until(
         installed_parts = Some(imported.catalog);
         if let Some(base_world) = base_world {
             let canonical_base = base_world.canonicalize().ok();
+            // A second copy of the town would lie above the world of the save.
             mounts.retain(|source| {
-                source.path() != base_world && canonical_base.as_deref() != Some(source.path())
+                source.path() != base_world
+                    && canonical_base.as_deref() != Some(source.path())
+                    && !same_file_name(source.path(), base_world)
             });
             if base_world_index.is_none() {
                 mounts.push(Source::new(base_world, -1));
@@ -746,31 +749,38 @@ pub fn open_lot_until(
     Ok(lot)
 }
 
+fn same_file_name(left: &Path, right: &Path) -> bool {
+    left.file_name()
+        .zip(right.file_name())
+        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
 fn select_base_world<'a>(
     save: &Path,
     explicit: &'a [PathBuf],
-    installed: &'a [PathBuf],
+    installed: &'a [Source],
 ) -> (Option<&'a Path>, Option<usize>) {
     let Some(world) = saved_world_name(save) else {
         return (None, None);
     };
-    for (paths, is_explicit) in [(explicit, true), (installed, false)] {
-        let mut matches = paths.iter().enumerate().filter(|(_, path)| {
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("world"))
-                && path
-                    .file_stem()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(world))
-        });
-        if let Some((index, path)) = matches.next() {
-            return if matches.next().is_some() {
-                (None, None)
-            } else {
-                (Some(path), is_explicit.then_some(index))
-            };
-        }
+    let named = |path: &Path| {
+        path.file_stem()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(world))
+    };
+    let mut matches = explicit.iter().enumerate().filter(|(_, path)| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("world"))
+            && named(path)
+    });
+    if let Some((index, path)) = matches.next() {
+        return if matches.next().is_some() {
+            (None, None)
+        } else {
+            (Some(path), Some(index))
+        };
     }
-    (None, None)
+    let world = oh_vfs::find_world(installed.iter(), named);
+    (world.ok().flatten(), None)
 }
 
 fn saved_world_name(save: &Path) -> Option<&str> {
@@ -4108,8 +4118,7 @@ mod camera_tests {
         let save = Path::new(&save);
         let installed = GameInstall::discover_with_user_content(Path::new(&root), None)?;
         let mut mounts = installed.sources().to_vec();
-        let paths: Vec<_> = mounts.iter().map(|s| s.path().to_owned()).collect();
-        let (base, _) = select_base_world(save, &[], &paths);
+        let (base, _) = select_base_world(save, &[], installed.sources());
         mounts.push(Source::new(save, 0));
         let vfs = Vfs::new(mounts)?;
         let package = oh_dbpf::Package::open(save)?;
@@ -4533,6 +4542,26 @@ mod camera_tests {
     }
 
     #[test]
+    fn a_save_of_a_town_installed_twice_uses_the_installation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let worlds = base.join("game/GameData/Shared/NonPackaged/Worlds");
+        let store = base.join("user/InstalledWorlds");
+        for folder in [&worlds, &store] {
+            std::fs::create_dir_all(folder)?;
+            std::fs::write(folder.join("Town.world"), [])?;
+        }
+        let install =
+            GameInstall::discover(&base.join("game"))?.with_user_content(&base.join("user"))?;
+        let save = Path::new("Town_0x12345678.nhd");
+        assert_eq!(
+            select_base_world(save, &[], install.sources()),
+            (Some(worlds.join("Town.world").as_path()), None)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn saved_world_context_matches_a_unique_explicit_package() {
         let sources = [
             PathBuf::from("unrelated/Studio.world"),
@@ -4540,11 +4569,14 @@ mod camera_tests {
             PathBuf::from("other/Scenic Bay.package"),
         ];
         let save = Path::new("Saves/scenic bay_0x1234aBcD.NHD");
+        let installed = |paths: &[PathBuf]| -> Vec<_> {
+            paths.iter().map(|path| Source::new(path, 0)).collect()
+        };
         let matching_base_world =
             |save: &Path, paths: &[PathBuf]| select_base_world(save, paths, &[]).1;
         assert_eq!(matching_base_world(save, &sources), Some(1));
         assert_eq!(
-            select_base_world(save, &[], &sources),
+            select_base_world(save, &[], &installed(&sources)),
             (Some(sources[1].as_path()), None)
         );
         assert_eq!(
@@ -4564,9 +4596,12 @@ mod camera_tests {
             PathBuf::from("another/Scenic Bay.world"),
         ];
         assert_eq!(matching_base_world(save, &ambiguous), None);
-        assert_eq!(select_base_world(save, &ambiguous, &sources), (None, None));
         assert_eq!(
-            select_base_world(save, &sources, &ambiguous),
+            select_base_world(save, &ambiguous, &installed(&sources)),
+            (None, None)
+        );
+        assert_eq!(
+            select_base_world(save, &sources, &installed(&ambiguous)),
             (Some(sources[1].as_path()), Some(1))
         );
     }
