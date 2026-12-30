@@ -316,22 +316,29 @@ fn play_node_with_ik_slots_and_suffixes_keeps_its_playback_fields() {
         [0, 0, 0x050c_5d67, 0xe75f_9bd4],
     ];
     let suffixes = [[0xf778_d4b5, 0x60d5_d98e], [0xd64c_7765, 0x3cfb_64d2]];
-    for words in [
-        with_ik_lists(play_words(0x1000_0001, 0), &slots, &[]),
-        with_ik_lists(play_words(0x1000_0001, 0), &[], &suffixes),
-        with_ik_lists(play_words(0x1000_0001, 0), &slots, &suffixes),
-        with_ik_lists(play_words(0x1000_0001, 0), &[[0; 4]; 26], &[]),
+    let zeros = [[0; 4]; 26];
+    for (slots, suffixes) in [
+        (&slots[..], &[][..]),
+        (&[], &suffixes),
+        (&slots, &suffixes),
+        (&zeros, &[]),
     ] {
+        let words = with_ik_lists(play_words(0x1000_0001, 0), slots, suffixes);
         let mut graph = parse(&words);
-        // Only the note that the targets of the clip are not the ones to use.
+        // Only the lists themselves.
         let states = graph.transitions.values_mut();
-        let mut marked = 0;
+        let mut lists = Vec::new();
         for node in states.flat_map(|state| state.nodes.values_mut()) {
-            if let sacs::Action::Animate { redirects_ik, .. } = node {
-                marked += i32::from(std::mem::take(redirects_ik));
+            if let sacs::Action::Animate { ik, .. } = node {
+                lists.push(std::mem::take(ik));
             }
         }
-        assert_eq!(marked, 1);
+        let [ik] = &lists[..] else {
+            panic!("{lists:?}");
+        };
+        assert_eq!(ik.slots, slots);
+        let pairs: Vec<_> = ik.endings.iter().map(|&(a, b)| [a, b]).collect();
+        assert_eq!(pairs, suffixes);
         assert_eq!(graph.transitions, plain.transitions);
         assert_eq!(graph.play_states, plain.play_states);
     }

@@ -76,6 +76,33 @@ impl EventNames {
 }
 
 impl SavedDriver {
+    /// The texts that the parameters add to slot names, by role, and why they
+    /// are not known if a value has only its hash.
+    pub(super) fn ik_endings(
+        &self,
+        pairs: &[(u32, u32)],
+    ) -> (Vec<(u32, String)>, Option<&'static str>) {
+        let mut endings = Vec::new();
+        for &(role, parameter) in pairs {
+            if let Some(text) = self.text_parameters.get(&parameter) {
+                if !text.is_empty() {
+                    endings.push((role, text.clone()));
+                }
+                continue;
+            }
+            let set = self.parameters.get(&parameter).filter(|&&hash| hash != 0);
+            let declared = self.graph.parameters.get(&parameter);
+            let hash = set.or(declared).copied().unwrap_or(0);
+            if hash != 0 && hash != name_hash("") {
+                return (
+                    Vec::new(),
+                    Some("its slot names end in a text that is not known"),
+                );
+            }
+        }
+        (endings, None)
+    }
+
     /// Roles count as `assigned` when they had an object, even a former one,
     /// for which zero stands.
     pub(super) fn event_names(&self, assigned: impl Fn(u32) -> Option<u64>) -> EventNames {

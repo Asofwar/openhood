@@ -40,8 +40,19 @@ impl Grips {
             return found(Err("its IK table cannot be read"));
         };
         let own = clip::actor_hash(bytes).ok().flatten();
-        let mut names = chains.iter().flat_map(|chain| &chain.targets);
-        if names.all(|target| Some(target.actor_hash) == own) {
+        let changed = driver.map_or(&[][..], |driver| &driver.ik_slots);
+        let mut targets: Vec<_> = (0..)
+            .zip(&chains)
+            .flat_map(|(chain, links)| links.targets.iter().map(move |target| (chain, target)))
+            .map(|(chain, target)| {
+                let at = |row: &&[u32; 4]| row[..2] == [chain, target.index];
+                match changed.iter().find(at) {
+                    Some(&[.., role, slot]) => (chain, target.index, role, slot),
+                    None => (chain, target.index, target.actor_hash, target.slot_hash),
+                }
+            })
+            .collect();
+        if targets.iter().all(|&(_, _, actor, _)| Some(actor) == own) {
             return None;
         }
         let Some(driver) = driver else {
@@ -50,33 +61,44 @@ impl Grips {
         if driver.mirrored {
             return found(Err("it is mirrored"));
         }
-        if let Some(reason) = driver.other_ik {
+        if let Some(reason) = driver.unknown_ik {
             return found(Err(reason));
         }
         let roles = driver.roles(key, || {
             let source = clip::source_name(bytes).ok()?;
             Some(oh_formats::audio_layers::name_hash(source))
         });
+        let role_of = |name| roles.get(&name).copied().unwrap_or(name);
+        for (_, _, actor, slot) in &mut targets {
+            let endings = &driver.ik_endings;
+            if let Some((_, end)) = endings.iter().find(|(role, _)| *role == role_of(*actor)) {
+                *slot = name_hash_after(*slot, end);
+            }
+        }
         let holds = |name| {
             if Some(name) == own {
                 return Holds::Owner;
             }
-            let role = roles.get(&name).unwrap_or(&name);
-            match driver.names.objects().get(role) {
+            match driver.names.objects().get(&role_of(name)) {
                 Some(&object) if object != 0 => Holds::Object(object),
                 _ => Holds::Nobody,
             }
         };
-        let targets = (0..).zip(&chains).flat_map(|(chain, links)| {
-            links.targets.iter().map(move |target| Grip {
-                chain,
-                index: target.index,
-                slot: target.slot_hash,
-                holds: holds(target.actor_hash),
-            })
+        let grips = targets.into_iter().map(|(chain, index, actor, slot)| Grip {
+            chain,
+            index,
+            slot,
+            holds: holds(actor),
         });
-        found(Ok(targets.collect()))
+        found(Ok(grips.collect()))
     }
+}
+
+/// The hash of a name that goes on with `end`, from the hash of its start.
+fn name_hash_after(start: u32, end: &str) -> u32 {
+    end.bytes().fold(start, |hash, byte| {
+        hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
+    })
 }
 
 impl AnimationTracks {

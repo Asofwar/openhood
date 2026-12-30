@@ -103,41 +103,50 @@ fn the_root_follows_a_target_on_another_object_in_every_frame() -> Result<()> {
 
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR"]
-fn installed_cyclist_sits_on_the_seat() -> Result<()> {
+fn installed_riders_sit_on_their_seats() -> Result<()> {
     let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
     let install = oh_vfs::GameInstall::discover(std::path::Path::new(&game))?;
     let vfs = Vfs::new(install.sources().to_vec())?;
-    // c2o_bicycle_ride_pose_x
-    let found = vfs.instance_matches(types::CLIP, 0xcda3_74de_ce11_4d03);
-    let key = found.first().context("missing ride clip")?.tgi();
-    let bytes = read(&vfs, key)?.into_owned();
+    for (name, clip, rig, ending) in [
+        ("cyclist", 0xcda3_74de_ce11_4d03, "curig", ""), // c2o_bicycle_ride_pose_x
+        ("driver", 0x0f73_fa6a_28f1_a022, "aurig", ""),  // a2o_sedan_drive_driver_x
+        // a2o_sedan_drive_passenger_x, whose state adds the number of the seat.
+        ("passenger", 0x39fd_3a89_8a28_0312, "aurig", "_03"),
+    ] {
+        rider_sits(&vfs, clip, rig, ending).context(name)?;
+    }
+    Ok(())
+}
+
+fn rider_sits(vfs: &Vfs, clip: u64, rig_name: &str, ending: &str) -> Result<()> {
+    let slot_of = |target: &clip::IkTarget<'_>| {
+        oh_formats::audio_layers::name_hash(&format!("{}{ending}", target.slot))
+    };
+    let found = vfs.instance_matches(types::CLIP, clip);
+    let key = found.first().context("missing clip")?.tgi();
+    let bytes = read(vfs, key)?.into_owned();
     let own = clip::actor_hash(&bytes)?;
     let links = clip::parse_ik_chains(&bytes)?;
     let foreign = |target: &&clip::IkTarget<'_>| Some(target.actor_hash) != own;
     let wanted: Vec<_> = links
         .iter()
         .flat_map(|chain| chain.targets.iter().filter(foreign))
-        .map(|target| target.slot_hash)
+        .map(slot_of)
         .collect();
-    let is_seat = |target: &clip::IkTarget<'_>| target.slot.eq_ignore_ascii_case("_IKtarget_seat");
-    let seated = links
-        .iter()
-        .position(|chain| chain.targets.iter().any(is_seat))
-        .context("no chain of the seat")?;
+    let is_seat = |target: &clip::IkTarget<'_>| target.slot.starts_with("_IKtarget_seat");
+    // The root comes last.
+    let seated = links.len() - 1;
     let mut held = links[seated].targets.iter();
-    let seat = held
-        .find(|target| is_seat(target))
-        .context("no seat")?
-        .slot_hash;
-    let bicycle = vfs
+    let seat = slot_of(held.find(|target| is_seat(target)).context("no seat")?);
+    let vehicle = vfs
         .iter_type(types::RIG)
         .filter_map(|entry| {
-            let bytes = read(&vfs, entry.tgi()).ok()?;
+            let bytes = read(vfs, entry.tgi()).ok()?;
             oh_anim::Skeleton::from_rig(&rig::parse(&bytes).ok()?).ok()
         })
         .find(|rig| wanted.iter().all(|&slot| rig.slot(slot).is_some()))
-        .context("no bicycle rig")?;
-    let rest = bicycle.rest_pose()?;
+        .context("no vehicle rig")?;
+    let rest = vehicle.rest_pose()?;
     let mut targets = Vec::new();
     for (chain, links) in (0..).zip(&links) {
         for target in &links.targets {
@@ -148,7 +157,7 @@ fn installed_cyclist_sits_on_the_seat() -> Result<()> {
                 ..Default::default()
             };
             if foreign(&target) {
-                let slot = bicycle.slot(target.slot_hash).context("slot")?;
+                let slot = vehicle.slot(slot_of(target)).context("slot")?;
                 let (_, rotation, place) = rest.world()[slot].to_scale_rotation_translation();
                 goal.external = 1;
                 goal.translation = place.to_array();
@@ -157,14 +166,14 @@ fn installed_cyclist_sits_on_the_seat() -> Result<()> {
             targets.push(goal);
         }
     }
-    let place = |hash| rest.world()[bicycle.slot(hash).unwrap()].w_axis.truncate();
-    let name = "curig"
+    let place = |hash| rest.world()[vehicle.slot(hash).unwrap()].w_axis.truncate();
+    let name = rig_name
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
             hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte)
         });
     let found = vfs.instance_matches(types::RIG, name);
-    let mut rider = pose::Rig::load(&vfs, found.first().context("missing rig")?.tgi())?;
+    let mut rider = pose::Rig::load(vfs, found.first().context("missing rig")?.tgi())?;
     let frames = clip::parse(&bytes)?;
     let end = f32::from(frames.frame_count - 1) * frames.seconds_per_frame;
     for part in [0., 0.5, 1.] {
@@ -176,10 +185,10 @@ fn installed_cyclist_sits_on_the_seat() -> Result<()> {
             ..Default::default()
         };
         let mut gap = |targets: &[SimIkTargetV1]| {
-            let posed = rider.pose(|key| read(&vfs, key), &[sample], &[], &[], targets)?;
+            let posed = rider.pose(|key| read(vfs, key), &[sample], &[], &[], targets)?;
             let chains = match &rider.chains {
                 Some(chains) => chains.clone(),
-                None => rig::parse_with_ik(&read(&vfs, found[0].tgi())?)?.1,
+                None => rig::parse_with_ik(&read(vfs, found[0].tgi())?)?.1,
             };
             let chain = &chains[seated];
             let root = chain.bones.last().context("no root")?;
@@ -189,8 +198,8 @@ fn installed_cyclist_sits_on_the_seat() -> Result<()> {
             anyhow::Ok(gap.length() - posed.local()[offset].translation.length())
         };
         let (before, after) = (gap(&[])?, gap(&targets)?);
-        println!("{part}: root to seat {before:.3} m, with IK {after:.3} m");
-        assert!(before > 1. && after.abs() < 0.001, "{before} {after}");
+        println!("{clip:016X} {part}: root to seat {before:.3} m, with IK {after:.3} m");
+        assert!(before > 0.2 && after.abs() < 0.001, "{before} {after}");
     }
     Ok(())
 }

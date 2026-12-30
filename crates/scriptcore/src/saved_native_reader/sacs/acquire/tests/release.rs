@@ -29,7 +29,7 @@ pub(super) fn graph_with_exit() -> Arc<GraphDefinitions> {
     let definitions = Arc::get_mut(&mut graph).unwrap();
     definitions.actors.insert(CUP);
     let play = |actor, state| Action::Animate {
-        redirects_ik: false,
+        ik: Default::default(),
         actor: Some(actor),
         clip: Some(ClipSource::Key(clip(state))),
         mask: None,

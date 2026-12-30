@@ -77,6 +77,10 @@ fn resolve(reader: &Reader, owner: u64, priority: u32, grip: &Grip) -> Result<Si
         Holds::Nobody => anyhow::bail!("the role of its target has no object"),
     };
     anyhow::ensure!(
+        reader.world.handle_for_guid(object).is_some(),
+        "the object of its target is gone"
+    );
+    anyhow::ensure!(
         !reader.components.get(&object).is_some_and(|c| c.is_sim()),
         "its target is on another Sim"
     );
@@ -238,8 +242,20 @@ mod tests {
         // The seat is at (11, 2.5, 0), and the Sim looks the other way.
         let gap = glam::Vec3::from(target.translation) - glam::Vec3::new(-1., 2.5, 0.);
         assert!(gap.length() < 1e-5, "{target:?}");
-        // Nothing to hold on to, other targets than the clip names, and a
-        // clip that holds on to the Sim itself.
+        // The state ends the name of a slot, or puts another target there.
+        let ending = |end: &str| ActiveClip {
+            ik_endings: vec![(role, end.into())],
+            ..ticket(BICYCLE)
+        };
+        assert!(targets(1, ending("_01")).is_empty(), "there is no seat_01");
+        let changed = |slot, end: &str| ActiveClip {
+            ik_slots: vec![[0, 2, role, name_hash(slot)]],
+            ..ending(end)
+        };
+        assert_eq!(targets(1, changed("se", "AT")), held);
+        assert_eq!(targets(2, changed("seat", "")), held);
+        // Nothing to hold on to, targets that are not known, and a clip that
+        // holds on to the Sim itself.
         assert!(targets(1, ticket(0)).is_empty());
         for other in [
             ActiveClip {
@@ -247,7 +263,7 @@ mod tests {
                 ..ticket(BICYCLE)
             },
             ActiveClip {
-                other_ik: Some("test"),
+                unknown_ik: Some("test"),
                 ..ticket(BICYCLE)
             },
         ] {

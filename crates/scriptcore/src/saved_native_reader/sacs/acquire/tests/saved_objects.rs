@@ -55,7 +55,7 @@ fn haunt(object: u64) -> u32 {
     let definitions = Arc::get_mut(&mut graph).unwrap();
     definitions.actors.insert(TARGET);
     let play = |actor| Action::Animate {
-        redirects_ik: false,
+        ik: Default::default(),
         actor: Some(actor),
         clip: Some(ClipSource::Key(CLIP)),
         mask: None,
