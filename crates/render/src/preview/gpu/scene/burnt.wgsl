@@ -5,7 +5,7 @@
 @group(1) @binding(11) var dense_leaves: texture_2d<f32>;
 
 struct BurntVarying {
-    @builtin(position) position: vec4<f32>,
+    @builtin(position) @invariant position: vec4<f32>,
     @location(0) cell: vec2<f32>,
     @location(1) light_uv: vec2<f32>,
     @location(2) @interpolate(flat) room: vec4<f32>,

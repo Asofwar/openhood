@@ -112,6 +112,13 @@ impl Fixture {
             .draw(gpu, &self.preview, &target, view, &scene, light)?;
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
+        Ok(self
+            .read(target.color.texture())?
+            .map(|c| f32::from(c) / 255.))
+    }
+
+    /// The bytes of a texture that is a single pixel.
+    fn read(&self, texture: &wgpu::Texture) -> Result<[u8; 4]> {
         let pixel = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 4,
@@ -120,18 +127,18 @@ impl Fixture {
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            target.color.texture().as_image_copy(),
+            texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &pixel,
                 layout: Default::default(),
             },
-            target.color.texture().size(),
+            texture.size(),
         );
         encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |result| result.unwrap());
         self.queue.submit([encoder.finish()]);
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
         let bytes = pixel.slice(..).get_mapped_range()?;
-        Ok(std::array::from_fn(|i| f32::from(bytes[i]) / 255.))
+        Ok(std::array::from_fn(|i| bytes[i]))
     }
 }
 
@@ -201,6 +208,52 @@ fn occult_skin_is_colder_but_clothes_are_not() -> Result<()> {
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]
+fn what_covers_the_skin_is_reduced_with_its_map() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let gpu = (&fixture.device, &fixture.queue);
+    let resident = || -> Result<usize> {
+        gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(fixture.compositor.resident_bytes())
+    };
+    // Cloth on the first of four rows.
+    let mut cloth = paint(CLEAR);
+    cloth.data[..16].copy_from_slice(&CLOTH.repeat(4));
+    let slot = MaterialSlot {
+        part: Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 1,
+        },
+        variant: None,
+        map: Map::Color,
+    };
+    let recipe = Recipe {
+        slot,
+        base: &paint(SKIN),
+        layers: &[Layer {
+            image: Some(&cloth),
+            mask: None,
+            opacity: 1.,
+        }],
+    };
+    let full = fixture.compositor.compose_skin(gpu.0, gpu.1, &recipe)?;
+    assert_eq!(resident()?, 4 * 4 * 4 + 2 * 2);
+    let reduced = fixture.compositor.downsample(gpu.0, gpu.1, &full)?;
+    drop(full);
+    assert_eq!(resident()?, 2 * 2 * 4 + 1);
+    let garment = reduced.garment().expect("skin stays skin");
+    assert_eq!([garment.width(), garment.height()], [1; 2]);
+    let covered = fixture.read(garment)?[0];
+    assert!((63..=65).contains(&covered), "{covered}");
+    // The smallest size stays.
+    let last = fixture.compositor.downsample(gpu.0, gpu.1, &reduced)?;
+    let last = fixture.compositor.downsample(gpu.0, gpu.1, &last)?;
+    assert_eq!(fixture.read(last.garment().unwrap())?[0], covered);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
 fn occult_skin_glows_and_ordinary_skin_does_not() -> Result<()> {
     let fixture = Fixture::new()?;
     let curve = || GammaCurve::new([1.; 3]);
@@ -255,6 +308,25 @@ fn the_iris_shines_at_whoever_the_eye_looks_at() -> Result<()> {
         // The cosine of 53 degrees, to the eighth power.
         let expected = (picture * (light + 0.6f32.powi(8))).min(1.);
         assert!((turned[i] - expected).abs() < 0.04, "{turned:?} {expected}");
+    }
+    Ok(())
+}
+
+/// The depth of a fading Sim and its bright eyes come from two vertex programs.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn bright_eyes_of_a_fading_sim_are_not_hidden_by_their_own_depth() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut mesh = fixture.actor(IRIS, SKIN, CLEAR, false)?;
+    mesh.set_opacity(0.5, [0.; 3]);
+    for step in 0..40 {
+        let angle = step as f32 * 0.05 - 1.;
+        let view = camera([5.3 * angle.sin(), 0.37 * angle, 5.3 * angle.cos()])?;
+        mesh.set_occult(&[], None);
+        let plain = fixture.draw(&view, &mesh)?;
+        mesh.set_occult(&[(0, OccultSurface::BrightEyes)], None);
+        let bright = fixture.draw(&view, &mesh)?;
+        assert!(bright[1] > plain[1] + 0.02, "{angle}: {bright:?} {plain:?}");
     }
     Ok(())
 }

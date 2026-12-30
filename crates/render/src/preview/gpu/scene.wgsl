@@ -403,7 +403,7 @@ fn shaded_interior(
 }
 
 struct FullBrightOutput {
-    @builtin(position) position: vec4<f32>,
+    @builtin(position) @invariant position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) tint: vec3<f32>,
 }

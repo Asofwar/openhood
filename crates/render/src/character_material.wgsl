@@ -67,6 +67,12 @@ fn garment(input: Surface) -> @location(0) vec4<f32> {
     return vec4(quarter(input).a);
 }
 
+// The coverage is in red here, and the alpha of such a map is one.
+@fragment
+fn reduce_garment(input: Surface) -> @location(0) vec4<f32> {
+    return vec4(quarter(input).r * 0.25);
+}
+
 @fragment
 fn layer(input: Surface) -> @location(0) vec4<f32> {
     return layer_color(input);

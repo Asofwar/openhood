@@ -142,6 +142,7 @@ pub struct Compositor {
     bare_skin: RenderPipeline,
     skin: RenderPipeline,
     garment: RenderPipeline,
+    reduce_garment: RenderPipeline,
     budget: usize,
     resident: Arc<Mutex<usize>>,
 }
@@ -191,6 +192,13 @@ impl Compositor {
                 None,
             ),
             garment: pipeline(device, &shader, "garment", TextureFormat::R8Unorm, None),
+            reduce_garment: pipeline(
+                device,
+                &shader,
+                "reduce_garment",
+                TextureFormat::R8Unorm,
+                None,
+            ),
             budget: budget_bytes,
             resident: Arc::new(Mutex::new(0)),
         }
@@ -302,11 +310,9 @@ impl Compositor {
         }
         let temporary = self.reserve(temporary_bytes)?;
         let allocation = Arc::new(self.reserve(output_bytes)?);
-        // It outlives the full map once that is reduced.
-        let half = recipe.size.map(|edge| (edge / 2).max(1));
+        let half = halved(recipe.size);
         let garment_allocation = if recipe.skin {
-            let bytes = half[0] as usize * half[1] as usize;
-            Some(Arc::new(self.reserve(bytes)?))
+            Some(self.reserve_garment(half)?)
         } else {
             None
         };
@@ -369,25 +375,15 @@ impl Compositor {
         );
         draw(&mut encoder, &output_view, &[(pipeline, &[resolve])]);
         let garment = garment_allocation.map(|allocation| {
-            let texture = image(
+            let source = &middle_view;
+            draw_garment(
                 device,
+                &mut encoder,
+                &self.garment,
+                source,
                 half,
-                TextureFormat::R8Unorm,
-                TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC,
-            );
-            let binding = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("Garment coverage binding"),
-                layout: &self.garment.get_bind_group_layout(0),
-                entries: &[texture_binding(0, &middle_view)],
-            });
-            let view = texture.create_view(&Default::default());
-            draw(&mut encoder, &view, &[(&self.garment, &[binding])]);
-            Garment {
-                texture,
-                _allocation: allocation,
-            }
+                allocation,
+            )
         });
         queue.submit([encoder.finish()]);
         let submitted_output = (
@@ -405,6 +401,7 @@ impl Compositor {
 
     /// Produce a separately bindable half-size map from a composed color slot.
     /// RGB is filtered in linear light with coverage from the straight-alpha source.
+    /// What covers the skin is reduced with it.
     pub fn downsample(
         &self,
         device: &Device,
@@ -416,12 +413,19 @@ impl Compositor {
             "expected a character color texture"
         );
         let input = source.texture();
-        let size = [input.width(), input.height()].map(|edge| (edge / 2).max(1));
+        let size = halved([input.width(), input.height()]);
         let bytes = (size[0] as usize)
             .checked_mul(size[1] as usize)
             .and_then(|n| n.checked_mul(4))
             .context("reduced texture size overflow")?;
         let allocation = Arc::new(self.reserve(bytes)?);
+        let garment = match &source.garment {
+            Some(garment) => {
+                let size = halved([garment.texture.width(), garment.texture.height()]);
+                Some((garment, size, self.reserve_garment(size)?))
+            }
+            None => None,
+        };
         let texture = image(
             device,
             size,
@@ -442,12 +446,29 @@ impl Compositor {
             &texture.create_view(&Default::default()),
             &[(&self.reduce, &[binding])],
         );
+        let garment = garment.map(|(source, size, allocation)| {
+            let view = source.texture.create_view(&Default::default());
+            let pipeline = &self.reduce_garment;
+            Arc::new(draw_garment(
+                device,
+                &mut encoder,
+                pipeline,
+                &view,
+                size,
+                allocation,
+            ))
+        });
         queue.submit([encoder.finish()]);
-        let submitted = (source.output._allocation.clone(), allocation.clone());
+        let submitted = (
+            source.output._allocation.clone(),
+            allocation.clone(),
+            source.garment.clone(),
+            garment.clone(),
+        );
         queue.on_submitted_work_done(move || drop(submitted));
         Ok(ComposedMaterial {
             slot: source.slot,
-            garment: source.garment.clone(),
+            garment,
             output: ComposedTexture {
                 texture,
                 skipped: source
@@ -458,6 +479,10 @@ impl Compositor {
                 _allocation: allocation,
             },
         })
+    }
+
+    fn reserve_garment(&self, [width, height]: [u32; 2]) -> Result<Arc<Allocation>> {
+        Ok(Arc::new(self.reserve(width as usize * height as usize)?))
     }
 
     fn reserve(&self, bytes: usize) -> Result<Allocation> {
@@ -481,6 +506,38 @@ struct Allocation {
 impl Drop for Allocation {
     fn drop(&mut self) {
         *self.resident.lock().unwrap() -= self.bytes;
+    }
+}
+
+/// The size of the next smaller map, and of the garment over a map of skin.
+fn halved(size: [u32; 2]) -> [u32; 2] {
+    size.map(|edge| (edge / 2).max(1))
+}
+
+fn draw_garment(
+    device: &Device,
+    encoder: &mut CommandEncoder,
+    pipeline: &RenderPipeline,
+    source: &TextureView,
+    size: [u32; 2],
+    allocation: Arc<Allocation>,
+) -> Garment {
+    let texture = image(
+        device,
+        size,
+        TextureFormat::R8Unorm,
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+    );
+    let binding = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Garment coverage binding"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[texture_binding(0, source)],
+    });
+    let view = texture.create_view(&Default::default());
+    draw(encoder, &view, &[(pipeline, &[binding])]);
+    Garment {
+        texture,
+        _allocation: allocation,
     }
 }
 

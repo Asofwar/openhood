@@ -1,5 +1,7 @@
+// Several programs draw one surface twice and compare its depth with itself. So
+// the place is invariant here and in the outputs of what lies on such surfaces.
 struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
+    @builtin(position) @invariant position: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
