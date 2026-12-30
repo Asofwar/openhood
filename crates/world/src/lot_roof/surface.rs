@@ -169,6 +169,35 @@ impl Piece {
         self.elevation(point, profiles, true)
     }
 
+    /// Elevation of the surface the original draws, as the distance models
+    /// of the installed worlds store it. The other queries follow the
+    /// collision surface, which differs from it for some shapes.
+    pub fn drawn_height(&self, point: Point, profiles: Option<&Profiles>) -> Option<f32> {
+        // The flat top of a mansard is drawn exactly this high above its floor.
+        const MANSARD_TOP: f32 = 3.;
+        // Drawn half pagodas lie this much higher.
+        const HALF_PAGODA_LIFT: f32 = 0.1;
+        let height = self.mesh_height(point, profiles)?;
+        Some(match self.shape.kind {
+            4 | 17 => {
+                let eave = self.base - EAVE_DROP;
+                let top = peaks::height(self.shape, self.base, self.lot, profiles)?;
+                eave + (height - eave) * (MANSARD_TOP + EAVE_DROP) / (top - eave)
+            }
+            7 | 8 => height - EAVE_DROP,
+            // An across pagoda reaches the end of its curve at the ridge.
+            19 => {
+                let shape = RoofShape {
+                    kind: 18,
+                    ..self.shape
+                };
+                Self { shape, ..*self }.mesh_height(point, profiles)?
+            }
+            20 => height + HALF_PAGODA_LIFT,
+            _ => height,
+        })
+    }
+
     fn elevation(&self, point: Point, profiles: Option<&Profiles>, mesh: bool) -> Option<f32> {
         match &self.surface {
             Surface::Grid(grid) => {
@@ -349,5 +378,65 @@ pub(super) fn octagon(
         Some(height * (centre + weight * (corner - centre)))
     } else {
         Some(height * progress)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(kind: u32, end: Point) -> Piece {
+        let shape = RoofShape {
+            kind,
+            start: [6., 6.],
+            end,
+            rise: 0.5,
+            square_ridge_x: true,
+        };
+        Piece::new(shape, 0, 3., [30.; 2]).unwrap()
+    }
+
+    /// Distance models of the installed worlds: mansards start 0.42 m under
+    /// their floor and end 3 m above it, and round roofs also start 0.42 m
+    /// under it, where the collision surface starts level with the floor.
+    #[test]
+    fn drawn_shapes_stand_where_the_distance_models_have_them() {
+        let near = |piece: &Piece, point, expected: f32| {
+            let drawn = piece.drawn_height(point, None).unwrap();
+            assert!((drawn - expected).abs() < 0.001, "{drawn} not {expected}");
+        };
+        let mansard = piece(4, [18., 14.]);
+        near(&mansard, [5.5, 5.5], 2.58);
+        near(&mansard, [9., 9.], 6.);
+        near(&mansard, [12., 10.], 6.);
+        let cone = piece(7, [12., 12.]);
+        near(&cone, [9., 9.], 2.58 + cone.round().unwrap().radius * 0.5);
+        let dome = piece(8, [12., 12.]);
+        near(&dome, [9., 9.], 2.58 + dome.round().unwrap().radius);
+        // The other shapes are drawn on the surface of the queries.
+        for kind in [1, 2, 3, 5, 6] {
+            let piece = piece(kind, [16., 12.]);
+            let query = piece.height([8.5, 9.], None).unwrap();
+            near(&piece, [8.5, 9.], query);
+        }
+        assert_eq!(mansard.drawn_height([5., 5.], None), None);
+    }
+
+    #[test]
+    fn a_drawn_across_pagoda_ends_its_curve_at_the_ridge() {
+        let ini = "[PagodaGableCurves]\na = (0,0) (0.5,0.1) (1,1)\n\
+                   [PagodaHalfGableCurves]\na = (0,0) (0.5,0.1) (1,1)";
+        let profiles = Profiles::parse(ini, 0);
+        let across = piece(19, [11., 11.]);
+        let grid = across.grid().unwrap();
+        let ridge = [0, 1].map(|i| grid.origin[i] + grid.step[i] * grid.cells[i] as f32 * 0.5);
+        // Sixteen half-metre steps rise by half a metre over half of 17.
+        let drawn = across.drawn_height(ridge, Some(&profiles)).unwrap();
+        assert!((drawn - (2.58 + 8.5 * 0.5)).abs() < 0.001, "{drawn}");
+        assert!(across.height(ridge, Some(&profiles)).unwrap() < drawn - 0.5);
+        let half = piece(20, [14., 7.]);
+        let query = half.height([9., 7.], Some(&profiles)).unwrap();
+        let drawn = half.drawn_height([9., 7.], Some(&profiles)).unwrap();
+        assert!((drawn - query - 0.1).abs() < 0.001);
     }
 }

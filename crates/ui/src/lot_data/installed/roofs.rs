@@ -294,13 +294,13 @@ impl RoofResources {
                     }
                     world.roofs.push(roof);
                 }
-                Err(_) if self.is_saved_world() && matches!(style.kind, 1..=14 | 17..=30) => {
+                Err(_) if matches!(style.kind, 1..=14 | 17..=30) => {
                     let verified = (|| -> Result<_> {
                         let (level, base) = elevation.context("missing authored roof elevation")?;
                         let shape = projection(base).context("invalid authored roof shape")?;
                         self.load_profiles(&mut details, &shape, vfs)?;
-                        // Preserve the stricter grid-node and cell-diagonal
-                        // proof for saves already matched by this decoder.
+                        // Rectangular shapes have the stricter grid-node and
+                        // cell-diagonal proof.
                         let grid = RoofSurfaceGrid::new(world.size, piece, style.kind, base)?;
                         details.pieces.insert(piece.id, shape);
                         Ok((piece.id, level, grid))
@@ -337,12 +337,6 @@ impl RoofResources {
                 level: piece.floors[0],
             })
             .collect()
-    }
-
-    fn is_saved_world(&self) -> bool {
-        self.world
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("nhd"))
     }
 
     fn saved_surface_faces(
@@ -384,7 +378,7 @@ impl RoofResources {
                     continue;
                 }
                 let flat = a.y == b.y && b.y == c.y;
-                if let Some(ordinal) = grids.iter().position(|(id, _, grid)| match grid {
+                let exact = |(id, _, grid): &(u32, u32, Option<RoofSurfaceGrid>)| match grid {
                     Some(grid) => !flat && matches_surface(grid, positions),
                     None => matches_profiled_surface(
                         &details.pieces[id],
@@ -392,7 +386,20 @@ impl RoofResources {
                         positions,
                         flat,
                     ),
-                }) {
+                };
+                let drawn = |(id, ..): &(u32, u32, Option<RoofSurfaceGrid>)| {
+                    matches_drawn_surface(
+                        &details.pieces[id],
+                        details.profiles.as_ref(),
+                        positions,
+                        flat,
+                    )
+                };
+                if let Some(ordinal) = grids
+                    .iter()
+                    .position(exact)
+                    .or_else(|| grids.iter().position(drawn))
+                {
                     surfaces[ordinal]
                         .faces
                         .push((positions, indices.map(|index| model.mesh.uvs[index])));
@@ -723,6 +730,36 @@ fn matches_profiled_surface(
             && piece
                 .height([x, z], profiles)
                 .is_some_and(|h| (h - y).abs() < 0.001)
+    };
+    points.into_iter().all(matches)
+        && (!flat
+            || matches((points.map(Vec3::from_array).into_iter().sum::<Vec3>() / 3.).to_array()))
+}
+
+/// The same check against the surface the original draws, for the shapes whose
+/// collision surface differs from it or ends short of a drawn vertex.
+fn matches_drawn_surface(
+    piece: &Piece,
+    profiles: Option<&Profiles>,
+    points: [[f32; 3]; 3],
+    flat: bool,
+) -> bool {
+    if flat && !matches!(piece.shape.kind, 4 | 17) {
+        return false;
+    }
+    // A drawn pagoda has fewer rows than the half-metre grid of the query,
+    // so its vertices lie on the curve between two nodes of that grid. Next
+    // to a seam an eight-sided one follows the profile of the other face; in
+    // the installed worlds that moves a vertex by up to 0.374 m.
+    let tolerance = match piece.shape.kind {
+        18..=20 => 0.05,
+        22 | 29 => 0.4,
+        _ => 0.002,
+    };
+    let matches = |[x, y, z]: [f32; 3]| {
+        piece
+            .drawn_height([x, z], profiles)
+            .is_some_and(|h| (h - y).abs() < tolerance)
     };
     points.into_iter().all(matches)
         && (!flat
@@ -1083,6 +1120,133 @@ fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One hand-made face of a small roof for each shape. The same face half
+    /// a metre higher belongs to something else.
+    #[test]
+    fn a_face_of_each_shape_is_found_on_its_roof() {
+        let far = 3f32.sqrt() * 0.5;
+        // The rim of a round roof goes through the corners of its eaves.
+        let r = 3.5 * std::f32::consts::SQRT_2;
+        #[rustfmt::skip]
+        let faces = [
+            (1, [10., 6.], [[1.5, 2.58, 1.5], [1.5, 5.08, 4.], [10.5, 5.08, 4.]]),
+            (2, [10., 6.], [[1.5, 2.58, 1.5], [1.5, 2.58, 6.5], [6., 7.08, 6.5]]),
+            (3, [10., 6.], [[1.5, 2.58, 1.5], [1.5, 7.08, 6.], [10.5, 7.08, 6.]]),
+            (4, [14., 10.], [[1.5, 2.58, 1.5], [5., 6., 5.], [11., 6., 5.]]),
+            (4, [14., 10.], [[5., 6., 5.], [5., 6., 7.], [11., 6., 7.]]),
+            (5, [10., 6.], [[1.5, 2.58, 1.5], [4., 5.08, 4.], [8., 5.08, 4.]]),
+            (6, [10., 6.], [[1.5, 2.58, 1.5], [6., 7.08, 6.], [10.5, 2.58, 1.5]]),
+            (7, [8., 8.], [[5., 2.58 + r * 0.5, 5.], [5., 2.58, 5. + r], [5. + r * 0.5, 2.58, 5. + r * far]]),
+            (8, [8., 8.], [[5., 2.58 + r, 5.], [5., 2.58, 5. + r], [5. + r * 0.5, 2.58, 5. + r * far]]),
+        ];
+        for (kind, end, points) in faces {
+            let shape = SavedShape {
+                kind,
+                start: [2.; 2],
+                end,
+                rise: 0.5,
+                square_ridge_x: true,
+            };
+            let piece = Piece::new(shape, 0, 3., [20.; 2]).unwrap();
+            assert_eq!(piece.shape.kind, kind);
+            let flat = points[0][1] == points[1][1] && points[1][1] == points[2][1];
+            let found = |points| {
+                matches_profiled_surface(&piece, None, points, flat)
+                    || matches_drawn_surface(&piece, None, points, flat)
+            };
+            assert!(found(points), "shape {kind}: {points:?}");
+            let raised = points.map(|[x, y, z]| [x, y + 0.5, z]);
+            assert!(!found(raised), "shape {kind}: {raised:?}");
+        }
+    }
+
+    /// The outline and the height of every roof agree with the distance model,
+    /// except where something stands on it.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn every_roof_of_moonlight_falls_is_drawn_as_in_the_distance_model() -> Result<()> {
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let world =
+            Path::new(&game).join("EP7/GameData/Shared/NonPackaged/Worlds/Moonlight Falls.world");
+        let install = oh_vfs::GameInstall::discover_with_user_content(Path::new(&game), None)?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let sources = DistanceSources::open(&world, None)?;
+        let lots = sources.primary().entries().iter().map(|entry| entry.tgi);
+        let mut shapes = BTreeMap::<u32, usize>::new();
+        let (mut same, mut covered) = (0, 0);
+        for key in lots.filter(|key| key.type_id == types::LDES) {
+            let mut lot = super::super::read_lot(&world, key)?;
+            let Some(roof) = lot.catalog.roof.take() else {
+                continue;
+            };
+            if roof.roof.pieces.is_empty() {
+                continue;
+            }
+            let (issues, details) = roof.apply(&mut lot.spec, &vfs);
+            assert!(issues.is_empty(), "{key}: {issues:?}");
+            let mesh = lot_context::read_opaque_distance(&sources, key.instance)?.mesh;
+            let faces: Vec<_> = (mesh.parts.iter())
+                .flat_map(|part| mesh.indices[part.indices.clone()].as_chunks::<3>().0)
+                .map(|face| face.map(|i| Vec3::from_array(mesh.positions[i as usize])))
+                .filter(|[a, b, c]| (b - a).cross(c - a).y > 1e-6)
+                .collect();
+            for piece in &roof.roof.pieces {
+                let shape = &details.pieces[&piece.id];
+                *shapes.entry(shape.shape.kind).or_default() += 1;
+                assert!(
+                    details
+                        .surfaces
+                        .iter()
+                        .any(|surface| surface.id == piece.id)
+                        || lot.spec.roofs.iter().any(|roof| roof.id == piece.id)
+                );
+                for at in 0..64 {
+                    let part = [at % 8, at / 8].map(|n| (n as f32 + 0.47) / 8.);
+                    let Some(point) = shape.sample(part) else {
+                        continue;
+                    };
+                    let ours = shape
+                        .drawn_height(point, details.profiles.as_ref())
+                        .context("no height inside the outline")?;
+                    let theirs = (faces.iter())
+                        .filter_map(|face| height_over(face, point))
+                        .reduce(f32::max)
+                        .with_context(|| format!("{key}: no model over {point:?}"))?;
+                    // A cone is drawn with flat faces, a little inside the round one.
+                    assert!(theirs > ours - 0.03, "{key}: {theirs} under {ours}");
+                    if theirs < ours + 0.03 {
+                        same += 1;
+                    } else {
+                        covered += 1;
+                    }
+                }
+            }
+        }
+        println!("ROOFS {shapes:?}, same {same}, covered {covered}");
+        let expected = [
+            (1, 43),
+            (2, 53),
+            (3, 85),
+            (5, 39),
+            (6, 83),
+            (7, 2),
+            (9, 10),
+            (13, 1),
+        ];
+        assert_eq!(shapes, BTreeMap::from(expected));
+        assert!(same > covered);
+        Ok(())
+    }
+
+    fn height_over([a, b, c]: &[Vec3; 3], [x, z]: [f32; 2]) -> Option<f32> {
+        let flat = |p: Vec3| Vec2::new(p.x, p.z);
+        let [u, v, at] = [flat(*b - *a), flat(*c - *a), Vec2::new(x, z) - flat(*a)];
+        let area = u.perp_dot(v);
+        let [s, t] = [at.perp_dot(v) / area, u.perp_dot(at) / area];
+        let inside = s >= -1e-4 && t >= -1e-4 && s + t <= 1.0001;
+        inside.then_some(a.y + (b.y - a.y) * s + (c.y - a.y) * t)
+    }
 
     #[test]
     #[ignore = "requires local Steam 1.67.2 game content"]
