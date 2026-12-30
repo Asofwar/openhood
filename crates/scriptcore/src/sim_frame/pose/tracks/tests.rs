@@ -3,6 +3,7 @@ use std::{borrow::Cow, cell::Cell};
 use anyhow::Result;
 use oh_anim::{ik, Skeleton, Transform};
 use oh_formats::{
+    clip::ZERO_TRANSLATION,
     morphs::BoneDelta,
     rig::{Bone, IkChain, Rig},
     types,
@@ -78,7 +79,7 @@ fn per_joint_coverage_survives_a_masked_crossfade_between_two_priorities() -> Re
     )];
     let plain = sample_pose(&skeleton, &samples, &bond, read)?;
     assert_eq!(reads.replace(0), 6);
-    let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &bond, read)?;
+    let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &bond, &[], read)?;
     assert_eq!(reads.get(), 6);
     assert_eq!(pose.local(), plain.local());
     assert_eq!(pose.world(), plain.world());
@@ -129,7 +130,7 @@ fn a_mask_of_another_size_covers_the_bones_it_has() -> Result<()> {
             }))
         };
         let samples = [sample(10, 1., 1., 1)];
-        let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &[], read)?;
+        let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &[], &[], read)?;
         assert_eq!(pose.local()[2].translation.y, expected);
         assert_eq!(tracks[0].mask.as_deref(), Some(&kept[..]));
     }
@@ -176,7 +177,7 @@ fn a_mirrored_sample_moves_the_other_hand_over_the_lower_layers() -> Result<()> 
         upper.mirror = mirror;
         upper.mask = sample(0, 0., 0., mask).mask;
         let samples = [sample(1, 0.5, 1., 0), upper];
-        let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &[], read)?;
+        let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &[], &[], read)?;
         let height = |joint: usize| pose.local()[joint].translation.y;
         assert_eq!(
             [height(1), height(2)],
@@ -222,6 +223,7 @@ fn a_higher_layer_without_targets_can_hide_a_lower_grip() -> Result<()> {
             &skeleton,
             &[sample(1, 1., 1., 0), sample(2, 0., 1., 1)],
             &[],
+            std::slice::from_ref(&chain),
             |key| {
                 Ok(Cow::Borrowed(if key.type_id == types::CLIP {
                     clip.as_slice()
@@ -248,7 +250,7 @@ fn a_higher_layer_without_targets_can_hide_a_lower_grip() -> Result<()> {
 #[test]
 fn zero_weight_samples_keep_their_binding_index_and_empty_input_is_valid() -> Result<()> {
     let (skeleton, clip) = linear_clip()?;
-    let (pose, empty) = sample_pose_with_tracks(&skeleton, &[], &[], |_| unreachable!())?;
+    let (pose, empty) = sample_pose_with_tracks(&skeleton, &[], &[], &[], |_| unreachable!())?;
     assert_eq!(pose.local(), skeleton.rest_pose()?.local());
     with_ik_layers(&empty, &[], |layers| {
         assert!(layers.is_empty());
@@ -259,8 +261,9 @@ fn zero_weight_samples_keep_their_binding_index_and_empty_input_is_valid() -> Re
         sample(1, 0.25, 1., 0),
         sample(1, 1., 1., 0),
     ];
-    let (pose, tracks) =
-        sample_pose_with_tracks(&skeleton, &samples, &[], |_| Ok(Cow::Borrowed(&clip[..])))?;
+    let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &[], &[], |_| {
+        Ok(Cow::Borrowed(&clip[..]))
+    })?;
     assert_eq!(pose.local()[2].translation.y, 2.5);
     assert_eq!(tracks.len(), 3);
     assert!(with_ik_layers::<()>(&tracks, &[vec![]], |_| unreachable!()).is_err());
@@ -280,4 +283,73 @@ fn zero_weight_samples_keep_their_binding_index_and_empty_input_is_valid() -> Re
         assert_eq!(layers[0].tracks[1].bindings[0].target, ik::Target::Joint(2));
         Ok(())
     })
+}
+
+/// The weight that a clip declares without keys is off, for the clips above it
+/// too. Other bones with the same declaration keep the rest pose.
+#[test]
+fn a_target_that_a_lower_clip_switches_off_stays_off_above_it() -> Result<()> {
+    const WEIGHT: usize = 2;
+    const OFFSET: usize = 3;
+    let skeleton = Skeleton::from_json(
+        br#"{"version":1,"joints":[
+            {"id":1,"name":"root"},
+            {"id":3,"name":"anchor","parent":1},
+            {"id":4,"name":"weight","parent":1,"rest":{"translation":[0,0,1]}},
+            {"id":5,"name":"offset","parent":1,"rest":{"translation":[0,0.5,0]}}
+        ]}"#,
+    )?;
+    let mut info = [None; 11];
+    info[0] = Some(WEIGHT);
+    let chain = IkChain {
+        bones: vec![0],
+        info,
+        slot: Some(1),
+        slot_offset: Some(OFFSET),
+        pole: None,
+        span: 0,
+    };
+    let plain = linear_clip()?.1;
+    // The same clip with two channels that have no keys, before its last keys.
+    let mut off = plain.clone();
+    let keys = off.len() - 16;
+    let mut rows = Vec::new();
+    for joint in [4, 5] {
+        for word in [0, joint, 0, 0, u32::from(ZERO_TRANSLATION) << 16] {
+            rows.extend(word.to_le_bytes());
+        }
+    }
+    off.splice(keys..keys, rows);
+    let mut patch = |at: usize, word: u32| off[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    patch(8, (plain.len() - 56 + 40) as u32);
+    for (at, word) in [(24, 3), (36, 116), (56, 116), (76, 116), (96, 116)] {
+        patch(56 + at, word);
+    }
+    let read = |key: oh_dbpf::Tgi| {
+        Ok(Cow::Borrowed(if key.instance == 2 {
+            off.as_slice()
+        } else {
+            plain.as_slice()
+        }))
+    };
+    let lower = SimSampleV1 {
+        clip_instance: 2,
+        ..sample(1, 0., 1., 0)
+    };
+    let chains = [chain];
+    let sampled = |samples: &[SimSampleV1]| {
+        let (pose, tracks) = sample_pose_with_tracks(&skeleton, samples, &[], &chains, read)?;
+        // What is drawn does not change.
+        assert_eq!(pose.local()[WEIGHT].translation.z, 1.);
+        for track in &tracks {
+            assert_eq!(track.local[OFFSET].translation.y, 0.5);
+        }
+        let weights = tracks.iter().map(|t| t.local[WEIGHT].translation.z);
+        anyhow::Ok(weights.collect::<Vec<_>>())
+    };
+    let upper = sample(2, 0., 1., 0);
+    assert_eq!(sampled(&[lower, upper])?, [0., 0.]);
+    // Without the lower clip the rest pose gives the weight.
+    assert_eq!(sampled(&[upper])?, [1.]);
+    Ok(())
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
-use oh_formats::clip as resource;
+use oh_formats::{clip as resource, rig::IkChain};
 use serde::Deserialize;
 
 use super::{skeleton::unit_rotation, Pose, Skeleton, Transform};
@@ -165,12 +165,14 @@ impl Clip {
         skeleton.evaluate_owned(local)
     }
 
-    /// Clears the translations that the resource declares without keys. The
-    /// weights of IK targets rely on it: with the rest pose a target the clip
-    /// has switched off would still pull. The pose that is drawn keeps the rest.
-    pub fn clear_unkeyed(&self, local: &mut [Transform]) {
+    /// Clears the weights of IK targets that the resource declares without keys:
+    /// with the rest pose a target the clip has switched off would still pull.
+    /// What the declaration means for other bones is not known.
+    pub fn clear_unkeyed_weights(&self, chains: &[IkChain], local: &mut [Transform]) {
         for &index in &self.unkeyed {
-            local[index].translation = Vec3::ZERO;
+            if chains.iter().any(|chain| chain.info.contains(&Some(index))) {
+                local[index].translation = Vec3::ZERO;
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 //! Finds the slots on other objects that the clips of a Sim hold on to.
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
@@ -8,8 +9,11 @@ use oh_anim::ik;
 use oh_dbpf::Tgi;
 
 use super::component_queries::playback::grips::{Grip, Grips, Holds};
-use super::{clip_pose, Reader};
+use super::{clip_pose, look_target, Reader};
 use crate::sim_frame::SimIkTargetV1;
+
+/// The chain that moves the root, by the rig of a Sim.
+pub(super) type Roots = RefCell<HashMap<Tgi, Option<u32>>>;
 
 /// The targets for the present place of `owner` and of what it holds. A Sim
 /// whose clips reach for nothing but itself has none.
@@ -40,6 +44,7 @@ fn clip_targets(
     };
     let first = found.len();
     let mut reaches_out = false;
+    let mut left_out = Vec::new();
     for chain in targets.chunk_by(|a, b| a.chain == b.chain) {
         let resolved: Result<Vec<_>> = chain
             .iter()
@@ -51,15 +56,40 @@ fn clip_targets(
                 found.extend(targets);
             }
             // The other targets of the chain would pull it elsewhere.
-            Err(error) => report(
-                grips.clip,
-                &format!("chain {} is left out: {error:#}", chain[0].chain),
-            ),
+            Err(error) => left_out.push((chain[0].chain, error)),
+        }
+    }
+    if !left_out.is_empty() {
+        // The limbs must not reach for a place that the root does not go to.
+        let root = root_chain(reader, owner);
+        let moves_root = |chain| root.map_or(true, |root| root == chain);
+        if let Some((chain, error)) = left_out.iter().find(|(chain, _)| moves_root(*chain)) {
+            found.truncate(first);
+            return report(grips.clip, &format!("chain {chain} of the root: {error:#}"));
+        }
+        for (chain, error) in left_out {
+            report(grips.clip, &format!("chain {chain} is left out: {error:#}"));
         }
     }
     if !reaches_out {
         found.truncate(first);
     }
+}
+
+/// The chain that moves the bones of all others. `None` if the rig of the Sim
+/// does not tell.
+fn root_chain(reader: &Reader, owner: u64) -> Option<u32> {
+    let &(rig, _) = reader.animation_rigs.get(&owner)?;
+    let mut roots = reader.ik_roots.borrow_mut();
+    *roots.entry(rig).or_insert_with(|| {
+        let bytes = look_target::resource(rig).ok()?;
+        let chains = oh_formats::rig::parse_with_ik(&bytes).ok()?.1;
+        let moves_all = |root: &oh_formats::rig::IkChain| {
+            let moved = root.bones[0]..=root.bones[0] + root.span;
+            chains.iter().all(|chain| moved.contains(&chain.bones[0]))
+        };
+        chains.iter().position(moves_all).map(|chain| chain as u32)
+    })
 }
 
 fn resolve(reader: &Reader, owner: u64, priority: u32, grip: &Grip) -> Result<SimIkTargetV1> {
@@ -133,6 +163,7 @@ mod tests {
     use super::super::component_queries::SavedComponents;
     use super::super::look_target::tests::{owner, rig};
     use super::super::{NativeObjects, SavedNativeReader, READERS, TEST_WORLD};
+    use super::{Grip, Grips, Holds};
     use crate::saved_sacs::{ActiveClip, EventNames, Listener, TrackChange};
     use crate::sim_frame::pose::tests::linear_clip;
 
@@ -271,6 +302,69 @@ mod tests {
         }
         assert!(targets(2, ticket(BICYCLE)).is_empty());
         assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn without_the_target_of_its_root_a_clip_reaches_for_nothing() -> Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        const NONE: u32 = u32::MAX;
+        const HAND: u32 = 0;
+        const ROOT: u32 = 1;
+        // The hand is the second bone, a child of the first.
+        let mut sim = rig();
+        sim.extend(2u32.to_le_bytes());
+        for bone in [1, 0] {
+            let chain = [1, bone].into_iter().chain([NONE; 14]).chain([0]);
+            sim.extend(chain.flat_map(u32::to_le_bytes));
+        }
+        let mut package = PackageWriter::new();
+        package.add(key(types::RIG, 7), &rig(), false)?;
+        package.add(key(types::RIG, 8), &sim, false)?;
+        let package = Package::from_bytes(package.finish()?)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let object = |guid| {
+            let mut object = owner();
+            object.guid = guid;
+            object.spatial.sim = guid == SIM;
+            object
+        };
+        let world = NativeObjects::from_saved([object(SIM), object(BICYCLE)])?;
+        let _mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let bicycle = (key(types::RIG, 7), false);
+        reader.animation_rigs.insert(BICYCLE, bicycle);
+        let chains = |reader: &super::Reader, hand, root| {
+            let grip = |chain, slot| Grip {
+                chain,
+                index: 0,
+                slot,
+                holds: Holds::Object(BICYCLE),
+            };
+            let grips = Grips {
+                clip: key(types::CLIP, 1),
+                targets: Ok(vec![grip(HAND, hand), grip(ROOT, root)]),
+            };
+            let mut found = Vec::new();
+            super::clip_targets(reader, SIM, 5, &grips, &mut found);
+            found.iter().map(|target| target.chain).collect::<Vec<_>>()
+        };
+        // Bone 3 is a slot of the bicycle, 99 is not.
+        assert_eq!(chains(reader, 3, 3), [HAND, ROOT]);
+        assert!(chains(reader, 99, 3).is_empty(), "the root is not known");
+        let known = (key(types::RIG, 8), false);
+        reader.animation_rigs.insert(SIM, known);
+        assert_eq!(chains(reader, 99, 3), [ROOT]);
+        assert!(chains(reader, 3, 99).is_empty());
         Ok(())
     }
 }

@@ -77,42 +77,59 @@ impl Rig {
         translations: &[JointTranslationV1],
         ik_targets: &[SimIkTargetV1],
     ) -> Result<Pose> {
+        if !ik_targets.is_empty() && self.chains.is_none() {
+            match self.read_chains(&read) {
+                Ok(chains) => self.chains = Some(chains),
+                Err(error) => self.without_ik(&error),
+            }
+        }
         let (skeleton, adjustments) = (&self.skeleton, &self.adjustments);
-        if ik_targets.is_empty() {
+        let chains = self.chains.as_ref().filter(|_| !ik_targets.is_empty());
+        let Some(chains) = chains else {
             let pose = (self.playing).sample_pose(skeleton, samples, adjustments, read)?;
             return pose::apply_joint_overrides(skeleton, pose, rotations, translations);
-        }
-        let (pose, tracks) =
-            (self.playing).sample_pose_with_tracks(skeleton, samples, adjustments, &read)?;
+        };
+        let (pose, tracks) = (self.playing).sample_pose_with_tracks(
+            skeleton,
+            samples,
+            adjustments,
+            chains,
+            &read,
+        )?;
         let pose = pose::apply_joint_overrides(skeleton, pose, rotations, translations)?;
-        match self.reach(&read, &pose, samples, &tracks, ik_targets) {
+        match self.reach(chains, &pose, samples, &tracks, ik_targets) {
             Ok(reached) => Ok(reached),
             Err(error) => {
-                if !std::mem::replace(&mut self.named, true) {
-                    eprintln!("A Sim keeps the pose of its clips without IK: {error:#}");
-                }
+                self.without_ik(&error);
                 Ok(pose)
             }
         }
     }
 
-    /// `pose` with the root and the limbs on the targets of the clips.
-    fn reach<'a>(
-        &mut self,
+    fn read_chains<'a>(
+        &self,
         read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    ) -> Result<Vec<rig::IkChain>> {
+        let key = self.key.context("a model without a rig")?;
+        Ok(rig::parse_with_ik(&read(key)?)?.1)
+    }
+
+    /// Every frame fails again, so a Sim is named once.
+    fn without_ik(&mut self, error: &anyhow::Error) {
+        if !std::mem::replace(&mut self.named, true) {
+            eprintln!("A Sim keeps the pose of its clips without IK: {error:#}");
+        }
+    }
+
+    /// `pose` with the root and the limbs on the targets of the clips.
+    fn reach(
+        &self,
+        chains: &[rig::IkChain],
         pose: &Pose,
         samples: &[SimSampleV1],
         tracks: &[pose::SampledTrack],
         ik_targets: &[SimIkTargetV1],
     ) -> Result<Pose> {
-        let chains = match &self.chains {
-            Some(chains) => chains,
-            None => {
-                let key = self.key.context("a model without a rig")?;
-                let chains = rig::parse_with_ik(&read(key)?)?.1;
-                self.chains.insert(chains)
-            }
-        };
         let mut bindings = vec![Vec::new(); samples.len()];
         for goal in ik_targets {
             let (chain, index) = (goal.chain as usize, goal.index as usize);

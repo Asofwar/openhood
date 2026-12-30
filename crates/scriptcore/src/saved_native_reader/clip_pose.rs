@@ -5,7 +5,7 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::{cell::RefCell, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use glam::Mat4;
 use oh_anim::{Pose, Skeleton};
 use oh_dbpf::Tgi;
@@ -13,8 +13,9 @@ use oh_dbpf::Tgi;
 use super::{look_target, scene_entry, Reader};
 use crate::sim_frame::{
     pose::{apply_joint_overrides, Playing},
-    JointTranslationV1, SimSampleV1,
+    JointRotationV1, JointTranslationV1, SimSampleV1,
 };
+use crate::time_controller::TimeController;
 
 /// The last pose of each object that plays a clip.
 pub(super) type Cache = RefCell<HashMap<u64, Memo>>;
@@ -165,12 +166,6 @@ pub(super) fn joint(reader: &Reader, guid: u64, bone: u32) -> Result<Option<Mat4
             return Ok(slot.map(|slot| posed.pose.world()[slot]));
         }
     }
-    let moved = (reader.components.get(&guid)).is_some_and(|c| !c.positions(rig).is_empty());
-    if moved || reader.time_controllers.contains_key(&guid) {
-        let rows = look_target::object_joint(reader, guid, rig, bone)?;
-        return Ok(rows
-            .map(|[x, y, z]| Mat4::from_cols_array_2d(&[x, y, z, [0., 0., 0., 1.]]).transpose()));
-    }
     let mut rests = reader.rest_poses.borrow_mut();
     let rest = match rests.entry(rig) {
         Entry::Occupied(entry) => entry.into_mut(),
@@ -181,7 +176,35 @@ pub(super) fn joint(reader: &Reader, guid: u64, bone: u32) -> Result<Option<Mat4
         }
     };
     let (skeleton, pose) = &*rest;
-    Ok(skeleton.slot(bone).map(|slot| pose.world()[slot]))
+    let Some(slot) = skeleton.slot(bone) else {
+        return Ok(None);
+    };
+    let component = reader.components.get(&guid);
+    let positions = component.map_or_else(Vec::new, |c| c.positions(rig));
+    let clock = reader.time_controllers.get(&guid);
+    if positions.is_empty() && clock.is_none() {
+        return Ok(Some(pose.world()[slot]));
+    }
+    let samples = component.and_then(|c| c.samples());
+    ensure!(
+        samples.map_or(true, |samples| samples.is_empty()),
+        "its target has a clip without a pose beside its moved bones"
+    );
+    let rotations = clock.map_or_else(|| Ok(Vec::new()), |clock| turned(clock, skeleton))?;
+    let pose = apply_joint_overrides(skeleton, pose.clone(), &rotations, &positions)?;
+    Ok(Some(pose.world()[slot]))
+}
+
+/// The hands of a clock at the present time of day.
+fn turned(clock: &TimeController, skeleton: &Skeleton) -> Result<Vec<JointRotationV1>> {
+    let tick = i64::try_from(crate::tasks::oh_task_now())?;
+    let seconds = crate::ambient_world::seconds_of_day(tick);
+    let bones = (0..).zip(skeleton.joints());
+    let turned = bones.filter_map(|(index, joint)| {
+        let rotation = clock.rotation_at(joint.id, seconds)?;
+        Some(JointRotationV1 { index, rotation })
+    });
+    Ok(turned.collect())
 }
 
 /// Every frame asks again, so an object is named once.
@@ -312,6 +335,68 @@ mod tests {
         assert!(playback::advance(0.1, 0.1));
         assert_eq!(moved(LOT), both[1..]);
         assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_on_a_moved_bone_does_not_read_the_rig_again() -> Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rig_key = Tgi {
+            type_id: types::RIG,
+            group: 3,
+            instance: 7,
+        };
+        let mut package = PackageWriter::new();
+        package.add(rig_key, &rig(), false)?;
+        let package = Package::from_bytes(package.finish()?)?;
+        let resources = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let object = |guid| {
+            let mut object = owner();
+            object.guid = guid;
+            object
+        };
+        let world = NativeObjects::from_saved([object(SHELF), object(VASE)])?;
+        let _mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            for guid in [SHELF, VASE] {
+                reader.animation_rigs.insert(guid, (rig_key, false));
+                let mut item = SavedComponents::created_object(true);
+                item.rig_request = Some(rig_key);
+                reader.components.insert(guid, item);
+            }
+            let mut clock = crate::time_controller::TimeController::default();
+            clock.rebind(rig_key, Some(vec![2, 3]));
+            clock.set_period(2, 7.)?;
+            reader.time_controllers.insert(VASE, clock);
+        }
+        transform::create(SHELF);
+        let mut place = [0; 12];
+        place[..4].copy_from_slice(&5f32.to_le_bytes());
+        transform::set(SHELF, 2, place, 0.);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let moved = reader.components[&SHELF].positions(rig_key);
+        assert_eq!(moved.len(), 1, "the bone does not move");
+        let place = |guid| super::joint(reader, guid, 3).map(Option::unwrap);
+        let expected = |guid| {
+            let rows = super::look_target::object_joint(reader, guid, rig_key, 3)?.unwrap();
+            anyhow::Ok(rows.map(|row| row[3]))
+        };
+        let both = [SHELF, VASE];
+        for guid in both {
+            let at = place(guid)?.w_axis.truncate();
+            assert!(at.abs_diff_eq(expected(guid)?.into(), 1e-5), "{at}");
+            assert!(super::joint(reader, guid, 99)?.is_none());
+        }
+        let before = [place(SHELF)?, place(VASE)?];
+        drop(resources);
+        assert!(expected(SHELF).is_err(), "the rig can still be read");
+        assert_eq!([place(SHELF)?, place(VASE)?], before);
         Ok(())
     }
 }

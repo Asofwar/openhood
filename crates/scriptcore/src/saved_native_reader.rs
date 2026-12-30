@@ -342,7 +342,10 @@ pub(crate) struct Reader {
     look_bindings: std::cell::RefCell<HashMap<u64, look_target::Target>>,
     #[cfg(native_stubs)]
     clip_poses: clip_pose::Cache,
+    #[cfg(native_stubs)]
     rest_poses: clip_pose::Rests,
+    #[cfg(native_stubs)]
+    ik_roots: ik_targets::Roots,
     #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
     #[cfg(native_stubs)]
@@ -1005,7 +1008,10 @@ impl SavedNativeReader {
             look_bindings: Default::default(),
             #[cfg(native_stubs)]
             clip_poses: Default::default(),
+            #[cfg(native_stubs)]
             rest_poses: Default::default(),
+            #[cfg(native_stubs)]
+            ik_roots: Default::default(),
             #[cfg(native_stubs)]
             slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]

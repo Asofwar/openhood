@@ -68,6 +68,7 @@ impl Sample {
                 skeleton,
                 &[sample],
                 &model.rig.adjustments,
+                &chains,
                 |asked| {
                     ensure!(asked == key, "unexpected additional pose resource");
                     Ok(Cow::Borrowed(data.as_ref()))
@@ -285,7 +286,7 @@ fn every_saved_outfit_can_take_a_portrait_pose() -> Result<()> {
             let grown = character.outfit.appearance.age_gender_species() & 0x70 != 0;
             let samples = if grown { &couple[..] } else { &[] };
             let (pose, tracks) =
-                abi::pose::sample_pose_with_tracks(&skeleton, samples, &adjustments, |key| {
+                abi::pose::sample_pose_with_tracks(&skeleton, samples, &adjustments, &[], |key| {
                     Ok(read(&vfs, key)?.into_owned().into())
                 })?;
             let mirrored = pose
