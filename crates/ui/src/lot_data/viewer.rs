@@ -83,6 +83,8 @@ struct WorldContextMesh {
     mesh: GpuMesh,
     bounds: [[f32; 3]; 2],
     lot: Option<u64>,
+    /// The tile that this distant land covers.
+    tile: Option<[u32; 2]>,
 }
 
 struct SeaSurface {
@@ -126,8 +128,27 @@ struct DistantWorldContext {
 
 /// A tile of the land, or the streets on it, at the two levels of detail.
 struct ExteriorTerrainChunk {
+    tile: [u32; 2],
     sparse: Option<WorldContextMesh>,
     dense: Option<WorldContextMesh>,
+}
+
+impl ExteriorTerrainChunk {
+    fn batch(
+        &self,
+        near: bool,
+        visible: impl Fn([[f32; 3]; 2]) -> bool,
+    ) -> Option<StaticBatch<'_>> {
+        let (first, second) = if near {
+            (&self.dense, &self.sparse)
+        } else {
+            (&self.sparse, &self.dense)
+        };
+        first
+            .as_ref()
+            .or(second.as_ref())?
+            .batch_if_visible(visible)
+    }
 }
 
 impl WorldContextMesh {
@@ -146,6 +167,7 @@ impl WorldContextMesh {
             mesh,
             bounds,
             lot: None,
+            tile: None,
         }
     }
 
@@ -490,8 +512,10 @@ pub struct OpenLot {
     /// Lets an edit replace the pond, unless the lot has no surroundings.
     pond: Option<pond::Pond>,
     pools: pools::PoolWater,
-    /// The streets on each exterior tile of the land, then those on all others.
+    /// The streets on each exterior tile of the land, then those on each other tile.
     streets: Vec<ExteriorTerrainChunk>,
+    /// The sharp land around the camera, away from the lot.
+    near_land: Option<near_land::NearLand>,
     minspec_shaders: bool,
     /// The pictures of the sky were looked for.
     sky_material_tried: bool,
@@ -1413,6 +1437,13 @@ fn prepare_open_lot(
         let structures = structures.as_ref().map(|(structures, _)| structures);
         furnish::name_missing_walls(&lot, structures, &mut structure_issues);
     }
+    let near_land = (world_ground.as_ref())
+        .zip(world_origin.zip(world_heading))
+        .zip(installed_settings)
+        .filter(|_| !distant_terrain.is_empty())
+        .map(|((ground, place), settings)| {
+            near_land::NearLand::new(ground, place, settings, &distant_terrain)
+        });
     let objects = furnished.viewed_placements(&lot, world_heading.unwrap_or_default())?;
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
@@ -1518,6 +1549,7 @@ fn prepare_open_lot(
         pond,
         pools,
         streets,
+        near_land,
         minspec_shaders,
         sky_material_tried: false,
         watched: true,
@@ -1604,6 +1636,7 @@ fn prepare_exterior_terrain(
         .iter()
         .map(|chunk| {
             Ok(ExteriorTerrainChunk {
+                tile: chunk.origin,
                 sparse: chunk.sparse.as_ref().map(upload).transpose()?,
                 dense: chunk.dense.as_ref().map(upload).transpose()?,
             })
@@ -1617,14 +1650,16 @@ fn exterior_terrain_batches(
     near_mask: u8,
     visible: impl Fn([[f32; 3]; 2]) -> bool,
 ) -> impl Iterator<Item = StaticBatch<'_>> {
-    chunks.iter().enumerate().filter_map(move |(index, chunk)| {
-        let tile = if near_mask & (1 << index) != 0 {
-            chunk.dense.as_ref().or(chunk.sparse.as_ref())
-        } else {
-            chunk.sparse.as_ref().or(chunk.dense.as_ref())
-        }?;
-        tile.batch_if_visible(&visible)
-    })
+    chunks
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, chunk)| chunk.batch(names(near_mask, index), &visible))
+}
+
+/// Whether the mask of near tiles names this one. It knows those of the lot only,
+/// which come first.
+fn names(near_mask: u8, index: usize) -> bool {
+    index < 8 && near_mask & (1 << index) != 0
 }
 
 fn prepare_distant_world(
@@ -1705,7 +1740,9 @@ fn prepare_distant_world(
                 &vec![None; chunk.mesh.parts.len()],
             )?;
             preview.bind_world_far_tile(gpu.0, &mut mesh, &atlas, chunk.origin)?;
-            Ok(WorldContextMesh::new(mesh, &chunk.mesh))
+            let mut tile = WorldContextMesh::new(mesh, &chunk.mesh);
+            tile.tile = Some(chunk.origin);
+            Ok(tile)
         })
         .collect::<Result<Vec<_>>>()?;
     let remaining_bytes = neighbors.remaining_bytes;
@@ -1808,21 +1845,30 @@ fn prepare_streets(
         bytes <= budget,
         "streets exceed the remaining world context budget"
     );
+    let chunks = upload_streets((device, queue), preview, &streets)?;
+    Ok(Some((chunks, bytes)))
+}
+
+fn upload_streets(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+    streets: &installed::roads::PreparedRoads,
+) -> Result<Vec<ExteriorTerrainChunk>> {
     let materials = preview.upload_images(device, queue, &streets.textures);
     let assignments: Vec<_> = (0..streets.textures.len()).map(Some).collect();
     let upload = |prepared: &PreparedMesh| -> Result<WorldContextMesh> {
         let mesh = preview.upload(device, prepared, &materials, &assignments)?;
         Ok(WorldContextMesh::new(mesh, prepared))
     };
-    let chunks = (streets.chunks.iter())
+    (streets.chunks.iter())
         .map(|chunk| {
             Ok(ExteriorTerrainChunk {
+                tile: chunk.tile,
                 sparse: chunk.sparse.as_ref().map(upload).transpose()?,
                 dense: chunk.dense.as_ref().map(upload).transpose()?,
             })
         })
-        .collect::<Result<_>>()?;
-    Ok(Some((chunks, bytes)))
+        .collect()
 }
 
 fn plan_neighborhood_lods(
@@ -2106,6 +2152,7 @@ pub use rebuild::{LiveSurfaces, LotRebuild, Rebuilt, RebuiltBuilding};
 mod floor_marks;
 mod indicators;
 mod mirrors;
+mod near_land;
 mod photo;
 mod picking;
 mod pond;
@@ -2122,6 +2169,7 @@ pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, Obj
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
+pub use near_land::{LandJob, LandPiece};
 pub use photo::PhotoView;
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
@@ -3028,6 +3076,9 @@ impl OpenLot {
             .as_mut()
             .filter(|_| !cas)
             .map(|selection| selection.update(gpu.1, &self.terrain, camera));
+        if let Some(land) = self.near_land.as_mut().filter(|_| !cas) {
+            land.look(camera);
+        }
         let uses_distant_terrain = !cas
             && options.light.shadows
             && (self
@@ -3243,16 +3294,17 @@ impl OpenLot {
                     world_terrain_near_chunks.unwrap_or_default(),
                     |bounds| view.aabb_visible(bounds),
                 ));
+                capture_surfaces.extend(near_land::distant_batches(
+                    (&self.distant_terrain, self.near_land.as_ref()),
+                    |bounds| view.aabb_visible(bounds),
+                ));
                 capture_surfaces.extend(
-                    self.distant_terrain
-                        .iter()
-                        .chain(&self.neighborhood_lods)
-                        .filter_map(|mesh| {
-                            mesh.batch_if_visible(|bounds| view.aabb_visible(bounds))
-                        }),
+                    (self.neighborhood_lods.iter()).filter_map(|mesh| {
+                        mesh.batch_if_visible(|bounds| view.aabb_visible(bounds))
+                    }),
                 );
-                capture_surfaces.extend(exterior_terrain_batches(
-                    &self.streets,
+                capture_surfaces.extend(near_land::street_batches(
+                    (&self.streets, self.near_land.as_ref()),
                     world_terrain_near_chunks.unwrap_or_default(),
                     |bounds| view.aabb_visible(bounds),
                 ));
@@ -3505,14 +3557,15 @@ impl OpenLot {
                     world_terrain_near_chunks.unwrap_or_default(),
                     shows,
                 ));
+                reflected.extend(near_land::distant_batches(
+                    (&self.distant_terrain, self.near_land.as_ref()),
+                    shows,
+                ));
                 reflected.extend(
-                    self.distant_terrain
-                        .iter()
-                        .chain(&self.neighborhood_lods)
-                        .filter_map(|mesh| mesh.batch_if_visible(shows)),
+                    (self.neighborhood_lods.iter()).filter_map(|mesh| mesh.batch_if_visible(shows)),
                 );
-                reflected.extend(exterior_terrain_batches(
-                    &self.streets,
+                reflected.extend(near_land::street_batches(
+                    (&self.streets, self.near_land.as_ref()),
                     world_terrain_near_chunks.unwrap_or_default(),
                     shows,
                 ));
@@ -3594,9 +3647,10 @@ impl OpenLot {
                     world_terrain_near_chunks.unwrap_or_default(),
                     |bounds| frustum.aabb_visible(bounds),
                 ));
-                surfaces.extend(self.distant_terrain.iter().filter_map(|mesh| {
-                    mesh.batch_if_visible(|bounds| frustum.aabb_visible(bounds))
-                }));
+                surfaces.extend(near_land::distant_batches(
+                    (&self.distant_terrain, self.near_land.as_ref()),
+                    |bounds| frustum.aabb_visible(bounds),
+                ));
                 world_terrain_shadow_casters = surfaces.len() - local_count;
                 // Submit before uploading the main camera's instances into the shared buffers.
                 let shadow =
@@ -3624,12 +3678,12 @@ impl OpenLot {
             |bounds| camera.aabb_visible(bounds),
         ));
         let overlap_end = surfaces.len();
-        surfaces.extend(
-            self.distant_terrain
-                .iter()
-                .filter(|_| !cas)
-                .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
-        );
+        if !cas {
+            surfaces.extend(near_land::distant_batches(
+                (&self.distant_terrain, self.near_land.as_ref()),
+                |bounds| camera.aabb_visible(bounds),
+            ));
+        }
         let distant_world_terrain_mesh_draws = surfaces.len() - overlap_end;
         let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
         let local_and_terrain_count = surfaces.len();
@@ -3646,14 +3700,16 @@ impl OpenLot {
         );
         let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
         let before_streets = surfaces.len();
-        surfaces.extend(
-            exterior_terrain_batches(
-                if cas { &[] } else { &self.streets },
-                world_terrain_near_chunks.unwrap_or_default(),
-                |bounds| camera.aabb_visible(bounds),
-            )
-            .inspect(|_| self.picking.surface(Surface::Street)),
-        );
+        if !cas {
+            surfaces.extend(
+                near_land::street_batches(
+                    (&self.streets, self.near_land.as_ref()),
+                    world_terrain_near_chunks.unwrap_or_default(),
+                    |bounds| camera.aabb_visible(bounds),
+                )
+                .inspect(|_| self.picking.surface(Surface::Street)),
+            );
+        }
         let streets_drawn = surfaces.len() > before_streets;
         let sea = self
             .sea
