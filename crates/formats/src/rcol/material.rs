@@ -25,6 +25,7 @@ const DIFFUSE: u32 = 0x637d_aa05;
 const CONTOUR_SMOOTHING: u32 = 0x1e27_dccd;
 /// Distance in metres up to which a glow keeps its strength.
 const FADE_DISTANCE: u32 = 0x9572_10ea;
+const NOISE_MAP_SCALE: u32 = 0x5e86_dea1;
 
 /// MATD parameters used by the Plumbob technique. The model supplies both
 /// its motion and its optical properties, even without texture references.
@@ -246,14 +247,7 @@ impl Material {
         graph: &Rcol<'_>,
         data: &[u8],
     ) -> Result<Surface, Error> {
-        let mut header = Reader::tagged(data, b"MATD", "MATD")?;
-        let version = header.word()?;
-        header.skip(4)?;
-        let shader = header.word()?;
-        header.skip(4)?;
-        if version >= 0x103 {
-            header.skip(8)?;
-        }
+        let (shader, header) = material_header(data)?;
         let mut surface = Surface {
             shader: (shader != 0).then_some(shader),
             indicator: (shader == INDICATOR_SHADER)
@@ -416,6 +410,32 @@ pub(crate) fn parameters(
     }))
 }
 
+/// The parameter block of a MATD chunk, after its header.
+fn material_header(data: &[u8]) -> Result<(u32, Reader<'_>), Error> {
+    let mut header = Reader::tagged(data, b"MATD", "MATD")?;
+    let version = header.word()?;
+    header.skip(4)?;
+    let shader = header.word()?;
+    header.skip(4)?;
+    if version >= 0x103 {
+        header.skip(8)?;
+    }
+    Ok((shader, header))
+}
+
+/// `NoiseMapScale`, if the material has a usable one.
+pub(super) fn noise_map_scale(data: &[u8]) -> Result<Option<f32>, Error> {
+    let (_, header) = material_header(data)?;
+    for parameter in parameters(header.remaining())? {
+        let mut parameter = parameter?;
+        if (parameter.hash, parameter.kind, parameter.words) == (NOISE_MAP_SCALE, 1, 1) {
+            let metres = f32::from_le_bytes(parameter.value.array()?);
+            return Ok((metres.is_finite() && metres > 0.).then_some(metres));
+        }
+    }
+    Ok(None)
+}
+
 fn read_components(reader: &mut Reader<'_>, components: &mut [f32]) -> Result<(), Error> {
     for component in components {
         let value = f32::from_le_bytes(reader.array()?);
@@ -466,6 +486,19 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn the_noise_map_scale_is_read_only_when_it_is_usable() {
+        let read = |metres: f32| {
+            let words = [metres.to_bits()];
+            let bytes = matd(1, EMPTY_KEY, Some((NOISE_MAP_SCALE, 1, &words)));
+            noise_map_scale(&bytes).unwrap()
+        };
+        assert_eq!(read(20.), Some(20.));
+        assert_eq!(read(0.), None);
+        assert_eq!(read(f32::NAN), None);
+        assert_eq!(noise_map_scale(&matd(1, EMPTY_KEY, None)).unwrap(), None);
     }
 
     #[test]

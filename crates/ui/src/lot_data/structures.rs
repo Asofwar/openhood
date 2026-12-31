@@ -150,6 +150,17 @@ pub struct Structures {
     lightmap_anchors: Vec<LightmapAnchor>,
     /// Materials sampling the lot's distance-model atlas.
     baked: BTreeSet<u32>,
+    /// What colors the materials of roofs that show their product.
+    noise: BTreeMap<u32, RoofNoise>,
+}
+
+/// The map that gives a roof product its color. The atlas of the product is mostly
+/// gray: the original multiplies it by this map, laid over the lot from above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RoofNoise {
+    pub texture: Tgi,
+    /// The map repeats after this distance.
+    pub metres: f32,
 }
 
 /// Surface textures on the GPU by key, so that a change of the building
@@ -233,6 +244,10 @@ impl Structures {
         (self.materials.iter())
             .filter(|material| used.contains(&material.id))
             .filter_map(|material| Some(material.texture?.0))
+            .chain(
+                (self.noise.iter())
+                    .filter_map(|(id, noise)| used.contains(id).then_some(noise.texture)),
+            )
             .collect()
     }
 
@@ -256,7 +271,7 @@ impl Structures {
         queue: &wgpu::Queue,
         renderer: &PreviewRenderer,
         known: &mut SurfaceImages,
-        load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
+        mut load_texture: impl FnMut(Tgi) -> Result<PreparedTexture>,
     ) -> Result<(GpuMesh, TextureErrors)> {
         let used: BTreeSet<_> = self.parts.iter().map(|part| part.material).collect();
         let keys: BTreeMap<_, _> = (self.materials.iter())
@@ -271,7 +286,7 @@ impl Structures {
             .copied()
             .filter(|id| !held.contains_key(id))
             .collect();
-        let (images, errors) = load_lot_images(&self.materials, &missing, load_texture);
+        let (images, mut errors) = load_lot_images(&self.materials, &missing, &mut load_texture);
         let slots: BTreeMap<_, _> = keys
             .keys()
             .enumerate()
@@ -284,7 +299,7 @@ impl Structures {
             .collect();
         // The distance-model atlas stores its colors without sRGB encoding like the
         // other baked lot atlases.
-        let images: Vec<_> = keys
+        let mut images: Vec<_> = keys
             .iter()
             .map(|(id, key)| {
                 if let Some(image) = held.get(id) {
@@ -301,6 +316,27 @@ impl Structures {
                 image
             })
             .collect();
+        for (id, noise) in &self.noise {
+            // The replacement for an unreadable atlas keeps its plain color.
+            let Some(&slot) = slots.get(id).filter(|_| !errors.contains_key(id)) else {
+                continue;
+            };
+            let map = match known.images.get(&noise.texture) {
+                Some(map) => map.clone(),
+                None => match load_texture(noise.texture) {
+                    Ok(data) => {
+                        let map = renderer.upload_image(device, queue, &data);
+                        known.keep(noise.texture, &map);
+                        map
+                    }
+                    Err(error) => {
+                        errors.insert(*id, format!("roof color map: {error:#}"));
+                        continue;
+                    }
+                },
+            };
+            images[slot] = renderer.color_by_noise(device, &images[slot], &map, noise.metres);
+        }
         let materials = renderer.bind_images(&images);
         let mut gpu = renderer.upload(device, &self.mesh, &materials, &assignments)?;
         let lighting: Vec<_> = self.parts.iter().map(|part| part.lighting).collect();
@@ -621,6 +657,8 @@ pub(super) struct RoofDetails {
     /// Original flat covering by floor id, tile coordinates and sector mask.
     pub flat: BTreeMap<u32, ([u32; 3], u8)>,
     pub surfaces: Vec<RoofSurface>,
+    /// What colors the slopes with the texture of their product, by material id.
+    pub noise: BTreeMap<u32, RoofNoise>,
     pub walls: Vec<RoofWalls>,
     /// Near gable ends drawn as finished walls with a sloped cap.
     pub near: Vec<GableWall>,
@@ -1243,6 +1281,7 @@ pub(super) fn prepare_with_openings(
             .fold(f32::INFINITY, f32::min),
         lightmap_anchors,
         baked,
+        noise: roofs.noise.clone(),
     }))
 }
 

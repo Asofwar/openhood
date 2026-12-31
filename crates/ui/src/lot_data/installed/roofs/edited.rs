@@ -4,7 +4,8 @@
 
 use super::{
     ensure, AssetKey, BTreeMap, BTreeSet, Context, GableWall, Gables, LotSpec, MaterialSpec, Piece,
-    Profiles, Result, RoofDetails, RoofSurface, RoofWallFace, Tgi, UpperEdge, Vec2, Vec3,
+    Profiles, Result, RoofDetails, RoofNoise, RoofSurface, RoofWallFace, Tgi, UpperEdge, Vec2,
+    Vec3,
 };
 
 type Point = [f32; 3];
@@ -17,7 +18,7 @@ pub(super) fn append(
     id: u32,
     level: u32,
     piece: Piece,
-    texture: Tgi,
+    (texture, noise): (Tgi, Option<RoofNoise>),
     atlas: bool,
 ) -> Result<()> {
     ensure!(!details.pieces.contains_key(&id), "duplicate edited roof");
@@ -38,11 +39,9 @@ pub(super) fn append(
     ensure!(!shell.faces.is_empty(), "empty edited roof");
     let color = [128, 128, 128, 255];
     let texture = Some(AssetKey(texture));
-    let material = if let Some(found) = lot
-        .materials
-        .iter()
-        .find(|m| m.color == color && m.texture == texture)
-    {
+    let material = if let Some(found) = lot.materials.iter().find(|m| {
+        m.color == color && m.texture == texture && details.noise.get(&m.id) == noise.as_ref()
+    }) {
         found.id
     } else {
         let id = match lot.materials.iter().map(|m| m.id).max() {
@@ -50,6 +49,7 @@ pub(super) fn append(
             None => 0,
         };
         lot.materials.push(MaterialSpec { id, color, texture });
+        details.noise.extend(noise.map(|noise| (id, noise)));
         id
     };
     details.pieces.insert(id, piece);
@@ -386,7 +386,7 @@ mod tests {
             group: 7,
             instance: 91,
         };
-        append(&mut lot, &mut details, 5, 2, piece(1), key, true)?;
+        append(&mut lot, &mut details, 5, 2, piece(1), (key, None), true)?;
         let roof = &details.surfaces[0];
         let material = lot
             .materials
@@ -459,11 +459,42 @@ mod tests {
         };
         let count = lot.materials.len();
         for kind in [8, 13] {
-            append(&mut lot, &mut details, kind, 2, piece(kind), key, false)?;
+            append(
+                &mut lot,
+                &mut details,
+                kind,
+                2,
+                piece(kind),
+                (key, None),
+                false,
+            )?;
         }
         assert_eq!(lot.materials.len(), count + 1);
         assert_eq!(details.surfaces.len(), 2);
         assert_eq!(details.surfaces[0].material, details.surfaces[1].material);
+        // Products of one atlas differ in the map that colors it.
+        let noise = RoofNoise {
+            texture: Tgi {
+                instance: 93,
+                ..key
+            },
+            metres: 20.,
+        };
+        for id in [20, 21] {
+            append(
+                &mut lot,
+                &mut details,
+                id,
+                2,
+                piece(2),
+                (key, Some(noise)),
+                false,
+            )?;
+        }
+        assert_eq!(lot.materials.len(), count + 2);
+        let colored = details.surfaces[2].material;
+        assert_eq!(details.surfaces[3].material, colored);
+        assert_eq!(details.noise, BTreeMap::from([(colored, noise)]));
         Ok(())
     }
 }

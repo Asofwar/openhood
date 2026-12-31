@@ -1687,6 +1687,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_roof_has_the_color_of_its_noise_map_with_and_without_a_light_map() -> Result<()> {
+        let raw = Some(GammaCurve::new([1e6; 3])?);
+        let roof = |rgb: Option<[u8; 3]>, mapped: bool| {
+            drawn(None, raw, |(device, queue), preview, mesh| {
+                if let Some([r, g, b]) = rgb {
+                    let image = |data| PreparedTexture {
+                        size: [1, 1],
+                        row_pitch: 4,
+                        layout: PixelLayout::Rgba8,
+                        data,
+                    };
+                    let atlas = preview.upload_image(device, queue, &image(vec![255; 4]));
+                    let noise = preview.upload_image(device, queue, &image(vec![r, g, b, 255]));
+                    let roof = preview.color_by_noise(device, &atlas, &noise, 5.);
+                    mesh.materials = preview.bind_images([&roof]);
+                }
+                if !mapped {
+                    return Ok(());
+                }
+                let map = preview.upload_lightmap(device, queue, [1, 1], &[[0, 0, 0, 255]])?;
+                let part = Some(InteriorLightmapPart {
+                    lightmap: 0,
+                    room: None,
+                    ambient: [0.; 3],
+                    uv_scale: 1.,
+                    shows: LightmapUse::Roof,
+                });
+                let uvs = [[0.; 2]; 8];
+                preview.set_mesh_interior_lightmaps(device, mesh, &uvs, &[&map], &[part, None])
+            })
+        };
+        for mapped in [false, true] {
+            let [open, ..] = roof(None, mapped)?;
+            assert!(open > 40);
+            let [r, g, b, _] = roof(Some([255, 188, 0]), mapped)?;
+            // The sRGB value 188 is half of the light.
+            let half = f32::from(open) / 2.;
+            assert!(r.abs_diff(open) <= 1 && b == 0, "{r} {g} {b} of {open}");
+            assert!((f32::from(g) - half).abs() <= 2., "{g} instead of {half}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_hidden_batch_keeps_only_its_shadow() {
         for (opacity, blends, color) in [
             (0., false, false),
