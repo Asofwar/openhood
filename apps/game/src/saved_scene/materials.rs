@@ -5,9 +5,9 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::PreparedTexture;
 use oh_scriptcore::model_frame::materials::{
-    FadedModelV1, GeometryStateV1, ObjectMaterialV1, ObjectOverlayV1, SurfaceMaterialV1,
-    VisitFadedModelsV1, VisitGeometryStatesV1, VisitObjectMaterialsV1, VisitObjectOverlaysV1,
-    VisitSuppressedModelsV1, VisitSurfaceMaterialsV1,
+    FadedModelV1, GeometryStateV1, ObjectMaterialV1, ObjectOverlayV1, RugOrderV1,
+    SurfaceMaterialV1, VisitFadedModelsV1, VisitGeometryStatesV1, VisitObjectMaterialsV1,
+    VisitObjectOverlaysV1, VisitRugOrderV1, VisitSuppressedModelsV1, VisitSurfaceMaterialsV1,
 };
 use oh_scriptcore::ui_image_frame::VisitUiImageBytesV1;
 use oh_ui::lot_data::viewer::{CreatedModel, ObjectMaterial, ObjectOverlay, SurfaceMaterial};
@@ -21,6 +21,7 @@ pub(super) struct Source {
     geometry: VisitGeometryStatesV1,
     bytes: VisitUiImageBytesV1,
     surfaces: VisitSurfaceMaterialsV1,
+    rugs: VisitRugOrderV1,
 }
 
 pub(super) fn load(library: &libloading::Library) -> Result<Source> {
@@ -50,7 +51,11 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     let surfaces =
         unsafe { library.get::<VisitSurfaceMaterialsV1>(b"oh_saved_visit_surface_materials_v1") }
             .context("find the building material visitor")?;
+    // SAFETY: the same DLL lends one row at a time during the call.
+    let rugs = unsafe { library.get::<VisitRugOrderV1>(b"oh_saved_visit_rug_order_v1") }
+        .context("find the rug order visitor")?;
     Ok(Source {
+        rugs: *rugs,
         surfaces: *surfaces,
         bytes: *bytes,
         colors: *visit,
@@ -62,6 +67,19 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
 }
 
 impl Source {
+    /// The rugs that lie on others, with the number of those under each.
+    pub(super) fn rugs(&self, previous: u64) -> (u64, Vec<(u64, u16)>) {
+        extern "system" fn collect(context: *mut c_void, row: *const RugOrderV1) {
+            // SAFETY: the synchronous provider borrows each row through this callback.
+            let (rows, row) = unsafe { (&mut *context.cast::<Vec<(u64, u16)>>(), *row) };
+            rows.push((row.guid, u16::try_from(row.under).unwrap_or(u16::MAX)));
+        }
+        let mut rows = Vec::new();
+        let context = std::ptr::from_mut(&mut rows).cast();
+        let revision = (self.rugs)(previous, Some(collect), context);
+        (revision, rows)
+    }
+
     pub(super) fn surfaces(&self, lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterial>) {
         extern "system" fn collect(context: *mut c_void, source: *const SurfaceMaterialV1) {
             // SAFETY: the synchronous provider borrows each row through this callback.

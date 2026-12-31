@@ -8,12 +8,12 @@ use crate::{
     download_content::{source::Reader, streams::Transfer},
     route_search::height::foundation::deck_bytes,
     save_resource_scope as scope,
-    saved_native_reader::inventory as native,
+    saved_native_reader::{inventory as native, rug_order},
 };
 use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::{
     floors::{deck_foundation_key, height_grid_key},
-    managers::{place_chimneys, CHIMNEYS_TYPE},
+    managers::{place_chimneys, place_rugs, CHIMNEYS_TYPE, RUGS_TYPE},
     move_modular_stairs, parse_description, Description, MODULAR_STAIRS_TYPE,
 };
 use std::{borrow::Cow, collections::BTreeMap, ffi::c_void};
@@ -137,6 +137,27 @@ fn name_chimneys(edits: &mut Layers, lot: u64, created: &[u64]) -> bool {
     }
 }
 
+/// The rugs name their objects as the chimneys do. Without a readable list the
+/// rugs are laid in the order in which they come.
+fn name_rugs(edits: &mut Layers, lot: u64, fit: &Fit, created: &[u64]) {
+    let Some(rugs) = edits.get_mut(&key(RUGS_TYPE, lot)) else {
+        return;
+    };
+    let turn = |[x, z, end_x, end_z]: [u8; 4]| {
+        let [a, b] = [[x, z], [end_x, end_z]].map(|point| fit.point(point.map(f32::from)));
+        let [low, high] = [f32::min, f32::max].map(|pick| [pick(a[0], b[0]), pick(a[1], b[1])]);
+        [low[0], low[1], high[0], high[1]].map(|v| v as u8)
+    };
+    let placed = |bytes: &mut Vec<u8>| place_rugs(bytes, created, turn);
+    *rugs = match rugs.as_mut().map(placed).transpose() {
+        Ok(rugs) => rugs,
+        Err(error) => {
+            eprintln!("LOT_FAIL check=rugs lot={lot:016X}: {error}");
+            None
+        }
+    };
+}
+
 pub(in crate::download_content) fn restore(
     id: u64,
     lot: u64,
@@ -179,6 +200,7 @@ pub(in crate::download_content) fn restore(
     transfer.keys = script.global;
     name_stairs(&mut edits, lot, &fit, &saved_ids, &transfer.ids);
     name_chimneys(&mut edits, lot, &transfer.ids);
+    name_rugs(&mut edits, lot, &fit, &transfer.ids);
     let Ok(next) = package.with_overlay(edits) else {
         objects::cancel(created);
         return None;
@@ -189,6 +211,7 @@ pub(in crate::download_content) fn restore(
         objects::cancel(created);
         return None;
     }
+    rug_order::reload(lot);
     native::finish_lot(lot, &created);
     Some(fit.turn)
 }

@@ -357,6 +357,40 @@ fn a_rug_that_cannot_be_placed_does_not_hide_the_next_one() {
     });
 }
 
+/// The load and each step look for rugs too, before the order does.
+#[test]
+fn a_rug_that_something_else_found_first_is_still_laid_in_order() {
+    use crate::saved_native_reader::{footsteps::Rugs, rug_order};
+    with_floor(|package| {
+        let [lower, upper] = [created(vec![area(5, 0)]), created(vec![area(5, 0)])];
+        set_object_position(lower, HERE);
+        set_object_position(upper, HERE);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.rugs = Rugs::known(vec![lower, upper]);
+            rug_order::settle(reader, package);
+        }
+        let order = || {
+            let rugs = rug_order::of_lot(LOT).into_iter();
+            rugs.map(|rug| (rug.id, rug.order)).collect::<Vec<_>>()
+        };
+        assert_eq!(order(), [(lower, 0), (upper, 1)]);
+        let [x, y, z] = HERE;
+        set_object_position(lower, [x + 0.01, y, z]);
+        assert_eq!(order(), [(upper, 0), (lower, 1)]);
+
+        // A frame without a change is no write that stops a route search.
+        // Another test may write at the same time, so one quiet look will do.
+        let (revision, _) = rug_order::snapshot(0);
+        assert!((0..1000).any(|_| {
+            let writes = READERS.writes();
+            assert_eq!(rug_order::snapshot(revision), (revision, Vec::new()));
+            READERS.writes() == writes
+        }));
+    });
+}
+
 #[test]
 fn a_hidden_or_disabled_or_destroyed_object_frees_its_cells() {
     with_floor(|package| {

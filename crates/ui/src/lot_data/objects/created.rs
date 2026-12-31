@@ -43,6 +43,11 @@ impl Placement {
         }
     }
 
+    /// The transform of the pose, without the light of a room.
+    fn upright(&self) -> Instance {
+        placement_instance(self.position, self.scale, self.yaw, self.tilt).with_rug_layer(self.rug)
+    }
+
     /// Whether the pose is a new one.
     fn set_pose(&mut self, pose: Pose) -> bool {
         if self.pose() == pose {
@@ -54,7 +59,7 @@ impl Placement {
         self.tilt = tilt;
         self.level = level;
         self.in_room = in_room;
-        self.transform = placement_instance(point, self.scale, yaw, tilt);
+        self.transform = self.upright();
         self.light_generation = None;
         true
     }
@@ -65,7 +70,7 @@ impl Placement {
             self.transform =
                 Instance::meteor_shadow(self.position.to_array(), scale, basis.to_cols_array_2d());
         } else if self.transform.is_meteor_shadow() {
-            self.transform = placement_instance(self.position, self.scale, self.yaw, self.tilt);
+            self.transform = self.upright();
         } else {
             return;
         }
@@ -74,6 +79,28 @@ impl Placement {
 }
 
 impl LotObjects {
+    /// Reads how many rugs lie under each rug that lies on another one. The
+    /// reader gets the last revision and has no rows while it holds.
+    pub(in crate::lot_data) fn refresh_rugs(
+        &mut self,
+        read: impl FnOnce(u64) -> (u64, Vec<(u64, u16)>),
+    ) {
+        let (revision, rows) = read(self.rugs.0);
+        if revision == self.rugs.0 {
+            return;
+        }
+        self.rugs = (revision, rows.into_iter().collect());
+        for placement in &mut self.placements {
+            let guid = placement.native_id;
+            let under = guid.and_then(|guid| self.rugs.1.get(&guid)).copied();
+            let under = under.unwrap_or(0);
+            if placement.rug != under {
+                placement.rug = under;
+                placement.transform = placement.transform.with_rug_layer(under);
+            }
+        }
+    }
+
     pub(in crate::lot_data) fn set_created_models(
         &mut self,
         nodes: &[CreatedPlacement],
@@ -166,6 +193,7 @@ impl LotObjects {
             let lod = (before.as_ref())
                 .filter(|p| p.key == node.key)
                 .and_then(|p| p.lod);
+            let rug = self.rugs.1.get(&node.guid).copied().unwrap_or(0);
             let mut placement = Placement {
                 native_id: Some(node.guid),
                 allow_hiding: node.allow_hiding,
@@ -178,7 +206,9 @@ impl LotObjects {
                 scale: node.scale,
                 yaw: node.yaw,
                 tilt: node.tilt,
-                transform: placement_instance(node.position, node.scale, node.yaw, node.tilt),
+                rug,
+                transform: placement_instance(node.position, node.scale, node.yaw, node.tilt)
+                    .with_rug_layer(rug),
                 lod,
                 diffuse: None,
             };
@@ -354,6 +384,51 @@ mod tests {
         assert_eq!(objects.set_created_models(&[])?, count);
         assert_eq!(objects.placements[0].position, original.position);
         assert_eq!(objects.placements[0].yaw, original.yaw);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rug_keeps_its_place_in_the_order_when_it_moves() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let saved = objects.placements[0].clone();
+        objects.bind_native_ids(&BTreeMap::from([(saved.id, 77)]), &BTreeSet::new());
+        let last = objects.placements.len();
+        let rug = |guid, x| CreatedPlacement {
+            guid,
+            handle: 130,
+            key: saved.key,
+            catalog: None,
+            parent: None,
+            position: saved.position + Vec3::X * x,
+            scale: saved.scale,
+            yaw: saved.yaw,
+            tilt: None,
+            level: saved.level,
+            in_room: saved.in_room,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let layer = |objects: &LotObjects, index: usize, under| {
+            let p = &objects.placements[index];
+            let plain = placement_instance(p.position, p.scale, p.yaw, p.tilt);
+            assert_eq!(
+                format!("{:?}", p.transform),
+                format!("{:?}", plain.with_rug_layer(under)),
+                "{index}"
+            );
+        };
+        objects.refresh_rugs(|previous| (previous + 4, vec![(77, 2), (78, 1)]));
+        layer(&objects, 0, 2);
+        // One rug is bought and the saved one moves.
+        objects.set_created_models(&[rug(78, 0.), rug(77, 1.)])?;
+        layer(&objects, 0, 2);
+        layer(&objects, last, 1);
+        objects.refresh_rugs(|previous| (previous, Vec::new()));
+        layer(&objects, 0, 2);
+        objects.refresh_rugs(|previous| (previous + 1, vec![(78, 3)]));
+        layer(&objects, 0, 0);
+        layer(&objects, last, 3);
         Ok(())
     }
 

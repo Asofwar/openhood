@@ -193,6 +193,7 @@ impl LiveSceneSources {
             |previous| self.materials.surfaces(lot_id, previous),
             |key| self.materials.design_image(key),
         )?;
+        lot.refresh_rugs(|previous| self.materials.rugs(previous));
         lot.refresh_roofs(device, |previous, ids, rises, curve, tiles, erased| {
             let target = RoofBuffersV1 {
                 count: ids.len(),

@@ -1592,7 +1592,9 @@ impl NativeObjects {
     /// A new object always gets a higher handle than all before it.
     pub fn iter_from(&self, first: u32) -> impl Iterator<Item = (u32, &NativeObjectState)> {
         let skipped = first.saturating_sub(self.first_handle) as usize;
-        let saved = (self.first_handle..).zip(&self.by_handle).skip(skipped);
+        // Skipping in the slice keeps a look for new objects free of the old ones.
+        let rest = self.by_handle.get(skipped..).unwrap_or_default();
+        let saved = (first.max(self.first_handle)..).zip(rest);
         let dynamic = self.dynamic.range(first..);
         saved
             .map(|(handle, entity)| (handle, *entity))

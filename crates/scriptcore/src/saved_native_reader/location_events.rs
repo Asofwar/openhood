@@ -32,6 +32,9 @@ thread_local! {
 pub(crate) struct Locations {
     placed: Tracked<HashMap<u64, SavedPlacedLocation>>,
     changed: VecDeque<u64>,
+    /// The rugs that moved, for their order on the lot.
+    #[cfg(native_stubs)]
+    pub(super) rugs: super::rug_order::Touched,
     /// The last placement the scripts could know. `None` before the scripts
     /// start: the load reads every location itself. An inner `None` is a
     /// saved object whose placement was not resolved.
@@ -69,6 +72,9 @@ impl Locations {
     }
 
     pub(crate) fn remove(&mut self, guid: &u64) -> Option<SavedPlacedLocation> {
+        // An object can go that had no placement of its own.
+        #[cfg(native_stubs)]
+        self.rugs.touch(*guid);
         let old = self.placed.remove(guid)?;
         self.touch(*guid);
         Some(old)
@@ -99,6 +105,8 @@ impl Locations {
     }
 
     fn touch(&mut self, guid: u64) {
+        #[cfg(native_stubs)]
+        self.rugs.touch(guid);
         if self.reported.is_some() && self.changed.back() != Some(&guid) {
             self.changed.push_back(guid);
             TOUCHED.with(|touched| touched.set(true));

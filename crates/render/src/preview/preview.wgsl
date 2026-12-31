@@ -30,8 +30,15 @@ struct AuthoredMaterial {
 @group(1) @binding(6) var material_aux: texture_2d<f32>;
 
 // How much nearer to the camera than its place a surface is drawn, in clip
-// space. A pipeline for the rugs sets it.
+// space. A pipeline for the rugs sets it: the step of one layer.
 override nearer: f32 = 0.0;
+
+// The rugs under this one, from the waterline of its instance, which cuts
+// nothing at these heights. A world without layers has the lowest number.
+fn rug_steps(waterline: f32) -> f32 {
+    let under = waterline / -1000000.0;
+    return 1.0 + select(0.0, under, under >= 1.0 && under < 1000.0);
+}
 
 fn rotate_y(v: vec3<f32>, sin_cos: vec2<f32>) -> vec3<f32> {
     return vec3(sin_cos.y * v.x + sin_cos.x * v.z, v.y, sin_cos.y * v.z - sin_cos.x * v.x);
@@ -116,7 +123,7 @@ fn instance_vertex(
         output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
     }
     output.interior_flag = interior_light.w;
-    output.position.z -= nearer;
+    output.position.z -= nearer * rug_steps(waterline);
     return output;
 }
 
@@ -127,7 +134,7 @@ fn billboard_vertex(
     @location(5) primary_uv: vec4<f32>, @location(6) secondary_uv: vec4<f32>,
     @location(7) billboard: vec2<f32>, @location(10) interior_light: vec4<f32>,
     @location(11) direct: vec3<f32>, @location(12) direction: vec3<f32>,
-    @location(14) rotation: vec4<f32>,
+    @location(13) waterline: f32, @location(14) rotation: vec4<f32>,
 ) -> VertexOutput {
     var output = transform_vertex(
         tilt(position, rotation),
@@ -145,7 +152,7 @@ fn billboard_vertex(
         output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
     }
     output.interior_flag = interior_light.w;
-    output.position.z -= nearer;
+    output.position.z -= nearer * rug_steps(waterline);
     return output;
 }
 
