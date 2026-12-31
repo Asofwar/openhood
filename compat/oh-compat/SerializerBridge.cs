@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -19,6 +20,8 @@ namespace OpenHood.Compat
         private static readonly Visitor visitor = Visit;
         private static readonly Dictionary<IntPtr, FieldInfo> fields = new Dictionary<IntPtr, FieldInfo>();
         private static readonly ConditionalWeakTable<Array, Layout> layouts = new ConditionalWeakTable<Array, Layout>();
+        private static readonly Dictionary<Type, List<KeyValuePair<long[], Layout>>> compiled
+            = new Dictionary<Type, List<KeyValuePair<long[], Layout>>>();
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_serializer_enable_v1", ExactSpelling = true)]
         private static extern int Register(IntPtr callback);
@@ -191,6 +194,31 @@ namespace OpenHood.Compat
                 }
             }
 
+            /// <summary>Every save and every load makes field tables of its own for the same
+            /// classes. The compiled copies depend on the class and the listed fields only.</summary>
+            internal static Layout For(Array table, Type type)
+            {
+                var schema = new Table(table);
+                var listed = new long[table.Length];
+                for (int i = 0; i < listed.Length; i++)
+                {
+                    object item = table.GetValue(i);
+                    long offset = ((IntPtr)schema.OffsetField.GetValue(item)).ToInt32();
+                    listed[i] = offset << 32 | (uint)schema.CodeField.GetValue(item);
+                }
+                lock (compiled)
+                {
+                    List<KeyValuePair<long[], Layout>> known;
+                    if (!compiled.TryGetValue(type, out known))
+                        compiled.Add(type, known = new List<KeyValuePair<long[], Layout>>());
+                    foreach (var entry in known)
+                        if (entry.Key.SequenceEqual(listed)) return entry.Value;
+                    var layout = new Layout(table, type);
+                    known.Add(new KeyValuePair<long[], Layout>(listed, layout));
+                    return layout;
+                }
+            }
+
             private static DynamicMethod Method(string op)
             {
                 return new DynamicMethod("persist_" + op, typeof(void), new[] { typeof(object), typeof(byte[]) },
@@ -257,7 +285,7 @@ namespace OpenHood.Compat
                 if (obj == null)
                     layout = new Layout(table, null);
                 else
-                    layout = layouts.GetValue(table, key => new Layout(key, obj.GetType()));
+                    layout = layouts.GetValue(table, key => Layout.For(key, obj.GetType()));
                 var bytes = new byte[layout.Size];
                 if (op == 2) layout.Save(obj, bytes);
                 uint success = Block(bytes, stream, op == 2);
