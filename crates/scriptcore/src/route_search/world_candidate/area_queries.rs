@@ -4,6 +4,8 @@
 
 use super::{SavedSearchWorld, Unsupported};
 use crate::route_search::planner::world_grid::{bounds, point_inside};
+#[cfg(native_stubs)]
+use crate::route_search::world_lot::{AreaSector, LotView};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{catalog_wall, lot, objd, types};
 use std::{
@@ -33,6 +35,36 @@ impl SavedSearchWorld<'_> {
         Ok(grid.room_in_sector(tile, layer, sector).unwrap_or(0))
     }
 
+    /// [`LotView::area_sector`] of each of these sectors of a lot of this
+    /// world, or the first one that cannot be read. The areas of neighbouring
+    /// places share most of their sectors, so the answers are kept.
+    #[cfg(native_stubs)]
+    pub(crate) fn area_sectors(
+        &self,
+        lot: &LotView,
+        level: i32,
+        sectors: &[([i32; 2], usize)],
+    ) -> Result<Vec<AreaSector>, ([i32; 2], usize)> {
+        let sea = self.sea_height();
+        let [width, depth] = lot.dimensions().map(|side| side as usize);
+        let mut cache = self.candidate.sectors.borrow_mut();
+        let known = cache
+            .entry((lot.id, level, sea.to_bits()))
+            .or_insert_with(|| vec![None; width * depth * 4]);
+        let read = |&(tile, side): &([i32; 2], usize)| {
+            let [x, z] = tile.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+            if x >= width || z >= depth {
+                return Err((tile, side));
+            }
+            let kept = &mut known[(z * width + x) * 4 + side];
+            if kept.is_none() {
+                *kept = lot.area_sector(tile, level, side, sea).ok();
+            }
+            kept.ok_or((tile, side))
+        };
+        sectors.iter().map(read).collect()
+    }
+
     /// The first wall or fence of `level` that crosses `polygon` or ends
     /// inside it. A crossed segment of another kind does not count, nor does
     /// what the area `exempts`: walls, and fences.
@@ -52,9 +84,9 @@ impl SavedSearchWorld<'_> {
         let lines = floors.get(&level).map_or(&[][..], Vec::as_slice);
         let crossed = lines
             .iter()
-            .filter(|&&(_, line)| crosses(polygon, limits, line));
+            .filter(|line| line.level && crosses(polygon, limits, line.ends));
         let (mut blocked, mut unread) = (None, None);
-        for &(edge, _) in crossed {
+        for &Line { edge, .. } in crossed {
             match walls.segment(self.package, lot, edge) {
                 // The code belongs to the segment the original meets first.
                 // Its order is not known, so the codes have to agree.
@@ -88,16 +120,12 @@ impl SavedSearchWorld<'_> {
         level: i32,
     ) -> Result<Crossing, Unsupported> {
         let walls = self.lot_walls(lot)?;
+        let floors = walls.floors.as_ref().ok_or(Unsupported)?;
         let mut met = Vec::new();
-        for edge in &walls.graph.edges {
-            let [a, b] = edge.vertices.map(|v| walls.graph.vertices.get(&v));
-            let (Some(a), Some(b)) = (a, b) else {
-                return Err(Unsupported);
-            };
-            let wall = [a.position, b.position];
-            if a.floor == level && crate::save_handles::segment_crosses_wall(line, wall) {
-                let segment = walls.segment(self.package, lot, edge.id);
-                met.push((edge.id, segment.map(|segment| segment.solid)));
+        for &Line { edge, ends, .. } in floors.get(&level).into_iter().flatten() {
+            if crate::save_handles::segment_crosses_wall(line, ends) {
+                let segment = walls.segment(self.package, lot, edge);
+                met.push((edge, segment.map(|segment| segment.solid)));
             }
         }
         let Some(&(first, _)) = met.first() else {
@@ -186,9 +214,22 @@ impl SavedSearchWorld<'_> {
 /// `None` is a graph that cannot be read.
 pub(in crate::route_search) type WallCache = RefCell<HashMap<u64, Option<Rc<LotWalls>>>>;
 
-/// The segments with both ends on one floor, by floor and in the order of the
-/// graph: the number and the ends of each.
-type Floors = HashMap<i32, Vec<(u32, [Point; 2])>>;
+/// The segments by the floor of their first end, in the order of the graph.
+type Floors = HashMap<i32, Vec<Line>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Line {
+    edge: u32,
+    ends: [Point; 2],
+    /// Whether the second end stands on the same floor.
+    level: bool,
+}
+
+/// Facts about the sectors of a lot, by lot, level and the bits of the sea
+/// height: four sectors for each tile, row after row.
+#[cfg(native_stubs)]
+pub(in crate::route_search) type SectorCache =
+    RefCell<HashMap<(u64, i32, u32), Vec<Option<AreaSector>>>>;
 
 pub(in crate::route_search) struct LotWalls {
     graph: lot::Walls,
@@ -258,10 +299,11 @@ fn floors(graph: &lot::Walls) -> Option<Floors> {
     for edge in &graph.edges {
         let [a, b] = edge.vertices.map(|v| graph.vertices.get(&v));
         let (a, b) = (a?, b?);
-        if a.floor == b.floor {
-            let lines = floors.entry(a.floor).or_default();
-            lines.push((edge.id, [a.position, b.position]));
-        }
+        floors.entry(a.floor).or_default().push(Line {
+            edge: edge.id,
+            ends: [a.position, b.position],
+            level: a.floor == b.floor,
+        });
     }
     Some(floors)
 }
@@ -432,7 +474,9 @@ mod tests {
         let mut graph = graph();
         let floors = floors(&graph).unwrap();
         for level in -1..3 {
-            let lines = floors.get(&level).cloned().unwrap_or_default();
+            let mut lines = floors.get(&level).cloned().unwrap_or_default();
+            lines.retain(|line| line.level);
+            let lines: Vec<_> = lines.iter().map(|line| (line.edge, line.ends)).collect();
             let ends = |edge: &lot::WallEdge| edge.vertices.map(|v| &graph.vertices[&v]);
             let expected: Vec<_> = graph
                 .edges
@@ -442,7 +486,10 @@ mod tests {
                 .collect();
             assert_eq!(lines, expected, "level {level}");
         }
-        assert_eq!(floors[&0].len(), 4);
+        // The segment to the storey above is listed where it starts.
+        assert_eq!(floors[&0].len(), 5);
+        assert_eq!(floors[&0][1].edge, 52);
+        assert!(!floors[&0][1].level);
         assert_eq!(floors[&1].len(), 2);
         // One end that is missing leaves every floor of the lot unknown.
         graph.vertices.remove(&14);

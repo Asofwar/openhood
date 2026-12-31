@@ -682,7 +682,6 @@ impl OwnAreas {
         let owner = self.owner;
         self.pose(&mut verdict, world, &test, level)?;
         let [lowest, highest] = lot.level_range();
-        let sea = world.sea_height();
         for area in &self.areas {
             // One established failure decides the answer.
             if verdict.fail.is_some() {
@@ -733,7 +732,7 @@ impl OwnAreas {
                 verdict.fail(Some((2, 0)), "area_outside", || check.detail(owner, ""));
                 continue;
             }
-            self.surface(&mut verdict, reader, &check, sea)?;
+            self.surface(&mut verdict, reader, &check)?;
             if verdict.fail.is_none() {
                 self.contents(&mut verdict, reader, &check, ignore)?;
             }
@@ -1257,7 +1256,6 @@ impl OwnAreas {
         verdict: &mut Verdict,
         reader: Option<&Reader>,
         check: &AreaTest,
-        sea: f32,
     ) -> Result<(), Unsupported> {
         let AreaTest {
             world,
@@ -1268,13 +1266,16 @@ impl OwnAreas {
             ..
         } = *check;
         let detail = |what: &str| check.detail(self.owner, what);
-        let mut facts = Vec::with_capacity(check.sectors.len());
-        for &(tile, side) in &check.sectors {
-            let sector = lot.area_sector(tile, at, side, sea);
-            facts.push(answered("area_sector", sector, || {
-                detail(&format!("tile={tile:?} sector={side}"))
-            })?);
-        }
+        let mut unread = Default::default();
+        let facts = world.area_sectors(lot, at, &check.sectors);
+        let facts = facts.map_err(|sector| {
+            unread = sector;
+            Unsupported
+        });
+        let facts = answered("area_sector", facts, || {
+            let (tile, side) = unread;
+            detail(&format!("tile={tile:?} sector={side}"))
+        })?;
         let reader = reader.ok_or(Unsupported);
         let mut cleared = None;
         let ground = self.ground(area);
