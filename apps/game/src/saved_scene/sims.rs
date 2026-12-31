@@ -95,12 +95,15 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     }
 }
 
+/// Whether the error stays because no package has the resource.
+fn is_absent(error: &anyhow::Error) -> bool {
+    error.is::<oh_vfs::Absent>()
+}
+
 /// A sample names the key the script asked for; the resource may lie under
 /// its paired key, as it does for the original's loader.
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
-    let entry = vfs
-        .find(&key)
-        .with_context(|| format!("missing Sim resource {key}"))?;
+    let entry = vfs.find(&key).ok_or(oh_vfs::Absent(key))?;
     vfs.read(&entry)
         .with_context(|| format!("read Sim resource {key}"))
 }
