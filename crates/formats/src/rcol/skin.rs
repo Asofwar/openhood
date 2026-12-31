@@ -49,6 +49,11 @@ impl Rcol<'_> {
     }
 }
 
+/// The weights of a vertex that declares none, as in the doors of rabbit holes.
+/// The vertex shaders for such meshes move it with the joint of the first index
+/// alone; the other three can name another joint. In the byte order BGRA.
+const RIGID: [u8; 4] = [0, 0, 255, 0];
+
 fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
     let mut result = MeshSkin::default();
     for group in mlod::parse(data)? {
@@ -76,11 +81,12 @@ fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
                 result.influences.len() + group.vertex_count,
                 ([0; 4], [0.; 4]),
             ),
-            (Some(indices), Some(weights))
+            (Some(indices), weights)
                 if indices.index == 0
-                    && weights.index == 0
                     && indices.format == 4
-                    && weights.format == 5 =>
+                    && weights
+                        .iter()
+                        .all(|item| item.index == 0 && item.format == 5) =>
             {
                 let joints = skin_joints(
                     graph.chunk(group.skin, b"SKIN", "SKIN block")?.data,
@@ -94,11 +100,14 @@ fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
                         .and_then(|tail| tail.first_chunk())
                         .copied()
                         .ok_or(Error::Truncated("blend indices"))?;
-                    let w: [u8; 4] = vertex
-                        .get(weights.offset..)
-                        .and_then(|tail| tail.first_chunk())
-                        .copied()
-                        .ok_or(Error::Truncated("blend weights"))?;
+                    let w = match weights {
+                        Some(weights) => vertex
+                            .get(weights.offset..)
+                            .and_then(|tail| tail.first_chunk())
+                            .copied()
+                            .ok_or(Error::Truncated("blend weights"))?,
+                        None => RIGID,
+                    };
                     result.influences.push(influence(i, w, base, joints.len())?);
                 }
                 result.palette.extend(joints);
