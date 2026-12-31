@@ -18,6 +18,9 @@ use oh_world::native_objects::appearance::{Appearance, CatalogMaterials};
 
 use crate::{resources::player_vfs, saved_native_reader as reader};
 
+mod clip_files;
+pub(crate) use clip_files::{catalog_clip, clip_file};
+
 type CreateProxy = extern "system" fn(u64, *const u8, usize) -> i32;
 type RemoveProxy = extern "system" fn(u64) -> i32;
 

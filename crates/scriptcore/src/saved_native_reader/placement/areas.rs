@@ -616,7 +616,7 @@ pub(in crate::saved_native_reader) fn sectors(
     let limits = bounds(shape)?;
     let [left, top, right, bottom] = limits;
     let [w, d] = lot.dimensions().map(|v| v as i32);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16);
     if lot.layer(level).is_none() {
         return Some(out);
     }
@@ -1332,11 +1332,16 @@ impl OwnAreas {
                 }
             }
         }
+        // One established failure decides the answer.
+        if verdict.fail.is_some() {
+            return Ok(());
+        }
+        let rooms = world.sector_rooms(test.lot, at, 0);
         for &(tile, side) in &check.sectors {
-            let room = world.sector_room(test.lot, tile, at, side, 0);
-            let room = answered("area_sector_room", room, || {
+            let rooms = rooms.as_ref().map_err(|_| Unsupported);
+            let room = answered("area_sector_room", rooms, || {
                 detail(&format!("tile={tile:?} sector={side}"))
-            })?;
+            })?(tile, side);
             let outside = !room_passes(area.attributes, room)
                 && area.attributes & OUTSIDE != 0
                 && self.product.outdoor()
@@ -1362,22 +1367,29 @@ impl OwnAreas {
                 });
             }
         }
+        if verdict.fail.is_some() {
+            return Ok(());
+        }
         // Above the ground the floor under a door is not looked at.
         let level = at.wrapping_sub(area.offset);
         let raised = level > 0 && self.product.passage();
         if !(self.flat_exempt || self.uneven || raised || self.on_fence())
             && area.attributes & UNEVEN == 0
         {
-            for &(tile, side) in &check.sectors {
-                let flat = answered("area_flat", lot.flat_sector(tile, at, side), || {
+            let mut unread = Default::default();
+            let uneven = world.uneven_sector(lot, at, &check.sectors);
+            let uneven = uneven.map_err(|sector| {
+                unread = sector;
+                Unsupported
+            });
+            let uneven = answered("area_flat", uneven, || {
+                let (tile, side) = unread;
+                detail(&format!("tile={tile:?} sector={side}"))
+            })?;
+            if let Some((tile, side)) = uneven {
+                verdict.fail(Some((0x3f, 0)), "area_flat", || {
                     detail(&format!("tile={tile:?} sector={side}"))
-                })?;
-                if !flat {
-                    verdict.fail(Some((0x3f, 0)), "area_flat", || {
-                        detail(&format!("tile={tile:?} sector={side}"))
-                    });
-                    break;
-                }
+                });
             }
         }
         // Platform sectors must match the platform under the centre.

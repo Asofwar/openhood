@@ -227,7 +227,10 @@ fn the_time_of_a_search_that_the_scripts_refuse() {
                 .collect()
         };
         let mut all = Duration::ZERO;
-        for (object, start) in subjects {
+        // Above the storeys most places have no ground at all.
+        let high = |&(id, [x, y, z]): &(u64, [f32; 3])| (id, [x, y + 15., z]);
+        let high: Vec<_> = subjects.iter().map(high).collect();
+        for (object, start) in subjects.into_iter().chain(high) {
             *ASKED.lock().unwrap() = (0, 0);
             mounted::draw_again();
             let mut query = request();
