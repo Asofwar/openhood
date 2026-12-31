@@ -37,8 +37,12 @@ use oh_ui::{
 use crate::session_chain::Notes;
 
 use super::{
-    device::DeviceLoss, hud, sims::Focus, wgpu, CompletedSavedFrame, SavedCameraProjection,
-    SavedCameraScene, SavedCameraView, SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
+    device::DeviceLoss,
+    event_loop, hud,
+    sims::Focus,
+    surface_setup::{self, Repair},
+    wgpu, CompletedSavedFrame, SavedCameraProjection, SavedCameraScene, SavedCameraView,
+    SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
 
 mod chain;
@@ -819,7 +823,7 @@ impl NativeProfile {
 
 /// winit refuses an event loop off the main thread unless asked. The main
 /// thread owns Mono, so the window gets a thread of its own.
-fn event_loop_on_any_thread(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
+pub(super) fn event_loop_on_any_thread(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
     #[cfg(windows)]
     winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(builder, true);
     #[cfg(any(
@@ -1277,7 +1281,7 @@ impl Session {
             viewport: self.viewport(),
             wgpu_options: egui_wgpu::WgpuConfiguration {
                 wgpu_setup: setup.into(),
-                ..Default::default()
+                ..loss.refused().configuration()
             },
             event_loop_builder: Some(Box::new(event_loop_on_any_thread)),
             ..Default::default()
@@ -1287,7 +1291,7 @@ impl Session {
         } else {
             "OpenHood · Live"
         };
-        eframe::run_native(
+        event_loop::run(
             title,
             options,
             Box::new(|cc| {
@@ -1362,6 +1366,7 @@ struct LiveApp<'a> {
     gpu: egui_wgpu::RenderState,
     hud: hud::Layer,
     device: DeviceLoss,
+    repair: Repair,
     /// Whether the shared image is registered with this window's egui.
     owns_image: bool,
     /// The last call of the app logic was not followed by a drawn pass.
@@ -1385,6 +1390,7 @@ impl<'a> LiveApp<'a> {
             gpu,
             hud,
             device,
+            repair: Repair::default(),
             owns_image: false,
             undrawn: false,
             leaving: false,
@@ -1745,16 +1751,30 @@ impl LiveApp<'_> {
 
 impl eframe::App for LiveApp<'_> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.repair.begin_frame();
         self.play_input(ctx, raw);
         self.hud.prepare_input(ctx, raw);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        surface_setup::lift();
         self.logic_pass(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        surface_setup::lift();
         self.pass(ui);
+        if !self.device.is_lost() {
+            let current = frame.wgpu_surface_config();
+            let again = self.repair.end_pass(self.device.refused(), current);
+            if let Some(config) = again {
+                frame.set_wgpu_surface_config(config);
+            }
+        }
+    }
+
+    fn on_exit(&mut self) {
+        surface_setup::close();
     }
 }
 
