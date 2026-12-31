@@ -9,7 +9,9 @@ use oh_dbpf::Package;
 use super::{features, finishes::Palette, surface, Lot, Reader, READERS};
 use crate::{
     rain_puddles::Part,
-    route_search::{height::terrain::surface::brush_surface, radial::RadialWorld},
+    route_search::{
+        height::terrain::surface::brush_surface, radial::RadialWorld, world_lot::LotPoint,
+    },
     saved_native_reader::{lot_queries::with_world, record_unimplemented, sound_objects},
 };
 
@@ -100,17 +102,9 @@ impl Filter {
             match part {
                 None => return Ok(true),
                 Some(Hit::Material(material)) => material,
-                Some(Hit::Lot(id, part)) => lot_surface(
-                    reader,
-                    package,
-                    id,
-                    part,
-                    if carpet {
-                        Layers::Finish
-                    } else {
-                        Layers::Paint
-                    },
-                )?,
+                Some(Hit::Lot(id, part)) => {
+                    lot_surface(reader, package, id, part, self.lot_layers())?
+                }
             }
         } else {
             resolve(
@@ -125,11 +119,49 @@ impl Filter {
                 },
             )?
         };
-        self.accepts(
-            index,
-            crate::save_resource_scope::world_identity().map(|w| w.name),
-        )
-        .context("missing world identity for default ground")
+        self.judge(index)
+    }
+
+    /// Judges the centre of a tile, as the lot search does. The point must not
+    /// come from a world position: the centre lies on both diagonals of the
+    /// tile, and the rounding of a turned lot moves it to another sector.
+    pub(in crate::saved_native_reader) fn allows_tile(
+        self,
+        reader: &mut Reader,
+        package: &Package,
+        id: u64,
+        tile: [i32; 2],
+        level: i32,
+    ) -> Result<bool> {
+        let [x, z] = tile.map(|v| v as f32 + 0.5);
+        let wet = self != Self::Carpet
+            && with_world(reader, Some(package), |world| {
+                let lot = world.lot(id).ok_or(crate::route_plan::Unsupported)?;
+                lot.wet_floor(LotPoint { x, y: 0., z }, level)
+            })
+            .ok()
+            .context("invalid placement level")?;
+        let index = if wet {
+            37
+        } else {
+            let part = Part::at([x, z], i32::from(level as i8));
+            lot_surface(reader, package, id, part, self.lot_layers())?
+        };
+        self.judge(index)
+    }
+
+    fn lot_layers(self) -> Layers {
+        if self == Self::Carpet {
+            Layers::Finish
+        } else {
+            Layers::Paint
+        }
+    }
+
+    fn judge(self, index: u32) -> Result<bool> {
+        let world = crate::save_resource_scope::world_identity().map(|w| w.name);
+        self.accepts(index, world)
+            .context("missing world identity for default ground")
     }
 }
 

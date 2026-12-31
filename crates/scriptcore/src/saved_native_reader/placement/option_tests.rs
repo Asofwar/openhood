@@ -4397,3 +4397,74 @@ fn a_horse_on_a_slope_of_appaloosa_plains_hears_about_the_floor() {
     let answer = flagged_answer(jig, TURN, [x, y, z], ANGLE + heading);
     assert_eq!(answer, (0, Some(vec![0x3f]), Some(vec![0])));
 }
+
+/// A horse of the Render Farm in Appaloosa Plains wants to graze or to dig.
+/// Grass is painted on four tiles of the lot and stacked hay bales stand on
+/// them, so no search on grass finds a place. The bales left out, a jig fits
+/// on each of the four: the lot is turned, and the centre of a tile must not
+/// be judged by the paint of a sector beside it.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with Appaloosa Plains"]
+fn only_the_hay_bales_keep_a_horse_of_appaloosa_plains_from_the_grass() {
+    use crate::{route_search::world_lot::LotView, save_handles::new_game};
+    const PLOT: u64 = 0x08F3_003C_E42A_A5C0;
+    const BALES: u64 = 0x2859_003D_3718_6760;
+    // LocatorMustBeOnGrass, with PreferEmptyTiles and Routable of the scripts.
+    const ON_GRASS: u32 = 0x800;
+    const ASKED: u32 = ON_GRASS | 0x14;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::resources::configure_for_tests().unwrap();
+    let game = std::path::PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").unwrap());
+    let world = "EP5/GameData/Shared/NonPackaged/Worlds/AppaloosaPlains.world";
+    let package = Arc::new(Package::open(game.join(world)).unwrap());
+    let name = "AppaloosaPlains";
+    let key = crate::save_slot::SAVE_OBJECTS_KEY;
+    let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
+    let bytes = package.read(entry).unwrap();
+    let graph = oh_formats::save_objects::parse(&bytes).unwrap();
+    let placed = new_game::stage(&package, Some(name), &graph).unwrap();
+    let identity = Some(crate::world_name::for_world(&package, name).unwrap());
+    let _mount = mount_saved_world(package.clone(), identity, None).unwrap();
+    placed.reader.initialize_grid(&package, identity).unwrap();
+    placed.reader.shape_decks();
+    // The Sims of the world file have no body yet.
+    let sims: Vec<u64> = {
+        let readers = READERS.lock().unwrap();
+        let objects = readers.active.as_ref().unwrap().world.iter();
+        objects.filter(|o| o.spatial.sim).map(|o| o.guid).collect()
+    };
+    let lot = LotView::read(&package, PLOT).unwrap();
+    let find = |object, flags, start, radius, bales: bool| {
+        let mut query = request();
+        (query.object, query.flags, query.start) = (object, flags, start);
+        (query.direction, query.initial, query.radius) = (-1, 0, radius);
+        (query.lot.facings, query.lot.ignored) = (255, sims.clone());
+        if !bales {
+            query.lot.ignored.push(BALES);
+        }
+        mounted::find(query, Some(&package), |_, _| Ok(true)).unwrap()
+    };
+    // `horseGrazeJig` and `SocialJigOnePerson`, which the digging horse uses.
+    for (group, instance) in [(0x4800_0000, 0x98_AFCC), (0, 0x41A)] {
+        let jig = installed(Tgi {
+            type_id: types::OBJD,
+            group,
+            instance,
+        });
+        let start = [656.2082, 77.016_43, 450.854];
+        assert_eq!(find(jig, ASKED, start, 1e7, true), None);
+        if group != 0 {
+            continue;
+        }
+        for tile in [[35., 4.], [36., 4.], [35., 5.], [36., 5.]] {
+            // The corner of no other tile is so near.
+            let [x, z] = lot.world_xz(tile.map(|v: f32| v + 0.25));
+            let found = find(jig, ON_GRASS, [x, 77.016_45, z], 0.5, false);
+            let [x, z] = lot.world_xz(tile.map(|v: f32| v + 0.5));
+            let ([a, _, b], _) = found.unwrap_or_else(|| panic!("{tile:?}"));
+            assert!((a - x).hypot(b - z) < 0.01, "{tile:?} {a} {b}");
+        }
+    }
+}
