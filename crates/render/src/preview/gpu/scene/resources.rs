@@ -224,6 +224,7 @@ pub(super) struct Resources {
     pub particle_models: RenderPipeline,
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
+    pub emission: RenderPipeline,
     pub faded_billboards: RenderPipeline,
     pub faded_model: FadedModel,
     pub plants: PlantPipelines,
@@ -441,6 +442,15 @@ impl Resources {
             &lightmap_vertex_layouts(),
             None,
         );
+        let emission = scene_pipeline(
+            device,
+            &color_layout,
+            &shader,
+            ("shaded_emission", "emission_vertex"),
+            None,
+            &lightmap_vertex_layouts(),
+            None,
+        );
         let faded_billboards = scene_pipeline(
             device,
             &color_layout,
@@ -560,6 +570,7 @@ impl Resources {
             ),
             fullbright,
             interior,
+            emission,
             faded_billboards,
             faded_model,
             plants: PlantPipelines::new(

@@ -356,6 +356,44 @@ fn shaded_glow(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 @vertex
+fn emission_vertex(
+    @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(9) emission_uv: vec2<f32>, @location(10) interior_light: vec4<f32>,
+    @location(11) direct: vec3<f32>, @location(12) direction: vec3<f32>,
+    @location(13) waterline: f32, @location(14) rotation: vec4<f32>,
+    @location(15) opacity: f32,
+) -> VertexOutput {
+    var output = instance_vertex(
+        position, normal, uv, position_scale, sin_cos, interior_light, direct, direction,
+        waterline, rotation, opacity,
+    );
+    output.secondary_uv = emission_uv;
+    return output;
+}
+
+// A map lights the surface besides sun and probe: the lit windows of a building.
+@fragment
+fn shaded_emission(
+    input: VertexOutput, @builtin(front_facing) front: bool,
+) -> @location(0) vec4<f32> {
+    let material = authored_material.bloom_and_tint;
+    let emission = textureSample(material_aux, diffuse_sampler, input.secondary_uv).rgb * material.y;
+    if input.interior_flag != 0.0 { return scene_color(input, front); }
+    let color = seasonal_color(sample_object_color(input), input, front);
+    let light = shade_exterior_material(
+        input, vec4(vec3(1.0), color.a), front, light_visibility(input.world), vec3(0.0),
+    );
+    let lit = outside_air(input, color.rgb * (light + emission) + input.interior_light);
+    if input.world.y < input.waterline { discard; }
+    // The bloom takes the light itself, not the lit colour.
+    let brightness = dot(light + emission * (1.0 + material.z), vec3(0.21, 0.67, 0.12));
+    let threshold = sunlight.raw_color.z;
+    let bloom = select(0.0, clamp(brightness - threshold, 0.0, 1.0), threshold >= 0.0);
+    return encode_scene_lighting(parcel_color(input, lit), bloom);
+}
+
+@vertex
 fn interior_vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,

@@ -260,6 +260,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         overlay_slots: Box::default(),
         geometry_states: Box::default(),
         lit_room: None,
+        glow: None,
         mesh,
         placement_diffuse: vec![false; colors.len()],
         colors,
