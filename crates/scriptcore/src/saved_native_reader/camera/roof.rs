@@ -3,24 +3,43 @@
 use std::sync::Arc;
 
 use super::{apply_pose, transition, Reader, SavedCameraView};
-use crate::saved_native_reader::{lot_queries, roofs::points::Pieces};
+use crate::{
+    saved_camera::CameraRaise,
+    saved_native_reader::{lot_queries, roofs::points::Pieces},
+};
 
 /// What the original adds to the height of a roof under the eye.
 const ROOF_CLEARANCE: f32 = 1.5;
-/// After a longer frame the original does not smooth the height.
-const LONGEST_SPRING_STEP: f32 = 0.1;
 
 /// The roof pieces of the last lot asked about. The key is the package, the lot
 /// and the revision of its roof.
 #[derive(Default)]
 pub(in crate::saved_native_reader) struct Cache(Option<((usize, u64, u64), Option<Pieces>)>);
 
-/// How far a view was moved up for a roof. It holds for the target it left.
+/// How far the applied view was moved up for a roof. It holds for the centre
+/// of the orbit that it left.
 #[derive(Clone, Copy, Default)]
 pub(in crate::saved_native_reader) struct Raise {
-    target: [f32; 3],
-    height: f32,
-    speed: f32,
+    centre: [f32; 3],
+    by: CameraRaise,
+}
+
+/// What the applied view contains for a roof.
+pub(super) fn held(reader: &Reader) -> CameraRaise {
+    let raise = reader.camera_raise;
+    reader
+        .applied_camera
+        .map(|view| reader.camera_transition.centre(view))
+        .filter(|centre| (0..3).all(|i| (centre[i] - raise.centre[i]).abs() <= super::ROUNDING))
+        .map_or_else(Default::default, |_| raise.by)
+}
+
+/// Notes what the view that was just applied contains for a roof.
+pub(super) fn hold(reader: &mut Reader, by: CameraRaise) {
+    if let Some(view) = reader.applied_camera {
+        let centre = reader.camera_transition.centre(view);
+        reader.camera_raise = Raise { centre, by };
+    }
 }
 
 /// World height that an eye over the active lot keeps to for the roofs below
@@ -73,16 +92,41 @@ fn missing(roof: Option<f32>, t: &[f32], view: &SavedCameraView) -> f32 {
     })
 }
 
+/// How far a view of the main camera that contains no such height has to go up
+/// for the shown roof under its eye. The map has its own height.
+pub(in crate::saved_native_reader) fn needed(reader: &Reader, view: &SavedCameraView) -> f32 {
+    reader
+        .camera_tuning
+        .get(&0)
+        .map(|tuning| tuning.values.as_slice())
+        .filter(|t| t.len() == 95 && !reader.camera_map)
+        .map_or(0., |t| missing(under(reader, view.eye), t, view))
+}
+
+/// The spring of the scripts for the height of the main camera.
+pub(in crate::saved_native_reader) fn spring(reader: &Reader) -> Option<[f32; 3]> {
+    let t = reader.camera_tuning.get(&0)?.values.as_slice();
+    (t.len() == 95).then(|| [t[71], t[72], t[90]])
+}
+
+/// Goes on to the height that `view`, which contains none, needs.
+pub(super) fn go_on(
+    reader: &Reader,
+    held: CameraRaise,
+    view: &SavedCameraView,
+    seconds: f32,
+) -> CameraRaise {
+    spring(reader).map_or(held, |spring| {
+        held.toward(needed(reader, view), spring, seconds)
+    })
+}
+
 /// Lets a move end above the roof that is shown when it starts.
-pub(super) fn raise_end(reader: &Reader, t: &[f32], to: &mut SavedCameraView) -> Raise {
+pub(super) fn raise_end(reader: &Reader, t: &[f32], to: &mut SavedCameraView) -> CameraRaise {
     let height = missing(under(reader, to.eye), t, to);
     to.eye[1] += height;
     to.target[1] += height;
-    Raise {
-        target: to.target,
-        height,
-        speed: 0.,
-    }
+    CameraRaise { height, speed: 0. }
 }
 
 /// Keeps a camera at rest above the shown roof and lets it down again when the
@@ -114,19 +158,15 @@ pub(super) fn step(reader: &mut Reader, seconds: f32) {
     if t.len() != 95 {
         return;
     }
-    let held = Some(reader.camera_raise)
-        .filter(|raise| raise.target == view.target)
-        .unwrap_or_default();
+    let held = held(reader);
     let mut rest = view;
     rest.eye[1] -= held.height;
     rest.target[1] -= held.height;
     let roof = under(reader, rest.eye);
-    let needed = missing(roof, t, &rest);
-    // The sums round anew at each step.
-    if held.speed == 0. && (needed - held.height).abs() <= 0.001 {
+    let mut raise = held.toward(missing(roof, t, &rest), [t[71], t[72], t[90]], seconds);
+    if raise == held {
         return;
     }
-    let mut raise = spring(held, needed, [t[71], t[72], t[90]], seconds);
     // The eye itself never stays inside the roof.
     if let Some(roof) = roof {
         raise.height = raise.height.max(roof + t[46] - rest.eye[1]);
@@ -136,39 +176,10 @@ pub(super) fn step(reader: &mut Reader, seconds: f32) {
     }
     rest.eye[1] += raise.height;
     rest.target[1] += raise.height;
-    raise.target = rest.target;
     if transition::separation(rest.eye, rest.target) > 0.
         && apply_pose(reader, rest.eye, rest.target)
     {
-        reader.camera_raise = raise;
-    }
-}
-
-/// `kMainHeightSpringConstant`, `kMainHeightDampingConstant` and
-/// `kMainHeightSpringMinClamp` of the scripts move the height to its end.
-fn spring(held: Raise, end: f32, [pull, damping, slowest]: [f32; 3], seconds: f32) -> Raise {
-    let left = end - held.height;
-    let there = Raise {
-        height: end,
-        speed: 0.,
-        ..held
-    };
-    if seconds >= LONGEST_SPRING_STEP {
-        return there;
-    }
-    let force = left * pull - held.speed * damping;
-    let mut speed = held.speed + force * seconds;
-    if speed.abs() < slowest && force * left > 0. && speed * left >= 0. {
-        speed = slowest.copysign(left);
-    }
-    let way = speed * seconds;
-    if (way >= 0. && way >= left) || (way < 0. && way <= left) {
-        return there;
-    }
-    Raise {
-        height: held.height + way,
-        speed,
-        ..held
+        hold(reader, raise);
     }
 }
 
@@ -176,12 +187,14 @@ fn spring(held: Raise, end: f32, [pull, damping, slowest]: [f32; 3], seconds: f3
 mod tests {
     use super::*;
 
+    const SPRING: [f32; 3] = [30., 10., 0.3];
+
     #[test]
     fn the_height_goes_to_its_end_without_passing_it() {
-        let mut raise = Raise::default();
+        let mut raise = CameraRaise::default();
         let mut frames = 0;
         while raise.height != 10. {
-            let next = spring(raise, 10., [30., 10., 0.3], 0.02);
+            let next = raise.toward(10., SPRING, 0.02);
             assert!(next.height > raise.height && next.height <= 10.);
             raise = next;
             frames += 1;
@@ -189,6 +202,24 @@ mod tests {
         }
         assert!(frames > 20, "{frames}");
         assert_eq!(raise.speed, 0.);
-        assert_eq!(spring(raise, 0., [30., 10., 0.3], 0.5).height, 0.);
+        assert_eq!(raise.toward(0., SPRING, 0.5).height, 0.);
+    }
+
+    #[test]
+    fn a_roof_that_ends_during_the_rise_does_not_drop_the_height() {
+        let mut raise = CameraRaise::default();
+        for _ in 0..15 {
+            raise = raise.toward(10., SPRING, 0.02);
+        }
+        assert!(raise.speed > 5.);
+        assert_eq!(raise.toward(0., SPRING, 0.), raise);
+        while raise != CameraRaise::default() {
+            let next = raise.toward(0., SPRING, 0.02);
+            assert!(
+                (next.height - raise.height).abs() < 0.5,
+                "{raise:?} {next:?}"
+            );
+            raise = next;
+        }
     }
 }

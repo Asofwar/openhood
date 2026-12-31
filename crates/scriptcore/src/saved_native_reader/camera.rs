@@ -40,7 +40,7 @@ fn notify(guid: u64, enabled: bool) {
 #[derive(Clone, Copy)]
 pub(super) struct ObjectFollow {
     guid: u64,
-    offset: [f32; 3],
+    pub(in crate::saved_native_reader) offset: [f32; 3],
     closing: bool,
 }
 
@@ -234,6 +234,11 @@ const ROUNDING: f32 = 1e-3;
 /// True when the current target became invalid and needs a stop event
 /// after the reader lock is released.
 pub(super) fn update_follow(reader: &mut Reader) -> bool {
+    step_follow(reader, 0.)
+}
+
+/// As [`update_follow`], and the height for a roof goes on by this time.
+fn step_follow(reader: &mut Reader, seconds: f32) -> bool {
     let Some(follow) = reader.camera_follow else {
         return false;
     };
@@ -245,21 +250,37 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     };
     // A view of the sky has its target above the centre that follows.
     let centre = reader.camera_transition.centre(camera);
-    if follow.closing || !reader.camera_controls.stairs && travel::redirect_to(reader, target) {
+    if follow.closing
+        || !reader.camera_controls.stairs && travel::redirect_to(reader, target, seconds)
+    {
         return false;
     }
     let sight = std::array::from_fn(|i| camera.eye[i] - centre[i]);
-    let target = travel::follow_centre(reader, target, sight);
+    let mut target = travel::follow_centre(reader, target, sight);
+    let rest = SavedCameraView {
+        eye: std::array::from_fn(|i| target[i] + sight[i]),
+        target,
+    };
+    let held = roof::held(reader);
+    // On stairs a move of its own smooths the height.
+    let stairs = reader.camera_controls.stairs;
+    let seconds = if stairs { f32::INFINITY } else { seconds };
+    let raise = roof::go_on(reader, held, &rest, seconds);
+    target[1] += raise.height;
     // The height comes from a sum that rounds anew at each step.
     let there = [centre[0], centre[2]] == [target[0], target[2]]
         && (centre[1] - target[1]).abs() <= ROUNDING;
-    if there && reader.camera_travel.is_none() {
+    if there && raise == held && reader.camera_travel.is_none() {
         return false;
     }
     let moved = |point: [f32; 3]| std::array::from_fn(|i| target[i] + (point[i] - centre[i]));
     let (eye, target) = (moved(camera.eye), moved(camera.target));
     if reader.camera_controls.stairs
-        && travel::step_follow(reader, camera, SavedCameraView { eye, target })
+        && travel::step_follow(
+            reader,
+            [camera, SavedCameraView { eye, target }],
+            [held, raise],
+        )
     {
         return false;
     }
@@ -267,6 +288,7 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
         record_unimplemented_in(reader, "Camera_EnableObjectFollow");
         return true;
     }
+    roof::hold(reader, raise);
     false
 }
 
@@ -315,6 +337,7 @@ fn take_player_view(reader: &mut Reader) -> bool {
         return false;
     }
     reader.camera_transition = transition;
+    roof::hold(reader, player.raised);
     // The scripts still have to hear where the player brought the camera.
     reader.camera_controls.limit.by_player = true;
     count_request(reader);
@@ -465,7 +488,7 @@ pub(super) fn steering_visible(
 #[no_mangle]
 pub unsafe extern "C" fn openhood_set_manual_camera_v1(view: *const ScreenCameraPlanes) -> i32 {
     let planes = (!view.is_null()).then(|| unsafe { view.read_unaligned() });
-    publish_manual(planes, None)
+    publish_manual(planes, None, Default::default())
 }
 
 /// # Safety
@@ -474,12 +497,12 @@ pub unsafe extern "C" fn openhood_set_manual_camera_v1(view: *const ScreenCamera
 /// call. Both the current pose and its clipping planes are copied together.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_set_manual_camera_v2(view: *const ManualCameraView) -> i32 {
+pub unsafe extern "C" fn openhood_set_manual_camera_v3(view: *const ManualCameraView) -> i32 {
     if view.is_null() {
-        return publish_manual(None, None);
+        return publish_manual(None, None, Default::default());
     }
     let view = unsafe { view.read_unaligned() };
-    publish_manual(Some(view.frustum), Some(view.pose))
+    publish_manual(Some(view.frustum), Some(view.pose), view.raised)
 }
 
 /// Set by the window, which never waits for the simulation here.
@@ -506,7 +529,11 @@ fn take_walk(reader: &mut Reader) -> bool {
     reader.camera_follow.is_some()
 }
 
-fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraView>) -> i32 {
+fn publish_manual(
+    planes: Option<ScreenCameraPlanes>,
+    pose: Option<SavedCameraView>,
+    raised: crate::saved_camera::CameraRaise,
+) -> i32 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
@@ -516,7 +543,11 @@ fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraVi
     let beside = reader
         .applied_camera
         .map(|view| reader.camera_transition.centre(view));
-    i32::from(reader.camera_visibility.set_manual(planes, pose, beside))
+    i32::from(
+        reader
+            .camera_visibility
+            .set_manual(planes, pose, (beside, raised)),
+    )
 }
 
 fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
@@ -747,6 +778,7 @@ fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
             .camera_follow
             .filter(|follow| !follow.closing)
             .map_or(0, |follow| follow.guid),
+        raised: roof::held(r),
     })
 }
 
@@ -773,7 +805,7 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
 /// A non-null output is writable for one SavedCameraScene.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_get_saved_camera_v8(
+pub unsafe extern "C" fn openhood_get_saved_camera_v9(
     out: *mut crate::saved_camera::SavedCameraScene,
 ) -> i32 {
     if out.is_null() {
@@ -854,7 +886,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(super) fn object(guid: u64, position: Option<[f32; 3]>) -> NativeObjectState {
+    pub(in crate::saved_native_reader) fn object(
+        guid: u64,
+        position: Option<[f32; 3]>,
+    ) -> NativeObjectState {
         NativeObjectState {
             guid,
             group: 1,

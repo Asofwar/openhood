@@ -3,8 +3,9 @@
 //! own timer and keep following the moving centre.
 use super::{
     super::{ground_height, Reader},
-    apply_pose, disable_object_follow, map, transition, SavedCameraView, READERS,
+    apply_pose, disable_object_follow, map, roof, transition, SavedCameraView, READERS,
 };
+use crate::saved_camera::CameraRaise;
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
     let x = a[0] - b[0];
@@ -72,6 +73,8 @@ pub(in crate::saved_native_reader) struct Travel {
     /// The request placed the eye too, or the move goes over the terrain.
     /// Otherwise the eye only keeps its offset from the target.
     carries_eye: bool,
+    /// What `from` and `to` contain for a roof below them.
+    raised: [CameraRaise; 2],
 }
 
 impl Travel {
@@ -80,12 +83,33 @@ impl Travel {
         self.duration - self.elapsed
     }
 
+    fn amount(&self) -> f32 {
+        if self.elapsed >= self.duration || self.duration <= 0. {
+            1.
+        } else {
+            ease(self.elapsed / self.duration, 3.)
+        }
+    }
+
+    /// What the last sample contains for a roof.
+    fn raise(&self) -> CameraRaise {
+        let [from, to] = self.raised;
+        let amount = self.amount();
+        if amount >= 1. {
+            return to;
+        }
+        CameraRaise {
+            height: from.height + (to.height - from.height) * amount,
+            speed: 0.,
+        }
+    }
+
     fn sample(&mut self, seconds: f32) -> SavedCameraView {
         self.elapsed += seconds;
         if self.elapsed >= self.duration || self.duration <= 0. {
             return self.to;
         }
-        let amount = ease(self.elapsed / self.duration, 3.);
+        let amount = self.amount();
         let interpolate = |a: [f32; 3], b: [f32; 3]| {
             std::array::from_fn::<_, 3, _>(|i| a[i] + (b[i] - a[i]) * amount)
         };
@@ -167,7 +191,8 @@ fn clamp_view(
 /// The centre of a view of an object that is followed. `sight` leads from the
 /// centre to the eye. As in the original, a camera that is not locked looks
 /// above the origin of the object, and the ground raises eye and centre together.
-/// It starts from the object each time, so a hill leaves no trace.
+/// It starts from the object each time, so a hill leaves no trace. The height
+/// for a roof comes on top.
 pub(super) fn follow_centre(reader: &Reader, object: [f32; 3], sight: [f32; 3]) -> [f32; 3] {
     let Some(t) = reader
         .camera_tuning
@@ -198,7 +223,7 @@ pub(super) fn follow_centre(reader: &Reader, object: [f32; 3], sight: [f32; 3]) 
 
 /// Moves the end of a running move to where the followed object is now. The
 /// view does not jump to an object that walks on during the move.
-pub(super) fn redirect_to(reader: &mut Reader, target: [f32; 3]) -> bool {
+pub(super) fn redirect_to(reader: &mut Reader, target: [f32; 3], seconds: f32) -> bool {
     let Some(mut travel) = reader.camera_travel else {
         return false;
     };
@@ -206,11 +231,19 @@ pub(super) fn redirect_to(reader: &mut Reader, target: [f32; 3]) -> bool {
     let sight = std::array::from_fn(|i| end.eye[i] - end.target[i]);
     end.target = follow_centre(reader, target, sight);
     end.eye = std::array::from_fn(|i| end.target[i] + sight[i]);
+    let raise = roof::go_on(reader, travel.raised[1], end, seconds);
+    end.eye[1] += raise.height;
+    end.target[1] += raise.height;
+    travel.raised[1] = raise;
     reader.camera_travel = Some(travel);
     true
 }
 
-pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedCameraView) -> bool {
+pub(super) fn step_follow(
+    reader: &mut Reader,
+    [from, to]: [SavedCameraView; 2],
+    raised: [CameraRaise; 2],
+) -> bool {
     let Some(&duration) = reader.camera_tuning.get(&0).and_then(|t| t.values.get(93)) else {
         return false;
     };
@@ -231,6 +264,7 @@ pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedC
         elapsed: 0.,
         lift: None,
         carries_eye: false,
+        raised,
     });
     true
 }
@@ -254,12 +288,20 @@ pub(super) fn redirect(
         .filter(|t| t.values.len() == 95)?;
     let mut end = transition::Transition::default();
     let to = &mut travel.to;
+    let raised = travel.raised[1].height;
+    to.eye[1] -= raised;
+    to.target[1] -= raised;
     if !end.lerp(*to, tuning, reader.camera_map, [zoom, pitch, yaw, 0.]) {
         return None;
     }
     to.eye = end.take_end(to.target)?;
     let t = tuning.values.as_slice();
     let map = clamp_view(reader, package, t, !reader.camera_controls.locked, to)?;
+    travel.raised[1] = if map {
+        Default::default()
+    } else {
+        roof::raise_end(reader, t, to)
+    };
     if travel.lift.is_some() {
         let extra = horizontal(travel.from.eye, to.eye) - t[78];
         travel.duration = t[79] + extra * t[80];
@@ -350,10 +392,10 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
         let Some(mode) = clamp_view(reader, package.as_deref(), t, !following, &mut to) else {
             return;
         };
-        let raise = if following || mode {
+        let raise = if mode || following && reader.camera_map {
             Default::default()
         } else {
-            super::roof::raise_end(reader, t, &mut to)
+            roof::raise_end(reader, t, &mut to)
         };
         let mut duration = duration;
         let (mut lift, mut carries_eye) = (None, places_eye);
@@ -375,8 +417,8 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             duration,
             lift,
             carries_eye,
+            raised: [roof::held(reader), raise],
         });
-        reader.camera_raise = raise;
         reader.camera_transition.clear_sky();
         // A follow leaves the mode to the orbit, which can be on its way down.
         let mode = if following { reader.camera_map } else { mode };
@@ -409,6 +451,7 @@ pub(in crate::saved_native_reader) fn advance(reader: &mut Reader, seconds: f32)
     if !apply_pose(reader, next.eye, next.target) {
         return None;
     }
+    roof::hold(reader, path.raise());
     if path.elapsed < path.duration {
         reader.camera_travel = Some(path);
     }
@@ -439,6 +482,7 @@ mod tests {
             duration: 2.,
             lift: None,
             carries_eye: true,
+            raised: Default::default(),
         };
         let sample = path.sample(1.);
         assert_eq!(sample.eye, [7., 2., 0.]);
@@ -469,6 +513,7 @@ mod tests {
             elapsed: 0.,
             lift: Some(lift),
             carries_eye: true,
+            raised: Default::default(),
         };
         assert_eq!(travel.sample(0.5).eye[1], 8.);
         assert_eq!(travel.sample(1.5).target, [70., 0., 0.]);
