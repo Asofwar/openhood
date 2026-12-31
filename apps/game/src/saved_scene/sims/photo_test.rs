@@ -44,6 +44,7 @@ fn actor(guid: u64, skin: Skinning) -> Result<Actor> {
         )?),
         shaders: vec![name_hash("SimSkin")],
         ghost: [0; 2],
+        occult: 0,
         skin,
         last: None,
         shown: true,

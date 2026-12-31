@@ -32,9 +32,9 @@ pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
     mirror_view, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial,
-    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ParticleModel, ParticleModelDraw,
-    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PlantDraw,
-    PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
+    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, OccultSurface, ParticleModel,
+    ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming,
+    PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
     PreparedTerrainShadow, SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror,
     SceneProbe, SceneRenderer, SceneTimes, SkyMaterialSource, StaticBatch, TerrainShadowFrame,
 };
@@ -132,6 +132,7 @@ pub struct GpuMesh {
     place: Vec3,
     sim: Option<SimParts>,
     ghost: Option<scene::Ghost>,
+    occult: Option<scene::Occult>,
     portrait: Vec<Option<BindGroup>>,
     /// Lighting and waterline for a character already skinned into lot space.
     room_instance: Option<(InstanceTransform, Buffer)>,
@@ -431,8 +432,9 @@ impl GpuMesh {
     /// The parts of a Sim that the main color passes draw. Shadow maps keep
     /// those of a ghost too.
     fn sim_parts(&self) -> Option<&SimParts> {
-        let solid = self.ghost.as_ref().map(|ghost| &ghost.solid);
-        solid.or(self.sim.as_ref())
+        let ghost = self.ghost.as_ref().map(|ghost| &ghost.solid);
+        let occult = self.occult.as_ref().map(|occult| &occult.plain);
+        ghost.or(occult).or(self.sim.as_ref())
     }
 
     /// Puts other color maps on the same parts, as bound by
@@ -649,6 +651,8 @@ impl GpuMesh {
 pub struct GpuMaterials {
     bindings: Arc<[GpuImage]>,
     _composed: Arc<[Arc<ComposedMaterial>]>,
+    /// What covers the skin on the map of the same index, if it has skin.
+    garments: Arc<[Option<BindGroup>]>,
     _terrain: Option<Arc<ComposedTexture>>,
 }
 
@@ -903,6 +907,7 @@ pub struct PreviewRenderer {
     view_layout: BindGroupLayout,
     material_layout: BindGroupLayout,
     terrain_paint_layout: BindGroupLayout,
+    garment_layout: BindGroupLayout,
     sea_layout: BindGroupLayout,
     pool_layout: BindGroupLayout,
     rain_rings: rain_rings::RainRings,
@@ -1117,6 +1122,7 @@ impl PreviewRenderer {
             view_layout,
             material_layout,
             terrain_paint_layout: terrain_paint::layout(device),
+            garment_layout: scene::garment_layout(device),
             sea_layout: sea::layout(device),
             pool_layout: scene::pool_layout(device),
             rain_rings: rain_rings::RainRings::new(device, queue),
@@ -1172,6 +1178,7 @@ impl PreviewRenderer {
                 .map(|image| self.upload_image(device, queue, image))
                 .collect(),
             _composed: Arc::from([]),
+            garments: Arc::from([]),
             _terrain: None,
         }
     }
@@ -1208,6 +1215,7 @@ impl PreviewRenderer {
         GpuMaterials {
             bindings: images.into_iter().cloned().collect(),
             _composed: Arc::from([]),
+            garments: Arc::from([]),
             _terrain: None,
         }
     }
@@ -1283,6 +1291,7 @@ impl PreviewRenderer {
         GpuMaterials {
             bindings,
             _composed: Arc::from([]),
+            garments: Arc::from([]),
             _terrain: None,
         }
     }
@@ -1299,6 +1308,7 @@ impl PreviewRenderer {
         let mut indices = BTreeMap::new();
         let mut bindings = Vec::new();
         let mut retained = Vec::new();
+        let mut garments = Vec::new();
         for material in materials.iter().filter(|m| m.slot().map == Map::Color) {
             ensure!(
                 indices.insert(material.slot(), bindings.len()).is_none(),
@@ -1306,6 +1316,17 @@ impl PreviewRenderer {
             );
             bindings.push(self.bind_material_texture(device, material.texture()));
             retained.push(material.clone());
+            garments.push(material.garment().map(|garment| {
+                let view = garment.create_view(&Default::default());
+                device.create_bind_group(&BindGroupDescriptor {
+                    label: Some("Garment over skin"),
+                    layout: &self.garment_layout,
+                    entries: &[BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&view),
+                    }],
+                })
+            }));
         }
         let part_images = slots
             .iter()
@@ -1315,6 +1336,7 @@ impl PreviewRenderer {
             GpuMaterials {
                 bindings: bindings.into(),
                 _composed: retained.into(),
+                garments: garments.into(),
                 _terrain: None,
             },
             part_images,
@@ -1326,6 +1348,7 @@ impl PreviewRenderer {
         GpuMaterials {
             bindings: Arc::from([self.bind_material_texture(device, color.texture())]),
             _composed: Arc::from([]),
+            garments: Arc::from([]),
             _terrain: Some(Arc::new(color)),
         }
     }
@@ -2041,6 +2064,7 @@ impl PreviewRenderer {
             place: Vec3::ZERO,
             sim: None,
             ghost: None,
+            occult: None,
             room_instance: None,
             portrait: Vec::new(),
             vertex_count: mesh.vertices.len(),

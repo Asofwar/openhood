@@ -423,6 +423,24 @@ mod tests {
         assert_eq!(reader::sim_frame(23).unwrap()[0].ghost, [5, 0x2010]);
         reader::object_set_ghost_state(guid, 0, 0x2010);
         assert_eq!(reader::sim_frame(23).unwrap()[0].ghost, [0, 0x2010]);
+        // So do the occult looks, which the scripts add and take away.
+        let occult = || reader::sim_frame(23).unwrap()[0].occult;
+        let set = |kind| reader::set_visual_override(guid, kind, Some(None));
+        assert_eq!(occult(), 0);
+        for (kind, look) in [
+            (2, crate::sim_frame::VAMPIRE),
+            (4, crate::sim_frame::GENIE),
+            (5, crate::sim_frame::WEREWOLF),
+            (6, crate::sim_frame::ALIEN),
+        ] {
+            assert_eq!(set(kind), 1);
+            assert_eq!(occult(), look);
+            assert_eq!(set(0), 1);
+            assert_eq!(occult(), 0);
+        }
+        // The heat vision of a vampire is no look of the Sim itself.
+        assert_eq!(set(3), 1);
+        assert_eq!(occult(), 0);
         assert_eq!(reader::destroy_dynamic(guid), Some(true));
         assert_eq!(guids(), [18]);
         assert!(reader::sim_frame(23).unwrap().is_empty());

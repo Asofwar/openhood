@@ -183,6 +183,7 @@ pub fn paint(
             base: paint.base,
             layers: &layers,
             vertex_masks: true,
+            skin: false,
         },
     )
 }

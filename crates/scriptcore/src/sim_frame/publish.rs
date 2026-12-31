@@ -22,6 +22,8 @@ pub(crate) struct Node {
     pub opacity: f32,
     /// The ghost type, then the age, gender and species.
     pub ghost: [u32; 2],
+    /// The bits of [`SimActorV7::occult`].
+    pub occult: u32,
 }
 
 impl Node {
@@ -65,25 +67,24 @@ pub(crate) fn visit_nodes<'a>(
                 },
                 opacity: node.opacity,
             };
+            let ghostly = |base, shader_seconds| SimActorV6 {
+                base,
+                ghost: node.ghost,
+                shader_seconds,
+            };
             match sink {
                 Sink::V2(sink) => sink(context, &frame.base.base.base),
                 Sink::V3(sink) => sink(context, &frame.base.base),
                 Sink::V4(sink) => sink(context, &frame.base),
                 Sink::V5(sink) => sink(context, &frame),
-                Sink::V6(_, shader_seconds) | Sink::V7(_, shader_seconds) => {
-                    let base = SimActorV6 {
-                        base: frame,
-                        ghost: node.ghost,
-                        shader_seconds,
+                Sink::V6(sink, seconds) => sink(context, &ghostly(frame, seconds)),
+                Sink::V7(sink, seconds) => {
+                    let frame = SimActorV7 {
+                        base: ghostly(frame, seconds),
+                        ik_targets: node.ik_targets.as_ref().into(),
+                        occult: node.occult,
                     };
-                    match sink {
-                        Sink::V7(sink, _) => {
-                            let ik_targets = node.ik_targets.as_ref().into();
-                            sink(context, &SimActorV7 { base, ik_targets });
-                        }
-                        Sink::V6(sink, _) => sink(context, &base),
-                        _ => {}
-                    }
+                    sink(context, &frame);
                 }
             }
             Ok(())
@@ -343,7 +344,7 @@ pub extern "system" fn oh_saved_visit_sim_pose_v6(
 }
 
 /// Both pointers and all nested arrays are borrowed for this call only.
-/// V6 with the IK targets of every Sim.
+/// V6 with the IK targets and the occult looks of every Sim.
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]

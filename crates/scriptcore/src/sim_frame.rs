@@ -313,12 +313,21 @@ pub struct SimIkTargetV1 {
     pub rotation: [f32; 4],
 }
 
-/// V6 with what the hands, feet and root of the Sim hold on to. Only a Sim
-/// whose clips reach for another object has any targets.
+/// The bits of [`SimActorV7::occult`].
+pub const VAMPIRE: u32 = 1;
+pub const GENIE: u32 = 2;
+pub const WEREWOLF: u32 = 4;
+pub const ALIEN: u32 = 8;
+
+/// V6 with what the hands, feet and root of the Sim hold on to and the occult
+/// looks the scripts gave to the living Sim.
 #[repr(C)]
 pub struct SimActorV7 {
     pub base: SimActorV6,
+    /// Only a Sim whose clips reach for another object has any.
     pub ik_targets: SimArrayV1<SimIkTargetV1>,
+    /// [`VAMPIRE`], [`GENIE`], [`WEREWOLF`] and [`ALIEN`], none for most.
+    pub occult: u32,
 }
 
 /// Receives one borrowed V7 snapshot.
@@ -351,7 +360,8 @@ fn actor_records_extend_the_previous_abi_without_reordering_it() {
     assert_eq!(size_of::<SimActorV6>(), 152);
     assert_eq!(offset_of!(SimActorV7, base), 0);
     assert_eq!(offset_of!(SimActorV7, ik_targets), 152);
-    assert_eq!(size_of::<SimActorV7>(), 168);
+    assert_eq!(offset_of!(SimActorV7, occult), 168);
+    assert_eq!(size_of::<SimActorV7>(), 176);
     assert_eq!(offset_of!(SimIkTargetV1, translation), 20);
     assert_eq!(size_of::<SimIkTargetV1>(), 48);
     assert_eq!(offset_of!(JointTranslationV1, translation), 4);
