@@ -356,6 +356,11 @@ pub(super) struct Meta {
     active: bool,
     /// Particles for the linked metaparticle since the graph last looked.
     pub(super) handoff: Vec<Particle>,
+    /// The last start was hard. Visuals that its particles change to when
+    /// they go on in the next metaparticle start hard too.
+    pub(super) hard_start: bool,
+    /// A hard start waits for its first update.
+    preroll: bool,
     /// Set when the linked metaparticle must wind down too.
     pub(super) release_link: bool,
     pub(super) linked: bool,
@@ -422,6 +427,8 @@ impl Meta {
             surface_deaths,
             active: false,
             handoff: Vec::new(),
+            hard_start: false,
+            preroll: false,
             release_link: false,
             linked: false,
             receiver: false,
@@ -543,7 +550,21 @@ impl Meta {
             0.
         };
         self.hard_stop = false;
-        // Only a nonzero start argument would preserve the preroll flag.
+        self.hard_start = false;
+        self.preroll = false;
+    }
+
+    /// A hard start adds the authored preroll to the first update. Without a
+    /// flag that keeps the last cycle, limited cycles are over and it does
+    /// not start.
+    pub(super) fn start_hard(&mut self, rng: &mut ParticleRandom) {
+        let m = &self.effect.metaparticles[self.state_now.unwrap_or(self.index)];
+        if m.rate_cycles > 0 && m.flags & (HOLD_LAST_CYCLE | CLAMP_TO_CYCLE) == 0 {
+            return;
+        }
+        self.start(rng);
+        self.hard_start = true;
+        self.preroll = true;
     }
 
     /// Stops emission. A hard stop also ends active children and lingering visuals.
@@ -578,6 +599,7 @@ impl Meta {
     pub(super) fn receive(
         &mut self,
         particles: Vec<Particle>,
+        hard: bool,
         rng: &mut ParticleRandom,
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
@@ -594,7 +616,7 @@ impl Meta {
                         if let Some(model) = self.controls.model {
                             graph.integer_parameter(0, &[model as i32]);
                         }
-                        graph.start(mixer, Some(old.world()), rng)?;
+                        graph.start_with(hard, mixer, Some(old.world()), rng)?;
                         particle.child = Some(Child { graph, ..old });
                     }
                 }
@@ -635,6 +657,10 @@ impl Meta {
         self.path_local = frame.local;
         if let Some(values) = self.path_edit.take() {
             self.path = super::parameters::path(&values, frame, m.emit.speed[0]);
+        }
+        if std::mem::take(&mut self.preroll) {
+            // Unlike an emitter, it does so with `CLAMP_TO_CYCLE` too.
+            dt += m.emit.preroll;
         }
         if m.flags & CLAMP_TO_CYCLE != 0 && !self.stopping {
             let left = ((1. - self.phase) * f64::from(m.rate_period)) as f32 - 0.01;
@@ -1755,6 +1781,31 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_hard_start_prerolls_and_leaves_out_limited_cycles() -> Result<()> {
+        let mut host = host();
+        for (cycles, flags, hard, rocks) in [
+            (0, 0, false, 0),
+            (0, 0, true, 2),
+            (2, 0, true, 0),
+            (2, HOLD_LAST_CYCLE, true, 2),
+        ] {
+            let mut m = row(flags, "child");
+            (m.rate_cycles, m.emit.preroll, m.emit.lifetime) = (cycles, 1., [10.; 2]);
+            let mut meta = meta(m, &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            if hard {
+                meta.start_hard(&mut rng);
+            } else {
+                meta.start(&mut rng);
+            }
+            meta.advance(0.05, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            assert_eq!(meta.rocks(), rocks, "cycles {cycles}, hard {hard}");
+            assert_eq!(meta.is_active(), !(hard && cycles > 0 && flags == 0));
+        }
+        Ok(())
+    }
+
     /// Where the particles of a burst are and where their visuals are drawn.
     fn born(m: Metaparticle, seconds: f32) -> Result<([f32; 3], [f32; 3])> {
         let mut host = host();
@@ -1806,7 +1857,7 @@ pub(super) mod tests {
             child.graph.set_tint([0.25; 4]);
             let pose = child.pose;
             let particles = std::mem::take(&mut source.particles);
-            heir.receive(particles, &mut rng, &mut mixer, &mut host)?;
+            heir.receive(particles, false, &mut rng, &mut mixer, &mut host)?;
             let child = heir.particles[0].child.as_ref().context("no visual")?;
             assert_eq!(child.pose, pose);
             Ok(child.graph.tint() == [0.25; 4])
