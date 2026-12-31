@@ -11,6 +11,8 @@ use oh_render::preview::{prepare_mesh, PreparedMesh};
 const CHUNK_METRES: usize = 256;
 const SHALLOW_PATCH_METRES: usize = CHUNK_METRES >> 5;
 const EXTERIOR_MARGIN: f32 = 4000.0;
+/// The strips outside the terrain are cut into tiles of at least this side.
+const EXTERIOR_TILE_METRES: f32 = 512.0;
 const EXTERIOR_GROUND_Y: f32 = -100.0;
 
 /// The ocean in the selected lot's frame. UVs carry world XZ in metres, and normal.x
@@ -271,7 +273,20 @@ impl SeaMesh {
             [-margin, 0.0, 0.0, height],
             [width, 0.0, width + margin, height],
         ] {
-            self.emit_patch([[x0, z0], [x1, z0], [x0, z1], [x1, z1]].map(|xz| (xz, depth)));
+            let tiles =
+                [x1 - x0, z1 - z0].map(|side| (side / EXTERIOR_TILE_METRES).max(1.0) as usize);
+            let at = |x: usize, z: usize| {
+                [
+                    x0 + (x1 - x0) * (x as f32 / tiles[0] as f32),
+                    z0 + (z1 - z0) * (z as f32 / tiles[1] as f32),
+                ]
+            };
+            for z in 0..tiles[1] {
+                for x in 0..tiles[0] {
+                    let corners = [at(x, z), at(x + 1, z), at(x, z + 1), at(x + 1, z + 1)];
+                    self.emit_patch(corners.map(|xz| (xz, depth)));
+                }
+            }
         }
     }
 
@@ -389,6 +404,23 @@ mod tests {
             .vertices
             .iter()
             .all(|v| { (0.5..=1.5).contains(&v.uv[0]) && (0.5..=1.5).contains(&v.uv[1]) }));
+    }
+
+    #[test]
+    fn the_sea_outside_the_terrain_covers_its_strips_in_tiles() {
+        let mut mesh = SeaMesh::new(SeaFrame::new([0.0; 3], 0.0, 0.0));
+        mesh.emit_exterior([2048, 2048], 100.0);
+        let mesh = mesh.finish().unwrap();
+        let mut area = 0.0;
+        for triangle in mesh.triangles.as_chunks::<3>().0 {
+            let [a, b, c] = triangle.map(|i| glam::Vec3::from(mesh.vertices[i as usize].position));
+            let sides = (b - a).abs().max((c - a).abs());
+            assert!(sides.max_element() < 2.0 * EXTERIOR_TILE_METRES, "{sides}");
+            area += (b - a).cross(c - a).length() / 2.0;
+        }
+        // 4000 m around the terrain, without the terrain.
+        let expected = 10048.0_f32.powi(2) - 2048.0_f32.powi(2);
+        assert!((area - expected).abs() < expected * 1e-4, "{area}");
     }
 
     /// Prints how much of a world the sea covers.
