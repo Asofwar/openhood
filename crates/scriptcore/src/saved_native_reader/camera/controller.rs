@@ -165,10 +165,11 @@ pub(in crate::saved_native_reader) fn advance(
     let lost = super::update_follow(reader);
     let moved = super::travel::advance(reader, seconds);
     let zoom = map::advance(reader, seconds).or(moved);
-    let zoom = super::motion::advance(reader, seconds, delta).or(zoom);
+    let (left, moved) = super::motion::advance(reader, seconds, delta);
+    let zoom = moved.or(zoom);
     super::tether::constrain(reader);
     super::shake::advance(reader, seconds);
-    (lost, zoom)
+    (lost || left, zoom)
 }
 
 #[cfg(test)]

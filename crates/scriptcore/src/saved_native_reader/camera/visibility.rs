@@ -122,6 +122,16 @@ pub(in crate::saved_native_reader) struct Visibility {
     projection: Option<Projection>,
     manual: Option<ScreenCameraPlanes>,
     manual_pose: Option<SavedCameraView>,
+    /// The view the player moved, until a command to the camera takes it over.
+    player: Option<PlayerView>,
+}
+
+/// Where the player put the window's camera, and the orbit centre of the
+/// game's camera at that moment.
+#[derive(Clone, Copy)]
+pub(super) struct PlayerView {
+    pub(super) pose: SavedCameraView,
+    pub(super) beside: Option<[f32; 3]>,
 }
 
 /// The map-tag controller reads the distant pair from the world's graphics profile.
@@ -140,7 +150,17 @@ impl Visibility {
             projection: Projection::load(),
             manual: None,
             manual_pose: None,
+            player: None,
         }
+    }
+
+    pub(super) fn player(&self) -> Option<PlayerView> {
+        self.player
+    }
+
+    /// The camera has a newer pose than the one the player chose.
+    pub(super) fn forget_player(&mut self) {
+        self.player = None;
     }
 
     pub(super) fn manual_pose(&self) -> Option<SavedCameraView> {
@@ -151,6 +171,7 @@ impl Visibility {
         &mut self,
         manual: Option<ScreenCameraPlanes>,
         pose: Option<SavedCameraView>,
+        beside: Option<[f32; 3]>,
     ) -> bool {
         if manual.is_some_and(|view| !valid(view)) {
             return false;
@@ -163,6 +184,7 @@ impl Visibility {
         }
         self.manual = manual;
         self.manual_pose = pose;
+        self.player = pose.map(|pose| PlayerView { pose, beside });
         true
     }
 
