@@ -737,6 +737,7 @@ fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
     Some(crate::saved_camera::SavedCameraScene {
         view,
         requests: r.camera_requests,
+        map: u32::from(r.camera_map),
     })
 }
 
@@ -757,13 +758,13 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
     1
 }
 
-/// Reads the view and the count of the scripts' requests in one lock.
+/// Reads the view, the count of the scripts' requests and the map in one lock.
 ///
 /// # Safety
 /// A non-null output is writable for one SavedCameraScene.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_get_saved_camera_v5(
+pub unsafe extern "C" fn openhood_get_saved_camera_v6(
     out: *mut crate::saved_camera::SavedCameraScene,
 ) -> i32 {
     if out.is_null() {
