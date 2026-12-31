@@ -64,6 +64,14 @@ pub struct MovingFade {
     pub share: f32,
 }
 
+impl MovingFade {
+    /// Whether the clip still plays to its own end, with its events, its way
+    /// and the notice of its end.
+    pub fn owes(&self) -> bool {
+        !self.held && self.from.settings.flags & LinkSettings::CUT_HERE == 0
+    }
+}
+
 /// The way of one bone between two offsets, in game minutes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BoneMove {
@@ -362,6 +370,7 @@ impl<'a> AnimationTrack<'a> {
             *blend = share;
             links[0] = Link {
                 settings: LinkSettings {
+                    flags: from.settings.flags & LinkSettings::CUT_HERE,
                     blend_out: NO_TRANSITION,
                     ..LinkSettings::default()
                 },

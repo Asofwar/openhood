@@ -479,3 +479,76 @@ fn a_load_keeps_what_a_clip_on_its_way_out_still_owes() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A clip that was cut short does not lead its owner, wake a script or send
+/// events again after a load, nor after the next one.
+#[test]
+fn a_load_gives_a_clip_that_was_cut_short_nothing_back() -> anyhow::Result<()> {
+    use oh_formats::lot::animation::AnimationState;
+    let _world: World = clips()?;
+    for id in [1, 10] {
+        let mut t = AnimationTracks::default();
+        t.play(4, Actor::load(key(id), 1., false)?);
+        t.advance(0.125);
+        t.playback.carried = None;
+        let mut new = Actor::load(key(2), 1., false)?;
+        new.paced = false;
+        t.queue_sacs(4, new, 0, ticket(enter(0.25)));
+        for _ in 0..3 {
+            t.advance(0.0625);
+            let owner = Owner {
+                guid: 77,
+                sim: true,
+                clock: false,
+            };
+            let record = t.written(owner, EMPTY, &mut Lost::default())?.unwrap();
+            let state = AnimationState::parse(&record)?;
+            let TrackMotion::Clips { fade, .. } = &state.motions()[0].motion else {
+                panic!("the track plays a clip");
+            };
+            let last = if id == 1 { 2 } else { -1 };
+            assert_eq!(fade.as_ref().unwrap().from.playback.event, last);
+            t = reloaded(&t).0;
+            assert_eq!(shown(&t).len(), 2);
+        }
+        // Nobody slept, so the load itself has sent one notice.
+        t.take_finished();
+        for _ in 0..2 {
+            t.advance(0.0625);
+        }
+        assert_eq!(shown(&t).len(), 1);
+        assert_eq!((t.take_finished(), t.playback.carried), (0, None));
+    }
+    Ok(())
+}
+
+/// The share of the transition and the time of the clip round differently.
+#[test]
+fn the_last_events_of_an_overlapped_clip_do_not_depend_on_rounding() {
+    let mut lost = Vec::new();
+    for rate in [30u16, 60] {
+        for frames in 10..60u16 {
+            for shared in 2..10u16 {
+                let seconds = |frames| f32::from(frames) / f32::from(rate);
+                let mut t = AnimationTracks::default();
+                let mut old = scripted(1.);
+                old.duration = Some(seconds(frames));
+                let events = &mut old.events.as_mut().unwrap().queue;
+                events.retain(|event| !event.survives_stop);
+                events[0].time = seconds(frames);
+                t.queue_sacs(4, old, 0, ticket(Change::default()));
+                t.mark_interruptible(4, false);
+                let mut new = actor(12, 1., false);
+                new.duration = Some(10.);
+                t.queue_sacs(4, new, WAITS, ticket(enter(seconds(shared))));
+                for _ in 0..frames + 3 {
+                    t.advance(seconds(1));
+                }
+                if fired(&mut t) != [3] {
+                    lost.push((rate, frames, shared));
+                }
+            }
+        }
+    }
+    assert_eq!(lost, []);
+}

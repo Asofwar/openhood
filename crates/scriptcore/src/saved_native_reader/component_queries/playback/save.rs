@@ -275,6 +275,10 @@ impl Fade {
         lost: &mut Lost,
     ) -> Link<'a> {
         let mut link = link(owner, priority, &self.clip, &self.part, true, saved, lost);
+        link.settings.flags &= !LinkSettings::CUT_HERE;
+        if !self.held && !self.owes {
+            link.settings.flags |= LinkSettings::CUT_HERE;
+        }
         let sent = self.clip.events.is_none();
         if let Some(controller) = link.controller.as_mut().filter(|_| sent) {
             if let Some(playback) = controller.playback() {

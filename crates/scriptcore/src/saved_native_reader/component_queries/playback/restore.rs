@@ -26,7 +26,10 @@ pub(super) fn sleepers(motion: &TrackMotion) -> usize {
             next,
             fade,
         } => {
-            let leaving = fade.iter().filter(|fade| !fade.held).map(|fade| &fade.from);
+            let leaving = fade
+                .iter()
+                .filter(|fade| fade.owes())
+                .map(|fade| &fade.from);
             let clips = current.iter().chain(next).chain(leaving);
             clips.filter(|clip| wakes_script(clip)).count()
         }
@@ -215,7 +218,7 @@ impl AnimationTracks {
                 track.fades.extend(fade.and_then(Fade::restored));
             }
         }
-        if let Some(fade) = fade.filter(|fade| !fade.held && track.fades.is_empty()) {
+        if let Some(fade) = fade.filter(|fade| fade.owes() && track.fades.is_empty()) {
             self.playback.finished += usize::from(wakes_script(&fade.from));
         }
         if !track.fades.is_empty() {

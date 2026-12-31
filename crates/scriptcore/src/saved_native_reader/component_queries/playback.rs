@@ -1045,6 +1045,7 @@ impl AnimationTracks {
         }
         self.bind_pose = false;
         let mut steps = Vec::new();
+        let mut leaving = Vec::new();
         let mut over = Vec::new();
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
@@ -1063,10 +1064,10 @@ impl AnimationTracks {
             }
             // A track tests remaining time before forwarding the interval to
             // its actor. The last evaluation survives as the held pose.
-            if let Some((leaving, seconds)) = track.overlap() {
+            if let Some((old, seconds)) = track.overlap() {
                 if let Some(sample) = self.samples.iter().find(|s| s.priority == priority) {
                     let ticket = track.sacs.take();
-                    let fade = fade::Fade::overlapping(leaving, ticket, *sample, seconds);
+                    let fade = fade::Fade::overlapping(old, ticket, *sample, seconds);
                     track.current = None;
                     track.promote(
                         &mut self.samples,
@@ -1103,10 +1104,10 @@ impl AnimationTracks {
                     &mut self.playback.fired,
                 );
             }
-            let mut way = None;
             if !track.fades.is_empty() {
                 let (fired, finished) = (&mut self.playback.fired, &mut self.playback.finished);
-                way = fade::advance(&mut track.fades, seconds, fired, finished);
+                let (fades, steps) = (&mut track.fades, &mut leaving);
+                fade::advance(fades, priority, seconds, fired, finished, steps);
                 fade::publish(&track.fades, &mut self.samples, priority);
             }
             let Some(actor) = &mut track.current else {
@@ -1118,10 +1119,10 @@ impl AnimationTracks {
                 {
                     over.push(priority);
                 }
-                steps.extend(way.map(|way| (priority, 1., way)));
                 continue;
             };
             let Some(end) = actor.duration else { continue };
+            let mut way = None;
             let delta = seconds * actor.speed;
             if delta > 0. {
                 if let Some(path) = actor.procedural.as_mut() {
@@ -1130,7 +1131,7 @@ impl AnimationTracks {
                     }
                 }
                 let mirrored = track.sacs.as_ref().is_some_and(|ticket| ticket.mirrored);
-                way = root::both(way, actor.travel(delta, end, mirrored));
+                way = actor.travel(delta, end, mirrored);
                 actor.seconds += delta;
                 actor.fire(&mut self.playback.fired);
                 if let Some(ticket) = track
@@ -1157,7 +1158,7 @@ impl AnimationTracks {
             }
             steps.extend(way.map(|way| (priority, 1., way)));
         }
-        self.carry(&steps);
+        self.carry(&leaving, &steps);
         self.uncover(&over);
     }
 

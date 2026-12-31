@@ -4,6 +4,7 @@
 //! that gives way to a queued one in its last moments still sends its own
 //! events and its end, and carries its owner to its end.
 
+use super::root::Step;
 use super::save::Part;
 use super::{Actor, AnimationTracks, ClipAction, SimSampleV1, Track, CLIP_END};
 use crate::saved_sacs::{ActiveClip, Change};
@@ -11,6 +12,10 @@ use oh_dbpf::Tgi;
 use oh_formats::lot::animation::MovingFade;
 use oh_world::native_objects::NativeTransform;
 use std::sync::Arc;
+
+/// Seconds by which the end of a transition and that of its clip may differ
+/// although they are the same: both are sums of rounded steps.
+const ROUNDING: f32 = 1e-3;
 
 /// A clip on its way out.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +26,9 @@ pub(super) struct Fade {
     pub(super) ticket: Option<Arc<ActiveClip>>,
     /// The clip has ended, and its last pose is left.
     pub(super) held: bool,
+    /// The clip plays to its own end, with its events, its way and the notice
+    /// of its end.
+    pub(super) owes: bool,
     sample: SimSampleV1,
     /// How long the clip after this one takes over.
     pub(super) seconds: f32,
@@ -46,6 +54,7 @@ impl Fade {
             part,
             ticket: None,
             held,
+            owes: false,
             sample,
             seconds,
             share: 0.,
@@ -70,7 +79,11 @@ impl Fade {
             grips: None,
             ..clip
         };
-        Self { clip, ..self }
+        Self {
+            clip,
+            owes: true,
+            ..self
+        }
     }
 
     /// The transition is over or cut short. Returns how many scripts slept
@@ -99,7 +112,7 @@ impl Fade {
             share: saved.share,
             ..fade
         };
-        if saved.held {
+        if !saved.owes() {
             return Some(fade);
         }
         // Its driver may ask for it, and what it had not sent is still due.
@@ -122,6 +135,14 @@ impl Fade {
         }
         // Past the last round its end shows.
         self.clip.next_round(end, fired);
+        let left = end - self.clip.seconds;
+        if self.owes && self.share >= 1. && left > 0. && left < ROUNDING {
+            // No other step follows that could reach the end.
+            self.clip.seconds = end;
+            if let Some(events) = &mut self.clip.events {
+                events.reach(end + 1., fired);
+            }
+        }
         self.clip.seconds = self.clip.seconds.min(end);
         self.sample.seconds = self.clip.seconds;
         way
@@ -129,23 +150,27 @@ impl Fade {
 }
 
 /// Moves the transitions of one track on. Behind one that is over nothing
-/// older shows. Returns where the clips on their way out carry their owner.
+/// older shows. Adds to `steps` where the clips on their way out carry their
+/// owner, each by the mask it shows with.
 pub(super) fn advance(
     fades: &mut Vec<Fade>,
+    priority: u32,
     seconds: f32,
     fired: &mut Vec<ClipAction>,
     finished: &mut usize,
-) -> Option<NativeTransform> {
-    let mut way = None;
+    steps: &mut Vec<Step>,
+) {
     for fade in fades.iter_mut() {
-        way = super::root::both(way, fade.advance(seconds.max(0.), fired));
+        if let Some(way) = fade.advance(seconds.max(0.), fired) {
+            let share = super::root::share(&fade.sample);
+            steps.push((priority, share, way));
+        }
     }
     if let Some(over) = fades.iter().rposition(|fade| fade.share >= 1.) {
         for fade in fades.drain(..=over) {
             *finished += fade.end(fired);
         }
     }
-    way
 }
 
 /// Puts the clips on their way out behind the present one, which is the first

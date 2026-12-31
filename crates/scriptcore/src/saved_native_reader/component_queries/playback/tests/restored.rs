@@ -33,6 +33,8 @@ pub(super) fn clips() -> anyhow::Result<World> {
         writer.add(clip_key(key(instance)), &bytes, true)?;
     }
     writer.add(clip_key(key(9)), &resource(0, 0.125), true)?;
+    let moving = root::tests::onto_the_bed();
+    writer.add(clip_key(key(10)), &moving, true)?;
     let package = Arc::new(Package::from_bytes(writer.finish()?)?);
     Ok((mount_saved_world(package, None, None)?, guard))
 }
