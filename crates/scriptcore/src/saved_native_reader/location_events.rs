@@ -9,6 +9,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 
+use oh_world::native_objects::GuidMap;
+
 use super::SavedPlacedLocation;
 use crate::tracked::Tracked;
 
@@ -30,7 +32,7 @@ thread_local! {
 /// The resolved placements, with the changes not yet told to the scripts.
 #[derive(Default)]
 pub(crate) struct Locations {
-    placed: Tracked<HashMap<u64, SavedPlacedLocation>>,
+    placed: Tracked<GuidMap<SavedPlacedLocation>>,
     changed: VecDeque<u64>,
     /// The rugs that moved, for their order on the lot.
     #[cfg(native_stubs)]
@@ -44,13 +46,13 @@ pub(crate) struct Locations {
 impl From<HashMap<u64, SavedPlacedLocation>> for Locations {
     fn from(placed: HashMap<u64, SavedPlacedLocation>) -> Self {
         let mut locations = Self::default();
-        *locations.placed = placed;
+        *locations.placed = placed.into_iter().collect();
         locations
     }
 }
 
 impl Deref for Locations {
-    type Target = HashMap<u64, SavedPlacedLocation>;
+    type Target = GuidMap<SavedPlacedLocation>;
 
     fn deref(&self) -> &Self::Target {
         &self.placed

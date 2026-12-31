@@ -10,7 +10,7 @@ use glam::Mat4;
 use oh_anim::{Pose, Skeleton};
 use oh_dbpf::Tgi;
 
-use super::{look_target, scene_entry, Reader};
+use super::{component_queries::SavedComponents, look_target, scene_entry, Reader};
 use crate::sim_frame::{
     pose::{apply_joint_overrides, Playing},
     JointRotationV1, JointTranslationV1, SimSampleV1,
@@ -68,8 +68,12 @@ impl ClipPose {
 }
 
 fn source(reader: &Reader, guid: u64) -> Option<Source> {
-    let component = reader.components.get(&guid)?;
-    let samples = component.samples().filter(|samples| !samples.is_empty())?;
+    component_source(reader, guid, reader.components.get(&guid)?)
+}
+
+/// [`source`] for one who has the component already.
+fn component_source(reader: &Reader, guid: u64, component: &SavedComponents) -> Option<Source> {
+    let samples = component.plays_clip().then(|| component.samples())??;
     let &(rig, _) = reader.animation_rigs.get(&guid)?;
     if component.is_sim() || reader.time_controllers.contains_key(&guid) {
         return None;
@@ -125,8 +129,9 @@ impl Memo {
 pub(super) fn frame(reader: &Reader, lot: u64) -> Vec<Arc<ClipPose>> {
     let mut memos = reader.clip_poses.borrow_mut();
     memos.retain(|guid, _| source(reader, *guid).is_some());
-    let posed = (reader.components.keys().copied()).filter_map(|guid| {
-        let source = source(reader, guid)?;
+    // This passes over every object of the town, and few of them play a clip.
+    let posed = reader.components.iter().filter_map(|(&guid, component)| {
+        let source = component_source(reader, guid, component)?;
         scene_entry::object_floor(reader, guid, lot)?;
         posed(&mut memos, guid, source)
     });

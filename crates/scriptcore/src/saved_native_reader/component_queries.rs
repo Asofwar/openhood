@@ -326,6 +326,12 @@ impl SavedComponents {
         }
     }
 
+    /// Whether [`Self::samples`] has any, without taking them.
+    #[cfg(native_stubs)]
+    pub(super) fn plays_clip(&self) -> bool {
+        (self.animation.as_ref()).is_some_and(|t| !t.bind_pose && !t.samples.is_empty())
+    }
+
     pub(super) fn samples(&self) -> Option<Arc<[SimSampleV1]>> {
         self.animation.as_ref().map(|tracks| {
             if tracks.bind_pose {

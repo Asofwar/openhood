@@ -320,7 +320,7 @@ pub(in crate::saved_native_reader) fn resume(reader: &mut Reader) {
 
 /// Finds the clip a restored driver waits for on the tracks of its objects.
 pub(in crate::saved_native_reader) fn find_clip(
-    components: &mut std::collections::HashMap<u64, super::super::SavedComponents>,
+    components: &mut oh_world::native_objects::GuidMap<super::super::SavedComponents>,
     ordinal: usize,
     clip: RestoredClip,
 ) -> Option<(u32, Arc<ActiveClip>)> {
