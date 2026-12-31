@@ -164,6 +164,18 @@ fn clamp_view(
     Some(map)
 }
 
+/// Moves the end of a running move to where the followed object is now. The
+/// view does not jump to an object that walks on during the move.
+pub(super) fn redirect_to(reader: &mut Reader, target: [f32; 3]) -> bool {
+    let Some(travel) = reader.camera_travel.as_mut() else {
+        return false;
+    };
+    let end = &mut travel.to;
+    end.eye = std::array::from_fn(|i| end.eye[i] + target[i] - end.target[i]);
+    end.target = target;
+    true
+}
+
 pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedCameraView) -> bool {
     let Some(&duration) = reader.camera_tuning.get(&0).and_then(|t| t.values.get(93)) else {
         return false;
@@ -252,7 +264,6 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             return;
         };
         super::count_request(reader);
-        reader.camera_aim = (!places_eye && !following).then_some(target);
         let centre = reader.camera_transition.centre(current);
         let prior = reader.camera_travel.map_or(
             SavedCameraView {
@@ -322,6 +333,8 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             carries_eye,
         });
         reader.camera_transition.clear_sky();
+        // A follow leaves the mode to the orbit, which can be on its way down.
+        let mode = if following { reader.camera_map } else { mode };
         let changed = reader.camera_map != mode;
         reader.camera_map = mode;
         changed.then_some(mode)

@@ -194,9 +194,9 @@ pub(super) fn leave_for(reader: &mut Reader, view: SavedCameraView) -> bool {
     near && std::mem::take(&mut reader.camera_map)
 }
 
-/// The window can show a Sim from nearby while the map is open. The game has
-/// one camera, and a move that ends below the map closes it, so the scripts'
-/// camera takes this view and the map ends. Lots are placed from any distance,
+/// The player can be near the ground while the map is open, as after the
+/// placing of lots. The game has one camera, and a move that ends below the map
+/// closes it, so the scripts' camera takes this view and the map ends. Lots are placed from any distance,
 /// and a running move of the scripts comes first.
 pub(in crate::saved_native_reader) fn close_for_player() {
     let left = {

@@ -163,7 +163,8 @@ pub(in crate::saved_native_reader) fn advance(
     }
     let changing = reader.camera_transition.active();
     super::super::lot_state::houseboat::step(reader, changing);
-    let lost = super::update_follow(reader);
+    let left = super::take_walk(reader);
+    let lost = left || super::update_follow(reader);
     let moved = super::travel::advance(reader, seconds);
     let zoom = map::advance(reader, seconds).or(moved);
     let (left, moved) = super::motion::advance(reader, seconds, delta);
