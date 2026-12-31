@@ -1139,46 +1139,39 @@ impl SavedSceneWorker {
                                 );
                             }
                             let answer = picture::Answer::new(request.reply);
-                            let mut detail_request = None;
                             let result = (|| {
                                 let selection = selections
                                     .get(&lot_id)
                                     .context("requested lot does not match the saved world")?;
-                                let revision = {
+                                let (revision, detail_request) = {
                                     let mut details = worker_details.lock().map_err(|_| {
                                         anyhow::anyhow!("saved lot detail lock poisoned")
                                     })?;
                                     let revision = details
                                         .requested_revision(lot_id)
                                         .context("saved lot detail is not requested")?;
-                                    detail_request = details.next_frame(lot_id);
+                                    let detail_request = details.next_frame(lot_id);
                                     details.start_scan(DetailRequest { lot: lot_id, revision });
-                                    revision
+                                    (revision, detail_request)
                                 };
-                                let frame = draw_lot(
-                                    &mut renderer,
-                                    &game,
-                                    selection,
-                                    live,
-                                    live.map(|sources| (sources, request.world_seconds)),
-                                    window_frame.then_some(&answer),
-                                )?;
-                                worker_details.lock().map_err(|_| {
-                                    anyhow::anyhow!("saved lot detail lock poisoned")
-                                })?.publish_nodes(
-                                    DetailRequest { lot: lot_id, revision },
-                                    frame.pending_nodes,
-                                );
-                                Ok(frame)
+                                draw_detail_frame(&worker_details, detail_request, |lot| spatial_readiness(lot), || {
+                                    let frame = draw_lot(
+                                        &mut renderer,
+                                        &game,
+                                        selection,
+                                        live,
+                                        live.map(|sources| (sources, request.world_seconds)),
+                                        window_frame.then_some(&answer),
+                                    )?;
+                                    worker_details.lock().map_err(|_| {
+                                        anyhow::anyhow!("saved lot detail lock poisoned")
+                                    })?.publish_nodes(
+                                        DetailRequest { lot: lot_id, revision },
+                                        frame.pending_nodes,
+                                    );
+                                    Ok(frame)
+                                })
                             })();
-                            if let Some(detail_request) = detail_request {
-                                complete_detail_frame(
-                                    &worker_details,
-                                    detail_request,
-                                    &result,
-                                    spatial_readiness,
-                                );
-                            }
                             let drawn = result.is_ok();
                             answer.end(result);
                             let device = match &mut renderer {
@@ -1224,7 +1217,7 @@ impl SavedSceneWorker {
                                         &worker_details,
                                         request,
                                         &result,
-                                        spatial_readiness,
+                                        |lot| spatial_readiness(lot),
                                     ),
                                     // The next poll of the scripts asks again.
                                     None => {
@@ -1361,11 +1354,28 @@ fn left_to_live_frames(
     left
 }
 
+/// Runs `draw` and completes `request`, if any, with its frame. The readiness
+/// also marks the objects of the lot, so it is read before the drawing: scripts
+/// may run again as soon as `draw` has answered its step.
+fn draw_detail_frame(
+    details: &Mutex<LotDetails>,
+    request: Option<DetailRequest>,
+    spatial_readiness: impl FnOnce(u64) -> i32,
+    draw: impl FnOnce() -> Result<CompletedSavedFrame>,
+) -> Result<CompletedSavedFrame> {
+    let request = request.map(|request| (request, spatial_readiness(request.lot)));
+    let result = draw();
+    if let Some((request, spatial)) = request {
+        complete_detail_frame(details, request, &result, |_| spatial);
+    }
+    result
+}
+
 fn complete_detail_frame(
     details: &Mutex<LotDetails>,
     request: DetailRequest,
     result: &Result<CompletedSavedFrame>,
-    spatial_readiness: LotSpatialReadiness,
+    spatial_readiness: impl FnOnce(u64) -> i32,
 ) {
     let outcome = match result {
         Ok(frame) => {
@@ -1964,7 +1974,8 @@ impl SavedSceneRenderer {
     }
 
     /// Tells the HUD which models it can take portraits of and loads those that
-    /// no open lot holds. A Sim without one keeps its placeholder.
+    /// no open lot holds. A Sim without one keeps its placeholder. The rest of
+    /// the step may run meanwhile, as it does while a worker fetches a model.
     fn publish_portraits(&mut self, sources: LiveSceneSources, shown: u64) -> Result<()> {
         let Some(window) = &self.window else {
             return Ok(());
@@ -2245,8 +2256,9 @@ impl SavedSceneRenderer {
         let jets: BTreeMap<_, _> = (lot.particle_jet_owners().into_iter())
             .map(|guid| (guid, read_jet(guid)))
             .collect();
-        // A model that finishes loading during the draw is not in the copy.
-        // No script runs before the picture ends, so its rate is the same.
+        // A model that finishes loading during the draw is not in the copy. The
+        // rest of the step may run by then, so the first picture of that model
+        // can have a rate that this step has just set.
         let jet_rate = |guid| jets.get(&guid).copied().unwrap_or_else(|| read_jet(guid));
         lot.refresh_floor_marks(
             live.map(|(sources, _)| floor_marks::read(sources.floor_marks, lot_id))
@@ -3002,9 +3014,42 @@ mod tests {
                 wall_geometry: walls,
                 room_lighting: lighting,
             };
-            complete_detail_frame(&details, request, &Ok(frame), spatial_ready);
+            complete_detail_frame(&details, request, &Ok(frame), |lot| spatial_ready(lot));
             assert_eq!(details.lock().unwrap().status(1, 0), expected);
         }
+    }
+
+    #[test]
+    fn a_lot_is_marked_before_its_step_can_go_on() {
+        let mut details = LotDetails::new([1], 1);
+        let request = details.next_frame(1);
+        assert!(request.is_some());
+        let details = Mutex::new(details);
+        let answered = std::cell::Cell::new(false);
+        let mut marked = false;
+        let result = draw_detail_frame(
+            &details,
+            request,
+            |lot| {
+                assert_eq!(lot, 1);
+                assert!(!answered.get(), "scripts may already run");
+                marked = true;
+                Status::Complete as i32
+            },
+            || {
+                answered.set(true);
+                Ok(CompletedSavedFrame {
+                    number: 1,
+                    lot_id: 1,
+                    pending_nodes: 0,
+                    status: LotFrameStatus::default(),
+                    wall_geometry: Status::Complete,
+                    room_lighting: Status::Complete,
+                })
+            },
+        );
+        assert!(result.is_ok() && marked);
+        assert_eq!(details.lock().unwrap().status(1, 0), Status::Complete);
     }
 
     #[test]

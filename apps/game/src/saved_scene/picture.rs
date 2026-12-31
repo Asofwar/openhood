@@ -2,9 +2,10 @@
 //!
 //! The render worker answers a step of the window once it has read everything
 //! the picture needs from the world. What the picture hands back (coverage,
-//! pick, doors, lot details, portraits) follows with its end. Nobody may run
-//! scripts or read those values before: the thread that runs the steps and the
-//! window both call [`Picture::finish`] first, and hold no lock meanwhile.
+//! pick, doors, lot details, portraits) follows with its end. The managed code
+//! that ends the step still runs meanwhile. Nobody may start the next step or
+//! read those values before: the thread that runs the steps and the window both
+//! call [`Picture::finish`] first, and hold no lock meanwhile.
 
 use std::{
     cell::RefCell,
