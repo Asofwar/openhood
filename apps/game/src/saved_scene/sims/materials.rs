@@ -17,7 +17,10 @@ use oh_render::{
 use oh_ui::character_material::CharacterPaint;
 use oh_vfs::Vfs;
 
-use super::{read, Gpu};
+use super::{
+    dresser::{is_full, settle},
+    read, Gpu,
+};
 
 pub(super) struct Appearance {
     pub character: oh_assets::game_character::GameCharacter,
@@ -151,9 +154,24 @@ impl Appearance {
             .collect()
     }
 
-    /// Composes all maps or none, for a caller that waits for them. Each core
-    /// takes a part of them, see [`shares`].
+    /// Composes all maps or none, for a caller that waits for them. Maps that
+    /// do not fit into the budget together are composed one after another.
     pub fn compose(&self, vfs: &Vfs, gpu: Gpu<'_>, compositor: &Compositor) -> Result<Colors> {
+        match self.compose_together(vfs, gpu, compositor) {
+            Err(error) if is_full(&error) => {
+                // Frees the sources of the maps that were given up.
+                settle(gpu)?;
+                self.compose_each(vfs, gpu, compositor, &mut |outcome| {
+                    settle(gpu)?;
+                    outcome
+                })
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Each core takes a part of the maps, see [`shares`].
+    fn compose_together(&self, vfs: &Vfs, gpu: Gpu<'_>, compositor: &Compositor) -> Result<Colors> {
         let (coat, tone) = self.base(vfs, &mut Err)?;
         let (bound, slots) = self.slots()?;
         let base = (tone.as_ref(), coat.as_ref());
