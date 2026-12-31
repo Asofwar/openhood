@@ -2,7 +2,7 @@ use super::{mlod, modl::Lod, reader::Reader, vbuf, vrtf, Error, Rcol, Target};
 use oh_dbpf::Tgi;
 
 /// Binding for a single palette slot, in the MLOD group's order.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct SkinJoint {
     pub hash: u32,
     /// Model-space to joint-space transform in row-major 3x4 order.
@@ -109,18 +109,19 @@ fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
     Ok(result)
 }
 
+/// The joints in the order of the mesh, which the blend indices count. SKIN can
+/// have them in another one, as in the model of the kraken.
 fn skin_joints(data: &[u8], bones: &[u32]) -> Result<Vec<SkinJoint>, Error> {
     let mut reader = Reader::tagged(data, b"SKIN", "SKIN")?;
     if reader.word()? != 1 || reader.count()? != bones.len() {
         return Err(Error::Invalid("SKIN version or joint count"));
     }
-    for &hash in bones {
-        if reader.word()? != hash {
-            return Err(Error::Invalid("MLOD/SKIN palette disagreement"));
-        }
+    let mut names = Vec::new();
+    for _ in bones {
+        names.push(reader.word()?);
     }
     let mut joints = Vec::new();
-    for &hash in bones {
+    for hash in names {
         let mut inverse_bind = [[0.; 4]; 3];
         for component in inverse_bind.iter_mut().flatten() {
             *component = f32::from_le_bytes(reader.array()?);
@@ -133,7 +134,11 @@ fn skin_joints(data: &[u8], bones: &[u32]) -> Result<Vec<SkinJoint>, Error> {
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("trailing SKIN data"));
     }
-    Ok(joints)
+    bones
+        .iter()
+        .map(|bone| joints.iter().find(|joint| joint.hash == *bone).copied())
+        .collect::<Option<_>>()
+        .ok_or(Error::Invalid("MLOD/SKIN palette disagreement"))
 }
 
 fn influence(
@@ -169,6 +174,29 @@ fn influence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn joints_follow_the_order_of_the_mesh_and_not_of_the_skin() {
+        let skin = |names: [u32; 2]| {
+            let mut data = b"SKIN".to_vec();
+            for word in [1, 2].into_iter().chain(names) {
+                data.extend(word.to_le_bytes());
+            }
+            for value in [7_f32, 8.].into_iter().flat_map(|value| [value; 12]) {
+                data.extend(value.to_le_bytes());
+            }
+            data
+        };
+        let read = |names| -> Vec<_> {
+            let joints = skin_joints(&skin(names), &[20, 30]).unwrap();
+            joints
+                .iter()
+                .map(|j| (j.hash, j.inverse_bind[0][0]))
+                .collect()
+        };
+        assert_eq!(read([20, 30]), [(20, 7.), (30, 8.)]);
+        assert_eq!(read([30, 20]), [(20, 8.), (30, 7.)]);
+        assert!(skin_joints(&skin([20, 40]), &[20, 30]).is_err());
+    }
     #[test]
     fn fractional_blend_weights_follow_color_lanes_and_local_palette() {
         let (j, w) = influence([3, 2, 1, 255], [25, 100, 130, 0], 7, 4).unwrap();
