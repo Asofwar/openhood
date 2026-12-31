@@ -59,6 +59,10 @@ pub const CAS_ROOM_SHADER: u32 = 0x94B9_A835;
 /// GlassForObjects, which blends its unlit Diffuse colour over the scene.
 pub const GLASS_FOR_OBJECTS_SHADER: u32 = 0x492E_CA7C;
 
+/// GlassForRabbitHoles, the panes of a building. It adds only the reflection
+/// of the sky and the sun, and reads neither a map nor the Diffuse factor.
+pub const GLASS_FOR_RABBIT_HOLES_SHADER: u32 = 0x265F_FAA1;
+
 /// Additive, a glow that adds its colour to the scene.
 pub const ADDITIVE_SHADER: u32 = 0x5AF1_6731;
 

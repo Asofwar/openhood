@@ -410,6 +410,9 @@ fn a_blended_part_keeps_the_factors_of_its_material() {
     assert!(glow([0., 0., 0., 1.]).is_empty());
     let alpha = blended(rcol::PHONG_ALPHA_SHADER, diffuse);
     assert_eq!(alpha, [(0, Blend::Alpha)]);
+    // The panes of a building are clear, whatever Diffuse their material names.
+    let pane = blended(rcol::GLASS_FOR_RABBIT_HOLES_SHADER, diffuse);
+    assert!(matches!(pane[..], [(0, pane)] if pane.is_empty()));
     assert_eq!(blended(0xb910_5a6d, diffuse), []);
 }
 

@@ -246,6 +246,18 @@ fn a_lit_window_that_looks_up_glows() -> Result<()> {
 #[test]
 #[ignore = "requires the installed game and a GPU"]
 fn the_windows_of_an_installed_building_light_up_in_the_evening() -> Result<()> {
+    lights_up(0x5800_0001, 0x587a_ae02)
+}
+
+/// The lit rooms of the city hall lie behind panes of glass. Without them
+/// about 50 pixels change.
+#[test]
+#[ignore = "requires the installed game and a GPU"]
+fn the_rooms_of_the_installed_city_hall_show_through_its_windows() -> Result<()> {
+    lights_up(1, 0x005f_a318)
+}
+
+fn lights_up(group: u32, instance: u64) -> Result<()> {
     use crate::lot_data::objects::open_assets;
     use crate::viewer_data::{load_geometry, TextureOptions};
     use oh_assets::catalog::Catalog;
@@ -256,8 +268,8 @@ fn the_windows_of_an_installed_building_light_up_in_the_evening() -> Result<()> 
     let vfs = Vfs::new(install.sources().to_vec())?;
     let model = Tgi {
         type_id: types::MODL,
-        group: 0x5800_0001,
-        instance: 0x587a_ae02,
+        group,
+        instance,
     };
     let (_, _, levels) = load_geometry(&vfs, &Catalog::new(&vfs, 0)?, model)?;
     let options = TextureOptions {

@@ -604,6 +604,7 @@ fn part_textures(
         Some(rcol::FLAT_MIRROR_SHADER) => Vec::new(),
         // A missing atlas cannot be replaced with the object's color preset.
         Some(rcol::DROP_SHADOW_SHADER) => textures(rcol::DROP_SHADOW_ATLAS).take(1).collect(),
+        Some(rcol::GLASS_FOR_RABBIT_HOLES_SHADER) => Vec::new(),
         // Neither has a place for the preset: without a map they are a plain colour.
         Some(rcol::GLASS_FOR_OBJECTS_SHADER | rcol::ADDITIVE_SHADER) => {
             textures(rcol::DIFFUSE_MAP).collect()
@@ -723,6 +724,8 @@ mod tests {
             assert_eq!(part_textures(Some(shader), &own, &[preset]), [map]);
             assert_eq!(part_textures(Some(shader), &[], &[preset]), []);
         }
+        let pane = Some(rcol::GLASS_FOR_RABBIT_HOLES_SHADER);
+        assert_eq!(part_textures(pane, &own, &[preset]), []);
         let alpha = Some(rcol::PHONG_ALPHA_SHADER);
         assert_eq!(part_textures(alpha, &own, &[preset]), [map, preset]);
     }
