@@ -621,9 +621,9 @@ mod tests {
         let look = Look::new(appearance, colors.clone(), false);
         let full = resident()?;
         assert_eq!(look.bytes[0], full);
-        for level in 1..LEVELS {
+        for (level, &bytes) in look.bytes.iter().enumerate().skip(1) {
             let lower = lower(&colors, level, gpu, &compositor)?;
-            assert_eq!(look.bytes[level], resident()? - full, "level {level}");
+            assert_eq!(bytes, resident()? - full, "level {level}");
             drop(lower);
         }
         Ok(())
