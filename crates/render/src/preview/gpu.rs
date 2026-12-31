@@ -362,13 +362,23 @@ impl GpuMesh {
             mesh.vertices.len() == self.vertex_count && mesh.parts == self.draws,
             "lot edit changed mesh topology"
         );
-        self.vertex = device.create_buffer_init(&util::BufferInitDescriptor {
-            label: Some("Edited lot vertices"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: BufferUsages::VERTEX,
-        });
+        self.replace_vertices(device, &mesh.vertices)?;
         self.center = mesh.center.into();
         self.radius = mesh.radius;
+        Ok(())
+    }
+
+    /// Replaces the vertices of a mesh that keeps its triangles and nearly its bounds.
+    pub fn replace_vertices(&mut self, device: &Device, vertices: &[Vertex]) -> Result<()> {
+        ensure!(
+            vertices.len() == self.vertex_count,
+            "the mesh has another number of vertices"
+        );
+        self.vertex = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Edited lot vertices"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: BufferUsages::VERTEX,
+        });
         Ok(())
     }
 

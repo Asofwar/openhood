@@ -23,6 +23,7 @@ use oh_formats::{
 use oh_render::preview::{prepare_mesh, PixelLayout, PreparedMesh, PreparedTexture};
 use oh_vfs::Vfs;
 
+use super::land_rim::Rim;
 use super::world_mesh::{self, Levels};
 use drape::Drape;
 use network::{Network, Node};
@@ -66,6 +67,8 @@ pub(in crate::lot_data) struct RoadChunk {
     pub tile: [u32; 2],
     pub sparse: Option<PreparedMesh>,
     pub dense: Option<PreparedMesh>,
+    /// The border of the dense streets.
+    pub rim: Rim,
 }
 
 pub(in crate::lot_data) struct PreparedRoads {
@@ -145,32 +148,38 @@ fn prepare(
         if !crossed.contains(tile) {
             return Ok(None);
         }
-        drape.over(&[land(*tile, sparse)?])
+        let (land, rim) = land(*tile, sparse)?;
+        drape.over(&land, &rim)
     };
     let mut chunks = Vec::with_capacity(crossed.len());
     for tile in close {
+        let dense = (levels != Levels::Sparse)
+            .then(|| lay(tile, false))
+            .transpose()?
+            .flatten();
+        let (dense, rim) = dense.unzip();
         chunks.push(RoadChunk {
             tile: *tile,
             sparse: (levels != Levels::Dense)
                 .then(|| lay(tile, true))
                 .transpose()?
-                .flatten(),
-            dense: (levels != Levels::Sparse)
-                .then(|| lay(tile, false))
-                .transpose()?
-                .flatten(),
+                .flatten()
+                .map(|(streets, _)| streets),
+            dense,
+            rim: rim.unwrap_or_default(),
         });
     }
     for tile in crossed
         .iter()
         .filter(|tile| beyond && !close.contains(tile))
     {
-        let sparse = lay(tile, true)?;
+        let sparse = lay(tile, true)?.map(|(streets, _)| streets);
         if sparse.is_some() {
             chunks.push(RoadChunk {
                 tile: *tile,
                 sparse,
                 dense: None,
+                rim: Rim::default(),
             });
         }
     }
