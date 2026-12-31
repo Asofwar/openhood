@@ -28,7 +28,7 @@ impl Projection<'_> {
         if p.texture_type != oh_formats::types::DDS
             || p.texture_group != 0
             || p.format != 0
-            || !matches!(p.mode, 0xc0 | 0xc4)
+            || !matches!(p.mode, 0xc0 | 0xc3 | 0xc4)
             || p.buffer != 0
             || p.mode_word != 0
             || p.mode_byte != 0
