@@ -184,7 +184,7 @@ pub(super) fn clip_key(key: Tgi) -> Tgi {
 /// Whether neither the save nor any package has this clip. A lookup that
 /// failed says nothing about it.
 pub(super) fn clip_absent(clip: Tgi) -> bool {
-    matches!(crate::object_factory::saved_or_catalog(clip), Ok(None))
+    matches!(crate::object_factory::clip_file(clip), Ok(None))
 }
 
 fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
@@ -525,11 +525,11 @@ impl Actor {
         notify: bool,
     ) -> anyhow::Result<Self> {
         let key = clip_key(key);
-        let bytes = crate::object_factory::saved_or_catalog(key)?;
-        let duration = bytes.as_deref().map(duration).transpose()?;
-        let events = bytes
-            .as_deref()
-            .and_then(|bytes| PendingEvents::read(key, bytes, driver));
+        let file = crate::object_factory::clip_file(key)?;
+        let duration = file.as_ref().map(|file| file.duration(duration));
+        let duration = duration.transpose()?;
+        let bytes = file.as_deref().map(|file| &**file);
+        let events = bytes.and_then(|bytes| PendingEvents::read(key, bytes, driver));
         Ok(Self {
             key,
             duration,
@@ -541,13 +541,11 @@ impl Actor {
             yields: true,
             sent: -1,
             procedural: None,
-            root: bytes.as_deref().and_then(RootMotion::read),
+            root: bytes.and_then(RootMotion::read),
             events,
             grips: bytes
-                .as_deref()
                 .and_then(|bytes| grips::Grips::read(key, bytes, driver.map(|(_, clip)| clip))),
             moves_owner: bytes
-                .as_deref()
                 .is_some_and(|bytes| oh_formats::clip::moves_owner(bytes).unwrap_or(false)),
         })
     }

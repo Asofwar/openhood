@@ -332,7 +332,8 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
             let stop = EffectCommand::Stop { transition: 0 };
             super::swarm::transition_in(reader, object, stop);
         }
-        let trace = query_trace().then(|| format!("{change:?}"));
+        // Written out only for a refusal: the names of a clip are long.
+        let trace = query_trace().then(|| change.clone());
         let applied = match reader.components.get_mut(&object) {
             Some(components) => {
                 let applied = components.apply_sacs(change, listener);
@@ -350,7 +351,7 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
                 // An object known to have no Animation never gets here: its
                 // Play node is skipped. The line names the refusing check.
                 let known = reader.components.contains_key(&object);
-                let change = trace.unwrap_or_default();
+                let change = trace.map_or_else(String::new, |change| format!("{change:?}"));
                 refuse(
                     reader,
                     REQUEST,

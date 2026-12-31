@@ -128,3 +128,35 @@ fn installed_small_puppy_has_no_pose_after_a_reset() -> anyhow::Result<()> {
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
+
+/// A clip that starts again answers as the first time, in a part of the time.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+fn installed_clips_start_again_with_the_same_answers() -> anyhow::Result<()> {
+    let vfs = crate::resources::player_vfs()?;
+    let clips = vfs.iter_type(oh_formats::types::CLIP);
+    let keys: Vec<Tgi> = clips.step_by(97).take(300).map(|clip| clip.tgi()).collect();
+    assert!(!keys.is_empty());
+    let mut rounds = Vec::new();
+    for _ in 0..3 {
+        let begin = std::time::Instant::now();
+        let actors: Vec<_> = keys
+            .iter()
+            .map(|&key| Actor::load(key, 1., false).map_err(|error| error.to_string()))
+            .collect();
+        eprintln!("CLIPS {} in {:?}", keys.len(), begin.elapsed());
+        rounds.push(format!("{actors:?}"));
+    }
+    assert!(rounds[0] == rounds[1] && rounds[1] == rounds[2]);
+    for &key in &keys {
+        let kept = crate::object_factory::clip_file(key)?;
+        let read = crate::object_factory::catalog_resource(key)?;
+        assert!(
+            kept.as_deref().map(|clip| &**clip) == read.as_deref(),
+            "{key}"
+        );
+    }
+    let sum = oh_formats::audio_layers::name_hash(&rounds[0]);
+    eprintln!("CLIPS sum {sum:08X} of {} bytes", rounds[0].len());
+    Ok(())
+}

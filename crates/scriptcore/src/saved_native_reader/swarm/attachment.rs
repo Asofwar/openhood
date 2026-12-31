@@ -38,6 +38,11 @@ struct Sample {
 }
 
 fn read(key: Tgi) -> Result<Cow<'static, [u8]>> {
+    if key.type_id == oh_formats::types::CLIP {
+        if let Some(clip) = crate::object_factory::catalog_clip(key)? {
+            return Ok(Cow::Owned(clip.to_vec()));
+        }
+    }
     crate::object_factory::catalog_resource(key)?
         .with_context(|| format!("missing animation resource {key}"))
 }
