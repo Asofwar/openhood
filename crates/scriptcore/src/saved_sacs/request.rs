@@ -821,9 +821,11 @@ impl SavedDriver {
             playback.playing = false;
             playback.watched = true;
         } else if !playback.dirty && !playback.watched {
-            // A clip that ended unnoticed is not part of this wait.
+            // A clip whose end has come is not part of this wait, even if its
+            // last moments still play.
             playback.forget_ended_tracks();
             playback.forget_stopped_holders();
+            playback.holders.retain(|_, end| !end.reached());
         }
         if playback.queue.is_empty() {
             self.emit(&mut out.events, 10, actor);
@@ -1656,7 +1658,10 @@ impl SavedDriver {
     ) {
         p.playing = false;
         p.asked &= p.destination.is_some();
-        // Those that play on hold nobody any more.
+        // Those that play on hold nobody any more. The awaited ones have
+        // answered and cannot end a later wait.
+        let loose = &p.loose;
+        p.holders.retain(|key, _| loose.contains(key));
         p.loose.extend(p.tracks.keys());
         self.report_clip(actor, p.current, graph, out);
     }
@@ -2023,7 +2028,8 @@ impl SavedDriver {
     /// nothing. In a round of its own loop an actor lets every clip end.
     fn turn(&mut self, role: u32, flags: u32) -> Turn {
         const WAITS: u32 = 1;
-        if !self.standing && self.interrupted.remove(&role) || flags & WAITS == 0 {
+        let first = self.interrupted.remove(&role);
+        if first && !self.standing || flags & WAITS == 0 {
             Turn::AtOnce
         } else if self.standing {
             Turn::Last

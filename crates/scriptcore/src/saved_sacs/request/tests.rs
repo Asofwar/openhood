@@ -1985,6 +1985,114 @@ fn a_clip_that_ended_before_the_request_does_not_end_its_bridge_wait() {
     assert!(driver.resume_bridge(22));
 }
 
+/// The last moments of a clip that has let its actor go still play when the
+/// next request comes. They must not stand in for the answer.
+#[test]
+fn a_clip_in_its_last_moments_does_not_end_a_later_bridge_wait() {
+    let bridge = NORMAL | WAIT_BRIDGE;
+    let begin = |queued| {
+        let (mut driver, mut out) = round(vec![
+            (4, state(3, &[2], vec![animate(None, 1, 97)])),
+            (2, state(3, &[3], vec![])),
+            (3, state(3, &[4], vec![])),
+        ]);
+        let Some(TrackChange::Play { ticket, .. }) = out.changes.pop() else {
+            panic!("no clip");
+        };
+        assert_eq!(driver.request(22, 2, NORMAL, &mut out), 0);
+        if queued {
+            assert_eq!(driver.request(22, 3, bridge, &mut out), 0);
+        }
+        ticket.end.draws_near(0.5);
+        ticket.end.mark();
+        step(&mut driver, &mut out);
+        assert_eq!(driver.actors[&22].current, 2);
+        if !queued {
+            assert_eq!(driver.request(22, 3, bridge, &mut out), 0);
+        }
+        (driver, out, ticket)
+    };
+    for queued in [false, true] {
+        let (mut driver, mut out, ticket) = begin(queued);
+        for _ in 0..2 {
+            step(&mut driver, &mut out);
+            assert_eq!(driver.actors[&22].current, 2, "{queued}");
+        }
+        // Nor does the full end.
+        drop(ticket);
+        for _ in 0..2 {
+            step(&mut driver, &mut out);
+            assert_eq!(driver.actors[&22].current, 2, "{queued}");
+        }
+        assert!(driver.resume_bridge(22));
+        step(&mut driver, &mut out);
+        assert_eq!(driver.actors[&22].current, 3, "{queued}");
+    }
+}
+
+/// A loop lets go of its clip even earlier, before the clip counts as ended.
+#[test]
+fn a_clip_that_a_loop_let_go_of_does_not_end_a_later_bridge_wait() {
+    let (mut driver, mut out) = round(vec![
+        (4, state(9, &[2], vec![animate(None, 1, 11)])),
+        (2, state(0, &[4, 3], vec![])),
+        (3, state(3, &[4], vec![])),
+    ]);
+    // The first round still belongs to the request that led here.
+    out.changes.clear();
+    step(&mut driver, &mut out);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 4);
+    let Some(TrackChange::Play { ticket, .. }) = out.changes.pop() else {
+        panic!("no clip");
+    };
+    ticket.end.draws_near(1.1);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 2);
+    let bridge = NORMAL | WAIT_BRIDGE;
+    assert_eq!(driver.request(22, 3, bridge, &mut out), 0);
+    ticket.end.draws_near(0.5);
+    ticket.end.mark();
+    step(&mut driver, &mut out);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 2);
+    assert!(driver.resume_bridge(22));
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 3);
+}
+
+/// A clip on the role itself that nobody waited for is no different.
+#[test]
+fn a_loose_clip_in_its_last_moments_does_not_end_a_later_bridge_wait() {
+    for ended in [true, false] {
+        let ticket = Arc::new(ActiveClip::default());
+        let mut driver = fixture();
+        let playback = Playback {
+            current: 1,
+            tracks: [((801, 0), Arc::downgrade(&ticket))].into(),
+            holders: [((801, 0), ticket.end.clone())].into(),
+            loose: [(801, 0)].into(),
+            ..Playback::default()
+        };
+        driver.actors.insert(22, playback);
+        let near = || {
+            ticket.end.draws_near(0.5);
+            ticket.end.mark();
+        };
+        if ended {
+            near();
+        }
+        let mut out = Frame::default();
+        assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+        near();
+        step(&mut driver, &mut out);
+        step(&mut driver, &mut out);
+        // An end that comes during the wait still ends it.
+        assert_eq!(driver.actors[&22].current == 1, ended);
+        assert_eq!(driver.resume_bridge(22), ended);
+    }
+}
+
 #[test]
 #[cfg(native_stubs)]
 fn a_pause_ends_a_bridge_wait() {
@@ -2939,6 +3047,51 @@ fn an_end_that_a_save_catches_before_its_driver_is_not_lost() {
     }
 }
 
+/// A clip that reported its end before the save does not end the bridge wait
+/// after the load. One whose end comes later does, also if the save catches
+/// it before its driver.
+#[cfg(native_stubs)]
+#[test]
+fn a_load_tells_a_clip_that_has_answered_from_one_that_ends_a_bridge_wait() {
+    let bridge = NORMAL | WAIT_BRIDGE;
+    for (answered, goes_on) in [(true, false), (false, true)] {
+        let ticket = Arc::new(ActiveClip::default());
+        let (mut driver, mut out) = playing_in_the_first_state(3);
+        step(&mut driver, &mut out);
+        out.changes.clear();
+        let playback = driver.actors.get_mut(&22).unwrap();
+        playback.playing = false;
+        playback.older.clear();
+        let key = (801, driver.animation_priority(0, 0));
+        let playback = driver.actors.get_mut(&22).unwrap();
+        playback.tracks = [(key, Arc::downgrade(&ticket))].into();
+        playback.holders = [(key, ticket.end.clone())].into();
+        playback.loose = [key].into();
+        let near = || {
+            ticket.end.draws_near(0.5);
+            ticket.end.mark();
+        };
+        if answered {
+            near();
+        }
+        assert_eq!(driver.request(22, 3, bridge, &mut out), 0);
+        near();
+        let saved = driver.persisted(|_| None).unwrap();
+        assert_eq!(saved.actors[0].track.layers.len(), 1);
+        let mut loaded = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
+        loaded.resume_restored(&mut |_| Some((key.1, Arc::clone(&ticket))));
+        let mut other = Frame::default();
+        for _ in 0..3 {
+            step(&mut driver, &mut out);
+            step(&mut loaded, &mut other);
+        }
+        for driver in [&mut driver, &mut loaded] {
+            assert_eq!(driver.actors[&22].current != 1, goes_on, "{answered}");
+            assert_eq!(driver.resume_bridge(22), !goes_on);
+        }
+    }
+}
+
 /// Only the answer ends a bridge wait whose clip was cut short.
 #[cfg(native_stubs)]
 #[test]
@@ -3010,6 +3163,40 @@ fn a_clip_waits_its_turn_except_right_after_an_interrupt() {
         assert!(driver.advance(&mut out, |_| true, || 0.));
         turns(&mut out);
     }
+}
+
+/// An interrupt inside a round that asks for the loop itself starts a clip
+/// that waits all the same. The next request has nothing left of it.
+#[test]
+fn an_interrupt_into_the_own_loop_does_not_reach_past_its_first_clip() {
+    let (mut driver, mut out) = round(vec![
+        (4, state(9, &[2, 3], vec![animate(None, 1, 11)])),
+        (2, state(0, &[4], vec![])),
+        (3, state(1, &[4], vec![animate(None, 1, 97)])),
+    ]);
+    let first = |driver: &mut SavedDriver, out: &mut Frame, target| {
+        for _ in 0..4 {
+            out.changes
+                .retain(|c| matches!(c, TrackChange::Play { .. }));
+            if let Some(TrackChange::Play { turn, .. }) = out.changes.pop() {
+                assert_eq!(driver.actors[&22].current, target);
+                return turn;
+            }
+            assert!(driver.advance(out, |_| true, || 0.));
+        }
+        panic!("no clip");
+    };
+    out.changes.clear();
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 2);
+    // Without another target a request for the own loop changes nothing.
+    assert_eq!(driver.request(22, 3, NORMAL, &mut out), 0);
+    let flags = NORMAL | CLEAR | INTERRUPT;
+    assert_eq!(driver.request(22, 4, flags, &mut out), 0);
+    assert_eq!(first(&mut driver, &mut out, 4), Turn::Last);
+    assert!(driver.interrupted.is_empty());
+    assert_eq!(driver.request(22, 3, NORMAL, &mut out), 0);
+    assert_eq!(first(&mut driver, &mut out, 3), Turn::UnlessYielding);
 }
 
 /// A stop lets the clip before it end, and the save names that clip as well.

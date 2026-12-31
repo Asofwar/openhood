@@ -112,7 +112,8 @@ impl SavedDriver {
                 continue;
             };
             let key = (layer.id, priority);
-            if awaited || layer.flags[0] & LEADING != 0 {
+            // The last moments of a clip that has answered end no wait.
+            if awaited || layer.flags[0] & (LEADING | REPORTED) == LEADING {
                 playback.holders.insert(key, ticket.end.clone());
             }
             if awaited {
