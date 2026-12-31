@@ -697,6 +697,8 @@ pub struct GpuImage {
     view: TextureView,
     /// The map that colors a roof, and the metres over which it repeats.
     noise: Option<(TextureView, f32)>,
+    /// `diffuse_use` of the shader.
+    diffuse_use: [f32; 4],
 }
 
 impl GpuImage {
@@ -711,6 +713,9 @@ impl GpuImage {
 pub enum SceneSurface {
     /// Optional dirt overlay.
     Object,
+    /// An object whose material has a factor for the image and holes where the
+    /// alpha of the image is below the cutoff. Optional dirt overlay.
+    Material { color: [f32; 3], cutoff: f32 },
     /// Emissive movie frame.
     Screen,
     /// Color or ice noise and an optional authored bump map.
@@ -1035,7 +1040,7 @@ impl PreviewRenderer {
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(32),
+                        min_binding_size: BufferSize::new(48),
                     },
                     count: None,
                 },
@@ -1085,7 +1090,7 @@ impl PreviewRenderer {
             mipmap_filter: MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let no_bloom = material_uniform(device, 0., [1.; 3], None);
+        let no_bloom = material_uniform(device, 0., [1.; 3], None, [0.; 4]);
         let neutral_view = plain_view(device, queue, [185, 193, 204]);
         let neutral = material_binding(
             device,
@@ -1178,7 +1183,7 @@ impl PreviewRenderer {
             // A negative scale selects a same-UV object overlay.
             overlay_params: device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("Object diffuse overlay parameters"),
-                contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., 0., -1.]]),
+                contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., 0., -1.], [0.; 4]]),
                 usage: BufferUsages::UNIFORM,
             }),
             neutral,
@@ -1282,6 +1287,10 @@ impl PreviewRenderer {
                 let params = match style {
                     SceneSurface::Object if overlay.is_none() => return base.clone(),
                     SceneSurface::Object => None,
+                    SceneSurface::Material { .. } => {
+                        let layer = if overlay.is_some() { -1. } else { 0. };
+                        Some([[0., 1., 1., 1.], [0., 0., 0., layer]])
+                    }
                     SceneSurface::Screen => Some([[0.0f32; 4], [0., 0., 3., 0.]]),
                     SceneSurface::Sculpture {
                         parameters: [x, y, z, a],
@@ -1292,7 +1301,15 @@ impl PreviewRenderer {
                         Some([[0., x, y, z], [a, 0., mode, has_normal]])
                     }
                 };
-                let uniform = params.map(|values| {
+                let diffuse_use = match style {
+                    SceneSurface::Material {
+                        color: [r, g, b],
+                        cutoff,
+                    } => [r, g, b, 1. + cutoff],
+                    _ => [0.; 4],
+                };
+                let uniform = params.map(|[first, second]| {
+                    let values = [first, second, diffuse_use];
                     device.create_buffer_init(&util::BufferInitDescriptor {
                         label: Some("Live scene material"),
                         contents: bytemuck::bytes_of(&values),
@@ -1314,6 +1331,7 @@ impl PreviewRenderer {
                 GpuImage {
                     view: base.view.clone(),
                     noise: None,
+                    diffuse_use,
                     binding: material_binding(
                         device,
                         &self.material_layout,
@@ -1402,6 +1420,7 @@ impl PreviewRenderer {
             binding,
             view,
             noise: None,
+            diffuse_use: [0.; 4],
         }
     }
 
@@ -1417,7 +1436,7 @@ impl PreviewRenderer {
     ) -> GpuImage {
         let params = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Roof noise material"),
-            contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., -metres, 0.]]),
+            contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., -metres, 0.], [0.; 4]]),
             usage: BufferUsages::UNIFORM,
         });
         GpuImage {
@@ -1430,6 +1449,7 @@ impl PreviewRenderer {
             ),
             view: image.view.clone(),
             noise: Some((noise.view.clone(), metres)),
+            diffuse_use: [0.; 4],
         }
     }
 
@@ -1483,7 +1503,7 @@ impl PreviewRenderer {
             .zip(&mesh.part_images)
             .map(|(&factor, &image)| {
                 let (factor, image) = factor.filter(|&factor| factor > 0.).zip(image)?;
-                let params = material_uniform(device, factor, [1.; 3], None);
+                let params = material_uniform(device, factor, [1.; 3], None, [0.; 4]);
                 Some(material_binding(
                     device,
                     &self.material_layout,
@@ -1604,6 +1624,7 @@ impl PreviewRenderer {
                     contents: bytemuck::bytes_of(&[
                         [0.0f32, r, g, b],
                         [0., metres, part.shows.flag(), part.uv_scale],
+                        [0.; 4],
                     ]),
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
@@ -1666,7 +1687,7 @@ impl PreviewRenderer {
                 // The zero in the third word tells it from the maps of a lot.
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Baked light material"),
-                    contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 0., 1.]]),
+                    contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 0., 1.], [0.; 4]]),
                     usage: BufferUsages::UNIFORM,
                 });
                 Some(material_binding(
@@ -1716,7 +1737,9 @@ impl PreviewRenderer {
             .zip(&mesh.part_images)
             .map(|(&part, &image)| {
                 let (part, image) = part.zip(image)?;
-                let params = material_uniform(device, 0., [part.light, part.bloom, 0.], None);
+                let factors = [part.light, part.bloom, 0.];
+                let diffuse_use = mesh.materials.bindings[image].diffuse_use;
+                let params = material_uniform(device, 0., factors, None, diffuse_use);
                 Some(material_binding(
                     device,
                     &self.material_layout,
@@ -1754,12 +1777,12 @@ impl PreviewRenderer {
             .map(|&(part, blend)| {
                 let factors = match blend {
                     Blend::Alpha => None,
-                    Blend::Glass { diffuse } => Some([diffuse, [0.; 4]]),
+                    Blend::Glass { diffuse } => Some([diffuse, [0.; 4], [0.; 4]]),
                     Blend::Glow {
                         diffuse,
                         contour,
                         fade,
-                    } => Some([diffuse, [contour, fade, 0., 0.]]),
+                    } => Some([diffuse, [contour, fade, 0., 0.], [0.; 4]]),
                 };
                 let binding = factors.map(|factors| {
                     let params = device.create_buffer_init(&util::BufferInitDescriptor {
@@ -1908,6 +1931,7 @@ impl PreviewRenderer {
                     part.bloom_factor,
                     part.tint_scale,
                     part.alpha_threshold,
+                    [0.; 4],
                 );
                 Some(material_binding(
                     device,
@@ -2924,6 +2948,7 @@ fn material_uniform(
     factor: f32,
     [r, g, b]: [f32; 3],
     alpha_threshold: Option<f32>,
+    diffuse_use: [f32; 4],
 ) -> Buffer {
     device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("Preview bloom material"),
@@ -2935,6 +2960,7 @@ fn material_uniform(
                 0.,
                 0.,
             ],
+            diffuse_use,
         ]),
         usage: BufferUsages::UNIFORM,
     })
@@ -2944,7 +2970,7 @@ fn material_uniform(
 fn part_lighting_uniform(device: &Device, flag: f32) -> Buffer {
     device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("Preview part lighting material"),
-        contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., flag, 0.]]),
+        contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., flag, 0.], [0.; 4]]),
         usage: BufferUsages::UNIFORM,
     })
 }

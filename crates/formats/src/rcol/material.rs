@@ -19,6 +19,8 @@ const INDICATOR_SHADER: u32 = 0xdef1_6564;
 const ROOM_LIGHT_MAP: u32 = 0xe7ca_9166;
 const ROOM_LIGHT_SCALE: u32 = 0x4f7d_cb9b;
 const PHONG_SHADER: u32 = 0xb910_5a6d;
+/// The smallest AlphaMaskThreshold that turns the alpha test of a material on.
+const ALPHA_TEST_FROM: f32 = 1. / 255.;
 /// Factor that a surface shader applies to its diffuse map.
 const DIFFUSE: u32 = 0x637d_aa05;
 /// Exponent of the cosine between a glow and the view.
@@ -122,6 +124,7 @@ pub(super) struct Surface {
     pub(super) plain_color: Option<[f32; 3]>,
     pub(super) blend: Option<Blend>,
     pub(super) emission: Option<Emission>,
+    pub(super) diffuse_use: Option<super::DiffuseUse>,
 }
 
 /// The parameters of a FullBright material.
@@ -214,6 +217,8 @@ pub(super) struct Material {
     pub(super) full_bright_states: Vec<(u32, Option<FullBright>)>,
     /// Named states that glow unlike the default.
     pub(super) emission_states: Vec<(u32, Option<Emission>)>,
+    /// Named states that use the diffuse map unlike the default.
+    pub(super) diffuse_states: Vec<(u32, Option<super::DiffuseUse>)>,
     pub(super) packed_uv_scale: f32,
     pub(super) uv_scale: [f32; 2],
     pub(super) uv_offset: [f32; 2],
@@ -230,6 +235,7 @@ impl Default for Material {
             blend_states: Vec::new(),
             full_bright_states: Vec::new(),
             emission_states: Vec::new(),
+            diffuse_states: Vec::new(),
             packed_uv_scale: 1.0 / 32767.0,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
@@ -300,6 +306,9 @@ impl Material {
                 if state.emission != surface.emission {
                     self.emission_states.push((name, state.emission));
                 }
+                if state.diffuse_use != surface.diffuse_use {
+                    self.diffuse_states.push((name, state.diffuse_use));
+                }
             }
             self.packed_uv_scale = uv;
             Ok(surface)
@@ -344,6 +353,12 @@ impl Material {
             shader,
             HIGH_DETAIL_SHADER | MEDIUM_DETAIL_SHADER | WINDOW_SHADER
         );
+        let factors = matches!(
+            shader,
+            PHONG_SHADER | HIGH_DETAIL_SHADER | MEDIUM_DETAIL_SHADER
+        );
+        let mut color = None;
+        let mut threshold = 0.;
         let mut emission_map = None;
         let mut emissive = [1.; 2];
         let mut emission_uv = None;
@@ -395,11 +410,13 @@ impl Material {
                     _ => {}
                 }
                 match parameter {
-                    DIFFUSE if shader == PHONG_SHADER && words >= 3 => {
-                        let mut color = [f32::NAN; 3];
-                        read_components(&mut value, &mut color)?;
-                        surface.plain_color =
-                            Some(color).filter(|color| color.iter().all(|c| c.is_finite()));
+                    DIFFUSE if factors && words >= 3 => {
+                        let mut factor = [f32::NAN, f32::NAN, f32::NAN, 1.];
+                        read_components(&mut value, &mut factor[..words.min(4)])?;
+                        color = Some(factor).filter(|color| color.iter().all(|c| c.is_finite()));
+                    }
+                    ALPHA_MASK_THRESHOLD if factors && words == 1 => {
+                        read_components(&mut value, std::slice::from_mut(&mut threshold))?;
                     }
                     ROOM_LIGHT_SCALE if words >= 3 => {
                         if let Some(room) = surface.room.as_mut() {
@@ -458,8 +475,22 @@ impl Material {
                 }
             }
         }
-        if has_map {
-            surface.plain_color = None;
+        if !has_map {
+            let color = color.filter(|_| shader == PHONG_SHADER);
+            surface.plain_color = color.map(|[r, g, b, _]| [r, g, b]);
+        } else if factors {
+            let [r, g, b, a] = color.unwrap_or([1.; 4]);
+            // Only Phong multiplies the alpha as well, and the medium detail has no test.
+            let a = if shader == PHONG_SHADER { a } else { 1. };
+            let tested = threshold > ALPHA_TEST_FROM && shader != MEDIUM_DETAIL_SHADER;
+            surface.diffuse_use = Some(super::DiffuseUse {
+                color: [r, g, b],
+                cutoff: match tested {
+                    true if a > 0. => threshold / 255. / a,
+                    true => f32::MAX,
+                    false => 0.,
+                },
+            });
         }
         surface.emission = emission_map
             .filter(|_| emissive.iter().all(|value| *value >= 0.))
