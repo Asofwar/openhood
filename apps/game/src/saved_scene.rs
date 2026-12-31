@@ -2423,6 +2423,7 @@ impl SavedSceneRenderer {
         };
         if let Some(viewport) = &mut viewport {
             viewport.scene_hidden = !scene_visible;
+            viewport.picture_done();
             viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
             self.last_answer = Some((
                 lot_id,
@@ -2512,6 +2513,7 @@ impl SavedSceneRenderer {
         }
         finish_gpu_work(&self.device, validation)?;
         frame.context("redraw the saved lot for the window camera")?;
+        viewport.picture_done();
         (window.doors).wait(last.lot, last.door_rule, lot.waiting_doors());
         Ok(true)
     }
