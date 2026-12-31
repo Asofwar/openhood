@@ -121,15 +121,18 @@ impl Actor {
         }))
     }
 
+    /// `on_lot` answers for a place inside a lot, `None` elsewhere. An object
+    /// with a Location takes that answer instead of the checks of the world.
     pub(super) fn allowed(
         &self,
         place: RoadPlace,
-        on_lot: impl FnOnce() -> bool,
+        on_lot: impl FnOnce() -> Result<Option<bool>, Unsupported>,
         ground: impl FnMut([f32; 2]) -> Result<f32, Unsupported>,
     ) -> Result<bool, Unsupported> {
-        if self.location && on_lot() {
-            // A Location inside a lot uses the build/buy placement solver.
-            return Err(Unsupported);
+        if self.location {
+            if let Some(allowed) = on_lot()? {
+                return Ok(allowed);
+            }
         }
         if let Some(limit) = self.limit {
             if !slope::flat(place.position, place.rotation, self.bounds, limit, ground)? {
@@ -201,7 +204,7 @@ mod tests {
     }
 
     fn free(actor: &Actor, place: RoadPlace) -> Result<bool, Unsupported> {
-        actor.allowed(place, || false, |_| Ok(2.))
+        actor.allowed(place, || Ok(None), |_| Ok(2.))
     }
 
     #[test]
@@ -255,16 +258,23 @@ mod tests {
         actor.moving.push(Err(Unsupported));
         assert_eq!(free(&actor, PLACE), Err(Unsupported));
         actor.limit = Some(0.1);
-        assert_eq!(actor.allowed(PLACE, || false, |p| Ok(p[0])), Ok(false));
+        assert_eq!(actor.allowed(PLACE, || Ok(None), |p| Ok(p[0])), Ok(false));
         actor.moving.push(Ok(body(PLACE.position)));
         assert_eq!(free(&actor, PLACE), Ok(false));
     }
 
     #[test]
-    fn a_lot_location_requires_the_lot_placement_solver_only_within_the_lot() {
+    fn a_location_inside_a_lot_takes_the_answer_of_the_lot_alone() {
         let mut actor = subject();
+        actor.limit = Some(0.1);
+        actor.moving.push(Err(Unsupported));
+        let on_lot = |actor: &Actor, answer| actor.allowed(PLACE, || answer, |p| Ok(p[0]));
+        assert_eq!(on_lot(&actor, Ok(Some(true))), Ok(false));
         actor.location = true;
-        assert_eq!(actor.allowed(PLACE, || true, |_| Ok(2.)), Err(Unsupported));
-        assert_eq!(free(&actor, PLACE), Ok(true));
+        for answer in [true, false] {
+            assert_eq!(on_lot(&actor, Ok(Some(answer))), Ok(answer));
+        }
+        assert_eq!(on_lot(&actor, Err(Unsupported)), Err(Unsupported));
+        assert_eq!(on_lot(&actor, Ok(None)), Ok(false));
     }
 }

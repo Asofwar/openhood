@@ -147,6 +147,26 @@ impl TerrainLod {
         }
         near
     }
+
+    /// The chunks that [`Self::near_chunks`] selects without the boost, nearest first.
+    pub(in crate::lot_data) fn chunks_around(self, anchor: [f32; 2], eye_y: f32) -> Vec<[u32; 2]> {
+        let corner = anchor.map(|side| snap(side) - CHUNK_METRES);
+        let mut chunks: Vec<_> = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]]
+            .into_iter()
+            .map(|[x, z]| [corner[0] + x * CHUNK_METRES, corner[1] + z * CHUNK_METRES])
+            .filter(|chunk| chunk.iter().all(|&side| side >= 0.))
+            .map(|chunk| chunk.map(|side| side as u32))
+            .collect();
+        chunks.retain(|&chunk| self.near_chunks(anchor, eye_y, &[chunk]) != 0);
+        chunks.sort_by(|a, b| {
+            let distance = |chunk: &[u32; 2]| {
+                let [x, z] = [0, 1].map(|i| chunk[i] as f32 + CHUNK_METRES * 0.5 - anchor[i]);
+                x.hypot(z)
+            };
+            distance(a).total_cmp(&distance(b))
+        });
+        chunks
+    }
 }
 
 fn snap(metres: f32) -> f32 {
@@ -191,6 +211,19 @@ mod tests {
             assert_eq!(lod.near_chunks([1024.0, 1024.0], 50.0, &ORIGINS), 0b0011);
             assert_eq!(lod.near_baked_texel_metres(), 0.5);
         }
+    }
+
+    #[test]
+    fn four_chunks_lie_around_the_target_of_a_low_camera() {
+        let lod = TerrainLod::default();
+        assert_eq!(
+            lod.chunks_around([1000., 1100.], 50.),
+            [[768, 1024], [1024, 1024], [768, 768], [1024, 768]]
+        );
+        // The world begins at zero.
+        assert_eq!(lod.chunks_around([10., 10.], 50.), [[0, 0]]);
+        assert!(lod.chunks_around([1000., 1100.], 601.).is_empty());
+        assert!(lod.chunks_around([f32::NAN, 0.], 50.).is_empty());
     }
 
     #[test]

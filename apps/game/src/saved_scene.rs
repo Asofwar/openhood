@@ -62,6 +62,7 @@ mod doors;
 mod export_portrait;
 mod floor_marks;
 mod hud;
+mod land;
 mod lot_build;
 mod lot_edits;
 mod lot_loader;
@@ -1621,6 +1622,8 @@ struct SavedSceneRenderer {
     loader: lot_loader::Loader<LotState, OpenLot>,
     /// Rebuilds the open lots that the player edits.
     rebuilds: lot_rebuild::Rebuilds,
+    /// Prepares the sharp land where the camera is away from the lot.
+    land: land::Land,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     window: Option<window::Surface>,
@@ -1737,6 +1740,7 @@ impl SavedSceneRenderer {
         Ok(Self {
             loader: Default::default(),
             rebuilds: Default::default(),
+            land: Default::default(),
             instance,
             adapter,
             window: None,
@@ -1879,6 +1883,7 @@ impl SavedSceneRenderer {
                 lot_loader::discard((old, sims));
             }
         }
+        self.follow_land();
     }
 
     /// Draws a lot that the window does not show, or asks the loader for it
@@ -1977,6 +1982,7 @@ impl SavedSceneRenderer {
     fn close_lot(&mut self, lot: u64) {
         self.loader.withdraw(lot);
         self.rebuilds.withdraw(lot);
+        self.land.withdraw(lot);
         if let Some((_, lot, sims)) = self.lots.remove(&lot) {
             lot_loader::discard((lot, sims));
         }

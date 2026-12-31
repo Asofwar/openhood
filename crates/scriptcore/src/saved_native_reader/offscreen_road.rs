@@ -134,6 +134,43 @@ pub(crate) fn lane_place(
     (found, asked)
 }
 
+/// The search of an object for a place of `kind`. Every door is open.
+#[cfg(all(native_stubs, test))]
+pub(crate) fn object_place(
+    object: u64,
+    position: [f32; 3],
+    kind: u32,
+    distance: f32,
+) -> Option<Option<RoadPlace>> {
+    search(object, position, kind, distance, |_| Ok(2))
+}
+
+#[cfg(all(native_stubs, test))]
+pub(crate) fn inside_a_lot(place: RoadPlace) -> bool {
+    let readers = super::READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.lots.iter().any(|lot| {
+        let [x, _, z] = lot.world_to_local(place.position);
+        let [min_x, min_z, max_x, max_z] = lot.local_bounds();
+        x > min_x && x < max_x && z > min_z && z < max_z
+    })
+}
+
+/// Both ends and the middle of every connected street.
+#[cfg(all(native_stubs, test))]
+pub(crate) fn street_points() -> Vec<[f32; 3]> {
+    let package = crate::save_resource_scope::active_package();
+    let package = package.unwrap().unwrap();
+    let readers = super::READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let roads = &reader.routing.as_ref().unwrap().roads;
+    let roads = roads.iter().flat_map(Roads::connected_roads);
+    let points = roads.flat_map(|road| [0., 0.5, 1.].map(|t| road.polynomial(t)));
+    points
+        .map(|[x, z]| [x, super::ground_height(reader, &package, x, z).unwrap(), z])
+        .collect()
+}
+
 #[cfg(native_stubs)]
 fn mounted(
     reader: &super::Reader,
@@ -144,11 +181,10 @@ fn mounted(
     kind: u32,
     distance: f32,
 ) -> Result<Option<RoadPlace>, Unsupported> {
-    use super::{camera, ground_height, terrain_type_at};
+    use super::{camera, ground_height, placement_pqi, terrain_type_at};
     use crate::route_search::{
         planner::{self, RoutingJob},
         point::RoutePoint,
-        radial::RadialWorld,
         world::{RouteFilter, SavedSearchWorld},
         world_candidate::WorldSources,
         SearchWorld,
@@ -203,7 +239,16 @@ fn mounted(
                 let [x, _, z] = place.position;
                 if !actor.allowed(
                     place,
-                    || world.lot_at(x, z).is_some(),
+                    || {
+                        // A street can run through a lot, as in Lunar Lakes.
+                        if world.lot_containing(x, z)?.is_none() {
+                            return Ok(None);
+                        }
+                        let handle = reader.world.handle_for_guid(object);
+                        let subject = handle.and_then(|handle| reader.world.get(handle));
+                        let subject = subject.ok_or(Unsupported)?;
+                        placement_pqi::place(reader, package, subject, 0, &[], place).map(Some)
+                    },
                     |xz| world.ground_sample(xz, 0, true, false, false),
                 )? {
                     return Ok(false);

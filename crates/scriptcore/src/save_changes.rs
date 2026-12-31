@@ -9,7 +9,7 @@ use oh_formats::{
     save_objects::{self, household::read_active_household},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
@@ -784,6 +784,73 @@ impl Slots {
         result
     }
 
+    /// Keeps the save that a session with a refused call is about to replace.
+    /// Every copy gets a name of its own, which the game does not list.
+    /// `deleted` is the slot that the game has just removed for this save.
+    /// `settled` are the saves that need no copy: written by the same session
+    /// after the refusal, or kept already.
+    fn keep_replaced(
+        &mut self,
+        source: Origin<'_>,
+        name: &str,
+        deleted: Option<&(String, Option<Entry>)>,
+        settled: &mut HashSet<PathBuf>,
+    ) -> Result<()> {
+        let key = name.to_lowercase();
+        let deleted = deleted.filter(|(slot, _)| *slot == key);
+        let opened = match source {
+            Origin::Slot(source) if !self.entries.contains_key(&key) => Some(source),
+            _ => None,
+        };
+        let opened = opened.filter(|source| {
+            let leaf = source.file_name();
+            leaf.is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+        });
+        // The files of a deleted slot stay until the next save has succeeded.
+        let removed = deleted.and_then(|(_, entry)| match entry {
+            Some(entry) => {
+                let folder = self.root.join(format!("version-{}", entry.revision?));
+                let data = folder.join("data.sims3");
+                Some(if data.is_dir() {
+                    data
+                } else {
+                    folder.join("data")
+                })
+            }
+            None => Some(self.installed.as_ref()?.join(name)),
+        });
+        let replaced = match (opened, self.lookup(name)?) {
+            (Some(source), _) => Some(source.to_owned()),
+            (None, Some(slot)) => Some(slot),
+            (None, None) => removed,
+        };
+        let Some(replaced) = replaced.filter(|path| !settled.contains(path)) else {
+            return Ok(());
+        };
+        if kind(&replaced)? != Some(true) {
+            return Ok(());
+        }
+        // A revision is never changed, so a second name is enough.
+        let own = replaced
+            .parent()
+            .filter(|dir| dir.parent() == Some(self.root.as_path()))
+            .and_then(|dir| dir.file_name()?.to_str()?.strip_prefix("version-"))
+            .and_then(|number| number.parse().ok());
+        let revision = match own {
+            Some(revision) => revision,
+            None => self.snapshot_from(&replaced)?,
+        };
+        let copy = (1u32..)
+            .map(|number| format!("{name}{BEFORE_REFUSAL}{number}"))
+            .find(|copy| !self.entries.contains_key(&copy.to_lowercase()))
+            .context("too many kept saves")?;
+        self.map(&copy, Some(revision));
+        self.publish()?;
+        eprintln!("Kept the replaced {name} as {copy} in version-{revision}: this session goes on after an unsupported call");
+        settled.insert(replaced);
+        Ok(())
+    }
+
     fn map(&mut self, name: &str, revision: Option<u64>) {
         self.entries.insert(
             name.to_lowercase(),
@@ -1015,6 +1082,8 @@ pub(crate) fn merge(names: &mut Vec<OsString>) {
 pub(crate) const CURRENT: &str = "CurrentGame.sims3";
 /// The replaced working directory, inside the revision that replaced it.
 const PREVIOUS: &str = "previous.sims3";
+/// Between the name of a slot and the number of its kept copy.
+const BEFORE_REFUSAL: &str = ".before-refusal-";
 /// The first part of the name of a save that is being deleted.
 const DISCARDED: &str = "discarded-";
 
@@ -1195,13 +1264,47 @@ pub(crate) fn old_revision(path: &Path) -> bool {
 pub(crate) fn save_game(
     source: Origin<'_>,
     name: &OsStr,
+    refused: bool,
     write: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let _change = Change::begin()?;
     let name = slot_name(name).context("invalid destination slot")?;
-    let saved = Slots::load()?.publish_from(source, &name, true, write)?;
+    let mut slots = Slots::load()?;
+    // The working directory of a trip is no save of the player.
+    let keep = refused && !name.eq_ignore_ascii_case(CURRENT);
+    if keep {
+        let deleted = DELETED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut settled = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+        slots
+            .keep_replaced(
+                source,
+                &name,
+                deleted.as_ref(),
+                settled.get_or_insert_with(HashSet::new),
+            )
+            .context("keep the replaced save")?;
+    }
+    let saved = slots.publish_from(source, &name, true, write)?;
+    if keep {
+        settle(&saved);
+    }
     remember_saved(&name, &saved);
     Ok(saved)
+}
+
+/// The saves that [`Slots::keep_replaced`] of this process leaves alone.
+static SETTLED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+fn settle(save: &Path) {
+    let mut settled = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+    settled
+        .get_or_insert_with(HashSet::new)
+        .insert(save.to_owned());
+}
+
+fn is_settled(save: &Path) -> bool {
+    let settled = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+    settled.as_ref().is_some_and(|saves| saves.contains(save))
 }
 
 /// The slots that this process saved, and where their files are. A slot that
@@ -1274,6 +1377,9 @@ pub(crate) fn metadata(name: &OsStr, change: impl FnOnce(&Path) -> Result<()>) -
         return Ok(());
     }
     let changed = Slots::load()?.publish_slot(&source, &name, false, change)?;
+    if is_settled(&source) {
+        settle(&changed);
+    }
     remember_saved(&name, &changed);
     Ok(())
 }
@@ -1582,12 +1688,17 @@ mod tests {
         for number in 0..SAVES {
             let own = format!("{writer} {number}.sims3");
             for name in [&*own, "Shared.sims3"] {
-                let saved = save_game(Origin::New(&["world.nhd"]), OsStr::new(name), |dir| {
-                    fs::write(dir.join("world.nhd"), &own)?;
-                    // The world of a game takes longer than the index.
-                    std::thread::sleep(Duration::from_millis(5));
-                    Ok(())
-                })?;
+                let saved = save_game(
+                    Origin::New(&["world.nhd"]),
+                    OsStr::new(name),
+                    false,
+                    |dir| {
+                        fs::write(dir.join("world.nhd"), &own)?;
+                        // The world of a game takes longer than the index.
+                        std::thread::sleep(Duration::from_millis(5));
+                        Ok(())
+                    },
+                )?;
                 metadata(OsStr::new(name), |dir| {
                     Ok(fs::write(dir.join("menu"), &*writer)?)
                 })?;
@@ -1672,7 +1783,7 @@ mod tests {
         assert_eq!(resolve(&opened).as_deref(), Some(Path::new(&opened)));
         assert_eq!(world(&opened)?, b"family");
         for text in ["first", "second"] {
-            save_game(Origin::New(&["world.nhd"]), &opened, |dir| {
+            save_game(Origin::New(&["world.nhd"]), &opened, false, |dir| {
                 Ok(fs::write(dir.join("world.nhd"), text)?)
             })?;
             assert_eq!(world(&opened)?, text.as_bytes());
@@ -1892,6 +2003,88 @@ mod tests {
                 assert!(slots.undelete(key, None).is_err());
             }
         }
+        Ok(())
+    }
+
+    fn kept(slots: &Slots) -> Result<Vec<Vec<u8>>> {
+        (1..)
+            .map(|number| format!("Town.sims3{BEFORE_REFUSAL}{number}"))
+            .take_while(|copy| slots.entries.contains_key(&copy.to_lowercase()))
+            .map(|copy| world_of(slots, &copy))
+            .collect()
+    }
+
+    fn save_after_refusal(
+        slots: &mut Slots,
+        source: Origin<'_>,
+        deleted: Option<&(String, Option<Entry>)>,
+        settled: &mut HashSet<PathBuf>,
+        world: &[u8],
+    ) -> Result<PathBuf> {
+        slots.keep_replaced(source, "Town.sims3", deleted, settled)?;
+        let saved = slots.publish_from(source, "Town.sims3", true, |dir| {
+            Ok(fs::write(dir.join("world.nhd"), world)?)
+        })?;
+        settled.insert(saved.clone());
+        Ok(saved)
+    }
+
+    #[test]
+    fn each_session_with_a_refusal_keeps_the_save_it_replaces_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut slots = Slots::open(None, tmp.path().join("private"))?;
+        let new = Origin::New(&["world.nhd"]);
+        slots.publish_from(new, "Town.sims3", true, |dir| {
+            Ok(fs::write(dir.join("world.nhd"), b"whole")?)
+        })?;
+        let mut last = PathBuf::new();
+        for session in [[b"a1", b"a2", b"a3"], [b"b1", b"b2", b"b3"]] {
+            let mut settled = HashSet::new();
+            for world in session {
+                last = save_after_refusal(&mut slots, new, None, &mut settled, world)?;
+            }
+        }
+        assert_eq!(kept(&slots)?, [&b"whole"[..], b"a3"]);
+        slots.discard_unused(&[&last])?;
+        let slots = Slots::open(None, tmp.path().join("private"))?;
+        assert_eq!(kept(&slots)?, [&b"whole"[..], b"a3"]);
+        assert_eq!(world_of(&slots, "Town.sims3")?, b"b3");
+        let mut listed = Vec::new();
+        slots.merge(&mut listed);
+        assert_eq!(listed, ["Town.sims3"], "the game lists one family");
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_deleted_or_opened_for_the_save_is_kept_too() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let real = tmp.path().join("Saves");
+        let source = real.join("Town.sims3");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("world.nhd"), b"original")?;
+        let new = Origin::New(&["world.nhd"]);
+        let mut slots = Slots::open(Some(real), tmp.path().join("private"))?;
+        // The game deletes the slot, first one of the installation, before it writes.
+        for world in [&b"first"[..], b"second"] {
+            let entry = slots.entries.get("town.sims3").cloned();
+            slots.change("Town.sims3", None, false)?;
+            let deleted = Some(("town.sims3".to_owned(), entry));
+            save_after_refusal(
+                &mut slots,
+                new,
+                deleted.as_ref(),
+                &mut HashSet::new(),
+                world,
+            )?;
+        }
+        assert_eq!(kept(&slots)?, [&b"original"[..], b"first"]);
+
+        // A folder outside of the store, opened by its path.
+        let mut slots = Slots::open(None, tmp.path().join("other"))?;
+        let opened = Origin::Slot(&source);
+        save_after_refusal(&mut slots, opened, None, &mut HashSet::new(), b"played")?;
+        assert_eq!(kept(&slots)?, [b"original"]);
+        assert_eq!(fs::read(source.join("world.nhd"))?, b"original");
         Ok(())
     }
 

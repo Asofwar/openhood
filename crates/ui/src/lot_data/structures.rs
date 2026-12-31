@@ -1186,6 +1186,16 @@ pub(super) fn prepare_with_openings(
             );
         }
     }
+    // The slopes of an edited lot show the texture of their product instead.
+    if let Some((atlas, _)) = &roofs.atlas {
+        let shows = |material: &&MaterialSpec| material.texture.is_some_and(|key| key.0 == *atlas);
+        baked.extend(
+            lot.materials
+                .iter()
+                .filter(shows)
+                .map(|material| material.id),
+        );
+    }
     for roof in &roofs.surfaces {
         let first = mesh.indices.len();
         for (positions, uv) in &roof.faces {
@@ -1581,6 +1591,50 @@ mod tests {
             assert_eq!(mesh.uvs[index], expected.map(|texel| texel / 512.));
             assert!(mesh.normals[index][1] > 0.);
         }
+    }
+
+    #[test]
+    fn only_slopes_with_the_saved_atlas_are_read_without_srgb() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let key = |id: u32| Tgi {
+            type_id: oh_formats::types::DDS,
+            group: 0,
+            instance: id.into(),
+        };
+        let [saved, product] = [900, 901];
+        for id in [saved, product] {
+            lot.materials.push(MaterialSpec {
+                id,
+                color: [128, 128, 128, 255],
+                texture: Some(oh_world::lot::AssetKey(key(id))),
+            });
+        }
+        let surface = |id, material| RoofSurface {
+            id,
+            level: lot.roofs[0].level,
+            material,
+            faces: vec![([[6., 3., 4.], [6., 3., 14.], [9., 4., 9.]], [[0.; 2]; 3])],
+        };
+        let mut details = RoofDetails {
+            surfaces: vec![surface(88, saved), surface(89, product)],
+            atlas: Some((key(saved), Vec::new())),
+            ..RoofDetails::default()
+        };
+        let baked = |details: &RoofDetails| -> Result<_> {
+            let structures = prepare_structures_with_details(
+                &lot,
+                details,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &RoomSurfaces::default(),
+                &BTreeMap::new(),
+            )?;
+            Ok(structures.unwrap().baked)
+        };
+        assert_eq!(baked(&details)?, BTreeSet::from([saved]));
+        details.atlas = None;
+        assert!(baked(&details)?.is_empty());
+        Ok(())
     }
 
     #[test]

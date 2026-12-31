@@ -1,10 +1,13 @@
 //! Default-scene registration shared by explicit entry and manager addition.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
 
 use anyhow::{anyhow, ensure, Context, Result};
-use oh_dbpf::Tgi;
-
+use oh_dbpf::{Package, Tgi};
+use oh_formats::lot::rooms::{classification_key, ExteriorRooms};
 use oh_world::native_objects::{appearance::TRANSPARENT, NativeTransform};
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
@@ -237,12 +240,15 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
 
 /// The floor and the room in which a view of the lot draws an object. A view
 /// shows one lot and the world around it, so what stands outside every lot
-/// belongs to all of them, on the ground, and so do the buildings of others.
+/// belongs to all of them, on the ground, and so do the buildings of others and
+/// the Sims outdoors there. The height is in the pose, not in the floor.
 pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
     draw_floor(reader, guid, lot).or_else(|| {
         let around = !reader.cas_scene.camera()
             && !reader.unmanaged.contains_key(&guid)
-            && (is_outside(reader, guid) || building_elsewhere(reader, guid, lot));
+            && (is_outside(reader, guid)
+                || building_elsewhere(reader, guid, lot)
+                || sim_elsewhere(reader, guid, lot));
         around.then_some((0, -1))
     })
 }
@@ -261,6 +267,69 @@ pub(super) fn is_building(object: &crate::saved_world_objects::SavedWorldObject)
 /// Whether the object is the building of a lot other than the one in view.
 fn building_elsewhere(reader: &Reader, guid: u64, lot: u64) -> bool {
     reader.buildings.contains(&guid) && placed_elsewhere(reader, guid, lot)
+}
+
+/// How far from the camera a view has the Sims of other lots, in meters. The
+/// game draws those of the street up to the same distance.
+const FARTHEST_SIM: f32 = 1000.;
+
+/// The rooms of each lot that count as outdoors, and the package they are from.
+/// A lot whose list cannot be read has none.
+#[derive(Default)]
+pub(super) struct OutdoorRooms {
+    package: Weak<Package>,
+    lots: HashMap<u64, Option<ExteriorRooms>>,
+}
+
+/// Whether the object is a Sim outdoors on a lot other than the one in view and
+/// near the camera, or hangs on one. Whether the original also shows those in
+/// the houses is unknown: they are not shown, and neither is one whose room is
+/// unknown.
+fn sim_elsewhere(reader: &Reader, guid: u64, lot: u64) -> bool {
+    let state = |guid| reader.world.get(reader.world.handle_for_guid(guid)?);
+    let sim = std::iter::successors(state(guid), |object| state(object.transform?.parent?.guid))
+        .take(reader.world.len())
+        .find(|object| object.spatial.sim);
+    sim.is_some_and(|sim| {
+        location(reader, sim.guid).is_some_and(|at| {
+            at.lot != lot && at.lot != 0 && is_near(reader, sim.guid) && is_outdoors(reader, at)
+        })
+    })
+}
+
+fn is_near(reader: &Reader, guid: u64) -> bool {
+    let eye = super::camera::eye(reader);
+    eye.zip(reader.world.world_pose(guid))
+        .is_some_and(|(eye, pose)| {
+            let apart = |axis: usize| (pose.position[axis] - eye[axis]).powi(2);
+            (0..3).map(apart).sum::<f32>() <= FARTHEST_SIM.powi(2)
+        })
+}
+
+/// Whether the room is the open ground of its lot or one that counts as
+/// outdoors, such as a fenced yard.
+fn is_outdoors(reader: &Reader, at: &SavedPlacedLocation) -> bool {
+    let room = match at.room {
+        Some(0) => return true,
+        Some(room) if room != -1 => room,
+        _ => return false,
+    };
+    let Ok(Some(package)) = crate::save_resource_scope::active_package() else {
+        return false;
+    };
+    let mut known = reader.outdoor_rooms.borrow_mut();
+    if known.package.as_ptr() != Arc::as_ptr(&package) {
+        *known = OutdoorRooms {
+            package: Arc::downgrade(&package),
+            ..OutdoorRooms::default()
+        };
+    }
+    let rooms = known.lots.entry(at.lot).or_insert_with(|| {
+        let key = classification_key(at.lot);
+        let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
+        ExteriorRooms::parse(&package.read(entry).ok()?).ok()
+    });
+    rooms.as_ref().is_some_and(|rooms| rooms.contains(room))
 }
 
 /// Whether the object, or what it hangs on, stands outside every lot. The save

@@ -129,6 +129,8 @@ fn play(
         .env("OPENHOOD_BOOT_RANDOM_SEED", "5")
         .env("OPENHOOD_LIVE_SAVE", minutes)
         .env(NO_DIALOGS, "1")
+        // A check stops at an unsupported call, although it has a window.
+        .env("OPENHOOD_LIVE_CONTINUE", "0")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)

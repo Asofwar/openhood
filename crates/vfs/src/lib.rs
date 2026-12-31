@@ -21,7 +21,7 @@ use walkdir::WalkDir;
 mod cache;
 mod install;
 
-pub use install::GameInstall;
+pub use install::{find_world, GameInstall};
 
 /// One package or a directory of packages with a common override priority.
 #[derive(Clone, Debug, Hash)]

@@ -542,6 +542,19 @@ impl GpuMesh {
         true
     }
 
+    /// Makes a mesh with its own world paint part of the land beyond the lots, like
+    /// [`Self::inherit_world_terrain`] does with the paint of another mesh.
+    /// Returns false if the mesh has no live world terrain.
+    pub fn show_only_world_terrain(&mut self) -> bool {
+        let paint = self.terrain_paint.as_ref();
+        let Some(paint) = paint.and_then(terrain_paint::TerrainPaintGpu::world_only) else {
+            return false;
+        };
+        self.terrain_paint = Some(paint);
+        self.mark_as_terrain();
+        true
+    }
+
     /// The live paint of this terrain, to be repainted away from the frames.
     pub fn terrain_paint(&self) -> Option<TerrainPaintGpu> {
         self.terrain_paint.clone()
