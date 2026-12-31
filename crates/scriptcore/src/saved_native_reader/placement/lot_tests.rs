@@ -2273,6 +2273,38 @@ fn the_lot_search_asks_managed_code_and_tests_the_tile_again() {
     });
 }
 
+/// The ground of a tile is judged before the object is turned and before a
+/// script hears about an overlap. No tile here has a carpet.
+#[test]
+fn a_tile_without_the_material_draws_no_turn_and_asks_no_script() {
+    const ON_CARPET: u32 = 0x2_0000;
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    with_lot(|package| {
+        let jig = jig_request();
+        scripted_neighbour(MOVABLE_MODEL, [1., 1.], 0.7);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let components = &mut readers.active.as_mut().unwrap().components;
+            components.entry(jig).or_default().script_class = Some("Script".into());
+        }
+        let search = |flags| {
+            *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
+            mounted::draw_again();
+            let mut query = request();
+            (query.object, query.flags, query.lot.facings) = (jig, flags, 255);
+            let found = mounted::find(query, Some(package), |_, _| Ok(true));
+            let asked = OVERLAP_ANSWER.lock().unwrap().1.len();
+            let next = [(); 8].map(|()| mounted::draw_facing(true));
+            (found, asked, next)
+        };
+        mounted::draw_again();
+        let untouched = [(); 8].map(|()| mounted::draw_facing(true));
+        let (_, asked, next) = search(0x4_0188);
+        assert!(asked > 0 && next != untouched);
+        assert_eq!(search(0x4_0188 | ON_CARPET), (Ok(None), 0, untouched));
+    });
+}
+
 /// The PQI answer for the jig at `point` without exclusions, and the stage
 /// of the refusal it left, if any.
 #[allow(unsafe_code)]

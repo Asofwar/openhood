@@ -23,7 +23,7 @@ const MATERIALS: u8 = 41;
 
 /// What the contours of the part's level would say at its centre.
 pub(in crate::saved_native_reader::rooms) fn material(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     id: u64,
     part: Part,
@@ -34,17 +34,19 @@ pub(in crate::saved_native_reader::rooms) fn material(
     if part.level != 0 {
         return Ok(0);
     }
-    if let Some(&ground) = reader.terrain_surfaces.grounds.get(&id) {
+    let known = reader.terrain_surfaces.borrow().grounds.get(&id).copied();
+    if let Some(ground) = known {
         return Ok(ground);
     }
     let ground = commonest(reader, package, id)?;
-    reader.terrain_surfaces.grounds.insert(id, ground);
+    let mut surfaces = reader.terrain_surfaces.borrow_mut();
+    surfaces.grounds.insert(id, ground);
     Ok(ground)
 }
 
 /// The material of a part, `None` where the level has no floor or ground.
 /// Beside the lot only the ground level goes on, for one tile.
-fn own(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<Option<u32>> {
+fn own(reader: &Reader, package: &Package, id: u64, part: Part) -> Result<Option<u32>> {
     let [x, z] = part_centre(part.tile, part.sector);
     let ground = part.level == 0;
     let (inner, wet, centre) = with_world(reader, Some(package), |world| {
@@ -94,7 +96,7 @@ fn own(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<Op
 }
 
 /// The quarters of the ground, with the row around the lot.
-fn field(reader: &mut Reader, package: &Package, id: u64) -> Result<Field> {
+fn field(reader: &Reader, package: &Package, id: u64) -> Result<Field> {
     let [width, depth, _] = with_world(reader, Some(package), |world| {
         world.lot(id).ok_or(Unsupported)?.grid_dimensions()
     })
@@ -116,13 +118,13 @@ fn field(reader: &mut Reader, package: &Package, id: u64) -> Result<Field> {
     })
 }
 
-fn commonest(reader: &mut Reader, package: &Package, id: u64) -> Result<u32> {
+fn commonest(reader: &Reader, package: &Package, id: u64) -> Result<u32> {
     Ok(field(reader, package, id)?.commonest().into())
 }
 
 /// The ground of a lot by material, as a record saved without it lacks it.
 pub(in crate::saved_native_reader) fn draw(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     id: u64,
 ) -> Result<LotGround> {

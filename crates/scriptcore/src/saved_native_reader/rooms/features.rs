@@ -202,7 +202,15 @@ pub(super) fn mounted<'a>(
     package: &Package,
     id: u64,
 ) -> Result<&'a mut Grid> {
-    Ok(match reader.floor_features.entry(id) {
+    loaded(reader.floor_features.get_mut(), package, id)
+}
+
+fn loaded<'a>(
+    grids: &'a mut HashMap<u64, Grid>,
+    package: &Package,
+    id: u64,
+) -> Result<&'a mut Grid> {
+    Ok(match grids.entry(id) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(Grid::read(&Lot::read(package, id)?)?),
     })
@@ -212,9 +220,22 @@ pub(super) fn mounted<'a>(
 /// A cell names its level, so it stays, and one on a lost level waits for a
 /// redo out of reach.
 pub(in crate::saved_native_reader) fn lower(reader: &mut Reader, lot: u64, by: i32) {
-    if let Some(grid) = reader.floor_features.get_mut(&lot) {
+    if let Some(grid) = reader.floor_features.get_mut().get_mut(&lot) {
         grid.levels[0] -= by;
     }
+}
+
+/// `mounted` and `Grid::has` for a reader that a search is still using.
+pub(super) fn holds(
+    reader: &Reader,
+    package: &Package,
+    id: u64,
+    point: Point,
+    flags: i32,
+    mask: u16,
+) -> Result<bool> {
+    let mut grids = reader.floor_features.borrow_mut();
+    Ok(loaded(&mut grids, package, id)?.has(point, flags, mask))
 }
 
 // Each coordinate crosses the lot API as one signed byte, including X and Z.
