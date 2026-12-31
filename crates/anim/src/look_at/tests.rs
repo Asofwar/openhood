@@ -516,3 +516,35 @@ fn a_found_direction_continues_from_the_angles_of_the_lost_one() {
         }
     }
 }
+
+#[test]
+fn a_look_depends_on_the_joints_it_names_and_on_no_other() {
+    for names in [HUMAN, ANIMAL] {
+        let names: Vec<_> = names.iter().copied().chain(["arm", "hand"]).collect();
+        let (skeleton, mut whole) = fixture(&names);
+        for (i, joint) in whole.iter_mut().enumerate() {
+            let i = i as f32;
+            joint.rotation = Quat::from_euler(glam::EulerRot::XYZ, 0.1 * i, -0.05 * i, 0.03);
+            joint.translation = Vec3::new(0.02 * i, 0.3, 0.01);
+        }
+        let used = super::joints(&skeleton);
+        assert_eq!(used.iter().filter(|used| !**used).count(), 2);
+        let rest = skeleton.rest_pose().unwrap();
+        let mut part: Vec<_> = (whole.iter().zip(rest.local()).zip(&used))
+            .map(|((posed, rest), used)| if *used { *posed } else { *rest })
+            .collect();
+        let (before, resting) = (whole.clone(), part.clone());
+        let mut states = [State::default(); 2];
+        for (state, local) in states.iter_mut().zip([&mut whole, &mut part]) {
+            let target = [2., 1., 3.];
+            (state.apply(&skeleton, local, target, true, 0.2, &parameters())).unwrap();
+        }
+        assert_eq!(states[0], states[1]);
+        assert_ne!(whole, before);
+        for (i, used) in used.into_iter().enumerate() {
+            let wanted = if used { whole[i] } else { resting[i] };
+            assert_eq!(part[i], wanted);
+            assert!(used || whole[i] == before[i]);
+        }
+    }
+}

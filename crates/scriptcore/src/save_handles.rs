@@ -5029,6 +5029,39 @@ mod tests {
         Ok(())
     }
 
+    /// Times the looks of all saved Sims while they play clips.
+    /// `OPENHOOD_LOOK_GOLDEN` names a file the joints are written to, or
+    /// compared with when it exists.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_sims_look_as_the_golden_record() -> Result<()> {
+        let (staged, _mount) = mount_p01()?;
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let sims = saved.objects.iter().filter(|object| object.sim_component);
+        let sims = crate::sim_models::saved_sims(
+            slot.active_world(),
+            sims.map(|object| (object.guid, object.sim_outfit)),
+        );
+        let mut server =
+            oh_assets::AssetServer::new(crate::resources::open_player_vfs()?, 3, 256 << 20)?;
+        oh_assets::character_assembly::register(&mut server)?;
+        let owner = staged.reader.handle();
+        let _jobs = crate::sim_models::begin(owner, sims.iter().map(|sim| sim.guid));
+        crate::sim_models::assemble(&server, owner, &sims);
+        let text = crate::saved_native_reader::look_at::pass_speed::record(900);
+        if let Some(golden) = std::env::var_os("OPENHOOD_LOOK_GOLDEN") {
+            match std::fs::read_to_string(&golden) {
+                Ok(expected) => assert!(expected == text, "looks differ"),
+                Err(_) => std::fs::write(&golden, &text)?,
+            }
+        }
+        Ok(())
+    }
+
     /// Times lot queries after edits of the saved world. `OPENHOOD_LOT_GOLDEN`
     /// names a file the answers are written to, or compared with when it exists.
     #[test]

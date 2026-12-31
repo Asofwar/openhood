@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     io::{self, Write as _},
-    sync::Once,
+    sync::{Arc, LazyLock, Mutex, Once, PoisonError},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -96,7 +96,9 @@ pub fn sample_pose<'a>(
 /// the first pose without it. The resources must not change meanwhile.
 #[derive(Default)]
 pub struct Playing {
-    clips: HashMap<Tgi, Kept<Clip>>,
+    /// The rig, when every clip comes from the player's packages.
+    shared: Option<Tgi>,
+    clips: HashMap<Tgi, Kept<Arc<Clip>>>,
     masks: HashMap<Tgi, Kept<Vec<f32>>>,
 }
 
@@ -105,7 +107,52 @@ struct Kept<T> {
     used: bool,
 }
 
+/// Decoded clips to share, by the rig and the clip.
+#[derive(Default)]
+struct Shared {
+    clips: HashMap<(Tgi, Tgi), Arc<Clip>>,
+    size: usize,
+}
+
+static CLIPS: LazyLock<Mutex<Shared>> = LazyLock::new(Mutex::default);
+
+/// Bytes of keys to share. The Sims of a town start the same clips again and
+/// again.
+const SHARED: usize = 64 << 20;
+
+fn share(
+    shared: &Mutex<Shared>,
+    key: (Tgi, Tgi),
+    limit: usize,
+    load: impl FnOnce() -> Result<Arc<Clip>>,
+) -> Result<Arc<Clip>> {
+    let lock = || shared.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(clip) = lock().clips.get(&key) {
+        return Ok(Arc::clone(clip));
+    }
+    let clip = load()?;
+    let size = clip.key_bytes();
+    let mut shared = lock();
+    if shared.size + size > limit {
+        *shared = Shared::default();
+    }
+    if size <= limit && shared.clips.insert(key, Arc::clone(&clip)).is_none() {
+        shared.size += size;
+    }
+    Ok(clip)
+}
+
 impl Playing {
+    /// For a skeleton that is `rig` of the player's packages, with clips that
+    /// are read from there too: those stay as they are while the game runs,
+    /// so all players of the rig share them.
+    pub fn of_packages(rig: Tgi) -> Self {
+        Self {
+            shared: Some(rig),
+            ..Self::default()
+        }
+    }
+
     /// [`sample_pose`] for the skeleton of all earlier calls. A failed read
     /// is not kept.
     pub fn sample_pose<'a>(
@@ -118,6 +165,25 @@ impl Playing {
         let (pose, _) = evaluate(skeleton, samples, adjustments, None, read, Some(&mut *self))?;
         self.drop_unused();
         Ok(pose)
+    }
+
+    /// The local part of [`Self::sample_pose`] for some `joints`, by their
+    /// slots. The others stay at rest.
+    #[cfg(native_stubs)]
+    pub(crate) fn sample_joints<'a>(
+        &mut self,
+        skeleton: &Skeleton,
+        samples: &[SimSampleV1],
+        adjustments: &[(BoneDelta, f32)],
+        joints: &[bool],
+        read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    ) -> Result<Vec<Transform>> {
+        let playing = Some(&mut *self);
+        let (mut local, _) = layers(skeleton, samples, None, Some(joints), read, playing)?;
+        self.drop_unused();
+        let adjustments = adjustments.iter().map(|(delta, weight)| (delta, *weight));
+        skeleton.morph_bones(&mut local, adjustments)?;
+        Ok(local)
     }
 
     /// [`sample_pose_with_tracks`] in the same way.
@@ -184,8 +250,25 @@ fn evaluate<'a>(
     adjustments: &[(BoneDelta, f32)],
     chains: Option<&[IkChain]>,
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
-    mut playing: Option<&mut Playing>,
+    playing: Option<&mut Playing>,
 ) -> Result<(Pose, Vec<SampledTrack>)> {
+    let (local, tracks) = layers(skeleton, samples, chains, None, read, playing)?;
+    let pose = skeleton.apply_bone_morphs(
+        local,
+        adjustments.iter().map(|(delta, weight)| (delta, *weight)),
+    )?;
+    Ok((pose, tracks))
+}
+
+/// The local pose of the clips, of all joints or of those in `joints`.
+fn layers<'a>(
+    skeleton: &Skeleton,
+    samples: &[SimSampleV1],
+    chains: Option<&[IkChain]>,
+    joints: Option<&[bool]>,
+    read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    mut playing: Option<&mut Playing>,
+) -> Result<(Vec<Transform>, Vec<SampledTrack>)> {
     let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
     // `local` as IK reads it: a weight that a clip has switched off stays so
     // for the clips above. The pose to draw keeps the rest there.
@@ -203,12 +286,16 @@ fn evaluate<'a>(
             };
             let load = || {
                 let bytes = read(key)?;
-                Clip::from_resource(clip::parse(&bytes)?, skeleton)
+                let clip = Clip::from_resource(clip::parse(&bytes)?, skeleton);
+                clip.map(Arc::new)
                     .with_context(|| format!("bind animation {key}"))
             };
             let fresh;
             let clip = match &mut playing {
-                Some(playing) => keep(&mut playing.clips, key, load)?,
+                Some(playing) => keep(&mut playing.clips, key, || match playing.shared {
+                    Some(rig) => share(&CLIPS, (rig, key), SHARED, load),
+                    None => load(),
+                })?,
                 None => {
                     fresh = load()?;
                     &fresh
@@ -221,7 +308,7 @@ fn evaluate<'a>(
                 if mirrored {
                     skeleton.mirror(&mut next)?;
                 }
-                clip.sample_onto(skeleton, sample.seconds, Playback::Clamp, &mut next)?;
+                clip.sample_joints(skeleton, sample.seconds, Playback::Clamp, joints, &mut next)?;
                 clip.clear_unkeyed_weights(chains, &mut next);
                 if mirrored {
                     skeleton.mirror(&mut next)?;
@@ -278,11 +365,7 @@ fn evaluate<'a>(
         }
     }
     tracks::distribute(&mut tracks);
-    let pose = skeleton.apply_bone_morphs(
-        local,
-        adjustments.iter().map(|(delta, weight)| (delta, *weight)),
-    )?;
-    Ok((pose, tracks))
+    Ok((local, tracks))
 }
 
 /// Replace selected local rotations in an already sampled CLIP + BOND pose.
@@ -527,6 +610,80 @@ pub(crate) mod tests {
             .is_err());
         playing.sample_pose(&skeleton, &[at(3, 0.)], &[], read)?;
         assert_eq!(reads.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn clips_are_shared_by_the_players_of_a_rig_and_the_store_stays_small() -> Result<()> {
+        let (skeleton, bytes) = linear_clip()?;
+        let key = |instance| Tgi {
+            type_id: types::CLIP,
+            group: 0,
+            instance,
+        };
+        let load = || {
+            Ok(Arc::new(Clip::from_resource(
+                clip::parse(&bytes)?,
+                &skeleton,
+            )?))
+        };
+        let size = load()?.key_bytes();
+        assert!(size > 0);
+        let store = Mutex::default();
+        let never = || -> Result<Arc<Clip>> { panic!("decoded again") };
+        let limit = 2 * size;
+        assert!(share(&store, (key(1), key(5)), limit, || anyhow::bail!(
+            "unreadable"
+        ))
+        .is_err());
+        let first = share(&store, (key(1), key(5)), limit, load)?;
+        let again = share(&store, (key(1), key(5)), limit, never)?;
+        assert!(Arc::ptr_eq(&first, &again));
+        // Another rig has other slots.
+        let other = share(&store, (key(2), key(5)), limit, load)?;
+        assert!(!Arc::ptr_eq(&first, &other));
+        // The third does not fit beside the others.
+        share(&store, (key(1), key(6)), limit, load)?;
+        assert_eq!(store.lock().unwrap().size, size);
+        assert!(!Arc::ptr_eq(
+            &first,
+            &share(&store, (key(1), key(5)), limit, load)?
+        ));
+        // One that never fits is not kept.
+        share(&store, (key(1), key(7)), size - 1, load)?;
+        assert_eq!(store.lock().unwrap().size, 0);
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn some_joints_pose_as_in_the_whole_and_the_others_rest() -> Result<()> {
+        let (skeleton, bytes) = linear_clip()?;
+        let adjustments = [(
+            BoneDelta {
+                hash: 3,
+                translation: [0., 0.25, 0.],
+                rotation: [0.; 4],
+                scale: [0.; 3],
+            },
+            0.5,
+        )];
+        let samples = [SimSampleV1 {
+            clip_instance: 1,
+            seconds: 0.25,
+            weight: 0.5,
+            ..Default::default()
+        }];
+        let read = |_| Ok(Cow::Borrowed(bytes.as_slice()));
+        let whole = sample_pose(&skeleton, &samples, &adjustments, read)?;
+        let mut playing = Playing::default();
+        let mut some = |joints: &[bool]| {
+            playing.sample_joints(&skeleton, &samples, &adjustments, joints, read)
+        };
+        assert_eq!(some(&[true; 3])?, whole.local());
+        let rest = some(&[true, true, false])?;
+        assert_eq!(rest[..2], whole.local()[..2]);
+        assert_ne!(rest[2], whole.local()[2]);
         Ok(())
     }
 

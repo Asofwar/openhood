@@ -50,6 +50,8 @@ struct ClipFile {
 pub struct Clip {
     duration: f32,
     tracks: Vec<Track>,
+    /// Skeleton slot of each track.
+    slots: Vec<usize>,
     /// Skeleton slots whose translation the resource declares without keys.
     unkeyed: Vec<usize>,
 }
@@ -126,12 +128,10 @@ impl Clip {
             "duration must be positive and finite"
         );
         let mut seen = BTreeSet::new();
+        let mut slots = Vec::with_capacity(tracks.len());
         for track in &tracks {
-            ensure!(
-                skeleton.slot(track.joint).is_some(),
-                "unknown joint {}",
-                track.joint
-            );
+            let slot = skeleton.slot(track.joint);
+            slots.push(slot.with_context(|| format!("unknown joint {}", track.joint))?);
             ensure!(
                 seen.insert(track.joint),
                 "duplicate track for joint {}",
@@ -155,8 +155,19 @@ impl Clip {
         Ok(Self {
             duration,
             tracks,
+            slots,
             unkeyed: Vec::new(),
         })
+    }
+
+    /// About how much memory the keys take.
+    pub fn key_bytes(&self) -> usize {
+        let of = |track: &Track| {
+            std::mem::size_of_val(&track.translation[..])
+                + std::mem::size_of_val(&track.rotation[..])
+                + std::mem::size_of_val(&track.scale[..])
+        };
+        self.tracks.iter().map(of).sum()
     }
 
     /// Returns the clip duration in seconds.
@@ -191,8 +202,21 @@ impl Clip {
         playback: Playback,
         local: &mut [Transform],
     ) -> Result<()> {
+        self.sample_joints(skeleton, time, playback, None, local)
+    }
+
+    /// [`Self::sample_onto`] for a part of the `joints`, by their slots.
+    pub fn sample_joints(
+        &self,
+        skeleton: &Skeleton,
+        time: f32,
+        playback: Playback,
+        joints: Option<&[bool]>,
+        local: &mut [Transform],
+    ) -> Result<()> {
         ensure!(
-            local.len() == skeleton.joints().len(),
+            local.len() == skeleton.joints().len()
+                && joints.map_or(true, |joints| joints.len() == local.len()),
             "wrong animation layer size"
         );
         ensure!(time.is_finite(), "non-finite sample time");
@@ -207,10 +231,16 @@ impl Clip {
                 }
             }
         };
-        for track in &self.tracks {
-            let slot = skeleton
-                .slot(track.joint)
+        for (track, &slot) in self.tracks.iter().zip(&self.slots) {
+            let own = skeleton.joints().get(slot);
+            let slot = own
+                .filter(|joint| joint.id == track.joint)
+                .map(|_| slot)
+                .or_else(|| skeleton.slot(track.joint))
                 .with_context(|| format!("unknown joint {}", track.joint))?;
+            if joints.is_some_and(|joints| !joints[slot]) {
+                continue;
+            }
             let joint = &mut local[slot];
             joint.translation = sample(&track.translation, time, joint.translation, Vec3::lerp);
             joint.rotation = sample(&track.rotation, time, joint.rotation, turn);

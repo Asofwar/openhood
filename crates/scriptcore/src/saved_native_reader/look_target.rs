@@ -21,9 +21,21 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Target {
     slot: Option<(Tgi, u32, Option<StaticSlot>)>,
-    sim: Option<Arc<Sample>>,
-    /// The clips of the skeleton in `sim`.
+    sim: Option<Sim>,
+}
+
+/// A Sim with an outfit and what its present tracks show.
+struct Sim {
+    binding: Arc<Binding>,
     playing: Playing,
+    whole: Option<Arc<Sample>>,
+    /// Only what a look needs of the pose.
+    look: Option<Look>,
+}
+
+struct Look {
+    tracks: Arc<[SimSampleV1]>,
+    local: Arc<[oh_anim::Transform]>,
 }
 
 struct Sample {
@@ -33,44 +45,62 @@ struct Sample {
 }
 
 impl Target {
-    fn sample(
+    fn sim(
         &mut self,
         guid: u64,
         rig: Tgi,
         model: &Arc<crate::sim_models::Model>,
-        tracks: Arc<[SimSampleV1]>,
-    ) -> Result<Arc<Sample>> {
-        let binding = match self
-            .sim
-            .as_ref()
-            .filter(|s| s.binding.matches(guid, rig, model))
-        {
-            Some(sample) if sample.tracks == tracks => return Ok(Arc::clone(sample)),
-            Some(sample) => Arc::clone(&sample.binding),
-            None => {
-                self.sim = None;
-                self.playing = Playing::default();
-                Arc::new(Binding::load(guid, rig, model)?)
-            }
+    ) -> Result<&mut Sim> {
+        let kept = self.sim.take();
+        let sim = match kept.filter(|sim| sim.binding.matches(guid, rig, model)) {
+            Some(sim) => sim,
+            None => Sim {
+                binding: Arc::new(Binding::load(guid, rig, model)?),
+                playing: Playing::of_packages(rig),
+                whole: None,
+                look: None,
+            },
         };
-        let pose = binding.full_pose(&tracks, &mut self.playing)?;
-        let sample = Arc::new(Sample {
-            binding,
-            tracks,
-            pose,
-        });
-        self.sim = Some(Arc::clone(&sample));
-        Ok(sample)
+        Ok(self.sim.insert(sim))
     }
 }
 
-/// Supply the same unmodified pose to each task, including when an observer
-/// becomes a target. The cache borrow must end before another target is queried.
-pub(super) fn with_pose<T>(
-    reader: &Reader,
-    guid: u64,
-    apply: impl FnOnce(&oh_anim::Skeleton, &oh_anim::Pose) -> Result<T>,
-) -> Result<Option<T>> {
+impl Sim {
+    fn whole(&mut self, tracks: Arc<[SimSampleV1]>) -> Result<Arc<Sample>> {
+        if let Some(sample) = self.whole.as_ref().filter(|s| s.tracks == tracks) {
+            return Ok(Arc::clone(sample));
+        }
+        let pose = self.binding.full_pose(&tracks, &mut self.playing)?;
+        let sample = Arc::new(Sample {
+            binding: Arc::clone(&self.binding),
+            tracks,
+            pose,
+        });
+        self.whole = Some(Arc::clone(&sample));
+        Ok(sample)
+    }
+
+    fn look(&mut self, tracks: Arc<[SimSampleV1]>) -> Result<Arc<[oh_anim::Transform]>> {
+        if let Some(look) = self.look.as_ref().filter(|look| look.tracks == tracks) {
+            return Ok(Arc::clone(&look.local));
+        }
+        let whole = self.whole.as_ref().filter(|s| s.tracks == tracks);
+        let local: Arc<[_]> = match whole {
+            Some(sample) => sample.pose.local().into(),
+            None => (self.binding.look_pose(&tracks, &mut self.playing)?).into(),
+        };
+        self.look = Some(Look {
+            tracks,
+            local: Arc::clone(&local),
+        });
+        Ok(local)
+    }
+}
+
+type Input = (Arc<[SimSampleV1]>, Tgi, Arc<crate::sim_models::Model>);
+
+/// What the pose of a Sim is made of, or nothing without a model or tracks.
+fn input(reader: &Reader, guid: u64) -> Result<Option<Input>> {
     let input = reader
         .components
         .get(&guid)
@@ -81,7 +111,6 @@ pub(super) fn with_pose<T>(
     let Some(((tracks, &(rig, _)), model)) = input else {
         if let Some(cached) = reader.look_bindings.borrow_mut().get_mut(&guid) {
             cached.sim = None;
-            cached.playing = Playing::default();
         }
         return Ok(None);
     };
@@ -89,17 +118,53 @@ pub(super) fn with_pose<T>(
         !reader.time_controllers.contains_key(&guid),
         "clock controller on a Sim"
     );
+    Ok(Some((tracks, rig, model)))
+}
+
+fn positions(reader: &Reader, guid: u64, rig: Tgi) -> Vec<crate::sim_frame::JointTranslationV1> {
+    let components = reader.components.get(&guid);
+    components.map(|c| c.positions(rig)).unwrap_or_default()
+}
+
+/// The local transforms of [`with_pose`], exact only for the joints that a
+/// look needs: the others may stand at rest.
+pub(super) fn with_look<T>(
+    reader: &Reader,
+    guid: u64,
+    apply: impl FnOnce(&oh_anim::Skeleton, &[oh_anim::Transform]) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some((tracks, rig, model)) = input(reader, guid)? else {
+        return Ok(None);
+    };
+    if !positions(reader, guid, rig).is_empty() {
+        return with_pose(reader, guid, |skeleton, pose| apply(skeleton, pose.local()));
+    }
+    let (binding, local) = {
+        let mut bindings = reader.look_bindings.borrow_mut();
+        let sim = bindings.entry(guid).or_default().sim(guid, rig, &model)?;
+        (Arc::clone(&sim.binding), sim.look(tracks)?)
+    };
+    apply(&binding.skeleton, &local).map(Some)
+}
+
+/// Supply the same unmodified pose to each task, including when an observer
+/// becomes a target. The cache borrow must end before another target is queried.
+pub(super) fn with_pose<T>(
+    reader: &Reader,
+    guid: u64,
+    apply: impl FnOnce(&oh_anim::Skeleton, &oh_anim::Pose) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some((tracks, rig, model)) = input(reader, guid)? else {
+        return Ok(None);
+    };
     let sample = reader
         .look_bindings
         .borrow_mut()
         .entry(guid)
         .or_default()
-        .sample(guid, rig, &model, tracks)?;
-    let positions = reader
-        .components
-        .get(&guid)
-        .map(|c| c.positions(rig))
-        .unwrap_or_default();
+        .sim(guid, rig, &model)?
+        .whole(tracks)?;
+    let positions = positions(reader, guid, rig);
     if positions.is_empty() {
         return apply(&sample.binding.skeleton, &sample.pose).map(Some);
     }

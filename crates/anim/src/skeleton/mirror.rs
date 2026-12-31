@@ -79,6 +79,23 @@ impl Skeleton {
         Ok(())
     }
 
+    /// Marks what the pose of these joints depends on: the joints above them,
+    /// and the other side of each, since a mirrored clip exchanges the two.
+    pub(crate) fn needed(&self, slots: impl IntoIterator<Item = usize>) -> Vec<bool> {
+        let mut needed = vec![false; self.joints.len()];
+        let mut open: Vec<_> = slots.into_iter().collect();
+        while let Some(slot) = open.pop() {
+            if std::mem::replace(&mut needed[slot], true) {
+                continue;
+            }
+            open.extend(self.parents[slot]);
+            open.extend(self.mirror.get(slot).and_then(|bone| bone.opposite));
+            let others = self.mirror.iter().enumerate();
+            open.extend(others.filter_map(|(i, bone)| (bone.opposite == Some(slot)).then_some(i)));
+        }
+        needed
+    }
+
     /// The weights of a track mask for a mirrored clip: each bone takes the
     /// weight of its opposite.
     pub fn mirror_mask(&self, mask: &[f32]) -> Vec<f32> {
@@ -145,6 +162,15 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn a_joint_needs_its_parents_and_the_other_side() {
+        let skeleton = skeleton(false);
+        assert_eq!(skeleton.needed([1]), [true, true, false, false, false]);
+        assert_eq!(skeleton.needed([3]), [true; 5]);
+        assert_eq!(skeleton.needed([4]), [true; 5]);
+        assert_eq!(skeleton.needed([]), [false; 5]);
     }
 
     #[test]

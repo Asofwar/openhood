@@ -266,6 +266,16 @@ impl Skeleton {
         mut local: Vec<Transform>,
         adjustments: impl IntoIterator<Item = (&'a BoneDelta, f32)>,
     ) -> Result<Pose> {
+        self.morph_bones(&mut local, adjustments)?;
+        self.evaluate_owned(local).context("validate morphed pose")
+    }
+
+    /// The local part of [`Self::apply_bone_morphs`].
+    pub fn morph_bones<'a>(
+        &self,
+        local: &mut [Transform],
+        adjustments: impl IntoIterator<Item = (&'a BoneDelta, f32)>,
+    ) -> Result<()> {
         ensure!(
             local.len() == self.joints.len(),
             "wrong number of local transforms"
@@ -285,10 +295,10 @@ impl Skeleton {
             transform.rotation += Quat::from_array(delta.rotation) * weight;
         }
         // BOND can reflect a joint. The world evaluator rejects singular matrices.
-        for transform in &mut local {
+        for transform in local {
             transform.rotation = unit_rotation(transform.rotation)?;
         }
-        self.evaluate_owned(local).context("validate morphed pose")
+        Ok(())
     }
 
     /// Evaluates local transforms in joint order into world and skinning matrices.
