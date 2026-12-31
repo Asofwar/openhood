@@ -2834,6 +2834,71 @@ fn the_check_of_the_query_cache_finds_stale_areas_and_off_keeps_none() {
     }
 }
 
+/// The body of a Sim is read once for the worlds of a search. A move reaches
+/// the next world, a change without a word to any counter only the check.
+#[test]
+fn a_search_keeps_the_body_of_a_sim_until_the_sim_moves() {
+    use crate::saved_native_reader::{QueryCacheMode, SavedSpatialShape};
+    use QueryCacheMode::{Check, Off, On};
+    const SIM: u64 = 7;
+    let read = |package: &Package, learned: &mut _, mode| {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let cache = &reader.routes.cache;
+        let world = SavedSearchWorld::for_lot_queries(reader, package, cache, &|_, _| None);
+        let mut world = world.unwrap();
+        world.share_as(learned, mode);
+        world.sim_body(reader, SIM)
+    };
+    let body = |package: &Package, learned: &mut _, mode| read(package, learned, mode).unwrap();
+    let change = |step: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
+        step(READERS.lock().unwrap().active.as_mut().unwrap());
+    };
+    for (mode, noticed) in [(On, false), (Check, true), (Off, true)] {
+        with_lot(|package| {
+            let learned = &mut Default::default();
+            assert!(read(package, learned, mode).is_err(), "no shape yet");
+            change(&|reader| {
+                let human = SavedSpatialShape::Human;
+                reader.spatial_shapes.insert(SIM, human);
+            });
+            // What was not known is read again.
+            let before = body(package, learned, mode);
+            assert!(
+                matches!(
+                    *before,
+                    crate::saved_native_reader::placement::SimBody::At(..)
+                ),
+                "{before:?}"
+            );
+            change(&|reader| {
+                let dog = oh_formats::species_definitions::SpeciesBox {
+                    centre: [0., 0.3, 0.],
+                    half: [0.1, 0.3, 0.4],
+                };
+                let shape = SavedSpatialShape::Species(dog);
+                reader.spatial_shapes.insert(SIM, shape);
+            });
+            let after = body(package, learned, mode);
+            assert_eq!(after != before, noticed, "{mode:?}");
+        });
+    }
+    with_lot(|package| {
+        let learned = &mut Default::default();
+        change(&|reader| {
+            let human = SavedSpatialShape::Human;
+            reader.spatial_shapes.insert(SIM, human);
+        });
+        let before = body(package, learned, On);
+        change(&|reader| {
+            let moved = reader.world.set_saved_position(SIM, [1.6, 5., 2.5]);
+            assert_eq!(moved, Some(true));
+        });
+        let after = body(package, learned, On);
+        assert_ne!(after, before);
+    });
+}
+
 /// Every counter of `placement_state` on its own drops what a search kept.
 #[test]
 fn each_counter_of_the_placement_state_drops_the_kept_areas() {

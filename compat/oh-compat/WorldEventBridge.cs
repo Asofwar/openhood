@@ -10,8 +10,18 @@ namespace OpenHood.Compat
         {
             internal string TypeName, MethodName;
             internal Delegate Handler;
+            private MethodInfo found;
 
+            // One placement search asks a handler many hundred times, and the names
+            // of all loaded assemblies cost more than the handler. The names of a
+            // binding never change, and a loaded type stays; a missing one is
+            // looked for again.
             internal MethodInfo Resolve()
+            {
+                return found ?? (found = Find());
+            }
+
+            private MethodInfo Find()
             {
                 if (string.IsNullOrEmpty(TypeName) || string.IsNullOrEmpty(MethodName)) return null;
                 int sep = TypeName.IndexOf(',');
