@@ -2,6 +2,8 @@
 //! set to each object. Set 0 is the road of the base game, which the game knows
 //! by itself, and the only one of version 7.
 
+use std::f32::consts::FRAC_PI_2;
+
 use anyhow::{bail, ensure, Context, Result};
 use glam::Vec2;
 use oh_dbpf::Tgi;
@@ -22,6 +24,7 @@ const COVER_STEP: f32 = 1.;
 pub(super) struct Textures {
     pub asphalt: Tgi,
     pub sidewalk: Tgi,
+    pub crossing: Tgi,
     pub markings: Tgi,
 }
 
@@ -36,13 +39,34 @@ const BASE_GAME: Textures = {
     Textures {
         asphalt: image(0x78A5_C93F_C007_FCD8),
         sidewalk: image(0x737D_FF3D_A3AD_FE19),
+        crossing: image(0x12FD_C40E_2798_C4A9),
         markings: image(0x1A13_BEF8_8A9F_C51B),
     }
 };
 
+/// A road intersection: a square whose four sides may each take a road.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Node {
+    pub centre: Vec2,
+    pub set: u16,
+    /// Turns the square clockwise as seen on the X/Z plane, in radians.
+    pub angle: f32,
+    /// The sides that a road is linked to, a quarter turn apart.
+    pub linked: [bool; 4],
+}
+
+impl Node {
+    /// Directions from the centre to the linked sides.
+    pub fn arms(&self) -> impl Iterator<Item = Vec2> + '_ {
+        (self.linked.iter().enumerate())
+            .filter(|(_, linked)| **linked)
+            .map(|(side, _)| Vec2::from_angle(side as f32 * FRAC_PI_2 - self.angle))
+    }
+}
+
 pub(super) struct Network {
     pub roads: Vec<(Curve, u16)>,
-    pub nodes: Vec<(Vec2, u16)>,
+    pub nodes: Vec<Node>,
     pub sets: Vec<Textures>,
 }
 
@@ -77,9 +101,18 @@ impl Network {
         }
         let mut nodes = Vec::with_capacity(network.road_intersections.len());
         for node in network.road_intersections {
-            let position = Vec2::from_array(node.position);
-            ensure!(position.is_finite(), "invalid world road intersection");
-            nodes.push((position, set(node.texture_set)));
+            let centre = Vec2::from_array(node.position);
+            ensure!(centre.is_finite(), "invalid world road intersection");
+            let linked = std::array::from_fn(|side| {
+                node.angle.is_finite()
+                    && node.links.iter().any(|link| usize::from(link.slot) == side)
+            });
+            nodes.push(Node {
+                centre,
+                set: set(node.texture_set),
+                angle: node.angle,
+                linked,
+            });
         }
         let primary = |layer: &world_roads::TextureLayer| {
             let (type_id, group, instance) = layer.textures[0];
@@ -91,12 +124,13 @@ impl Network {
         };
         let mut sets = vec![BASE_GAME];
         for set in network.texture_sets {
-            let [asphalt, sidewalk, _, _, markings, ..] = set.layers.as_slice() else {
+            let [asphalt, sidewalk, _, crossing, markings, ..] = set.layers.as_slice() else {
                 bail!("world road texture set lacks surface layers");
             };
             sets.push(Textures {
                 asphalt: primary(asphalt),
                 sidewalk: primary(sidewalk),
+                crossing: primary(crossing),
                 markings: primary(markings),
             });
         }
@@ -117,11 +151,7 @@ impl Network {
 /// Leaves out the unlinked roads that lie on linked ones over their whole
 /// length: the world's own painted map does not show them, and two surfaces at
 /// one height tear each other's markings. Other unlinked roads are streets.
-fn without_strays(
-    roads: Vec<(Curve, u16)>,
-    linked: &[bool],
-    nodes: &[(Vec2, u16)],
-) -> Vec<(Curve, u16)> {
+fn without_strays(roads: Vec<(Curve, u16)>, linked: &[bool], nodes: &[Node]) -> Vec<(Curve, u16)> {
     let network: Vec<Vec<Vec2>> = (roads.iter().zip(linked))
         .filter(|(_, linked)| **linked)
         .map(|((curve, _), _)| centreline(curve).map(|(point, _)| point).collect())
@@ -131,7 +161,7 @@ fn without_strays(
         centreline(curve).all(|(point, along)| {
             let covered = network.iter().any(|road| runs_along(road, point, along));
             on_a_road |= covered;
-            covered || (nodes.iter()).any(|(node, _)| node.distance(point) < JUNCTION_REACH)
+            covered || (nodes.iter()).any(|node| node.centre.distance(point) < JUNCTION_REACH)
         }) && on_a_road
     };
     let keep: Vec<bool> = (roads.iter().zip(linked))
@@ -203,7 +233,10 @@ mod tests {
     #[test]
     fn v13_preserves_object_sets_and_primary_texture_keys() -> Result<()> {
         let net = Network::read(&sample())?;
-        assert_eq!(net.nodes, [(Vec2::ZERO, 1)]);
+        let nodes: Vec<_> = (net.nodes.iter())
+            .map(|node| (node.centre, node.set))
+            .collect();
+        assert_eq!(nodes, [(Vec2::ZERO, 1)]);
         assert_eq!(net.roads[0].1, 2);
         assert_eq!(net.roads[0].0.points[3], [12., 0.]);
         assert_eq!(net.textures(1)?.asphalt.instance, 1 << 32);
