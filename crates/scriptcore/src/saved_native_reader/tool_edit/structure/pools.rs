@@ -75,16 +75,19 @@ fn without_broken_curves(
 }
 
 impl Workspace {
-    /// The level that water with its surface on `surface` is dug on.
-    pub(in super::super) fn water_level(&self, surface: i32) -> Result<i32> {
+    /// The level that water with its surface on `surface` is dug on. A lot
+    /// without it gets it with the edit.
+    pub(in super::super) fn water_level(&mut self, surface: i32) -> Result<i32> {
         let level = surface - 1;
-        if self.layer(level).is_err() {
+        if let Err(error) = self.dig_to(level) {
             // Like any place where nothing can be built, it only refuses the edit.
             let mut readers = READERS.lock().map_err(|_| anyhow::anyhow!("no reader"))?;
             let reader = readers.active.as_mut().context("no reader")?;
             if reader.dry_lots.insert(self.lot) {
                 let lot = self.lot;
-                eprintln!("PoolToolWithoutLevelBelow: lot {lot:016X} has no level {level}");
+                eprintln!(
+                    "PoolToolWithoutLevelBelow: lot {lot:016X} gets no level {level}: {error:#}"
+                );
             }
             anyhow::bail!("no level for the water");
         }
@@ -214,7 +217,7 @@ mod tests {
     /// `a_pool_of_the_editor_is_drawn_on_its_storey`.
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
-    fn a_pool_upstairs_on_an_old_lot_keeps_its_level() -> Result<()> {
+    fn the_pools_of_an_old_lot_keep_their_level_and_get_a_new_one() -> Result<()> {
         extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
@@ -312,6 +315,49 @@ mod tests {
         let edit = removal.streams.iter().find(|edit| edit.key == key);
         let after = &edit.context("no new foundations")?.after;
         assert_eq!([count(0, after)?, count(1, after)?], [old, 0]);
+
+        // A lot of the same world that has nothing below the ground.
+        let package = Arc::new(Package::open(Path::new(&game).join(world))?);
+        let lots = package.entries().iter().map(|entry| entry.tgi);
+        let (mut count, mut priced) = (0, 0);
+        for key in lots.filter(|key| key.type_id == types::LDES) {
+            let lot = key.instance;
+            let raw = bytes(&package, key)?.context("no lot")?;
+            let desc = lot::parse_description(&raw)?;
+            let plot = lot::companion_key(key, types::LOT_LOCATION);
+            let plot = bytes(&package, plot)?.context("no place")?;
+            let plot = oh_formats::lot_routing::parse(&plot)?.placement();
+            let mut work = Workspace::over(package.clone(), plot)?;
+            let [low, high] = desc.level_range;
+            assert_eq!(work.water_level(low)?, low - 1);
+            // Nothing is built yet, so the lot stays.
+            assert!(work.finish()?.is_none());
+            let mut work = Workspace::over(package.clone(), plot)?;
+            let level = work.water_level(low)?;
+            work.deck([1, 1], level, 15, Some(product))?;
+            let change = work.finish()?.with_context(|| format!("lot {lot:X}"))?;
+            for stream in &change.streams {
+                assert_eq!(
+                    stream.before,
+                    bytes(&package, stream.key)?,
+                    "{}",
+                    stream.key
+                );
+            }
+            let staged = change.staged(&package)?;
+            let new = bytes(&staged, key)?.context("no lot")?;
+            let new = lot::parse_description(&new)?;
+            assert_eq!(new.level_range, [low - 1, high]);
+            assert_eq!((new.text_keys, new.tail), (desc.text_keys, desc.tail));
+            let deck = Deck::read(&staged, lot, desc.dimensions, new.level_range, desc.version);
+            assert_eq!(deck.material([1, 1], low - 1).unwrap(), Some(POOL));
+            // Neither the older floors nor the older decks are paid again.
+            assert_eq!(change.price(RETURNED, &foundation)?, 1., "lot {lot:X}");
+            priced += usize::from(change.streams.len() > 10);
+            count += 1;
+        }
+        eprintln!("LOTS {count}");
+        assert!(count > 50 && priced == count);
 
         if let Some(directory) = std::env::var_os("OPENHOOD_TEST_EDITS") {
             for Stream { key, after, .. } in &change.streams {

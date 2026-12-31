@@ -145,17 +145,17 @@ type Cells = BTreeMap<[u32; 2], u8>;
 // room can replace one triangle without repainting the rest of the tile.
 #[derive(Default)]
 struct Floors {
-    palette: BTreeMap<(u32, Brush), usize>,
-    tiles: BTreeMap<(u32, [u32; 2]), [Option<usize>; 4]>,
+    palette: BTreeMap<(i32, Brush), usize>,
+    tiles: BTreeMap<(i32, [u32; 2]), [Option<usize>; 4]>,
 }
 
 impl Floors {
-    fn put(&mut self, layer: u32, tile: [u32; 2], mask: u8, brush: Option<Brush>) {
+    fn put(&mut self, level: i32, tile: [u32; 2], mask: u8, brush: Option<Brush>) {
         let index = brush.map(|brush| {
             let next = self.palette.len();
-            *self.palette.entry((layer, brush)).or_insert(next)
+            *self.palette.entry((level, brush)).or_insert(next)
         });
-        let owners = self.tiles.entry((layer, tile)).or_default();
+        let owners = self.tiles.entry((level, tile)).or_default();
         for (sector, owner) in owners.iter_mut().enumerate() {
             if mask & (1 << sector) != 0 {
                 *owner = index;
@@ -163,7 +163,7 @@ impl Floors {
         }
     }
 
-    fn batches(self) -> impl Iterator<Item = (u32, Brush, Cells)> {
+    fn batches(self) -> impl Iterator<Item = (i32, Brush, Cells)> {
         let mut cells = vec![Cells::new(); self.palette.len()];
         for ((_, tile), owners) in self.tiles {
             for (sector, owner) in owners.into_iter().enumerate() {
@@ -174,9 +174,9 @@ impl Floors {
         }
         self.palette
             .into_iter()
-            .filter_map(move |((layer, brush), index)| {
+            .filter_map(move |((level, brush), index)| {
                 let batch = std::mem::take(&mut cells[index]);
-                (!batch.is_empty()).then_some((layer, brush, batch))
+                (!batch.is_empty()).then_some((level, brush, batch))
             })
     }
 }
@@ -216,6 +216,11 @@ impl Contents {
         let frame = Frame::read(work, id)?;
         let base = self.items.len();
         let standard = lists::tool_default(0);
+        // The walls of a pool come before its water and need its level too.
+        for floor in plan.floors.iter().filter(|floor| floor.style.is_none()) {
+            let level = frame.level.checked_add(floor.level);
+            work.water_level(level.context("blueprint pool level")?)?;
+        }
         for part in &plan.partitions {
             let floor = frame
                 .level
@@ -264,7 +269,7 @@ impl Contents {
             if let Some(style) = floor.style {
                 work.floor(tile, level, mask, Some(style.product))?;
                 let brush = finish(plan, 2, style).map(|(keys, xml)| Brush { quarter, keys, xml });
-                self.floors.put(work.layer(level)?, tile, mask, brush);
+                self.floors.put(level, tile, mask, brush);
             } else {
                 let product = lists::foundation_product(3).context("missing pool product")?;
                 // The plan names the level of the water surface. Its walls and
@@ -273,7 +278,7 @@ impl Contents {
                 work.deck(tile, dug, mask, Some(product))?;
                 if floor.cutout {
                     work.cut_floor(tile, level, mask)?;
-                    self.floors.put(work.layer(level)?, tile, mask, None);
+                    self.floors.put(level, tile, mask, None);
                 }
             }
         }
@@ -363,6 +368,7 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
         return Ok(false);
     }
     let current = work.package();
+    let lowest = work.levels[0];
     let mut structure = work.finish()?;
     let built = match &structure {
         Some(change) => change.staged(&current)?,
@@ -397,7 +403,8 @@ pub(super) fn realize(lot: u64) -> Result<bool> {
     let result = (|| -> Result<()> {
         room.spawn(lot, &mut created)?;
         materials = faces.and_then(|paint| paint.install());
-        for (layer, brush, cells) in std::mem::take(&mut room.floors).batches() {
+        for (level, brush, cells) in std::mem::take(&mut room.floors).batches() {
+            let layer = u32::try_from(level - lowest)?;
             let change =
                 design::swap::floor_paint(lot, layer, &cells, brush.keys, brush.xml, brush.quarter)
                     .and_then(|paint| paint.install())
@@ -491,8 +498,8 @@ mod tests {
             };
             let plan = Plan::parse(&resources::read_installed_resource(key)?)?;
             let dug = plan.floors.iter().any(|floor| floor.style.is_none());
-            // Every pool comes with walls under its water. So a lot without that
-            // level takes no such plan, wherever the pool itself is dug.
+            // Every pool comes with walls under its water. So the lot has to get
+            // that level before the first wall.
             for pool in plan.floors.iter().filter(|floor| floor.style.is_none()) {
                 let mut parts = plan.partitions.iter();
                 let below = parts.any(|part| part.level < pool.level);

@@ -324,18 +324,20 @@ mod tests {
         geometry.leaf(0, &[]);
         let bytes = geometry.bytes();
         let plot = oh_formats::lot_routing::parse(&bytes).unwrap();
+        let package = std::sync::Arc::new(Package::from_bytes(writer.finish().unwrap()).unwrap());
         Workspace {
             lot: LOT,
             roof_tool: true,
             stair: None,
-            package: Package::from_bytes(writer.finish().unwrap())
-                .unwrap()
-                .into(),
+            base: package.clone(),
+            package,
+            added: None,
             plot: plot.placement(),
             size: [12; 2],
             levels: [0, 2],
             version: 69,
             buildable: true,
+            houseboat: false,
             heights: Vec::new(),
             keys: Default::default(),
             key_data,

@@ -459,7 +459,8 @@ fn a_pool_follows_the_edits_of_the_lot() -> Result<()> {
 /// The editor builds a second pool upstairs, which the lot of an old world
 /// shows one storey above the first one through undo and redo.
 /// `OPENHOOD_TEST_EDITS` names the directory that the test
-/// `a_pool_upstairs_on_an_old_lot_keeps_its_level` of `oh-scriptcore` filled.
+/// `the_pools_of_an_old_lot_keep_their_level_and_get_a_new_one` of
+/// `oh-scriptcore` filled.
 #[test]
 #[ignore = "requires the installed game, an edit of the editor and a wgpu adapter"]
 fn a_pool_of_the_editor_is_drawn_on_its_storey() -> Result<()> {

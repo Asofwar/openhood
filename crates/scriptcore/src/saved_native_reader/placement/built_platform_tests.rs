@@ -1,6 +1,6 @@
 //! Platforms and pools that are built, changed and taken away in play.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oh_formats::{
     catalog_foundation::FOUNTAIN,
@@ -10,6 +10,7 @@ use oh_formats::{
 use super::*;
 use crate::user_tools::PlayMode;
 use crate::{
+    catalog_products::lists,
     object_factory::test_proxies,
     route_search::{world::FULL_READS, world_candidate::OtherAreas},
     save_resource_scope::active_package,
@@ -828,27 +829,118 @@ fn a_pool_in_the_place_of_a_saved_fountain_keeps_its_own_owner() {
     std::fs::remove_dir_all(&slot).unwrap();
 }
 
+/// The streams of a lot, but for the lists of owners, which follow an edit.
+fn streams(lot: u64) -> BTreeMap<Tgi, Vec<u8>> {
+    let package = active_package().unwrap().unwrap();
+    let entries = package.entries().iter().filter(|entry| {
+        let key = entry.tgi;
+        let list = matches!(key.type_id, managers::POOLS_TYPE | managers::PLATFORMS_TYPE);
+        key.instance == lot && entry.has_stream() && !list
+    });
+    let streams = entries.map(|e| (e.tgi, package.read(e).unwrap().into_owned()));
+    streams.collect()
+}
+
+fn description(lot: u64) -> Vec<u8> {
+    listed(lot, types::LDES).unwrap()
+}
+
 #[test]
-#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
-fn a_pool_needs_a_level_below_the_ground() {
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn a_lot_without_a_level_below_the_ground_gets_it_with_its_pool() {
+    use crate::design::swap::{floor_product, lay_floor};
+    let _proxies = test_proxies::bind(made, removed);
+    let slot = scratch_slot("pool-on-a-flat-lot");
+    let levels = |lot| {
+        let raw = description(lot);
+        lot::parse_description(&raw).unwrap().level_range
+    };
+    let mut saved = None;
     options::with_p01(|_| {
-        let place = |depth| place_over(depth).0;
-        assert!(structure::can_dig(place(1)));
-        assert_eq!(refusals(), []);
-        let flat = |&lot: &u64| {
-            let key = Tgi {
-                type_id: types::LDES,
-                group: 0,
-                instance: lot,
-            };
-            let raw = resource(key).unwrap();
-            let description = lot::parse_description(&raw).unwrap();
-            description.level_range[0] == 0 && description.build_buy_enabled
+        // A lot that has the level only gets the pool.
+        let (dug, [x, z]) = place_over(1);
+        mode(true, dug);
+        let before = description(dug);
+        let pool = structure::pool_in(dug, &block([x, z], 3, 3));
+        assert_eq!(description(dug), before);
+        pool(false);
+        mode(false, dug);
+
+        let mut flat = lots();
+        flat.retain(|&lot| levels(lot)[0] == 0 && levels(lot)[1] > 0);
+        let (lot, [x, z]) = place_on(&flat, 0).unwrap();
+        mode(true, lot);
+        let top = levels(lot)[1];
+        let (known, walls) = (pools(lot), walls_below(lot));
+        let new = || pools(lot).into_iter().find(|owner| !known.contains(owner));
+        let before = streams(lot);
+        let height = |streams: &BTreeMap<Tgi, Vec<u8>>, layer| {
+            let raw = &streams[&floors::height_grid_key(lot)];
+            let grid = floors::HeightGrid::parse(raw).unwrap();
+            grid.vertex([x, z], layer).unwrap()
         };
-        let lot = lots().into_iter().find(flat).unwrap();
-        assert!(!structure::can_dig(lot));
+        // A floor of this session is known by its layer.
+        let product = lists::tool_default(0).unwrap();
+        let tile = [x as i32 + 5, z as i32];
+        lay_floor(lot, 0, tile, 0, Some((product, None)));
+        let floor = || [0, 1].map(|layer| floor_product(lot, layer, tile, 0));
+
+        let build = structure::pool_in(lot, &block([x, z], 3, 3));
+        settle(lot, true);
+        assert_eq!(levels(lot), [-1, top]);
+        assert_eq!(floor(), [None, Some(product)]);
+        let after = streams(lot);
+        assert_eq!(height(&after, 1), height(&before, 0));
+        assert_eq!(height(&after, 0), height(&before, 0) - 3.);
+        assert_eq!(walls_below(lot), walls + 12);
+        let owner = new().unwrap();
+        assert_eq!(passages(lot, owner), 12);
+        switch_lanes_of("Pool", owner, 12);
+
+        build(false);
+        settle(lot, true);
+        assert!(streams(lot) == before);
+        assert_eq!(floor(), [Some(product), None]);
+        assert_eq!(new(), None);
+        build(true);
+        settle(lot, true);
+        assert!(streams(lot) == after);
+        assert_eq!(floor(), [None, Some(product)]);
+        lay_floor(lot, 1, tile, 0, None);
+        let owner = new().unwrap();
+        assert_eq!(refusals(), []);
+
+        finish_editor_routing();
+        mode(false, lot);
+        free_a_record(owner);
+        write_to(&slot);
+        let mut edited = after;
+        edited.retain(|key, stream| before.get(key) != Some(stream));
+        // The description, six graphs, twelve grids and more.
+        assert!(edited.len() > 18, "{}", edited.len());
+        saved = Some((lot, owner, top, edited));
+    });
+    let (lot, owner, top, edited) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        assert_eq!(levels(lot), [-1, top]);
+        let read = streams(lot);
+        for (key, stream) in &edited {
+            assert!(read.get(key) == Some(stream), "{key} is another");
+        }
+        let found = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let moved = footprints::outdated::register(reader);
+            edited_lots::rebuild(reader, &moved)
+        };
+        assert!(found.rebuilt.contains(&lot));
+        assert!(found.refused.is_empty());
+        assert!(pools(lot).contains(&owner));
+        assert_eq!(passages(lot, owner), 12);
+        switch_lanes_of("Pool", owner, 12);
         assert_eq!(refusals(), []);
     });
+    std::fs::remove_dir_all(&slot).unwrap();
 }
 
 #[test]

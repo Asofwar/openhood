@@ -462,9 +462,6 @@ fn a_place_answers_after_each_edit_as_the_saved_lot_does() {
                     break None;
                 };
                 tried += 1;
-                if name.starts_with("basement") && stand_on(place, [3.5, 3.5], -1).is_none() {
-                    continue;
-                }
                 editing(place.lot, true);
                 if earlier.iter().all(|step| step.run(place)) {
                     visitor(place, sims.next());

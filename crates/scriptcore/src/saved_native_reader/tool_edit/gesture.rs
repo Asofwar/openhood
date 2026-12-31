@@ -337,6 +337,12 @@ impl Gesture {
             }
             26 => {
                 let lower = level.min(0).checked_sub(1).context("basement level")?;
+                if !ctrl {
+                    // The mask also marks tiles that no level can be put under.
+                    if let Err(error) = work.dig_to(lower) {
+                        eprintln!("BasementToolWithoutLevel: lot {id:016X}: {error:#}");
+                    }
+                }
                 for tile in rectangle(points, work.size, self.mode != 0) {
                     work.basement(tile, lower, !ctrl)?;
                 }

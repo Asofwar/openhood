@@ -71,7 +71,12 @@ impl Change {
 
     fn versions(&self, key: Tgi) -> Result<Pair> {
         if let Some(stream) = self.streams.iter().find(|stream| stream.key == key) {
-            return Ok([stream.before.clone(), Some(stream.after.clone())]);
+            // An added level puts the older ones in other places of the stream.
+            let before = match (stream.before.clone(), &self.added) {
+                (Some(before), Some(added)) => Some(added.lower(key, before)?),
+                (before, _) => before,
+            };
+            return Ok([before, Some(stream.after.clone())]);
         }
         let package = save_resource_scope::active_package()?.context("missing lot package")?;
         let same = bytes(&package, key)?;
@@ -297,6 +302,7 @@ mod tests {
             stair: None,
             streams: streams.collect(),
             rooms: Default::default(),
+            added: None,
         };
         let cost = |key: Tgi| PRICES[key.instance as usize - 1];
         change.price(returned, &cost).unwrap()

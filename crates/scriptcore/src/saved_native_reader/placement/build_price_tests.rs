@@ -250,8 +250,13 @@ fn a_room_plan_waits_until_the_family_can_pay_for_its_walls_too() {
         // Three objects in a room of 18 walls, for just the price in the
         // catalog. The sides of a pool of 21 tiles are free, or they would
         // cost 1400 more. Its tiles cover some of each other.
-        for (product, little, enough) in [(0x98_B1B8, 1892, 1893), (0x98_B51D, 2800, 2931)] {
-            let place = places.find(|&place| stand_on(place, [3.5; 2], -1).is_some());
+        for (product, below, little, enough) in [
+            // This lot has no level for the pool yet.
+            (0x98_B51D, false, 2822, 2823),
+            (0x98_B1B8, true, 1892, 1893),
+            (0x98_B51D, true, 2800, 2931),
+        ] {
+            let place = places.find(|&place| stand_on(place, [3.5; 2], -1).is_some() == below);
             let place = place.unwrap();
             editing(place.lot, true);
             let plan = installed(installed_object(product));
@@ -265,6 +270,12 @@ fn a_room_plan_waits_until_the_family_can_pay_for_its_walls_too() {
                 package.unwrap().unwrap()
             };
             let before = world();
+            let all = |package: &oh_dbpf::Package| {
+                let entries = package.entries().iter();
+                let own = entries.filter(|e| e.tgi.instance == place.lot && e.has_stream());
+                own.map(|e| (e.tgi, package.read(e).unwrap().into_owned()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
             scripts::family(Some(little));
             assert!(!tool_edit::realize(place.lot));
             assert_eq!(scripts::told(), [51, 49, 63], "{product:X}");
@@ -277,8 +288,50 @@ fn a_room_plan_waits_until_the_family_can_pay_for_its_walls_too() {
             tool_edit::realize(place.lot);
             assert!(!scripts::told().contains(&63), "{product:X}");
             assert_eq!(scripts::family_funds(), Some(enough));
+            // The level of the pool went with the room that failed.
+            assert_eq!(stand_on(place, [3.5; 2], -1).is_some(), below);
+            assert!(all(&world()) == all(&before));
             editing(place.lot, false);
         }
+    });
+}
+
+/// The level under the ground comes with a pool or a basement, not with an
+/// edit that takes nothing away.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_pool_or_a_basement_brings_its_level_to_a_flat_lot() {
+    use tool_edit::preview;
+    on_places(|places| {
+        let deck = lists::foundation_product(POOL).unwrap();
+        let pool = Use::new(3, deck, [1.5, 1.5], [4.5, 4.5]);
+        let cellar = Use::new(26, NO_KEY, [1.5, 1.5], [4.5, 4.5]);
+        let below = |place| stand_on(place, [3.5; 2], -1).is_some();
+        let place = places.find(|&place| !below(place)).unwrap();
+        editing(place.lot, true);
+        for (used, cost) in [(pool, 16. * price(deck)), (cellar, 0.)] {
+            scripts::family(Some(RICH));
+            preview::show(&used.ctrl().gesture(place)).unwrap();
+            assert_eq!(preview::lift(place.lot), 0);
+            preview::show(&used.gesture(place)).unwrap();
+            assert_eq!(preview::lift(place.lot), 1);
+            assert!(!below(place));
+            preview::clear();
+            assert_eq!(preview::lift(place.lot), 0);
+
+            used.ctrl().run(place);
+            assert!(!below(place));
+            assert!(used.run(place));
+            assert!(below(place));
+            assert_eq!(scripts::family_funds(), Some(RICH - cost as i32));
+            tool_edit::change_history(false);
+            assert!(!below(place));
+            assert_eq!(scripts::family_funds(), Some(RICH));
+            tool_edit::change_history(true);
+            assert!(below(place));
+            tool_edit::change_history(false);
+        }
+        editing(place.lot, false);
     });
 }
 

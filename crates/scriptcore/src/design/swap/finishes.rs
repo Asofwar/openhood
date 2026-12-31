@@ -33,11 +33,13 @@ type Map = BTreeMap<Target, Finish>;
 static SURFACES: LazyLock<Mutex<Map>> = LazyLock::new(Default::default);
 static REVISION: AtomicU64 = AtomicU64::new(1);
 
-fn changed() {
+/// The scene reads all finishes again.
+pub(crate) fn changed() {
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn snapshot(lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterialV1>) {
+    let lift = crate::saved_native_reader::tool_edit::preview::lift(lot);
     let map = surfaces();
     let revision = REVISION.load(Ordering::Relaxed);
     if previous == revision {
@@ -62,7 +64,7 @@ pub(crate) fn snapshot(lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterialV1>)
                     tile: [x, z],
                     sector,
                 } => {
-                    row.layer = layer;
+                    row.layer = layer + lift;
                     row.x = x;
                     row.z = z;
                     row.side = sector as u32;
@@ -89,6 +91,23 @@ pub(crate) fn snapshot(lot: u64, previous: u64) -> (u64, Vec<SurfaceMaterialV1>)
 
 fn surfaces() -> MutexGuard<'static, Map> {
     SURFACES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Follows a lot that got `by` levels below its lowest one or lost them again:
+/// the layers of its floors and ceilings are counted from there.
+pub(crate) fn lift_tiles(lot: u64, by: i32) {
+    let mut map = surfaces();
+    let lifted = std::mem::take(&mut *map).into_iter();
+    *map = lifted
+        .filter_map(|(mut target, finish)| {
+            if let (true, Piece::Tile { layer, .. }) = (target.lot == lot, &mut target.piece) {
+                // A level that is gone takes its floors along.
+                *layer = layer.checked_add_signed(by)?;
+            }
+            Some((target, finish))
+        })
+        .collect();
+    changed();
 }
 
 pub(super) fn reset() {

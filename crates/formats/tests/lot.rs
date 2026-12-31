@@ -119,6 +119,17 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert!(lot.tail.ends_with(&[7, 8]));
         assert_eq!(lot.text_keys, ["N", "", "A"]);
         assert_eq!(lot.text_ids, [11, 22, 0x1_0000_0003]);
+        let deeper = lot::description_with_level_below(&bytes, -3.5).unwrap();
+        let read = lot::parse_description(&deeper).unwrap();
+        let [low, high] = lot.level_range;
+        assert_eq!(read.level_range, [low - 1, high]);
+        // Only the level and the lower one of the heights are new.
+        let differ = (0..bytes.len()).filter(|&at| bytes[at] != deeper[at]);
+        let [first, last] = [differ.clone().min(), differ.max()].map(Option::unwrap);
+        assert!(last - first < 12);
+        assert!(deeper
+            .windows(4)
+            .any(|word| word == (-3.5_f32).to_le_bytes()));
         for end in 0..bytes.len() - 2 {
             assert!(lot::parse_description(&bytes[..end]).is_err());
         }

@@ -2,6 +2,7 @@
 //! grids and their key ordinals in one snapshot throughout undo and redo.
 
 mod floors;
+mod levels;
 pub(in crate::saved_native_reader) mod platforms;
 pub(in crate::saved_native_reader) mod pools;
 mod posts;
@@ -49,11 +50,17 @@ pub(super) struct Change {
     stair: Option<stairs::Path>,
     streams: Vec<Stream>,
     rooms: BTreeSet<i32>,
+    added: Option<levels::Added>,
 }
 
 impl Change {
     pub(super) fn touches(&self, type_id: u32) -> bool {
         self.streams.iter().any(|item| item.key.type_id == type_id)
+    }
+
+    /// How many levels the lot gets below its lowest one.
+    pub(super) fn added_levels(&self) -> u32 {
+        self.added.map_or(0, |added| added.count)
     }
 
     pub(super) fn apply(&self, reader: &mut Reader, redo: bool) -> Result<()> {
@@ -104,6 +111,10 @@ impl Change {
             Some(())
         })
         .context("concurrent lot edit")?;
+        if self.added.is_some() {
+            let by = self.added_levels() as i32;
+            crate::design::swap::lift_tiles(self.lot, if redo { by } else { -by });
+        }
         if let Some(removed) = roof {
             crate::saved_native_reader::roofs::invalidate(reader, self.lot, removed);
         }
@@ -172,6 +183,7 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
         stair: None,
         streams,
         rooms: BTreeSet::new(),
+        added: None,
     };
     // A whole roof only goes here. It returns money, so no family is too poor.
     let paid = funds::price(|cost| change.price(price::RETURNED, cost));
@@ -285,10 +297,17 @@ pub(in crate::saved_native_reader) fn curved_pool_in(
     applied(work)
 }
 
-/// Whether water with its surface on the ground can be dug on a lot.
+/// Pool tiles with their surface on the ground, undone as [`deck_in`] is.
 #[cfg(test)]
-pub(in crate::saved_native_reader) fn can_dig(lot: u64) -> bool {
-    Workspace::open(lot).unwrap().water_level(0).is_ok()
+pub(in crate::saved_native_reader) fn pool_in(lot: u64, tiles: &[[u32; 2]]) -> impl Fn(bool) {
+    use crate::catalog_products::lists::foundation_product;
+    let product = foundation_product(pools::POOL).expect("a pool");
+    let mut work = Workspace::open(lot).unwrap();
+    let level = work.water_level(0).unwrap();
+    for &tile in tiles {
+        work.deck(tile, level, 15, Some(product)).unwrap();
+    }
+    applied(work)
 }
 
 /// The nearest kind of wall from `a` to `b`, undone as [`deck_in`] is.
@@ -316,7 +335,11 @@ pub(super) struct Workspace {
     lot: u64,
     roof_tool: bool,
     stair: Option<stairs::Path>,
+    /// The lot before the edit.
+    base: Arc<Package>,
+    /// The same lot with the levels that the edit adds.
     package: Arc<Package>,
+    added: Option<levels::Added>,
     pub(super) plot: LotPlacement,
     pub(super) size: [u32; 2],
     pub(super) levels: [i32; 2],
@@ -324,6 +347,7 @@ pub(super) struct Workspace {
     version: u16,
     /// Whether the lot is open to the tools of Build and Buy mode.
     buildable: bool,
+    houseboat: bool,
     heights: Vec<u8>,
     keys: BTreeMap<Tgi, u16>,
     key_data: Vec<u8>,
@@ -389,12 +413,15 @@ impl Workspace {
             lot: id,
             roof_tool: false,
             stair: None,
+            base: package.clone(),
             package,
+            added: None,
             plot,
             size: desc.dimensions,
             levels: desc.level_range,
             version: desc.version,
             buildable: desc.build_buy_enabled,
+            houseboat: desc.houseboat,
             heights,
             keys,
             key_data,
@@ -456,7 +483,7 @@ impl Workspace {
 
     /// The saved world that the work starts from.
     pub(super) fn package(&self) -> Arc<Package> {
-        self.package.clone()
+        self.base.clone()
     }
 
     pub(super) fn layer(&self, level: i32) -> Result<u32> {
@@ -532,9 +559,14 @@ impl Workspace {
         for (key, after) in std::mem::take(&mut self.streams) {
             let saved = self.saved(key)?;
             if saved.as_ref() != Some(&after) {
-                let before = bytes(&self.package, key)?;
+                let before = bytes(&self.base, key)?;
                 streams.push(Stream { key, before, after });
             }
+        }
+        if !streams.is_empty() {
+            let edited: BTreeSet<_> = streams.iter().map(|stream| stream.key).collect();
+            let levels = self.level_streams()?.into_iter();
+            streams.extend(levels.filter(|stream| !edited.contains(&stream.key)));
         }
         Ok((!streams.is_empty()).then_some(Change {
             lot: self.lot,
@@ -542,6 +574,7 @@ impl Workspace {
             stair: self.stair,
             streams,
             rooms: self.rooms,
+            added: self.added,
         }))
     }
 }

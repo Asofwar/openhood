@@ -17,6 +17,8 @@ struct Preview {
     base: Arc<Package>,
     /// The lot with the edit, unless the gesture would do nothing.
     edited: Option<Arc<Package>>,
+    /// The levels that the edit puts below the lot.
+    lift: u32,
 }
 
 static SHOWN: Mutex<Option<Preview>> = Mutex::new(None);
@@ -28,6 +30,13 @@ pub(crate) fn package(lot: u64, base: &Arc<Package>) -> Option<Arc<Package>> {
     (shown.lot == lot && Arc::ptr_eq(&shown.base, base))
         .then(|| shown.edited.clone())
         .flatten()
+}
+
+/// How many layers the shown lot has below those of its current state.
+pub(crate) fn lift(lot: u64) -> u32 {
+    let shown = SHOWN.lock().ok();
+    let shown = shown.as_ref().and_then(|shown| shown.as_ref());
+    shown.map_or(0, |shown| if shown.lot == lot { shown.lift } else { 0 })
 }
 
 /// Shows what the gesture would do if it ended here. The error names why it
@@ -60,6 +69,10 @@ pub(crate) fn show(gesture: &Gesture) -> Result<()> {
         Ok(Some((_, price))) => Some(*price),
         _ => None,
     };
+    let lift = match &staged {
+        Ok(Some((change, _))) => change.added_levels(),
+        _ => 0,
+    };
     let (edited, result) = match staged
         .and_then(|staged| staged.map(|(change, _)| change.staged(&base)).transpose())
     {
@@ -75,8 +88,12 @@ pub(crate) fn show(gesture: &Gesture) -> Result<()> {
         lot,
         base,
         edited,
+        lift,
     });
     drop(shown);
+    if before.as_ref().map_or(0, |before| before.lift) != lift {
+        crate::design::swap::finishes_moved();
+    }
     if visible || before.is_some_and(|before| before.edited.is_some()) {
         scene_media::redraw(lot);
     }
@@ -96,6 +113,9 @@ pub(crate) fn show(gesture: &Gesture) -> Result<()> {
 pub(crate) fn clear() {
     let shown = SHOWN.lock().ok().and_then(|mut shown| shown.take());
     if let Some(shown) = shown.filter(|shown| shown.edited.is_some()) {
+        if shown.lift != 0 {
+            crate::design::swap::finishes_moved();
+        }
         scene_media::redraw(shown.lot);
     }
 }
