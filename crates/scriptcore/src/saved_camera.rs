@@ -57,17 +57,22 @@ pub const GET_SAVED_CAMERA_SYMBOL_V4: &[u8] = b"openhood_get_saved_camera_v4\0";
 
 /// `requests` counts what the scripts have asked of the camera. It also changes
 /// for a request that leaves the pose as it is, such as a look at a Sim that
-/// the camera is already on. `map` is 1 while the town map is open.
+/// the camera is already on, and when a camera key goes on from the view of the
+/// player. `orders` leaves these keys out. `map` is 1 while the town map is open.
+/// `aim` is the place that the last order moves the camera to when it leaves the
+/// distance and the turn alone, and zero for every other order.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct SavedCameraScene {
     pub view: SavedCameraProjection,
     pub requests: u32,
+    pub orders: u32,
     pub map: u32,
+    pub aim: [f32; 3],
 }
 
-pub type GetSavedCameraV6 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
-pub const GET_SAVED_CAMERA_SYMBOL_V6: &[u8] = b"openhood_get_saved_camera_v6\0";
+pub type GetSavedCameraV7 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V7: &[u8] = b"openhood_get_saved_camera_v7\0";
 
 /// Inward-facing unit planes in world coordinates. A point is inside a plane
 /// when the dot product with its first three entries plus the fourth is nonnegative.

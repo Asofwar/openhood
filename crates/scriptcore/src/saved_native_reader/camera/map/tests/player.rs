@@ -81,6 +81,27 @@ fn a_key_turns_the_view_the_player_sees() {
     });
 }
 
+/// A window that follows a Sim leaves it for an order of the scripts only.
+#[test]
+fn a_camera_key_is_no_order_of_the_scripts() {
+    mounted(|| {
+        start();
+        camera::travel::request(None, [3., 0., 1.], 0., true);
+        let heard = || reader(|r| (r.camera_orders, r.camera_aim));
+        let (before, count) = (heard(), requests());
+        for key in [YAW_RIGHT, ZOOM_IN] {
+            show([-3., 8., 1.], [3., 0., 1.]);
+            camera::motion::set(key, 1);
+            frame(0.01);
+            camera::motion::set(key, 0);
+        }
+        assert_ne!(requests(), count, "a window without a Sim yields");
+        assert_eq!(heard(), before);
+        camera::set_position_and_target([0., 0., 8.], [0.; 3]);
+        assert_ne!(heard().0, before.0);
+    });
+}
+
 #[test]
 fn a_key_goes_on_from_a_view_of_the_sky() {
     mounted(|| {
