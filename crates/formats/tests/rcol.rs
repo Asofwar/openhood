@@ -140,8 +140,8 @@ fn decodes_triangle_with_private_chunks_and_delayed_texture() {
     assert_eq!(mesh.parts[0].indices, 0..3);
 }
 
-#[test]
-fn a_vertex_without_weights_follows_the_joint_of_its_first_index() {
+/// The skin of the triangle with two joints and these channels after the position.
+fn skinned_triangle(elements: &[u32], channels: [Vec<u8>; 3]) -> rcol::MeshSkin {
     let input = triangle();
     let graph = rcol::parse(&input).unwrap();
     let mut chunks: Vec<_> = graph
@@ -154,20 +154,54 @@ fn a_vertex_without_weights_follows_the_joint_of_its_first_index() {
     lod[88..92].copy_from_slice(&0x1000_0005u32.to_le_bytes());
     lod[92..96].copy_from_slice(&2u32.to_le_bytes());
     lod.splice(96..96, [20u32, 30].into_iter().flat_map(u32::to_le_bytes));
-    chunks[1].1 = tagged(b"VRTF", &[2, 24, 2, 0, 0x0002_0000, 0x0c04_0003]);
-    for (vertex, first) in [0, 1, 0].into_iter().enumerate() {
-        let at = 16 + 24 * vertex + 12;
-        chunks[2].1[at..at + 4].copy_from_slice(&[first, 1, 1, 1]);
+    let positions: Vec<_> = (0..3)
+        .map(|vertex| chunks[2].1[16 + 24 * vertex..][..12].to_vec())
+        .collect();
+    let stride = 12 + channels[0].len() as u32;
+    let count = 1 + elements.len() as u32;
+    chunks[1].1 = tagged(b"VRTF", &[2, stride, count, 0, 0x0002_0000]);
+    push(&mut chunks[1].1, elements);
+    chunks[2].1.truncate(16);
+    for (position, channel) in positions.iter().zip(&channels) {
+        chunks[2].1.extend(position);
+        chunks[2].1.extend(channel);
     }
     let mut skin = tagged(b"SKIN", &[1, 2, 20, 30]);
     push(&mut skin, &[0; 24]);
     chunks[5].1 = skin;
     let input = container(1, &chunks, &[key(types::DDS, 100)]);
-    let skin = rcol::parse(&input).unwrap().decode_mesh_skin().unwrap();
+    rcol::parse(&input).unwrap().decode_mesh_skin().unwrap()
+}
+
+#[test]
+fn a_vertex_without_weights_follows_the_joint_of_its_first_index() {
+    let channels = [0, 1, 0].map(|first| vec![first, 1, 1, 1]);
+    let skin = skinned_triangle(&[0x0c04_0003], channels);
     let joints: Vec<_> = skin.palette.iter().map(|joint| joint.hash).collect();
     assert_eq!(joints, [20, 30]);
     let moved = |joint| ([joint, 0, 0, 0], [1., 0., 0., 0.]);
     assert_eq!(skin.influences, [moved(0), moved(1), moved(0)]);
+    assert!(!skin.float_weights);
+}
+
+#[test]
+fn float_weights_belong_to_the_indices_in_their_order() {
+    let vertices = [
+        ([1, 0, 0, 0], [1f32, 0., 0., 0.]),
+        ([1, 0, 0, 0], [0.7, 0.3, 0., 0.]),
+        ([0, 1, 1, 0], [0.5, 0.2, 0.2, 0.1]),
+    ];
+    let channels = vertices.map(|(joints, weights)| {
+        let mut bytes = joints.to_vec();
+        bytes.extend(weights.into_iter().flat_map(f32::to_le_bytes));
+        bytes
+    });
+    let skin = skinned_triangle(&[0x0c04_0003, 0x1003_0004], channels);
+    assert!(skin.float_weights);
+    assert_eq!(
+        skin.influences,
+        vertices.map(|(joints, weights)| (joints.map(u32::from), weights))
+    );
 }
 
 /// The triangle with a CASRoom material, a second UV set and three geometry
