@@ -2,10 +2,10 @@
 use anyhow::Result;
 use oh_formats::rcol::{Blend, Mesh, MeshPart};
 use oh_render::preview::{
-    prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, Instance, InstanceBatch,
+    prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, Instance, InstanceBatch,
     InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
     SceneBatches, SceneInstances, SceneLight, SceneRenderer, SceneSurface, SeaMaterialSource,
-    SeaProfile, StaticBatch, WaterLight,
+    SeaProfile, StaticBatch, TerrainFog, WaterLight,
 };
 
 const CORNERS: [[f32; 2]; 4] = [[-9., -9.], [9., -9.], [9., 9.], [-9., 9.]];
@@ -100,6 +100,35 @@ fn faded(blend: Blend, normal: [f32; 3], map: Option<[u8; 4]>, opacity: f32) -> 
 }
 
 impl Stage {
+    /// Turns `mesh` into the sea or a pond under a sky of one colour.
+    fn set_water(&self, mesh: &mut GpuMesh, sea: bool) -> Result<()> {
+        let gpu = (&self.device, &self.queue);
+        let waves = [texel([0, 0, 127, 0])];
+        let reflection = PreparedCube {
+            faces: std::array::from_fn(|_| vec![texel([0, 0, 255, 255])]),
+        };
+        let source = SeaMaterialSource {
+            waves: &waves,
+            reflection: &reflection,
+            profile: SeaProfile {
+                water_tint: [0.; 3],
+                horizon: [[0.4; 3]; 2],
+                wave_offset: [0.; 2],
+                lot_heading: 0.,
+                transparency_range: 1.,
+                transparency_min: 0.,
+                lot_wave_scales: [0.1; 4],
+                lot_wave_slopes: [0.1; 2],
+            },
+        };
+        if sea {
+            self.preview.set_sea_surface(gpu, mesh, &source, 1 << 20)
+        } else {
+            self.preview
+                .set_lot_water_surface(gpu, mesh, &source, 1 << 20)
+        }
+    }
+
     /// The colour in the middle of the picture.
     fn shot(
         &self,
@@ -108,21 +137,25 @@ impl Stage {
         target: [f32; 3],
         water: Option<WaterLight>,
     ) -> Result<[f32; 3]> {
-        let (device, queue) = (&self.device, &self.queue);
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         // So large a coefficient leaves the values as they are.
         let mut view = CameraView::look_at(eye, target, 1., [0.1, 50.])?
             .with_gamma_curve(GammaCurve::new([1e6; 3])?);
         if let Some(water) = water {
             view = view.with_water_light(water)?;
         }
+        self.pixel(scene, &view)
+    }
+
+    fn pixel(&self, scene: &SceneBatches<'_>, view: &CameraView) -> Result<[f32; 3]> {
+        let (device, queue) = (&self.device, &self.queue);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let target = RenderTarget::new(device, [1; 2]);
         let light = SceneLight {
             shadows: false,
             ..Default::default()
         };
         self.renderer
-            .draw((device, queue), &self.preview, &target, &view, scene, light)?;
+            .draw((device, queue), &self.preview, &target, view, scene, light)?;
         let pixel = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 4,
@@ -269,29 +302,7 @@ fn water(
     if let Some(depth) = depth {
         let mesh = prepare_mesh(&level(0.1, [depth, 0., 0.]))?;
         let mut mesh = preview.upload(device, &mesh, &images, &[None])?;
-        let waves = [texel([0, 0, 127, 0])];
-        let reflection = PreparedCube {
-            faces: std::array::from_fn(|_| vec![texel([0, 0, 255, 255])]),
-        };
-        let source = SeaMaterialSource {
-            waves: &waves,
-            reflection: &reflection,
-            profile: SeaProfile {
-                water_tint: [0.; 3],
-                horizon: [[0.4; 3]; 2],
-                wave_offset: [0.; 2],
-                lot_heading: 0.,
-                transparency_range: 1.,
-                transparency_min: 0.,
-                lot_wave_scales: [0.1; 4],
-                lot_wave_slopes: [0.1; 2],
-            },
-        };
-        if sea {
-            preview.set_sea_surface((device, queue), &mut mesh, &source, 1 << 20)?;
-        } else {
-            preview.set_lot_water_surface((device, queue), &mut mesh, &source, 1 << 20)?;
-        }
+        stage.set_water(&mut mesh, sea)?;
         shown = mesh;
         surfaces.push(StaticBatch {
             mesh: &shown,
@@ -349,6 +360,68 @@ fn a_pond_and_the_sea_take_the_light_of_the_hour() -> Result<()> {
         let [facing, turned] = [sided([0., 0., -1.])?, sided([0., 0., 1.])?];
         assert!(facing[2] > turned[2] + 0.1, "{facing:?} {turned:?}");
     }
+    Ok(())
+}
+
+/// The sea has small tiles near a shore and large ones outside the terrain. Both
+/// must look the same from every place, or a straight line shows where they meet.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn the_sea_looks_the_same_in_small_and_in_large_tiles() -> Result<()> {
+    let stage = stage()?;
+    let images = stage
+        .preview
+        .upload_images(&stage.device, &stage.queue, &[]);
+    let sea = |tiles: u16| -> Result<GpuMesh> {
+        const SIDE: f32 = 80.;
+        let mut mesh = Mesh::default();
+        for z in 0..=tiles {
+            for x in 0..=tiles {
+                let [x, z] = [x, z].map(|at| SIDE * (f32::from(at) / f32::from(tiles) - 0.5));
+                mesh.positions.push([x, 0., z]);
+                mesh.normals.push([1., 0., 0.]);
+                mesh.uvs.push([x, z]);
+            }
+        }
+        let row = u32::from(tiles) + 1;
+        for z in 0..row - 1 {
+            for x in 0..row - 1 {
+                let at = z * row + x;
+                (mesh.indices).extend([at, at + row, at + row + 1, at, at + row + 1, at + 1]);
+            }
+        }
+        let mesh = prepare_mesh(&mesh)?;
+        let mut mesh = (stage.preview).upload(&stage.device, &mesh, &images, &[None])?;
+        stage.set_water(&mut mesh, true)?;
+        Ok(mesh)
+    };
+    let [small, large] = [sea(160)?, sea(2)?];
+    let see = |mesh, eye, target, fog: [f32; 3]| {
+        let view = CameraView::look_at(eye, target, 1., [0.1, 100.])?
+            .with_gamma_curve(GammaCurve::new([1e6; 3])?)
+            .with_terrain_fog(TerrainFog::new(fog, [1., 0., 0.])?);
+        let surfaces = [StaticBatch { mesh, parts: None }];
+        let scene = SceneBatches {
+            surfaces: &surfaces,
+            objects: None,
+        };
+        stage.pixel(&scene, &view)
+    };
+    // Low over the water with a short fog, high above it and straight down.
+    let short = [0.5, 12., 3.];
+    for (eye, target, fog) in [
+        ([1., 1., 1.], [4., 0., 3.], short),
+        ([1., 1., 1.], [9., 0., 6.], short),
+        ([1., 1., 1.], [14., 0., 9.], short),
+        ([1., 1., 1.], [30., 0., 20.], short),
+        ([5., 25., 5.], [30., 0., 20.], [1., 50., 3.]),
+        ([5., 25., 5.], [5., 0., 5.01], [1., 50., 3.]),
+    ] {
+        let [fine, coarse] = [&small, &large].map(|mesh| see(mesh, eye, target, fog));
+        near(coarse?, fine?);
+    }
+    // Behind the end of the fog nothing of the water is left.
+    near(see(&large, [1.; 3], [14., 0., 9.], short)?, [1., 0., 0.]);
     Ok(())
 }
 

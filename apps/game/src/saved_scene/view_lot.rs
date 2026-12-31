@@ -218,7 +218,11 @@ impl View {
         let seconds = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
         let window = renderer.window.as_ref().map(window::Surface::lock);
-        let own = window.and_then(|window| Some((window.own_pose()?, window.on_sim())));
+        let own = window.and_then(|window| {
+            let pose = window.own_pose()?;
+            let object = window.turned_at_followed().then_some(pose.target);
+            Some((pose, object))
+        });
         let camera = sources.applied_camera()?.map(|scene| scene.view);
         if camera.is_some_and(|camera| camera.cas != 0) || (sources.lots_frozen)() != 0 {
             return Ok(None);
@@ -869,7 +873,6 @@ mod tests {
                     lot: shown,
                     door_rule: 0,
                     camera: None,
-                    focus: None,
                     live_view: None,
                     roofs: RoofVisibility::ExteriorOnly,
                     light: SceneLight::default(),
@@ -977,111 +980,6 @@ mod tests {
             memory(&gpu, "  after it")?;
         }
 
-        // The followed Sim is on another lot: the window's camera goes there.
-        let other = *selections.keys().find(|&&lot| lot != home).unwrap();
-        let place = center(&view, other);
-        surface.lock().follow_away(1, place);
-        for _ in 0..2 {
-            ensure!(gpu.redraw()?, "the window was not drawn");
-            let viewport = surface.lock();
-            ensure!(viewport.on_sim() == Some(place));
-            let (_, lot, _) = &gpu.lots[&shown];
-            let camera = viewport.camera.context("the camera was lost")?;
-            let (_, target) = lot
-                .camera_world_pose(&camera.view(SIZE)?)
-                .context("place the camera in the world")?;
-            let middle = glam::Vec3::from(place) + glam::Vec3::Y * window::BODY_MIDDLE;
-            ensure!(
-                middle.distance(target.into()) < 0.05,
-                "the camera looks at {target:?} instead of {middle}"
-            );
-        }
-
-        // The Sim stands inside that lot at its edge, the middle of its model
-        // outside. The lot is shown and stays, although the model is there now.
-        let edge = {
-            let place = view.lots.places[&other];
-            let (sin, cos) = place.heading.sin_cos();
-            move |x: f32| {
-                let z = place.size[1] * 0.5;
-                let [x0, y0, z0] = place.origin;
-                [x0 + cos * x + sin * z, y0, z0 - sin * x + cos * z]
-            }
-        };
-        surface.lock().follow_away(1, edge(0.02));
-        let mut model = None;
-        let mut stays = 0;
-        let begin = Instant::now();
-        while stays < 200 {
-            ensure!(
-                begin.elapsed() < Duration::from_secs(120),
-                "{other:016X} is not shown"
-            );
-            gpu.last_view = Some(LastView {
-                lot: shown,
-                door_rule: 0,
-                camera: None,
-                focus: model,
-                live_view: None,
-                roofs: RoofVisibility::ExteriorOnly,
-                light: SceneLight::default(),
-                settings: Default::default(),
-            });
-            ensure!(gpu.redraw()?, "the window was not drawn");
-            let (pose, sim) = {
-                let viewport = surface.lock();
-                let (_, lot, _) = &gpu.lots[&shown];
-                let camera = viewport.camera.context("the camera was lost")?;
-                let (eye, target) = lot
-                    .camera_world_pose(&camera.view(SIZE)?)
-                    .context("place the camera in the world")?;
-                (SavedCameraView { eye, target }, viewport.on_sim())
-            };
-            let (pose, target) = looked_at(Some((pose, sim)), None, |_| None, |_| false).unwrap();
-            let seen = Seen {
-                seconds: PACE.as_secs_f32(),
-                pose,
-                target,
-                ..Default::default()
-            };
-            gpu.advance_loading(game, &selections, None);
-            shown = view.follow(
-                &mut gpu,
-                (seen, shown),
-                (&details, &kept),
-                (game, &selections, None),
-            );
-            if stays > 0 {
-                ensure!(shown == other, "the window left the lot of the Sim");
-            }
-            stays += usize::from(shown == other);
-            model = if shown == other {
-                let (_, lot, _) = &gpu.lots[&shown];
-                let center = lot.particle_position(edge(-0.05), false);
-                Some(super::super::sims::Focus {
-                    center: glam::Vec3::from(center.context("place the model")?),
-                    level: lot.levels[0].id,
-                })
-            } else {
-                None
-            };
-            thread::sleep(PACE);
-        }
-
-        // On its way again and then gone: the view of the game comes back,
-        // although the game's own camera has not moved.
-        for (place, follows) in [(Some(edge(0.02)), true), (None, false), (None, false)] {
-            surface.lock().sim_place = place;
-            if let Some(last) = &mut gpu.last_view {
-                (last.lot, last.focus) = (shown, None);
-            }
-            ensure!(gpu.redraw()?, "the window was not drawn");
-            let viewport = surface.lock();
-            ensure!((viewport.free_camera, viewport.on_sim()) == (follows, place));
-        }
-        let (_, lot, _) = &gpu.lots[&shown];
-        let camera = surface.lock().camera.context("the camera was lost")?;
-        ensure!(camera.eye == lot.start.eye, "the window kept its own view");
         Ok(())
     }
 

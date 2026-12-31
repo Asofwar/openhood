@@ -34,6 +34,8 @@ pub enum Error {
 pub struct ParticleEffect {
     pub flags: u32,
     pub seed: u32,
+    /// The least and the greatest size on the screen. Zero without the flag.
+    pub screen_size_range: [f32; 2],
     pub lod_distances: Vec<f32>,
     pub extended_lod_weights: [f32; 3],
     /// Direct particle instances of the root visual, for particle-only consumers.
@@ -120,6 +122,8 @@ pub enum CommandTarget {
 pub struct VisualNode {
     pub flags: u32,
     pub seed: u32,
+    /// The least and the greatest size on the screen. Zero without the flag.
+    pub screen_size_range: [f32; 2],
     pub lod_distances: Vec<f32>,
     pub extended_lod_weights: [f32; 3],
     pub commands: Vec<VisualCommand>,
@@ -671,6 +675,7 @@ impl VisualGraphReader<'_> {
         Ok(ParticleEffect {
             flags: root.flags,
             seed: root.seed,
+            screen_size_range: root.screen_size_range,
             lod_distances: root.lod_distances,
             extended_lod_weights: root.extended_lod_weights,
             components,
@@ -700,7 +705,9 @@ impl VisualGraphReader<'_> {
             .ok_or(Error::Invalid("visual index"))?;
         let mut reader = Reader::new(data);
         let flags = reader.u32()?;
-        reader.skip(21)?;
+        reader.skip(8)?;
+        let screen_size_range = reader.floats_le()?;
+        reader.skip(5)?;
         let lod_distances = reader.values(4, Reader::float)?;
         let extended_lod_weights = reader.floats_le()?;
         let seed = reader.u32()?;
@@ -756,6 +763,7 @@ impl VisualGraphReader<'_> {
         Ok(VisualNode {
             flags,
             seed,
+            screen_size_range,
             lod_distances,
             extended_lod_weights,
             commands,

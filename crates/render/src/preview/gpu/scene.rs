@@ -30,7 +30,8 @@ pub use occults::OccultSurface;
 pub(super) use occults::{garment_layout, Occult};
 mod particles;
 pub use particles::{
-    ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+    ParticleBlend, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    ParticleVelocityBasis,
 };
 mod plants;
 pub(super) use plants::PlantPass;

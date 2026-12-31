@@ -20,7 +20,7 @@ fn rejects_unsupported_versions_invalid_weights_and_duplicate_parts() {
     let text = std::str::from_utf8(SPEC).unwrap();
     for invalid in [
         text.replace("\"version\":1", "\"version\":0"),
-        text.replace("0.25", "1.25"),
+        text.replace("0.25", "1e39"),
         text.replace("0.25", "null"),
         text.replace("F000000000000002", "0000000000000001"),
         text.replace("034AEEcb", "00B2D882"),

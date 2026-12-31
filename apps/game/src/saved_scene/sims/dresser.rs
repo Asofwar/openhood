@@ -220,7 +220,10 @@ fn compose(
         permit = Some(surface_setup::work());
         match outcome {
             Err(error) if !is_full(&error) => {
-                flaw.get_or_insert(error);
+                // One that may pass decides whether to try again.
+                if flaw.as_ref().map_or(true, is_absent) {
+                    flaw = Some(error);
+                }
                 Ok(())
             }
             outcome => outcome,

@@ -14,6 +14,25 @@ type TextureKey = (u32, u32, u64);
 type StripVertex = ([f32; 3], [f32; 4]);
 type Batch<T> = (TextureKey, (T, i32), Range<u32>);
 
+/// How the colour of a sprite meets the picture behind it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParticleBlend {
+    Alpha,
+    /// Blended only where something nearer hides the sprite.
+    AlphaBehind,
+    /// Blended over everything, near or far.
+    AlphaOnTop,
+    Additive,
+    AdditiveBehind,
+    AdditiveOnTop,
+    /// Takes the colour away from the picture.
+    Subtractive,
+    /// Blended with this one opacity where the alpha reaches one fifth, nothing elsewhere.
+    Clipped(f32),
+    /// Unblended where the alpha exceeds one half, nothing elsewhere. Writes depth.
+    Cutout,
+}
+
 /// One live Swarm sprite in the coordinate frame of the lot camera.
 pub struct ParticleSprite {
     pub key: (u32, u32, u64),
@@ -28,8 +47,7 @@ pub struct ParticleSprite {
     pub color: [f32; 4],
     /// Minimum-tier ParticleLight multiplier applied after sampling the atlas.
     pub light: Option<[f32; 3]>,
-    /// Additive or ordinary source-alpha blending, independently of texture.
-    pub additive: bool,
+    pub blend: ParticleBlend,
     /// Two explicit edges in lot space. Sprites instead use the camera basis.
     pub ribbon: Option<[StripVertex; 4]>,
 }
@@ -88,9 +106,18 @@ struct Vertex {
 }
 
 impl ParticleSprite {
-    fn vertices(&self, matrix: Mat4, camera: &ParticleVelocityBasis) -> [Vertex; 6] {
+    /// Corners in clip space, or in lot space without a matrix.
+    fn vertices(&self, matrix: Option<Mat4>, camera: &ParticleVelocityBasis) -> [Vertex; 6] {
         let [u0, v0, u1, v1] = self.uv;
-        let light = self.light.map_or([0.; 4], |[r, g, b]| [r, g, b, 1.]);
+        let light = match (self.blend, self.light) {
+            // The clipped program always lights and reads its opacity here.
+            (ParticleBlend::Clipped(opacity), light) => {
+                let [r, g, b] = light.unwrap_or([1.; 3]);
+                [r, g, b, opacity]
+            }
+            (_, Some([r, g, b])) => [r, g, b, 1.],
+            (_, None) => [0.; 4],
+        };
         let points = match self.ribbon {
             // The source stores the two ends of each cross section together.
             Some([a, b, c, d]) => [a, c, b, d],
@@ -103,10 +130,20 @@ impl ParticleSprite {
             }
         };
         let uv = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]];
+        // A sprite that faces the camera has one depth. Rounded at each corner
+        // instead, two sprites at one place would cut through each other.
+        // Lot space has no such depth: its Z is a direction of the world.
+        let facing = matrix.is_some() && self.ribbon.is_none() && self.velocity_basis.is_none();
+        let matrix = matrix.unwrap_or(Mat4::IDENTITY);
+        let center = matrix * Vec3::from_array(self.position).extend(1.);
         [0, 2, 1, 1, 2, 3].map(|i| {
             let (position, color) = points[i];
+            let mut clip = matrix * Vec3::from_array(position).extend(1.);
+            if facing {
+                (clip.z, clip.w) = (center.z, center.w);
+            }
             Vertex {
-                clip: (matrix * Vec3::from_array(position).extend(1.)).to_array(),
+                clip: clip.to_array(),
                 uv: uv[i],
                 color,
                 light,
@@ -115,21 +152,33 @@ impl ParticleSprite {
     }
 }
 
+/// One blending with the three depth tests of the original.
+struct DepthVariants {
+    visible: RenderPipeline,
+    behind: RenderPipeline,
+    on_top: RenderPipeline,
+}
+
 /// Prepared GPU draws for the particle layer of the main color pass.
 pub struct ParticlePass {
     mosaic: mosaic::Pass,
     models: models::Models,
-    alpha: RenderPipeline,
-    additive: RenderPipeline,
+    alpha: DepthVariants,
+    additive: DepthVariants,
+    subtractive: RenderPipeline,
+    clipped: RenderPipeline,
+    cutout: RenderPipeline,
     layout: BindGroupLayout,
     sampler: Sampler,
     images: BTreeMap<TextureKey, BindGroup>,
+    /// Whether the cached images decode sRGB, for a target that holds linear colors.
+    linear: bool,
     vertices: Option<Buffer>,
-    batches: Vec<Batch<bool>>,
+    batches: Vec<Batch<ParticleBlend>>,
     masks: Vec<Batch<u64>>,
 }
 
-fn append_batch<T: Eq>(
+fn append_batch<T: PartialEq>(
     batches: &mut Vec<Batch<T>>,
     texture: TextureKey,
     state: (T, i32),
@@ -177,7 +226,7 @@ impl ParticlePass {
         }
     }
 
-    /// Both blend equations use the same textures, light and depth test.
+    /// All blends use the same textures and light.
     pub fn new(device: &Device) -> Self {
         let layout = Self::atlas_layout(device);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -189,12 +238,8 @@ impl ParticlePass {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |label, dst_factor| {
-            let blend = BlendComponent {
-                src_factor: BlendFactor::SrcAlpha,
-                dst_factor,
-                operation: BlendOperation::Add,
-            };
+        // Without a blend the sprite is cut out and writes its depth.
+        let pipeline = |label, entry_point, blend: Option<BlendComponent>, depth_compare| {
             device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&shared),
@@ -207,31 +252,52 @@ impl ParticlePass {
                 primitive: PrimitiveState::default(),
                 depth_stencil: Some(DepthStencilState {
                     format: DEPTH,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(CompareFunction::LessEqual),
+                    depth_write_enabled: Some(blend.is_none()),
+                    depth_compare: Some(depth_compare),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
                 fragment: Some(FragmentState {
                     module: &shader,
-                    entry_point: Some("fragment"),
+                    entry_point: Some(entry_point),
                     compilation_options: Default::default(),
                     targets: &[Some(ColorTargetState {
                         format: COLOR,
-                        blend: Some(BlendState {
+                        blend: blend.map(|blend| BlendState {
                             color: blend,
                             alpha: blend,
                         }),
-                        write_mask: ColorWrites::ALL,
+                        write_mask: if blend.is_some() {
+                            ColorWrites::ALL
+                        } else {
+                            ColorWrites::COLOR
+                        },
                     })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
+        let blend = |dst_factor, operation| {
+            Some(BlendComponent {
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor,
+                operation,
+            })
+        };
+        let over = blend(BlendFactor::OneMinusSrcAlpha, BlendOperation::Add);
+        let visible = CompareFunction::LessEqual;
+        let depth_variants = |label, blend| DepthVariants {
+            visible: pipeline(label, "fragment", blend, visible),
+            behind: pipeline(label, "fragment", blend, CompareFunction::GreaterEqual),
+            on_top: pipeline(label, "fragment", blend, CompareFunction::Always),
+        };
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("Swarm particle texture sampler"),
+            // The strip of a ribbon repeats its image along the way.
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             ..Default::default()
@@ -239,11 +305,23 @@ impl ParticlePass {
         Self {
             mosaic: mosaic::Pass::default(),
             models: models::Models::default(),
-            alpha: pipeline("Swarm alpha particles", BlendFactor::OneMinusSrcAlpha),
-            additive: pipeline("Swarm additive particles", BlendFactor::One),
+            alpha: depth_variants("Swarm alpha particles", over),
+            additive: depth_variants(
+                "Swarm additive particles",
+                blend(BlendFactor::One, BlendOperation::Add),
+            ),
+            subtractive: pipeline(
+                "Swarm subtractive particles",
+                "fragment",
+                blend(BlendFactor::One, BlendOperation::ReverseSubtract),
+                visible,
+            ),
+            clipped: pipeline("Swarm clipped particles", "clipped", over, visible),
+            cutout: pipeline("Swarm cutout particles", "cutout", None, visible),
             layout,
             sampler,
             images: BTreeMap::new(),
+            linear: false,
             vertices: None,
             batches: Vec::new(),
             masks: Vec::new(),
@@ -275,6 +353,14 @@ impl ParticlePass {
         self.batches.clear();
         self.masks.clear();
         self.images.retain(|key, _| images.contains_key(key));
+        // The game decodes sprite images from sRGB and applies the presentation
+        // curve to the finished frame. Without that curve the target holds
+        // display values, which the images store already.
+        let linear = camera.gamma_curve().is_some();
+        if self.linear != linear {
+            self.images.clear();
+            self.linear = linear;
+        }
         if sprites.is_empty() && masks.is_empty() {
             return Ok(());
         }
@@ -302,7 +388,7 @@ impl ParticlePass {
             );
             if let std::collections::btree_map::Entry::Vacant(slot) = self.images.entry(sprite.key)
             {
-                let texture = crate::gpu_texture::upload(device, queue, image, false);
+                let texture = crate::gpu_texture::upload_levels(device, queue, image, linear, &[]);
                 let view = texture.create_view(&Default::default());
                 slot.insert(device.create_bind_group(&BindGroupDescriptor {
                     label: Some("Swarm particle texture"),
@@ -321,11 +407,7 @@ impl ParticlePass {
             }
             let first = u32::try_from(vertices.len())?;
             // The pick shader needs the lot-space position for ray intersection.
-            let transform = if owner.is_some() {
-                Mat4::IDENTITY
-            } else {
-                matrix
-            };
+            let transform = owner.is_none().then_some(matrix);
             vertices.extend(sprite.vertices(transform, &camera_basis));
             let end = u32::try_from(vertices.len())?;
             if let Some(owner) = owner {
@@ -339,7 +421,7 @@ impl ParticlePass {
                 append_batch(
                     &mut self.batches,
                     sprite.key,
-                    (sprite.additive, sprite.batch_id),
+                    (sprite.blend, sprite.batch_id),
                     first..end,
                 );
             }
@@ -394,11 +476,17 @@ impl ParticlePass {
             0,
             self.vertices.as_ref().expect("prepared vertices").slice(..),
         );
-        for (key, (additive, _), range) in &self.batches {
-            pass.set_pipeline(if *additive {
-                &self.additive
-            } else {
-                &self.alpha
+        for (key, (blend, _), range) in &self.batches {
+            pass.set_pipeline(match blend {
+                ParticleBlend::Alpha => &self.alpha.visible,
+                ParticleBlend::AlphaBehind => &self.alpha.behind,
+                ParticleBlend::AlphaOnTop => &self.alpha.on_top,
+                ParticleBlend::Additive => &self.additive.visible,
+                ParticleBlend::AdditiveBehind => &self.additive.behind,
+                ParticleBlend::AdditiveOnTop => &self.additive.on_top,
+                ParticleBlend::Subtractive => &self.subtractive,
+                ParticleBlend::Clipped(_) => &self.clipped,
+                ParticleBlend::Cutout => &self.cutout,
             });
             pass.set_bind_group(0, &self.images[key], &[]);
             pass.draw(range.clone(), 0..1);
@@ -461,16 +549,56 @@ mod tests {
             uv: [0.125, 0., 0.25, 1.],
             velocity_basis: None,
             light: None,
-            additive: false,
+            blend: ParticleBlend::Alpha,
             ribbon: Some(ribbon),
         };
-        let vertices = sprite.vertices(Mat4::IDENTITY, &camera);
+        let vertices = sprite.vertices(None, &camera);
         for (v, index) in vertices.iter().zip([0, 1, 2, 2, 1, 3]) {
             assert_eq!(v.clip[..3], ribbon[index].0);
             assert_eq!(v.color, ribbon[index].1);
             assert_eq!(v.uv[0], if index < 2 { 0.125 } else { 0.25 });
             assert_eq!(v.uv[1], (index % 2) as f32);
         }
+    }
+
+    #[test]
+    fn a_pick_mask_seen_along_x_keeps_the_depth_of_its_corners() -> Result<()> {
+        let view = CameraView::look_at([5., 0., 0.], [0.; 3], 1., [0.1, 10.])?;
+        let camera = ParticleVelocityBasis {
+            axes: ParticleVelocityBasis::camera_axes(&view)?,
+            velocity: [0.; 3],
+            stretch: 0.,
+        };
+        let sprite = ParticleSprite {
+            key: (0, 0, 1),
+            batch_id: -1,
+            position: [1., 2., 3.],
+            size: [2., 2.],
+            rotation: 0.,
+            color: [1.; 4],
+            uv: [0., 0., 1., 1.],
+            velocity_basis: None,
+            light: None,
+            blend: ParticleBlend::Alpha,
+            ribbon: None,
+        };
+        let mut corners = sprite
+            .vertices(None, &camera)
+            .map(|v| v.clip.map(|n| n.round() as i32))
+            .to_vec();
+        corners.sort_unstable();
+        corners.dedup();
+        assert_eq!(
+            corners,
+            [[1, 1, 2, 1], [1, 1, 4, 1], [1, 3, 2, 1], [1, 3, 4, 1]]
+        );
+        // The drawn sprite has the one depth of its centre.
+        let matrix = Mat4::from_cols_array_2d(&view.matrix);
+        let center = matrix * Vec3::from_array(sprite.position).extend(1.);
+        for v in sprite.vertices(Some(matrix), &camera) {
+            assert_eq!(v.clip[2..], [center.z, center.w]);
+        }
+        Ok(())
     }
 
     #[test]

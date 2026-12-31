@@ -157,7 +157,23 @@ emitters lacking a resolved parent pose. A standalone scene renderer with
 no mounted managed world reports the native visitor as unavailable. Version
 one supplies the decoded base image level. Version four includes explicit
 four-corner segments for ribbons. Each edge carries its own
-colour values. The draw mode selects either additive or source-over blending.
+colour values. The low six bits of the draw mode select the blending: 0
+(`decal`) is source-over and 4 (`additive`) adds. Mode 3 (`depthDecal`) does
+not blend. It keeps the pixels whose alpha byte exceeds 128 and writes depth.
+It has a queue of its own, unless layer 1, 2 or 4 gives it another one.
+OpenHood draws that queue before the blended sprites. This order is inferred,
+not confirmed in the original. The bubbles of thought balloons use the mode.
+The other modes write no depth. Modes 1 (`decalInvertDepth`) and 5
+(`additiveInvertDepth`) blend like 0 and 4, but only where the stored depth is
+nearer than the sprite or equal. Modes 2 (`decalIgnoreDepth`) and 6
+(`additiveIgnoreDepth`) have no depth test. Mode 17 (`subtractive`) subtracts
+the colour times its alpha from the picture. Mode 11 (`clipAlpha`) stores an
+opacity in the word after the mode. It drops the pixels where the texture
+alpha times the vertex alpha is below 0.2 and blends the others source-over
+with that opacity. Mode 7 (`modulate`) multiplies the picture by the colour;
+no installed effect uses it or mode 9. OpenHood does not draw it, the normal
+map modes and the sprites of a material (16), and names each such mode once
+in the log.
 
 ## Metaparticles and sequences
 
@@ -314,22 +330,63 @@ at the first element.
 - **Parameters.** Placement emit, size and alpha parameters do not reach
   sequences.
 
+## Frame of a visual
+
+A visual row starts with its 32-bit flags. After two 32-bit words that are
+not used here follow the least and the greatest size on the screen, two
+little-endian floats at offset 12.
+
+In TS3W 1.67.2 a visual has two transforms: the frame that everything in it
+lives in, and the place of the visual in that frame, where the births
+happen. The frame starts as the world. A nested visual and the visual of a
+metaparticle take over the frame of their holder. In every update the flags
+change the two transforms in this order:
+
+| Bit | Named installed visuals | Meaning |
+| --- | --- | --- |
+| 11 | 704 | both transforms lose their turn and keep place and scale |
+| 16 | 71 | a scale about the origin keeps the size on the screen in the authored range; bit 17 makes the limits hard |
+| 7 | 5382 | rigid: the place becomes part of the frame, so what was emitted moves, turns and scales with the owner |
+| 0 and 1 | 371 | the frame turns about the origin of the visual: X points at the camera, Y to the right of the picture, Z to its top |
+
+The size of a sprite is multiplied by the scale of the frame, never by the
+scale of the place. The parts of a thought balloon therefore need bit 7: the
+size curves of the metaparticles that carry them are scales of the place and
+reach the sprites only through the frame. The bubble, its picture and the
+two dots are authored to the right, above and at different depths towards
+the camera. Without the turn the picture lies behind the bubble as soon as
+the Sim looks away from the camera.
+
+OpenHood applies bits 7 and 11 and the pair 0 and 1. It does not apply:
+
+- bit 0 alone (15 visuals), a turn about the vertical by a camera axis that
+  is not identified;
+- bit 2 (90), an offset of each component towards the camera;
+- bit 3 (21), which takes the camera as the place, and bit 4 (3), which
+  takes it as the frame;
+- bit 10, which no named visual has, and bit 16. The balloons have bit 16 with the range 0.2 to 15, which
+  only matters very close to the camera or very far from it.
+
+In a turned frame a snow or water surface moves a birth along the up axis of
+the frame. What TS3W does there is not known.
+
 ## Particle emitters
 
 In TS3W 1.67.2, a kind 1 command runs a particle emitter.
 The owner's pose and the command's placement give the emitter its place in
 the world. A particle takes its start position and velocity from there and
-then lives in the world: it does not follow the owner. Only a particle that
+then lives in the frame of its visual. That frame is the world, so the
+particle does not follow the owner, unless the visual is rigid (see
+[Frame of a visual](#frame-of-a-visual)). In the world only a particle that
 follows a path (physics type 2) is placed anew from the emitter in every
 update, so it goes with the owner. Births share out the
 way that the emitter went since the last update, unless it moved by more
 than one unit, as in a teleport. Wind, gravity and the directional force of
-the row act along the world axes. An attractor goes with the emitter.
-Metaparticles, the particles of the visuals they carry, and trails stay in
-the world too, but metaparticle births are not spread along the way. The
-only exception in TS3W is an effect that belongs to a houseboat: its
-particles live in the basis of the boat. OpenHood does not have that basis
-yet. The data have no flag for local coordinates.
+the row act along the axes of the frame. An attractor goes with the emitter.
+Metaparticles, the particles of the visuals they carry, and trails live in
+the same frame, but metaparticle births are not spread along the way. The
+particles of an effect that belongs to a houseboat live in the basis of the
+boat. OpenHood does not have that basis yet.
 
 - **Start.** Script starts pass a zero argument, so an emitter
   never prerolls. Start clears the cycle phase, the emission credit and the

@@ -53,6 +53,18 @@ fn around([x, z]: [f32; 2], radius: f32) -> ShapeGroup {
     edit::group(vec![contour.collect()])
 }
 
+/// A shape from elsewhere, shared with the routing: it may have thousands of
+/// them, and most stay the same from one edit to the next.
+#[cfg(native_stubs)]
+struct Arrived(Arc<crate::saved_world_routing::Settled>);
+
+#[cfg(native_stubs)]
+impl PartialEq for Arrived {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
 /// Everything that decides how the tables of one lot are edited. Whatever
 /// else [`LotGeometry::update`] or [`LotGeometry::settle`] comes to depend on
 /// has to be added here, or the tables go stale without a word.
@@ -63,7 +75,7 @@ struct LotEdits {
     stale: BTreeSet<u64>,
     unplaced: BTreeSet<u64>,
     outlines: Outlines,
-    arrived: Vec<crate::saved_world_routing::Settled>,
+    arrived: Vec<Arrived>,
     ground: Option<Arc<LotGround>>,
 }
 
@@ -170,7 +182,7 @@ pub(crate) fn apply_updates(
             outlines: by_lot.remove(id).unwrap_or_default(),
             arrived: arrived
                 .into_iter()
-                .map(|(_, shape)| shape.clone())
+                .map(|(_, shape)| Arrived(Arc::clone(shape)))
                 .collect(),
             ground: grounds.get(id).cloned(),
             ..here.remove(&at).unwrap_or_default()
@@ -186,7 +198,7 @@ pub(crate) fn apply_updates(
             geometry.clone_from(same);
         } else {
             geometry.update(&removed, stale, &unplaced, &edits.outlines);
-            geometry.settle(edits.arrived.iter());
+            geometry.settle(edits.arrived.iter().map(|shape| &*shape.0));
             if let Some(ground) = &edits.ground {
                 geometry.draw_ground(ground);
             }

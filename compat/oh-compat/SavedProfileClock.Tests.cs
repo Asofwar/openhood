@@ -83,26 +83,8 @@ public static class SavedProfileClockTests
         ready = false;
         Rejects(() => observe.Invoke(window, null));
         VerifyWorkload(saved);
-        VerifySelection();
         VerifyLiveDeath();
         return 0;
-    }
-
-    private static void VerifySelection()
-    {
-        var workload = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileWorkload", true);
-        var bind = workload.GetMethod("BindSelection", BindingFlags.Static | BindingFlags.NonPublic);
-        var read = (Func<long>)bind.Invoke(null, new object[] { typeof(SavedProfileClockTests).Assembly });
-        Require(read() == 0, "there is no default actor to focus");
-        const ulong first = 0xf000000000000021;
-        var selected = new Sims3.Gameplay.Actors.Sim(first);
-        Sims3.Gameplay.Core.PlumbBob.SelectedActor = selected;
-        Require(unchecked((ulong)read()) == first && ReferenceEquals(selected, Sims3.Gameplay.Core.PlumbBob.SelectedActor),
-            "read the full object ID without replacing the selection");
-        Sims3.Gameplay.Core.PlumbBob.SelectedActor = new Sims3.Gameplay.Actors.Sim(0x21);
-        Require(read() == 0x21, "follow a new selection even when low bits coincide");
-        Sims3.Gameplay.Core.PlumbBob.SelectedActor = null;
-        Require(read() == 0, "forget a vanished selection");
     }
 
     // Every member the death trace and its calls find by name, in the game's own
@@ -507,7 +489,8 @@ public static class SavedProfileClockTests
             "do not start the workload when the original game rejects the speed request");
         Sims3.Gameplay.Gameflow.Locked = false;
         Require((long)prepare.Invoke(null, null) == 112500, "prepare 50 game hours");
-        Rejects(() => typeof(BootTrace).GetMethod("SelectedActorGuid").Invoke(null, null));
+        Rejects(() => typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileWorkload", true)
+            .GetMethod("ShowPlayedSim", PrivateStatic).Invoke(null, new object[] { null }));
         Rejects(() => typeof(BootTrace).GetMethod("CurrentGameSpeed").Invoke(null, null));
         Rejects(() => advance.Invoke(null, new object[] { 1 }));
         Require(frames == 0, "keyboard changes cannot alter a measured run");

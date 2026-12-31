@@ -28,25 +28,26 @@ fn sea_horizon(ray: vec3<f32>) -> vec3<f32> {
     return mix(sea.horizon_dark.rgb, sea.horizon_light.rgb, toward_sun);
 }
 
+struct OpenSeaVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) wave_uv: vec2<f32>,
+    @location(1) eye_delta: vec3<f32>,
+    @location(2) alpha: f32,
+    @location(3) world_xz: vec2<f32>,
+}
+
+// The tiles of the sea reach from 1 m to over 500 m. Whatever bends with the
+// distance or the direction of the eye waits for the pixel: between the corners
+// of a large tile it would differ from the small tile beside it.
 @vertex
 fn sea_vertex(
     @location(0) position: vec3<f32>, @location(1) depth: vec3<f32>, @location(2) world_xz: vec2<f32>,
-) -> SeaVertex {
-    let eye_delta = sunlight.camera_eye.xyz - position;
-    let eye_distance = length(eye_delta);
-    let lot_sin_cos = vec2(sea.water_tint.w, sea.horizon_dark.w);
-    let view = normalize(eye_delta);
-    let toward_eye = rotate_y(view, lot_sin_cos);
-    let horizon = sea_horizon(vec3(-view.x, 1.0, -view.z));
-    let grazing = 1.0 - toward_eye.y;
-    let reflection_tint = 0.625 * mix(sea.water_tint.rgb, horizon, min(grazing * grazing, 1.0));
-    let alpha = (depth.x - sea.wave_and_depth.w) / sea.wave_and_depth.z;
-    return SeaVertex(
+) -> OpenSeaVertex {
+    return OpenSeaVertex(
         view_projection * vec4(position, 1.0),
         0.075 * (world_xz + sea.wave_and_depth.xy),
-        toward_eye,
-        reflection_tint,
-        vec2(alpha, terrain_fog_weight(eye_distance)),
+        sunlight.camera_eye.xyz - position,
+        (depth.x - sea.wave_and_depth.w) / sea.wave_and_depth.z,
         world_xz,
     );
 }
@@ -97,14 +98,19 @@ fn shaded_lot_water(input: SeaVertex) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn shaded_sea(input: SeaVertex) -> @location(0) vec4<f32> {
+fn shaded_sea(input: OpenSeaVertex) -> @location(0) vec4<f32> {
+    let view = normalize(input.eye_delta);
+    let toward_eye = rotate_y(view, vec2(sea.water_tint.w, sea.horizon_dark.w));
+    let horizon = sea_horizon(vec3(-view.x, 1.0, -view.z));
+    let grazing = 1.0 - toward_eye.y;
+    let reflection_tint = 0.625 * mix(sea.water_tint.rgb, horizon, min(grazing * grazing, 1.0));
     let waves = textureSample(diffuse, diffuse_sampler, input.wave_uv);
     let normal = with_rings(waves.rbg * vec3(1.0, 5.0, 1.0), input.world_xz);
-    let reflection_ray =
-        2.0 * normal * dot(normal, input.toward_eye) - dot(normal, normal) * input.toward_eye;
+    let reflection_ray = 2.0 * normal * dot(normal, toward_eye) - dot(normal, normal) * toward_eye;
     let sky = textureSample(mirror_probe, mirror_sampler, reflection_ray).rgb;
-    let reflected = 2.0 * sky * input.reflection_tint;
-    let color = mix(reflected, sunlight.terrain_fog_color.rgb, input.alpha_fog.y);
+    let reflected = 2.0 * sky * reflection_tint;
+    let fog = terrain_fog_weight(length(input.eye_delta));
+    let color = mix(reflected, sunlight.terrain_fog_color.rgb, fog);
     let rgb = select(encode_lighting(color).rgb, color, sunlight.raw_color.x != 0.0);
-    return vec4(rgb, clamp(input.alpha_fog.x, 0.0, 1.0));
+    return vec4(rgb, clamp(input.alpha, 0.0, 1.0));
 }

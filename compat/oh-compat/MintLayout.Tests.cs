@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using OpenHood.Compat;
@@ -39,6 +40,7 @@ public static class MintLayoutTests
                     CheckBranches();
                     CheckConstrainedCalls();
                     CheckGenericBinding();
+                    CheckForeignBox(reloaded.MainModule);
                 }
             }
         }
@@ -189,6 +191,13 @@ public static class MintLayoutTests
             il.Emit(OpCodes.Ret);
         }, true, ofString);
         Case("BoxReference", voidType, il => { il.Emit(OpCodes.Ldstr, "a"); il.Emit(OpCodes.Box, module.TypeSystem.String); il.Emit(OpCodes.Pop); il.Emit(OpCodes.Ret); });
+        // The type is named by a token here, and by a signature only in a class that nothing reads.
+        var day = module.ImportReference(typeof(DayOfWeek));
+        Case("BoxForeignEnum", voidType, il => { il.Emit(OpCodes.Ldc_I4_1); il.Emit(OpCodes.Box, day); il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Ldc_I4_5); il.Emit(OpCodes.Call, work); il.Emit(OpCodes.Pop); il.Emit(OpCodes.Ret); });
+        var calendar = new TypeDefinition("Fixture", "Calendar", TypeAttributes.Public, module.TypeSystem.Object);
+        module.Types.Add(calendar);
+        Body(Static(calendar, "Name", voidType, day), true, il => il.Emit(OpCodes.Ret));
         Case("BoxValue", voidType, il => { il.Emit(OpCodes.Ldc_I4_1); il.Emit(OpCodes.Box, int32); il.Emit(OpCodes.Pop); il.Emit(OpCodes.Ret); });
     }
 
@@ -274,6 +283,20 @@ public static class MintLayoutTests
             "a reference type argument does not");
         Equal(Span("BoxReference", 1, 1), 0, "boxing a reference type emits nothing");
         Equal(Span("BoxValue", 1, 1), 2, "boxing a value emits the box operation");
+    }
+
+    private static void CheckForeignBox(ModuleDefinition reloaded)
+    {
+        var first = At("BoxForeignEnum", 4);
+        int word = ReturnOf(first.Item1, first.Item2);
+        Equal(Span("BoxForeignEnum", 1, 1), 2, "boxing an enum of another assembly emits the box operation");
+        var named = reloaded.GetType("Fixture.Calendar").Methods.Single(method => method.Name == "Name");
+        Require(named.Parameters[0].ParameterType.IsValueType, "the signature names a value type");
+        var second = At("BoxForeignEnum", 4);
+        Equal(ReturnOf(second.Item1, second.Item2), word, "the word does not depend on what was read before");
+        Require(second.Item1.WasReturn(second.Item2, word - 2), "the word of an earlier save is known");
+        Require(!second.Item1.WasReturn(second.Item2, word - 1) && !second.Item1.WasReturn(second.Item2, word - 4),
+            "other words are not");
     }
 
     private struct Built

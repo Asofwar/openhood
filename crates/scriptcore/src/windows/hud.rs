@@ -514,7 +514,10 @@ fn walk_windows(
         if let Some(p) =
             pointer.filter(|_| window.flags & 1 != 0 && parent.map_or(true, |p| p.pointer_children))
         {
-            let inside = layer.contains(&ancestors, screen, p);
+            let inside = layer.contains(&ancestors, screen, p)
+                && !registry
+                    .screen_to_window(handle, p)
+                    .is_some_and(|(_, local)| window.past_hit_mask(local));
             let passes = || {
                 registry
                     .screen_to_window(handle, p)
