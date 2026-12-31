@@ -204,6 +204,7 @@ fn prepare(
             read(keys.corner)
                 .and_then(|corner| over_asphalt(&asphalt, &corner))
                 .or_else(|_| rgba(&sidewalk, 0))
+                .map(|corner| mirrored(&corner))
                 .context("decode sidewalk")?,
         ]);
     }
@@ -507,7 +508,8 @@ fn span(surface: &Surface<'_>, builder: &mut Builder, curve: &Curve) {
 
 /// A junction is a square of tiles: the asphalt between the curbs, four sides and four
 /// corners. A side is a crossing if a road is linked to it, else sidewalk. A corner is
-/// rounded between two linked sides, else plain sidewalk.
+/// rounded between two linked sides, else plain sidewalk. The rounded one lies level with
+/// the asphalt beside it, on plain sidewalk that closes the step to the street behind.
 fn junction(surface: &Surface<'_>, builder: &mut Builder, node: &Node) {
     let sides = [0, 1, 2, 3].map(|side| node.side(side) * HALF_CARRIAGEWAY);
     let square = [0, 1, 2, 3].map(|side| {
@@ -523,13 +525,11 @@ fn junction(surface: &Surface<'_>, builder: &mut Builder, node: &Node) {
         };
         let curbs = [HALF_CARRIAGEWAY, -HALF_CARRIAGEWAY];
         edge_tile(surface, builder, part, node, side, curbs);
-        let part = if node.linked[side] && node.linked[(side + 1) % 4] {
-            CORNER
-        } else {
-            SIDEWALK
-        };
         let corner = [HALF_STREET, HALF_CARRIAGEWAY];
-        edge_tile(surface, builder, part, node, side, corner);
+        edge_tile(surface, builder, SIDEWALK, node, side, corner);
+        if node.linked[side] && node.linked[(side + 1) % 4] {
+            edge_tile(surface, builder, CORNER, node, side, corner);
+        }
     }
 }
 
@@ -552,7 +552,11 @@ fn edge_tile(
     ]
     .map(|(across, out)| {
         let point = node.centre + left(outward) * across + outward * out;
-        let uv = [(from - across) / TILE, (out - HALF_CARRIAGEWAY) / TILE];
+        let mut uv = [(from - across) / TILE, (out - HALF_CARRIAGEWAY) / TILE];
+        if part == CORNER {
+            // The first quarter of the `mirrored` texture.
+            uv = uv.map(|v| v / 2.);
+        }
         surface.vertex(builder, point, uv)
     });
     builder.quad(part, corners);
@@ -637,6 +641,26 @@ fn over_asphalt(asphalt: &[u8], cover: &[u8]) -> Result<PreparedTexture> {
         }
     }
     Ok(tile)
+}
+
+/// The image and its reflections in a square of two by two. The sampler repeats textures,
+/// and the arc of a corner ends at two edges: here each edge of the first quarter meets
+/// itself at every mip, not the opposite one.
+fn mirrored(tile: &PreparedTexture) -> PreparedTexture {
+    let [width, height] = tile.size;
+    let mut data = Vec::with_capacity(4 * tile.data.len());
+    for y in (0..height).chain((0..height).rev()) {
+        for x in (0..width).chain((0..width).rev()) {
+            let pixel = (y * tile.row_pitch + x * 4) as usize;
+            data.extend_from_slice(&tile.data[pixel..pixel + 4]);
+        }
+    }
+    PreparedTexture {
+        size: [2 * width, 2 * height],
+        row_pitch: 2 * width * 4,
+        layout: PixelLayout::Rgba8,
+        data,
+    }
 }
 
 #[cfg(test)]
@@ -762,12 +786,14 @@ mod tests {
                 (JUNCTION, 64.),
                 (CROSSING, 16. * arms),
                 (CORNER, 4. * corners),
-                (SIDEWALK, streets + 16. * (4. - arms) + 4. * (4. - corners)),
+                // Plain sidewalk lies under the rounded corners too.
+                (SIDEWALK, streets + 16. * (4. - arms) + 4. * 4.),
             ] {
                 let area = part_area(&mesh, part);
                 assert!((area - expected).abs() < 0.05, "{linked:?} {part}: {area}");
             }
-            // The clear corner of the texture, U 1 and V 0, is where the curbs meet.
+            // The clear corner of the image, U 1 and V 0, is where the curbs meet. The
+            // image is the first quarter of the mirrored texture.
             for &index in
                 &mesh.triangles[mesh.parts[CORNER].start as usize..mesh.parts[CORNER].end as usize]
             {
@@ -775,11 +801,47 @@ mod tests {
                 let point = Vec2::new(vertex.position[0], vertex.position[2]);
                 let point = Vec2::from_angle(angle).rotate(point);
                 let inside = |v: f32| (v.abs() - HALF_CARRIAGEWAY).abs() < 1e-3;
-                let clear = vertex.uv[0] > 0.99 && vertex.uv[1] < 0.01;
+                assert!(vertex.uv.iter().all(|v| (0. ..=0.5).contains(v)));
+                let clear = vertex.uv[0] > 0.49 && vertex.uv[1] < 0.01;
                 assert_eq!(inside(point.x) && inside(point.y), clear, "{point}");
             }
         }
         Ok(())
+    }
+
+    /// White at the edges U 1 and V 0 must not show at U 0 and V 1, at any mip.
+    #[test]
+    fn the_arc_of_a_corner_does_not_reach_the_opposite_edges() {
+        const SIDE: usize = 8;
+        let data = (0..SIDE * SIDE)
+            .flat_map(|pixel| {
+                let white = pixel % SIDE == SIDE - 1 || pixel / SIDE == 0;
+                [if white { 255 } else { 0 }; 4]
+            })
+            .collect();
+        let texture = mirrored(&PreparedTexture {
+            size: [SIDE as u32; 2],
+            row_pitch: SIDE as u32 * 4,
+            layout: PixelLayout::Rgba8,
+            data,
+        });
+        assert_eq!(texture.size, [2 * SIDE as u32; 2]);
+        let mut levels = vec![(texture.size, texture.data.clone())];
+        levels.extend(texture.srgb_mip_chain());
+        // Down to two texels for the image. The next level has only one.
+        for ([width, height], data) in &levels[..3] {
+            let [width, height] = [*width as usize, *height as usize];
+            let red = |x: usize, y: usize| data[(y * width + x) * 4];
+            for y in 0..height {
+                assert_eq!(red(0, y), red(width - 1, y), "{width}");
+                assert_eq!(red(width / 2 - 1, y), red(width / 2, y), "{width}");
+            }
+            for x in 0..width {
+                assert_eq!(red(x, 0), red(x, height - 1), "{width}");
+                assert_eq!(red(x, height / 2 - 1), red(x, height / 2), "{width}");
+            }
+            assert_eq!(red(0, height / 2 - 1), 0, "{width}");
+        }
     }
 
     #[test]

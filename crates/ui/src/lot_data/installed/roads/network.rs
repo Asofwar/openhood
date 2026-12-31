@@ -140,6 +140,8 @@ impl Network {
             });
         }
         let roads = without_strays(roads, &linked, &nodes);
+        // A node without roads must not stop the streets when its set does not exist.
+        nodes.retain(|node| node.linked.contains(&true) || usize::from(node.set) < sets.len());
         Ok(Self { roads, nodes, sets })
     }
 
@@ -253,6 +255,16 @@ mod tests {
         // Barnacle Bay has no sets at all, and Bridgeport roads of set 0.
         assert_eq!(net.textures(0)?, BASE_GAME);
         assert!(net.textures(3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_without_roads_and_without_a_set_is_left_out() -> Result<()> {
+        let mut bytes = sample();
+        bytes[26..28].copy_from_slice(&3u16.to_le_bytes());
+        let net = Network::read(&bytes)?;
+        assert!(net.nodes.is_empty());
+        assert_eq!(net.roads.len(), 1);
         Ok(())
     }
 
