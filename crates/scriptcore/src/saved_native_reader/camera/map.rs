@@ -8,6 +8,8 @@ mod tests;
 const MAP_VIEW_ENABLED: u32 = 3;
 const AT_MAX_ZOOM: u32 = 4;
 pub(super) const LERP: &str = "Camera_RequestLerpToZoomAndRotation";
+/// How near the limit of the regular distance the camera is at it.
+pub(super) const AT_LIMIT: f32 = 0.01;
 type MapSink = extern "system" fn(u32, u32) -> i32;
 static MAP_EVENTS: OnceLock<MapSink> = OnceLock::new();
 
@@ -66,13 +68,14 @@ pub(super) fn entry(entering: bool) -> &'static str {
 /// scripts ask for no time of their own after they moved the target.
 pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
     let package = crate::save_resource_scope::active_package().ok().flatten();
-    let enabled = {
+    let (enabled, left) = {
         let Ok(mut readers) = READERS.lock() else {
             return;
         };
         let Some(reader) = readers.active.as_mut() else {
             return;
         };
+        let left = super::take_player_view(reader);
         let seconds = reader.camera_travel.map_or(seconds, |t| t.remaining());
         let transition = &mut reader.camera_transition;
         let accepted = match (reader.applied_camera, reader.camera_tuning.get(&0)) {
@@ -93,19 +96,21 @@ pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
             }
             None => reader.camera_transition.effective_map(),
         };
-        if reader.camera_map == enabled {
-            return;
-        }
-        reader.camera_map = enabled;
-        enabled
+        let changed = std::mem::replace(&mut reader.camera_map, enabled) != enabled;
+        (changed.then_some(enabled), left)
     };
-    notify(MAP_VIEW_ENABLED, enabled);
+    if left {
+        super::disable_object_follow();
+    }
+    if let Some(enabled) = enabled {
+        notify(MAP_VIEW_ENABLED, enabled);
+    }
 }
 
 fn request(seconds: f32, exit: Option<(f32, f32)>) {
     let enabled = exit.is_none();
     let package = crate::save_resource_scope::active_package().ok().flatten();
-    let (handle, reenter, redirected) = {
+    let (handle, reenter, redirected, left) = {
         let Ok(mut readers) = READERS.lock() else {
             return;
         };
@@ -117,6 +122,7 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
         if reader.camera_map == enabled {
             return;
         }
+        let left = super::take_player_view(reader);
         let seconds = reader.camera_travel.map_or(seconds, |t| t.remaining());
         let transition = &mut reader.camera_transition;
         let accepted = match (reader.applied_camera, reader.camera_tuning.get(&0)) {
@@ -143,8 +149,11 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
             }
         }
         super::count_request(reader);
-        (reader.handle, !enabled && reenter, redirected)
+        (reader.handle, !enabled && reenter, redirected, left)
     };
+    if left {
+        super::disable_object_follow();
+    }
 
     // Listeners read the new flag and may start another transition immediately.
     notify(MAP_VIEW_ENABLED, enabled);
@@ -182,7 +191,7 @@ pub(in crate::saved_native_reader) fn advance(reader: &mut Reader, seconds: f32)
         return None;
     };
     let mut transition = reader.camera_transition;
-    let at_limit = |zoom: f32| (zoom - regular_max).abs() <= 0.01;
+    let at_limit = |zoom: f32| (zoom - regular_max).abs() <= AT_LIMIT;
     let was = at_limit(transition.zoom(view));
     let Some(next) = transition
         .advance(view, seconds)
@@ -194,6 +203,41 @@ pub(in crate::saved_native_reader) fn advance(reader: &mut Reader, seconds: f32)
     reader.camera_transition = transition;
     let now = at_limit(transition.zoom(next));
     (was != now).then_some(now)
+}
+
+/// What the scripts know about the limit of the regular distance.
+#[derive(Default)]
+pub(super) struct Limit {
+    told: bool,
+    /// The camera came where it is by the player's hand in the window.
+    pub(super) by_player: bool,
+}
+
+/// Adds the arrivals and departures of the view that the player moves in the
+/// window to `moved`, the event of the game's own camera in this step.
+pub(super) fn seen_limit(reader: &mut Reader, moved: Option<bool>) -> Option<bool> {
+    let limit = &mut reader.camera_controls.limit;
+    if let Some(now) = moved {
+        *limit = Limit {
+            told: now,
+            by_player: false,
+        };
+        return moved;
+    }
+    let regular_max = *reader.camera_tuning.get(&0)?.values.get(51)?;
+    let player = reader.camera_visibility.player().map(|view| view.pose);
+    let distance = match player {
+        Some(view) => transition::separation(view.eye, view.target),
+        None => reader.camera_transition.zoom(reader.applied_camera?),
+    };
+    let now = !reader.camera_map && (distance - regular_max).abs() <= AT_LIMIT;
+    let heard = player.is_some() || limit.by_player;
+    let changed = heard && now != limit.told;
+    *limit = Limit {
+        told: now,
+        by_player: heard && now,
+    };
+    changed.then_some(now)
 }
 
 pub(in crate::saved_native_reader) fn notify_zoom(at_max_zoom: bool) {

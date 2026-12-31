@@ -3,7 +3,7 @@
 use super::{
     depth, level_text,
     lot::{facings, LotSearch, Rooms},
-    mounted::{angle_step, draw_facing, material, model_bounds, Request},
+    mounted::{angle_step, draw_facing, material, model_bounds, Ground, Request},
     options::{
         IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, STAIR_LANDINGS, TEMPORARY,
         TUNNELS,
@@ -70,6 +70,8 @@ type Hit = ([f32; 3], f32);
 type Line = [[f32; 2]; 2];
 
 struct Probe {
+    tile: [i32; 2],
+    level: i32,
     position: [f32; 3],
     angle: f32,
     lift: f32,
@@ -309,6 +311,8 @@ impl Placement {
                 continue;
             }
             let Some(Probe {
+                tile,
+                level,
                 mut position,
                 angle,
                 lift,
@@ -319,10 +323,9 @@ impl Placement {
             // The script may move or remove objects. The next batch reads the
             // new routing state, and the placements again if they changed.
             let about = || format!("{} candidates={}", self.about(request), self.tried);
-            if !Step::LotMaterial.named(
-                material(handle, package, request.flags, position, true),
-                about,
-            )? {
+            let lot = self.lot;
+            let ground = Ground::Tile { lot, tile, level };
+            if !Step::LotMaterial.named(material(handle, package, request.flags, ground), about)? {
                 self.rejected.count("material");
             } else if Step::LotValidator.named(validate(position, angle), about)? {
                 position[1] += lift;
@@ -541,6 +544,8 @@ impl Placement {
                 let lift = self.subject.lift(&world, lot, &test);
                 let lift = Step::LotFountain.named(lift, about)?;
                 return Ok(Some(Probe {
+                    tile,
+                    level,
                     position,
                     angle,
                     lift,

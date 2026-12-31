@@ -246,6 +246,8 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
         if reader.camera_controls.locked {
             return;
         }
+        // The follow that the player may have left ends below in any case.
+        super::take_player_view(reader);
         let Some(current) = reader.applied_camera else {
             return;
         };
