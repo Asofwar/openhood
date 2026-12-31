@@ -226,6 +226,43 @@ fn a_material_state_lights_the_windows_of_the_instance_that_selected_it() -> Res
 
 #[test]
 #[ignore = "requires a GPU adapter without a window"]
+fn a_material_state_colours_the_instance_that_selected_it() -> Result<()> {
+    use oh_formats::rcol::DiffuseUse;
+    let wilted = |lod: &mut crate::viewer_data::ColorLod| {
+        let diffuse = DiffuseUse {
+            color: [0.5; 3],
+            cutoff: 0.,
+        };
+        lod.diffuse_uses.states = vec![(STATE, 0, Some(diffuse))];
+    };
+    let mut view = View::new()?;
+    let mut draw = |pair: &mut Pair, rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw_scene(&frame, &pair.near)
+    };
+    let mut pair = Pair::with(wilted)?;
+    let fresh = draw(&mut pair, &[])?;
+    let dark = draw(&mut pair, &[(FIRST, STATE)])?;
+    assert!(fresh == draw(&mut pair, &[])?);
+    let mut sides = [0; 2];
+    let pixels = fresh.as_chunks::<4>().0.iter().zip(dark.as_chunks::<4>().0);
+    for (index, (a, b)) in pixels.enumerate() {
+        assert!(a.iter().zip(b).all(|(a, b)| a >= b), "{a:?} {b:?}");
+        sides[(index % 128) / 64] += u32::from(a != b);
+    }
+    assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");
+    // The pipeline of lit windows has the same colour.
+    let mut house = Pair::with(move |lod| {
+        light_first_part(lod, Some(0.), 0.);
+        wilted(lod);
+    })?;
+    assert!(dark == draw(&mut house, &[(FIRST, STATE)])?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
 fn a_lit_window_that_looks_up_glows() -> Result<()> {
     let mut pair = Pair::with(|lod| {
         light_first_part(lod, None, 1.);

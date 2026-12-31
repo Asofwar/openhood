@@ -111,7 +111,7 @@ fn pick_material(v: PickVertex) -> @location(0) vec4<u32> {
     sample.uv = v.uv;
     sample.secondary_uv = v.secondary;
     sample.billboard = vec2(v.blend, 0.0);
-    let alpha = sample_diffuse(sample).a;
+    let alpha = authored_color(sample_diffuse(sample)).a;
     let hit = picked(v);
     if alpha < 0.3 { discard; }
     return hit;

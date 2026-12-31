@@ -145,6 +145,8 @@ pub(crate) struct ColorLod {
     pub lit_room: Option<Box<rcol::LitRoom>>,
     /// Parts that glow in some material state.
     pub glow: Option<Box<rcol::Glow>>,
+    /// Factor and alpha test of the diffuse maps of lit parts.
+    pub diffuse_uses: rcol::DiffuseUses,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
     /// Name of a material state, a part and how it is drawn unlit in that state.
@@ -566,6 +568,7 @@ pub(crate) fn load_placed_geometry(
                 geometry_states,
                 lit_room: lod.mesh.lit_room,
                 glow: lod.mesh.glow,
+                diffuse_uses: lod.mesh.diffuse_uses,
                 colors,
                 fullbright_parts,
                 fullbright_states,
