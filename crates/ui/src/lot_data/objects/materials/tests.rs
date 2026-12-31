@@ -181,6 +181,44 @@ fn only_a_state_that_the_model_has_makes_a_batch_of_its_own() -> Result<()> {
     Ok(())
 }
 
+/// A car whose lamps are bright by default and lit in the state `STATE`.
+fn car() -> Result<Pair> {
+    Pair::with(|lod| {
+        lod.colors[1].truncate(1);
+        let lamp = crate::viewer_data::PartFullBright {
+            texture: lod.colors[1][0],
+            tint_scale: Some([1.; 3]),
+            bloom_factor: 0.,
+            alpha_threshold: None,
+        };
+        lod.fullbright_parts = Box::new([None, Some(lamp)]);
+        lod.fullbright_states = vec![(STATE, 1, None), (STATE + 1, 1, Some(lamp))];
+    })
+}
+
+#[test]
+fn a_material_state_turns_off_the_bright_part_of_its_owner() -> Result<()> {
+    let mut pair = car()?;
+    let mut lamps = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        let lamp = |index| {
+            let mut groups = frame.groups.iter();
+            let group = groups.find(|g| g.instances.iter().any(|i| i.placement_index == index));
+            let group = group.unwrap();
+            let model = &frame.models[&group.key];
+            let key = group.batch_key(model);
+            key.fullbright_part(&model.lods[0], 1).is_some()
+        };
+        anyhow::Ok([lamp(0), lamp(1)])
+    };
+    assert_eq!(lamps(&[])?, [true, true]);
+    assert_eq!(lamps(&[(FIRST, STATE)])?, [false, true]);
+    assert_eq!(lamps(&[(FIRST, STATE + 1)])?, [true, true]);
+    assert_eq!(lamps(&[(FIRST, STATE + 2)])?, [true, true]);
+    Ok(())
+}
+
 #[test]
 fn scratch_follows_its_owner_across_lods_without_replacing_named_colors() -> Result<()> {
     let mut pair = Pair::new()?;

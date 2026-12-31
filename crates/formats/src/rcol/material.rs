@@ -106,6 +106,26 @@ pub(super) struct Surface {
     pub(super) blend: Option<Blend>,
 }
 
+/// The parameters of a FullBright material.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FullBright {
+    pub(super) bloom_factor: Option<f32>,
+    pub(super) diffuse: Option<Tgi>,
+    pub(super) vertex_color_scale: Option<[f32; 3]>,
+    pub(super) alpha_threshold: Option<f32>,
+}
+
+impl Surface {
+    pub(super) fn full_bright(&self) -> Option<FullBright> {
+        (self.shader == Some(FULL_BRIGHT_SHADER)).then_some(FullBright {
+            bloom_factor: self.bloom_factor,
+            diffuse: self.diffuse,
+            vertex_color_scale: self.vertex_color_scale,
+            alpha_threshold: self.alpha_threshold,
+        })
+    }
+}
+
 /// A named material for one group of an internal MLOD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialVariant {
@@ -170,8 +190,10 @@ pub(super) struct Material {
     pub(super) materials: Vec<Tgi>,
     pub(super) textures: Vec<TextureBinding>,
     pub(super) surface: Surface,
-    /// Named states of the material set that mix unlike its default.
-    pub(super) blend_states: Vec<(u32, Blend)>,
+    /// Named states of the material set that mix unlike its default. None is solid.
+    pub(super) blend_states: Vec<(u32, Option<Blend>)>,
+    /// Named states of which the default or the state itself is FullBright.
+    pub(super) full_bright_states: Vec<(u32, Option<FullBright>)>,
     pub(super) packed_uv_scale: f32,
     pub(super) uv_scale: [f32; 2],
     pub(super) uv_offset: [f32; 2],
@@ -186,6 +208,7 @@ impl Default for Material {
             textures: Vec::new(),
             surface: Surface::default(),
             blend_states: Vec::new(),
+            full_bright_states: Vec::new(),
             packed_uv_scale: 1.0 / 32767.0,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
@@ -233,17 +256,25 @@ impl Material {
             for _ in 0..count {
                 let reference = set.word()?;
                 let name = set.word()?;
+                let other;
                 let state = if reference != default {
-                    self.read_ref(graph, reference, false)?.blend
+                    other = self.read_ref(graph, reference, false)?;
+                    &other
                 } else {
-                    surface.blend
+                    &surface
                 };
                 // The first entry of a name counts, even one like the default.
-                let first = named.insert(name);
-                if let Some(blend) = state.filter(|_| first) {
-                    if surface.blend.is_some_and(|default| default != blend) {
-                        self.blend_states.push((name, blend));
-                    }
+                if !named.insert(name) {
+                    continue;
+                }
+                // An unknown translucent shader must not make a part solid.
+                let solid = matches!(state.shader, Some(PHONG_SHADER | FULL_BRIGHT_SHADER));
+                if state.blend != surface.blend && (state.blend.is_some() || solid) {
+                    self.blend_states.push((name, state.blend));
+                }
+                let (bright, default) = (state.full_bright(), surface.full_bright());
+                if bright != default {
+                    self.full_bright_states.push((name, bright));
                 }
             }
             self.packed_uv_scale = uv;

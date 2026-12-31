@@ -145,14 +145,16 @@ pub(crate) struct ColorLod {
     pub lit_room: Option<Box<rcol::LitRoom>>,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
+    /// Name of a material state, a part and how it is drawn unlit in that state.
+    pub fullbright_states: Vec<(u32, usize, Option<PartFullBright>)>,
     pub particle_jets: Vec<rcol::ParticleJet>,
     pub vertex_colors: Box<[[f32; 3]]>,
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
     /// Parts that mix with the scene instead of covering it.
     pub blends: Vec<(usize, rcol::Blend)>,
-    /// Name of a material state, a part of `blends` and how it mixes in that state.
-    pub blend_states: Vec<(u32, usize, rcol::Blend)>,
+    /// Name of a material state, a part and how it mixes in that state. None is solid.
+    pub blend_states: Vec<(u32, usize, Option<rcol::Blend>)>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
 }
 
@@ -242,6 +244,32 @@ pub(crate) struct PartFullBright {
     pub tint_scale: Option<[f32; 3]>,
     pub bloom_factor: f32,
     pub alpha_threshold: Option<f32>,
+}
+
+impl PartFullBright {
+    /// None for a material that adds nothing to the lit path.
+    fn new(material: &rcol::FullBrightMaterial) -> Option<Self> {
+        let (tint_scale, bloom_factor) = (material.tint(), material.bloom_factor.unwrap_or(0.));
+        (tint_scale.is_some() || bloom_factor > 0.).then_some(Self {
+            texture: material.diffuse?,
+            tint_scale,
+            bloom_factor,
+            alpha_threshold: material
+                .alpha_threshold
+                .filter(|value| value.is_finite() && *value != 0.),
+        })
+    }
+}
+
+impl ColorLod {
+    /// How a part is drawn unlit while its model is in a named material state.
+    pub(crate) fn fullbright(&self, part: usize, state: Option<u32>) -> Option<PartFullBright> {
+        let mut states = self.fullbright_states.iter();
+        match states.find(|row| Some(row.0) == state && row.1 == part) {
+            Some(row) => row.2,
+            None => self.fullbright_parts.get(part).copied().flatten(),
+        }
+    }
 }
 
 /// Resolves and decodes the installed default specular cubemap within the given byte budget.
@@ -448,27 +476,20 @@ pub(crate) fn load_placed_geometry(
                 .map(|part| OverlaySlot::from_part(&lod.mesh, part))
                 .collect();
             let fullbright_parts: Box<[_]> = (0..mesh.parts.len())
-                .map(|index| {
-                    let texture = lod.mesh.part_full_bright_texture(index)?;
-                    let bloom_factor = lod.mesh.part_bloom_factor(index).unwrap_or_default();
-                    let tint_scale = lod.mesh.part_full_bright_tint(index);
-                    let alpha_threshold = lod
-                        .mesh
-                        .part_full_bright_alpha_threshold(index)
-                        .filter(|value| value.is_finite() && *value != 0.);
-                    (tint_scale.is_some() || bloom_factor > 0.).then_some(PartFullBright {
-                        texture,
-                        tint_scale,
-                        bloom_factor,
-                        alpha_threshold,
-                    })
-                })
+                .map(|index| PartFullBright::new(lod.mesh.part_full_bright.get(index)?.as_ref()?))
                 .collect();
             let fullbright_parts = if fullbright_parts.iter().any(Option::is_some) {
                 fullbright_parts
             } else {
                 Box::default()
             };
+            let states = lod.mesh.full_bright_states.iter();
+            let fullbright_states: Vec<_> = states
+                .map(|(name, part, state)| {
+                    let state = state.as_ref().and_then(PartFullBright::new);
+                    (*name, *part, state)
+                })
+                .collect();
             if lods.is_empty() {
                 selected_model = model;
             }
@@ -523,6 +544,7 @@ pub(crate) fn load_placed_geometry(
                 .collect();
             let vertex_colors = if fullbright_parts
                 .iter()
+                .chain(fullbright_states.iter().map(|state| &state.2))
                 .flatten()
                 .any(|part| part.tint_scale.is_some())
             {
@@ -543,6 +565,7 @@ pub(crate) fn load_placed_geometry(
                 lit_room: lod.mesh.lit_room,
                 colors,
                 fullbright_parts,
+                fullbright_states,
                 particle_jets: lod.mesh.particle_jets,
                 vertex_colors,
                 placement_diffuse,
@@ -965,6 +988,33 @@ mod tests {
             }
         }
         assert_eq!((ready, unbaked), (14, 25));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing to an installed game"]
+    fn the_head_lamps_of_installed_cars_have_a_state_without_light() -> Result<()> {
+        // FNV32 of `carLightsOff`, the state that Car.TurnHeadlightsOff selects.
+        const LIGHTS_OFF: u32 = 0xe4af_52c1;
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(&PathBuf::from(root))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        let model = Tgi {
+            type_id: types::MODL,
+            group: 0x0000_0001,
+            instance: 0x0000_0000_0002_04a1,
+        };
+        let (_, _, lods) = load_geometry(&vfs, &catalog, model)?;
+        for lod in lods {
+            let lamps: Vec<_> = (0..lod.mesh.parts.len())
+                .filter(|&part| lod.fullbright(part, None).is_some())
+                .collect();
+            assert!(!lamps.is_empty(), "{}", lod.key);
+            for part in lamps {
+                assert!(lod.fullbright(part, Some(LIGHTS_OFF)).is_none());
+            }
+        }
         Ok(())
     }
 
