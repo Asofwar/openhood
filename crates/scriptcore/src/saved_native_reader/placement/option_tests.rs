@@ -3086,6 +3086,23 @@ fn the_kept_sectors_of_a_lot_follow_an_edit_of_the_lot() {
             let outside = ([6, 0], 1);
             let asked = [all[0], outside, all[1]];
             assert_eq!(world.area_sectors(lot, 0, &asked), Err(outside));
+            let room = |&(t, s): &([i32; 2], usize)| world.sector_room(LOT, t, 0, s, 0);
+            if let Ok(rooms) = world.sector_rooms(LOT, 0, 0) {
+                assert!(asked.iter().all(|at| room(at) == Ok(rooms(at.0, at.1))));
+                assert!(all.iter().all(|at| room(at) == Ok(rooms(at.0, at.1))));
+            } else {
+                assert!(all.iter().all(|at| room(at).is_err()));
+            }
+            for _ in 0..2 {
+                for from in 0..all.len() {
+                    let uneven =
+                        |&&(t, s): &&([i32; 2], usize)| lot.flat_sector(t, 0, s) != Ok(true);
+                    let first = all[from..].iter().find(uneven).map(|&(t, s)| {
+                        lot.flat_sector(t, 0, s).map(|_| (t, s)).map_err(|_| (t, s))
+                    });
+                    assert_eq!(world.uneven_sector(lot, 0, &all[from..]), first.transpose());
+                }
+            }
             direct.iter().filter(|s| s.sector_kind == Some(5)).count()
         };
         assert_eq!(platforms(), 4);

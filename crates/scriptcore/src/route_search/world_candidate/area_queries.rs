@@ -15,8 +15,28 @@ use std::{
 };
 
 type Point = [f32; 2];
+/// A tile and one of its sectors.
+#[cfg(native_stubs)]
+type TileSector = ([i32; 2], usize);
 
 impl SavedSearchWorld<'_> {
+    /// [`Self::sector_room`] of many sectors: the grid is read once.
+    #[cfg(native_stubs)]
+    pub(crate) fn sector_rooms(
+        &self,
+        lot: u64,
+        level: i32,
+        kind: u32,
+    ) -> Result<impl Fn([i32; 2], usize) -> i16 + '_, Unsupported> {
+        let grids = self.grids(lot)?;
+        let grid = grids.room_grid(kind)?;
+        let layer = u32::try_from(i64::from(level) - i64::from(grids.lowest)).ok();
+        Ok(move |tile, sector| {
+            let room = layer.and_then(|layer| grid.room_in_sector(tile, layer, sector));
+            room.unwrap_or(0)
+        })
+    }
+
     /// Room of one sector in definition `kind`. A sector outside the grid
     /// reads as no room.
     pub(crate) fn sector_room(
@@ -46,23 +66,43 @@ impl SavedSearchWorld<'_> {
         sectors: &[([i32; 2], usize)],
     ) -> Result<Vec<AreaSector>, ([i32; 2], usize)> {
         let sea = self.sea_height();
-        let [width, depth] = lot.dimensions().map(|side| side as usize);
         let mut cache = self.candidate.sectors.borrow_mut();
-        let known = cache
-            .entry((lot.id, level, sea.to_bits()))
-            .or_insert_with(|| vec![None; width * depth * 4]);
+        let known = kept_level(&mut cache, lot, level, sea);
         let read = |&(tile, side): &([i32; 2], usize)| {
-            let [x, z] = tile.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
-            if x >= width || z >= depth {
-                return Err((tile, side));
-            }
-            let kept = &mut known[(z * width + x) * 4 + side];
+            let kept = &mut known[place(lot, tile, side).ok_or((tile, side))?].facts;
             if kept.is_none() {
                 *kept = lot.area_sector(tile, level, side, sea).ok();
             }
             kept.ok_or((tile, side))
         };
         sectors.iter().map(read).collect()
+    }
+
+    /// The first of these sectors that is not a [`LotView::flat_sector`], or
+    /// the first one before it that cannot be read. The answers are kept.
+    #[cfg(native_stubs)]
+    pub(crate) fn uneven_sector(
+        &self,
+        lot: &LotView,
+        level: i32,
+        sectors: &[TileSector],
+    ) -> Result<Option<TileSector>, TileSector> {
+        let mut cache = self.candidate.sectors.borrow_mut();
+        let known = kept_level(&mut cache, lot, level, self.sea_height());
+        for &(tile, side) in sectors {
+            let read = || lot.flat_sector(tile, level, side).map_err(|_| (tile, side));
+            let flat = match place(lot, tile, side) {
+                Some(at) => match known[at].flat {
+                    Some(flat) => flat,
+                    None => *known[at].flat.insert(read()?),
+                },
+                None => read()?,
+            };
+            if !flat {
+                return Ok(Some((tile, side)));
+            }
+        }
+        Ok(None)
     }
 
     /// The first wall or fence of `level` that crosses `polygon` or ends
@@ -228,8 +268,39 @@ struct Line {
 /// Facts about the sectors of a lot, by lot, level and the bits of the sea
 /// height: four sectors for each tile, row after row.
 #[cfg(native_stubs)]
-pub(in crate::route_search) type SectorCache =
-    RefCell<HashMap<(u64, i32, u32), Vec<Option<AreaSector>>>>;
+pub(in crate::route_search) type SectorCache = RefCell<Levels>;
+
+#[cfg(native_stubs)]
+type Levels = HashMap<(u64, i32, u32), Vec<Sector>>;
+
+/// What is known of one sector so far.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Default)]
+pub(in crate::route_search) struct Sector {
+    facts: Option<AreaSector>,
+    flat: Option<bool>,
+}
+
+#[cfg(native_stubs)]
+fn kept_level<'a>(
+    cache: &'a mut Levels,
+    lot: &LotView,
+    level: i32,
+    sea: f32,
+) -> &'a mut Vec<Sector> {
+    let [width, depth] = lot.dimensions().map(|side| side as usize);
+    cache
+        .entry((lot.id, level, sea.to_bits()))
+        .or_insert_with(|| vec![Sector::default(); width * depth * 4])
+}
+
+/// Where [`kept_level`] has a sector. None outside the lot.
+#[cfg(native_stubs)]
+fn place(lot: &LotView, tile: [i32; 2], side: usize) -> Option<usize> {
+    let [width, depth] = lot.dimensions().map(|side| side as usize);
+    let [x, z] = tile.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+    (x < width && z < depth).then_some((z * width + x) * 4 + side)
+}
 
 pub(in crate::route_search) struct LotWalls {
     graph: lot::Walls,
