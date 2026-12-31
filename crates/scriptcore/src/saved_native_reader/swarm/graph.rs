@@ -1943,6 +1943,10 @@ fn prepared_sound(
         crate::resources::player_vfs()?,
         sound.sound_id,
         sound.location_update_delta,
+        format!(
+            "event={:016X}: left out Swarm sound {index}",
+            sound.sound_id
+        ),
     )
 }
 

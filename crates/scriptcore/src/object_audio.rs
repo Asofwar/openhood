@@ -8,8 +8,10 @@ use oh_formats::{
 };
 use oh_vfs::{ResourceRef, StoredResource, Vfs};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
+    collections::{BTreeMap, BTreeSet},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{mpsc, Arc, Mutex, OnceLock},
+    thread,
 };
 
 const PROPERTY_SET: u32 = 0x02B9_F662;
@@ -864,9 +866,22 @@ fn sample_group(group: u32) -> u32 {
     (group & 0xF814_07EC) | 0x0014_07EC
 }
 
-fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
+/// What an event's tuning and the package indexes tell of its voice.
+struct Outline {
+    gain: f32,
+    spatial: Option<oh_audio::Spatial>,
+    samples: Vec<Tgi>,
+}
+
+/// Checks everything about an event but its samples, none of which is read.
+/// The error is the source of an event that cannot sound.
+fn outline(
+    vfs: &Vfs,
+    descriptor: Tgi,
+    tuning: &audio_tuning::Tuning,
+) -> std::result::Result<Outline, Box<Source>> {
     if tuning.player.is_some_and(|player| player != AUDIO_SNR) {
-        return Ok(Source::Unsupported("sample_player"));
+        return Err(Box::new(Source::Unsupported("sample_player")));
     }
     // Without a list the voice asks for the sample of the event's own
     // instance in the base audio group. Songs are stored so.
@@ -880,16 +895,16 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         _ => &own,
     };
     let Some(gain) = tuning.gain.filter(|n| *n >= 0.) else {
-        return Ok(Source::Unsupported("gain"));
+        return Err(Box::new(Source::Unsupported("gain")));
     };
     // A positional event without both limits fails to play.
     let Some(spatial) = spatial(tuning, mixer_quality()) else {
-        return Ok(Source::Unplayable);
+        return Err(Box::new(Source::Unplayable));
     };
-    let mut clips = Vec::with_capacity(samples.len());
+    let mut keys = Vec::with_capacity(samples.len());
     for sample in samples {
         if sample.instance == 0 || sample.type_id != u32::MAX {
-            return Ok(Source::Unsupported("sample_key"));
+            return Err(Box::new(Source::Unsupported("sample_key")));
         }
         // Check the auxiliary audio resource before loading the resident SNR.
         let key = Tgi {
@@ -904,8 +919,39 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             })
             .is_some()
         {
-            return Ok(Source::Unsupported("auxiliary_resource"));
+            return Err(Box::new(Source::Unsupported("auxiliary_resource")));
         }
+        keys.push(key);
+    }
+    Ok(Outline {
+        gain,
+        spatial,
+        samples: keys,
+    })
+}
+
+fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
+    match outline(vfs, descriptor, tuning) {
+        Ok(outline) => read_samples(vfs, descriptor, tuning, outline),
+        Err(source) => Ok(*source),
+    }
+}
+
+/// Reads the header of each sample. The first touch of a package that is not
+/// in memory yet waits for the disk.
+fn read_samples(
+    vfs: &Vfs,
+    descriptor: Tgi,
+    tuning: &audio_tuning::Tuning,
+    outline: Outline,
+) -> Result<Source> {
+    let Outline {
+        gain,
+        spatial,
+        samples,
+    } = outline;
+    let mut clips = Vec::with_capacity(samples.len());
+    for key in samples {
         // The sample's own loop flag decides between a loop and a one-shot
         // voice; a one-shot completes the event when its last frame plays.
         let sample = Sample::find(vfs, key)?.map(Arc::new);
@@ -1094,10 +1140,84 @@ pub(crate) fn ambient_layers(
     Ok(layers)
 }
 
-/// Decoded payload of a Swarm sound component. Instances share PCM, never a cursor.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs `job` on the thread that reads the samples of visual effects.
+fn on_reader_thread(job: Job) {
+    static READER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+    let reader = READER.get_or_init(|| {
+        let (sender, jobs) = mpsc::channel::<Job>();
+        thread::Builder::new()
+            .name("effect-sounds".into())
+            .spawn(move || {
+                for job in jobs {
+                    // The job reports a panic by what it leaves unread.
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                }
+            })
+            .ok()?;
+        Some(sender)
+    });
+    match reader {
+        Some(reader) => {
+            if let Err(mpsc::SendError(job)) = reader.send(job) {
+                job();
+            }
+        }
+        None => job(),
+    }
+}
+
+#[cfg(not(test))]
+use on_reader_thread as read_later;
+
+/// Tests read at once, unless [`tests::HELD`] keeps the jobs back.
+#[cfg(test)]
+fn read_later(job: Job) {
+    let now = tests::HELD.with(|held| match &mut *held.borrow_mut() {
+        Some(jobs) => {
+            jobs.push(job);
+            None
+        }
+        None => Some(job),
+    });
+    if let Some(job) = now {
+        job();
+    }
+}
+
+/// A voice whose samples another thread reads; `None` inside when it cannot.
+type Reading = Arc<OnceLock<Option<Resident>>>;
+
+/// The reader's end of a [`Reading`]. An effect may wait for the end of its
+/// sound, so a lost job counts as an unreadable one.
+struct Promise(Reading);
+
+impl Drop for Promise {
+    fn drop(&mut self) {
+        let _ = self.0.set(None);
+    }
+}
+
+/// Names a sound that turned out unreadable after its effect had started,
+/// once, as a part that was left out of the effect at its start.
+fn report_unread(part: &str, error: &anyhow::Error) {
+    static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let line = format!("SWARM_INCOMPLETE {part}: {error:#}");
+    if REPORTED
+        .lock()
+        .map_or(true, |mut reported| reported.insert(line.clone()))
+    {
+        eprintln!("{line}");
+    }
+}
+
+/// Payload of a Swarm sound component. Instances share PCM, never a cursor.
 #[derive(Clone)]
 pub(crate) struct PreparedSwarmSound {
-    voice: Option<Resident>,
+    /// `None` when the mixer quality closes the event.
+    voice: Option<Reading>,
+    ends: bool,
     interval: f32,
     attack_frames: u64,
     release_frames: u64,
@@ -1106,22 +1226,30 @@ pub(crate) struct PreparedSwarmSound {
 impl PreparedSwarmSound {
     /// Whether the voice falls silent without a stop.
     pub(crate) fn ends(&self) -> bool {
-        !self
-            .voice
-            .as_ref()
-            .is_some_and(|voice| voice.playlist || voice.samples.looped)
+        self.ends
+    }
+
+    /// The voice, `None` for an event without one, or the reading to wait for.
+    fn voice(&self) -> std::result::Result<Option<&Resident>, &Reading> {
+        match &self.voice {
+            Some(reading) => reading.get().map(Option::as_ref).ok_or(reading),
+            None => Ok(None),
+        }
     }
 }
 
 impl std::fmt::Debug for PreparedSwarmSound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let voice = self.voice().ok().flatten();
         f.debug_struct("PreparedSwarmSound")
-            .field("gain", &self.voice.as_ref().map(|v| v.gain))
+            .field("gain", &voice.map(|v| v.gain))
             .finish()
     }
 }
 
 impl PreparedSwarmSound {
+    /// Starts an occurrence. While the samples are still being read it counts
+    /// as active, and its voice starts with the first update after that.
     pub(crate) fn start(
         &self,
         mixer: &mut oh_audio::ObjectSounds,
@@ -1130,32 +1258,48 @@ impl PreparedSwarmSound {
         if !position.iter().all(|x| x.is_finite()) {
             return None;
         }
-        let source = audio_position(position);
-        let voice = self.voice.as_ref().filter(|voice| {
-            !voice
-                .spatial
-                .as_ref()
-                .is_some_and(|spatial| mixer.culls(spatial, source))
-        });
-        let started = voice.and_then(|voice| Some((voice, voice.next_clip(None)?)));
-        let handle = match started {
-            Some((voice, clip)) => Some(mixer.play_effect(
-                clip,
-                voice.gain,
-                self.attack_frames,
-                source,
-                voice.spatial.clone(),
-            )?),
-            None => None,
-        };
-        Some(SwarmSoundInstance {
-            handle,
+        let mut instance = SwarmSoundInstance {
+            handle: None,
+            waiting: None,
             interval: self.interval,
             release_frames: self.release_frames,
             elapsed: 0.,
             next_update: 0.,
             position,
-        })
+        };
+        match self.voice() {
+            Ok(Some(voice)) => {
+                instance.handle = self.play(voice, mixer, position)?;
+            }
+            Ok(None) => {}
+            Err(_) => instance.waiting = Some(Box::new(self.clone())),
+        }
+        Some(instance)
+    }
+
+    /// The voice's handle, `None` inside for one that is not to be heard.
+    /// `None` when the mixer refuses it.
+    fn play(
+        &self,
+        voice: &Resident,
+        mixer: &mut oh_audio::ObjectSounds,
+        position: [f32; 3],
+    ) -> Option<Option<u32>> {
+        let source = audio_position(position);
+        if voice
+            .spatial
+            .as_ref()
+            .is_some_and(|spatial| mixer.culls(spatial, source))
+        {
+            return Some(None);
+        }
+        let Some(clip) = voice.next_clip(None) else {
+            return Some(None);
+        };
+        let spatial = voice.spatial.clone();
+        mixer
+            .play_effect(clip, voice.gain, self.attack_frames, source, spatial)
+            .map(Some)
     }
 }
 
@@ -1168,6 +1312,8 @@ pub(crate) fn audio_position([x, y, z]: [f32; 3]) -> [f32; 3] {
 #[derive(Debug)]
 pub(crate) struct SwarmSoundInstance {
     handle: Option<u32>,
+    /// What to play once its samples are read.
+    waiting: Option<Box<PreparedSwarmSound>>,
     release_frames: u64,
     interval: f32,
     elapsed: f32,
@@ -1177,7 +1323,7 @@ pub(crate) struct SwarmSoundInstance {
 
 impl SwarmSoundInstance {
     pub(crate) fn is_active(&self, mixer: &oh_audio::ObjectSounds) -> bool {
-        self.handle.is_some_and(|handle| mixer.is_active(handle))
+        self.waiting.is_some() || self.handle.is_some_and(|handle| mixer.is_active(handle))
     }
 
     pub(crate) fn update(
@@ -1186,6 +1332,18 @@ impl SwarmSoundInstance {
         dt: f32,
         position: [f32; 3],
     ) {
+        if let Some(sound) = &self.waiting {
+            // A sound that does not follow its effect stays where it started.
+            if self.interval > 0. {
+                self.position = position;
+            }
+            let Ok(voice) = sound.voice() else {
+                return;
+            };
+            self.handle = voice.and_then(|v| sound.play(v, mixer, self.position).flatten());
+            self.waiting = None;
+            return;
+        }
         self.elapsed += dt;
         if self.interval <= 0. || self.elapsed <= self.next_update {
             return;
@@ -1232,11 +1390,13 @@ fn envelope_frames(seconds: Option<f32>) -> Result<u64> {
 /// Swarm sound flags leave the voice unchanged. In Steam 1.67.2 the play
 /// message considers only bits 0 and 1. Bit 0 is discarded and bit 1 maps
 /// to property `0x0347538C`, which neither TS3W.exe nor TSLHost.dll reads.
-/// The source position is always sent.
+/// The source position is always sent. The samples are read on another
+/// thread; `part` names the sound in the report of unreadable ones.
 pub(crate) fn prepare_swarm_sound(
-    vfs: &Vfs,
+    vfs: &'static Vfs,
     event: u64,
     location_update_delta: f32,
+    part: String,
 ) -> Result<PreparedSwarmSound> {
     anyhow::ensure!(
         location_update_delta.is_finite(),
@@ -1254,26 +1414,213 @@ pub(crate) fn prepare_swarm_sound(
         if mixer_quality().context("unknown profile audio quality")? < required {
             return Ok(PreparedSwarmSound {
                 voice: None,
+                ends: true,
                 interval: location_update_delta,
                 attack_frames: 0,
                 release_frames: 0,
             });
         }
     }
-    let Source::Resident(voice) = resident_source(vfs, key, &tuning)? else {
-        anyhow::bail!("unsupported Swarm resident sound {event:016X}");
-    };
-    Ok(PreparedSwarmSound {
-        voice: Some(voice),
+    let unsupported = || anyhow::anyhow!("unsupported Swarm resident sound {event:016X}");
+    let outline = outline(vfs, key, &tuning).map_err(|_| unsupported())?;
+    let voice = Reading::default();
+    let prepared = PreparedSwarmSound {
+        voice: Some(Arc::clone(&voice)),
+        ends: !(tuning.out_of_range_fallback.unwrap_or(false)
+            || tuning.out_of_range.unwrap_or(false)),
         interval: location_update_delta,
         attack_frames: envelope_frames(tuning.attack)?,
         release_frames: envelope_frames(tuning.release)?,
-    })
+    };
+    let promise = Promise(voice);
+    read_later(Box::new(move || {
+        // Nobody waits for a visual that was only checked or is gone.
+        if Arc::strong_count(&promise.0) == 1 {
+            return;
+        }
+        match read_samples(vfs, key, &tuning, outline) {
+            Ok(Source::Resident(voice)) => {
+                let _ = promise.0.set(Some(voice));
+            }
+            Ok(_) => report_unread(&part, &anyhow::anyhow!("no voice")),
+            Err(error) => report_unread(&part, &error),
+        }
+    }));
+    Ok(prepared)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Jobs of the reader thread that a test runs when it likes.
+        pub(super) static HELD: RefCell<Option<Vec<Job>>> = const { RefCell::new(None) };
+    }
+
+    /// Event 1 has one short sample; the sample header of event 3 is cut.
+    fn effect_sounds() -> Result<&'static Vfs> {
+        let scratch = tempfile::tempdir()?;
+        let mut package = PackageWriter::new();
+        for (instance, snr) in [(1, short_snr()), (3, vec![4, 0, 0])] {
+            let event = Tgi {
+                instance,
+                ..audio_tuning::event_key("")
+            };
+            let gain = 1f32.to_be_bytes();
+            let record = tuning_record(&[(0x25DF_0108, 0x0D, 0, &gain)]);
+            package.add(event, &record, false)?;
+            let key = Tgi {
+                type_id: AUDIO_SNR,
+                ..event
+            };
+            package.add(key, &snr, false)?;
+        }
+        let file = scratch.path().join("effects.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Box::leak(Box::new(Vfs::new(vec![PackageSource::new(file, 0)])?));
+        // The package stays open once it was read.
+        let event = audio_tuning::event_key("");
+        let resource = vfs.get(&Tgi {
+            instance: 1,
+            ..event
+        });
+        vfs.read(&resource.context("no event")?)?;
+        Ok(vfs)
+    }
+
+    /// Prepares a sound whose samples stay unread until the job runs.
+    fn held(vfs: &'static Vfs, event: u64, interval: f32) -> Result<(PreparedSwarmSound, Job)> {
+        HELD.with(|held| *held.borrow_mut() = Some(Vec::new()));
+        let sound = prepare_swarm_sound(vfs, event, interval, format!("event={event}"));
+        let mut jobs = HELD.with(|held| held.borrow_mut().take().unwrap());
+        Ok((sound?, jobs.pop().context("no reading was queued")?))
+    }
+
+    #[test]
+    fn an_effect_sound_waits_for_its_samples_and_starts_where_the_effect_is() -> Result<()> {
+        let vfs = effect_sounds()?;
+        for (interval, place) in [(0.25, [-4., 6., 5.]), (0., [-1., 3., 2.])] {
+            let (sound, read) = held(vfs, 1, interval)?;
+            assert!(sound.ends());
+            let mut mixer = oh_audio::ObjectSounds::default();
+            let mut voice = sound.start(&mut mixer, [1., 2., 3.]).unwrap();
+            voice.update(&mut mixer, 1., [4., 5., 6.]);
+            // An effect that a script waits for goes on until its sound ends.
+            assert!(voice.is_active(&mixer) && voice.handle.is_none());
+            read();
+            voice.update(&mut mixer, 0., [4., 5., 6.]);
+            let handle = voice.handle.context("the voice did not start")?;
+            assert_eq!(mixer.effect_position(handle), Some(place));
+            assert!(voice.is_active(&mixer));
+            mixer.advance_frames(48_000);
+            mixer.process_completions();
+            assert!(!voice.is_active(&mixer));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_sound_stopped_before_it_is_read_stays_silent() -> Result<()> {
+        let (sound, read) = held(effect_sounds()?, 1, 0.)?;
+        let mut mixer = oh_audio::ObjectSounds::default();
+        for hard in [false, true] {
+            let voice = sound.start(&mut mixer, [0.; 3]).unwrap();
+            voice.stop(&mut mixer, hard);
+        }
+        let mut again = sound.start(&mut mixer, [0.; 3]).unwrap();
+        read();
+        again.update(&mut mixer, 0., [0.; 3]);
+        let first = oh_audio::ObjectSounds::default().play_effect(
+            ResidentPcm::new(vec![0.; 16].into(), 48_000, None).unwrap(),
+            1.,
+            0,
+            [0.; 3],
+            None,
+        );
+        // Only the last start took a voice.
+        assert_eq!(again.handle, first);
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_sound_that_cannot_be_read_ends() -> Result<()> {
+        let vfs = effect_sounds()?;
+        let mut mixer = oh_audio::ObjectSounds::default();
+        for (event, lost) in [(3, false), (1, true)] {
+            let (sound, read) = held(vfs, event, 0.)?;
+            let mut voice = sound.start(&mut mixer, [0.; 3]).unwrap();
+            assert!(voice.is_active(&mixer));
+            if lost {
+                drop(read);
+            } else {
+                read();
+            }
+            voice.update(&mut mixer, 0., [0.; 3]);
+            assert!(!voice.is_active(&mixer));
+            // A later start of the effect does not fail either.
+            let again = sound.start(&mut mixer, [0.; 3]).unwrap();
+            assert!(!again.is_active(&mixer));
+        }
+        Ok(())
+    }
+
+    /// Splits what every start of an effect took for its sound into the part
+    /// that stays in the call and the samples, which are read later.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "reads the installed audio events"]
+    fn installed_effect_sounds_leave_their_samples_to_the_reader() -> Result<()> {
+        let vfs = crate::resources::player_vfs()?;
+        let kind = audio_tuning::event_key("");
+        let (mut events, mut call, mut later) = (0, Vec::new(), Vec::new());
+        for resource in vfs.iter_type(kind.type_id) {
+            let key = resource.tgi();
+            if key.group != kind.group {
+                continue;
+            }
+            HELD.with(|held| *held.borrow_mut() = Some(Vec::new()));
+            let since = std::time::Instant::now();
+            let sound = prepare_swarm_sound(vfs, key.instance, 0.25, String::new());
+            let took = since.elapsed().as_secs_f64() * 1e3;
+            let jobs = HELD.with(|held| held.borrow_mut().take().unwrap());
+            let Ok(sound) = sound else { continue };
+            call.push((took, key.instance));
+            let since = std::time::Instant::now();
+            jobs.into_iter().for_each(|job| job());
+            later.push((since.elapsed().as_secs_f64() * 1e3, key.instance));
+            events += 1;
+            drop(sound);
+        }
+        for (name, times) in [("call", &mut call), ("samples", &mut later)] {
+            times.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let sum: f64 = times.iter().map(|t| t.0).sum();
+            let top: Vec<_> = times
+                .iter()
+                .take(5)
+                .map(|(ms, event)| format!("{ms:.1} ({event:016X})"))
+                .collect();
+            eprintln!(
+                "{events} events, {name}: {sum:.0} ms, longest {}",
+                top.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_reader_thread_outlives_a_panic() {
+        let (sender, results) = mpsc::channel();
+        on_reader_thread(Box::new(|| std::panic::resume_unwind(Box::new(()))));
+        on_reader_thread(Box::new(move || {
+            sender
+                .send(thread::current().name() == Some("effect-sounds"))
+                .unwrap();
+        }));
+        let wait = std::time::Duration::from_secs(30);
+        assert_eq!(results.recv_timeout(wait), Ok(true));
+    }
 
     #[test]
     fn the_sim_shift_follows_voice_pitch_and_age() {
@@ -1353,9 +1700,9 @@ pub(crate) mod tests {
     fn installed_swarm_sound_instances_mix_and_stop_independently() -> Result<()> {
         let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing game dir")?;
         let game = GameInstall::discover_with_user_content(std::path::Path::new(&root), None)?;
-        let vfs = Vfs::new(game.sources().to_vec())?;
-        let sound = prepare_swarm_sound(&vfs, 0x7C97_319A_25C3_9CDA, 0.25)?;
-        assert_eq!(sound.voice.as_ref().unwrap().gain, 0.3);
+        let vfs = Box::leak(Box::new(Vfs::new(game.sources().to_vec())?));
+        let sound = prepare_swarm_sound(vfs, 0x7C97_319A_25C3_9CDA, 0.25, String::new())?;
+        assert_eq!(sound.voice().ok().flatten().unwrap().gain, 0.3);
         let mut mixer = ObjectSounds::default();
         let mut reference = ObjectSounds::default();
         let mut first = sound.start(&mut mixer, [0.; 3]).unwrap();

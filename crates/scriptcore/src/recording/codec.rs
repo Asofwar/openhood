@@ -235,6 +235,28 @@ impl Writer {
 }
 
 #[cfg(test)]
+pub(super) fn sample_clip(frames: u32) -> Result<Vec<u8>> {
+    let profile = Profile {
+        encoding: Encoding::Rgb24,
+        size: [16, 16],
+        fps: 25.,
+        audio: false,
+        adpcm: false,
+        bitrate: 0,
+    };
+    let image = Frame {
+        width: 16,
+        height: 16,
+        rgba: [200, 10, 30, 255].repeat(256),
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut clip = Writer::new(&mut out, &profile, [16, 16])?;
+    clip.write(&mut out, &image, frames, |_, _| Vec::new())?;
+    clip.finish(&mut out)?;
+    Ok(out.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;

@@ -876,6 +876,14 @@ pub(super) fn saved_or_catalog(key: Tgi) -> Result<Option<std::borrow::Cow<'stat
     Ok(find_saved_or_catalog(key)?.map(|(_, data)| data))
 }
 
+/// Whether [`saved_or_catalog`] finds a resource, without reading it.
+pub(super) fn saved_or_catalog_exists(key: Tgi) -> Result<bool> {
+    let vfs = player_vfs()?;
+    Ok(crate::manager_key::candidates(key)
+        .into_iter()
+        .any(|key| crate::save_resource_scope::contains(&key) || vfs.get(&key).is_some()))
+}
+
 /// [`saved_or_catalog`] with the key the resource was found under.
 pub(super) fn find_saved_or_catalog(
     key: Tgi,
