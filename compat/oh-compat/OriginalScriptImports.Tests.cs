@@ -95,6 +95,43 @@ internal static class OriginalScriptImportsTests
         Require(OriginalScriptImports.ReadFastFields(result, table, stream) == 0, "closed stream");
     }
 
+    private static object LayoutOf(Array table)
+    {
+        object layouts = typeof(SerializerBridge).GetField("layouts", BindingFlags.Static | BindingFlags.NonPublic)
+            .GetValue(null);
+        var arguments = new object[] { table, null };
+        Require((bool)layouts.GetType().GetMethod("TryGetValue").Invoke(layouts, arguments), "the table has a layout");
+        return arguments[1];
+    }
+
+    // Every save makes new field tables for the same classes.
+    private static void VerifySharedLayouts()
+    {
+        var first = MakeTable();
+        var second = MakeTable();
+        Require(OriginalScriptImports.LookupFieldOffsets(first) == 13
+            && OriginalScriptImports.LookupFieldOffsets(second) == 13, "two tables of one class");
+        var prefix = Array.CreateInstance(second.GetType().GetElementType(), 2);
+        Array.Copy(second, prefix, 2);
+        var source = new Row { Count = 71, Flag = 5, Index = 9 };
+        uint stream = Create();
+        try
+        {
+            Require(OriginalScriptImports.WriteFastFields(source, first, stream) != 0
+                && OriginalScriptImports.WriteFastFields(source, second, stream) != 0
+                && Position(stream) == 26, "both tables write all fields");
+            Require(OriginalScriptImports.WriteFastFields(source, prefix, stream) != 0
+                && Position(stream) == 31 && Seek(stream, 26, 0) >= 0 && Position(stream) == 26,
+                "a shorter table writes its own fields");
+            var result = new Row { Index = 3 };
+            Require(OriginalScriptImports.ReadFastFields(result, prefix, stream) != 0
+                && result.Count == 71 && result.Flag == 5 && result.Index == 3, "a shorter table reads its own fields");
+        }
+        finally { Close(stream); }
+        Require(ReferenceEquals(LayoutOf(first), LayoutOf(second)), "the same fields are compiled once");
+        Require(!ReferenceEquals(LayoutOf(first), LayoutOf(prefix)), "other fields are compiled for themselves");
+    }
+
     private static void VerifyAssembly()
     {
         var assembly = typeof(Row).Assembly;
@@ -181,6 +218,7 @@ internal static class OriginalScriptImportsTests
         Enable(typeof(SerializerBridge).Assembly.GetType("OpenHood.Compat.DelegateLeaseBridge", true));
         ManagedTaskBridge.EnableLegacyRegistration();
         VerifyFields();
+        VerifySharedLayouts();
         VerifyAssembly();
         VerifyDelegates();
         Require(!OriginalScriptImports.AppendToScriptErrorFile(0, new[] { 'x', '\0', 'z' }),

@@ -23,7 +23,8 @@ use oh_scriptcore::{
     lot_focus::{LiveViewV1, ShownLevel, WallMode},
     saved_camera::{
         CameraBoundsV2, GetCameraBoundsV2, ManualCameraView, ScreenCameraPlanes, SetManualCameraV2,
-        GET_CAMERA_BOUNDS_SYMBOL_V2, SET_MANUAL_CAMERA_SYMBOL_V2,
+        WalkCameraV1, GET_CAMERA_BOUNDS_SYMBOL_V2, SET_MANUAL_CAMERA_SYMBOL_V2,
+        WALK_CAMERA_SYMBOL_V1,
     },
 };
 use oh_ui::{
@@ -39,7 +40,6 @@ use crate::session_chain::Notes;
 use super::{
     device::DeviceLoss,
     event_loop, hud,
-    sims::Focus,
     surface_setup::{self, Repair},
     wgpu, CompletedSavedFrame, SavedCameraProjection, SavedCameraScene, SavedCameraView,
     SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
@@ -121,18 +121,11 @@ impl Surface {
     }
 }
 
-#[derive(Default)]
-struct Follow {
-    selected: Option<u64>,
-    active: Option<(u64, u32)>,
-    /// The last frame looked at the Sim, with or without its model.
-    held: bool,
-}
-
 /// Only the interactive window may replace the current controller view.
 pub(super) struct ManualCamera {
     setter: SetManualCameraV2,
     bounds: GetCameraBoundsV2,
+    walk: WalkCameraV1,
     last: Option<ManualCameraView>,
     // Keep the setter mapped until the window has released its last view.
     _library: Option<Arc<libloading::Library>>,
@@ -146,9 +139,13 @@ impl ManualCamera {
         // SAFETY: as above.
         let bounds = *unsafe { library.get::<GetCameraBoundsV2>(GET_CAMERA_BOUNDS_SYMBOL_V2) }
             .context("find the bounds of the camera")?;
+        // SAFETY: as above.
+        let walk = *unsafe { library.get::<WalkCameraV1>(WALK_CAMERA_SYMBOL_V1) }
+            .context("find the walk of the camera")?;
         Ok(Self {
             setter,
             bounds,
+            walk,
             last: None,
             _library: Some(library),
         })
@@ -204,15 +201,16 @@ pub(super) struct Viewport {
     pose: Option<SavedCameraView>,
     /// The scripts' camera requests when `pose` was read.
     camera_requests: Option<u32>,
+    /// The object that the scripts' camera followed when `pose` was read.
+    pub(super) followed: Option<u64>,
     pub(super) free_camera: bool,
     /// The bounds of the camera at the last frame of the simulation.
     bounds: CameraBoundsV2,
     /// How far the ground raised the last view above `camera`.
     lift: f32,
     manual: Option<ManualCamera>,
-    follow: Option<Follow>,
-    /// The world position of the followed Sim, on whichever lot it is.
-    pub(super) sim_place: Option<[f32; 3]>,
+    /// The player asked for the played Sim. The next step tells the scripts.
+    find_sim: bool,
     floors_below_roof: usize,
     levels: usize,
     /// The last wall tool and level the game reported for this lot.
@@ -338,22 +336,10 @@ impl Viewport {
         Some(self.manual.as_ref()?.last?.pose)
     }
 
-    /// Follows a Sim that the shown lot has no model of.
-    #[cfg(test)]
-    pub(super) fn follow_away(&mut self, sim: u64, place: [f32; 3]) {
-        self.follow = Some(Follow {
-            selected: Some(sim),
-            ..Default::default()
-        });
-        self.sim_place = Some(place);
-    }
-
-    /// The world position of the Sim that the window's own camera is on. It is
-    /// the same whether the shown lot has the Sim's model or not, while the
-    /// camera looks at the middle of a model. The lot to show depends on it.
-    pub(super) fn on_sim(&self) -> Option<[f32; 3]> {
-        self.sim_place
-            .filter(|_| self.follow.as_ref().is_some_and(|follow| follow.held))
+    /// Whether the player has turned the camera at an object that the scripts
+    /// follow. The camera then looks at the object, and so does the lot to show.
+    pub(super) fn turned_at_followed(&self) -> bool {
+        self.free_camera && self.followed.is_some()
     }
 
     /// Shows another lot from the same place. Each lot is drawn in its own
@@ -384,10 +370,6 @@ impl Viewport {
         Ok(())
     }
 
-    pub(super) fn selected_actor(&self) -> Option<u64> {
-        self.follow.as_ref()?.selected
-    }
-
     /// Returns the target, the camera, the building view and whether walls
     /// in front of the cutaway point may be cut. `live` is the game's view of
     /// this lot; without it the keyboard floor shortcuts choose the view.
@@ -397,7 +379,6 @@ impl Viewport {
         &mut self,
         lot: &OpenLot,
         scene: Option<SavedCameraScene>,
-        focus: Option<Focus>,
         live: Option<LiveViewV1>,
         publish: bool,
     ) -> Result<(&RenderTarget, CameraView, BuildingView, bool)> {
@@ -411,6 +392,7 @@ impl Viewport {
             .as_ref()
             .context("live viewport has no render target")?;
         let requests = scene.map(|scene| scene.requests);
+        self.followed = scene.map(|scene| scene.followed).filter(|&id| id != 0);
         let frame = scene.map(|scene| scene.view);
         if let Some(cas) = frame.filter(|f| f.cas != 0) {
             if let Some(manual) = self.manual.as_mut().filter(|_| publish) {
@@ -425,11 +407,6 @@ impl Viewport {
         }
         let frame = frame.map(|frame| frame.optics);
         let pose = frame.map(|frame| frame.pose);
-        // The Sim is on another lot, on its way there or still loading.
-        let away = self
-            .sim_place
-            .filter(|_| focus.is_none() && self.selected_actor().is_some());
-        let held = self.follow.as_ref().is_some_and(|follow| follow.held);
         let local = |point| {
             lot.particle_position(point, false)
                 .map(Vec3::from_array)
@@ -440,90 +417,37 @@ impl Viewport {
         if let Some((camera, (old, new))) = self
             .camera
             .as_mut()
-            .filter(|_| self.free_camera && !held && self.camera_requests == requests)
+            .filter(|_| self.free_camera && self.camera_requests == requests)
             .zip(self.pose.zip(pose))
             .filter(|(_, (old, new))| old != new && shifted(old, new))
         {
             camera.eye += local(new.target)? - local(old.target)?;
             self.pose = pose;
         }
-        // The window's camera is on the followed Sim already.
-        let turned = held && self.camera.is_some();
         // A click on the portrait of a Sim that has not moved asks for the
         // pose the scripts' camera has. The player still expects to see it.
         let asked = self.pose != pose || self.camera_requests != requests;
-        if self.camera.is_none() || away.is_none() && (!held && asked || held && focus.is_none()) {
+        if self.camera.is_none() || asked {
             let mut camera = lot.start;
             if let Some(pose) = pose {
                 camera.aim_at(local(pose.eye)?, local(pose.target)?);
             }
             self.camera = Some(camera);
             self.free_camera = false;
-            if held {
-                self.floors_below_roof = 0;
-            }
         }
         self.pose = pose;
         self.camera_requests = requests;
         self.levels = lot.levels.len();
-        let on_sim = away.is_some() || focus.is_some() && self.selected_actor().is_some();
-        if let Some(follow) = &mut self.follow {
-            follow.held = on_sim;
-        }
-        let view = if let Some((guid, focus)) = self.selected_actor().zip(focus) {
-            let camera = self.camera.as_mut().context("active lot has no camera")?;
-            focus_camera(camera, focus.center, turned)?;
-            self.free_camera = true;
-            self.floors_below_roof = 1 + lot
+        let view = game.unwrap_or_else(|| {
+            match self
                 .levels
-                .iter()
-                .rev()
-                .position(|level| level.id == focus.level)
-                .context("selected Sim has no rendered level")?;
-            let follow = self.follow.as_mut().context("missing Sim camera request")?;
-            if follow.active.replace((guid, focus.level)) != Some((guid, focus.level)) {
-                println!(
-                    "BOOT_STAGE\tLive camera following selected Sim {guid:016X} on level {}",
-                    focus.level
-                );
+                .checked_sub(self.floors_below_roof)
+                .and_then(|i| lot.levels.get(i))
+            {
+                Some(level) => (BuildingView::Cutaway(level.id), true),
+                None => (BuildingView::Exterior, true),
             }
-            game.unwrap_or((BuildingView::WallsDown(focus.level), false))
-        } else if let Some(away) = away {
-            // The window goes after the Sim. The camera's place then chooses
-            // the lot to show, which brings the Sim's model back.
-            let camera = self.camera.as_mut().context("active lot has no camera")?;
-            let feet = lot
-                .particle_position(away, false)
-                .context("cannot place the followed Sim on the shown lot")?;
-            let middle = Vec3::from_array(feet) + Vec3::Y * BODY_MIDDLE;
-            focus_camera(camera, middle, turned)?;
-            self.free_camera = true;
-            self.floors_below_roof = 0;
-            if let Some(follow) = &mut self.follow {
-                if let Some((guid, _)) = follow.active.take() {
-                    println!("BOOT_STAGE\tLive camera going after selected Sim {guid:016X}");
-                }
-            }
-            game.unwrap_or((BuildingView::Exterior, true))
-        } else {
-            if let Some(follow) = &mut self.follow {
-                if follow.active.take().is_some() {
-                    println!(
-                        "BOOT_STAGE\tLive camera waiting for the selected Sim on the active lot"
-                    );
-                }
-            }
-            game.unwrap_or_else(|| {
-                match self
-                    .levels
-                    .checked_sub(self.floors_below_roof)
-                    .and_then(|i| lot.levels.get(i))
-                {
-                    Some(level) => (BuildingView::Cutaway(level.id), true),
-                    None => (BuildingView::Exterior, true),
-                }
-            })
-        };
+        });
         let (view, cut) = view;
         let camera = match (pose, self.free_camera) {
             // Preserve the game's complete view, including near-vertical poses
@@ -653,9 +577,11 @@ impl Viewport {
             let eye = camera.eye;
             if lot_camera_input(ui, response, camera) {
                 // A walk goes on from where the player sees the camera, and
-                // away from a followed Sim.
+                // away from a Sim that the scripts follow.
                 camera.eye.y += std::mem::take(&mut self.lift);
-                self.follow = None;
+                if let Some(manual) = &self.manual {
+                    (manual.walk)();
+                }
             }
             if response.dragged() || camera.eye != eye {
                 self.free_camera = true;
@@ -665,24 +591,35 @@ impl Viewport {
         ui.input_mut(|input| {
             input.keys_down.extend(owned);
             if input.key_pressed(egui::Key::Home) {
-                self.follow = None;
                 self.camera = None;
                 self.floors_below_roof = 0;
                 self.keyboard_floors = false;
                 self.view_revision += 1;
             } else if input.key_pressed(egui::Key::PageDown) {
-                self.follow = None;
                 self.keyboard_floors = true;
                 self.floors_below_roof = (self.floors_below_roof + 1).min(self.levels);
                 self.view_revision += 1;
             } else if input.key_pressed(egui::Key::PageUp) {
-                self.follow = None;
                 self.keyboard_floors = true;
                 self.floors_below_roof = self.floors_below_roof.saturating_sub(1);
                 self.view_revision += 1;
-            } else if input.key_pressed(egui::Key::F) && self.follow.is_none() {
-                self.follow = Some(Follow::default());
-                println!("BOOT_STAGE\tLive camera requested the selected Sim");
+            } else if input.events.iter().any(|event| {
+                // A held key must not begin the follow again and again.
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::F,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            }) {
+                // The scripts move the camera and choose the storey.
+                self.find_sim = true;
+                self.floors_below_roof = 0;
+                self.keyboard_floors = false;
+                self.view_revision += 1;
             }
             // Pause toggles in Gameflow. A held key must not toggle every repeat.
             let speed = |event: &egui::Event| match event {
@@ -729,9 +666,6 @@ fn game_view(
     })
 }
 
-/// Height of the point the camera looks at above the feet of a Sim without a model.
-pub(super) const BODY_MIDDLE: f32 = 0.9;
-
 /// Whether the camera of the scripts only moved, without a turn or a zoom.
 fn shifted(old: &SavedCameraView, new: &SavedCameraView) -> bool {
     let shift = |a: [f32; 3], b: [f32; 3]| Vec3::from_array(b) - Vec3::from_array(a);
@@ -740,25 +674,12 @@ fn shifted(old: &SavedCameraView, new: &SavedCameraView) -> bool {
     turn.length() < 2e-3
 }
 
-/// Looks at a Sim, or goes after it with the player's turn and distance if the
-/// camera is on it already.
-fn focus_camera(camera: &mut LotCamera, center: Vec3, turned: bool) -> Result<()> {
-    ensure!(center.is_finite(), "invalid selected Sim model center");
-    if turned {
-        camera.eye += center - camera.target();
-        return Ok(());
-    }
-    // Keep the user's heading without changing the simulation camera.
-    let back = camera.right().cross(Vec3::Y);
-    camera.aim_at(center + back * 4.5 + Vec3::Y * 2.75, center);
-    Ok(())
-}
-
 pub(crate) trait WindowDriver {
     fn advance(&mut self, speed: i32) -> Result<i64>;
     /// The game's current speed: 0 is a pause, 1 to 4 are Normal to Skip.
     fn current_speed(&mut self) -> Result<i32>;
-    fn selected_actor(&mut self) -> Result<Option<u64>>;
+    /// Has the game's scripts move their camera to the played Sim.
+    fn show_played_sim(&mut self) -> Result<()>;
     /// Tells the game that the player closes the window. The game asks about
     /// the unsaved progress and leaves the scene, or it stays.
     fn ask_to_quit(&mut self) -> Result<()> {
@@ -779,8 +700,8 @@ impl<D: WindowDriver + ?Sized> WindowDriver for &mut D {
         (**self).current_speed()
     }
 
-    fn selected_actor(&mut self) -> Result<Option<u64>> {
-        (**self).selected_actor()
+    fn show_played_sim(&mut self) -> Result<()> {
+        (**self).show_played_sim()
     }
 
     fn ask_to_quit(&mut self) -> Result<()> {
@@ -1050,12 +971,12 @@ impl Steps {
     }
 
     /// Starts the next step and returns its speed command, or -1.
-    fn launch(&mut self, follow: bool) -> Result<i32> {
+    fn launch(&mut self, find_sim: bool) -> Result<i32> {
         let (speed, kept) = {
             let mut speeds = self.link.speeds();
             (speeds.next(), speeds.kept.is_active())
         };
-        self.link.launch(speed, follow, kept)?;
+        self.link.launch(speed, find_sim, kept)?;
         Ok(speed)
     }
 }
@@ -1262,14 +1183,14 @@ impl Session {
 
     /// Starts the next step and returns its speed command, or -1.
     fn start_step(&mut self) -> Result<i32> {
-        let follow = {
+        let find_sim = {
             let mut viewport = self.surface.lock();
             viewport.completed_seconds = None;
-            self.target.is_none() && viewport.follow.is_some()
+            self.target.is_none() && std::mem::take(&mut viewport.find_sim)
         };
         // The step calls back into the render worker. Never wait for Mono
         // while holding the surface it needs to draw the frame.
-        self.steps.launch(follow)
+        self.steps.launch(find_sim)
     }
 
     /// The table's line of a step that no window frame shows. Its size is zero.
@@ -2221,8 +2142,8 @@ pub(super) mod tests {
             fn current_speed(&mut self) -> Result<i32> {
                 anyhow::bail!("a measured session keeps no speed")
             }
-            fn selected_actor(&mut self) -> Result<Option<u64>> {
-                Ok(None)
+            fn show_played_sim(&mut self) -> Result<()> {
+                Ok(())
             }
         }
         let lots = Default::default();
@@ -2303,10 +2224,12 @@ pub(super) mod tests {
             calls.push(unsafe { view.as_ref() }.copied());
             1
         }
+        extern "system" fn walk() {}
         let camera = || {
             Some(ManualCamera {
                 setter: record,
                 bounds: no_bounds,
+                walk,
                 last: None,
                 _library: None,
             })
@@ -2356,7 +2279,7 @@ pub(super) mod tests {
             anyhow::bail!("profiling must never read the interactive speed")
         }
 
-        fn selected_actor(&mut self) -> Result<Option<u64>> {
+        fn show_played_sim(&mut self) -> Result<()> {
             anyhow::bail!("profiling must never request the interactive camera")
         }
     }
@@ -2903,8 +2826,8 @@ pub(super) mod tests {
             self.game.current_speed()
         }
 
-        fn selected_actor(&mut self) -> Result<Option<u64>> {
-            Ok(None)
+        fn show_played_sim(&mut self) -> Result<()> {
+            Ok(())
         }
 
         fn ask_to_quit(&mut self) -> Result<()> {
@@ -3438,25 +3361,6 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn heading_and_offset_are_preserved_as_the_selected_sim_moves() -> Result<()> {
-        let mut camera = LotCamera::facing(Vec3::new(1., 10., 7.), Vec3::new(5., 3., 2.));
-        let heading = camera.right();
-        let start = Vec3::new(8., 0.8, 4.);
-        focus_camera(&mut camera, start, false)?;
-        let eye = camera.eye;
-        for delta in [Vec3::ZERO, Vec3::new(-1., 3., 2.), Vec3::new(8., -1., -5.)] {
-            let center = start + delta;
-            focus_camera(&mut camera, center, false)?;
-            let view = camera.view([1280, 720])?;
-            assert!(Vec3::from_array(view.target()).distance(center) < 0.0001);
-            assert!(camera.right().distance(heading) < 0.0001);
-            assert!(camera.eye.distance(eye + delta) < 0.0001);
-        }
-        assert!(focus_camera(&mut camera, Vec3::NAN, false).is_err());
-        Ok(())
-    }
-
     fn live(tool: u32, current: i32) -> LiveViewV1 {
         LiveViewV1 {
             lot: 7,
@@ -3515,29 +3419,75 @@ pub(super) mod tests {
         assert_eq!(viewport.follow_game(Some(live(301, 1))), Some(live(301, 1)));
     }
 
+    /// The scripts have the camera and choose the storey, whatever the player did before.
     #[test]
-    fn focus_is_opt_in_and_movement_floor_and_home_cancel_it() {
+    fn the_key_of_the_played_sim_asks_the_scripts_once() {
         let mut viewport = Viewport {
             camera: Some(LotCamera::facing(Vec3::Z, Vec3::ZERO)),
             levels: 3,
             ..Default::default()
         };
-        assert!(viewport.follow.is_none());
-        for key in [
-            egui::Key::W,
-            egui::Key::PageDown,
-            egui::Key::PageUp,
-            egui::Key::Home,
-        ] {
+        assert_eq!(viewport.follow_game(Some(live(302, 0))), Some(live(302, 0)));
+        for _ in 0..2 {
+            command(&mut viewport, egui::Key::PageDown);
+            assert_eq!(viewport.follow_game(Some(live(302, 0))), None);
+            assert!(!viewport.find_sim);
+            let camera = viewport.camera.unwrap().eye;
             command(&mut viewport, egui::Key::F);
-            assert_eq!(viewport.selected_actor(), None);
-            viewport.follow.as_mut().unwrap().selected = Some(0xf000_0000_0000_0021);
-            assert_eq!(viewport.selected_actor(), Some(0xf000_0000_0000_0021));
-            command(&mut viewport, key);
-            assert!(viewport.follow.is_none(), "{key:?}");
+            assert!(std::mem::take(&mut viewport.find_sim));
+            // The camera waits for the scripts, the storey is theirs again.
+            assert_eq!(viewport.camera.unwrap().eye, camera);
+            assert_eq!(viewport.floors_below_roof, 0);
+            assert_eq!(viewport.follow_game(Some(live(302, 0))), Some(live(302, 0)));
         }
-        assert!(viewport.camera.is_none());
-        assert_eq!(viewport.floors_below_roof, 0);
+    }
+
+    #[test]
+    fn a_held_key_of_the_played_sim_asks_once() {
+        let ctx = egui::Context::default();
+        let mut viewport = Viewport::default();
+        send_key(&ctx, &mut viewport, press(egui::Key::F));
+        assert!(std::mem::take(&mut viewport.find_sim));
+        send_key(&ctx, &mut viewport, press(egui::Key::F));
+        assert!(!viewport.find_sim);
+    }
+
+    #[test]
+    fn a_walk_of_the_camera_tells_the_game_and_a_turn_or_a_floor_does_not() {
+        thread_local!(static WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        unsafe extern "C" fn accept(_: *const ManualCameraView) -> i32 {
+            1
+        }
+        extern "system" fn bounds(
+            _: Option<&SavedCameraView>,
+            _: Option<&mut CameraBoundsV2>,
+        ) -> i32 {
+            0
+        }
+        extern "system" fn walk() {
+            WALKS.set(WALKS.get() + 1);
+        }
+        let mut viewport = Viewport {
+            camera: Some(LotCamera::facing(Vec3::Z, Vec3::ZERO)),
+            manual: Some(ManualCamera {
+                setter: accept,
+                bounds,
+                walk,
+                last: None,
+                _library: None,
+            }),
+            levels: 3,
+            ..Default::default()
+        };
+        for (key, walks) in [
+            (egui::Key::F, 0),
+            (egui::Key::PageDown, 0),
+            (egui::Key::W, 1),
+            (egui::Key::Home, 1),
+        ] {
+            command(&mut viewport, key);
+            assert_eq!(WALKS.get(), walks, "{key:?}");
+        }
     }
 
     #[test]
@@ -3562,13 +3512,13 @@ pub(super) mod tests {
             eye: [8., 10., 12.],
             target: [0., 0., 0.],
         };
-        let sim = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        let sim = viewport.prepare(&lot, Some(scene), None, true)?.1;
         // Forty clicks of the wheel end in front of the Sim.
         for _ in 0..40 {
             viewport.camera.as_mut().unwrap().wheel(1.);
         }
         viewport.free_camera = true;
-        let away = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        let away = viewport.prepare(&lot, Some(scene), None, true)?.1;
         let eye = Vec3::from_array(away.eye());
         assert!((eye.length() - 2.5).abs() < 1e-3, "{eye}");
         assert!(eye.y > 0. && Vec3::from_array(away.target()).length() < 1e-3);
@@ -3576,23 +3526,18 @@ pub(super) mod tests {
         for _ in 0..40 {
             viewport.camera.as_mut().unwrap().wheel(-1.);
         }
-        let far = Vec3::from_array(
-            viewport
-                .prepare(&lot, Some(scene), None, None, true)?
-                .1
-                .eye(),
-        );
+        let far = Vec3::from_array(viewport.prepare(&lot, Some(scene), None, true)?.1.eye());
         assert!((far.length() - 30.).abs() < 1e-3, "{far}");
         // A hill raises the eye together with the target, and leaves no trace.
         viewport.bounds.lowest = far.y + 2.;
-        let hill = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        let hill = viewport.prepare(&lot, Some(scene), None, true)?.1;
         assert!((hill.eye()[1] - far.y - 2.).abs() < 1e-3);
         assert!((hill.target()[1] - 2.).abs() < 1e-3);
         viewport.bounds.lowest = f32::NEG_INFINITY;
-        let flat = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        let flat = viewport.prepare(&lot, Some(scene), None, true)?.1;
         assert!(Vec3::from_array(flat.eye()).distance(far) < 1e-3);
         scene.requests += 1;
-        let back = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        let back = viewport.prepare(&lot, Some(scene), None, true)?.1;
         assert_eq!((back.eye(), back.target()), (sim.eye(), sim.target()));
         assert!(!viewport.free_camera);
         Ok(())
@@ -3608,26 +3553,6 @@ pub(super) mod tests {
         ));
         assert!(!shifted(&old, &pose([1008.4, 60., 1012.], old.target)));
         assert!(!shifted(&old, &pose(old.eye, [1000., 50., 1000.1])));
-    }
-
-    #[test]
-    fn a_followed_sim_keeps_the_turn_of_the_player() -> Result<()> {
-        let mut camera = LotCamera::facing(Vec3::Z, Vec3::ZERO);
-        focus_camera(&mut camera, Vec3::ZERO, false)?;
-        camera.keep_target(OrbitLimits {
-            distances: [2.5, 30.],
-            pitch: [-1.4, 0.],
-            horizon: 0.,
-            click: [0.5, 0.5],
-            growth: 0.3,
-        });
-        camera.look(200., 30.);
-        let offset = camera.eye;
-        let sim = Vec3::new(3., 0.5, -7.);
-        focus_camera(&mut camera, sim, true)?;
-        assert!(camera.target().distance(sim) < 1e-4);
-        assert!((camera.eye - sim).distance(offset) < 1e-4);
-        Ok(())
     }
 
     #[test]
@@ -3648,6 +3573,7 @@ pub(super) mod tests {
         unsafe extern "C" fn accept(_: *const ManualCameraView) -> i32 {
             1
         }
+        extern "system" fn stay() {}
         let renderer = SavedSceneRenderer::open()?;
         let mut lot = open_courtyard(
             demo::courtyard(),
@@ -3663,6 +3589,7 @@ pub(super) mod tests {
             manual: Some(ManualCamera {
                 setter: accept,
                 bounds: slope,
+                walk: stay,
                 last: None,
                 _library: None,
             }),
@@ -3673,7 +3600,9 @@ pub(super) mod tests {
             eye: [0., 3., 12.],
             target: [0., 1., 0.],
         };
-        viewport.prepare(&lot, Some(scene), None, None, true)?;
+        scene.followed = 42;
+        viewport.prepare(&lot, Some(scene), None, true)?;
+        assert!(!viewport.turned_at_followed());
         viewport.free_camera = true;
         let distance = Vec3::new(0., 2., 12.).length();
         let mut raised = 0;
@@ -3684,8 +3613,8 @@ pub(super) mod tests {
             pose.target[2] += 0.1;
             let sim = Vec3::from_array(pose.target);
             viewport.camera.as_mut().unwrap().look(-10., 0.);
-            let view = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
-            assert!(viewport.free_camera, "step {step}");
+            let view = viewport.prepare(&lot, Some(scene), None, true)?.1;
+            assert!(viewport.turned_at_followed(), "step {step}");
             let (eye, target) = (Vec3::from_array(view.eye()), view.target());
             assert!(eye.y >= eye.x / 2. + 0.499, "step {step}: {eye}");
             assert!((eye.distance(target.into()) - distance).abs() < 1e-3);
@@ -3698,51 +3627,6 @@ pub(super) mod tests {
         let camera = viewport.camera.unwrap();
         let sim = Vec3::from_array(scene.view.optics.pose.target);
         assert!(camera.target().distance(sim) < 1e-3, "{}", camera.target());
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires a wgpu adapter, uses only a synthetic lot and selection"]
-    fn focus_waits_for_a_ready_model_and_returns_to_the_lot_view_on_loss() -> Result<()> {
-        let renderer = SavedSceneRenderer::open()?;
-        let lot = open_courtyard(
-            demo::courtyard(),
-            (&renderer.device, &renderer.queue),
-            &renderer.preview,
-        )?;
-        let mut viewport = Viewport {
-            image: Some((
-                RenderTarget::new(&renderer.device, [320, 180]),
-                egui::TextureId::default(),
-            )),
-            ..Default::default()
-        };
-        let (_, saved, view, _) = viewport.prepare(&lot, None, None, None, true)?;
-        assert_eq!(view, BuildingView::Exterior);
-        command(&mut viewport, egui::Key::F);
-        viewport.follow.as_mut().unwrap().selected = Some(42);
-        let (_, waiting, view, _) = viewport.prepare(&lot, None, None, None, true)?;
-        assert_eq!(waiting.eye(), saved.eye());
-        assert_eq!(view, BuildingView::Exterior);
-        let point = Focus {
-            center: Vec3::new(3., 1., 4.),
-            level: lot.levels[0].id,
-        };
-        let (_, followed, view, _) = viewport.prepare(&lot, None, Some(point), None, true)?;
-        assert_eq!(view, BuildingView::WallsDown(point.level));
-        assert!(Vec3::from_array(followed.target()).distance(point.center) < 0.0001);
-        let (_, missing, view, _) = viewport.prepare(&lot, None, None, None, true)?;
-        assert_eq!(missing.eye(), saved.eye());
-        assert_eq!(view, BuildingView::Exterior);
-        assert_eq!(viewport.selected_actor(), Some(42));
-        let (_, _, view, _) = viewport.prepare(&lot, None, Some(point), None, true)?;
-        assert_eq!(view, BuildingView::WallsDown(point.level));
-        command(&mut viewport, egui::Key::Home);
-        let (_, restored, view, _) = viewport.prepare(&lot, None, None, None, true)?;
-        assert_eq!(restored.target(), saved.target());
-        assert_eq!(restored.eye(), saved.eye());
-        assert_eq!(view, BuildingView::Exterior);
-        assert!(viewport.follow.is_none());
         Ok(())
     }
 
@@ -3783,7 +3667,7 @@ pub(super) mod tests {
                 // A slow step: the window must keep producing frames meanwhile.
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 let mut viewport = surface.lock();
-                let (target, camera, view, _) = viewport.prepare(&lot, None, None, None, true)?;
+                let (target, camera, view, _) = viewport.prepare(&lot, None, None, true)?;
                 assert_eq!(view, BuildingView::Exterior);
                 assert_eq!(target.size, [320, 180]);
                 let (status, _) = lot.draw(
@@ -3890,7 +3774,6 @@ pub(super) mod tests {
             lot: 7,
             door_rule: 0,
             camera: None,
-            focus: None,
             // The wall mode cached from the live frame, not read from the DLL.
             live_view: Some(live(302, 0)),
             roofs: RoofVisibility::ExteriorOnly,

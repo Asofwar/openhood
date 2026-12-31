@@ -308,8 +308,12 @@ fn queue_with(windows: &Mutex<WindowRegistry>, input: UiMouseV1) -> i32 {
     // A drag of a build or buy tool must not turn the manual camera.
     let tool = input.kind == DOWN && input.key == 1000 && crate::user_tools::has_tool();
     let mut r = lock(windows);
-    let owned =
-        tool || matches!(input.kind, DOWN | UiMouseV1::WHEEL) && r.hud_press(input.position);
+    let owned = tool
+        || match input.kind {
+            DOWN => r.hud_press(input.position),
+            UiMouseV1::WHEEL => r.hud_wheel(input.position),
+            _ => false,
+        };
     r.input.queue.push(Packet::Mouse(input));
     1 + i32::from(owned)
 }
@@ -318,14 +322,48 @@ impl WindowRegistry {
     /// An immediate, geometric hint for the manual camera. Script hit tests
     /// and all event dispatch stay on the managed frame thread.
     fn hud_press(&self, position: [f32; 2]) -> bool {
+        self.hud_target(position).is_some()
+    }
+
+    /// The window of the HUD that gets a press or a notch, the scene excluded.
+    fn hud_target(&self, position: [f32; 2]) -> Option<u32> {
         let target = self.input.slots[MOUSE].capture.or_else(|| {
             let [_, _, w, h] = hud::display_area(self)?;
             self.modal_target(hud::window_at(self, [position[0] * w, position[1] * h]))
         });
-        target
-            .filter(|&handle| handle != MAIN_WINDOW)
-            .and_then(|handle| self.windows.get(&handle))
-            .is_some_and(|w| w.custom != SCENE_CUSTOM_CONTROL)
+        target.filter(|handle| {
+            *handle != MAIN_WINDOW
+                && self
+                    .windows
+                    .get(handle)
+                    .is_some_and(|w| w.custom != SCENE_CUSTOM_CONTROL)
+        })
+    }
+
+    /// The camera listens at the main window. A notch gets there from a window
+    /// of the HUD only when every window on the way lets it through and none
+    /// can use it. A handler may refuse the notch, but only the script knows.
+    fn hud_wheel(&self, position: [f32; 2]) -> bool {
+        let Some(mut handle) = self.hud_target(position) else {
+            return false;
+        };
+        if self.input.slots[MOUSE].capture.is_some() || !self.modals.is_empty() {
+            return true;
+        }
+        while handle != MAIN_WINDOW {
+            let parent = self
+                .windows
+                .get(&handle)
+                .filter(|w| {
+                    w.flags & PROPAGATE != 0
+                        && !w.events.contains(&UiMouseV1::WHEEL)
+                        && matches!(family(w), Family::Window | Family::Button | Family::Text)
+                })
+                .and_then(|w| w.parent);
+            let Some(parent) = parent else { return true };
+            handle = parent;
+        }
+        false
     }
 }
 

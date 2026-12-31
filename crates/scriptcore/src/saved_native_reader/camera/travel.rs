@@ -164,6 +164,52 @@ fn clamp_view(
     Some(map)
 }
 
+/// The centre of a view of an object that is followed. `sight` leads from the
+/// centre to the eye. As in the original, a camera that is not locked looks
+/// above the origin of the object, and the ground raises eye and centre together.
+/// It starts from the object each time, so a hill leaves no trace.
+pub(super) fn follow_centre(reader: &Reader, object: [f32; 3], sight: [f32; 3]) -> [f32; 3] {
+    let Some(t) = reader
+        .camera_tuning
+        .get(&0)
+        .map(|t| t.values.as_slice())
+        .filter(|t| t.len() == 95)
+    else {
+        return object;
+    };
+    let free = !reader.camera_controls.locked;
+    let mut target = object;
+    if free {
+        target[1] += t[45];
+    }
+    let eye = std::array::from_fn(|i| target[i] + sight[i]);
+    // The floors that are shown count, so that a Sim in a basement stays in view.
+    let view = SavedCameraView { eye, target };
+    if let Some(ground) = super::super::ambience::eye_ground(reader, &view) {
+        let y = if free && !reader.camera_map {
+            (target[1] * t[88] + eye[1] * (1. - t[88])).min(eye[1])
+        } else {
+            eye[1]
+        };
+        target[1] += (ground + t[46] - y).max(0.);
+    }
+    target
+}
+
+/// Moves the end of a running move to where the followed object is now. The
+/// view does not jump to an object that walks on during the move.
+pub(super) fn redirect_to(reader: &mut Reader, target: [f32; 3]) -> bool {
+    let Some(mut travel) = reader.camera_travel else {
+        return false;
+    };
+    let end = &mut travel.to;
+    let sight = std::array::from_fn(|i| end.eye[i] - end.target[i]);
+    end.target = follow_centre(reader, target, sight);
+    end.eye = std::array::from_fn(|i| end.target[i] + sight[i]);
+    reader.camera_travel = Some(travel);
+    true
+}
+
 pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedCameraView) -> bool {
     let Some(&duration) = reader.camera_tuning.get(&0).and_then(|t| t.values.get(93)) else {
         return false;
@@ -187,6 +233,11 @@ pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedC
         carries_eye: false,
     });
     true
+}
+
+#[cfg(all(test, native_stubs))]
+pub(super) fn end(reader: &Reader) -> Option<SavedCameraView> {
+    reader.camera_travel.map(|travel| travel.to)
 }
 
 /// Changes where a move of the eye ends instead of starting an orbit curve.
@@ -321,6 +372,8 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             carries_eye,
         });
         reader.camera_transition.clear_sky();
+        // A follow leaves the mode to the orbit, which can be on its way down.
+        let mode = if following { reader.camera_map } else { mode };
         let changed = reader.camera_map != mode;
         reader.camera_map = mode;
         changed.then_some(mode)

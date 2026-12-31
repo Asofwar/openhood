@@ -76,8 +76,34 @@ impl Router<'_> {
         let inside = valid
             && (0.0..=right - l).contains(&local[0])
             && (0.0..=bottom - t).contains(&local[1])
+            && !w.past_hit_mask(local)
             && !r.passes_grid_margin(handle, local);
         Some((w.flags, local, inside))
+    }
+}
+
+impl Window {
+    /// The edges of a window take the pointer. A standard drawable with a hit
+    /// mask is asked too, in whole pixels, and its mask ends before the right
+    /// and the bottom edge. `MapviewHoverButton` relies on this: it appears
+    /// with its bottom edge at the pointer, which stays on the scene.
+    pub(in crate::windows) fn past_hit_mask(&self, point: [f32; 2]) -> bool {
+        /// Covers the rounding of the way from the screen to the window.
+        const ROUNDING: f32 = 1. / 64.;
+        let Some(PropertyValue::Drawable(drawable)) = self.properties.get(&DRAWABLE_PROPERTY)
+        else {
+            return false;
+        };
+        let masked = drawable.class == image_frame::STANDARD
+            && drawable
+                .images
+                .get(&images::HIT_MASK)
+                .and_then(|slots| slots.first())
+                .is_some_and(|slot| matches!(slot, ImageSlot::Key(_) | ImageSlot::Object(_)));
+        let Some([l, t, r, b]) = self.actual.filter(|_| masked) else {
+            return false;
+        };
+        (point[0] + ROUNDING).floor() >= r - l || (point[1] + ROUNDING).floor() >= b - t
     }
 }
 

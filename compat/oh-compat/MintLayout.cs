@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using Mono.Collections.Generic;
@@ -28,6 +29,8 @@ namespace OpenHood.Compat
         private readonly HashSet<int> blockStarts = new HashSet<int>();
         private readonly Dictionary<int, Slot[]> entryStacks = new Dictionary<int, Slot[]>();
         private readonly List<Slot> stack = new List<Slot>();
+        // Boxes of value types that another assembly defines, by offset.
+        private readonly List<KeyValuePair<int, string>> foreignBoxes = new List<KeyValuePair<int, string>>();
         private readonly List<string> approximations = new List<string>();
         private int words;
         private int lastStart = -1;
@@ -75,6 +78,21 @@ namespace OpenHood.Compat
         public bool TryGetReturn(Instruction instruction, out int word)
         {
             return returns.TryGetValue(instruction.Offset, out word);
+        }
+
+        /// <summary>
+        /// Tells whether an earlier version of this model could have saved the word for a call. It
+        /// gave a box of a foreign value type no words until a signature had named the type.
+        /// </summary>
+        public bool WasReturn(Instruction instruction, long word)
+        {
+            int current;
+            if (!returns.TryGetValue(instruction.Offset, out current) || word >= current)
+                return false;
+            var missing = new HashSet<long> { 0 };
+            foreach (var type in foreignBoxes.Where(box => box.Key < instruction.Offset).GroupBy(box => box.Value))
+                missing.UnionWith(missing.Select(count => count + 2 * type.Count()).ToList());
+            return missing.Contains(current - word);
         }
 
         /// <summary>Gets the number of evaluation stack items before a translated instruction.</summary>
@@ -448,8 +466,13 @@ namespace OpenHood.Compat
                 case Code.Box:
                     // Boxing an instantiated reference type leaves the reference unchanged.
                     Pop();
-                    if (!IsReference((TypeReference)instruction.Operand))
+                    var boxed = (TypeReference)instruction.Operand;
+                    if (!IsReference(boxed))
+                    {
                         words += 2;
+                        if (boxed.GetType() == typeof(TypeReference))
+                            foreignBoxes.Add(new KeyValuePair<int, string>(instruction.Offset, boxed.FullName));
+                    }
                     Push(Kind.O);
                     return 0;
                 case Code.Unbox:
@@ -962,9 +985,9 @@ namespace OpenHood.Compat
                 return KindOf(type) == Kind.O;
             switch (type.MetadataType)
             {
-                case MetadataType.String: case MetadataType.Object: case MetadataType.Class: case MetadataType.Array:
+                case MetadataType.String: case MetadataType.Object: case MetadataType.Array:
                     return true;
-                case MetadataType.GenericInstance:
+                case MetadataType.Class: case MetadataType.GenericInstance:
                     return KindOf(type) == Kind.O && !type.IsValueType;
             }
             return false;
@@ -1021,6 +1044,8 @@ namespace OpenHood.Compat
                 return Kind.MP;
             if (type.IsPointer || type.IsFunctionPointer)
                 return Kind.I4;
+            // Cecil calls a foreign type a class until it reads a signature that names it as a
+            // value, so only the definition below gives the same answer every time.
             switch (type.MetadataType)
             {
                 case MetadataType.Boolean: case MetadataType.Char: case MetadataType.SByte: case MetadataType.Byte:
@@ -1031,7 +1056,7 @@ namespace OpenHood.Compat
                     return Kind.I8;
                 case MetadataType.Single: case MetadataType.Double:
                     return Kind.R8;
-                case MetadataType.String: case MetadataType.Object: case MetadataType.Class: case MetadataType.Array:
+                case MetadataType.String: case MetadataType.Object: case MetadataType.Array:
                     return Kind.O;
                 case MetadataType.Void:
                     return Kind.O;

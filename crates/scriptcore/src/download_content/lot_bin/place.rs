@@ -465,7 +465,7 @@ mod tests {
                     floors.wall_graph_edges()?;
                     crate::save_handles::room_at_lot_tile(&next, lot, [1, 1], 0, 3)?;
                     let [x, _, z] = parse_description(&dst)?.origin;
-                    crate::save_handles::lot_surface(&next, lot, [x, z], &mut |_| Ok(None))?;
+                    crate::save_handles::lot_surface(&*next, lot, [x, z], &mut |_| Ok(None))?;
                     Ok(())
                 };
                 if let Err(error) = building() {

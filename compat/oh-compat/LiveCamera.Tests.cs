@@ -27,6 +27,7 @@ public static class LiveCameraTests
         view.SetValue(null, Delegate.CreateDelegate(view.FieldType, typeof(LiveCameraTests).GetMethod("View", Any)));
         VerifyHourlyLine();
         VerifyPlayedSim();
+        VerifyKey();
         VerifyNamedSims();
         VerifyLeavingSim();
         VerifyEventSims();
@@ -108,6 +109,56 @@ public static class LiveCameraTests
         Observe(camera, 14);
         Sims3.SimIFace.Simulator.RunTasks();
         Require(Camera.Followed == 0x22, "follow the new selection");
+        PlumbBob.SelectedActor = null;
+    }
+
+    // The key that finds the played Sim: one call for each press, and the camera
+    // is then free until the next one. The game clock may stand still.
+    private static void VerifyKey()
+    {
+        object camera = Start();
+        Show(camera);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Calls == 0, "no call without a Sim");
+        PlumbBob.SelectedActor = LotManager.Actors[0];
+        foreach (var other in new[] { Sims3.SimIFace.CameraControllerType.CAS, Sims3.SimIFace.CameraControllerType.Video })
+        {
+            Sims3.SimIFace.CameraController.Type = other;
+            Show(camera);
+            Sims3.SimIFace.Simulator.RunTasks();
+            Sims3.SimIFace.CameraController.Type = Sims3.SimIFace.CameraControllerType.Main;
+            Sims3.SimIFace.Simulator.RunTasks();
+            Require(Camera.Calls == 0, "no call under another camera, nor after it");
+        }
+        Show(camera);
+        Show(camera);
+        Require(Sims3.SimIFace.Simulator.Tasks.Count == 1 && Camera.Calls == 0, "one call, from a script task");
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Calls == 1 && Camera.Followed == 0x21, "the game's own follow");
+        Camera.Followed = 0;
+        Observe(camera, 2);
+        Observe(camera, 4);
+        Require(Sims3.SimIFace.Simulator.Tasks.Count == 0, "the player may leave the Sim");
+        Show(camera);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Calls == 2 && Camera.Followed == 0x21, "the key works again");
+        LotManager.Actors[0].InWorld = false;
+        Show(camera);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Calls == 2, "nothing for a Sim outside the world");
+        LotManager.Actors[0].InWorld = true;
+
+        // Beside a developer request for another Sim, which stays in force.
+        camera = Start();
+        Follow(camera, 0x22, null);
+        Observe(camera, 0);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Show(camera);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Followed == 0x21, "the played Sim for the key");
+        Observe(camera, 2);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Followed == 0x22, "the requested Sim again");
         PlumbBob.SelectedActor = null;
     }
 
@@ -223,11 +274,15 @@ public static class LiveCameraTests
         var sim = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
         var description = gameplay.GetType("Sims3.Gameplay.CAS.SimDescription", true);
         Require(gameplay.GetType("Sims3.Gameplay.Core.Camera", true).GetMethod("LockToSim", new[] { sim }) != null, "LockToSim");
+        Require(sim.GetProperty("InWorld", Any).PropertyType == typeof(bool), "InWorld");
         Require(sim.GetProperty("LotCurrent", Any) != null && sim.GetProperty("Level", Any).PropertyType == typeof(int), "the storey");
         Require(gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true).GetProperty("SelectedActor", Any) != null
             && gameplay.GetType("Sims3.Gameplay.Core.LotManager", true).GetProperty("Actors", Any) != null, "the Sims");
         Require(sim.GetProperty("SimDescription", Any) != null && sim.GetProperty("ObjectId", Any) != null
             && description.GetProperty("FullName", Any) != null && description.GetProperty("FirstName", Any) != null, "the name");
+        var controller = simInterface.GetType("Sims3.SimIFace.CameraController", true)
+            .GetMethod("GetControllerType", Type.EmptyTypes).ReturnType;
+        Require((int)Enum.Parse(controller, "Main") == 1, "the main camera");
         Require(simInterface.GetType("Sims3.SimIFace.ObjectGuid", true).GetField("mValue", Any) != null
             && simInterface.GetType("Sims3.SimIFace.Simulator", true).GetMethod("AddObject", new[] { typeof(object) }) != null
             && gameplay.GetType("Sims3.Gameplay.OneShotFunctionTask", true)
@@ -248,6 +303,11 @@ public static class LiveCameraTests
     private static void Follow(object camera, ulong id, string name)
     {
         Watched.GetMethod("Follow", Any).Invoke(camera, new object[] { typeof(LiveCameraTests).Assembly, id, name });
+    }
+
+    private static void Show(object camera)
+    {
+        Watched.GetMethod("ShowPlayed", Any).Invoke(camera, new object[] { typeof(LiveCameraTests).Assembly });
     }
 
     private static void Observe(object camera, long elapsed)
@@ -279,6 +339,14 @@ namespace Sims3.SimIFace
     public struct ObjectGuid
     {
         public ulong mValue;
+    }
+
+    public enum CameraControllerType { Fly, Main, MainOld, Debug, CAS, Video }
+
+    public static class CameraController
+    {
+        public static CameraControllerType Type = CameraControllerType.Main;
+        public static CameraControllerType GetControllerType() { return Type; }
     }
 
     public static class Simulator
@@ -325,12 +393,14 @@ namespace Sims3.Gameplay.Actors
         {
             ObjectId = new SimIFace.ObjectGuid { mValue = id };
             SimDescription = new Description { FirstName = first, FullName = first + " " + last };
+            InWorld = true;
         }
 
         public SimIFace.ObjectGuid ObjectId { get; private set; }
         public Description SimDescription { get; private set; }
         public object LotCurrent { get; set; }
         public int Level { get; set; }
+        public bool InWorld { get; set; }
     }
 }
 

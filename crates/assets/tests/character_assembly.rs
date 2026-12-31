@@ -182,7 +182,7 @@ fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<
     .collect();
     spec.morphs.extend([
         ("body".into(), 0.5),
-        ("face".into(), -1.0),
+        ("face".into(), 1.0),
         ("different_ids".into(), 1.0),
         ("empty_level".into(), 1.0),
         ("missing".into(), 1.0),
@@ -192,7 +192,7 @@ fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<
     assert_eq!(find(BODY).positions[0], [0.25, 0., 0.]);
     assert_eq!(find(BODY).positions[1], [1., 0., 0.]);
     assert_eq!(find(BODY).normals.as_ref().unwrap()[0], [0., 0.25, 1.]);
-    assert_eq!(find(HEAD).positions[0], [0., 1.75, 0.]);
+    assert_eq!(find(HEAD).positions[0], [0., 2.25, 0.]);
     assert_eq!(find(ACCESSORY).positions[0], [0., 1., 0.]);
     assert!(output
         .issues
@@ -238,10 +238,24 @@ fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<
         [0., 2., 0.]
     );
     assert!(neutral.issues.is_empty());
-    spec.morphs.insert("face".into(), f32::NAN);
-    assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
-    spec.morphs.insert("face".into(), -1.1);
-    assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
+    // A weight beyond the end of the slider moves the vertices in proportion.
+    spec.morphs.insert("face".into(), 1.05);
+    let beyond = deform(&vfs, &scene, &spec, &bindings)?;
+    let face = beyond.meshes.iter().find(|mesh| mesh.part == HEAD).unwrap();
+    assert_eq!(face.positions[0], [0., 2.2625, 0.]);
+    // A negative weight is no weight for the vertices.
+    spec.morphs.insert("face".into(), -1.);
+    let negative = deform(&vfs, &scene, &spec, &bindings)?;
+    let face = negative
+        .meshes
+        .iter()
+        .find(|mesh| mesh.part == HEAD)
+        .unwrap();
+    assert_eq!(face.positions[0], [0., 2., 0.]);
+    for weight in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        spec.morphs.insert("face".into(), weight);
+        assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
+    }
     Ok(())
 }
 

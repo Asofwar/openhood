@@ -61,6 +61,13 @@ namespace StackFixture
             Journal.Lines.Add("woke " + left);
         }
 
+        public static void Named()
+        {
+            object day = DayOfWeek.Monday;
+            Wait(4);
+            Journal.Lines.Add("named " + day);
+        }
+
         public static void Guarded()
         {
             try
@@ -164,6 +171,7 @@ public static class SavedTaskStackTests
         ContinuesNestedFramesWithReferencesAndFinally();
         ContinuesGenericFrame();
         ContinuesDelegateInvocations();
+        ContinuesWordOfEarlierSave();
         RejectsUnsupportedFrames();
         return 0;
     }
@@ -346,6 +354,34 @@ public static class SavedTaskStackTests
         StackFixture.Journal.Lines.Clear();
         stack.Run();
         Expect(new[] { "woke 3", "count 8 total 12" }, "the reference and the result pass through the delegate frame");
+    }
+
+    // Earlier saves counted no words for the box of an enum that another assembly defines.
+    private static void ContinuesWordOfEarlierSave()
+    {
+        var named = typeof(StackFixture.Walker).GetMethod("Named");
+        var wait = typeof(StackFixture.Walker).GetMethod("Wait");
+        var namedValues = Locals(named, 0, new Dictionary<Type, object> { { typeof(object), DayOfWeek.Monday } });
+        var waitValues = Locals(wait, 1, new Dictionary<Type, object> { { typeof(int), 4 } });
+        waitValues[0] = 4L;
+        foreach (uint missing in new uint[] { 0, 2, 1 })
+        {
+            string reason;
+            var stack = SavedTaskStack.Create(new[]
+            {
+                new SavedTaskFrame(named, WordAfter(named, "Wait") - missing, null, namedValues, null),
+                new SavedTaskFrame(wait, WordAfter(wait, "Sleep"), null, waitValues, null),
+            }, Original, out reason);
+            if (missing == 1)
+            {
+                Require(stack == null && reason.Contains("matches no call"), "another word is rejected: " + reason);
+                continue;
+            }
+            Require(stack != null, "a word less " + missing + " is accepted: " + reason);
+            StackFixture.Journal.Lines.Clear();
+            stack.Run();
+            Expect(new[] { "woke 4", "named Monday" }, "the frame continues after its call");
+        }
     }
 
     private static void RejectsUnsupportedFrames()

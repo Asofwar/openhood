@@ -1,6 +1,6 @@
 //! Shapes that stand on another lot or level than the one they were saved on.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ObjectShape, Reference, ShapeGroup};
 
@@ -333,7 +333,7 @@ impl SavedWorldRouting {
     }
 
     /// Shapes registered on another lot or level than their saved ones.
-    pub(crate) fn settled(&self) -> &HashMap<u64, Settled> {
+    pub(crate) fn settled(&self) -> &HashMap<u64, Arc<Settled>> {
         &self.settled
     }
 
@@ -385,11 +385,12 @@ impl SavedWorldRouting {
             geometry,
             entries,
         };
-        if self.settled.get(&owner) == Some(&settled) && !self.stale_shapes.contains(&owner) {
+        let known = self.settled.get(&owner).map(|known| &**known);
+        if known == Some(&settled) && !self.stale_shapes.contains(&owner) {
             return Ok(());
         }
         self.mark_shapes_stale(owner);
-        self.settled.insert(owner, settled);
+        self.settled.insert(owner, settled.into());
         // The world reads the kind of the owner here and the shapes above.
         // The saved shapes of a saved object may come back.
         let saved = self.world_shapes.get(&owner);
@@ -539,7 +540,7 @@ impl SavedWorldRouting {
         self.removed_owners.remove(&key);
         self.mark_shapes_stale(key);
         let settled = Settled::private(guid, (lot, level), vec![contour], cost);
-        self.settled.insert(key, settled);
+        self.settled.insert(key, settled.into());
         self.stale_shapes.remove(&key);
         Ok(())
     }
@@ -841,7 +842,10 @@ mod tests {
         let mut routing = SavedWorldRouting::shoreline_fixture()?;
         let square = [[31., 41.], [31.5, 41.], [31.5, 41.5], [31., 41.5]];
         let registered = |routing: &SavedWorldRouting| {
-            let shape = routing.settled().get(&17).and_then(Settled::shape);
+            let shape = routing
+                .settled()
+                .get(&17)
+                .and_then(|settled| settled.shape());
             shape.map(|shape| (shape.selector(), shape.groups[0].contours.clone()))
         };
         let revisions = routing.shape_revisions();

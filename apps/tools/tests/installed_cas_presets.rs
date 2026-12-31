@@ -187,6 +187,12 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
             .filter(|preset| matches!(preset.name.as_str(), "CasRgbMask" | "CasRgbaMask"))
         {
             clothing_templates += 1;
+            if let Some(key) = material
+                .texture("Overlay")
+                .filter(|key| server.vfs().find(key).is_none())
+            {
+                *missing_clothing_overlays.entry(key).or_insert(0) += 1;
+            }
             if let Some(clothing) = game_character::clothing(server.vfs(), material)? {
                 robot_colors += usize::from(model.outfit.appearance.species == Some(0x100));
                 if !clothing.stencils.is_empty() {
@@ -222,12 +228,6 @@ fn installed_everyday_outfits_resolve_part_geometry() -> anyhow::Result<()> {
                 }
             } else {
                 unresolved_clothing = true;
-                if let Some(key) = material
-                    .texture("Overlay")
-                    .filter(|key| server.vfs().get(key).is_none())
-                {
-                    *missing_clothing_overlays.entry(key).or_insert(0) += 1;
-                }
             }
         }
         outfits_with_unresolved_clothing += usize::from(unresolved_clothing);

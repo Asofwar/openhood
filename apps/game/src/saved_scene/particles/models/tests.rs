@@ -298,7 +298,7 @@ fn check_pick_masks(
         uv,
         color: [1., 1., 1., alpha],
         light: None,
-        additive: false,
+        blend: oh_render::preview::ParticleBlend::Alpha,
         ribbon: None,
     };
     let (ground, empty) = probe(&[])?;

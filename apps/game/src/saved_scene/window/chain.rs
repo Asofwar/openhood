@@ -92,8 +92,8 @@ impl<S: Scripts> WindowDriver for Linked<S> {
         self.scripts.current_speed()
     }
 
-    fn selected_actor(&mut self) -> Result<Option<u64>> {
-        self.scripts.selected_actor()
+    fn show_played_sim(&mut self) -> Result<()> {
+        self.scripts.show_played_sim()
     }
 
     fn ask_to_quit(&mut self) -> Result<()> {
@@ -142,8 +142,8 @@ mod tests {
             Ok(1)
         }
 
-        fn selected_actor(&mut self) -> Result<Option<u64>> {
-            Ok(None)
+        fn show_played_sim(&mut self) -> Result<()> {
+            Ok(())
         }
 
         fn ask_to_quit(&mut self) -> Result<()> {

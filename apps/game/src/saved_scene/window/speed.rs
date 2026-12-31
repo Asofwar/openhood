@@ -206,8 +206,8 @@ pub(super) mod tests {
             Ok(self.speed)
         }
 
-        fn selected_actor(&mut self) -> Result<Option<u64>> {
-            Ok(None)
+        fn show_played_sim(&mut self) -> Result<()> {
+            Ok(())
         }
 
         fn ask_to_quit(&mut self) -> Result<()> {
@@ -229,8 +229,8 @@ pub(super) mod tests {
             self.lock().unwrap().current_speed()
         }
 
-        fn selected_actor(&mut self) -> Result<Option<u64>> {
-            Ok(None)
+        fn show_played_sim(&mut self) -> Result<()> {
+            Ok(())
         }
 
         fn ask_to_quit(&mut self) -> Result<()> {

@@ -154,6 +154,7 @@ fn zoomed_flight(
         seed: 0,
         lod_distances: vec![0., 80.],
         extended_lod_weights: [0.; 3],
+        screen_size_range: [0.; 2],
         commands: vec![place(CommandTarget::Particle(0))],
     }];
     effect.commands = vec![nested];
@@ -242,6 +243,32 @@ fn a_zoomed_nested_visual_is_born_on_the_snow_and_the_water() -> Result<()> {
         assert!((places[0][0] - 3.25).abs() < 1e-4, "{places:?}");
         assert!((places[0][1] - height).abs() < 1e-4, "{places:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_birth_in_a_turned_frame_moves_along_its_up_axis_to_the_water() -> Result<()> {
+    let surfaces = [Surface {
+        id: WATER_SURFACE,
+        ..emitter::tests::snow(2, Some(0.5))
+    }];
+    // Twice the size, leaning to the side, 3 m up.
+    let mut frame = Frame {
+        pose: [[1.2, 1.6, 0., 0.], [-1.6, 1.2, 0., 3.], [0., 0., 2., 0.]],
+        local: IDENTITY,
+        lod: [1.; 3],
+    };
+    let host = TestHost::default();
+    let mut position = [0.25, 0.75, 9.];
+    place_on_ground(&surfaces, Some(7.), &frame, &mut position, &host)?;
+    assert_eq!(position[..2], [0.25, 0.75]);
+    let height = world_point(&frame.pose, position)[1];
+    assert!((height - 7.5).abs() < 1e-5, "{height}");
+    // On its side it leaves the birth where it is.
+    frame.pose = [[0., -1., 0., 0.], [1., 0., 0., 3.], [0., 0., 1., 0.]];
+    let before = position;
+    place_on_ground(&surfaces, Some(7.), &frame, &mut position, &host)?;
+    assert_eq!(position, before);
     Ok(())
 }
 

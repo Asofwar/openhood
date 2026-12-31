@@ -1,6 +1,8 @@
 //! Scoped native state for managed save diagnostics.
 
 #[cfg(native_stubs)]
+use crate::save_handles::streams::{KeptStreams, LotStreams};
+#[cfg(native_stubs)]
 use crate::{
     saved_world_objects::resource_substitutions::VisualBinding,
     saved_world_routing::SavedWorldRouting,
@@ -666,6 +668,7 @@ pub(crate) use routes::{
     portal_fill::PortalFills,
     route_start_argument,
     slot_portals::refresh as refresh_slot_portals,
+    GuessedPlan,
 };
 #[cfg(any(native_stubs, test))]
 mod sight;
@@ -1943,14 +1946,16 @@ fn apply_appearance(
     }
     reader.world.catalog_bindings(guid)?;
     if let Some(name) = material.filter(|_| changes.material) {
-        let read = if dynamic {
-            crate::object_factory::catalog_resource
+        // Only the scene needs the decoded textures. Decoding them here too
+        // stopped the scripts for up to 0.4 s.
+        let has_data = if dynamic {
+            crate::object_factory::catalog_has_data
         } else {
-            crate::object_factory::saved_or_catalog
+            crate::object_factory::saved_or_catalog_has_data
         };
         let mut missing = None;
         let bound = reader.world.can_bind_material(guid, name, |texture| {
-            let found = matches!(read(texture), Ok(Some(_)));
+            let found = matches!(has_data(texture), Ok(true));
             if !found {
                 missing = Some(texture);
             }
@@ -3821,6 +3826,20 @@ fn terrain_type_at(
     z: f32,
     level: i32,
 ) -> Option<i32> {
+    let streams = package.map(KeptStreams::new);
+    terrain_type_with(reader, streams.as_ref(), x, z, level)
+}
+
+/// [`terrain_type_at`] for many points: what `streams` has read is kept.
+#[cfg(native_stubs)]
+fn terrain_type_with(
+    reader: &Reader,
+    streams: Option<&KeptStreams<'_>>,
+    x: f32,
+    z: f32,
+    level: i32,
+) -> Option<i32> {
+    let package = streams.map(LotStreams::package);
     let routing = reader.routing.as_ref()?;
     let lot = manager_for_position(
         reader.global_object_group,
@@ -3833,7 +3852,7 @@ fn terrain_type_at(
     if level == 0 {
         let water = ponds::SavedWater::new(reader, routing, package);
         let floor = if on_lot {
-            floor_at_lot(package?, lot, x, z)?
+            floor_at_lot(streams?, lot, x, z)?
         } else {
             None
         };
@@ -3845,7 +3864,7 @@ fn terrain_type_at(
         }
     }
     if on_lot {
-        return crate::save_handles::lot_surface(package?, lot, [x, z], &mut foundation_kind).ok();
+        return crate::save_handles::lot_surface(streams?, lot, [x, z], &mut foundation_kind).ok();
     }
     // The road query excludes sidewalks and standalone footpaths.
     Some(
@@ -3919,7 +3938,7 @@ pub(crate) fn place_on_road(
 #[cfg(native_stubs)]
 fn lot_floor_height(
     reader: &Reader,
-    package: &oh_dbpf::Package,
+    package: &impl LotStreams,
     x: f32,
     z: f32,
 ) -> Option<Option<f32>> {
@@ -3938,7 +3957,7 @@ fn lot_floor_height(
 }
 
 #[cfg(native_stubs)]
-fn floor_at_lot(package: &oh_dbpf::Package, lot: u64, x: f32, z: f32) -> Option<Option<f32>> {
+fn floor_at_lot(package: &impl LotStreams, lot: u64, x: f32, z: f32) -> Option<Option<f32>> {
     let height =
         crate::save_handles::lot_terrain_height(package, lot, [x, z], &mut foundation_kind).ok()?;
     // A floor at the outside-world height counts as no floor.
@@ -3950,6 +3969,12 @@ fn floor_at_lot(package: &oh_dbpf::Package, lot: u64, x: f32, z: f32) -> Option<
 /// an unresolved lot floor.
 #[cfg(native_stubs)]
 fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) -> Option<f32> {
+    ground_height_with(reader, package, x, z)
+}
+
+/// [`ground_height`] for many points, with streams that can be kept.
+#[cfg(native_stubs)]
+fn ground_height_with(reader: &Reader, package: &impl LotStreams, x: f32, z: f32) -> Option<f32> {
     if let Some(floor) = lot_floor_height(reader, package, x, z)? {
         return Some(floor);
     }
@@ -4513,6 +4538,7 @@ pub(crate) fn loading_audio() {
 pub(crate) fn process_sound_completions() {
     crate::recording::dispatch_status();
     let pointer_delta = crate::windows::take_camera_delta();
+    camera::map::close_for_player();
     let mut finished = 0;
     let mut completed_videos = Vec::new();
     let mut target_lost = false;
@@ -8850,9 +8876,7 @@ mod tests {
             };
             assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 0);
             assert_eq!(camera::is_map_view_mode_enabled(), 0);
-            READERS.lock().unwrap().active.as_mut().unwrap().camera_map = true;
             set_position_and_target(eye, target);
-            assert_eq!(camera::is_map_view_mode_enabled(), 1);
             assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 1);
             assert_eq!(pose, SavedCameraView { eye, target });
             set_position_and_target(target, target);

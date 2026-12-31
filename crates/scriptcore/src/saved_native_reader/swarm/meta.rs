@@ -292,6 +292,9 @@ pub(super) fn lifespan(m: &Metaparticle) -> Option<f32> {
 /// A started child visual and the world pose it was last given.
 pub(super) struct Child {
     pub(super) graph: Graph,
+    /// The moving frame of its holder; `None` for a visual left in the world.
+    pub(super) outer: Option<ParticlePose>,
+    /// Its place in that frame.
     pub(super) pose: ParticlePose,
 }
 
@@ -309,7 +312,17 @@ impl Child {
         let mut graph = Graph::again(source, host)?;
         let pose = child_pose(owner, &placed(position));
         graph.start(mixer, Some(pose), rng)?;
-        Ok(Self { graph, pose })
+        Ok(Self {
+            graph,
+            outer: None,
+            pose,
+        })
+    }
+
+    /// Its pose in the world.
+    pub(super) fn world(&self) -> ParticlePose {
+        self.outer
+            .map_or(self.pose, |outer| compose(outer, self.pose))
     }
 
     pub(super) fn advance(
@@ -320,8 +333,9 @@ impl Child {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
+        let place = [self.outer.unwrap_or(super::graph::IDENTITY), self.pose];
         self.graph
-            .advance(seconds, self.pose, view, rng, mixer, host)
+            .advance_in(seconds, place, view, rng, mixer, host)
     }
 }
 
@@ -580,11 +594,8 @@ impl Meta {
                         if let Some(model) = self.controls.model {
                             graph.integer_parameter(0, &[model as i32]);
                         }
-                        graph.start(mixer, Some(old.pose), rng)?;
-                        particle.child = Some(Child {
-                            graph,
-                            pose: old.pose,
-                        });
+                        graph.start(mixer, Some(old.world()), rng)?;
+                        particle.child = Some(Child { graph, ..old });
                     }
                 }
             }
@@ -689,6 +700,7 @@ impl Meta {
         }
         self.update_children(dt, frame, view, rng, mixer, host)?;
         for child in &mut self.lingering {
+            child.outer = child.outer.map(|_| frame.pose);
             child.advance(dt, view, rng, mixer, host)?;
         }
         self.lingering.retain(|child| child.graph.is_live());
@@ -935,9 +947,14 @@ impl Meta {
                 if let Some(first) = self.controls.first_frame {
                     graph.integer_parameter(2, &[i32::from(first)]);
                 }
-                let pose = child_pose(frame.pose, &placed(position));
-                graph.start(mixer, Some(pose), rng)?;
-                Some(Child { graph, pose })
+                let mut child = Child {
+                    graph,
+                    outer: Some(frame.pose),
+                    pose: super::graph::from_swarm(placed(position)),
+                };
+                let pose = child.world();
+                child.graph.start(mixer, Some(pose), rng)?;
+                Some(child)
             }
             None => None,
         };
@@ -1264,7 +1281,8 @@ impl Meta {
                         }
                     })
                 });
-                child.pose = child_pose(frame.pose, &transform);
+                child.outer = Some(frame.pose);
+                child.pose = super::graph::from_swarm(transform);
                 let alpha = sample(&m.alpha, phase, 1.) * self.alpha * particle.alpha;
                 let color = sample_color(&m.color, phase);
                 let rgb: [f32; 3] = std::array::from_fn(|i| {
@@ -1566,6 +1584,7 @@ pub(super) mod tests {
             seed: 0,
             lod_distances: vec![0., 1000.],
             extended_lod_weights: [0.; 3],
+            screen_size_range: [0.; 2],
             components: Vec::new(),
             commands: Vec::new(),
             emitters: Vec::new(),
