@@ -170,7 +170,7 @@ impl LinkSettings {
     pub const BLENDS_FROM_NOTHING: u32 = 16;
     /// Only OpenHood knows this one. The game tests single bits of the word
     /// and keeps the others. On the clip a transition leaves: it has been cut
-    /// short and owes nothing any more. Older builds set it on others too.
+    /// short and owes nothing any more.
     pub const CUT_HERE: u32 = 1 << 31;
 }
 
