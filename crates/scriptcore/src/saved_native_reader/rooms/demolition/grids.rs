@@ -110,7 +110,7 @@ fn manager(package: &Package, k: Tgi) -> Result<Option<Vec<u8>>> {
         managers::POOLS_TYPE => words([7, 0]),
         managers::CHIMNEYS_TYPE
         | managers::PLATFORMS_TYPE
-        | 0x0639_3f5d
+        | managers::RUGS_TYPE
         | 0x0891_32e8
         | 0x0a0c_e7a9
         | 0x0a38_8c4f

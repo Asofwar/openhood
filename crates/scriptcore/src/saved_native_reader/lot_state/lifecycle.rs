@@ -235,6 +235,7 @@ pub(in crate::saved_native_reader) fn retire(reader: &mut Reader, id: u64) {
     reader.terrain_edits.remove(&id);
     reader.floor_features.remove(&id);
     reader.terrain_surfaces = Default::default();
+    reader.rug_order.forget_lot(id);
     reader.map_tag_lots.remove(&id);
     reader.lot_focus.forget(id);
     reader.discovery.forget_lot(id);

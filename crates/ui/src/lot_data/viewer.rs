@@ -2421,6 +2421,12 @@ impl OpenLot {
         }
     }
 
+    /// Reads the order of the rugs that lie on others. `read` gets the last
+    /// revision and gives the present one, with all rows if it is another.
+    pub fn refresh_rugs(&mut self, read: impl FnOnce(u64) -> (u64, Vec<(u64, u16)>)) {
+        self.objects.refresh_rugs(read);
+    }
+
     /// The geometry state of each owner whose scripts selected one.
     pub fn set_geometry_states(&mut self, rows: &[(u64, u32)]) {
         self.objects.set_geometry_states(rows);

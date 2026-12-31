@@ -405,6 +405,8 @@ pub(crate) struct Reader {
     terrain_surfaces: rooms::terrain_surface::Cache,
     #[cfg(native_stubs)]
     rugs: footsteps::Rugs,
+    #[cfg(native_stubs)]
+    rug_order: rug_order::RugOrder,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     /// The saved objects with a light resource, in the order of the save.
@@ -624,6 +626,8 @@ pub(crate) mod roofs;
 pub(crate) mod rooms;
 #[cfg(native_stubs)]
 mod route_animation;
+#[cfg(native_stubs)]
+pub(crate) mod rug_order;
 #[cfg(native_stubs)]
 pub(crate) use route_animation::{
     can_transition_walkstyle, estimated_travel_time, minimum_locomotion_distance,
@@ -1072,6 +1076,8 @@ impl SavedNativeReader {
             terrain_surfaces: Default::default(),
             #[cfg(native_stubs)]
             rugs: Default::default(),
+            #[cfg(native_stubs)]
+            rug_order: Default::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]

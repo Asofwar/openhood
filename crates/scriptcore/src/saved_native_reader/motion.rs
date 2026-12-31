@@ -91,6 +91,7 @@ pub(super) fn reindex_moved(
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
     move_shapes(reader, guid, before, joined);
     super::routes::door_portals::follow(reader, guid, false);
+    reader.locations.rugs.touch(guid);
 }
 
 #[cfg(native_stubs)]

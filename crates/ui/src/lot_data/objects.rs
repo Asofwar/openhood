@@ -247,6 +247,8 @@ struct Placement {
     yaw: f32,
     /// The rotation before the yaw of a model that does not stand upright.
     tilt: Option<Quat>,
+    /// How many rugs lie under this one.
+    rug: u16,
     transform: Instance,
     lod: Option<usize>,
     diffuse: Option<Tgi>,
@@ -575,6 +577,9 @@ pub struct LotObjects {
     saved_parents: BTreeMap<u32, u64>,
     /// The same for the placements the world publishes, `None` for one that left its slot.
     live_parents: BTreeMap<u32, Option<u64>>,
+    /// How many rugs lie under each rug that lies on another one, and the
+    /// revision of that order.
+    rugs: (u64, BTreeMap<u64, u16>),
     /// The object in the player's hand, which stays in sight.
     held: Option<u64>,
     /// Build mode lowers walls around their doors and windows.
@@ -651,6 +656,7 @@ impl LotObjects {
             wall_objects: WallObjects::default(),
             saved_parents: BTreeMap::new(),
             live_parents: BTreeMap::new(),
+            rugs: Default::default(),
             held: None,
             build_mode: false,
             live_doors: LiveDoors::default(),
@@ -1430,6 +1436,7 @@ impl LotObjects {
                 scale: object.scale,
                 yaw: object.yaw,
                 tilt: object.tilt.map(Quat::from_array),
+                rug: 0,
                 transform: placement_instance(
                     position,
                     object.scale,

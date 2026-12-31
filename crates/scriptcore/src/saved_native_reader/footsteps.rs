@@ -140,6 +140,10 @@ impl Rugs {
         }
     }
 
+    pub(super) fn guids(&self) -> &[u64] {
+        &self.guids
+    }
+
     /// Looks at the new objects. A product that cannot be read is no rug;
     /// the last such error is returned.
     fn update(&mut self, world: &NativeObjects) -> Result<()> {
@@ -173,7 +177,7 @@ fn covers_floor(key: Tgi) -> Result<bool> {
     Ok(routing.is_some_and(|routing| routing.covers_floor()))
 }
 
-fn update_rugs(reader: &mut Reader) {
+pub(super) fn update_rugs(reader: &mut Reader) {
     if let Err(error) = reader.rugs.update(&reader.world) {
         let check = format!("{error:#}");
         if super::is_new_clip_failure(reader, &check, "rug") {

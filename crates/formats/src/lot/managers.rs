@@ -11,6 +11,98 @@ pub const POOLS_TYPE: u32 = 0x065b_8b38;
 /// Chimney stacks keyed by lot instance, group zero.
 pub const CHIMNEYS_TYPE: u32 = 0x04f6_6bcc;
 
+/// Rugs keyed by lot instance, group zero.
+pub const RUGS_TYPE: u32 = 0x0639_3f5d;
+
+/// A rug on a lot. The list of the lot holds its rugs in the order in which
+/// they were laid, the oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rug {
+    pub id: u64,
+    /// The first X and Z tile under it, then the ends past the last ones.
+    pub tiles: [u8; 4],
+    /// How many rugs lie under it, one upon the other.
+    pub order: u16,
+    pub level: i8,
+    /// Zero in every list seen. What it means is unknown.
+    pub flag: u8,
+}
+
+const RUG_ROW: usize = 16;
+
+/// Version 1 stores a u32 count at offset 4 and rows of 16 bytes: the object
+/// GUID, four bytes of tiles, the u16 order, the level and a byte of unknown
+/// meaning.
+pub fn rugs(bytes: &[u8]) -> Result<Vec<Rug>, Error> {
+    let mut reader = Reader::new(bytes, "rug list");
+    let version = reader.word()?;
+    if version != 1 {
+        return Err(Error::Version {
+            kind: "rug list",
+            version,
+        });
+    }
+    let count = reader.count()?;
+    if count.checked_mul(RUG_ROW) != Some(reader.remaining().len()) {
+        return Err(Error::Invalid("rug list length"));
+    }
+    (0..count)
+        .map(|_| {
+            let id = u64::from_le_bytes(reader.array()?);
+            let tiles = reader.array()?;
+            let order = u16::from_le_bytes(reader.array()?);
+            let [level, flag] = reader.array()?;
+            Ok(Rug {
+                id,
+                tiles,
+                order,
+                level: level as i8,
+                flag,
+            })
+        })
+        .collect()
+}
+
+/// The reverse of [`rugs`].
+pub fn write_rugs(rugs: &[Rug]) -> Vec<u8> {
+    let mut out = [1, rugs.len() as u32].map(u32::to_le_bytes).concat();
+    for rug in rugs {
+        out.extend(rug.id.to_le_bytes());
+        out.extend(rug.tiles);
+        out.extend(rug.order.to_le_bytes());
+        out.extend([rug.level as u8, rug.flag]);
+    }
+    out
+}
+
+/// The rugs of a library lot name an object by its place in the ID list of
+/// that lot. This gives the list of a world, where `ids` are the new objects
+/// and `tiles` turns a rectangle with the lot. A rug outside the list is left
+/// out.
+pub fn place_rugs(
+    bytes: &[u8],
+    ids: &[u64],
+    tiles: impl Fn([u8; 4]) -> [u8; 4],
+) -> Result<Vec<u8>, Error> {
+    let placed = |rug: Rug| {
+        let id = *ids.get(usize::try_from(rug.id).ok()?)?;
+        let tiles = tiles(rug.tiles);
+        (id != 0).then_some(Rug { id, tiles, ..rug })
+    };
+    let rugs: Vec<_> = rugs(bytes)?.into_iter().filter_map(placed).collect();
+    Ok(write_rugs(&rugs))
+}
+
+/// The reverse of [`place_rugs`]: an object that `ids` lacks becomes -1.
+pub fn library_rugs(rugs: &[Rug], ids: &[u64]) -> Vec<u8> {
+    let place = |id| ids.iter().position(|&known| known == id);
+    let rows = rugs.iter().map(|rug| Rug {
+        id: place(rug.id).map_or(u64::MAX, |place| place as u64),
+        ..*rug
+    });
+    write_rugs(&rows.collect::<Vec<_>>())
+}
+
 /// The opaque key of a stack and its members from the hearth to the cap.
 type ChimneyRow<T> = ([u8; 4], Vec<T>);
 
@@ -256,6 +348,35 @@ mod tests {
         assert_eq!(back, list(&[&[1, -1], &[], &[0]]));
         assert!(place_chimneys(&placed, &[70]).is_err());
         assert!(place_chimneys(&library[..library.len() - 1], &[70]).is_err());
+    }
+
+    #[test]
+    fn rugs_keep_their_rows_and_name_places_in_a_library_lot() {
+        let rug = |id, order| Rug {
+            id,
+            tiles: [3, 4, 5, 7],
+            order,
+            level: -1,
+            flag: 9,
+        };
+        let list = [rug(u64::MAX - 1, 0), rug(80, 0x0201)];
+        let bytes = write_rugs(&list);
+        assert_eq!(bytes[..8], [1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(bytes[24 + 8..], [3, 4, 5, 7, 1, 2, 0xff, 9]);
+        assert_eq!(rugs(&bytes).unwrap(), list);
+        for end in 0..bytes.len() {
+            assert!(rugs(&bytes[..end]).is_err());
+        }
+        assert!(rugs(&[&bytes[..], &[0]].concat()).is_err());
+        assert!(rugs(&[&[2], &bytes[1..]].concat()).is_err());
+
+        let library = library_rugs(&list, &[70, 80]);
+        assert_eq!(rugs(&library).unwrap(), [rug(u64::MAX, 0), rug(1, 0x0201)]);
+        let turned = |[a, b, c, d]: [u8; 4]| [b, a, d, c];
+        let placed = place_rugs(&library, &[700, 800], turned).unwrap();
+        let mut second = rug(800, 0x0201);
+        second.tiles = [4, 3, 7, 5];
+        assert_eq!(rugs(&placed).unwrap(), [second]);
     }
 
     #[test]
