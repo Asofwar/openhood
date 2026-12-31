@@ -184,3 +184,67 @@ fn every_place_of_a_saved_world_has_a_lot_a_level_and_a_room() {
         assert!(refused.0.is_empty());
     });
 }
+
+/// Prints what a search costs that finds no place on a crowded lot while a
+/// script answers for each overlap. The places offered to the script and the
+/// questions must stay the same whatever a search keeps.
+#[test]
+#[ignore = "requires a save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_time_of_a_search_that_the_scripts_refuse() {
+    use std::{
+        hash::{DefaultHasher, Hash, Hasher},
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    static ASKED: Mutex<(u32, u64)> = Mutex::new((0, 0));
+    extern "system" fn refuse(first: u64, second: u64, matrix: &[[f32; 4]; 4]) -> i32 {
+        let mut asked = ASKED.lock().unwrap();
+        let mut sum = DefaultHasher::new();
+        (asked.1, first, second, matrix.map(|r| r.map(f32::to_bits))).hash(&mut sum);
+        *asked = (asked.0 + 1, sum.finish());
+        0
+    }
+    crate::script_events::oh_world_intersection_enable_v1(Some(refuse));
+    options::with_p01(|package| {
+        let subjects: Vec<_> = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let mut lots = BTreeMap::<u64, Vec<(u64, [f32; 3])>>::new();
+            for (&id, place) in reader.locations.iter() {
+                let script = reader.components.get(&id);
+                if place.level == 0 && script.is_some_and(|c| c.script_class.is_some()) {
+                    if let Some(pose) = reader.world.world_pose(id) {
+                        lots.entry(place.lot).or_default().push((id, pose.position));
+                    }
+                }
+            }
+            lots.remove(&0);
+            let mut lots: Vec<_> = lots.into_values().collect();
+            lots.sort_by_key(|all| std::cmp::Reverse(all.len()));
+            lots.iter_mut().for_each(|all| all.sort_by_key(|o| o.0));
+            let few = lots.iter().take(3);
+            few.flat_map(|all| all.iter().step_by(all.len() / 12 + 1).copied())
+                .collect()
+        };
+        let mut all = Duration::ZERO;
+        for (object, start) in subjects {
+            *ASKED.lock().unwrap() = (0, 0);
+            mounted::draw_again();
+            let mut query = request();
+            (query.object, query.flags, query.start) = (object, 0x814, start);
+            (query.lot.facings, query.radius) = (0xff, 1e7);
+            let (begin, mut offered) = (Instant::now(), 0);
+            let mut places = DefaultHasher::new();
+            let found = mounted::find(query, Some(package), |spot, angle| {
+                offered += 1;
+                (places.finish(), spot.map(f32::to_bits), angle.to_bits()).hash(&mut places);
+                Ok(false)
+            });
+            let took = begin.elapsed();
+            all += took;
+            let (asked, sum) = *ASKED.lock().unwrap();
+            eprintln!("SEARCH {object:016X} {took:?} asked={asked} offered={offered} {found:?} {sum:016X} {:016X}", places.finish());
+        }
+        eprintln!("SEARCH all {all:?}");
+    });
+}
