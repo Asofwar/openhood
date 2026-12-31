@@ -238,10 +238,15 @@ fn independent_weights_rebuild_from_neutral_source_vertices() -> anyhow::Result<
         [0., 2., 0.]
     );
     assert!(neutral.issues.is_empty());
-    spec.morphs.insert("face".into(), f32::NAN);
-    assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
-    spec.morphs.insert("face".into(), -1.1);
-    assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
+    // A weight beyond the end of the slider moves the vertices in proportion.
+    spec.morphs.insert("face".into(), 1.05);
+    let beyond = deform(&vfs, &scene, &spec, &bindings)?;
+    let face = beyond.meshes.iter().find(|mesh| mesh.part == HEAD).unwrap();
+    assert_eq!(face.positions[0], [0., 2.2625, 0.]);
+    for weight in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        spec.morphs.insert("face".into(), weight);
+        assert!(deform(&vfs, &scene, &spec, &bindings).is_err());
+    }
     Ok(())
 }
 
