@@ -111,8 +111,6 @@ pub struct Emission {
     pub light: f32,
     /// What the map adds to the bloom besides its light.
     pub bloom: f32,
-    /// Surfaces that look up do not glow.
-    pub skips_tops: bool,
 }
 
 /// The parts of a mesh that glow, by default or in a named material state.

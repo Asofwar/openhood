@@ -467,8 +467,12 @@ impl Material {
                 map: super::Emission {
                     map,
                     light: emissive[0],
-                    bloom: emissive[1],
-                    skips_tops: shader != WINDOW_SHADER,
+                    // This shader has no factor for the bloom.
+                    bloom: if shader == WINDOW_SHADER {
+                        0.
+                    } else {
+                        emissive[1]
+                    },
                 },
                 uv: emission_uv.unwrap_or((0, self.packed_uv_scale)),
             });

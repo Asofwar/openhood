@@ -378,9 +378,8 @@ fn shaded_emission(
     input: VertexOutput, @builtin(front_facing) front: bool,
 ) -> @location(0) vec4<f32> {
     let material = authored_material.bloom_and_tint;
-    var emission = textureSample(material_aux, diffuse_sampler, input.secondary_uv).rgb * material.y;
+    let emission = textureSample(material_aux, diffuse_sampler, input.secondary_uv).rgb * material.y;
     if input.interior_flag != 0.0 { return scene_color(input, front); }
-    if material.w != 0.0 && normalize(input.normal).y >= 0.3 { emission = vec3(0.0); }
     let color = seasonal_color(sample_object_color(input), input, front);
     let light = shade_exterior_material(
         input, vec4(vec3(1.0), color.a), front, light_visibility(input.world), vec3(0.0),

@@ -225,6 +225,25 @@ fn a_material_state_lights_the_windows_of_the_instance_that_selected_it() -> Res
 }
 
 #[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_lit_window_that_looks_up_glows() -> Result<()> {
+    let mut pair = Pair::with(|lod| {
+        light_first_part(lod, None, 1.);
+        for vertex in &mut lod.mesh.vertices {
+            vertex.normal = [0., 1., 0.];
+        }
+    })?;
+    let mut view = View::new()?;
+    let mut draw = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw_scene(&frame, &pair.near)
+    };
+    assert!(draw(&[])? != draw(&[(FIRST, STATE)])?);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the installed game and a GPU"]
 fn the_windows_of_an_installed_building_light_up_in_the_evening() -> Result<()> {
     use crate::lot_data::objects::open_assets;

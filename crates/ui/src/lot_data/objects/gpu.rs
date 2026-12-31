@@ -728,7 +728,6 @@ impl LotObjectGpu {
                             map: maps.len() - 1,
                             light: emission.light,
                             bloom: emission.bloom,
-                            skips_tops: emission.skips_tops,
                         })
                     })
                     .collect();

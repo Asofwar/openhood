@@ -326,7 +326,6 @@ fn the_windows_of_a_building_glow_in_one_material_state() {
         map: key(types::DDS, 100),
         light,
         bloom: 0.5,
-        skips_tops: true,
     };
     // Dark by day. The third state is like the default.
     let house = states([
@@ -350,6 +349,10 @@ fn the_windows_of_a_building_glow_in_one_material_state() {
     assert_eq!(glows.emission(0, Some(LIT)), None);
     // The mesh has no second set of coordinates.
     assert_eq!(*glows.uvs(Some(2)), [[0.; 2]; 3]);
+    // The shader of shop windows has no factor for the bloom.
+    let shop = states([0, 1, 2].map(|_| matd(0x7b03_6c01, 2., first)));
+    let shop = shop.glow.as_deref().unwrap().emission(0, None).unwrap();
+    assert_eq!((shop.light, shop.bloom), (2., 0.));
     let lamp = states([0, 1, 2].map(|_| matd(0xb910_5a6d, 1., first)));
     assert!(lamp.glow.is_none());
 }

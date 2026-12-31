@@ -198,20 +198,21 @@ fn car() -> Result<Pair> {
 
 /// The pair with a first part that a map lights by `day` and in the state `STATE`.
 fn windows(day: Option<f32>, light: f32) -> Result<Pair> {
-    Pair::with(move |lod| {
-        let glow = |light| oh_formats::rcol::Emission {
-            map: texture(lod.key, 4),
-            light,
-            bloom: 0.,
-            skips_tops: false,
-        };
-        lod.glow = Some(Box::new(oh_formats::rcol::Glow {
-            parts: day.into_iter().map(|day| (0, glow(day))).collect(),
-            states: vec![(STATE, 0, Some(glow(light)))],
-            uvs: vec![[0.5; 2]; lod.mesh.vertices.len()],
-            uv_states: Vec::new(),
-        }));
-    })
+    Pair::with(move |lod| light_first_part(lod, day, light))
+}
+
+fn light_first_part(lod: &mut crate::viewer_data::ColorLod, day: Option<f32>, light: f32) {
+    let glow = |light| oh_formats::rcol::Emission {
+        map: texture(lod.key, 4),
+        light,
+        bloom: 0.,
+    };
+    lod.glow = Some(Box::new(oh_formats::rcol::Glow {
+        parts: day.into_iter().map(|day| (0, glow(day))).collect(),
+        states: vec![(STATE, 0, Some(glow(light)))],
+        uvs: vec![[0.5; 2]; lod.mesh.vertices.len()],
+        uv_states: Vec::new(),
+    }));
 }
 
 #[test]

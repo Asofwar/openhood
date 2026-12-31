@@ -170,12 +170,13 @@ struct FullBrightMesh {
     parts: Vec<Option<BindGroup>>,
 }
 
-/// Second UV set and light-map materials of room surfaces.
+/// UV set and materials of the parts that a map lights.
 struct EmissionMesh {
     uvs: Buffer,
     parts: Vec<Option<BindGroup>>,
 }
 
+/// Second UV set and light-map materials of room surfaces.
 struct InteriorLightmapMesh {
     uvs: Buffer,
     parts: Vec<Option<BindGroup>>,
@@ -242,8 +243,6 @@ pub struct EmissionPart {
     pub light: f32,
     /// What the map adds to the bloom besides its light, as a factor.
     pub bloom: f32,
-    /// Surfaces that look up do not glow.
-    pub skips_tops: bool,
 }
 
 /// A part that mixes with the solid scene.
@@ -1716,8 +1715,7 @@ impl PreviewRenderer {
             .zip(&mesh.part_images)
             .map(|(&part, &image)| {
                 let (part, image) = part.zip(image)?;
-                let tops = f32::from(u8::from(part.skips_tops));
-                let params = material_uniform(device, 0., [part.light, part.bloom, tops], None);
+                let params = material_uniform(device, 0., [part.light, part.bloom, 0.], None);
                 Some(material_binding(
                     device,
                     &self.material_layout,
