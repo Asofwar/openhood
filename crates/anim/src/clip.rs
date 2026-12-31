@@ -53,12 +53,15 @@ pub struct Clip {
 impl Clip {
     /// Reads version 1 animation JSON and validates joint IDs and keyframes.
     pub fn from_json(bytes: &[u8], skeleton: &Skeleton) -> Result<Self> {
-        let file: ClipFile = serde_json::from_slice(bytes).context("invalid clip JSON")?;
+        let mut file: ClipFile = serde_json::from_slice(bytes).context("invalid clip JSON")?;
         ensure!(
             file.version == 1,
             "unsupported clip version {}",
             file.version
         );
+        for key in file.tracks.iter_mut().flat_map(|track| &mut track.rotation) {
+            key.value = unit_rotation(key.value)?;
+        }
         Self::from_tracks(file.duration, file.tracks, skeleton)
     }
 
@@ -98,7 +101,9 @@ impl Clip {
                 Values::Rotation(keys) if !keys.is_empty() => {
                     let slot = &mut tracks.entry(joint).or_insert_with(track).rotation;
                     ensure!(slot.is_empty(), "duplicate rotation for joint {joint:08X}");
-                    *slot = time_keys(keys, step, Quat::from_array);
+                    *slot = time_keys(keys, step, |value| {
+                        unit_rotation(Quat::from_array(value)).unwrap_or(NO_DIRECTION)
+                    });
                     slot.last().map(|key| key.time)
                 }
                 _ => None,
@@ -111,13 +116,13 @@ impl Clip {
         Ok(Self { unkeyed, ..clip })
     }
 
-    fn from_tracks(duration: f32, mut tracks: Vec<Track>, skeleton: &Skeleton) -> Result<Self> {
+    fn from_tracks(duration: f32, tracks: Vec<Track>, skeleton: &Skeleton) -> Result<Self> {
         ensure!(
             duration.is_finite() && duration > 0.,
             "duration must be positive and finite"
         );
         let mut seen = BTreeSet::new();
-        for track in &mut tracks {
+        for track in &tracks {
             ensure!(
                 skeleton.slot(track.joint).is_some(),
                 "unknown joint {}",
@@ -142,9 +147,6 @@ impl Clip {
                     .all(|key| key.value.is_finite() && key.value.min_element() > 0.),
                 "invalid scale key"
             );
-            for key in &mut track.rotation {
-                key.value = unit_rotation(key.value)?;
-            }
         }
         Ok(Self {
             duration,
@@ -206,11 +208,26 @@ impl Clip {
                 .with_context(|| format!("unknown joint {}", track.joint))?;
             let joint = &mut local[slot];
             joint.translation = sample(&track.translation, time, joint.translation, Vec3::lerp);
-            joint.rotation = sample(&track.rotation, time, joint.rotation, Quat::slerp);
+            joint.rotation = sample(&track.rotation, time, joint.rotation, turn);
             joint.scale = sample(&track.scale, time, joint.scale, Vec3::lerp);
             *joint = joint.checked()?;
         }
         Ok(())
+    }
+}
+
+/// A rotation key of a resource that gives no direction. Two installed clips
+/// have a frame of zeros in nearly every channel.
+const NO_DIRECTION: Quat = Quat::from_xyzw(0., 0., 0., 0.);
+
+/// The original blends two keys and then normalises, so a key without a
+/// direction leaves the other one, and two of them leave no rotation.
+fn turn(left: Quat, right: Quat, amount: f32) -> Quat {
+    match (left == NO_DIRECTION, right == NO_DIRECTION) {
+        (false, false) if amount > 0. => left.slerp(right, amount),
+        (false, _) => left,
+        (true, false) => right,
+        (true, true) => Quat::IDENTITY,
     }
 }
 
@@ -249,18 +266,12 @@ fn sample<T: Copy>(
         return rest;
     }
     let next = keys.partition_point(|key| key.time <= time);
-    let Some(left) = next.checked_sub(1).map(|index| &keys[index]) else {
-        return keys[0].value;
+    let left = &keys[next.saturating_sub(1)];
+    let right = keys.get(next).unwrap_or(left);
+    let amount = if right.time > left.time {
+        (time - left.time) / (right.time - left.time)
+    } else {
+        0.
     };
-    if time == left.time {
-        return left.value;
-    }
-    let Some(right) = keys.get(next) else {
-        return left.value;
-    };
-    interpolate(
-        left.value,
-        right.value,
-        (time - left.time) / (right.time - left.time),
-    )
+    interpolate(left.value, right.value, amount)
 }
