@@ -1,5 +1,5 @@
 //! Offscreen readback of a thought balloon: an unblended bubble and a
-//! blended picture at the same place. All images are synthetic.
+//! blended picture at the same place, and the other draw modes. All images are synthetic.
 
 use anyhow::Result;
 use oh_render::preview::{
@@ -39,6 +39,7 @@ fn a_picture_covers_the_bubble_at_its_place_and_faint_parts_of_the_bubble_are_ab
         ((0, 0, 1), image([0, 0, 255, 200])),
         ((0, 0, 2), image([255, 0, 0, 255])),
         ((0, 0, 3), image([0, 0, 255, 100])),
+        ((0, 0, 4), image([255, 0, 0, 40])),
     ]);
     let target = RenderTarget::new(&device, [SIDE; 2]);
     let pixels = device.create_buffer(&wgpu::BufferDescriptor {
@@ -48,7 +49,8 @@ fn a_picture_covers_the_bubble_at_its_place_and_faint_parts_of_the_bubble_are_ab
         mapped_at_creation: false,
     });
     let mut particles = ParticlePass::new(&device);
-    let mut shot = |distance: f32, sprites: &[(u64, f32, ParticleBlend)]| -> Result<Vec<u8>> {
+    // Texture, size, blending and the way towards the camera in metres.
+    let mut shot = |distance: f32, sprites: &[(u64, f32, ParticleBlend, f32)]| -> Result<Vec<u8>> {
         let at = [103.7, 21.3, 57.9];
         let eye = [
             at[0] + 0.6 * distance,
@@ -58,10 +60,14 @@ fn a_picture_covers_the_bubble_at_its_place_and_faint_parts_of_the_bubble_are_ab
         let camera = CameraView::look_at(eye, at, 1., [0.1, 1000.])?;
         let sprites: Vec<_> = sprites
             .iter()
-            .map(|&(key, size, blend)| ParticleSprite {
+            .map(|&(key, size, blend, nearer)| ParticleSprite {
                 key: (0, 0, key),
                 batch_id: -1,
-                position: at,
+                position: [
+                    at[0] + 0.6 * nearer,
+                    at[1] + 0.64 * nearer,
+                    at[2] + 0.48 * nearer,
+                ],
                 size: [size * distance; 2],
                 rotation: 0.,
                 velocity_basis: None,
@@ -120,16 +126,49 @@ fn a_picture_covers_the_bubble_at_its_place_and_faint_parts_of_the_bubble_are_ab
     let (red, blue) = ([255, 0, 0], [0, 0, 255]);
     let empty = shot(5., &[])?;
     // Below the threshold nothing is left, not even a tint.
-    assert!(shot(5., &[(3, 0.4, ParticleBlend::Cutout)])? == empty);
+    assert!(shot(5., &[(3, 0.4, ParticleBlend::Cutout, 0.)])? == empty);
     for distance in [2.3, 7.1, 19.7, 53.9] {
-        let picture = (2, 0.2, ParticleBlend::Alpha);
+        let picture = (2, 0.2, ParticleBlend::Alpha, 0.);
         let alone = count(&shot(distance, &[picture])?, red);
-        let balloon = shot(distance, &[(1, 0.4, ParticleBlend::Cutout), picture])?;
+        let balloon = shot(distance, &[(1, 0.4, ParticleBlend::Cutout, 0.), picture])?;
         assert!(alone > 0);
         assert_eq!(count(&balloon, red), alone, "at {distance} m");
         // Alpha 200 does not let the ground through.
         assert!(count(&balloon, blue) > 2 * alone, "at {distance} m");
     }
+    // The middle of the picture, with a wall of blue behind or before the sprite.
+    let middle = |data: Vec<u8>| -> [u8; 3] {
+        let at = ((SIDE / 2 * SIDE + SIDE / 2) * 4) as usize;
+        std::array::from_fn(|i| data[at + i])
+    };
+    let wall = (1, 0.4, ParticleBlend::Cutout, 0.);
+    let ground = middle(empty);
+    let mut over = |blend, near: bool| -> Result<[u8; 3]> {
+        let sprite = (2, 0.2, blend, if near { 1. } else { -1. });
+        Ok(middle(shot(5., &[wall, sprite])?))
+    };
+    use ParticleBlend::*;
+    for (blend, near, far) in [
+        (Alpha, red, blue),
+        (AlphaBehind, blue, red),
+        (AlphaOnTop, red, red),
+        (Additive, [255, 0, 255], blue),
+        (AdditiveBehind, blue, [255, 0, 255]),
+        (AdditiveOnTop, [255, 0, 255], [255, 0, 255]),
+        (Clipped(0.2), [51, 0, 204], blue),
+    ] {
+        assert_eq!(
+            (over(blend, true)?, over(blend, false)?),
+            (near, far),
+            "{blend:?}"
+        );
+    }
+    // Red leaves the ground, its other colours stay.
+    let less = middle(shot(5., &[(2, 0.2, Subtractive, 0.)])?);
+    assert!(ground[0] > 0);
+    assert_eq!(less, [0, ground[1], ground[2]]);
+    // Alpha 40 of 255 is below one fifth.
+    assert_eq!(middle(shot(5., &[(4, 0.4, Clipped(1.), 0.)])?), ground);
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("{error}");
     }
