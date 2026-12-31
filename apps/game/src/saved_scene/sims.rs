@@ -95,27 +95,15 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     }
 }
 
-/// A resource that no package has. The packages stay the same while the game
-/// runs, so another attempt cannot find it either.
-#[derive(Debug)]
-struct Absent(Tgi);
-
-impl std::fmt::Display for Absent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "missing Sim resource {}", self.0)
-    }
-}
-
-impl std::error::Error for Absent {}
-
+/// Whether the error stays because no package has the resource.
 fn is_absent(error: &anyhow::Error) -> bool {
-    error.is::<Absent>()
+    error.is::<oh_vfs::Absent>()
 }
 
 /// A sample names the key the script asked for; the resource may lie under
 /// its paired key, as it does for the original's loader.
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
-    let entry = vfs.find(&key).ok_or(Absent(key))?;
+    let entry = vfs.find(&key).ok_or(oh_vfs::Absent(key))?;
     vfs.read(&entry)
         .with_context(|| format!("read Sim resource {key}"))
 }

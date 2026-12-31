@@ -13,7 +13,7 @@ use oh_render::{
     },
     preview::{prepare_texture, PreparedTexture},
 };
-use oh_vfs::Vfs;
+use oh_vfs::{Absent, Vfs};
 
 /// Resolve the installed image inputs of a CAS preset into CPU-side colour maps.
 pub struct CharacterPaint<'a>(pub &'a Vfs);
@@ -24,6 +24,7 @@ impl CharacterPaint<'_> {
         let resource = self
             .0
             .find(&key)
+            .ok_or(Absent(key))
             .with_context(|| format!("missing DDS {key}"))?;
         prepare_texture(&self.0.read(&resource)?, false)
     }

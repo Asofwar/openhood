@@ -12,7 +12,7 @@ use oh_formats::{
     },
     sim_presets, types,
 };
-use oh_vfs::Vfs;
+use oh_vfs::{Absent, Vfs};
 
 use crate::{
     animation::name_instance,
@@ -374,7 +374,7 @@ fn resolve_geometry_part(vfs: &Vfs, key: Tgi) -> Tgi {
 }
 
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
-    let entry = vfs.find(&key).with_context(|| format!("missing {key}"))?;
+    let entry = vfs.find(&key).ok_or(Absent(key))?;
     vfs.read(&entry).with_context(|| format!("read {key}"))
 }
 

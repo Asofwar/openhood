@@ -734,4 +734,40 @@ mod tests {
         assert!(crowd.lacks(1, 7));
         Ok(())
     }
+
+    #[test]
+    fn an_outfit_that_names_absent_resources_is_not_composed_again() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("empty.package");
+        std::fs::write(&path, oh_dbpf::PackageWriter::new().finish()?)?;
+        let vfs = Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        let key = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: 1,
+        };
+        let mut sim = crate::saved_scene::sims::parts_test::appearance()?.character;
+        sim.outfit.appearance.skin_tone = Some(key(oh_formats::types::TONE));
+        let image = key(oh_formats::types::DDS);
+        let hair = oh_assets::game_character::Hair {
+            diffuse: image,
+            control: image,
+            colors: [[0.5; 3]; 4],
+        };
+        let paint = oh_ui::character_material::CharacterPaint(&vfs);
+        let errors = [
+            ("tone", sim.skin_tone(&vfs).err()),
+            (
+                "part",
+                sim.animal_body(&vfs, key(oh_formats::types::CASP)).err(),
+            ),
+            ("image", paint.prepare_hair(&hair).err()),
+        ];
+        for (name, error) in errors {
+            let mut crowd = Crowd::default();
+            crowd.fail((1, 5), &error.context(name)?);
+            assert!(crowd.is_final(1), "{name}");
+        }
+        Ok(())
+    }
 }
