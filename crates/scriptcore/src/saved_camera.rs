@@ -55,6 +55,19 @@ pub struct SavedCameraProjection {
 pub type GetSavedCameraV4 = unsafe extern "C" fn(*mut SavedCameraProjection) -> i32;
 pub const GET_SAVED_CAMERA_SYMBOL_V4: &[u8] = b"openhood_get_saved_camera_v4\0";
 
+/// `requests` counts what the scripts have asked of the camera. It also changes
+/// for a request that leaves the pose as it is, such as a look at a Sim that
+/// the camera is already on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct SavedCameraScene {
+    pub view: SavedCameraProjection,
+    pub requests: u32,
+}
+
+pub type GetSavedCameraV5 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V5: &[u8] = b"openhood_get_saved_camera_v5\0";
+
 /// Inward-facing unit planes in world coordinates. A point is inside a plane
 /// when the dot product with its first three entries plus the fourth is nonnegative.
 #[derive(Clone, Copy, Debug, PartialEq)]

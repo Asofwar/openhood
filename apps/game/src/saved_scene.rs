@@ -35,9 +35,9 @@ use oh_scriptcore::{
         SET_PHOTO_PRODUCER_V2,
     },
     saved_camera::{
-        GetGroundInViewV1, GetObjectPositionV1, GetSavedCameraV4, GetWallCutawayFocusV1,
-        SavedCameraProjection, SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1,
-        GET_OBJECT_POSITION_SYMBOL_V1, GET_SAVED_CAMERA_SYMBOL_V4,
+        GetGroundInViewV1, GetObjectPositionV1, GetSavedCameraV5, GetWallCutawayFocusV1,
+        SavedCameraProjection, SavedCameraScene, SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1,
+        GET_OBJECT_POSITION_SYMBOL_V1, GET_SAVED_CAMERA_SYMBOL_V5,
         GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
@@ -168,7 +168,7 @@ struct LiveSceneSources {
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
-    camera: GetSavedCameraV4,
+    camera: GetSavedCameraV5,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
     object_position: GetObjectPositionV1,
@@ -254,8 +254,8 @@ impl LiveSceneSources {
             )
         }
         .context("find the live bone position visitor")?;
-        // SAFETY: the DLL's versioned camera export writes one SavedCameraProjection.
-        let camera = *unsafe { library.get::<GetSavedCameraV4>(GET_SAVED_CAMERA_SYMBOL_V4) }
+        // SAFETY: the DLL's versioned camera export writes one SavedCameraScene.
+        let camera = *unsafe { library.get::<GetSavedCameraV5>(GET_SAVED_CAMERA_SYMBOL_V5) }
             .context("find the active world camera")?;
         // SAFETY: the versioned export traces a borrowed batch in the active reader.
         let photo_trace = *unsafe {
@@ -414,8 +414,8 @@ impl LiveSceneSources {
         }
     }
 
-    fn applied_camera(self) -> Result<Option<SavedCameraProjection>> {
-        let mut frame = SavedCameraProjection::default();
+    fn applied_camera(self) -> Result<Option<SavedCameraScene>> {
+        let mut frame = SavedCameraScene::default();
         // SAFETY: the output lives through this synchronous call and the worker
         // is joined before the library containing the export can be released.
         match unsafe { (self.camera)(&mut frame) } {
@@ -1642,7 +1642,7 @@ struct SavedSceneRenderer {
 struct LastView {
     lot: u64,
     door_rule: u64,
-    camera: Option<SavedCameraProjection>,
+    camera: Option<SavedCameraScene>,
     focus: Option<sims::Focus>,
     live_view: Option<LiveViewV1>,
     roofs: RoofVisibility,
@@ -2048,10 +2048,11 @@ impl SavedSceneRenderer {
                 )?;
             }
         }
-        let frame = match live {
+        let scripted = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,
             _ => None,
         };
+        let frame = scripted.map(|scene| scene.view);
         let cas = frame.is_some_and(|frame| frame.cas != 0);
         if cas {
             lot.set_focus_visibility(true);
@@ -2160,7 +2161,7 @@ impl SavedSceneRenderer {
                 .unwrap_or_default(),
         )?;
         let has_ui = viewport.is_some();
-        let applied = frame;
+        let applied = scripted;
         let mut live_view = None;
         let (target, camera, view, cut) = if let Some(viewport) = &mut viewport {
             live_view = match live {
@@ -2175,7 +2176,7 @@ impl SavedSceneRenderer {
                         let mut place = [0.; 3];
                         ((sources.object_position)(guid, Some(&mut place)) == 1).then_some(place)
                     });
-            viewport.prepare(lot, frame, focus, live_view, true)?
+            viewport.prepare(lot, scripted, focus, live_view, true)?
         } else {
             let camera = match frame {
                 Some(frame) if cas => window::cas_camera(lot, frame, self.target.size)?,
@@ -2386,7 +2387,7 @@ impl SavedSceneRenderer {
             viewport.drawn_revision = viewport.view_revision();
             return Ok(false);
         };
-        let cas = last.camera.is_some_and(|camera| camera.cas != 0);
+        let cas = last.camera.is_some_and(|camera| camera.view.cas != 0);
         // The game's wall mode and level from the last live frame: the DLL is
         // not read again while a step may be changing it.
         let (target, camera, view, _) =

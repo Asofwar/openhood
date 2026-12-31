@@ -228,6 +228,7 @@ fn begin_follow(guid: u64, offset: [f32; 3], move_time: Option<f32>) {
             offset,
             closing: false,
         });
+        count_request(reader);
     }
     notify(guid, true);
     // Follow callbacks can detach the camera or select a different object.
@@ -283,6 +284,12 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     false
 }
 
+/// Tells the window that the scripts want their view seen, even when the
+/// request does not move the camera.
+fn count_request(reader: &mut Reader) {
+    reader.camera_requests = reader.camera_requests.wrapping_add(1);
+}
+
 pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -> bool {
     let forward = std::array::from_fn(|axis| target[axis] - eye[axis]);
     if !reader.particle_scene.set_view(eye, forward) {
@@ -311,6 +318,7 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         // A restored or scripted pose replaces even an off-axis sky focus.
         reader.camera_transition = transition::Transition::default();
         reader.camera_travel = None;
+        count_request(reader);
         true
     });
     if !accepted {
@@ -635,6 +643,10 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v3(
 }
 
 fn projection() -> Option<crate::saved_camera::SavedCameraProjection> {
+    scene().map(|scene| scene.view)
+}
+
+fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
     let readers = READERS.lock().ok()?;
     let r = readers.active.as_ref()?;
     let cas = r.cas_scene.camera();
@@ -642,7 +654,7 @@ fn projection() -> Option<crate::saved_camera::SavedCameraProjection> {
         .then(|| r.camera_controls.cas.projection())
         .flatten()
         .unwrap_or(([0., 1., 0.], [0.; 2]));
-    Some(crate::saved_camera::SavedCameraProjection {
+    let view = crate::saved_camera::SavedCameraProjection {
         optics: crate::saved_camera::SavedCameraOptics {
             pose: r.applied_camera?,
             projection_offset: if cas { [0.; 2] } else { r.camera_shake.offset },
@@ -651,6 +663,10 @@ fn projection() -> Option<crate::saved_camera::SavedCameraProjection> {
         cas: u32::from(cas),
         up,
         depths,
+    };
+    Some(crate::saved_camera::SavedCameraScene {
+        view,
+        requests: r.camera_requests,
     })
 }
 
@@ -668,6 +684,23 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
     }
     let Some(frame) = projection() else { return 0 };
     unsafe { out.write_unaligned(frame) }
+    1
+}
+
+/// Reads the view and the count of the scripts' requests in one lock.
+///
+/// # Safety
+/// A non-null output is writable for one SavedCameraScene.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_saved_camera_v5(
+    out: *mut crate::saved_camera::SavedCameraScene,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(scene) = scene() else { return 0 };
+    unsafe { out.write_unaligned(scene) }
     1
 }
 

@@ -237,10 +237,10 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
     let places_eye = eye.is_some();
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let (handle, from, to) = {
-        let Ok(readers) = READERS.lock() else {
+        let Ok(mut readers) = READERS.lock() else {
             return;
         };
-        let Some(reader) = readers.active.as_ref() else {
+        let Some(reader) = readers.active.as_mut() else {
             return;
         };
         if reader.camera_controls.locked {
@@ -249,6 +249,7 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
         let Some(current) = reader.applied_camera else {
             return;
         };
+        super::count_request(reader);
         let centre = reader.camera_transition.centre(current);
         let prior = reader.camera_travel.map_or(
             SavedCameraView {

@@ -37,7 +37,7 @@ use crate::session_chain::Notes;
 
 use super::{
     device::DeviceLoss, hud, sims::Focus, wgpu, CompletedSavedFrame, SavedCameraProjection,
-    SavedCameraView, SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
+    SavedCameraScene, SavedCameraView, SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
 
 mod chain;
@@ -177,6 +177,8 @@ pub(super) struct Viewport {
     device: Option<DeviceLoss>,
     pub(super) camera: Option<LotCamera>,
     pose: Option<SavedCameraView>,
+    /// The scripts' camera requests when `pose` was read.
+    camera_requests: Option<u32>,
     pub(super) free_camera: bool,
     manual: Option<ManualCamera>,
     follow: Option<Follow>,
@@ -317,7 +319,7 @@ impl Viewport {
     pub(super) fn prepare(
         &mut self,
         lot: &OpenLot,
-        frame: Option<SavedCameraProjection>,
+        scene: Option<SavedCameraScene>,
         focus: Option<Focus>,
         live: Option<LiveViewV1>,
         publish: bool,
@@ -331,6 +333,8 @@ impl Viewport {
             .image
             .as_ref()
             .context("live viewport has no render target")?;
+        let requests = scene.map(|scene| scene.requests);
+        let frame = scene.map(|scene| scene.view);
         if let Some(cas) = frame.filter(|f| f.cas != 0) {
             if let Some(manual) = self.manual.as_mut().filter(|_| publish) {
                 manual.publish(None)?;
@@ -349,9 +353,10 @@ impl Viewport {
             .sim_place
             .filter(|_| focus.is_none() && self.selected_actor().is_some());
         let held = self.follow.as_ref().is_some_and(|follow| follow.held);
-        if self.camera.is_none()
-            || (away.is_none() && (!held && self.pose != pose || held && focus.is_none()))
-        {
+        // A click on the portrait of a Sim that has not moved asks for the
+        // pose the scripts' camera has. The player still expects to see it.
+        let asked = self.pose != pose || self.camera_requests != requests;
+        if self.camera.is_none() || away.is_none() && (!held && asked || held && focus.is_none()) {
             let mut camera = lot.start;
             if let Some(pose) = pose {
                 let local = |point| {
@@ -368,6 +373,7 @@ impl Viewport {
             }
         }
         self.pose = pose;
+        self.camera_requests = requests;
         self.levels = lot.levels.len();
         let on_sim = away.is_some() || focus.is_some() && self.selected_actor().is_some();
         if let Some(follow) = &mut self.follow {
@@ -3211,6 +3217,41 @@ pub(super) mod tests {
         }
         assert!(viewport.camera.is_none());
         assert_eq!(viewport.floors_below_roof, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot"]
+    fn a_request_of_the_scripts_ends_the_window_camera_although_their_view_stays() -> Result<()> {
+        let renderer = SavedSceneRenderer::open()?;
+        let mut lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        lot.place_in_world([0.; 3]);
+        let mut viewport = Viewport {
+            image: Some((
+                RenderTarget::new(&renderer.device, [320, 180]),
+                egui::TextureId::default(),
+            )),
+            ..Default::default()
+        };
+        let mut scene = SavedCameraScene::default();
+        scene.view.optics.pose = SavedCameraView {
+            eye: [8., 10., 12.],
+            target: [0., 0., 0.],
+        };
+        let sim = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        // The wheel goes on past the Sim and through the land.
+        viewport.camera.as_mut().unwrap().dolly(30.);
+        viewport.free_camera = true;
+        let away = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        assert!(away.eye()[1] < 0., "{:?}", away.eye());
+        scene.requests += 1;
+        let back = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        assert_eq!((back.eye(), back.target()), (sim.eye(), sim.target()));
+        assert!(!viewport.free_camera);
+        Ok(())
     }
 
     #[test]

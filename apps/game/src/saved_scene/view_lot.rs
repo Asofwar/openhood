@@ -219,7 +219,7 @@ impl View {
         self.last_frame = Instant::now();
         let window = renderer.window.as_ref().map(window::Surface::lock);
         let own = window.and_then(|window| Some((window.own_pose()?, window.on_sim())));
-        let camera = sources.applied_camera()?;
+        let camera = sources.applied_camera()?.map(|scene| scene.view);
         if camera.is_some_and(|camera| camera.cas != 0) || (sources.lots_frozen)() != 0 {
             return Ok(None);
         }
