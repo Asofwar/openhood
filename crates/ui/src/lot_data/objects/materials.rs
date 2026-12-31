@@ -40,6 +40,8 @@ pub(super) struct Surface {
     pub(super) diffuse: Option<Tgi>,
     /// Name of the geometry state its scripts selected.
     pub(super) geometry: Option<u32>,
+    /// Name of the material state its scripts selected.
+    pub(super) material: Option<u32>,
     selected: Option<DiffuseMaps>,
     overlays: Option<Arc<Overlays>>,
 }
@@ -96,6 +98,7 @@ pub(super) struct Bindings {
     suppressed: std::collections::BTreeSet<u64>,
     faded: BTreeMap<u64, f32>,
     geometry: BTreeMap<u64, u32>,
+    states: BTreeMap<u64, u32>,
     hide_unbound: bool,
     selected: BTreeMap<(u64, Tgi), DiffuseMaps>,
     overlays: BTreeMap<u64, Arc<Overlays>>,
@@ -134,6 +137,9 @@ impl Bindings {
             geometry: placement
                 .native_id
                 .and_then(|id| self.geometry.get(&id).copied()),
+            material: placement
+                .native_id
+                .and_then(|id| self.states.get(&id).copied()),
             overlays: placement
                 .native_id
                 .and_then(|id| self.overlays.get(&id))
@@ -157,6 +163,7 @@ impl Bindings {
         self.suppressed.clear();
         self.faded.clear();
         self.geometry.clear();
+        self.states.clear();
         self.owners.extend(owners);
         self.owners.sort_unstable();
         self.owners.dedup();
@@ -196,6 +203,12 @@ impl LotObjects {
 
     pub(in crate::lot_data) fn set_geometry_states(&mut self, rows: &[(u64, u32)]) {
         self.materials.geometry = rows.iter().copied().collect();
+    }
+
+    /// The names of the selected material states. The images of a state come
+    /// with [`Self::set_object_materials`].
+    pub(in crate::lot_data) fn set_material_states(&mut self, rows: &[(u64, u32)]) {
+        self.materials.states = rows.iter().copied().collect();
     }
 
     pub(in crate::lot_data) fn material_owners(&self) -> &[u64] {

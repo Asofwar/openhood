@@ -3,7 +3,9 @@ use super::*;
 use crate::lot_data::objects::LotObjectGpu;
 use crate::viewer_data::ColorLod;
 use glam::Vec3;
-use oh_render::preview::{wgpu, PreviewRenderer, RenderTarget};
+use oh_render::preview::{
+    wgpu, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneRenderer,
+};
 
 mod overlays;
 
@@ -43,6 +45,25 @@ impl View {
         assert_eq!(stats.omitted_by_budget, 0);
         assert_eq!(stats.batches, frame.groups.len());
         assert!(stats.draw_calls > 0);
+        self.read(&target, validation)
+    }
+
+    /// The picture of the scene passes, which mix glows with the solid parts.
+    fn draw_scene(&mut self, frame: &ObjectFrame, camera: &CameraView) -> Result<Vec<u8>> {
+        let gpu = (&self.device, &self.queue);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scene = SceneRenderer::new(&self.device, &self.renderer, Default::default())?;
+        let target = RenderTarget::new(&self.device, [128; 2]);
+        let objects = self.gpu.prepare(gpu, &self.renderer, frame)?;
+        let batches = SceneBatches {
+            surfaces: &[],
+            objects: Some(objects.scene_instances()),
+        };
+        let light = SceneLight {
+            shadows: false,
+            ..Default::default()
+        };
+        scene.draw(gpu, &self.renderer, &target, camera, &batches, light)?;
         self.read(&target, validation)
     }
 
@@ -137,6 +158,41 @@ fn a_geometry_state_changes_only_the_instance_that_selected_it() -> Result<()> {
     let (initial, _) = before.as_chunks::<4>();
     let (updated, _) = changed.as_chunks::<4>();
     for (index, (a, b)) in initial.iter().zip(updated).enumerate() {
+        sides[(index % 128) / 64] += u32::from(a != b);
+    }
+    assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_material_state_lights_the_glow_of_the_instance_that_selected_it() -> Result<()> {
+    use oh_formats::rcol::Blend;
+    let glow = |light| Blend::Glow {
+        diffuse: [light, light, light, 1.],
+        contour: 0.,
+        fade: 1000.,
+    };
+    let mut pair = Pair::with(move |lod| {
+        lod.blends = vec![(0, glow(0.))];
+        lod.blend_states = vec![(STATE, 0, glow(0.5))];
+    })?;
+    let mut view = View::new()?;
+    let mut draw = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw_scene(&frame, &pair.near)
+    };
+    let off = draw(&[])?;
+    // The model does not have this state, so its lamp stays off.
+    assert!(off == draw(&[(FIRST, STATE + 1)])?);
+    let on = draw(&[(FIRST, STATE)])?;
+    assert!(off == draw(&[])?);
+    let mut sides = [0; 2];
+    let (dark, _) = off.as_chunks::<4>();
+    let (lit, _) = on.as_chunks::<4>();
+    for (index, (a, b)) in dark.iter().zip(lit).enumerate() {
+        assert!(a.iter().zip(b).all(|(a, b)| a <= b), "a glow only adds");
         sides[(index % 128) / 64] += u32::from(a != b);
     }
     assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");

@@ -610,6 +610,19 @@ pub(crate) fn geometry_states(
     Some(rows)
 }
 
+pub(crate) fn material_states(
+    owners: &[u64],
+) -> Option<Vec<crate::model_frame::materials::GeometryStateV1>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    let rows = crate::model_frame::materials::collect_states(owners, |guid| {
+        reader.world.model_draw_state(guid)
+    });
+    Some(rows)
+}
+
 pub(crate) fn object_materials(
     owners: &[u64],
 ) -> Option<Vec<crate::model_frame::materials::ObjectMaterialV1>> {

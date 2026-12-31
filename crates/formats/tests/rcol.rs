@@ -251,6 +251,38 @@ fn blended(shader: u32, diffuse: [f32; 4]) -> Vec<(usize, rcol::Blend)> {
 }
 
 #[test]
+fn a_lamp_glow_has_its_factors_in_each_material_state() {
+    const LIT: u32 = 0x5137_1ab8;
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let glow = |red: f32| {
+        let mut matd = tagged(b"MATD", &[0x103, 0, rcol::ADDITIVE_SHADER, 0, 0, 0]);
+        matd.extend(tagged(b"MTNF", &[0, 0, 1, 0x637d_aa05, 1, 4, 32]));
+        push(&mut matd, &[red, 0., 0., 1.].map(f32::to_bits));
+        matd
+    };
+    // Private chunk references count from one. The set takes the place of the
+    // material that the mesh names, its materials follow at the end.
+    let first = 0x1000_0000 + u32::try_from(chunks.len()).unwrap();
+    let entries = [first, 1, first + 1, LIT, first, LIT, first, 2];
+    let mut set = tagged(b"MTST", &[0x200, 0, first, 4]);
+    push(&mut set, &entries);
+    chunks[4] = (u32::from_le_bytes(*b"MTST"), set);
+    chunks.push((types::MATD, glow(0.)));
+    chunks.push((types::MATD, glow(0.5)));
+    let rebuilt = container(1, &chunks, &[key(types::DDS, 100)]);
+    let mesh = rcol::parse(&rebuilt).unwrap().decode_mesh().unwrap();
+    assert!(matches!(mesh.blends[..], [(0, off)] if off.is_empty()));
+    // The first entry of a name counts. A state like the default has no row.
+    assert!(matches!(mesh.blend_states[..], [(LIT, 0, on)] if !on.is_empty()));
+}
+
+#[test]
 fn a_blended_part_keeps_the_factors_of_its_material() {
     use rcol::Blend;
     let diffuse = [0.5, 0.25, 0.125, 0.75];

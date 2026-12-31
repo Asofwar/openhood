@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::{
     wgpu, BakedLightPart, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance,
@@ -773,7 +773,14 @@ impl LotObjectGpu {
                 )?;
             }
             if !key.meteor && !lod.blends.is_empty() {
-                renderer.set_mesh_blends(device, &mut mesh, &lod.blends)?;
+                let mut blends = lod.blends.clone();
+                for &(name, part, state) in &lod.blend_states {
+                    if key.material == Some(name) {
+                        let blend = blends.iter_mut().find(|blend| blend.0 == part);
+                        blend.context("a state of a solid part")?.1 = state;
+                    }
+                }
+                renderer.set_mesh_blends(device, &mut mesh, &blends)?;
             }
             let bytes = mesh_bytes(lod, &key);
             self.meshes.insert(key, (mesh, (bytes, self.draws), skin));
@@ -899,6 +906,7 @@ mod tests {
             colors: images.iter().map(|&id| Some(image(id))).collect(),
             overlays: Vec::new(),
             geometry: None,
+            material: None,
             fullbright_placement: None,
         };
         // Image 1 belongs to no mesh, image 3 to two of them.

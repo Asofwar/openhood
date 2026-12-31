@@ -151,6 +151,8 @@ pub(crate) struct ColorLod {
     pub mirror_parts: Vec<usize>,
     /// Parts that mix with the scene instead of covering it.
     pub blends: Vec<(usize, rcol::Blend)>,
+    /// Name of a material state, a part of `blends` and how it mixes in that state.
+    pub blend_states: Vec<(u32, usize, rcol::Blend)>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
 }
 
@@ -543,6 +545,7 @@ pub(crate) fn load_placed_geometry(
                 placement_diffuse,
                 mirror_parts,
                 blends: lod.mesh.blends,
+                blend_states: lod.mesh.blend_states,
                 vertical_billboard: None,
             });
         }) {

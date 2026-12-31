@@ -2189,7 +2189,7 @@ impl SavedSceneRenderer {
             doors.map(|(_, rule)| rule),
             answers.as_deref().unwrap_or_default(),
         );
-        let (bound, overlays, faded, geometry) = live
+        let (bound, overlays, faded, geometry, states) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
             .unwrap_or_default();
@@ -2207,6 +2207,7 @@ impl SavedSceneRenderer {
         lot.set_suppressed_models(&suppressed);
         lot.set_faded_models(&faded);
         lot.set_geometry_states(&geometry);
+        lot.set_material_states(&states);
         if let Some((sources, _)) = live {
             let lights = created_models::read_lights(sources.lot_lights, lot_id)?;
             if let Some(rooms) = lot.set_lights(&lights) {

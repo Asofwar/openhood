@@ -290,6 +290,7 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
             placement_diffuse: vec![false; count],
             mirror_parts: Vec::new(),
             blends: Vec::new(),
+            blend_states: Vec::new(),
             vertical_billboard: None,
         });
     }

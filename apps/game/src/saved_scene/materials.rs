@@ -19,6 +19,7 @@ pub(super) struct Source {
     suppressed: VisitSuppressedModelsV1,
     faded: VisitFadedModelsV1,
     geometry: VisitGeometryStatesV1,
+    states: VisitGeometryStatesV1,
     bytes: VisitUiImageBytesV1,
     surfaces: VisitSurfaceMaterialsV1,
     rugs: VisitRugOrderV1,
@@ -44,6 +45,10 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     let geometry =
         unsafe { library.get::<VisitGeometryStatesV1>(b"oh_saved_visit_geometry_states_v1") }
             .context("find the geometry state visitor")?;
+    // SAFETY: the material states come in the rows of the geometry states.
+    let states =
+        unsafe { library.get::<VisitGeometryStatesV1>(b"oh_saved_visit_material_states_v1") }
+            .context("find the material state visitor")?;
     // SAFETY: encoded design images have the same visitor ABI as the HUD.
     let bytes = unsafe { library.get::<VisitUiImageBytesV1>(b"oh_visit_ui_image_bytes_v1") }
         .context("find the material image visitor")?;
@@ -63,6 +68,7 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
         suppressed: *suppressed,
         faded: *faded,
         geometry: *geometry,
+        states: *states,
     })
 }
 
@@ -156,7 +162,8 @@ impl Source {
             read(self.colors, owners)?,
             read_overlays(self.overlays, owners)?,
             read_faded(self.faded, owners)?,
-            read_geometry(self.geometry, owners)?,
+            read_states(self.geometry, owners)?,
+            read_states(self.states, owners)?,
         ))
     }
 }
@@ -213,12 +220,13 @@ fn an_unreadable_design_image_is_named_once_and_ends_no_frame() {
     assert_eq!(readable(&mut named, key, Ok(Some(7))), Some(7));
 }
 
-/// The materials, the overlays, the opacity of half-transparent models and
-/// the selected geometry states.
+/// The materials, the overlays, the opacity of half-transparent models, the
+/// selected geometry states and the selected material states.
 type Snapshot = (
     Vec<ObjectMaterial>,
     Vec<ObjectOverlay>,
     Vec<(u64, f32)>,
+    Vec<(u64, u32)>,
     Vec<(u64, u32)>,
 );
 
@@ -301,10 +309,11 @@ fn read_faded(visit: VisitFadedModelsV1, owners: &[u64]) -> Result<Vec<(u64, f32
     Ok(rows)
 }
 
-/// The owners that draw a named geometry state, with the hash of the name.
-fn read_geometry(visit: VisitGeometryStatesV1, owners: &[u64]) -> Result<Vec<(u64, u32)>> {
+/// The owners that draw a named geometry or material state, with the hash of
+/// the name.
+fn read_states(visit: VisitGeometryStatesV1, owners: &[u64]) -> Result<Vec<(u64, u32)>> {
     extern "system" fn collect(context: *mut c_void, row: *const GeometryStateV1) {
-        // SAFETY: read_geometry owns the vector and the visitor lends a valid row.
+        // SAFETY: read_states owns the vector and the visitor lends a valid row.
         let (rows, row) = unsafe { (&mut *context.cast::<Vec<(u64, u32)>>(), *row) };
         rows.push((row.guid, row.name));
     }
@@ -320,7 +329,7 @@ fn read_geometry(visit: VisitGeometryStatesV1, owners: &[u64]) -> Result<Vec<(u6
     };
     ensure!(
         usize::try_from(count).ok() == Some(rows.len()),
-        "incomplete geometry state frame"
+        "incomplete model state frame"
     );
     Ok(rows)
 }
