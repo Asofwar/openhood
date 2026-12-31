@@ -4536,6 +4536,7 @@ pub(crate) fn loading_audio() {
 pub(crate) fn process_sound_completions() {
     crate::recording::dispatch_status();
     let pointer_delta = crate::windows::take_camera_delta();
+    camera::map::close_for_player();
     let mut finished = 0;
     let mut completed_videos = Vec::new();
     let mut target_lost = false;
@@ -8873,9 +8874,7 @@ mod tests {
             };
             assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 0);
             assert_eq!(camera::is_map_view_mode_enabled(), 0);
-            READERS.lock().unwrap().active.as_mut().unwrap().camera_map = true;
             set_position_and_target(eye, target);
-            assert_eq!(camera::is_map_view_mode_enabled(), 1);
             assert_eq!(unsafe { openhood_get_saved_camera_v1(&mut pose) }, 1);
             assert_eq!(pose, SavedCameraView { eye, target });
             set_position_and_target(target, target);

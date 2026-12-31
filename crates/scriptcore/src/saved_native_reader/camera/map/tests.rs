@@ -251,7 +251,8 @@ fn only_an_accepted_external_pose_discards_the_sky_centre_and_curve() {
         tick();
         assert_eq!(camera::zoom(), 9.);
         assert!(!reader(|r| r.camera_transition.active()));
-        assert_eq!(camera::is_map_view_mode_enabled(), 1);
+        // The new pose is below the map.
+        assert_eq!(camera::is_map_view_mode_enabled(), 0);
     });
 }
 
@@ -417,6 +418,30 @@ fn a_zoom_requested_during_a_move_of_the_eye_changes_where_the_move_ends() {
     });
 }
 
+/// The window gives up its own camera when it hears that the map opened.
+#[test]
+fn the_window_hears_that_the_map_is_open() {
+    let map = || {
+        let mut scene = crate::saved_camera::SavedCameraScene::default();
+        // SAFETY: the output lives through the call.
+        #[allow(unsafe_code)]
+        let status = unsafe { camera::openhood_get_saved_camera_v6(&mut scene) };
+        assert_eq!(status, 1);
+        scene.map
+    };
+    mounted(|| {
+        scene(6.);
+        assert_eq!(map(), 0);
+        enable(1.);
+        assert_eq!(map(), 1, "from the start of the move");
+        second();
+        second();
+        assert_eq!(map(), 1);
+        camera::set_position_and_target([0., 0., 8.], [0.; 3]);
+        assert_eq!(map(), 0);
+    });
+}
+
 /// A second click on the portrait of a Sim that sits still asks for the view
 /// the camera already has. The window must hear of it all the same.
 #[test]
@@ -425,7 +450,7 @@ fn a_request_for_the_view_the_camera_has_is_counted() {
         let mut scene = crate::saved_camera::SavedCameraScene::default();
         // SAFETY: the output lives through the call.
         #[allow(unsafe_code)]
-        let status = unsafe { camera::openhood_get_saved_camera_v5(&mut scene) };
+        let status = unsafe { camera::openhood_get_saved_camera_v6(&mut scene) };
         assert_eq!(status, 1);
         (scene.view.optics.pose, scene.requests)
     };
