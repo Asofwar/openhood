@@ -171,9 +171,34 @@ the colour times its alpha from the picture. Mode 11 (`clipAlpha`) stores an
 opacity in the word after the mode. It drops the pixels where the texture
 alpha times the vertex alpha is below 0.2 and blends the others source-over
 with that opacity. Mode 7 (`modulate`) multiplies the picture by the colour;
-no installed effect uses it or mode 9. OpenHood does not draw it, the normal
-map modes and the sprites of a material (16), and names each such mode once
-in the log.
+no installed effect uses it or mode 9. OpenHood does not draw it and the
+normal map modes, and names each such mode once in the log.
+
+Mode 16 names a material of the library instead of an image. The low half of
+the material's header is the hash of its shader. All installed materials but
+the privacy mosaic use `FluidEffect`, which replaces the picture by a bent and
+tinted copy of the scene behind the sprite, without blending:
+
+- Nothing is drawn where the texture alpha times the vertex alpha is below
+  `alphaCutoff`.
+- The scene is read at an offset of the normal map's XY times
+  `RefractionDistortionScale`, `clipAlphaOpacity`, the vertex alpha and 0.1.
+- The colour is scene × tint × `MultiplyValue` + `AdditiveValue` + highlight ×
+  `specularScale`. The tint is the texture times the vertex colour. By
+  `EdgeDarkening` it approaches itself times the squared cosine between the
+  normal and the view. The highlight is the environment map and the lights
+  with exponent 10, times a Fresnel term with offset 0.2.
+- The normal map is used in world axes, without a tangent basis.
+- Without a layer of its own the sprite is in the queue of layer two.
+
+The defaults are 0.2 for `alphaCutoff`, 0.5 for `clipAlphaOpacity` and 1 for
+`specularScale` and `MultiplyValue`. The shader file has no default for
+`EdgeDarkening` and `AdditiveValue`, which some materials leave out. OpenHood
+takes zero there. That is not confirmed, nor is it known whether these sprites
+store their depth (OpenHood does not). Of the four lights of the original
+OpenHood uses one: the sun, or the light of the parent's room. The environment
+is the reflection probe of the lot. All refractive surfaces of a frame share
+one copy of the solid scene, so other sprites do not show through them.
 
 ## Metaparticles and sequences
 

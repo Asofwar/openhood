@@ -897,7 +897,12 @@ pub extern "C" fn openhood_visit_particle_frame_v5(
     context: *mut std::ffi::c_void,
 ) -> isize {
     let Some(sprite) = sprite else { return -1 };
-    visit_combined(|packet, _, _| sprite(context, packet), model, None, context)
+    visit_combined(
+        |packet, _, _, _| sprite(context, packet),
+        model,
+        None,
+        context,
+    )
 }
 
 #[allow(unsafe_code)]
@@ -909,7 +914,7 @@ pub extern "C" fn openhood_visit_particle_frame_v6(
 ) -> isize {
     let Some(sprite) = sprite else { return -1 };
     visit_combined(
-        |packet, image, _| sprite(context, packet, image),
+        |packet, image, _, _| sprite(context, packet, image),
         model,
         None,
         context,
@@ -927,11 +932,52 @@ pub extern "C" fn openhood_visit_particle_frame_v7(
     let Some(sprite) = sprite else { return -1 };
     let Some(mosaic) = mosaic else { return -1 };
     visit_combined(
-        |packet, image, batch| sprite(context, packet, image, batch),
+        |packet, image, batch, _| sprite(context, packet, image, batch),
         model,
         Some(mosaic),
         context,
     )
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v8(
+    sprite: Option<crate::particle_frame::ParticleVisitorV7>,
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    mosaic: Option<crate::particle_frame::MosaicVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(sprite) = sprite else { return -1 };
+    let Some(mosaic) = mosaic else { return -1 };
+    visit_combined(
+        |packet, image, batch, fluid| sprite(context, packet, image, batch, fluid),
+        model,
+        Some(mosaic),
+        context,
+    )
+}
+
+/// The refractive material of a sprite. Its pixels live as long as `source`.
+fn fluid_packet(
+    source: &oh_assets::swarm::LoadedParticleEffect,
+    primary: u64,
+) -> Option<crate::particle_frame::ParticleFluidV1> {
+    let fluid = source.textures.get(&primary)?.fluid.as_deref()?;
+    let (normal, numbers) = (&fluid.normal, &fluid.numbers);
+    Some(crate::particle_frame::ParticleFluidV1 {
+        normal_instance: normal.key.instance,
+        normal_width: normal.dimensions[0],
+        normal_height: normal.dimensions[1],
+        normal_pixels: normal.rgba8.as_ptr(),
+        normal_pixel_bytes: normal.rgba8.len(),
+        alpha_cutoff: numbers.alpha_cutoff,
+        clip_alpha_opacity: numbers.clip_alpha_opacity,
+        specular_scale: numbers.specular_scale,
+        refraction_distortion_scale: numbers.refraction_distortion_scale,
+        edge_darkening: numbers.edge_darkening,
+        multiply_value: numbers.multiply_value,
+        additive_value: numbers.additive_value,
+    })
 }
 
 fn visit_combined(
@@ -939,6 +985,7 @@ fn visit_combined(
         &crate::particle_frame::ParticlePacketV4,
         *const crate::particle_frame::ParticleImageV1,
         i32,
+        *const crate::particle_frame::ParticleFluidV1,
     ),
     model: Option<crate::particle_frame::TimedModelVisitorV1>,
     mosaic: Option<crate::particle_frame::MosaicVisitorV1>,
@@ -965,12 +1012,14 @@ fn visit_combined(
     for packet in &models {
         model(context, packet, seconds);
     }
-    for (packet, _, _, image, batch) in &sprites {
+    for (packet, source, _, image, batch) in &sprites {
         let descriptor = image.as_deref().map(textures::Image::packet);
         let image = descriptor
             .as_ref()
             .map_or(std::ptr::null(), std::ptr::from_ref);
-        sprite(packet, image, *batch);
+        let fluid = fluid_packet(source, packet.base.base.base.primary);
+        let fluid = fluid.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        sprite(packet, image, *batch, fluid);
     }
     if incomplete {
         -2
@@ -1023,7 +1072,8 @@ fn visit_particle_frame(
 type DrawOrder = (u8, std::cmp::Reverse<u32>);
 
 /// Unblended sprites (`depthDecal`) come first. Layers one and two each have
-/// their own queue before ordinary alpha, layer four has the last one. Within
+/// their own queue before ordinary alpha, layer four has the last one. The
+/// refractive sprites of a material share the queue of layer two. Within
 /// a queue the high nibble is the layer and distant draws go first; an
 /// authored offset moves a group farther away.
 fn draw_order(mode: u8, layer: i16, offset: f32, center: [f32; 3], eye: [f32; 3]) -> DrawOrder {
@@ -1032,6 +1082,7 @@ fn draw_order(mode: u8, layer: i16, offset: f32, center: [f32; 3], eye: [f32; 3]
         2 => 2,
         4 => 4,
         _ if mode & 0x3f == 3 => 0,
+        _ if mode & 0x3f == oh_assets::swarm::MATERIAL_MODE => 2,
         _ => 3,
     };
     let [x, y, z] = std::array::from_fn(|i| center[i] - eye[i]);
@@ -1295,6 +1346,63 @@ mod tests {
         assert_eq!(parts, [(0xc3, 0), (0xc4, 1), (0xc0, 0), (0xc0, 4)]);
         // The layer still selects the queue where it has one of its own.
         assert_eq!(at(0xc3, 4), at(0xc0, 4));
+        // Refractive sprites share the queue of layer two.
+        let mut parts = [(0xc0, 0), (0xd0, 0), (0xc4, 1), (0xd0, 4)];
+        parts.sort_by_key(|&(mode, layer)| at(mode, layer));
+        assert_eq!(parts, [(0xc4, 1), (0xd0, 0), (0xc0, 0), (0xd0, 4)]);
+        assert_eq!(at(0xd0, 0).0, at(0xc0, 2).0);
+    }
+
+    #[test]
+    fn a_refractive_sprite_hands_out_its_normal_map_and_numbers() {
+        use oh_assets::swarm::{
+            FluidMaterial, FluidNumbers, LoadedParticleEffect, ParticleTexture,
+        };
+        let image = |instance, fluid| ParticleTexture {
+            key: oh_dbpf::Tgi {
+                type_id: oh_formats::types::DDS,
+                group: 0,
+                instance,
+            },
+            dimensions: [1, 2],
+            rgba8: vec![instance as u8; 8],
+            fluid,
+        };
+        let numbers = FluidNumbers {
+            alpha_cutoff: 0.1,
+            clip_alpha_opacity: 0.2,
+            specular_scale: 0.3,
+            refraction_distortion_scale: 0.4,
+            edge_darkening: 0.5,
+            multiply_value: 0.6,
+            additive_value: 0.7,
+        };
+        let fluid = Box::new(FluidMaterial {
+            normal: image(9, None),
+            numbers,
+        });
+        let source = LoadedParticleEffect {
+            effect: meta::tests::empty_visual().effect.clone(),
+            textures: [(1, image(1, Some(fluid))), (2, image(2, None))].into(),
+        };
+        assert!(fluid_packet(&source, 2).is_none());
+        let packet = fluid_packet(&source, 1).unwrap();
+        assert_eq!((packet.normal_instance, packet.normal_pixel_bytes), (9, 8));
+        assert_eq!([packet.normal_width, packet.normal_height], [1, 2]);
+        assert_eq!(packet.normal_pixels, {
+            let texture = &source.textures[&1];
+            texture.fluid.as_ref().unwrap().normal.rgba8.as_ptr()
+        });
+        let sent = FluidNumbers {
+            alpha_cutoff: packet.alpha_cutoff,
+            clip_alpha_opacity: packet.clip_alpha_opacity,
+            specular_scale: packet.specular_scale,
+            refraction_distortion_scale: packet.refraction_distortion_scale,
+            edge_darkening: packet.edge_darkening,
+            multiply_value: packet.multiply_value,
+            additive_value: packet.additive_value,
+        };
+        assert_eq!(sent, numbers);
     }
 
     #[test]
