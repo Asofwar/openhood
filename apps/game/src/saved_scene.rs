@@ -35,10 +35,9 @@ use oh_scriptcore::{
         SET_PHOTO_PRODUCER_V2,
     },
     saved_camera::{
-        GetGroundInViewV1, GetObjectPositionV1, GetSavedCameraV7, GetWallCutawayFocusV1,
-        SavedCameraProjection, SavedCameraScene, SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1,
-        GET_OBJECT_POSITION_SYMBOL_V1, GET_SAVED_CAMERA_SYMBOL_V7,
-        GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+        GetGroundInViewV1, GetSavedCameraV8, GetWallCutawayFocusV1, SavedCameraProjection,
+        SavedCameraScene, SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1,
+        GET_SAVED_CAMERA_SYMBOL_V8, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     InstalledWorldPathV1, SavedLotSelection, INSTALLED_WORLD_PATH_V1,
@@ -171,10 +170,9 @@ struct LiveSceneSources {
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
-    camera: GetSavedCameraV7,
+    camera: GetSavedCameraV8,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
-    object_position: GetObjectPositionV1,
     submission: Option<SubmissionMarker>,
 }
 
@@ -259,7 +257,7 @@ impl LiveSceneSources {
         }
         .context("find the live bone position visitor")?;
         // SAFETY: the DLL's versioned camera export writes one SavedCameraScene.
-        let camera = *unsafe { library.get::<GetSavedCameraV7>(GET_SAVED_CAMERA_SYMBOL_V7) }
+        let camera = *unsafe { library.get::<GetSavedCameraV8>(GET_SAVED_CAMERA_SYMBOL_V8) }
             .context("find the active world camera")?;
         // SAFETY: the versioned export traces a borrowed batch in the active reader.
         let photo_trace = *unsafe {
@@ -272,10 +270,6 @@ impl LiveSceneSources {
         let wall_focus =
             *unsafe { library.get::<GetWallCutawayFocusV1>(GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1) }
                 .context("find the wall cutaway focus")?;
-        // SAFETY: this versioned export writes one position synchronously.
-        let object_position =
-            *unsafe { library.get::<GetObjectPositionV1>(GET_OBJECT_POSITION_SYMBOL_V1) }
-                .context("find the object position getter")?;
         let submission = if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|v| v == "1") {
             // SAFETY: the local native bridge brackets submissions with 1 and 0.
             Some(
@@ -393,7 +387,6 @@ impl LiveSceneSources {
             camera,
             photo_trace,
             wall_focus,
-            object_position,
             submission,
         })
     }
@@ -1685,7 +1678,6 @@ struct LastView {
     lot: u64,
     door_rule: u64,
     camera: Option<SavedCameraScene>,
-    focus: Option<sims::Focus>,
     live_view: Option<LiveViewV1>,
     roofs: RoofVisibility,
     light: SceneLight,
@@ -2148,15 +2140,13 @@ impl SavedSceneRenderer {
         if let Some(viewport) = &viewport {
             sims.urgent.extend(&viewport.portrait_subjects);
         }
-        let focus = sims.prepare(
+        sims.prepare(
             live.map(|(sources, _)| sources.sims),
             lot_id,
             lot,
             (&self.device, &self.queue),
             &self.preview,
-            viewport
-                .as_deref()
-                .and_then(window::Viewport::selected_actor),
+            viewport.as_deref().and_then(|viewport| viewport.followed),
         )?;
         if let (Some(viewport), Some((sources, _))) = (&mut viewport, live) {
             viewport.heads = sims.prepare_heads(
@@ -2237,15 +2227,7 @@ impl SavedSceneRenderer {
                 Some((sources, _)) => sources.live_view()?.filter(|view| view.lot == lot_id),
                 None => None,
             };
-            viewport.sim_place =
-                viewport
-                    .selected_actor()
-                    .zip(live)
-                    .and_then(|(guid, (sources, _))| {
-                        let mut place = [0.; 3];
-                        ((sources.object_position)(guid, Some(&mut place)) == 1).then_some(place)
-                    });
-            viewport.prepare(lot, scripted, focus, live_view, true)?
+            viewport.prepare(lot, scripted, live_view, true)?
         } else {
             let camera = match frame {
                 Some(frame) if cas => window::cas_camera(lot, frame, self.target.size)?,
@@ -2327,7 +2309,6 @@ impl SavedSceneRenderer {
                 lot: lot_id,
                 door_rule: doors.map_or(0, |(_, rule)| rule),
                 camera: applied,
-                focus,
                 live_view,
                 roofs: options.roofs,
                 light,
@@ -2461,7 +2442,7 @@ impl SavedSceneRenderer {
         // The game's wall mode and level from the last live frame: the DLL is
         // not read again while a step may be changing it.
         let (target, camera, view, _) =
-            viewport.prepare(lot, last.camera, last.focus, last.live_view, false)?;
+            viewport.prepare(lot, last.camera, last.live_view, false)?;
         let camera = if cas {
             lot.studio_camera(camera)?
         } else {

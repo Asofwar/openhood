@@ -418,57 +418,6 @@ fn a_zoom_requested_during_a_move_of_the_eye_changes_where_the_move_ends() {
     });
 }
 
-/// The window gives up its own camera when it hears that the map opened.
-#[test]
-fn the_window_hears_that_the_map_is_open() {
-    let map = || {
-        let mut scene = crate::saved_camera::SavedCameraScene::default();
-        // SAFETY: the output lives through the call.
-        #[allow(unsafe_code)]
-        let status = unsafe { camera::openhood_get_saved_camera_v7(&mut scene) };
-        assert_eq!(status, 1);
-        scene.map
-    };
-    mounted(|| {
-        scene(6.);
-        assert_eq!(map(), 0);
-        enable(1.);
-        assert_eq!(map(), 1, "from the start of the move");
-        second();
-        second();
-        assert_eq!(map(), 1);
-        camera::set_position_and_target([0., 0., 8.], [0.; 3]);
-        assert_eq!(map(), 0);
-    });
-}
-
-/// A window that follows a Sim stays there for a move to this Sim only.
-#[test]
-fn the_window_hears_where_a_plain_move_of_the_camera_goes() {
-    let aim = || {
-        let mut scene = crate::saved_camera::SavedCameraScene::default();
-        // SAFETY: the output lives through the call.
-        #[allow(unsafe_code)]
-        let status = unsafe { camera::openhood_get_saved_camera_v7(&mut scene) };
-        assert_eq!(status, 1);
-        scene.aim
-    };
-    mounted(|| {
-        scene(6.);
-        assert_eq!(aim(), [0.; 3]);
-        camera::travel::request(None, [3., 0., 1.], 1., true);
-        assert_eq!(aim(), [3., 0., 1.]);
-        second();
-        assert_eq!(aim(), [3., 0., 1.], "the frames of the move ask nothing");
-        lerp(6., -100., -100., 0.);
-        assert_eq!(aim(), [0.; 3], "another distance");
-        camera::travel::request(None, [5., 0., 1.], 1., true);
-        assert_eq!(aim(), [5., 0., 1.]);
-        camera::set_position_and_target([0., 0., 8.], [5., 0., 1.]);
-        assert_eq!(aim(), [0.; 3], "a pose of its own");
-    });
-}
-
 /// A second click on the portrait of a Sim that sits still asks for the view
 /// the camera already has. The window must hear of it all the same.
 #[test]
@@ -477,7 +426,7 @@ fn a_request_for_the_view_the_camera_has_is_counted() {
         let mut scene = crate::saved_camera::SavedCameraScene::default();
         // SAFETY: the output lives through the call.
         #[allow(unsafe_code)]
-        let status = unsafe { camera::openhood_get_saved_camera_v7(&mut scene) };
+        let status = unsafe { camera::openhood_get_saved_camera_v8(&mut scene) };
         assert_eq!(status, 1);
         (scene.view.optics.pose, scene.requests)
     };

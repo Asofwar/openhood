@@ -8,8 +8,8 @@ using System.Text;
 namespace OpenHood.Compat
 {
     // Where the scripts' camera looks, one line for each game hour of a live
-    // session. A developer request also keeps that camera on one Sim with the
-    // game's own Camera.LockToSim. The camera of the window is another one.
+    // session. The key of the window that finds the played Sim calls the game's
+    // own Camera.LockToSim, and a developer request also keeps the camera on one Sim.
     internal sealed class LiveCamera
     {
         private const string Prefix = "OPENHOOD_LIVE_FOLLOW: ";
@@ -36,6 +36,8 @@ namespace OpenHood.Compat
         private ulong wanted;
         private string name;
         private bool following;
+        // The player asked for the played Sim, whoever else is requested.
+        private bool toPlayed;
         // The Sim of the requested events that the camera shows, or 0.
         private Func<ulong> participant;
         private long nextLine;
@@ -73,6 +75,14 @@ namespace OpenHood.Compat
         {
             this.participant = participant;
             Follow(simInterface, 0, null);
+        }
+
+        // One call for each press. It runs in the next pass of the scheduler, paused or not.
+        internal void ShowPlayed(Assembly simInterface)
+        {
+            this.simInterface = simInterface;
+            toPlayed = true;
+            StartScriptTask();
         }
 
         // Called between frames on the driver thread.
@@ -163,16 +173,28 @@ namespace OpenHood.Compat
 
         private void Ask()
         {
+            bool pressed = toPlayed;
+            toPlayed = false;
+            // Create-a-Sim and the photo mode have cameras of their own. The move
+            // would start from their view and run after them.
+            if (pressed && !MainCamera())
+                return;
             // The Sim can leave between the request and the task.
-            object sim = Find();
-            if (sim == null)
+            object sim = pressed ? Played() : Find();
+            // A click on a portrait leaves a Sim outside the world alone as well.
+            if (sim == null || pressed && !(bool)Get(sim, "InWorld"))
                 return;
             var follow = gameplay.GetType("Sims3.Gameplay.Core.Camera", true)
                 .GetMethod("LockToSim", new[] { sim.GetType() });
             if (follow == null)
                 throw new MissingMethodException("Sims3.Gameplay.Core.Camera", "LockToSim");
-            Say("Camera.LockToSim for " + About(sim));
+            if (pressed)
+                log("The camera goes to the played Sim: Camera.LockToSim for " + About(sim));
+            else
+                Say("Camera.LockToSim for " + About(sim));
             follow.Invoke(null, new[] { sim });
+            if (pressed)
+                return;
             shownLot = Get(sim, "LotCurrent");
             shownLevel = (int)Get(sim, "Level");
         }
@@ -181,14 +203,25 @@ namespace OpenHood.Compat
         {
             ulong joined = participant == null ? wanted : participant();
             if (joined == 0 && name == null)
-                return gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true)
-                    .GetProperty("SelectedActor", Static).GetValue(null, null);
+                return Played();
             var actors = (IEnumerable)gameplay.GetType("Sims3.Gameplay.Core.LotManager", true)
                 .GetProperty("Actors", Static).GetValue(null, null);
             foreach (object sim in actors)
                 if (sim != null && (name == null ? Id(sim) == joined : Named(sim)))
                     return sim;
             return null;
+        }
+
+        private bool MainCamera()
+        {
+            return simInterface.GetType("Sims3.SimIFace.CameraController", true)
+                .GetMethod("GetControllerType", Type.EmptyTypes).Invoke(null, null).ToString() == "Main";
+        }
+
+        private object Played()
+        {
+            return gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true)
+                .GetProperty("SelectedActor", Static).GetValue(null, null);
         }
 
         // A full name or a first name.

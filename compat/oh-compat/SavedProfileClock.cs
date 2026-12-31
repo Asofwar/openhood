@@ -147,7 +147,6 @@ namespace OpenHood.Compat
         private readonly Action startSpeed;
         private readonly Action advanceFrame;
         private Action<int> changeSpeed;
-        private Func<long> readSelection;
         private Func<long> readSpeed;
         private SavedProfileClock window;
         private SavedProfileFrameDriver frameDriver;
@@ -264,16 +263,12 @@ namespace OpenHood.Compat
             return window.TargetTicks;
         }
 
-        // The interactive host reads the selection on the Mono driver thread.
-        // Cache only metadata, never the Sim or its ID across frames.
-        internal static long SelectedActorGuid()
+        internal static void ShowPlayedSim(Assembly simInterface)
         {
             var workload = installed;
-            if (workload == null || workload.window == null || workload.changeSpeed == null)
-                throw new InvalidOperationException("Actor focus requires a live interactive window.");
-            if (workload.readSelection == null)
-                workload.readSelection = BindSelection(workload.gameplay);
-            return workload.readSelection();
+            if (workload == null || workload.window == null || workload.camera == null)
+                throw new InvalidOperationException("Finding the played Sim requires a live interactive window.");
+            workload.camera.ShowPlayed(simInterface);
         }
 
         // The game can refuse a speed command or change the speed itself, so
@@ -342,26 +337,6 @@ namespace OpenHood.Compat
                     () => workload.events == null ? 0 : workload.events.Focus);
             else
                 workload.camera.Follow(simInterface, id, name);
-        }
-
-        private static Func<long> BindSelection(Assembly gameplay)
-        {
-            var marker = gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true);
-            var selected = marker.GetProperty("SelectedActor", BindingFlags.Public | BindingFlags.Static);
-            if (selected == null || selected.GetGetMethod() == null)
-                throw new MissingMemberException(marker.FullName, "SelectedActor");
-            var id = selected.PropertyType.GetProperty("ObjectId", BindingFlags.Public | BindingFlags.Instance);
-            if (id == null || id.GetGetMethod() == null || id.PropertyType.FullName != "Sims3.SimIFace.ObjectGuid")
-                throw new MissingMemberException(selected.PropertyType.FullName, "ObjectId");
-            var value = id.PropertyType.GetField("mValue", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (value == null || value.FieldType != typeof(ulong))
-                throw new MissingFieldException(id.PropertyType.FullName, "mValue");
-            return () =>
-            {
-                object actor = selected.GetValue(null, null);
-                // The host's signed 64-bit transport preserves every GUID bit.
-                return actor == null ? 0L : unchecked((long)(ulong)value.GetValue(id.GetValue(actor, null)));
-            };
         }
 
         internal static long Advance(int speed)

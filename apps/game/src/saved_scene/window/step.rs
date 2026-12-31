@@ -38,7 +38,7 @@ enum Request {
     Resize(ResizeUiV1, [u32; 2], Sender<()>),
     Step {
         speed: i32,
-        follow: bool,
+        find_sim: bool,
         read_speed: bool,
     },
 }
@@ -187,12 +187,12 @@ impl Link {
         applied.recv().context("the simulation thread stopped")
     }
 
-    pub(super) fn launch(&mut self, speed: i32, follow: bool, read_speed: bool) -> Result<()> {
+    pub(super) fn launch(&mut self, speed: i32, find_sim: bool, read_speed: bool) -> Result<()> {
         ensure!(!self.in_flight, "a simulation step is already running");
         self.requests
             .send(Request::Step {
                 speed,
-                follow,
+                find_sim,
                 read_speed,
             })
             .context("the simulation thread stopped")?;
@@ -222,7 +222,7 @@ impl Server {
                 }
                 Request::Step {
                     mut speed,
-                    follow,
+                    mut find_sim,
                     read_speed,
                 } => loop {
                     let told = if self.shared.closes.swap(false, Ordering::AcqRel) {
@@ -231,7 +231,7 @@ impl Server {
                         Ok(())
                     };
                     let mut done = match told
-                        .and_then(|()| step(driver, surface, speed, follow, read_speed, profile))
+                        .and_then(|()| step(driver, surface, speed, find_sim, read_speed, profile))
                     {
                         Ok(done) => done,
                         Err(error) => {
@@ -256,6 +256,7 @@ impl Server {
                         speeds.kept.observe(current);
                     }
                     speed = speeds.next();
+                    find_sim = false;
                     drop(speeds);
                     surface.lock().completed_seconds = None;
                 },
@@ -291,16 +292,13 @@ fn step(
     driver: &mut dyn WindowDriver,
     surface: &Surface,
     speed: i32,
-    follow: bool,
+    find_sim: bool,
     read_speed: bool,
     profile: Option<NativeProfile>,
 ) -> Result<Completed> {
     surface.doors.ask();
-    if follow {
-        let selected = driver.selected_actor()?;
-        if let Some(follow) = &mut surface.lock().follow {
-            follow.selected = selected;
-        }
+    if find_sim {
+        driver.show_played_sim()?;
     }
     let started = Instant::now();
     let ticks = driver.advance(speed)?;
@@ -399,9 +397,9 @@ mod tests {
             anyhow::bail!("the window did not ask for the game's speed")
         }
 
-        fn selected_actor(&mut self) -> Result<Option<u64>> {
-            self.calls.push("selected");
-            Ok(Some(0xf000_0000_0000_0021))
+        fn show_played_sim(&mut self) -> Result<()> {
+            self.calls.push("sim");
+            Ok(())
         }
     }
 
@@ -436,8 +434,8 @@ mod tests {
             fn current_speed(&mut self) -> Result<i32> {
                 Ok(1)
             }
-            fn selected_actor(&mut self) -> Result<Option<u64>> {
-                Ok(None)
+            fn show_played_sim(&mut self) -> Result<()> {
+                Ok(())
             }
         }
         let surface = Surface::new(7, no_display);
@@ -532,8 +530,8 @@ mod tests {
             anyhow::bail!("the window did not ask for the game's speed")
         }
 
-        fn selected_actor(&mut self) -> Result<Option<u64>> {
-            anyhow::bail!("a session without a window follows no Sim")
+        fn show_played_sim(&mut self) -> Result<()> {
+            anyhow::bail!("a session without a window shows no Sim")
         }
     }
 
@@ -595,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_and_selection_run_on_the_mono_thread_before_the_step() -> Result<()> {
+    fn resize_and_the_key_of_the_sim_run_on_the_mono_thread_before_the_step() -> Result<()> {
         static ORDER: Mutex<Vec<(String, Option<thread::ThreadId>)>> = Mutex::new(Vec::new());
         extern "system" fn resize(width: u32, height: u32) {
             ORDER.lock().unwrap().push((
@@ -604,7 +602,6 @@ mod tests {
             ));
         }
         let surface = Surface::new(7, no_display);
-        surface.lock().follow = Some(super::super::Follow::default());
         let (mut link, server) = pair();
         let mut driver = slow(Duration::ZERO);
         let mono = thread::current().id();
@@ -630,9 +627,8 @@ mod tests {
             ["resize 1280x720", "resize 800x600"]
         );
         assert!(order.iter().all(|(_, thread)| *thread == Some(mono)));
-        assert_eq!(driver.calls, ["selected", "advance"]);
+        assert_eq!(driver.calls, ["sim", "advance"]);
         assert_eq!(driver.speeds, [0]);
-        assert_eq!(surface.lock().selected_actor(), Some(0xf000_0000_0000_0021));
         Ok(())
     }
 
@@ -647,8 +643,8 @@ mod tests {
             fn current_speed(&mut self) -> Result<i32> {
                 Ok(0)
             }
-            fn selected_actor(&mut self) -> Result<Option<u64>> {
-                Ok(None)
+            fn show_played_sim(&mut self) -> Result<()> {
+                Ok(())
             }
             fn ended(&mut self) -> Result<bool> {
                 Ok(self.0 >= 50)
@@ -690,8 +686,8 @@ mod tests {
             fn current_speed(&mut self) -> Result<i32> {
                 Ok(0)
             }
-            fn selected_actor(&mut self) -> Result<Option<u64>> {
-                Ok(None)
+            fn show_played_sim(&mut self) -> Result<()> {
+                Ok(())
             }
             fn ask_to_quit(&mut self) -> Result<()> {
                 self.0.push("quit?");
@@ -800,8 +796,8 @@ mod tests {
             fn current_speed(&mut self) -> Result<i32> {
                 self.0.current_speed()
             }
-            fn selected_actor(&mut self) -> Result<Option<u64>> {
-                Ok(None)
+            fn show_played_sim(&mut self) -> Result<()> {
+                Ok(())
             }
         }
         let surface = Surface::new(7, no_display);

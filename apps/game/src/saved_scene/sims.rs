@@ -593,12 +593,6 @@ struct DrawPose {
 
 type Gpu<'a> = (&'a wgpu::Device, &'a wgpu::Queue);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Focus {
-    pub(super) center: Vec3,
-    pub(super) level: u32,
-}
-
 impl Scene {
     /// The Sims of one lot, whose colors share the budget of the renderer.
     pub(super) fn sharing(device: &wgpu::Device, colors: &Arc<Compositor>) -> Result<Self> {
@@ -702,22 +696,20 @@ impl Scene {
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
         selected: Option<u64>,
-    ) -> Result<Option<Focus>> {
-        let focus = self.prepare_ready(source, lot_id, lot, gpu, preview, selected)?;
+    ) -> Result<()> {
+        self.prepare_ready(source, lot_id, lot, gpu, preview, selected)?;
         // A frame does not wait for new looks, but a test that draws one does.
         #[cfg(test)]
-        let focus = {
-            let mut focus = focus;
+        {
             let start = std::time::Instant::now();
             while self.crowd.waiting && !self.impatient {
                 ensure!(start.elapsed().as_secs() < 120, "a Sim gets no look");
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 gpu.0.poll(wgpu::PollType::Poll)?;
-                focus = self.prepare_ready(source, lot_id, lot, gpu, preview, selected)?;
+                self.prepare_ready(source, lot_id, lot, gpu, preview, selected)?;
             }
-            focus
-        };
-        Ok(focus)
+        }
+        Ok(())
     }
 
     fn prepare_ready(
@@ -728,14 +720,14 @@ impl Scene {
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
         selected: Option<u64>,
-    ) -> Result<Option<Focus>> {
+    ) -> Result<()> {
         self.awaited.clear();
         let Some(source) = source else {
             self.particle_anchors.clear();
             for &id in self.actors.keys() {
                 lot.set_actor_visible(id, false);
             }
-            return Ok(None);
+            return Ok(());
         };
         // The frame takes no model itself, as the native side would deform it
         // meanwhile. It notes which ones are absent, the nearest first.
@@ -843,15 +835,13 @@ impl Scene {
                     && waits_for(lot, input.pose.level, input.pose.world[3]);
             }
         }
-        let mut focus = None;
         for (id, input) in worn {
             let Some(input) = inputs.remove(&input) else {
                 continue;
             };
             let guid = input.guid;
             match self.place(id, input, lot, gpu, preview, &mut stats) {
-                Ok(Some(place)) if selected == Some(guid) => focus = Some(place),
-                Ok(_) => {}
+                Ok(()) => {}
                 Err(error) => {
                     self.crowd.misplace(id, guid, &error);
                     if self
@@ -869,7 +859,7 @@ impl Scene {
                 .balance(&self.actors, selected, lot, gpu, preview, &pipelines.colors);
         }
         self.current = stats;
-        Ok(focus)
+        Ok(())
     }
 
     /// Puts a finished look on its Sim, in place of the old one.
@@ -925,7 +915,7 @@ impl Scene {
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
         stats: &mut Stats,
-    ) -> Result<Option<Focus>> {
+    ) -> Result<()> {
         let actor = self.actors.get_mut(&id).context("missing Sim model")?;
         let away = self.crowd.is_away(id);
         let Some(DrawPose {
@@ -936,7 +926,7 @@ impl Scene {
         else {
             lot.set_actor_visible(id, false);
             stats.unplaced += 1;
-            return Ok(None);
+            return Ok(());
         };
         let ghosts::Look {
             opacity,
@@ -978,7 +968,7 @@ impl Scene {
         if away {
             // Its old pose is in an old place.
             lot.set_actor_visible(id, false);
-            return Ok(Some(Focus { center, level }));
+            return Ok(());
         }
         let light = lot
             .interior_object_light_at(level, center.to_array(), None)
@@ -1015,7 +1005,7 @@ impl Scene {
         });
         lot.set_actor_pick_owner(id, guid, world_level);
         lot.set_actor_visible(id, shown);
-        Ok(Some(Focus { center, level }))
+        Ok(())
     }
 
     pub(super) fn nodes_pending(&self) -> bool {
