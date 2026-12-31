@@ -1,3 +1,5 @@
+mod player;
+
 use super::*;
 use crate::saved_native_reader::{
     camera, process_sound_completions, SavedNativeReader, TEST_WORLD,
