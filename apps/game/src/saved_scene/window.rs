@@ -207,6 +207,7 @@ pub(super) struct Viewport {
     pose: Option<SavedCameraView>,
     /// The scripts' camera requests when `pose` was read.
     camera_requests: Option<u32>,
+    camera_orders: Option<u32>,
     /// The scripts had the town map open when `pose` was read.
     map: bool,
     pub(super) free_camera: bool,
@@ -424,6 +425,7 @@ impl Viewport {
             .as_ref()
             .context("live viewport has no render target")?;
         let requests = scene.map(|scene| scene.requests);
+        let orders = scene.map(|scene| scene.orders);
         let frame = scene.map(|scene| scene.view);
         if let Some(cas) = frame.filter(|f| f.cas != 0) {
             if let Some(manual) = self.manual.as_mut().filter(|_| publish) {
@@ -443,13 +445,14 @@ impl Viewport {
         let map = scene.is_some_and(|scene| scene.map != 0);
         let was = std::mem::replace(&mut self.map, map);
         let opened = !was && map;
-        // Any other order ends it too, as it ends the follow of the scripts. The
-        // map closes for the window at the Sim, and the scripts move to a Sim
-        // that they do not follow after every staircase and lift.
+        // Any other order ends it too, as it ends the follow of the scripts. A
+        // camera key of the player is no order. The map closes for the window at
+        // the Sim, and the scripts move to a Sim that they do not follow after
+        // every staircase and lift.
         let ordered = !(was && !map)
             && self
-                .camera_requests
-                .is_some_and(|old| requests.is_some_and(|new| new != old))
+                .camera_orders
+                .is_some_and(|old| orders.is_some_and(|new| new != old))
             && self.follow.as_ref().is_some_and(|follow| follow.held)
             && !scene.is_some_and(|scene| self.goes_to_sim(scene.aim));
         if (opened || ordered) && self.follow.take().is_some_and(|follow| follow.held) {
@@ -495,6 +498,7 @@ impl Viewport {
         }
         self.pose = pose;
         self.camera_requests = requests;
+        self.camera_orders = orders;
         self.levels = lot.levels.len();
         let on_sim = away.is_some() || focus.is_some() && self.selected_actor().is_some();
         if let Some(follow) = &mut self.follow {
@@ -3773,12 +3777,17 @@ pub(super) mod tests {
             scene.view.optics.pose.eye[0] += 1.;
             scene.view.optics.pose.target[0] += 1.;
             assert!(at_sim(&mut viewport, scene)?);
+            // A key or a button of the camera goes on from the player's view.
+            scene.requests += 1;
+            assert!(at_sim(&mut viewport, scene)?);
             // The end of a staircase.
             scene.requests += 1;
+            scene.orders += 1;
             scene.aim = [3.2, 0., 4.];
             assert!(at_sim(&mut viewport, scene)?);
             // Another place, or another distance.
             scene.requests += 1;
+            scene.orders += 1;
             scene.aim = aim;
             assert!(!at_sim(&mut viewport, scene)?);
             assert!(!viewport.free_camera && viewport.follow.is_none());
@@ -3827,6 +3836,7 @@ pub(super) mod tests {
         // The map key right after F, and the scripts' camera goes up.
         scene.map = 1;
         scene.requests += 1;
+        scene.orders += 1;
         for height in [20., 50., 80.] {
             scene.view.optics.pose.eye = [0., height, 1.];
             let view = viewport
@@ -3846,6 +3856,7 @@ pub(super) mod tests {
         // The map that closes for it leaves the window at the Sim.
         scene.map = 0;
         scene.requests += 1;
+        scene.orders += 1;
         let view = viewport
             .prepare(&lot, Some(scene), Some(point), None, true)?
             .1;
