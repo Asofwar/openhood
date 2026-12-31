@@ -2295,6 +2295,50 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_geometry_state_is_drawn_although_a_script_selects_it_again() -> Result<()> {
+        use appearance::{Appearance, CatalogMaterials, Command};
+        use oh_formats::rcol::mlod::GeometryVariant;
+        let base = GeometryVariant {
+            lod: Tgi {
+                type_id: 0x01d1_0f34,
+                group: 0,
+                instance: 1,
+            },
+            name: 0,
+            group: 0,
+            indices: vec![0, 1, 2],
+        };
+        let hidden = GeometryVariant {
+            name: 5,
+            indices: Vec::new(),
+            ..base.clone()
+        };
+        let mut world = NativeObjects::from_saved([object(1, None), object(2, None)])?;
+        for (guid, name) in [(1, 5), (2, 0)] {
+            world.restore_appearance(
+                guid,
+                Appearance::from_saved(Some(0), Some((name, u32::MAX))),
+            );
+            world.bind_catalog_materials(
+                guid,
+                CatalogMaterials {
+                    materials: Default::default(),
+                    geometry: vec![hidden.clone()].into(),
+                    base_geometry: vec![base.clone()].into(),
+                },
+            );
+        }
+        assert_eq!(world.saved_geometry_owners(), [1]);
+        assert!(!world.update_appearance(1, Command::Geometry(5)).geometry);
+        assert!(world.queue_saved_geometry(1));
+        assert!(!world.queue_saved_geometry(2));
+        world.advance_material_blends(0.);
+        assert_eq!(world.model_draw_state(1).unwrap().bound_geometry, [hidden]);
+        assert!(world.model_draw_state(2).unwrap().bound_geometry.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn direct_material_needs_no_texture_override_for_an_unknown_name() -> Result<()> {
         use appearance::{Appearance, CatalogMaterials, Command};
         let guid = 46;

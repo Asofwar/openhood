@@ -1252,6 +1252,7 @@ impl SavedNativeReader {
         reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.look_bindings.get_mut().clear();
         slot_links::follow_saved_bones(reader);
+        show_saved_geometry(reader);
         Ok(())
     }
 
@@ -1978,7 +1979,14 @@ fn saved_bindings(
     reader: &Reader,
     guid: u64,
 ) -> Result<oh_world::native_objects::appearance::CatalogMaterials> {
-    let model = match reader.visual_bindings.get(&guid) {
+    let model = saved_model(reader, guid)?;
+    crate::object_factory::read_model_bindings(model, crate::object_factory::saved_or_catalog)
+        .with_context(|| format!("visual {model}"))
+}
+
+#[cfg(native_stubs)]
+fn saved_model(reader: &Reader, guid: u64) -> Result<Tgi> {
+    match reader.visual_bindings.get(&guid) {
         Some(VisualBinding::Stored) => reader.world.saved_model_source(guid),
         Some(VisualBinding::RefreshPrimary) => {
             let object = reader
@@ -1993,9 +2001,30 @@ fn saved_bindings(
         }
         Some(VisualBinding::Unresolved) | None => None,
     }
-    .context("unresolved visual resource")?;
-    crate::object_factory::read_model_bindings(model, crate::object_factory::saved_or_catalog)
-        .with_context(|| format!("visual {model}"))
+    .context("unresolved visual resource")
+}
+
+/// The models of the loaded objects draw the geometry states saved with them.
+/// A script that selects the saved state again changes nothing, so no later
+/// call would bring it to the scene.
+#[cfg(native_stubs)]
+fn show_saved_geometry(reader: &mut Reader) {
+    let mut models = HashMap::new();
+    for guid in reader.world.saved_geometry_owners() {
+        let Ok(model) = saved_model(reader, guid) else {
+            continue;
+        };
+        let bindings = models.entry(model).or_insert_with(|| {
+            let read = crate::object_factory::saved_or_catalog;
+            crate::object_factory::read_model_bindings(model, read)
+                .map_err(|error| eprintln!("Cannot read the saved look of {model}: {error:#}"))
+                .ok()
+        });
+        if let Some(bindings) = bindings {
+            reader.world.bind_catalog_materials(guid, bindings.clone());
+            reader.world.queue_saved_geometry(guid);
+        }
+    }
 }
 
 /// Count an unmodelled call once world initialization has begun. Despite the

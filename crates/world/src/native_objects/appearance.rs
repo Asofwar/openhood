@@ -927,6 +927,29 @@ impl NativeObjects {
         self.queue_model_action(owner, SceneAction::Opacity(opacity))
     }
 
+    /// Objects whose restored VisualState names a geometry state.
+    pub fn saved_geometry_owners(&mut self) -> Vec<u64> {
+        self.world
+            .query::<(&super::NativeObjectState, &Appearance)>()
+            .iter(&self.world)
+            .filter(|(_, look)| look.visual.is_some_and(|visual| visual.geometry != 0))
+            .map(|(object, _)| object.guid)
+            .collect()
+    }
+
+    /// Post the geometry state that the VisualState already names. A restored
+    /// name reaches the scene no other way: selecting it again is no change.
+    pub fn queue_saved_geometry(&mut self, owner: u64) -> bool {
+        let visual = self
+            .handle_for_guid(owner)
+            .and_then(|handle| self.entity_for_handle(handle))
+            .and_then(|entity| self.world.get::<Appearance>(entity)?.visual);
+        visual.is_some_and(|visual| {
+            visual.geometry != 0
+                && self.queue_model_action(owner, SceneAction::Geometry(visual.geometry))
+        })
+    }
+
     fn queue_model_action(&mut self, owner: u64, action: SceneAction) -> bool {
         let Some((handle, entity)) = self
             .handle_for_guid(owner)
