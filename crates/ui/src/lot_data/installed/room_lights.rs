@@ -12,7 +12,7 @@ use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::{ParentSlot, SlotTable, RSLT_TYPE};
 use oh_formats::{lights, rcol};
 use oh_vfs::Vfs;
-use oh_world::lot_lighting::RigLight;
+use oh_world::lot_lighting::{LightShape, RigLight};
 use oh_world::lot_lighting_job::{LevelInput, LotLightingJob};
 use oh_world::lot_lighting_lights::{
     applied_dimmer, fill_level, object_lights, object_occluders, pose_frame, BuildReport, Frame,
@@ -690,6 +690,35 @@ pub struct LiveLight {
     pub visible: bool,
 }
 
+/// A lamp as the ground takes its light: whatever room it stands in, and
+/// without a look at walls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::lot_data) struct GroundLamp {
+    /// Place in the lot frame.
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+    /// Light at a distance of one metre.
+    pub strength: f32,
+}
+
+/// The part of the strength of a lamp that the ground takes.
+const GROUND_SHARE: f32 = 0.2;
+
+/// The lamps that light the ground: those of the ground floor. The game never
+/// sets a strength for windows, so they are left out.
+fn ground_lamps(objects: &[PlacedLights]) -> Vec<GroundLamp> {
+    (objects.iter().filter(|object| object.level == 0))
+        .flat_map(|object| &object.lights)
+        .filter(|entry| !matches!(entry.light.shape, LightShape::Window(..)))
+        .map(|entry| GroundLamp {
+            position: entry.light.light.position,
+            color: entry.light.state.raw_color,
+            strength: entry.light.light.intensity * entry.light.light.gain * GROUND_SHARE,
+        })
+        .filter(|lamp| lamp.strength > 0.)
+        .collect()
+}
+
 /// Lists the lights of an open lot from the state of the game. The streams of
 /// the lot only tell how they were when it was saved.
 #[derive(Clone)]
@@ -703,6 +732,7 @@ pub(in crate::lot_data) struct LiveLights {
     shown: Option<Vec<LiveLight>>,
     /// Game hour of that state.
     hour: f32,
+    ground: Vec<GroundLamp>,
 }
 
 impl LiveLights {
@@ -714,7 +744,13 @@ impl LiveLights {
             dimmers: BTreeMap::new(),
             shown: None,
             hour: NOON.hour,
+            ground: Vec::new(),
         }
+    }
+
+    /// The lamps that light the ground of the lot.
+    pub(in crate::lot_data) fn ground(&self) -> &[GroundLamp] {
+        &self.ground
     }
 
     /// Lists `now` in the rooms of `job`. The game hour tells whether it is the
@@ -786,6 +822,7 @@ impl LiveLights {
                 &mut BuildReport::default(),
             ));
         }
+        self.ground = ground_lamps(&placed);
         let sun = LightingSun {
             hour: self.hour,
             ..NOON
@@ -1125,6 +1162,31 @@ mod tests {
         }
         assert_eq!(show(0.52), Some(1));
         assert_eq!(show(1.0), Some(1));
+    }
+
+    #[test]
+    fn the_ground_takes_the_lamps_of_the_ground_floor_that_are_on() {
+        let (mut job, mut lamps) = open_lot();
+        let half = LiveLight {
+            dimmer: 0.5,
+            color: [0.2, 0.4, 0.6],
+            ..live(21, 0.5)
+        };
+        let off = LiveLight {
+            dimmer: 0.,
+            ..live(22, 1.5)
+        };
+        let upstairs = LiveLight {
+            level: 1,
+            ..live(23, 1.5)
+        };
+        lamps.show((&[half, off, upstairs], 21.), &mut job, |_| Lookup::Missing);
+        let lamp = GroundLamp {
+            position: [0.5, 1., 0.5],
+            color: [0.2, 0.4, 0.6],
+            strength: 0.1,
+        };
+        assert_eq!(lamps.ground(), [lamp]);
     }
 
     #[test]

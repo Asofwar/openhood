@@ -1070,6 +1070,95 @@ fn world_terrain_selects_near_and_far_per_chunk() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]
+fn lamps_light_the_near_ground_at_night_as_they_light_the_far_one() -> anyhow::Result<()> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let base = preview.upload_images(&device, &queue, &[solid_texture(1, [255, 0, 255, 255])]);
+    let mut mesh = preview.upload(&device, &terrain, &base, &[Some(0)])?;
+
+    let gray = [128, 128, 128, 255];
+    let near_colors = [[4, 2, 1].map(|side| solid_texture(side, gray)).to_vec()];
+    let masks = [[0, 128, 128, 128].repeat(256 * 256)];
+    let paint = |colors, masks| WorldTerrainPaint {
+        origin: [64.0; 2],
+        axes: [[1.0, 0.0], [0.0, 1.0]],
+        detail: 1.0,
+        colors,
+        chunks: masks,
+    };
+    let near_chunks = [WorldTerrainChunk {
+        origin: [0, 0],
+        layers: &[0],
+        masks: &masks,
+    }];
+    let far_chunks = [WorldTerrainChunk {
+        origin: [0, 0],
+        layers: &[0],
+        masks: &[],
+    }];
+    let far_colors = [vec![solid_texture(2, gray)]];
+    let lights = WorldTerrainLightMaps {
+        radius: 10.0,
+        colors: &[vec![solid_texture(2, [0, 0, 0, 255])]],
+        origins: &[[0, 0]],
+    };
+    preview.set_world_terrain_sources(
+        (&device, &queue),
+        &mut mesh,
+        &[],
+        [0; 2],
+        (
+            &paint(&near_colors, &near_chunks),
+            Some(&paint(&far_colors, &far_chunks)),
+            Some(&lights),
+        ),
+        2 * 1024 * 1024,
+    )?;
+
+    let center = |mesh: &_, glow| -> anyhow::Result<[u8; 4]> {
+        let camera = CameraView::look_at([4.0, 2.0, 4.0], [4.0, 0.0, 4.0], 1.0, [0.1, 100.0])?
+            .with_night_glow(glow);
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch { mesh, parts: None }],
+            objects: None,
+        };
+        let light = SceneLight {
+            toward_light: [0.0, 1.0, 0.0],
+            shadows: false,
+            timestamps: false,
+        };
+        renderer.draw((&device, &queue), &preview, &target, &camera, &scene, light)?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        Ok(pixels[48 * 97 + 48])
+    };
+    mesh.set_world_terrain_near_chunks(&queue, 1);
+    let dark = center(&mesh, 1.0)?;
+    let lamp = [solid_texture(2, [0, 100, 0, 255])];
+    mesh.update_world_light_map(&queue, 0, &lamp)?;
+    let near = center(&mesh, 1.0)?;
+    let day = center(&mesh, 0.0)?;
+    mesh.set_world_terrain_near_chunks(&queue, 0);
+    let far = center(&mesh, 1.0)?;
+    assert!(mesh.update_world_light_map(&queue, 1, &lamp).is_err());
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("lamp light GPU validation: {error}");
+    }
+    assert!(near[1] > dark[1] + 10, "lit {near:?}, unlit {dark:?}");
+    assert_eq!([near[0], near[2]], [dark[0], dark[2]]);
+    assert_eq!(day, dark, "no lamp shows by day");
+    assert_eq!(far, near);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
 fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;

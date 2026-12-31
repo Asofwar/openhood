@@ -662,6 +662,8 @@ pub struct OpenLot {
     lot_lighting: Option<room_light::RoomLight>,
     /// Lists the lamps of the game in [`Self::lot_lighting`].
     lamps: Option<installed::room_lights::LiveLights>,
+    /// Shows their light on the ground.
+    ground_light: Option<ground_light::GroundLight>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
     lot_lighting_lowest_level: i32,
     /// Signed display level restored when no floor is explicitly opened.
@@ -1139,6 +1141,7 @@ fn prepare_open_lot(
             })
     });
     let mut world_terrain_selection = None;
+    let mut ground_maps = None;
     let mut exterior_terrain_source = None;
     let live_terrain = world_color.as_ref().and_then(|base| {
         let result = (|| {
@@ -1222,7 +1225,10 @@ fn prepare_open_lot(
                                         ),
                                         paint_budget,
                                     ) {
-                                        Ok(()) => return Ok(()),
+                                        Ok(()) => {
+                                            ground_maps = light_maps;
+                                            return Ok(());
+                                        }
                                         Err(error) => issues.push(format!(
                                             "World terrain upload with normal maps: {error:#}"
                                         )),
@@ -1241,7 +1247,10 @@ fn prepare_open_lot(
                                     (&source, far_source.as_ref(), Some(lights)),
                                     paint_budget,
                                 ) {
-                                    Ok(()) => return Ok(()),
+                                    Ok(()) => {
+                                        ground_maps = light_maps;
+                                        return Ok(());
+                                    }
                                     Err(error) => issues.push(format!(
                                         "World terrain upload with light maps: {error:#}"
                                     )),
@@ -1576,6 +1585,13 @@ fn prepare_open_lot(
         let structures = structures.as_ref().map(|(structures, _)| structures);
         furnish::name_missing_walls(&lot, structures, &mut structure_issues);
     }
+    let ground_light = (world_ground.as_ref().zip(world_origin_y).zip(ground_maps)).and_then(
+        |((ground, origin_y), maps)| {
+            ground_light::GroundLight::new(ground, origin_y, maps)
+                .map_err(|error| structure_issues.push(format!("Light on the ground: {error:#}")))
+                .ok()
+        },
+    );
     let near_land = (world_ground.as_ref())
         .zip(world_origin.zip(world_heading))
         .zip(installed_settings)
@@ -1701,6 +1717,7 @@ fn prepare_open_lot(
         wall_geometry,
         lot_lighting: lighting.map(room_light::RoomLight::new),
         lamps,
+        ground_light,
         lot_lighting_lowest_level: lowest_level,
         lot_lighting_display_level: display_level,
         interior_lightmaps,
@@ -2287,6 +2304,7 @@ mod build_update;
 mod created_models;
 mod finishes_live;
 mod furnish;
+mod ground_light;
 mod rebuild;
 pub use finishes_live::SurfaceMaterial;
 use furnish::Furnished;
@@ -3232,6 +3250,7 @@ impl OpenLot {
             ScenePass::Live(particles) => {
                 self.load_sky_material(gpu, renderer);
                 self.advance_lot_lighting(camera, options)?;
+                self.advance_ground_light(gpu.1);
                 self.refresh_interior_lightmaps(gpu, preview)?;
                 particles.unwrap_or_default()
             }

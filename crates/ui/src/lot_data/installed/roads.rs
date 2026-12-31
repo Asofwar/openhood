@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use glam::{Vec2, Vec3};
+use glam::{UVec2, Vec2, Vec3};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
     lot::world_roads::Curve,
@@ -112,6 +112,26 @@ pub(in crate::lot_data) fn load_tile(
 ) -> Result<Option<PreparedRoads>> {
     let centre = Vec2::from_array(tile.map(|side| (side + TILE_METRES / 2) as f32));
     prepare(world, vfs, place, (Levels::Both, &[tile]), centre, false)
+}
+
+/// World heights at the corners of the texels of a map of each tile, X first.
+/// `sides` counts the texels.
+pub(in crate::lot_data) fn tile_heights(
+    world: &Path,
+    tiles: &[[u32; 2]],
+    sides: &[[u32; 2]],
+) -> Result<Vec<Vec<f32>>> {
+    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let heights = Heights::read(&package)?;
+    let tile = |(tile, &[width, depth]): (&[u32; 2], &[u32; 2])| {
+        let corner = UVec2::from_array(*tile).as_vec2();
+        let metres = TILE_METRES as f32 / Vec2::new(width as f32, depth as f32);
+        (0..=depth)
+            .flat_map(|z| (0..=width).map(move |x| Vec2::new(x as f32, z as f32)))
+            .map(|step| heights.at(corner + step * metres))
+            .collect()
+    };
+    Ok(tiles.iter().zip(sides).map(tile).collect())
 }
 
 /// Builds the streets around `centre` on the `close` tiles and, with `beyond`,
