@@ -488,13 +488,17 @@ impl PlacementSubject {
         let touched = sectors(lot, level, &shape).ok_or(Unsupported);
         let touched = answered("subject_sectors", touched, about)?;
         let sea = world.sea_height();
-        let (mut firm, mut wet) = (true, false);
+        let (mut firm, mut wet, mut afloat) = (true, false, test.has(IN_SEA));
         for &(tile, side) in &touched {
             let facts = lot.area_sector(tile, level, side, sea);
             let facts = answered("subject_surface", facts, about)?;
             firm &= surface_passes(GROUND, level, test.has(IN_SEA), &facts);
             wet |= level == 0 && facts.sea;
+            // The storey above a diving lot is open sea and has no floor. A
+            // diver who comes up is placed there.
+            afloat &= level == 1 && facts.sea;
         }
+        let support = support.filter(|_| !afloat);
         if firm && support.is_some() && wet && test.has(IN_SEA) {
             // The original does not read the floor mask. Whether a hole in
             // it can lie in the sea that AllowInSea accepts is not known.
