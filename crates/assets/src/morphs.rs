@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
-use oh_formats::{casp, morphs as format, objd, types};
+use oh_formats::{casp, morphs as format, objd, sim_presets::Outfit, types};
 use oh_vfs::Vfs;
 
 use crate::{
@@ -72,28 +72,33 @@ pub struct BoneMorphs {
     pub issues: Vec<MorphIssue>,
 }
 
-pub(crate) fn outfit_bone_morphs(
-    vfs: &Vfs,
-    outfit: &oh_formats::sim_presets::Outfit,
-) -> BoneMorphs {
+pub(crate) fn outfit_bone_morphs(vfs: &Vfs, outfit: &Outfit) -> BoneMorphs {
     read_bone_morphs(vfs, outfit, None)
+}
+
+/// The facial weights by their place in the outfit. A key stored twice keeps its
+/// first place and takes its last weight, as in the original.
+pub(crate) fn face_weights(outfit: &Outfit) -> Vec<(usize, Tgi, f32)> {
+    let mut weights: Vec<(usize, Tgi, f32)> = Vec::with_capacity(outfit.face_blends.len());
+    for (index, blend) in outfit.face_blends.iter().enumerate() {
+        let Some(key) = blend.key else {
+            continue;
+        };
+        match weights.iter_mut().find(|(_, known, _)| *known == key) {
+            Some((_, _, weight)) => *weight = blend.weight,
+            None => weights.push((index, key, blend.weight)),
+        }
+    }
+    weights
 }
 
 /// Resolve the first matching pose variant using the builder's normalized
 /// age, sex and species flags and the current body controls.
-pub fn builder_bone_morphs(
-    vfs: &Vfs,
-    outfit: &oh_formats::sim_presets::Outfit,
-    flags: u32,
-) -> BoneMorphs {
+pub fn builder_bone_morphs(vfs: &Vfs, outfit: &Outfit, flags: u32) -> BoneMorphs {
     read_bone_morphs(vfs, outfit, Some(flags))
 }
 
-fn read_bone_morphs(
-    vfs: &Vfs,
-    outfit: &oh_formats::sim_presets::Outfit,
-    builder: Option<u32>,
-) -> BoneMorphs {
+fn read_bone_morphs(vfs: &Vfs, outfit: &Outfit, builder: Option<u32>) -> BoneMorphs {
     let appearance = &outfit.appearance;
     let species = match appearance.species {
         Some(0x10000) => 0x100,
@@ -101,12 +106,10 @@ fn read_bone_morphs(
     };
     let applicability = species | appearance.age | appearance.gender;
     let mut result = BoneMorphs::default();
-    for (index, control) in outfit.face_blends.iter().enumerate() {
-        let Some(key) = control.key.filter(|key| {
-            control.weight != 0. && matches!(key.type_id, types::FACE | types::PET_BLEND)
-        }) else {
+    for (index, key, control) in face_weights(outfit) {
+        if control == 0. || !matches!(key.type_id, types::FACE | types::PET_BLEND) {
             continue;
-        };
+        }
         let name = format!("face_{index}");
         let blend = match read(vfs, key, format::parse_blend) {
             Ok(blend) => blend,
@@ -116,8 +119,8 @@ fn read_bone_morphs(
             }
         };
         let mut selected = None;
-        let amount = builder.map_or(control.weight, |_| {
-            builder_weight(key.instance, control.weight, appearance)
+        let amount = builder.map_or(control, |_| {
+            builder_weight(key.instance, control, appearance)
         });
         for reference in blend.regions.into_iter().flat_map(|region| region.bones) {
             let weight = amount * reference.amount;
@@ -213,6 +216,8 @@ fn builder_weight(
 }
 
 /// Resolves the named controls and evaluates each mesh afresh from neutral vertices.
+/// A negative weight leaves positions and normals alone, as in the original: it acts on
+/// bones. The other side of a two-sided slider is a shape with its own positive weight.
 pub fn deform<'a>(
     vfs: &Vfs,
     scene: &'a CharacterScene,
@@ -230,7 +235,7 @@ pub fn deform<'a>(
     };
     let mut controls = Vec::new();
     for (name, &weight) in &spec.morphs {
-        if weight == 0. {
+        if weight <= 0. {
             continue;
         }
         match bindings.get(name) {

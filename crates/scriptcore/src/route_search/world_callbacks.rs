@@ -89,7 +89,23 @@ pub(crate) struct PortalCalls {
     stopped: Cell<bool>,
     disabled: RefCell<BTreeSet<u64>>,
     history: Option<&'static Mutex<LockHistory>>,
+    /// What the passes read about objects and walls, while the state of the
+    /// world that it depends on stays the same.
+    #[cfg(native_stubs)]
+    pub(super) learned: RefCell<super::world_candidate::Learned>,
+    /// The plan of the last pass, until an answer differs from its guess.
+    #[cfg(native_stubs)]
+    guessed: RefCell<Option<Guessed>>,
     pub(crate) timestamp: u32,
+}
+
+/// A plan made with guesses, and what it left behind.
+#[cfg(native_stubs)]
+struct Guessed {
+    plan: crate::saved_native_reader::GuessedPlan,
+    disabled: BTreeSet<u64>,
+    /// The count of reader acquisitions during its pass.
+    writes: u64,
 }
 
 impl PortalCalls {
@@ -148,6 +164,10 @@ impl PortalCalls {
                 break;
             }
         }
+        #[cfg(native_stubs)]
+        if end != BatchEnd::Done {
+            self.guessed.take();
+        }
         self.next.set(0);
         self.stopped.set(false);
         self.disabled.get_mut().clear();
@@ -158,6 +178,36 @@ impl PortalCalls {
         !self.diverged.get()
             && self.next.get() == self.answers.len()
             && self.guesses.borrow().is_empty()
+    }
+
+    /// Keeps the `plan` of a pass that ran to its end with guesses. The next
+    /// pass would repeat it step by step if every answer equals its guess
+    /// and the world stays the same. `writes` counts the acquisitions of the
+    /// reader that may change it, up to and with the one of this pass.
+    #[cfg(native_stubs)]
+    pub(crate) fn keep(&self, plan: crate::saved_native_reader::GuessedPlan, writes: u64) {
+        if self.stopped.get() || self.diverged.get() {
+            return;
+        }
+        self.guessed.replace(Some(Guessed {
+            plan,
+            disabled: self.disabled.borrow().clone(),
+            writes,
+        }));
+    }
+
+    /// The kept plan, if the next pass, which holds the reader now, would
+    /// only repeat it: every guess was right and nobody but this pass has
+    /// acquired the reader since. The call is finished then.
+    #[cfg(native_stubs)]
+    pub(crate) fn confirmed(&self, writes: u64) -> Option<crate::saved_native_reader::GuessedPlan> {
+        let kept = self.guessed.take()?;
+        if self.pending().is_some() || writes != kept.writes.wrapping_add(1) {
+            return None;
+        }
+        self.next.set(self.answers.len());
+        self.disabled.replace(kept.disabled);
+        Some(kept.plan)
     }
 
     /// The answers of this call from the first question on, for a repeat of

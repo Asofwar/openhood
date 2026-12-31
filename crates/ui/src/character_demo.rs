@@ -49,7 +49,7 @@ impl Controls {
             Self {
                 preset: 1,
                 outfit: 1,
-                weights: [0.4, -0.35],
+                weights: [0.4, 0.35],
                 makeup: false,
             }
         }

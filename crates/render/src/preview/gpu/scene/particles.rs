@@ -124,6 +124,8 @@ pub struct ParticlePass {
     layout: BindGroupLayout,
     sampler: Sampler,
     images: BTreeMap<TextureKey, BindGroup>,
+    /// Whether the cached images decode sRGB, for a target that holds linear colors.
+    linear: bool,
     vertices: Option<Buffer>,
     batches: Vec<Batch<bool>>,
     masks: Vec<Batch<u64>>,
@@ -232,6 +234,9 @@ impl ParticlePass {
         };
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("Swarm particle texture sampler"),
+            // The strip of a ribbon repeats its image along the way.
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             ..Default::default()
@@ -244,6 +249,7 @@ impl ParticlePass {
             layout,
             sampler,
             images: BTreeMap::new(),
+            linear: false,
             vertices: None,
             batches: Vec::new(),
             masks: Vec::new(),
@@ -275,6 +281,14 @@ impl ParticlePass {
         self.batches.clear();
         self.masks.clear();
         self.images.retain(|key, _| images.contains_key(key));
+        // The game decodes sprite images from sRGB and applies the presentation
+        // curve to the finished frame. Without that curve the target holds
+        // display values, which the images store already.
+        let linear = camera.gamma_curve().is_some();
+        if self.linear != linear {
+            self.images.clear();
+            self.linear = linear;
+        }
         if sprites.is_empty() && masks.is_empty() {
             return Ok(());
         }
@@ -302,7 +316,7 @@ impl ParticlePass {
             );
             if let std::collections::btree_map::Entry::Vacant(slot) = self.images.entry(sprite.key)
             {
-                let texture = crate::gpu_texture::upload(device, queue, image, false);
+                let texture = crate::gpu_texture::upload_levels(device, queue, image, linear, &[]);
                 let view = texture.create_view(&Default::default());
                 slot.insert(device.create_bind_group(&BindGroupDescriptor {
                     label: Some("Swarm particle texture"),
