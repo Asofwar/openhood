@@ -357,6 +357,7 @@ pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -
 }
 
 pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
+    let mut closed = false;
     let accepted = READERS.lock().is_ok_and(|mut readers| {
         let Some(reader) = readers.active.as_mut() else {
             return true;
@@ -368,10 +369,14 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         reader.camera_transition = transition::Transition::default();
         reader.camera_travel = None;
         count_request(reader);
+        closed = map::leave_for(reader, SavedCameraView { eye, target });
         true
     });
     if !accepted {
         record_initialization_stub("Camera_SetPositionAndTarget");
+    }
+    if closed {
+        map::notify_mode(false);
     }
 }
 

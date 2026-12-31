@@ -251,7 +251,8 @@ fn only_an_accepted_external_pose_discards_the_sky_centre_and_curve() {
         tick();
         assert_eq!(camera::zoom(), 9.);
         assert!(!reader(|r| r.camera_transition.active()));
-        assert_eq!(camera::is_map_view_mode_enabled(), 1);
+        // The new pose is below the map.
+        assert_eq!(camera::is_map_view_mode_enabled(), 0);
     });
 }
 
