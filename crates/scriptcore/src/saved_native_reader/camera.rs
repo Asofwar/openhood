@@ -357,6 +357,7 @@ pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -
 }
 
 pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
+    let mut closed = false;
     let accepted = READERS.lock().is_ok_and(|mut readers| {
         let Some(reader) = readers.active.as_mut() else {
             return true;
@@ -368,10 +369,14 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         reader.camera_transition = transition::Transition::default();
         reader.camera_travel = None;
         count_request(reader);
+        closed = map::leave_for(reader, SavedCameraView { eye, target });
         true
     });
     if !accepted {
         record_initialization_stub("Camera_SetPositionAndTarget");
+    }
+    if closed {
+        map::notify_mode(false);
     }
 }
 
@@ -732,6 +737,7 @@ fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
     Some(crate::saved_camera::SavedCameraScene {
         view,
         requests: r.camera_requests,
+        map: u32::from(r.camera_map),
     })
 }
 
@@ -752,13 +758,13 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
     1
 }
 
-/// Reads the view and the count of the scripts' requests in one lock.
+/// Reads the view, the count of the scripts' requests and the map in one lock.
 ///
 /// # Safety
 /// A non-null output is writable for one SavedCameraScene.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_get_saved_camera_v5(
+pub unsafe extern "C" fn openhood_get_saved_camera_v6(
     out: *mut crate::saved_camera::SavedCameraScene,
 ) -> i32 {
     if out.is_null() {

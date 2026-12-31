@@ -204,6 +204,8 @@ pub(super) struct Viewport {
     pose: Option<SavedCameraView>,
     /// The scripts' camera requests when `pose` was read.
     camera_requests: Option<u32>,
+    /// The scripts had the town map open when `pose` was read.
+    map: bool,
     pub(super) free_camera: bool,
     /// The bounds of the camera at the last frame of the simulation.
     bounds: CameraBoundsV2,
@@ -425,6 +427,13 @@ impl Viewport {
         }
         let frame = frame.map(|frame| frame.optics);
         let pose = frame.map(|frame| frame.pose);
+        // The map opens for the scripts' camera. A window that stayed at the Sim
+        // would close it again.
+        let map = scene.is_some_and(|scene| scene.map != 0);
+        let opened = !std::mem::replace(&mut self.map, map) && map;
+        if opened && self.follow.take().is_some_and(|follow| follow.held) {
+            self.floors_below_roof = 0;
+        }
         // The Sim is on another lot, on its way there or still loading.
         let away = self
             .sim_place
@@ -3698,6 +3707,72 @@ pub(super) mod tests {
         let camera = viewport.camera.unwrap();
         let sim = Vec3::from_array(scene.view.optics.pose.target);
         assert!(camera.target().distance(sim) < 1e-3, "{}", camera.target());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot and selection"]
+    fn the_map_takes_the_window_from_a_followed_sim() -> Result<()> {
+        let renderer = SavedSceneRenderer::open()?;
+        let mut lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        lot.place_in_world([0.; 3]);
+        let mut viewport = Viewport {
+            image: Some((
+                RenderTarget::new(&renderer.device, [320, 180]),
+                egui::TextureId::default(),
+            )),
+            ..Default::default()
+        };
+        let mut scene = SavedCameraScene::default();
+        scene.view.optics.pose = SavedCameraView {
+            eye: [8., 10., 12.],
+            target: [0.; 3],
+        };
+        let point = Focus {
+            center: Vec3::new(3., 1., 4.),
+            level: lot.levels[0].id,
+        };
+        let at_sim =
+            |view: CameraView| Vec3::from_array(view.target()).distance(point.center) < 1e-3;
+        viewport.prepare(&lot, Some(scene), None, None, true)?;
+        command(&mut viewport, egui::Key::F);
+        viewport.follow.as_mut().unwrap().selected = Some(42);
+        for _ in 0..2 {
+            let view = viewport
+                .prepare(&lot, Some(scene), Some(point), None, true)?
+                .1;
+            assert!(at_sim(view));
+        }
+        // The map key right after F, and the scripts' camera goes up.
+        scene.map = 1;
+        scene.requests += 1;
+        for height in [20., 50., 80.] {
+            scene.view.optics.pose.eye = [0., height, 1.];
+            let view = viewport
+                .prepare(&lot, Some(scene), Some(point), None, true)?
+                .1;
+            assert!((view.eye()[1] - height).abs() < 1e-3, "{:?}", view.eye());
+            assert!(!viewport.free_camera && viewport.follow.is_none());
+        }
+        assert_eq!(viewport.floors_below_roof, 0);
+        // F on the open map still shows the Sim.
+        command(&mut viewport, egui::Key::F);
+        viewport.follow.as_mut().unwrap().selected = Some(42);
+        let view = viewport
+            .prepare(&lot, Some(scene), Some(point), None, true)?
+            .1;
+        assert!(at_sim(view));
+        // The map that closes for it leaves the window at the Sim.
+        scene.map = 0;
+        scene.requests += 1;
+        let view = viewport
+            .prepare(&lot, Some(scene), Some(point), None, true)?
+            .1;
+        assert!(at_sim(view));
         Ok(())
     }
 

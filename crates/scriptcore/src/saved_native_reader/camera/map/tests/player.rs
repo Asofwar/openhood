@@ -128,16 +128,87 @@ fn a_key_does_not_throw_a_view_near_the_ground_back_to_the_map() {
         enable(1.);
         tick();
         // The window went to the selected Sim, and the player walked on.
-        show([0., 0., 30.], [0.; 3]);
+        show([0., 0., 12.], [0.; 3]);
         camera::motion::set(YAW_RIGHT, 1);
         frame(0.01);
         frame(0.01);
-        assert!(reader(|r| r.camera_map));
-        assert_near(game().eye, [0., 0., 30.], 2.);
+        assert_near(game().eye, [0., 0., 12.], 2.);
         camera::motion::set(YAW_RIGHT, 0);
         camera::motion::set(ZOOM_IN, 1);
         frame(0.1);
-        assert!(transition::separation(game().eye, [0.; 3]) < 29.);
+        assert!(transition::separation(game().eye, [0.; 3]) < 11.);
+    });
+}
+
+/// The payloads of the map events since the last call.
+fn map_events() -> Vec<u32> {
+    let told = events().into_iter().filter(|event| event.0 == 3);
+    told.map(|event| event.1).collect()
+}
+
+#[test]
+fn the_map_closes_when_the_window_shows_a_sim() {
+    mounted(|| {
+        start();
+        enable(1.);
+        // An opening map is not closed by a view from before it.
+        show([0., 2.75, 4.5], [0.; 3]);
+        frame(0.1);
+        assert!(reader(|r| r.camera_map));
+        // The window yields to the scripts' camera, then the player moves
+        // over the map.
+        reader(|r| r.camera_visibility.forget_player());
+        tick();
+        show([5., 0., 80.], [5., 0., 0.]);
+        frame(0.1);
+        assert!(reader(|r| r.camera_map));
+        assert_eq!(map_events(), [1]);
+        let sim = [30., 2., -20.];
+        let eye = [30., 4.75, -15.5];
+        show(eye, sim);
+        let before = requests();
+        frame(0.1);
+        assert!(!reader(|r| r.camera_map));
+        assert_eq!(map_events(), [0]);
+        // The scripts' camera is at the Sim too, so nothing goes back up.
+        assert_near(game().eye, eye, 1e-3);
+        assert_near(game().target, sim, 1e-3);
+        assert_ne!(requests(), before);
+        show(eye, sim);
+        frame(0.1);
+        assert_eq!(map_events(), [0; 0]);
+    });
+}
+
+#[test]
+fn placing_lots_near_the_ground_keeps_the_map() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        camera::controller::plop(true);
+        show([0., 0., 30.], [0.; 3]);
+        frame(0.1);
+        assert!(reader(|r| r.camera_map));
+    });
+}
+
+#[test]
+fn a_script_leaves_the_map_only_with_a_view_below_it() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        // A click on a portrait moves the target and keeps the distance.
+        camera::travel::request(None, [30., 0., -20.], 1., true);
+        tick();
+        assert_eq!(map_events(), [1]);
+        assert!((camera::zoom() - 80.).abs() < 0.01);
+        camera::set_position_and_target([0., 0., 80.], [0.; 3]);
+        assert_eq!(map_events(), [0; 0]);
+        camera::set_position_and_target([0., 0., 8.], [0.; 3]);
+        assert_eq!(map_events(), [0]);
+        assert!(!reader(|r| r.camera_map));
     });
 }
 
