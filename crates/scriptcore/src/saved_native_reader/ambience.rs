@@ -4,6 +4,7 @@
 //! cycle, the listener probes and the tree emitters of the placed objects.
 
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -53,7 +54,7 @@ pub(crate) struct World {
     kinds: HashMap<Tgi, u32>,
     emitters: Vec<Emitter>,
     /// Floors of the saved lots for the scene ray, loaded on first use.
-    floor_lots: Option<Vec<SceneLot>>,
+    floor_lots: OnceCell<Vec<SceneLot>>,
     /// The last scene ray.
     scene: Option<Scene>,
     /// The last ray of the window's own camera, see
@@ -102,7 +103,7 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
                 sunset: sky.sunset,
                 kinds: HashMap::new(),
                 emitters: Vec::new(),
-                floor_lots: None,
+                floor_lots: OnceCell::new(),
                 scene: None,
                 window_scene: None,
             });
@@ -228,13 +229,7 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         footprints: &reader.footprints,
     };
     let package = world.package.clone();
-    let hit = scene_hit(
-        &mut world.scene,
-        &mut world.floor_lots,
-        package,
-        &probe,
-        view,
-    );
+    let hit = scene_hit(&mut world.scene, &world.floor_lots, package, &probe, view);
     let listeners = Listeners::new(view, &world.curves, probe.in_room(view.eye), hit);
     // Event primitives of the voices read the same listener inputs.
     for (name, value) in world.probes.update(&probe, view, listeners) {
@@ -282,7 +277,7 @@ pub extern "system" fn openhood_ground_in_view_v1(
         };
         scene_hit(
             &mut world.window_scene,
-            &mut world.floor_lots,
+            &world.floor_lots,
             package.clone(),
             &probe,
             view,
@@ -310,8 +305,8 @@ pub extern "system" fn openhood_camera_bounds_v1(
     let (Some(view), Some(out)) = (view, out) else {
         return 0;
     };
-    let bounds = READERS.lock().ok().and_then(|mut readers| {
-        let reader = readers.active.as_mut()?;
+    let bounds = READERS.read().ok().and_then(|readers| {
+        let reader = readers.active.as_ref()?;
         let mut bounds = crate::saved_camera::CameraBoundsV1::default();
         let mut clearance = MIN_EYE_HEIGHT;
         if let Some(tuning) = reader.camera_tuning.get(&0) {
@@ -324,10 +319,10 @@ pub extern "system" fn openhood_camera_bounds_v1(
                 clearance = height;
             }
         }
-        let ground = reader.ambience.as_mut().and_then(|world| {
+        let ground = reader.ambience.as_ref().and_then(|world| {
             let package = world.package.clone();
             let sea = reader.routing.as_ref().and_then(|r| r.sea_level);
-            let lots = world.floor_lots.get_or_insert_with(|| {
+            let lots = world.floor_lots.get_or_init(|| {
                 read_floors(
                     package.clone(),
                     &reader.lot_ids,
@@ -458,14 +453,14 @@ fn shown_level(package: Option<&Package>, lot: u64) -> Option<i32> {
 /// cast again only when the camera moves; otherwise the last hit holds.
 fn scene_hit(
     scene: &mut Option<Scene>,
-    floor_lots: &mut Option<Vec<SceneLot>>,
+    floor_lots: &OnceCell<Vec<SceneLot>>,
     package: Option<Arc<Package>>,
     probe: &Probe<'_>,
     view: View,
 ) -> Option<[f32; 3]> {
     use crate::scene_ray::{self, MOVE_TOLERANCE};
 
-    let lots = floor_lots.get_or_insert_with(|| {
+    let lots = floor_lots.get_or_init(|| {
         let sea = probe.routing.and_then(|routing| routing.sea_level);
         read_floors(package, probe.lots, probe.global, sea)
     });
