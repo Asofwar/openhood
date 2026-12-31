@@ -29,7 +29,7 @@ mod wall_kinds;
 #[cfg(native_stubs)]
 mod wall_sides;
 #[cfg(native_stubs)]
-pub(crate) use areas::idle_in_slot;
+pub(crate) use areas::{idle_in_slot, SimBody, SimGap};
 #[cfg(native_stubs)]
 pub(crate) use interop::{find_at_depth, find_good_location, PlacementCall};
 #[cfg(native_stubs)]

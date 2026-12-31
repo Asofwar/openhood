@@ -242,6 +242,12 @@ pub(crate) struct CandidateData<'a> {
     /// The Sims of the world in its order.
     #[cfg(native_stubs)]
     pub(super) sims: std::rc::Rc<std::cell::OnceCell<Vec<u64>>>,
+    /// Bodies of those Sims, as far as the registry places them exactly.
+    #[cfg(native_stubs)]
+    pub(super) bodies: std::rc::Rc<placement::BodyCache>,
+    /// Answers of `diagonal_pivot`.
+    #[cfg(native_stubs)]
+    pub(super) pivots: std::rc::Rc<placement::PivotCache>,
     #[cfg(native_stubs)]
     pub(super) scene:
         std::cell::OnceCell<std::rc::Rc<crate::saved_native_reader::route_candidates::RouteScene>>,
@@ -268,6 +274,10 @@ impl<'a> SavedSearchWorld<'a> {
             idle: Default::default(),
             #[cfg(native_stubs)]
             sims: Default::default(),
+            #[cfg(native_stubs)]
+            bodies: Default::default(),
+            #[cfg(native_stubs)]
+            pivots: Default::default(),
             #[cfg(native_stubs)]
             scene: Default::default(),
             lots: lot_ids

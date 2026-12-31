@@ -9,7 +9,10 @@ use crate::{
         world_candidate::area_queries::{SectorCache, WallCache},
         world_lot::LotView,
     },
-    saved_native_reader::{query_cache_mode, QueryCacheMode},
+    saved_native_reader::{
+        placement::{SimBody, SimGap},
+        query_cache_mode, QueryCacheMode, Reader,
+    },
 };
 use oh_formats::objd::Routing;
 #[cfg(native_stubs)]
@@ -168,6 +171,13 @@ pub(in crate::route_search) type PlacementCache =
 #[cfg(native_stubs)]
 pub(in crate::route_search) type IdleCache = RefCell<HashMap<u64, Option<bool>>>;
 
+#[cfg(native_stubs)]
+pub(in crate::route_search) type BodyCache = RefCell<HashMap<u64, Rc<SimBody>>>;
+
+/// By the object and the flags of its Location.
+#[cfg(native_stubs)]
+pub(in crate::route_search) type PivotCache = RefCell<HashMap<(u64, u32), Point>>;
+
 /// What the searches of one placement query worked out, for the next world
 /// that the query builds after a script had its turn.
 #[cfg(native_stubs)]
@@ -195,6 +205,8 @@ struct Objects {
     placements: Rc<PlacementCache>,
     idle: Rc<IdleCache>,
     sims: Rc<OnceCell<Vec<u64>>>,
+    bodies: Rc<BodyCache>,
+    pivots: Rc<PivotCache>,
 }
 
 impl LotGrids {
@@ -369,10 +381,14 @@ impl SavedSearchWorld<'_> {
             placements: Rc::clone(&self.candidate.placements),
             idle: Rc::clone(&self.candidate.idle),
             sims: Rc::clone(&self.candidate.sims),
+            bodies: Rc::clone(&self.candidate.bodies),
+            pivots: Rc::clone(&self.candidate.pivots),
         }));
         self.candidate.placements = Rc::clone(&objects.placements);
         self.candidate.idle = Rc::clone(&objects.idle);
         self.candidate.sims = Rc::clone(&objects.sims);
+        self.candidate.bodies = Rc::clone(&objects.bodies);
+        self.candidate.pivots = Rc::clone(&objects.pivots);
     }
 
     /// The first thing in `kept` that reads differently now.
@@ -404,6 +420,19 @@ impl SavedSearchWorld<'_> {
         if let Some((object, old)) = idle {
             return Some(format!("idle={object:016X} cached={old:?}"));
         }
+        let reader = self.reader?;
+        for (&sim, old) in &*kept.bodies.borrow() {
+            let new = SimBody::read(reader, sim);
+            if new.as_ref() != Ok(&**old) {
+                return Some(format!("sim={sim:016X} cached={old:?} fresh={new:?}"));
+            }
+        }
+        for (&(object, flags), old) in &*kept.pivots.borrow() {
+            let new = self.read_pivot(object, flags);
+            if new != Ok(*old) {
+                return Some(format!("pivot={object:016X} cached={old:?} fresh={new:?}"));
+            }
+        }
         let old = kept.sims.get()?;
         let new = self.sims();
         (old != new).then(|| format!("sims cached={} fresh={}", old.len(), new.len()))
@@ -416,6 +445,19 @@ impl SavedSearchWorld<'_> {
             let sims = self.objects.iter().filter(|object| object.spatial.sim);
             sims.map(|object| object.guid).collect()
         })
+    }
+
+    /// The body of a Sim. One that is known exactly is read once; what is not
+    /// known of the others may depend on more than the registry.
+    #[cfg(native_stubs)]
+    pub(crate) fn sim_body(&self, reader: &Reader, sim: u64) -> Result<Rc<SimBody>, SimGap> {
+        if let Some(body) = self.candidate.bodies.borrow().get(&sim) {
+            return Ok(Rc::clone(body));
+        }
+        let body = Rc::new(SimBody::read(reader, sim)?);
+        let mut bodies = self.candidate.bodies.borrow_mut();
+        bodies.insert(sim, Rc::clone(&body));
+        Ok(body)
     }
 
     /// `placement::idle_in_slot`, asked once for every object.
@@ -473,6 +515,18 @@ impl SavedSearchWorld<'_> {
 
     #[cfg(native_stubs)]
     fn diagonal_pivot(&self, object: u64, flags: u32) -> Result<Point, Unsupported> {
+        if let Some(&pivot) = self.candidate.pivots.borrow().get(&(object, flags)) {
+            return Ok(pivot);
+        }
+        let pivot = self.read_pivot(object, flags)?;
+        let mut pivots = self.candidate.pivots.borrow_mut();
+        pivots.insert((object, flags), pivot);
+        Ok(pivot)
+    }
+
+    /// The answer takes the whole catalog entry of the object.
+    #[cfg(native_stubs)]
+    fn read_pivot(&self, object: u64, flags: u32) -> Result<Point, Unsupported> {
         let Some(catalog) = self.catalog(object)? else {
             return Ok([0.; 2]);
         };

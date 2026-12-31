@@ -160,6 +160,27 @@ public static class WorldEventBridgeTests
         Console.WriteLine("Family funds pass through the installed scripts.");
     }
 
+    // A search for the handler lists every loaded assembly, which fills the
+    // nursery many times over; a kept handler allocates nothing.
+    private static void CheckKeptHandler()
+    {
+        Type binding = Bridge.GetNestedType("Binding", BindingFlags.NonPublic);
+        object slot = Activator.CreateInstance(binding, true);
+        FieldInfo type = binding.GetField("TypeName", BindingFlags.NonPublic | BindingFlags.Instance);
+        type.SetValue(slot, "WorldEventBridgeTests, oh-compat-tests");
+        FieldInfo name = binding.GetField("MethodName", BindingFlags.NonPublic | BindingFlags.Instance);
+        name.SetValue(slot, "NotYetThere");
+        var resolve = (Func<MethodInfo>)Delegate.CreateDelegate(typeof(Func<MethodInfo>), slot,
+            binding.GetMethod("Resolve", BindingFlags.NonPublic | BindingFlags.Instance));
+        Require(resolve() == null, "a missing handler");
+        name.SetValue(slot, "ShouldDoorBeVisible");
+        Require(resolve() != null, "a missing handler is looked for again");
+        int before = GC.CollectionCount(0);
+        for (int i = 0; i < 20000; ++i) resolve();
+        int collections = GC.CollectionCount(0) - before;
+        Require(collections <= 1, "a found handler is kept, not looked for: " + collections + " collections");
+    }
+
     public static int Main(string[] arguments)
     {
         if (arguments.Length == 1)
@@ -167,6 +188,7 @@ public static class WorldEventBridgeTests
             CheckInstalledFunds(arguments[0]);
             return 0;
         }
+        CheckKeptHandler();
         CheckFunds("WorldEventBridgeTests, oh-compat-tests");
         var shown = new object[] { 24u, 1u, 0u, "CantAfford", 1.5f, -2f, 3f, 0ul };
         for (int i = 0; i < shown.Length; ++i) Require(shown[i].Equals(balloon[i]), "balloon argument " + i);
