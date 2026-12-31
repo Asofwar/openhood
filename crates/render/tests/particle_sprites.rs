@@ -1,8 +1,9 @@
 //! Swarm sprites read their images like the other colors of the frame.
 use anyhow::Result;
 use oh_render::preview::{
-    wgpu, CameraView, CascadeSettings, GammaCurve, ParticlePass, ParticleSprite, PixelLayout,
-    PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneRenderer,
+    wgpu, CameraView, CascadeSettings, GammaCurve, ParticleBlend, ParticlePass, ParticleSprite,
+    PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
+    SceneRenderer,
 };
 use std::collections::BTreeMap;
 
@@ -39,7 +40,7 @@ fn sprite_images_repeat_and_decode_srgb_before_the_presentation_curve() -> Resul
         uv: [1.25, 0.5, 1.25, 0.5],
         color: [1.; 4],
         light: None,
-        additive: false,
+        blend: ParticleBlend::Alpha,
         ribbon: None,
     };
     let image = PreparedTexture {
