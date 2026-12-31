@@ -1878,6 +1878,51 @@ fn sort_by_index<T>(reader: &Reader, sims: &mut [(u64, T)]) -> bool {
 /// box of the installed table reaches less than half as far.
 const FARTHEST_BODY: f32 = 4.;
 
+/// The index record of a body.
+#[derive(Debug, PartialEq)]
+pub(crate) struct BodyRecord(IndexItem);
+
+/// The body of a Sim as far as `Reader::placement_state` settles it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SimBody {
+    /// Both queries take only the records of shown objects.
+    Hidden,
+    /// Its record and the position of its Transform.
+    At(BodyRecord, [f32; 3]),
+}
+
+/// What is not known of a Sim's body.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SimGap {
+    Missing,
+    /// The shape. The position of its Transform tells a Sim far away.
+    Shape(Option<[f32; 3]>),
+    Pose,
+    /// The bone that holds it: a point the body stays near, and how near.
+    Bone([f32; 3], f32),
+}
+
+impl SimBody {
+    pub(crate) fn read(reader: &Reader, guid: u64) -> Result<Self, SimGap> {
+        let state = reader.world.handle_for_guid(guid);
+        let state = state.and_then(|handle| reader.world.get(handle));
+        let state = state.ok_or(SimGap::Missing)?;
+        if !state.spatial.query_visible {
+            return Ok(Self::Hidden);
+        }
+        let Some(shape) = sim_shape(reader, guid) else {
+            let place = state.world_transform().map(|pose| pose.position);
+            return Err(SimGap::Shape(place));
+        };
+        match sight::sim_stand(reader, guid, shape).ok_or(SimGap::Pose)? {
+            sight::SimStand::At(body, position) => Ok(Self::At(BodyRecord(body), position)),
+            sight::SimStand::Near(body, point, extra) => {
+                Err(SimGap::Bone(point, body.bound_squared.sqrt() + extra))
+            }
+        }
+    }
+}
+
 /// Whether a Sim on the area's level covers a part of the area, seen from
 /// above in the pose of its body: upright, tilted or lying. A held Sim counts
 /// with its own body. An error names what is not known of a body near the
@@ -1892,35 +1937,29 @@ fn sim_overlap(
     level: i32,
     area: &[[f32; 2]],
 ) -> Result<bool, &'static str> {
-    let state = reader.world.handle_for_guid(guid);
-    let state = state.and_then(|handle| reader.world.get(handle));
-    let state = state.ok_or("missing")?;
-    if !state.spatial.query_visible {
-        // Both queries take only the records of shown objects.
-        return Ok(false);
-    }
-    let Some(shape) = sim_shape(reader, guid) else {
-        let far = state.world_transform().is_some_and(|pose| {
-            let [x, _, z] = pose.position;
-            query.misses([x, z], FARTHEST_BODY)
-        });
-        return far.then_some(false).ok_or("shape");
-    };
-    let (body, position) = match sight::sim_stand(reader, guid, shape).ok_or("pose")? {
-        sight::SimStand::At(body, position) => (body, position),
-        sight::SimStand::Near(body, [x, _, z], extra) => {
-            let reach = body.bound_squared.sqrt() + extra;
+    let known = match world.sim_body(reader, guid) {
+        Ok(known) => known,
+        Err(SimGap::Missing) => return Err("missing"),
+        Err(SimGap::Pose) => return Err("pose"),
+        Err(SimGap::Shape(place)) => {
+            let far = place.is_some_and(|[x, _, z]| query.misses([x, z], FARTHEST_BODY));
+            return far.then_some(false).ok_or("shape");
+        }
+        Err(SimGap::Bone([x, _, z], reach)) => {
             return query.misses([x, z], reach).then_some(false).ok_or("bone");
         }
     };
-    if !query.finds(&body) {
+    let SimBody::At(BodyRecord(body), position) = &*known else {
+        return Ok(false);
+    };
+    if !query.finds(body) {
         return Ok(false);
     }
-    let stands = world.body_level(lot, position);
+    let stands = world.body_level(lot, *position);
     if stands.map_err(|_| "level")? != level {
         return Ok(false);
     }
-    let corners = pair::outline(&body, lot);
+    let corners = pair::outline(body, lot);
     // A body without an outline covers nothing.
     let Some(sides) = bounds(&corners) else {
         return Ok(false);
