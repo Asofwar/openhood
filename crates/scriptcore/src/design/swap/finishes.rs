@@ -19,7 +19,7 @@ use crate::design::{
 
 mod floor;
 mod paint;
-pub(crate) use floor::floor_paint;
+pub(crate) use floor::{first_designs, floor_paint};
 pub(crate) use paint::Paint;
 
 #[derive(Clone)]

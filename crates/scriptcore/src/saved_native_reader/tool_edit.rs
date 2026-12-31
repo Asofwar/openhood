@@ -22,7 +22,7 @@ pub(crate) mod mouse_tests;
 mod on_wall;
 mod parcel;
 pub(crate) mod preview;
-mod scene;
+pub(super) mod scene;
 pub(super) mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
 #[cfg(test)]

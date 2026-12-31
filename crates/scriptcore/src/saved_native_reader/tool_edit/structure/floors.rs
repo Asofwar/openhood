@@ -4,7 +4,7 @@
 use super::{bytes, ensure, lot, BTreeMap, Context, Result, Tgi, Workspace};
 use oh_formats::lot::floors::{self, DeckFoundationLayer, FloorMask, FloorPatterns};
 
-const EMPTY: Tgi = Tgi {
+pub(super) const EMPTY: Tgi = Tgi {
     type_id: 0,
     group: 0,
     instance: 0,
@@ -64,15 +64,19 @@ fn cell([width, depth, count]: [u32; 3], [x, z]: [u32; 2], layer: u32) -> Result
 
 impl Workspace {
     pub(super) fn mask(&mut self, at: [u32; 2], layer: u32, sectors: u8, add: bool) -> Result<()> {
-        let data = self.stream(floors::floor_mask_key(self.lot))?;
-        let dimensions = FloorMask::parse(data)?.dimensions();
-        let offset = 16 + cell(dimensions, at, layer)?;
+        let byte = self.mask_byte(at, layer)?;
         if add {
-            data[offset] |= sectors & 15;
+            *byte |= sectors & 15;
         } else {
-            data[offset] &= !(sectors & 15);
+            *byte &= !(sectors & 15);
         }
         Ok(())
+    }
+
+    fn mask_byte(&mut self, at: [u32; 2], layer: u32) -> Result<&mut u8> {
+        let data = self.stream(floors::floor_mask_key(self.lot))?;
+        let dimensions = FloorMask::parse(data)?.dimensions();
+        Ok(&mut data[16 + cell(dimensions, at, layer)?])
     }
 
     pub(in crate::saved_native_reader::tool_edit) fn floor(
@@ -129,7 +133,41 @@ impl Workspace {
         if level == 0 && product.is_none() {
             return Ok(());
         }
-        self.mask(at, layer, sectors, product.is_some())
+        self.mask(at, layer, sectors, product.is_some())?;
+        if product.is_some() {
+            // The high half of the byte tells that there is a floor at all.
+            *self.mask_byte(at, layer)? |= sectors << 4;
+        }
+        Ok(())
+    }
+
+    /// The key number of the product that covers a sector.
+    pub(super) fn covering(
+        &mut self,
+        [x, z]: [u32; 2],
+        layer: u32,
+        sector: usize,
+    ) -> Result<Option<u16>> {
+        let at = [i32::try_from(x)?, i32::try_from(z)?];
+        let grid = self.stream(floors::floor_pattern_key(self.lot))?;
+        let pattern = FloorPatterns::parse(grid)?.pattern(at, layer, sector);
+        let pattern = pattern.context("tile outside floor patterns")?;
+        if pattern == 0 {
+            return Ok(None);
+        }
+        if self.floor_palette.is_none() {
+            self.floor_palette = Some(Palette::read(self)?);
+        }
+        let palette = self.floor_palette.as_ref();
+        let row = palette.and_then(|palette| palette.rows.get(&pattern));
+        Ok(Some(row.map_or(0, |row| row.key_ordinals[0])))
+    }
+
+    /// Leaves the sectors as on a storey that never had a floor there.
+    pub(super) fn no_slab(&mut self, at: [u32; 2], layer: u32, sectors: u8) -> Result<()> {
+        let byte = self.mask_byte(at, layer)?;
+        *byte = *byte & !(sectors << 4) | sectors;
+        Ok(())
     }
 
     pub(in crate::saved_native_reader::tool_edit) fn cut_floor(

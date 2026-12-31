@@ -999,6 +999,18 @@ fn a_curved_pool_is_crossed_along_its_curve() {
             let raw = resource(lot::pools::resource_key(lot));
             raw.map_or(0, |raw| lot::pools::parse(&raw).unwrap().len())
         };
+        // The floor around a curve is drawn from the tiles over it.
+        let open = || {
+            let raw = resource(floors::floor_mask_key(lot)).unwrap();
+            let mask = floors::FloorMask::parse(&raw).unwrap();
+            let tiles = block(at, 3, 3)
+                .into_iter()
+                .map(|tile| tile.map(|n| n as i32));
+            tiles
+                .filter(|&tile| mask.sectors(tile, 1) == Some(0))
+                .count()
+        };
+        assert_eq!(open(), 0);
         let before = curves();
         let build = structure::curved_pool_in(lot, at, 3, -1);
         settle(lot, true);
@@ -1007,15 +1019,15 @@ fn a_curved_pool_is_crossed_along_its_curve() {
         // them. The ground beside the curve has four obstacles.
         assert_eq!((passages(lot, owner), rims(owner)), (10, 4));
         switch_lanes_of("Pool", owner, 10);
-        assert_eq!(curves(), before + 1);
+        assert_eq!((curves(), open()), (before + 1, 0));
 
         // Without one of its tiles the corner is no longer curved.
         let [x, z] = at;
         let cut = dig(lot, &[[x + 2, z + 2]], false);
-        assert_eq!(curves(), before);
+        assert_eq!((curves(), open()), (before, 8));
         assert_eq!(rims(owner), 0);
         cut(false);
-        assert_eq!((curves(), rims(owner)), (before + 1, 4));
+        assert_eq!((curves(), rims(owner), open()), (before + 1, 4, 0));
         build(false);
         settle(lot, true);
         assert_eq!((pools(lot), curves()), (known, before));

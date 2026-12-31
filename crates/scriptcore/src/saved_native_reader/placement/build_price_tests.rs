@@ -500,3 +500,147 @@ fn a_drag_shows_the_edit_and_makes_none() {
         }
     });
 }
+
+/// Writes what the renderer gets of the lot now, as its test
+/// `a_pool_opens_the_ground_of_a_flat_lot` reads it.
+#[allow(unsafe_code)]
+fn hand_over(lot: u64, stage: u32) -> usize {
+    unsafe extern "system" fn write(
+        context: *mut std::ffi::c_void,
+        kind: u32,
+        group: u32,
+        data: *const u8,
+        length: usize,
+    ) -> i32 {
+        // SAFETY: the visitor returns the context and lends the stream.
+        let (streams, data) = unsafe {
+            let data = (!data.is_null()).then(|| std::slice::from_raw_parts(data, length));
+            (&mut *context.cast::<Vec<_>>(), data)
+        };
+        streams.push((kind, group, data.map(<[u8]>::to_vec)));
+        1
+    }
+    let mut streams = Vec::<(u32, u32, Option<Vec<u8>>)>::new();
+    let context = std::ptr::from_mut(&mut streams).cast();
+    // SAFETY: `write` takes the context that is passed here.
+    let read = unsafe { tool_edit::scene::oh_saved_visit_lot_edits_v1(lot, context, Some(write)) };
+    assert_eq!(read, 1);
+    if let Some(directory) = std::env::var_os("OPENHOOD_TEST_EDITS") {
+        for (kind, group, data) in &streams {
+            let removed = if data.is_none() { ".removed" } else { "" };
+            let name = format!("{stage:02}_{kind:08X}_{group:08X}_{lot:016X}{removed}");
+            let path = Path::new(&directory).join(name);
+            std::fs::write(path, data.as_deref().unwrap_or_default()).unwrap();
+        }
+    }
+    streams.len()
+}
+
+/// The front yard of a house with nothing below the ground.
+const YARD: Place = Place {
+    lot: 0xAE66_0050_4969_09C0,
+    at: [27, 2],
+};
+
+/// Water opens the ground and has a bottom, from the first tile of the drag on.
+/// `OPENHOOD_TEST_EDITS` takes the stages for the renderer.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_dragged_pool_opens_the_ground_and_has_a_bottom() {
+    use oh_formats::{lot, types};
+    use tool_edit::preview;
+    on_places(|places| {
+        let deck = lists::foundation_product(POOL).unwrap();
+        let pool = |to| Use::new(3, deck, [1.5, 1.5], [to, to]);
+        let below = |place| stand_on(place, [3.5; 2], -1).is_some();
+        let all: Vec<_> = places.collect();
+        // The tiles with an open ground and those with a floor under it.
+        let count = |package: &oh_dbpf::Package, id: u64| {
+            let read = |type_id, group| {
+                let key = Tgi {
+                    type_id,
+                    group,
+                    instance: id,
+                };
+                let entry = package.entries().iter().find(|entry| entry.tgi == key);
+                package.read(entry.unwrap()).unwrap().into_owned()
+            };
+            let range = lot::parse_description(&read(types::LDES, 0))
+                .unwrap()
+                .level_range;
+            let mask = read(types::LOT_GRID, 0x0093_d6a5);
+            let mask = lot::parse_floor_flags(&mask).unwrap();
+            let coverings = read(types::LOT_GRID, 0x0093_deb7);
+            let coverings = lot::parse_floor_patterns(&coverings).unwrap();
+            let ground = range[0].unsigned_abs();
+            let tiles = (0..mask.size[0]).flat_map(|x| (0..mask.size[1]).map(move |z| [x, z]));
+            let (mut open, mut bottoms) = (0, 0);
+            for [x, z] in tiles {
+                open += usize::from(mask.sample(ground, x, z) == Some(0xf0));
+                bottoms += usize::from(
+                    ground > 0
+                        && mask.sample(ground - 1, x, z) == Some(0xff)
+                        && !coverings.sample(ground - 1, x, z).unwrap().contains(&0),
+                );
+            }
+            [open, bottoms]
+        };
+        let world = || {
+            let package = crate::save_resource_scope::active_package();
+            package.unwrap().unwrap()
+        };
+        for flat in [true, false] {
+            let place = if flat {
+                YARD
+            } else {
+                *all.iter().find(|&&place| below(place)).unwrap()
+            };
+            assert_eq!(below(place), !flat);
+            let id = place.lot;
+            editing(id, true);
+            scripts::family(Some(RICH));
+            let before = count(&world(), id);
+            let shown = |more: usize| {
+                let package = preview::package(id, &world()).unwrap_or_else(world);
+                assert_eq!(count(&package, id), before.map(|n| n + more), "{flat}");
+            };
+            let stage = |number: u32| {
+                if flat {
+                    assert!(hand_over(id, number) > 18);
+                }
+            };
+            for (number, to, tiles) in [(1, 2.5, 4), (2, 4.5, 16)] {
+                preview::show(&pool(to).gesture(place)).unwrap();
+                shown(tiles);
+                stage(number);
+            }
+            preview::clear();
+            shown(0);
+            // The bottom and both sides of each wall have a design.
+            let designs = |count: usize| {
+                let (_, rows) = swap::snapshot(id, u64::MAX);
+                assert_eq!(rows.iter().filter(|row| row.type_id != 0).count(), count);
+            };
+            designs(0);
+            assert!(pool(4.5).run(place));
+            shown(16);
+            designs(64 + 32);
+            stage(3);
+            // Water that is taken away leaves the ground whole.
+            assert!(pool(2.5).ctrl().run(place));
+            shown(12);
+            tool_edit::change_history(false);
+            shown(16);
+            tool_edit::change_history(false);
+            shown(0);
+            designs(0);
+            stage(4);
+            tool_edit::change_history(true);
+            shown(16);
+            designs(64 + 32);
+            stage(5);
+            tool_edit::change_history(false);
+            editing(id, false);
+        }
+    });
+}

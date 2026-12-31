@@ -53,6 +53,7 @@ pub(super) struct Change {
     streams: Vec<Stream>,
     rooms: BTreeSet<i32>,
     added: Option<levels::Added>,
+    basin: pools::Basin,
 }
 
 impl Change {
@@ -191,6 +192,7 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
         streams,
         rooms: BTreeSet::new(),
         added: None,
+        basin: Default::default(),
     };
     // A whole roof only goes here. It returns money, so no family is too poor.
     let paid = funds::price(|cost| change.price(price::RETURNED, cost));
@@ -209,6 +211,7 @@ pub(in crate::saved_native_reader) fn build(lot: u64, key: Tgi, after: Vec<u8>) 
         streams: vec![Stream { key, before, after }],
         rooms: BTreeSet::new(),
         added: None,
+        basin: Default::default(),
     };
     Ok(super::history::structure(change, 0.))
 }
@@ -363,6 +366,7 @@ pub(super) struct Workspace {
     /// The same lot with the levels that the edit adds.
     package: Arc<Package>,
     added: Option<levels::Added>,
+    basin: pools::Basin,
     pub(super) plot: LotPlacement,
     pub(super) size: [u32; 2],
     pub(super) levels: [i32; 2],
@@ -439,6 +443,7 @@ impl Workspace {
             base: package.clone(),
             package,
             added: None,
+            basin: Default::default(),
             plot,
             size: desc.dimensions,
             levels: desc.level_range,
@@ -601,6 +606,7 @@ impl Workspace {
             streams,
             rooms: self.rooms,
             added: self.added,
+            basin: self.basin,
         }))
     }
 }

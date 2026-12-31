@@ -61,7 +61,7 @@ fn parts<T>(
 }
 
 impl Change {
-    fn pair(&self, type_id: u32, group: u32) -> Result<Pair> {
+    pub(super) fn pair(&self, type_id: u32, group: u32) -> Result<Pair> {
         self.versions(Tgi {
             type_id,
             group,
@@ -254,6 +254,8 @@ impl Change {
                 (None, None) => 0.,
             })
             .sum();
+        // The tool of a pool costs its foundation and nothing for the bottom.
+        let sum = sum - self.basin.free(RETURNED, cost);
         Ok(sum * SECTOR)
     }
 }
@@ -303,6 +305,7 @@ mod tests {
             streams: streams.collect(),
             rooms: Default::default(),
             added: None,
+            basin: Default::default(),
         };
         let cost = |key: Tgi| PRICES[key.instance as usize - 1];
         change.price(returned, &cost).unwrap()

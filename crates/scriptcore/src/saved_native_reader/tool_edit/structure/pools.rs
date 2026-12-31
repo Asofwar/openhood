@@ -5,10 +5,13 @@ use anyhow::ensure;
 
 use super::{
     bytes, lot,
-    platforms::{decks, edges, Decks, Kinds},
+    platforms::{decks, edges, Decks, Kinds, Sector},
     rooms, types, walls, BTreeMap, BTreeSet, Context, Result, Tgi, Workspace,
 };
-use crate::save_handles::WALL_QUERY_GRAPH_GROUP;
+use crate::{
+    design::swap::{self, Paint},
+    save_handles::WALL_QUERY_GRAPH_GROUP,
+};
 use lot::floors::deck_foundation_key;
 use oh_formats::{catalog_foundation, catalog_wall};
 
@@ -36,6 +39,119 @@ fn wall_around(product: i32) -> Result<Tgi> {
     };
     crate::resources::read_installed_resource(wall).context("no wall for the foundation")?;
     Ok(wall)
+}
+
+/// The covering that the catalog lays on the bottom of a pool or a fountain.
+fn bottom_of(product: i32) -> Result<Tgi> {
+    let key = crate::catalog_products::lists::deck_product(product).context("no foundation")?;
+    let data = crate::resources::read_installed_resource(key)?;
+    catalog_foundation::floor(&data)?.context("no floor for the foundation")
+}
+
+/// The sectors of a layer by tile.
+type Cells = BTreeMap<[u32; 2], u8>;
+
+/// What an edit does by itself around new and old water.
+#[derive(Default)]
+pub(super) struct Basin {
+    /// The covering that it laid on the bottom, by product and layer.
+    laid: BTreeMap<(Tgi, u32), Cells>,
+    /// How many sectors with such a covering went with the water.
+    taken: BTreeMap<Tgi, u32>,
+    /// Every sector that lost its bottom.
+    bare: BTreeMap<u32, Cells>,
+    /// The products of the walls that it put up.
+    walls: BTreeSet<Tgi>,
+}
+
+impl Basin {
+    /// The part of the price of the coverings that nobody pays or gets back.
+    pub(super) fn free(&self, returned: f32, cost: impl Fn(Tgi) -> f32) -> f32 {
+        let sectors = |cells: &Cells| cells.values().map(|mask| mask.count_ones()).sum::<u32>();
+        let laid = self.laid.iter();
+        let laid = laid.map(|(&(key, _), cells)| cost(key) * sectors(cells) as f32);
+        let taken = self.taken.iter();
+        let taken = taken.map(|(&key, &count)| cost(key) * count as f32 * returned);
+        laid.sum::<f32>() - taken.sum::<f32>()
+    }
+}
+
+impl super::Change {
+    /// The first designs of the coverings on the bottom and the sides of new
+    /// water, which the grids do not name.
+    pub(in super::super) fn basin_paint(&self) -> Result<Option<Paint>> {
+        let mut edges = Vec::new();
+        if !self.basin.walls.is_empty() {
+            let [old, new] = self.pair(types::LOT_WALL, WALL_QUERY_GRAPH_GROUP)?;
+            let [_, rows] = self.pair(types::LOT_WALL_ATTRIBUTES, 0x002f_dacf)?;
+            let [_, keys] = self.pair(types::LOT_KEYS, 0)?;
+            let known: BTreeSet<u32> = match old {
+                Some(raw) => lot::parse_walls(&raw)?.edges.iter().map(|e| e.id).collect(),
+                None => BTreeSet::new(),
+            };
+            let rows = lot::parse_wall_edge_attributes(&rows.context("no wall attributes")?)?;
+            let keys = lot::parse_key_table(&keys.context("no key table")?)?.keys;
+            let mut coverings = BTreeMap::new();
+            for &wall in &self.basin.walls {
+                let data = crate::resources::read_installed_resource(wall)?;
+                if let Some(covering) = catalog_wall::default_finish(&data)? {
+                    coverings.insert(wall, covering);
+                }
+            }
+            for edge in lot::parse_walls(&new.context("no wall graph")?)?.edges {
+                let wall = rows.get(&edge.id).and_then(|row| keys.get(&row.metadata));
+                let covering = wall.and_then(|wall| coverings.get(wall));
+                if let (Some(&covering), false) = (covering, known.contains(&edge.id)) {
+                    edges.push((edge.id, covering));
+                }
+            }
+        }
+        let laid = self.basin.laid.iter();
+        let bare = self.basin.bare.iter();
+        let floors = laid
+            .map(|(&(key, layer), cells)| (layer, cells, key))
+            .chain(bare.map(|(&layer, cells)| (layer, cells, super::floors::EMPTY)));
+        let floors: Vec<_> = floors.collect();
+        if floors.is_empty() && edges.is_empty() {
+            return Ok(None);
+        }
+        let paint = swap::first_designs(self.lot, &floors, &edges);
+        Ok(Some(paint.context("a covering of the pool has no design")?))
+    }
+}
+
+type Place = (u32, Sector);
+
+/// The water of a lot by layer and sector, and the tiles under curved corners.
+struct Basins {
+    water: BTreeMap<Place, i32>,
+    bent: BTreeSet<(u32, [i32; 2])>,
+}
+
+fn water(decks: [&Decks; 2]) -> BTreeMap<Place, i32> {
+    let layers = decks.into_iter().flatten();
+    layers
+        .flat_map(|(&layer, area)| area.iter().map(move |(&at, &deck)| ((layer, at), deck)))
+        .collect()
+}
+
+impl Basins {
+    fn new(decks: [&Decks; 2], curves: Option<&[u8]>, lowest: i32) -> Result<Self> {
+        let curves = curves.map(lot::pools::parse).transpose()?;
+        let mut bent = BTreeSet::new();
+        for curve in curves.unwrap_or_default() {
+            if let Ok(layer) = u32::try_from(i64::from(curve.base_level) - i64::from(lowest)) {
+                bent.extend(curve_tiles(&curve).map(|tile| (layer, tile)));
+            }
+        }
+        let water = water(decks);
+        Ok(Self { water, bent })
+    }
+
+    fn opens(&self, place: Place) -> bool {
+        let (layer, (x, z, _)) = place;
+        self.water.contains_key(&place) && !self.bent.contains(&(layer, [x, z]))
+    }
 }
 
 /// The tiles that a curved corner takes.
@@ -97,10 +213,12 @@ impl Workspace {
         let after = decks(raw, POOL, &mut kinds)?;
         let fountains = decks(raw, BUILT_FOUNTAIN, &mut kinds)?;
         self.drop_broken_curves(&[&after, &fountains])?;
-        let before = match self.saved(deck)? {
-            Some(raw) => decks(&raw, POOL, &mut kinds)?,
-            None => BTreeMap::new(),
-        };
+        let (mut before, mut old_fountains) = (Decks::new(), Decks::new());
+        if let Some(raw) = self.saved(deck)? {
+            before = decks(&raw, POOL, &mut kinds)?;
+            old_fountains = decks(&raw, BUILT_FOUNTAIN, &mut kinds)?;
+        }
+        self.finish_basins([&before, &old_fountains], [&after, &fountains])?;
         if before == after {
             return Ok(());
         }
@@ -139,8 +257,65 @@ impl Workspace {
             }
             for (&ends, &product) in &new {
                 if !standing.contains_key(&ends) {
-                    self.pool_side(ends, level, Some(wall_around(product)?))?;
+                    let wall = wall_around(product)?;
+                    self.basin.walls.insert(wall);
+                    self.pool_side(ends, level, Some(wall))?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the floor over new water and lays the bottom that its foundation
+    /// names. Both go with the water. Under a curved corner the floor stays,
+    /// because its rim is drawn from it.
+    fn finish_basins(&mut self, before: [&Decks; 2], after: [&Decks; 2]) -> Result<()> {
+        let key = lot::pools::resource_key(self.lot);
+        let old = Basins::new(
+            before,
+            bytes(&self.package, key)?.as_deref(),
+            self.levels[0],
+        )?;
+        let new = match self.streams.get(&key) {
+            Some(table) => Basins::new(after, Some(table), self.levels[0])?,
+            None => Basins {
+                water: water(after),
+                bent: old.bent.clone(),
+            },
+        };
+        let mut bottoms = BTreeMap::<i32, Tgi>::new();
+        let places: BTreeSet<_> = old.water.keys().chain(new.water.keys()).copied().collect();
+        for place in places {
+            let (layer, (x, z, sector)) = place;
+            let at = [u32::try_from(x)?, u32::try_from(z)?];
+            let (bit, level) = (1 << sector, self.levels[0] + i32::try_from(layer)?);
+            if old.opens(place) != new.opens(place) {
+                self.mask(at, layer + 1, bit, !new.opens(place))?;
+            }
+            let (product, new_water) = match (old.water.get(&place), new.water.get(&place)) {
+                (None, Some(&product)) => (product, true),
+                (Some(&product), None) => (product, false),
+                _ => continue,
+            };
+            let bottom = match bottoms.get(&product) {
+                Some(&bottom) => bottom,
+                None => *bottoms.entry(product).or_insert(bottom_of(product)?),
+            };
+            let laid = self.covering(at, layer, sector)?;
+            if new_water {
+                if laid.is_none() {
+                    self.floor(at, level, bit, Some(bottom))?;
+                    let cells = self.basin.laid.entry((bottom, layer)).or_default();
+                    *cells.entry(at).or_default() |= bit;
+                }
+            } else {
+                if laid == Some(self.ordinal(bottom)?) {
+                    *self.basin.taken.entry(bottom).or_default() += 1;
+                }
+                self.floor(at, level, bit, None)?;
+                self.no_slab(at, layer, bit)?;
+                let cells = self.basin.bare.entry(layer).or_default();
+                *cells.entry(at).or_default() |= bit;
             }
         }
         Ok(())
