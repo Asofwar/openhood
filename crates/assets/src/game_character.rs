@@ -12,7 +12,7 @@ use oh_formats::{
     },
     sim_presets, types,
 };
-use oh_vfs::Vfs;
+use oh_vfs::{Absent, Vfs};
 
 use crate::{
     animation::name_instance,
@@ -170,12 +170,9 @@ impl GameCharacter {
             .iter()
             .find(|part| part.category == casp::Category(3))
         {
-            for (i, blend) in self.outfit.face_blends.iter().enumerate() {
-                let Some(source) = blend.key.filter(|_| blend.weight != 0.) else {
-                    continue;
-                };
+            for (i, source, weight) in morphs::face_weights(&self.outfit) {
                 let name = format!("face_{i}");
-                spec.morphs.insert(name.clone(), blend.weight);
+                spec.morphs.insert(name.clone(), weight);
                 bindings.insert(
                     name,
                     Binding::Resource {
@@ -374,7 +371,7 @@ fn resolve_geometry_part(vfs: &Vfs, key: Tgi) -> Tgi {
 }
 
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
-    let entry = vfs.find(&key).with_context(|| format!("missing {key}"))?;
+    let entry = vfs.find(&key).ok_or(Absent(key))?;
     vfs.read(&entry).with_context(|| format!("read {key}"))
 }
 
@@ -404,5 +401,58 @@ mod tests {
         );
         assert_eq!(outfit_rig_key(0, 0x20), None);
         assert_eq!(outfit_rig_key(0x200, 0x01), None);
+    }
+
+    fn words(bytes: &mut Vec<u8>, values: &[u32]) {
+        bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    }
+
+    fn key(type_id: u32, instance: u64) -> Tgi {
+        Tgi {
+            type_id,
+            group: 0,
+            instance,
+        }
+    }
+
+    #[test]
+    fn bones_take_the_last_weight_of_a_key_with_its_sign() {
+        let (face, bond) = (key(types::FACE, 1), key(types::BONE_DELTA, 2));
+        // One region without a name and geometry, whose bones name the BOND.
+        let mut blend = Vec::new();
+        words(&mut blend, &[6]);
+        blend.push(0);
+        words(&mut blend, &[2, 1, 1, 0, 1, 0, 1f32.to_bits()]);
+        words(&mut blend, &[bond.type_id, 0, 2, 0]);
+        let mut delta = Vec::new();
+        words(&mut delta, &[3, 1, 0, 0, 1]);
+        words(&mut delta, &[2, 0, bond.type_id, 0, 44, 52]);
+        words(&mut delta, &[1, 1, 42]);
+        words(&mut delta, &[0; 10]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("face.package");
+        let mut package = oh_dbpf::PackageWriter::new();
+        package.add(face, &blend, false).unwrap();
+        package.add(bond, &delta, false).unwrap();
+        std::fs::write(&path, package.finish().unwrap()).unwrap();
+        let vfs = Vfs::with_cache(
+            vec![oh_vfs::Source::new(path, 0)],
+            &dir.path().join("index"),
+        )
+        .unwrap();
+
+        let mut sim = stand_in::tests::outfit(0x1020, &[]);
+        sim.face_blends = [0.5, -0.25]
+            .map(|weight| sim_presets::FaceBlend {
+                key: Some(face),
+                weight,
+            })
+            .into();
+        let bones = morphs::outfit_bone_morphs(&vfs, &sim);
+        assert!(bones.issues.is_empty(), "{:?}", bones.issues);
+        let weights: Vec<_> = bones.adjustments.iter().map(|row| row.weight).collect();
+        assert_eq!(weights, [-0.25]);
+        assert_eq!(morphs::face_weights(&sim), [(0, face, -0.25)]);
     }
 }

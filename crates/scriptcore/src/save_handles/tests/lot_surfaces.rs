@@ -86,8 +86,40 @@ fn catalog(product: i32) -> Result<Option<u32>> {
     })
 }
 
+/// Every lot of these tests is also asked through streams that are kept.
 fn classes(lot: &Package) -> [i32; 4] {
-    POINTS.map(|point| lot_surface(lot, ID, point, &mut catalog).unwrap())
+    let once = POINTS.map(|point| lot_surface(lot, ID, point, &mut catalog).unwrap());
+    #[cfg(native_stubs)]
+    {
+        let kept = crate::save_handles::streams::KeptStreams::new(lot);
+        for _ in 0..2 {
+            let again = POINTS.map(|point| lot_surface(&kept, ID, point, &mut catalog).unwrap());
+            assert_eq!(again, once);
+        }
+    }
+    once
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn kept_streams_unpack_each_resource_once_and_repeat_errors() -> Result<()> {
+    use crate::save_handles::streams::{KeptStreams, LotStreams};
+    use std::rc::Rc;
+    let mut writer = PackageWriter::new();
+    let [packed, missing] = [1, 2].map(floors::height_grid_key);
+    writer.add(packed, &[7; 4096], true)?;
+    let package = Package::from_bytes(writer.finish()?)?;
+    let kept = KeptStreams::new(&package);
+    let [first, second] = [kept.resource(packed)?, kept.resource(packed)?];
+    assert!(Rc::ptr_eq(&first, &second));
+    assert_eq!(**first, **package.resource(packed)?);
+    let [first, second] = [kept.stream(packed)?, kept.stream(packed)?].map(Option::unwrap);
+    assert!(Rc::ptr_eq(&first, &second));
+    for _ in 0..2 {
+        assert!(kept.resource(missing).is_err());
+        assert!(kept.stream(missing)?.is_none());
+    }
+    Ok(())
 }
 
 #[test]

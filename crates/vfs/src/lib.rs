@@ -98,6 +98,20 @@ pub fn paired_key(key: Tgi) -> Option<Tgi> {
     })
 }
 
+/// The error for a resource that no package of a [`Vfs`] has, not even under
+/// its paired key. The packages of an open VFS stay the same, so another
+/// attempt cannot find it either.
+#[derive(Debug)]
+pub struct Absent(pub Tgi);
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no package has {}", self.0)
+    }
+}
+
+impl std::error::Error for Absent {}
+
 /// A resource selected by the VFS index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourceRef {
