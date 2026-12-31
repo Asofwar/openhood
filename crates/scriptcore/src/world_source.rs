@@ -317,4 +317,155 @@ mod tests {
         assert!(worlds > 0);
         Ok(())
     }
+
+    /// Objects whose product no package has, and what the alternate product of
+    /// their row gives them.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR; reads OPENHOOD_USER_DIR and OPENHOOD_BOOT_SAVE if set"]
+    fn missing_products_of_the_installed_worlds() -> Result<()> {
+        use crate::{save_slot::IndexedSaveSlot, saved_world_objects as saved};
+        use saved::{new_world, resource_substitutions::InstalledSignatures};
+
+        let path = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+        let game = path("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let install = |user: Option<&Path>| -> Result<_> {
+            let mut install = oh_vfs::GameInstall::discover(&game)?;
+            if let Some(user) = user {
+                install = install.with_user_content(user)?;
+            }
+            let vfs = oh_vfs::Vfs::new(install.sources().to_vec())?;
+            let signatures = InstalledSignatures::read(&vfs)?;
+            Ok((install, vfs, signatures))
+        };
+        let user = path("OPENHOOD_USER_DIR");
+        let base = install(None)?;
+        let full = install(user.as_deref())?;
+        let mut worlds = 0;
+        for path in full.0.sources().iter().map(|source| source.path()) {
+            let extension = path.extension();
+            if !extension.is_some_and(|extension| extension.eq_ignore_ascii_case("world")) {
+                continue;
+            }
+            let source = WorldSource::read(path, Package::open(path)?, sky_time::shared)?;
+            let graph = source.objects()?;
+            let graph = save_objects::parse(&graph)?;
+            for (name, (_, vfs, signatures)) in [("game", &base), ("player", &full)] {
+                let placed = new_world::read(&source.package, &graph)?;
+                println!("{} with the packages of the {name}", source.file_name);
+                missing_products(
+                    placed.objects,
+                    &placed.substitution_requests,
+                    &source.package,
+                    vfs,
+                    signatures,
+                )?;
+            }
+            worlds += 1;
+        }
+        assert!(worlds > 0);
+        let Some(path) = path("OPENHOOD_BOOT_SAVE") else {
+            return Ok(());
+        };
+        let slot = IndexedSaveSlot::open(&path)?;
+        let graph = slot.active_world_objects()?;
+        let graph = save_objects::parse(&graph)?;
+        for (name, (_, vfs, signatures)) in [("game", &base), ("player", &full)] {
+            let saved = saved::parse(slot.active_world(), &graph)?;
+            println!("The save with the packages of the {name}");
+            let requests = &saved.substitution_requests;
+            missing_products(
+                saved.objects,
+                requests,
+                slot.active_world(),
+                vfs,
+                signatures,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    fn missing_products(
+        mut objects: Vec<crate::saved_world_objects::SavedWorldObject>,
+        requests: &[resource_substitutions::SubstitutionRequest],
+        world: &Package,
+        vfs: &oh_vfs::Vfs,
+        signatures: &resource_substitutions::InstalledSignatures,
+    ) -> Result<()> {
+        use crate::saved_world_objects::{deferred_scripts::catalog_reader, SavedWorldObject};
+        use oh_formats::types;
+        use resource_substitutions::VisualBinding::{RefreshPrimary, Stored};
+        use std::collections::{BTreeMap, HashSet};
+
+        let read = catalog_reader(world, vfs);
+        let binding = |object: &SavedWorldObject| {
+            signatures.visual_binding(object.catalog, object.visual, object.signatures)
+        };
+        // Whether the visual proxy the object is shown with is installed.
+        let model = |object: &SavedWorldObject| -> Result<bool> {
+            let product = object.catalog;
+            let key = match binding(object) {
+                Stored => object.visual,
+                RefreshPrimary => product.and_then(|key| {
+                    crate::time_controller::catalog_proxy(key, &mut |key| read(key)).ok()
+                }),
+                _ => None,
+            };
+            Ok(key.map(&read).transpose()?.flatten().is_some())
+        };
+        let report = resource_substitutions::audit(requests, world, vfs, signatures)?;
+        let moved: HashSet<_> = report.substitutions.iter().map(|&(guid, _)| guid).collect();
+        let mut before = 0;
+        for object in &objects {
+            let Some(key) = object.catalog.filter(|key| key.type_id == types::OBJD) else {
+                continue;
+            };
+            if moved.contains(&object.guid) {
+                before += usize::from(model(object)?);
+            } else if !crate::manager_key::candidates(key).any(|key| vfs.get(&key).is_some())
+                && read(key)?.is_none()
+            {
+                println!(
+                    "  missing {key}, {:016X} of {:016X}, alternate {}, visual {}, model {:?} {}, class {:?}, box {:?}, {:?}, at {:?}",
+                    object.guid,
+                    object.group_id,
+                    object.preset.map_or("none".into(), |key| key.to_string()),
+                    object.visual.map_or("none".into(), |key| key.to_string()),
+                    object.model_source.map(|key| key.to_string()),
+                    if object.model_source.map(&read).transpose()?.flatten().is_some() {
+                        "installed"
+                    } else {
+                        "not installed"
+                    },
+                    object.script_class,
+                    object.model_bounds,
+                    binding(object),
+                    object.transform.as_ref().map(|t| t.position),
+                );
+            }
+        }
+        resource_substitutions::substitute(&mut objects, &report);
+        let mut after = 0;
+        let mut kinds = BTreeMap::new();
+        for object in objects.iter().filter(|o| moved.contains(&o.guid)) {
+            after += usize::from(model(object)?);
+            let class = object.script_class.as_deref().unwrap_or("-");
+            let entry = (0, object.guid, object.group_id);
+            kinds.entry((object.catalog, class)).or_insert(entry).0 += 1;
+        }
+        println!(
+            "  {} direct, {} refreshed, {} alternate (model of {before} before, of {after} after), {} unresolved",
+            report.matching_signatures,
+            report.refreshed_catalogs,
+            moved.len(),
+            report.unresolved
+        );
+        for ((key, class), (count, guid, group)) in kinds {
+            let key = key.context("no alternate")?;
+            println!("  alternate {key} {class} x{count}, {guid:016X} of {group:016X}");
+        }
+        assert!(after >= before);
+        Ok(())
+    }
 }

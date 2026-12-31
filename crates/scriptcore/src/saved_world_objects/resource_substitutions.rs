@@ -273,6 +273,21 @@ pub(crate) fn audit(
     Ok(report)
 }
 
+/// Gives every object of an accepted substitution its alternate product.
+///
+/// The keys and signatures of the row describe the missing one, so the object
+/// is refreshed from its new catalog like any other changed object.
+#[cfg(native_stubs)]
+pub(crate) fn substitute(objects: &mut [SavedWorldObject], report: &ObjnSubstitutions) {
+    let alternates: HashMap<_, _> = report.substitutions.iter().copied().collect();
+    for object in objects {
+        if let Some(&alternate) = alternates.get(&object.guid) {
+            object.catalog = Some(alternate);
+            object.signatures = SavedSignatures::default();
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Resolution {
     Direct,
@@ -494,6 +509,74 @@ mod tests {
         let report = audit(&[request], &world, &vfs, &InstalledSignatures::default())?;
         assert_eq!((report.refreshed_catalogs, report.unresolved), (1, 0));
         assert_eq!(report.confirmed_count(), Some(0));
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn only_a_missing_product_gives_way_to_the_alternate_one() -> Result<()> {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let [installed, gone, other] = [3, 4, 5].map(|instance| key(types::OBJD, instance));
+        let visual = key(types::VPXY, 9);
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("catalog.package");
+        std::fs::write(
+            &path,
+            crate::object_audio::tests::marker_package(installed)?,
+        )?;
+        let vfs = Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        let world = Package::from_bytes(oh_dbpf::PackageWriter::new().finish()?)?;
+        let signatures = InstalledSignatures {
+            object_keys: HashMap::from([(4, Some(7))]),
+            visuals: HashMap::from([(9, Some(9))]),
+        };
+
+        // The authored signature 8 matches the installed 7 of the product.
+        let rows = [
+            (gone, installed, None),
+            (installed, other, None),
+            (gone, other, None),
+            (gone, installed, Some(8)),
+        ];
+        let mut objects = Vec::new();
+        for (guid, (catalog, alternate, object)) in (1..).zip(rows) {
+            let mut row = saved_world_objects::tests::recorded(&[])?;
+            row.guid = guid;
+            row.catalog = Some(catalog);
+            row.preset = Some(alternate);
+            row.visual = Some(visual);
+            row.signatures = SavedSignatures {
+                object,
+                visual: Some(10),
+            };
+            objects.push(row);
+        }
+        let requests: Vec<_> = (objects.iter())
+            .filter_map(SubstitutionRequest::from_object)
+            .collect();
+        let report = audit(&requests, &world, &vfs, &signatures)?;
+        assert_eq!(report.substitutions, [(1, installed)]);
+        assert_eq!(
+            (
+                report.matching_signatures,
+                report.refreshed_catalogs,
+                report.unresolved
+            ),
+            (1, 1, 1)
+        );
+
+        substitute(&mut objects, &report);
+        let products: Vec<_> = objects.iter().filter_map(|object| object.catalog).collect();
+        assert_eq!(products, [installed, installed, gone, gone]);
+        let binding = |object: &SavedWorldObject| {
+            signatures.visual_binding(object.catalog, object.visual, object.signatures)
+        };
+        assert_eq!(binding(&objects[0]), VisualBinding::RefreshPrimary);
+        assert_eq!(binding(&objects[3]), VisualBinding::Stored);
         Ok(())
     }
 

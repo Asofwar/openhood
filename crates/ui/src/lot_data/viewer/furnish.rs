@@ -64,6 +64,7 @@ impl Furnished {
         let (fences, fence_issues) = fences.apply(lot, &mut wall_heights, vfs, &mut appearance);
         issues.extend(fence_issues);
         issues.extend(parts.attachments.apply(lot, vfs));
+        appearance.use_alternate_products(lot, vfs);
         issues.extend(parts.stairs.apply(lot, vfs, &mut appearance));
         issues.extend(stilts.apply(lot, vfs, &mut appearance));
         if let Some(rooms) = parts.rooms {
