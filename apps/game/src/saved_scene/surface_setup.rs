@@ -7,7 +7,9 @@
 //! next paint, while the other threads hold their work back.
 
 use std::{
+    cell::Cell,
     error::Error,
+    marker::PhantomData,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -26,10 +28,21 @@ const TURN_WAIT: Duration = Duration::from_secs(5);
 /// The work of all threads that submit beside the window.
 static WORK: Turns = Turns::new();
 
+thread_local! {
+    /// The permits of this thread.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Tells that this thread may submit until the permit is dropped. A thread
 /// holds one at most, and none while it waits for the scripts.
 pub(super) fn work() -> Permit<'static> {
     WORK.work(TURN_WAIT)
+}
+
+/// Runs a long job that submits only with a permit of its own. The window need
+/// not wait for it: the permit of this thread is given back meanwhile.
+pub(super) fn rest<T>(job: impl FnOnce() -> T) -> T {
+    WORK.rest(TURN_WAIT, job)
 }
 
 #[derive(Default)]
@@ -67,7 +80,25 @@ impl Turns {
 
     fn work(&self, limit: Duration) -> Permit<'_> {
         self.wait(limit, |state| state.quiet > 0).working += 1;
-        Permit(self)
+        HELD.set(HELD.get() + 1);
+        Permit(self, PhantomData)
+    }
+
+    fn rest<T>(&self, limit: Duration, job: impl FnOnce() -> T) -> T {
+        /// Takes the permits again, also when the job panics.
+        struct Back<'a>(&'a Turns, usize, Duration);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                for _ in 0..self.1 {
+                    std::mem::forget(self.0.work(self.2));
+                }
+            }
+        }
+        let held = HELD.replace(0);
+        self.lock().working -= held;
+        self.changed.notify_all();
+        let _back = Back(self, held, limit);
+        job()
     }
 
     /// Lets no new work begin and waits for the work under way.
@@ -79,10 +110,12 @@ impl Turns {
     }
 }
 
-pub(super) struct Permit<'a>(&'a Turns);
+/// Stays on its thread, which [`rest`] relies on.
+pub(super) struct Permit<'a>(&'a Turns, PhantomData<*const ()>);
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
+        HELD.set(HELD.get() - 1);
         self.0.lock().working -= 1;
         self.0.changed.notify_all();
     }
@@ -248,6 +281,52 @@ mod tests {
         let _quiet = turns.quiet(Duration::from_millis(10));
         let _nested = turns.work(Duration::from_millis(10));
         assert_eq!(turns.lock().working, 2);
+    }
+
+    #[test]
+    fn the_window_gets_its_turn_during_a_long_job_of_a_worker() {
+        let turns = Turns::new();
+        let permit = turns.work(LONG);
+        turns.rest(LONG, || {
+            assert_eq!(turns.lock().working, 0);
+            // A submission of the job takes a permit of its own.
+            drop(turns.work(LONG));
+            drop(turns.quiet(LONG));
+        });
+        assert_eq!(turns.lock().working, 1);
+        let job = || turns.rest(LONG, || panic!("the job failed"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err());
+        assert_eq!(turns.lock().working, 1);
+        drop(permit);
+        // Without a permit there is nothing to give back.
+        turns.rest(LONG, || ());
+        assert_eq!(turns.lock().working, 0);
+    }
+
+    /// The renderer opens a lot within a request, and the window is set up.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_BOOT_SAVE and a GPU"]
+    fn the_window_does_not_wait_while_the_renderer_opens_a_lot() -> Result<()> {
+        use super::super::{SavedLotSelection, SavedSceneRenderer};
+        use std::path::Path;
+
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let home = SavedLotSelection::open(Path::new(&save))?;
+        let mut renderer = SavedSceneRenderer::open()?;
+        let opened = AtomicBool::new(false);
+        let _permit = work();
+        thread::scope(|scope| {
+            let window = scope.spawn(|| {
+                let _quiet = WORK.quiet(LONG);
+                opened.load(Ordering::Acquire)
+            });
+            let result = renderer.open_now(Path::new(&game), &home, None);
+            opened.store(true, Ordering::Release);
+            // Otherwise a window that still waits would do so for a minute.
+            rest(|| assert!(!window.join().unwrap(), "the window waited for the lot"));
+            result
+        })
     }
 
     #[test]

@@ -1862,7 +1862,7 @@ impl SavedSceneRenderer {
                 ASSET_BUDGET,
                 (&device, &queue),
                 &preview,
-                stop,
+                (stop, &|| Box::new(surface_setup::work())),
             );
             if let Some(error) = pollster::block_on(validation.pop()) {
                 return Err(error).context("validate the GPU work of the opened lot");
@@ -1886,7 +1886,8 @@ impl SavedSceneRenderer {
         if self.lots.contains_key(&lot_id) {
             return self.follow_edit(lot_id, state, sources);
         }
-        let lot = self.opening(game, selection, sources)?(&AtomicBool::new(false))?;
+        let job = self.opening(game, selection, sources)?;
+        let lot = surface_setup::rest(|| job(&AtomicBool::new(false)))?;
         let sims = sims::Scene::sharing(&self.device, &self.sim_colors)?;
         self.lots.insert(lot_id, (state, lot, sims));
         Ok(())
