@@ -291,6 +291,14 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
 /// Tells the window that the scripts want their view seen, even when the
 /// request does not move the camera. What the player chose before is over.
 fn count_request(reader: &mut Reader) {
+    reader.camera_orders = reader.camera_orders.wrapping_add(1);
+    reader.camera_aim = None;
+    show_game_view(reader);
+}
+
+/// A window with a view of its own gives way to the game's camera. This alone
+/// is no order of the scripts, so a window at a followed Sim stays there.
+fn show_game_view(reader: &mut Reader) {
     reader.camera_requests = reader.camera_requests.wrapping_add(1);
     reader.camera_visibility.forget_player();
 }
@@ -335,7 +343,7 @@ fn take_player_view(reader: &mut Reader) -> bool {
     reader.camera_transition = transition;
     // The scripts still have to hear where the player brought the camera.
     reader.camera_controls.limit.by_player = true;
-    count_request(reader);
+    show_game_view(reader);
     left
 }
 
@@ -737,7 +745,9 @@ fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
     Some(crate::saved_camera::SavedCameraScene {
         view,
         requests: r.camera_requests,
+        orders: r.camera_orders,
         map: u32::from(r.camera_map),
+        aim: r.camera_aim.unwrap_or_default(),
     })
 }
 
@@ -758,13 +768,13 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
     1
 }
 
-/// Reads the view, the count of the scripts' requests and the map in one lock.
+/// Reads the view, the scripts' requests and the map in one lock.
 ///
 /// # Safety
 /// A non-null output is writable for one SavedCameraScene.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_get_saved_camera_v6(
+pub unsafe extern "C" fn openhood_get_saved_camera_v7(
     out: *mut crate::saved_camera::SavedCameraScene,
 ) -> i32 {
     if out.is_null() {
