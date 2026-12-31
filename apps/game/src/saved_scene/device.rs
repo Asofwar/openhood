@@ -182,7 +182,7 @@ fn object_budget_for(kind: wgpu::DeviceType, own_memory: Option<u64>, lost: bool
 }
 
 /// GPU bytes for the composed colors of all Sims. One Sim in full quality has
-/// 19 to 36 MiB, so the base budget holds about ten of them. A sixteenth of a
+/// 26 to 50 MiB, so the base budget holds about seven of them. A sixteenth of a
 /// card's own memory leaves the rest to the world. After a loss the Sims keep
 /// to the base, like the objects.
 pub(super) fn sim_budget(adapter: &wgpu::Adapter, lost: bool) -> usize {

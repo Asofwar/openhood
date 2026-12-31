@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use oh_render::{character_material::ComposedMaterial, preview::CameraView};
+use oh_render::{
+    character_material::{color_map_bytes, ComposedMaterial},
+    preview::CameraView,
+};
 
 use super::{
     dresser::{is_full, Done, Dresser, Fetch, Work, WORKERS},
@@ -158,7 +161,7 @@ impl Look {
                 let area = |[width, height]: [u32; 2]| width as usize * height as usize;
                 // What covers the skin has half the edges and one channel.
                 let garment = map.garment().map(|_| size.map(|edge| (edge / 2).max(1)));
-                area(size) * 4 + garment.map_or(0, area)
+                color_map_bytes(size) + garment.map_or(0, area)
             };
             colors.maps.iter().map(bytes).sum()
         });
