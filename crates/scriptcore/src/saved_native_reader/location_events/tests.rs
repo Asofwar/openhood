@@ -296,6 +296,59 @@ fn a_bulldozed_lot_shows_only_its_ground_to_the_handlers() -> anyhow::Result<()>
     Ok(())
 }
 
+/// A scene that opens or rebuilds the lot must not clear what was built on it
+/// after the demolition.
+#[test]
+fn what_is_built_on_a_bulldozed_lot_is_shown() -> anyhow::Result<()> {
+    use crate::{
+        save_resource_scope::active_package,
+        saved_native_reader::{rooms::changes, scene_media},
+    };
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let world = {
+        let mut sim = object(1, None);
+        sim.spatial.sim = true;
+        let _mounted = mount([sim])?;
+        let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+        // The state that a newly opened scene receives.
+        let cleared = || changes::frame(LOT, 0).map(|state| state.cleared);
+        let shown = || scene_media::compositor_revision(LOT);
+        rooms::demolition::bulldoze(LOT, false, false);
+        assert_eq!(cleared(), Some(true));
+
+        let key = oh_formats::lot::floors::floor_pattern_key(LOT);
+        let floor = || -> anyhow::Result<Vec<u8>> {
+            let package = active_package()?.unwrap();
+            let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
+            Ok(package.read(entry)?.into_owned())
+        };
+        let bare = floor()?;
+        let mut built = bare.clone();
+        built[16] = 1;
+        let mut before = shown();
+        assert!(tool_edit::structure::build(LOT, key, built.clone())?);
+        assert_eq!((floor()?, cleared()), (built.clone(), Some(false)));
+        assert_ne!(shown(), before, "an open scene reads the lot again");
+        for (redo, streams) in [(false, &bare), (true, &built)] {
+            before = shown();
+            tool_edit::change_history(redo);
+            assert_eq!((&floor()?, cleared()), (streams, Some(false)));
+            assert_ne!(shown(), before);
+        }
+
+        // Another demolition clears the open scene again.
+        rooms::demolition::bulldoze(LOT, false, false);
+        assert_eq!(cleared(), Some(true));
+        assert!(tool_edit::structure::build(LOT, key, built)?);
+        active_package()?.unwrap()
+    };
+    // A loaded save has its own state and only the streams.
+    let _mounted = mount([])?;
+    let _world = mount_saved_world(world, None, None)?;
+    assert!(changes::frame(LOT, 0).is_none());
+    Ok(())
+}
+
 /// The game bulldozes a lot before it places a house of the library there.
 #[test]
 fn a_library_house_is_shown_on_a_bulldozed_lot() -> anyhow::Result<()> {

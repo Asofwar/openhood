@@ -101,11 +101,6 @@ pub(super) struct Media {
 }
 
 impl Media {
-    /// Lets the open scene read the lot again.
-    pub(super) fn show_anew(&mut self, lot: u64) {
-        self.rebuild.insert(lot, revision());
-    }
-
     pub(super) fn forget(&mut self, guid: u64) {
         self.starting.remove(&guid);
         self.owners.remove(&guid);
@@ -199,6 +194,12 @@ pub(crate) fn preload(guid: u64, name: Option<u32>) {
     });
 }
 
+/// Lets the open scene read the lot again.
+pub(super) fn show_anew(reader: &mut Reader, lot: u64) {
+    reader.build_changes.read_again(lot);
+    reader.scene_media.rebuild.insert(lot, revision());
+}
+
 /// Compositors can be rebuilt before the viewer is open. Keep one generation
 /// per lot, and let each consuming view invalidate its own old texture leases.
 pub(crate) fn rebuild(lot: u64) {
@@ -222,7 +223,7 @@ pub(crate) fn rebuild(lot: u64) {
             refresh(reader, owner);
         }
     }
-    reader.scene_media.show_anew(lot);
+    show_anew(reader, lot);
 }
 
 /// Lets the open scene read the lot again, as [`rebuild`] does, with the
@@ -230,7 +231,7 @@ pub(crate) fn rebuild(lot: u64) {
 pub(crate) fn redraw(lot: u64) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
-            reader.scene_media.show_anew(lot);
+            show_anew(reader, lot);
         }
     }
 }

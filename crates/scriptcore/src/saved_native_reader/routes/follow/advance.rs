@@ -331,7 +331,7 @@ fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>
 /// answered took the refusal for a "no", so its own "no" says nothing about
 /// the world.
 fn refused_calls(reader: &Reader) -> BTreeMap<&'static str, usize> {
-    reader.unimplemented.clone()
+    (*reader.unimplemented).clone()
 }
 
 /// The first entry refused since `before` was taken.

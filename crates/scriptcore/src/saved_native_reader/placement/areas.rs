@@ -1372,7 +1372,7 @@ impl OwnAreas {
                     detail(&format!("tile={tile:?} sector={side}"))
                 })?;
                 if !flat {
-                    verdict.fail(None, "area_flat", || {
+                    verdict.fail(Some((0x3f, 0)), "area_flat", || {
                         detail(&format!("tile={tile:?} sector={side}"))
                     });
                     break;

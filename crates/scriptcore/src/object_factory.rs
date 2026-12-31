@@ -405,6 +405,15 @@ pub(crate) fn import_object(
     prepare_staged(key, overrides, Some(id)).ok().flatten()
 }
 
+/// Creates the native part of a catalog object alone, for tests without Mono.
+#[cfg(test)]
+pub(crate) fn create_without_script(key: Tgi) -> Option<u64> {
+    const ID: u64 = 0xF000_0000_0001_4000;
+    let made = import_object(ID, key, None, None)?;
+    reader::stage_without_script(made.object).ok()?;
+    Some(ID)
+}
+
 /// Starts the script of an imported object. An object whose script does not
 /// start leaves the world.
 pub(crate) fn start_imported(prepared: Prepared) -> bool {

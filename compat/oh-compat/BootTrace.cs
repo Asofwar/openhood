@@ -854,13 +854,19 @@ namespace OpenHood.Compat
             var lotId = SavedHouseholdLot();
             if (lotId == 0)
                 throw new InvalidOperationException("The world has no lot to show.");
+            // Only play goes on after a refusal. Loading has ended here.
+            bool played = !profile && LiveRefusals.Start();
             liveDriver = SavedProfileWorkload.RegisterLive(gameplay, Assembly.Load("SimIFace"),
                 scope.HasHome ? scope.Household : null, lotId, () => ReferenceEquals(Volatile.Read(ref postLoadProxyScope), scope)
                     && !Volatile.Read(ref scope.Prepared),
                 () =>
                 {
                     CheckSavedLookupFailure(scope);
-                    if (CanPostLoad(scope.Reader) != 1)
+                    if (CanPostLoad(scope.Reader) == 1)
+                        return;
+                    if (played)
+                        LiveRefusals.Observe(gameplay);
+                    else
                         ContinueOrStop("The live saved world requested an unsupported native operation.");
                 }, profile);
         }

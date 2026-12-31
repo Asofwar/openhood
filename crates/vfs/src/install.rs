@@ -244,6 +244,31 @@ impl GameInstall {
     }
 }
 
+/// Finds the one world among `sources` whose path matches. A town can lie both
+/// in the installation and in the player's folder: the installation's is taken,
+/// as in the list of towns of the main menu.
+pub fn find_world<'a>(
+    sources: impl Iterator<Item = &'a Source> + Clone,
+    matches: impl Fn(&Path) -> bool,
+) -> Result<Option<&'a Path>> {
+    for of_player in [false, true] {
+        let mut found = sources
+            .clone()
+            .filter(|source| source.optional == of_player)
+            .map(Source::path)
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("world"))
+                    && matches(path)
+            });
+        if let Some(world) = found.next() {
+            ensure!(found.next().is_none(), "the world name is ambiguous");
+            return Ok(Some(world));
+        }
+    }
+    Ok(None)
+}
+
 fn user_presets(root: &Path) -> io::Result<Option<PathBuf>> {
     // A case-sensitive profile may contain several spellings of the same file.
     let mut matches = Vec::new();
