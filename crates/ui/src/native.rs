@@ -57,7 +57,8 @@ pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut L
     }
     if response.hovered() {
         let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        camera.dolly(scroll * 0.022);
+        // egui makes 40 points of a click.
+        camera.wheel(scroll / 40.);
     }
     if response.has_focus() {
         use egui::Key;

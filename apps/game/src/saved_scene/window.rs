@@ -495,10 +495,13 @@ impl Viewport {
         };
         if let Some(camera) = &mut self.camera {
             let [down, up, horizon] = self.bounds.pitch;
+            let [inward, outward, growth] = self.bounds.wheel;
             camera.keep_target(OrbitLimits {
                 distances: self.bounds.distances,
                 pitch: [down, up],
                 horizon,
+                click: [inward, outward],
+                growth,
             });
         }
         let camera =
@@ -3323,7 +3326,7 @@ pub(super) mod tests {
         let sim = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
         // Forty clicks of the wheel end in front of the Sim.
         for _ in 0..40 {
-            viewport.camera.as_mut().unwrap().dolly(0.88);
+            viewport.camera.as_mut().unwrap().wheel(1.);
         }
         viewport.free_camera = true;
         let away = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
@@ -3332,7 +3335,7 @@ pub(super) mod tests {
         assert!(eye.y > 0. && Vec3::from_array(away.target()).length() < 1e-3);
         // Forty clicks back end at the farthest distance.
         for _ in 0..40 {
-            viewport.camera.as_mut().unwrap().dolly(-0.88);
+            viewport.camera.as_mut().unwrap().wheel(-1.);
         }
         let far = Vec3::from_array(
             viewport
@@ -3376,6 +3379,8 @@ pub(super) mod tests {
             distances: [2.5, 30.],
             pitch: [-1.4, 0.],
             horizon: 0.,
+            click: [0.5, 0.5],
+            growth: 0.3,
         });
         camera.look(200., 30.);
         let offset = camera.eye;

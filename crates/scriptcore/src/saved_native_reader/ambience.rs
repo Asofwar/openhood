@@ -299,8 +299,8 @@ pub extern "system" fn openhood_ground_in_view_v1(
     }
 }
 
-/// The bounds of the window's own camera: the limits of distance and slope and
-/// the clearance of the main camera's tuning, and the ground under the eye.
+/// The bounds of the window's own camera: the limits of distance and slope,
+/// the wheel and the clearance of the main camera's tuning, and the ground under the eye.
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "system" fn openhood_camera_bounds_v2(
@@ -322,6 +322,9 @@ pub extern "system" fn openhood_camera_bounds_v2(
             }
             if let Some(pitch) = super::camera::pitch_limits(tuning, view) {
                 bounds.pitch = pitch;
+            }
+            if let Some(wheel) = super::camera::motion::wheel(&tuning.values) {
+                bounds.wheel = wheel;
             }
             if let Some(&height) = tuning.values.get(46).filter(|v| v.is_finite()) {
                 clearance = height;

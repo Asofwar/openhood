@@ -255,6 +255,10 @@ pub struct OrbitLimits {
     pub pitch: [f32; 2],
     /// Slope from which on the eye stays and only the view goes up.
     pub horizon: f32,
+    /// How far one click of the wheel goes in and out at the nearest distance.
+    pub click: [f32; 2],
+    /// How much farther a click goes for each metre beyond that distance.
+    pub growth: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -370,22 +374,38 @@ impl LotCamera {
         self.eye += travel.normalize_or_zero() * meters;
     }
 
-    /// Makes [`Self::look`] and [`Self::dolly`] keep the target within these limits.
+    /// Makes [`Self::look`] and [`Self::wheel`] keep the target within these limits.
     pub fn keep_target(&mut self, limits: OrbitLimits) {
         self.limits = Some(limits);
     }
 
-    /// Moves toward the target.
-    pub fn dolly(&mut self, meters: f32) {
-        let mut meters = meters;
-        if let Some([near, far]) = self.limits.map(|limits| limits.distances) {
-            // A view from outside the limits, such as the map, does not jump into them.
-            let now = self.focus_distance;
-            let next = (now - meters).clamp(near.min(now), far.max(now));
-            meters = now - next;
-            self.focus_distance = next;
+    /// Moves by clicks of the wheel, in with positive ones. A camera with
+    /// limits keeps its target, a free one goes on past it.
+    pub fn wheel(&mut self, clicks: f32) {
+        let Some(limits) = self.limits else {
+            self.eye += self.toward_target() * clicks * 0.88;
+            return;
+        };
+        if clicks == 0. {
+            return;
         }
-        self.eye += self.toward_target() * meters;
+        let OrbitLimits {
+            distances: [near, far],
+            click: [inward, outward],
+            growth,
+            ..
+        } = limits;
+        let now = self.focus_distance;
+        let way = if clicks > 0. { inward } else { outward };
+        // The speed grows with the distance, so the distance grows by a power.
+        let base = now.max(near) - near + 1. / growth;
+        let next = now + base * (-clicks * way * growth).exp_m1();
+        // A view from outside the limits, such as the map, does not jump into them.
+        let next = next.clamp(near.min(now), far.max(now));
+        self.eye += self.toward_target() * (now - next);
+        self.focus_distance = next;
+        // The slopes belong to the distance.
+        self.look(0., 0.);
     }
 
     /// Builds the scene projection for the viewport.
@@ -4730,6 +4750,8 @@ mod camera_tests {
         distances: [2.5, 30.],
         pitch: [-1.4, 0.],
         horizon: -0.2,
+        click: [0.5, 0.7],
+        growth: 0.3,
     };
 
     #[test]
@@ -4784,20 +4806,33 @@ mod camera_tests {
         let target = Vec3::new(3., 1., 4.);
         let mut camera = LotCamera::facing(Vec3::new(9., 8., 10.), target);
         camera.keep_target(LIMITS);
-        let turn = |camera: &mut LotCamera, meters| {
-            (0..40).for_each(|_| camera.dolly(meters));
+        let turn = |camera: &mut LotCamera, clicks| {
+            (0..40).for_each(|_| camera.wheel(clicks));
             assert!(camera.target().distance(target) < 1e-3);
             camera.eye.distance(target)
         };
-        assert!((turn(&mut camera, 0.88) - 2.5).abs() < 1e-3);
-        assert!((turn(&mut camera, -0.88) - 30.).abs() < 1e-3);
-        // The map view is farther away. The wheel leaves it without a jump.
-        let mut map = LotCamera::facing(target + Vec3::new(0., 350., 1.), target);
+        assert!((turn(&mut camera, 1.) - 2.5).abs() < 1e-3);
+        assert!((turn(&mut camera, -1.) - 30.).abs() < 1e-3);
+        // Parts of a click, as a smooth wheel gives them, add up to it.
+        let mut parts = camera;
+        camera.wheel(1.);
+        (0..10).for_each(|_| parts.wheel(0.1));
+        assert!(parts.eye.distance(camera.eye) < 1e-2);
+        // The map view is farther away. The wheel leaves it without a jump,
+        // and in fewer clicks than the way has metres.
+        let mut map = LotCamera::facing(target + Vec3::new(0., 700., 400.), target);
         map.keep_target(LIMITS);
-        map.dolly(-0.88);
-        assert!((map.eye.distance(target) - 350.).abs() < 0.01);
-        map.dolly(0.88);
-        assert!((map.eye.distance(target) - 349.12).abs() < 0.01);
+        let far = map.eye.distance(target);
+        map.wheel(-1.);
+        assert!((map.eye.distance(target) - far).abs() < 0.01);
+        map.wheel(1.);
+        let first = far - map.eye.distance(target);
+        assert!((50. ..200.).contains(&first), "{first}");
+        let clicks = (0..).take_while(|_| {
+            map.wheel(1.);
+            map.eye.distance(target) > 30.
+        });
+        assert!((10..40).contains(&clicks.count()));
     }
 
     #[test]
@@ -4843,7 +4878,7 @@ mod camera_tests {
         assert_eq!(camera.view([120, 80])?.target(), target.to_array());
 
         camera.walk(0., 1., 0., 0.25);
-        camera.dolly(0.5);
+        camera.wheel(0.5 / 0.88);
         let offset = Vec3::new(0., 0.25, 0.5);
         assert_eq!(
             camera.view([120, 80])?.target(),
