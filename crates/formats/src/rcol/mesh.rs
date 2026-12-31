@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use oh_dbpf::Tgi;
 
@@ -103,6 +103,51 @@ impl FullBrightMaterial {
     }
 }
 
+/// An `EmissionMap`, which adds light to a surface, as lit windows do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Emission {
+    /// Linear values.
+    pub map: Tgi,
+    pub light: f32,
+    /// What the map adds to the bloom besides its light.
+    pub bloom: f32,
+}
+
+/// The parts of a mesh that glow, by default or in a named material state.
+#[derive(Clone, Debug, Default)]
+pub struct Glow {
+    pub parts: Vec<(usize, Emission)>,
+    /// Name of a state, a part and its glow in that state, where it differs.
+    pub states: Vec<(u32, usize, Option<Emission>)>,
+    /// Texture coordinates of the maps, one per vertex of the mesh.
+    pub uvs: Vec<[f32; 2]>,
+    /// Name of a state, a first vertex and the coordinates from there on in that
+    /// state, where they differ.
+    pub uv_states: Vec<(u32, usize, Vec<[f32; 2]>)>,
+}
+
+impl Glow {
+    /// How a part glows while its model is in a named material state.
+    pub fn emission(&self, part: usize, state: Option<u32>) -> Option<Emission> {
+        let mut states = self.states.iter();
+        match states.find(|row| Some(row.0) == state && row.1 == part) {
+            Some(row) => row.2,
+            None => Some(self.parts.iter().find(|row| row.0 == part)?.1),
+        }
+    }
+
+    /// The texture coordinates of all vertices in a named material state.
+    pub fn uvs(&self, state: Option<u32>) -> Cow<'_, [[f32; 2]]> {
+        let mut uvs = Cow::Borrowed(self.uvs.as_slice());
+        for (name, first, other) in &self.uv_states {
+            if Some(*name) == state {
+                uvs.to_mut()[*first..first + other.len()].copy_from_slice(other);
+            }
+        }
+        uvs
+    }
+}
+
 /// Neutral triangle geometry in the source coordinate system.
 #[derive(Debug, Default)]
 pub struct Mesh {
@@ -138,6 +183,8 @@ pub struct Mesh {
     pub blends: Vec<(usize, Blend)>,
     /// Name of a material state, a part and how it mixes in that state. None is solid.
     pub blend_states: Vec<(u32, usize, Option<Blend>)>,
+    /// Parts that glow in some material state.
+    pub glow: Option<Box<Glow>>,
     /// DirtOverlay of each selected MATD, with trailing absences omitted.
     /// The broader texture lists include inactive named alternatives as well.
     pub part_overlays: Vec<Option<Tgi>>,
@@ -303,6 +350,38 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             }
         }
 
+        let emission = material.surface.emission;
+        let states = &material.emission_states;
+        let mut glows = emission
+            .into_iter()
+            .chain(states.iter().filter_map(|state| state.1));
+        if let Some(first) = glows.next() {
+            let read = |(set, scale): (u32, f32)| -> Result<Vec<[f32; 2]>, Error> {
+                let Some(uv) = format.element(2, set) else {
+                    return Ok(vec![[0.; 2]; group.vertex_count]);
+                };
+                let vertices = stream.chunks_exact(format.stride);
+                vertices
+                    .map(|vertex| uv.decode(vertex, scale).map(|[u, v, ..]| [u, v]))
+                    .collect()
+            };
+            let glow = mesh.glow.get_or_insert_with(Default::default);
+            glow.uvs.resize(base as usize, [0.; 2]);
+            glow.uvs.extend(read(first.uv)?);
+            for &(name, state) in states {
+                if let Some(state) = state.filter(|state| state.uv != first.uv) {
+                    let uvs = read(state.uv)?;
+                    glow.uv_states.push((name, base as usize, uvs));
+                }
+            }
+            let part = mesh.parts.len();
+            glow.parts
+                .extend(emission.map(|emission| (part, emission.map)));
+            let states = states.iter();
+            glow.states
+                .extend(states.map(|&(name, state)| (name, part, state.map(|state| state.map))));
+        }
+
         let start = mesh.indices.len();
         let to_local = |index| base + (index - bias);
         let output_count = group
@@ -412,6 +491,9 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
     if !room.parts.is_empty() {
         room.uvs.resize(mesh.positions.len(), [0.; 2]);
         mesh.lit_room = Some(Box::new(room));
+    }
+    if let Some(glow) = &mut mesh.glow {
+        glow.uvs.resize(mesh.positions.len(), [0.; 2]);
     }
     mesh.material_refs.sort_unstable();
     mesh.material_refs.dedup();

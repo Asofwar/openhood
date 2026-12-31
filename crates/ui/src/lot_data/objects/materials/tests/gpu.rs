@@ -201,6 +201,115 @@ fn a_material_state_lights_the_glow_of_the_instance_that_selected_it() -> Result
 
 #[test]
 #[ignore = "requires a GPU adapter without a window"]
+fn a_material_state_lights_the_windows_of_the_instance_that_selected_it() -> Result<()> {
+    let mut view = View::new()?;
+    let mut draw = |pair: &mut Pair, rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw_scene(&frame, &pair.near)
+    };
+    let plain = draw(&mut Pair::new()?, &[])?;
+    // Without light the pipeline of the maps gives the same picture as the regular one.
+    assert!(plain == draw(&mut windows(Some(0.), 1.)?, &[])?);
+    let mut pair = windows(None, 1.)?;
+    assert!(plain == draw(&mut pair, &[])?);
+    let lit = draw(&mut pair, &[(FIRST, STATE)])?;
+    let mut sides = [0; 2];
+    let pixels = plain.as_chunks::<4>().0.iter().zip(lit.as_chunks::<4>().0);
+    for (index, (a, b)) in pixels.enumerate() {
+        assert!(a.iter().zip(b).all(|(a, b)| a <= b), "{a:?} {b:?}");
+        sides[(index % 128) / 64] += u32::from(a != b);
+    }
+    assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_lit_window_that_looks_up_glows() -> Result<()> {
+    let mut pair = Pair::with(|lod| {
+        light_first_part(lod, None, 1.);
+        for vertex in &mut lod.mesh.vertices {
+            vertex.normal = [0., 1., 0.];
+        }
+    })?;
+    let mut view = View::new()?;
+    let mut draw = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw_scene(&frame, &pair.near)
+    };
+    assert!(draw(&[])? != draw(&[(FIRST, STATE)])?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the installed game and a GPU"]
+fn the_windows_of_an_installed_building_light_up_in_the_evening() -> Result<()> {
+    use crate::lot_data::objects::open_assets;
+    use crate::viewer_data::{load_geometry, TextureOptions};
+    use oh_assets::catalog::Catalog;
+    // FNV32 of `OpenManyLights1`, which RabbitHole selects after sunset.
+    const LIGHTS: u32 = 0x5137_1ab8;
+    let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+    let install = oh_vfs::GameInstall::discover(&std::path::PathBuf::from(root))?;
+    let vfs = Vfs::new(install.sources().to_vec())?;
+    let model = Tgi {
+        type_id: types::MODL,
+        group: 0x5800_0001,
+        instance: 0x587a_ae02,
+    };
+    let (_, _, levels) = load_geometry(&vfs, &Catalog::new(&vfs, 0)?, model)?;
+    let options = TextureOptions {
+        bc: false,
+        max_dimension: 4096,
+    };
+    let assets = open_assets(vfs, 2, 512 << 20, 0, options)?;
+    let mut lot = demo::courtyard();
+    lot.objects.truncate(1);
+    let object = &mut lot.objects[0];
+    object.model.0 = model;
+    (object.position, object.yaw, object.scale) = ([4., 0., 4.], 0., 1.);
+    let ids = BTreeMap::from([(object.id, FIRST)]);
+    let mut objects = LotObjects::new(&lot, 10.)?;
+    objects.bind_native_ids(&ids, &Default::default());
+    let mut view = View::new()?;
+    view.gpu = LotObjectGpu::new(&view.device, 2, 512 << 20)?;
+    let mut changed = 0;
+    for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+        let direction = side + Vec3::Y * 0.3;
+        let camera = lod_view(&mut objects, &levels, 0, direction, 2.5)?;
+        let camera = camera.with_light_profile(0.2, 0., [-1.; 2]);
+        let mut draw = |rows: &[(u64, u32)]| {
+            objects.set_material_states(rows);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let frame = objects.update(&assets, &camera);
+                let mut states = frame.objects.values();
+                if !frame.groups.is_empty() && states.all(|state| *state == ObjectStatus::Ready) {
+                    return view.draw_scene(&frame, &camera);
+                }
+                ensure!(Instant::now() < deadline, "{:?}", frame.objects);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (dark, lit) = (draw(&[])?, draw(&[(FIRST, LIGHTS)])?);
+        let pixels = dark.as_chunks::<4>().0.iter().zip(lit.as_chunks::<4>().0);
+        changed += pixels
+            .filter(|(a, b)| {
+                a[..3]
+                    .iter()
+                    .zip(&b[..3])
+                    .any(|(a, b)| *b > a.saturating_add(20))
+            })
+            .count();
+    }
+    assert!(changed > 100, "brighter pixels: {changed}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
 fn a_material_state_turns_off_the_bright_part_of_the_instance_that_selected_it() -> Result<()> {
     let mut pair = car()?;
     let mut view = View::new()?;
