@@ -282,6 +282,7 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
             media_parts: Box::default(),
             geometry_states: Box::default(),
             lit_room: None,
+            glow: None,
             mesh,
             colors: vec![Vec::new(); count],
             fullbright_parts: Box::default(),

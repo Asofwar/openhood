@@ -196,6 +196,48 @@ fn car() -> Result<Pair> {
     })
 }
 
+/// The pair with a first part that a map lights by `day` and in the state `STATE`.
+fn windows(day: Option<f32>, light: f32) -> Result<Pair> {
+    Pair::with(move |lod| {
+        let glow = |light| oh_formats::rcol::Emission {
+            map: texture(lod.key, 4),
+            light,
+            bloom: 0.,
+            skips_tops: false,
+        };
+        lod.glow = Some(Box::new(oh_formats::rcol::Glow {
+            parts: day.into_iter().map(|day| (0, glow(day))).collect(),
+            states: vec![(STATE, 0, Some(glow(light)))],
+            uvs: vec![[0.5; 2]; lod.mesh.vertices.len()],
+            uv_states: Vec::new(),
+        }));
+    })
+}
+
+#[test]
+fn a_material_state_brings_the_map_of_lit_windows_to_its_owner() -> Result<()> {
+    let mut pair = windows(None, 1.)?;
+    let map = texture(pair.keys[0], 4);
+    let mut maps = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        let keys = frame.groups.iter().map(|group| {
+            let key = group.batch_key(&frame.models[&group.key]);
+            let map = key.overlays.first().copied().flatten();
+            (key.material, map.map(|image| (image.key, image.linear)))
+        });
+        anyhow::Ok(keys.collect::<BTreeSet<_>>())
+    };
+    assert_eq!(maps(&[])?, BTreeSet::from([(None, None)]));
+    let lit = (Some(STATE), Some((map, true)));
+    assert_eq!(
+        maps(&[(FIRST, STATE)])?,
+        BTreeSet::from([(None, None), lit])
+    );
+    assert_eq!(maps(&[(FIRST, STATE + 1)])?, BTreeSet::from([(None, None)]));
+    Ok(())
+}
+
 #[test]
 fn a_material_state_turns_off_the_bright_part_of_its_owner() -> Result<()> {
     let mut pair = car()?;

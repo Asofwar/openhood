@@ -309,6 +309,52 @@ fn a_material_state_can_change_the_shader_of_a_part() {
 }
 
 #[test]
+fn the_windows_of_a_building_glow_in_one_material_state() {
+    const HIGH_DETAIL: u32 = 0x8d34_6bbc;
+    let matd = |shader, light: f32, selector: [f32; 3]| {
+        let mut matd = tagged(b"MATD", &[0x103, 0, shader, 0, 0, 0]);
+        matd.extend(tagged(b"MTNF", &[0, 0, 4, 0xf303_d152, 4, 4, 80]));
+        push(&mut matd, &[0x8ef7_1c85, 1, 1, 96, 0x490e_6eb4, 1, 1, 100]);
+        push(&mut matd, &[0xbc82_3ddc, 1, 3, 104, 0x3000_0001, 0, 0, 0]);
+        push(&mut matd, &[light, 0.5].map(f32::to_bits));
+        push(&mut matd, &selector.map(f32::to_bits));
+        matd
+    };
+    let first = [1., 0., 0.];
+    let second = [0., 1., 0.];
+    let glow = |light| rcol::Emission {
+        map: key(types::DDS, 100),
+        light,
+        bloom: 0.5,
+        skips_tops: true,
+    };
+    // Dark by day. The third state is like the default.
+    let house = states([
+        matd(HIGH_DETAIL, 0., first),
+        matd(HIGH_DETAIL, 2., first),
+        matd(HIGH_DETAIL, 0., first),
+    ]);
+    let glows = house.glow.as_deref().unwrap();
+    assert_eq!(glows.emission(0, None), Some(glow(0.)));
+    assert_eq!(glows.emission(0, Some(LIT)), Some(glow(2.)));
+    assert_eq!(glows.states.len(), 1);
+    assert_eq!(glows.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+    assert_eq!(*glows.uvs(Some(LIT)), glows.uvs);
+    // Another shader of the state does not glow, and Phong ignores the map.
+    let ruin = states([
+        matd(HIGH_DETAIL, 1., first),
+        matd(0xb910_5a6d, 1., first),
+        matd(HIGH_DETAIL, 1., second),
+    ]);
+    let glows = ruin.glow.as_deref().unwrap();
+    assert_eq!(glows.emission(0, Some(LIT)), None);
+    // The mesh has no second set of coordinates.
+    assert_eq!(*glows.uvs(Some(2)), [[0.; 2]; 3]);
+    let lamp = states([0, 1, 2].map(|_| matd(0xb910_5a6d, 1., first)));
+    assert!(lamp.glow.is_none());
+}
+
+#[test]
 fn a_lamp_glow_has_its_factors_in_each_material_state() {
     let input = triangle();
     let graph = rcol::parse(&input).unwrap();

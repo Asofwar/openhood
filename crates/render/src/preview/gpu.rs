@@ -158,6 +158,7 @@ pub struct GpuMesh {
     baked_lot_parts: Vec<Option<BindGroup>>,
     lighting_parts: Vec<Option<BindGroup>>,
     interior_lightmaps: Option<InteriorLightmapMesh>,
+    emission: Option<EmissionMesh>,
     /// Parts that mix with the solid scene, from [`PreviewRenderer::set_mesh_blends`].
     overlays: Vec<Overlay>,
     center: Vec3,
@@ -170,6 +171,11 @@ struct FullBrightMesh {
 }
 
 /// Second UV set and light-map materials of room surfaces.
+struct EmissionMesh {
+    uvs: Buffer,
+    parts: Vec<Option<BindGroup>>,
+}
+
 struct InteriorLightmapMesh {
     uvs: Buffer,
     parts: Vec<Option<BindGroup>>,
@@ -227,6 +233,19 @@ pub struct BakedLightPart {
     pub strength: [f32; 3],
 }
 
+/// A part that a map lights besides the sun and the sky.
+#[derive(Clone, Copy, Debug)]
+pub struct EmissionPart {
+    /// Index into the maps passed with the parts.
+    pub map: usize,
+    /// Factor of the map in the light of the surface.
+    pub light: f32,
+    /// What the map adds to the bloom besides its light, as a factor.
+    pub bloom: f32,
+    /// Surfaces that look up do not glow.
+    pub skips_tops: bool,
+}
+
 /// A part that mixes with the solid scene.
 struct Overlay {
     part: usize,
@@ -247,6 +266,7 @@ struct OverlayPipelines {
 pub(crate) struct SpecialPipelines<'a> {
     pub fullbright: &'a RenderPipeline,
     pub interior: &'a RenderPipeline,
+    pub emission: &'a RenderPipeline,
     pub regular: &'a RenderPipeline,
     /// The regular pipeline a step nearer, where the batch can hold a rug.
     pub rug: Option<&'a RenderPipeline>,
@@ -1673,6 +1693,51 @@ impl PreviewRenderer {
         Ok(())
     }
 
+    /// Lights parts outdoors by maps as well, as the lit windows of a building. `uvs`
+    /// holds the texture coordinates of every vertex, and `maps` holds linear values.
+    pub fn set_mesh_emission(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        uvs: &[[f32; 2]],
+        maps: &[&GpuImage],
+        parts: &[Option<EmissionPart>],
+    ) -> Result<()> {
+        ensure!(
+            uvs.len() == mesh.vertex_count
+                && parts.len() == mesh.draws.len()
+                && parts.iter().flatten().all(|part| {
+                    part.map < maps.len() && part.light.is_finite() && part.bloom.is_finite()
+                }),
+            "invalid mesh emission"
+        );
+        let parts = parts
+            .iter()
+            .zip(&mesh.part_images)
+            .map(|(&part, &image)| {
+                let (part, image) = part.zip(image)?;
+                let tops = f32::from(u8::from(part.skips_tops));
+                let params = material_uniform(device, 0., [part.light, part.bloom, tops], None);
+                Some(material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&mesh.materials.bindings[image].view, &maps[part.map].view),
+                    &params,
+                ))
+            })
+            .collect();
+        mesh.emission = Some(EmissionMesh {
+            uvs: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Emission coordinates"),
+                contents: bytemuck::cast_slice(uvs),
+                usage: BufferUsages::VERTEX,
+            }),
+            parts,
+        });
+        Ok(())
+    }
+
     /// Mixes parts with the solid scene as their materials say, instead of
     /// drawing them like the rest of the mesh.
     pub fn set_mesh_blends(
@@ -2154,6 +2219,7 @@ impl PreviewRenderer {
             baked_lot_parts: Vec::new(),
             lighting_parts: Vec::new(),
             interior_lightmaps: None,
+            emission: None,
             overlays: Vec::new(),
             center: mesh.center.into(),
             radius: mesh.radius,
@@ -2495,7 +2561,11 @@ impl PreviewRenderer {
                     let binding = material.parts[part].as_ref()?;
                     Some((special.interior, &material.uvs, binding))
                 });
-                if let Some((pipeline, stream, binding)) = fullbright.or(interior) {
+                let emission = mesh.emission.as_ref().and_then(|material| {
+                    let binding = material.parts[part].as_ref()?;
+                    Some((special.emission, &material.uvs, binding))
+                });
+                if let Some((pipeline, stream, binding)) = fullbright.or(interior).or(emission) {
                     pass.set_pipeline(pipeline);
                     pass.set_vertex_buffer(3, stream.slice(..));
                     pass.set_bind_group(1, binding, &[]);

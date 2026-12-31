@@ -7,9 +7,9 @@ use std::{
 use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::{
-    wgpu, BakedLightPart, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance,
-    InstanceBatch, InstanceBuffer, MirrorMode, PlantDraw, PlantInstances, PreviewRenderer,
-    RenderTarget, SceneInstances,
+    wgpu, BakedLightPart, CameraView, EmissionPart, FullBrightPart, GpuCube, GpuImage, GpuMesh,
+    Instance, InstanceBatch, InstanceBuffer, MirrorMode, PlantDraw, PlantInstances,
+    PreviewRenderer, RenderTarget, SceneInstances,
 };
 
 use super::{
@@ -189,6 +189,7 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
             .lit_room
             .as_ref()
             .map_or(0, |room| std::mem::size_of_val(room.uvs.as_slice()) as u64)
+        + (lod.glow.as_ref()).map_or(0, |glow| std::mem::size_of_val(glow.uvs.as_slice()) as u64)
         + if key.meteor {
             0
         } else {
@@ -715,6 +716,26 @@ impl LotObjectGpu {
                     }
                 }
                 renderer.set_mesh_baked_light(device, &mut mesh, &room.uvs, &maps, &parts)?;
+            }
+            if let Some(glow) = lod.glow.as_ref().filter(|_| lod.lit_room.is_none()) {
+                let mut maps = Vec::new();
+                let parts: Vec<_> = (0..lod.mesh.parts.len())
+                    .map(|part| {
+                        let emission = glow.emission(part, key.material)?;
+                        let map = key.overlays.get(part).copied().flatten();
+                        maps.push(&self.images[&map.filter(|image| image.linear)?].0);
+                        Some(EmissionPart {
+                            map: maps.len() - 1,
+                            light: emission.light,
+                            bloom: emission.bloom,
+                            skips_tops: emission.skips_tops,
+                        })
+                    })
+                    .collect();
+                if !maps.is_empty() {
+                    let uvs = glow.uvs(key.material);
+                    renderer.set_mesh_emission(device, &mut mesh, &uvs, &maps, &parts)?;
+                }
             }
             if key.burned_glass {
                 // BurnedWindowGlass produces a degenerate clip position for
