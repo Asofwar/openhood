@@ -1,6 +1,6 @@
 //! Run the render on the scene owner while releasing the script worker permit.
 use crate::thumbnail_frame::{PortraitV1, RenderPortraitV1};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 static PRODUCER: RwLock<Option<RenderPortraitV1>> = RwLock::new(None);
 
@@ -16,30 +16,48 @@ pub extern "system" fn oh_set_portrait_producer_v1(producer: Option<RenderPortra
     1
 }
 
-pub(crate) fn render(
-    mut request: PortraitV1,
-    bytes: &[u8],
-    scene: &super::preparation::Scene,
-) -> Option<Vec<u8>> {
-    if request.extent.iter().any(|n| !(1..=512).contains(n)) || bytes.is_empty() {
-        return None;
+/// What a portrait needs of its scene. It can be painted on any thread.
+pub(crate) struct Shot {
+    request: PortraitV1,
+    bytes: Arc<[u8]>,
+    model: Option<Arc<crate::sim_models::Model>>,
+    bones: Option<Arc<crate::sim_builder::bones::Pose>>,
+}
+
+impl Shot {
+    pub(crate) fn new(
+        mut request: PortraitV1,
+        bytes: Arc<[u8]>,
+        scene: &super::preparation::Scene,
+    ) -> Self {
+        request.pose = scene
+            .poses
+            .first()
+            .copied()
+            .map(Into::into)
+            .unwrap_or_default();
+        request.rig = scene
+            .rigs
+            .first()
+            .copied()
+            .map(Into::into)
+            .unwrap_or_default();
+        if let Some(state) = scene.occult.first() {
+            request.occult.copy_from_slice(&state.to_le_bytes()[..3]);
+        }
+        Self {
+            request,
+            bytes,
+            model: scene.models.first().cloned(),
+            bones: scene.bones.first().cloned(),
+        }
     }
-    request.pose = scene
-        .poses
-        .first()
-        .copied()
-        .map(Into::into)
-        .unwrap_or_default();
-    request.rig = scene
-        .rigs
-        .first()
-        .copied()
-        .map(Into::into)
-        .unwrap_or_default();
-    if let Some(state) = scene.occult.first() {
-        request.occult.copy_from_slice(&state.to_le_bytes()[..3]);
-    }
-    let operation = || {
+
+    pub(super) fn paint(&self) -> Option<Vec<u8>> {
+        let (request, bytes) = (self.request, &self.bytes);
+        if request.extent.iter().any(|n| !(1..=512).contains(n)) || bytes.is_empty() {
+            return None;
+        }
         let send = |model: *const crate::sim_frame::SimModelV2| {
             let guard = PRODUCER.read().ok()?;
             let produce = (*guard)?;
@@ -63,13 +81,13 @@ pub(crate) fn render(
             out.truncate(len);
             Some(out)
         };
-        let Some(model) = scene.models.first() else {
+        let Some(model) = &self.model else {
             return send(std::ptr::null());
         };
         let vfs = crate::resources::player_vfs().ok()?;
-        let deltas = scene
+        let deltas = self
             .bones
-            .first()
+            .as_ref()
             .map_or_else(|| model.adjustments(vfs), |b| b.adjustments());
         crate::sim_frame::with_adjustments(
             &model.character,
@@ -81,7 +99,16 @@ pub(crate) fn render(
             |data| send(data),
         )
         .ok()?
-    };
+    }
+}
+
+pub(crate) fn render(
+    request: PortraitV1,
+    bytes: &[u8],
+    scene: &super::preparation::Scene,
+) -> Option<Vec<u8>> {
+    let shot = Shot::new(request, bytes.into(), scene);
+    let operation = || shot.paint();
     if crate::tasks::oh_task_current() != 0 {
         crate::tasks::external(operation)?
     } else {

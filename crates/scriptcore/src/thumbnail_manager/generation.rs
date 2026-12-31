@@ -1,8 +1,9 @@
 //! Generation owns its request and completion channel. Only the waiting
 //! managed caller may dereference its callback, after regaining a permit.
 use super::{
-    portraits,
-    preparation::{self, Request, Scene},
+    painter::{self, Picture},
+    portraits::Shot,
+    preparation::{self, Request},
 };
 use crate::{resources, save_resource_scope as scope, tasks, thumbnail_frame::PortraitV1, windows};
 use oh_dbpf::{Package, Tgi};
@@ -56,16 +57,15 @@ struct Target {
 }
 
 impl Target {
-    fn draw(self, owner: &Arc<Package>, bytes: &[u8], scene: &Scene) -> bool {
-        let Some(png) = portraits::render(self.frame, bytes, scene) else {
-            return false;
-        };
-        scope::publish_thumbnail(owner, self.key, self.revision, png)
+    fn publish(self, owner: &Arc<Package>, picture: Picture) -> bool {
+        picture.is_some_and(|png| scope::publish_thumbnail(owner, self.key, self.revision, png))
     }
 }
 
 impl Sim {
     pub(crate) fn generate(self, callback: *mut c_void) {
+        // Outside a task the caller cannot wait for a later step.
+        let at_once = !callback.is_null() && tasks::oh_task_current() == 0;
         submit(
             "ThumbnailManager_GenerateHouseholdSimThumbnail",
             callback,
@@ -116,11 +116,24 @@ impl Sim {
                     return Some(());
                 }
                 preparation::submit(requests, move |scenes| {
-                    let mut ok = targets.len() == scenes.len();
-                    for (target, scene) in targets.into_iter().zip(&scenes) {
-                        ok &= target.draw(&owner, &bytes, scene);
+                    let bytes: Arc<[u8]> = bytes.into();
+                    let shots: Vec<_> = targets
+                        .iter()
+                        .zip(&scenes)
+                        .map(|(target, scene)| Shot::new(target.frame, Arc::clone(&bytes), scene))
+                        .collect();
+                    let finish = move |pictures: Vec<Picture>| {
+                        let mut ok = targets.len() == pictures.len();
+                        for (target, picture) in targets.into_iter().zip(pictures) {
+                            ok &= target.publish(&owner, picture);
+                        }
+                        let _ = send.send(ok);
+                    };
+                    if at_once {
+                        finish(shots.iter().map(Shot::paint).collect())
+                    } else {
+                        painter::submit(false, shots, finish)
                     }
-                    let _ = send.send(ok);
                 });
                 Some(())
             },

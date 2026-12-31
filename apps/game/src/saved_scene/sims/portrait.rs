@@ -449,7 +449,9 @@ pub(in crate::saved_scene) mod elsewhere;
 pub(in crate::saved_scene) mod group;
 mod occult;
 mod packed;
+mod studio;
 pub(in crate::saved_scene) use packed::Packed;
+pub(in crate::saved_scene) use studio::{Painted, Studio};
 
 struct SampleVertex([f32; 3], oh_render::preview::Influence);
 
@@ -564,47 +566,29 @@ impl Scene {
         Ok((view, skin))
     }
 
+    /// Draws a model that a [`Studio`] of the same device has painted.
     pub(in crate::saved_scene) fn export_portrait(
         &mut self,
         request: oh_scriptcore::thumbnail_frame::PortraitV1,
-        bytes: &[u8],
-        packed: Option<&Packed>,
-        server: &oh_assets::AssetServer,
+        painted: Painted,
+        vfs: &Vfs,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<Vec<u8>> {
         let key = request.outfit.key().context("missing portrait outfit")?;
-        let vfs = server.vfs();
-        let model = if let Some(packed) = packed {
-            packed.unpack(vfs)?
-        } else {
-            let outfit = oh_formats::sim_presets::parse_simo(bytes)?;
-            let character = oh_assets::game_character::from_outfit(vfs, key, outfit)?;
-            let selected =
-                oh_assets::character_assembly::request_installed(server, &character.spec)?;
-            while selected.is_pending() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let scene = selected.scene().context("outfit assembly did not finish")?;
-            abi::with_model(&character, bytes, &scene, request.rig.key(), vfs, |data| {
-                // SAFETY: The local model visitor owns all borrowed components for this call.
-                unsafe { model::Model::copy(data, vfs) }
-            })??
-        };
+        let Painted { mut model, colors } = painted;
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
         let catalog = cas_view(request.camera)
             .map(|view| view.body)
             .or_else(|| whole(request.camera).then_some(0))
             .map(|body| catalog_vertices(&model, body));
         let [low, high, flags] = request.occult;
-        let mut model = model;
         let shaders = std::mem::take(&mut model.shaders);
         let style = occult::Style {
             state: u32::from_le_bytes([low, high, flags, 0]),
             shaders: &shaders,
         };
-        let (actor, mut mesh) =
-            pipelines.upload_for_extent(key.instance, model, vfs, gpu, preview, request.extent)?;
+        let (actor, mut mesh, _) = pipelines.bind(key.instance, model, &colors, gpu, preview)?;
         let (view, skin) =
             Self::prepared(&actor, pipelines, vfs, request, gpu, catalog.as_deref())?;
         style.apply(

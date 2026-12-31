@@ -226,7 +226,7 @@ pub(super) fn is_full(error: &anyhow::Error) -> bool {
 
 /// Waits for the work submitted so far. A blocking poll would hold up the
 /// submissions of the frame.
-fn settle((device, queue): Gpu<'_>) -> Result<()> {
+pub(super) fn settle((device, queue): Gpu<'_>) -> Result<()> {
     let done = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&done);
     queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
