@@ -108,6 +108,12 @@ impl Scene for DriverScene<'_> {
         self.reader.lacks_animation(guid)
     }
 
+    fn rest(&self, guid: u64, priority: u32) -> f32 {
+        let components = self.reader.components.get(&guid);
+        let tracks = components.and_then(|components| components.tracks());
+        tracks.map_or(0., |tracks| tracks.rest(priority))
+    }
+
     fn has_sacs(&self, guid: u64) -> bool {
         let world = &self.reader.world;
         world

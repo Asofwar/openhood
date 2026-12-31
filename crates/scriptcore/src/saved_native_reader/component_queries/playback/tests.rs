@@ -114,12 +114,17 @@ fn a_clip_plays_on_the_side_its_driver_chose() {
     };
     let mut t = AnimationTracks::default();
     let shown = |t: &AnimationTracks| (t.samples[0].clip_instance, t.samples[0].mirror);
-    t.queue_sacs(4, actor(11, 1., false), 0, ticket(true));
+    t.queue_sacs(4, actor(11, 1., false), Turn::AtOnce, ticket(true));
     assert_eq!(shown(&t), (11, 1));
     for (instance, mirrored) in [(12, false), (13, true)] {
         let before = shown(&t);
         t.mark_interruptible(4, false);
-        t.queue_sacs(4, actor(instance, 1., false), 1, ticket(mirrored));
+        t.queue_sacs(
+            4,
+            actor(instance, 1., false),
+            Turn::UnlessYielding,
+            ticket(mirrored),
+        );
         assert_eq!(shown(&t), before);
         t.advance(60.);
         t.advance(0.125);
@@ -137,32 +142,31 @@ fn protection_is_local_to_current_and_latest_nodes_and_keeps_the_pending_ticket(
     let mut t = AnimationTracks::default();
     t.mark_interruptible(4, false);
     t.play(4, actor(11, 1., false));
-    assert!(
-        t.playback.tracks[&4]
-            .current
-            .as_ref()
-            .unwrap()
-            .interruptible
-    );
+    assert!(t.playback.tracks[&4].current.as_ref().unwrap().yields);
     t.play(4, actor(12, 1., true));
     t.mark_interruptible(4, false);
-    assert!(!t.playback.tracks[&4].next.as_ref().unwrap().interruptible);
+    assert!(!t.playback.tracks[&4].queue[0].actor().unwrap().yields);
     let ticket = Arc::new(ActiveClip {
         mask: Some(key(42)),
         ..ActiveClip::default()
     });
-    t.queue_sacs(4, actor(13, 1., false), 1, Arc::clone(&ticket));
-    assert_eq!(t.take_finished(), 1);
-    assert_eq!(
-        t.playback.tracks[&4].current.as_ref().unwrap().key.instance,
-        11
+    t.queue_sacs(
+        4,
+        actor(13, 1., false),
+        Turn::UnlessYielding,
+        Arc::clone(&ticket),
     );
-    t.advance(0.6);
-    t.advance(0.1);
+    // It stands behind the clip that waits already and does not push it out.
+    for (playing, finished) in [(11, 0), (12, 0), (13, 1)] {
+        let track = &t.playback.tracks[&4];
+        assert_eq!(track.current.as_ref().unwrap().key.instance, playing);
+        assert_eq!(t.take_finished(), finished);
+        t.advance(0.6);
+        t.advance(0.1);
+    }
     let track = &t.playback.tracks[&4];
-    assert_eq!(track.current.as_ref().unwrap().key.instance, 13);
-    assert!(Arc::ptr_eq(track.sacs.as_ref().unwrap(), &ticket));
-    assert!(track.next_sacs.is_none());
+    assert!(track.queue.is_empty() && track.sacs.is_none());
+    assert_eq!(Arc::strong_count(&ticket), 1);
 }
 
 #[test]
@@ -173,7 +177,7 @@ fn only_a_clip_that_plays_to_its_end_is_marked_as_ended() {
         let end = ticket.end.clone();
         let mut clip = actor(11, 1., false);
         clip.duration = Some(duration);
-        t.queue_sacs(4, clip, 0, ticket);
+        t.queue_sacs(4, clip, Turn::AtOnce, ticket);
         end
     };
     let mut t = AnimationTracks::default();
@@ -206,7 +210,6 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         duration: Some(duration(&resource(5, 0.125)).unwrap()),
         speed,
         notify,
-        interruptible: true,
         yields: true,
         rounds: Rounds::default(),
         paced: true,
@@ -214,6 +217,7 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         seconds: 0.,
         events: None,
         grips: None,
+        moves_owner: false,
     }
 }
 
@@ -264,7 +268,7 @@ fn a_stopped_clip_sends_only_the_events_that_survive_a_stop() {
     ];
     for stop in stops {
         let mut t = AnimationTracks::default();
-        t.queue_sacs(4, scripted(1.), 0, Arc::default());
+        t.queue_sacs(4, scripted(1.), Turn::AtOnce, Arc::default());
         assert_eq!(fired(&mut t), [1]);
         stop(&mut t);
         assert_eq!(fired(&mut t), [2, 4]);
@@ -276,7 +280,7 @@ fn a_stopped_clip_sends_only_the_events_that_survive_a_stop() {
 #[test]
 fn event_times_follow_the_speed_of_the_clip() {
     let mut t = AnimationTracks::default();
-    t.queue_sacs(4, scripted(0.5), 0, Arc::default());
+    t.queue_sacs(4, scripted(0.5), Turn::AtOnce, Arc::default());
     fired(&mut t);
     t.advance(0.25);
     assert_eq!(fired(&mut t), [0; 0]);
@@ -290,19 +294,48 @@ fn event_times_follow_the_speed_of_the_clip() {
 }
 
 #[test]
+fn a_driver_hears_how_near_the_end_of_its_clip_is_after_the_last_event() {
+    let mut t = AnimationTracks::default();
+    let clips = [scripted(1.), actor(12, 1., false)];
+    let tickets = clips.map(|clip| {
+        let ticket = Arc::new(ActiveClip::default());
+        t.queue_sacs(4, clip, Turn::Last, Arc::clone(&ticket));
+        ticket
+    });
+    let left = || tickets.each_ref().map(|ticket| ticket.end.left());
+    assert_eq!(t.rest(4), 1.);
+    t.advance(0.375);
+    // The last event of the first clip is due at its very end.
+    assert_eq!(left(), [f32::INFINITY; 2]);
+    assert_eq!(t.rest(4), 0.625);
+    t.advance(0.125);
+    t.advance(0.125);
+    assert_eq!(left()[1], 0.375);
+    assert_eq!((t.rest(4), t.rest(5)), (0.375, 0.));
+
+    // One without a resource has nothing left from its first step on.
+    let ticket = Arc::new(ActiveClip::default());
+    let mut absent = actor(13, 1., false);
+    absent.duration = None;
+    t.queue_sacs(5, absent, Turn::AtOnce, Arc::clone(&ticket));
+    t.advance(0.);
+    assert_eq!(ticket.end.left(), 0.);
+}
+
+#[test]
 fn a_waiting_clip_sends_nothing_until_it_starts() {
     let mut t = AnimationTracks::default();
-    t.queue_sacs(4, actor(10, 1., false), 0, Arc::default());
+    t.queue_sacs(4, actor(10, 1., false), Turn::AtOnce, Arc::default());
     t.mark_interruptible(4, false);
-    t.queue_sacs(4, scripted(1.), 1, Arc::default());
-    t.queue_sacs(4, scripted(1.), 1, Arc::default());
+    t.queue_sacs(4, scripted(1.), Turn::UnlessYielding, Arc::default());
+    t.queue_sacs(4, scripted(1.), Turn::UnlessYielding, Arc::default());
     assert_eq!(fired(&mut t), [0; 0]);
     t.advance(0.6);
     assert_eq!(fired(&mut t), [0; 0]);
     t.advance(0.1);
     assert_eq!(fired(&mut t), [1]);
     t.mark_interruptible(4, false);
-    t.queue_sacs(4, scripted(1.), 1, Arc::default());
+    t.queue_sacs(4, scripted(1.), Turn::UnlessYielding, Arc::default());
     t.stop(4);
     assert_eq!(fired(&mut t), [2, 4]);
 }
@@ -311,14 +344,14 @@ fn a_waiting_clip_sends_nothing_until_it_starts() {
 fn the_stop_of_one_clip_sends_its_rest_and_the_start_of_the_next() {
     let mut t = AnimationTracks::default();
     let [first, second] = [(); 2].map(|()| Arc::new(ActiveClip::default()));
-    t.queue_sacs(4, scripted(1.), 0, Arc::clone(&first));
+    t.queue_sacs(4, scripted(1.), Turn::AtOnce, Arc::clone(&first));
     t.mark_interruptible(4, false);
-    t.queue_sacs(4, scripted(1.), 1, Arc::clone(&second));
+    t.queue_sacs(4, scripted(1.), Turn::UnlessYielding, Arc::clone(&second));
     assert_eq!(fired(&mut t), [1]);
     t.stop_clip(4, &first);
     assert_eq!(fired(&mut t), [2, 4, 1]);
     t.mark_interruptible(4, false);
-    t.queue_sacs(4, scripted(1.), 1, Arc::clone(&first));
+    t.queue_sacs(4, scripted(1.), Turn::UnlessYielding, Arc::clone(&first));
     t.stop_clip(4, &first);
     assert_eq!(fired(&mut t), [0; 0]);
     t.stop_clip(4, &second);
@@ -460,7 +493,7 @@ fn a_clip_above_the_others_leaves_with_its_last_pose_unless_it_holds_it() {
         };
         let mut clip = actor(8, 1., false);
         clip.paced = false;
-        tracks.queue_sacs(20_000, clip, 5, Arc::new(ticket));
+        tracks.queue_sacs(20_000, clip, Turn::UnlessYielding, Arc::new(ticket));
         // The clip is over on this update and its pose is still drawn.
         tracks.advance(0.6);
         assert!(tracks.has(20_000));
@@ -801,7 +834,10 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
     assert!(!has_pending_sacs());
     assert_eq!(request_state(handle, 4, 1, 0x200, 0, 0, 0), 0);
     assert_eq!(request_state(handle, 4, 2, 0x200, 0, 0, 0), 0);
-    assert_eq!(sample().seconds, 0.);
+    // The new clip follows the last instant of the one before it.
+    assert_eq!(sample().seconds, 0.75);
+    assert!(advance(0.125, 0.));
+    assert_eq!(sample().seconds, 0.25);
     assert!(has_pending_sacs());
     play_animation(guid, 11, key_bytes(Some(clip)), 1., false);
     assert_eq!(update_sacs(), 1);

@@ -37,9 +37,15 @@ impl Playback {
 
     /// Forgets the clips and stops those that still play or wait to.
     pub(super) fn take_clips(&mut self) -> impl Iterator<Item = TrackChange> {
-        std::mem::take(&mut self.tracks)
-            .into_iter()
-            .filter_map(stop_clip)
+        self.records().filter_map(stop_clip)
+    }
+
+    /// Hands out every clip that may still play or wait to.
+    fn records(&mut self) -> impl Iterator<Item = ClipRecord> {
+        let older = std::mem::take(&mut self.older);
+        let tracks = std::mem::take(&mut self.tracks);
+        // The later ones first: one that is stopped must not let them start.
+        tracks.into_iter().chain(older.into_iter().rev())
     }
 }
 
@@ -106,7 +112,8 @@ impl SavedDriver {
                 continue;
             };
             let key = (layer.id, priority);
-            if awaited || layer.flags[0] & LEADING != 0 {
+            // The last moments of a clip that has answered end no wait.
+            if awaited || layer.flags[0] & (LEADING | REPORTED) == LEADING {
                 playback.holders.insert(key, ticket.end.clone());
             }
             if awaited {
@@ -115,7 +122,8 @@ impl SavedDriver {
             } else {
                 playback.loose.insert(key);
             }
-            playback.tracks.insert(key, Arc::downgrade(&ticket));
+            let before = playback.tracks.insert(key, Arc::downgrade(&ticket));
+            playback.older.extend(before.map(|before| (key, before)));
         }
     }
 
@@ -140,8 +148,7 @@ impl SavedDriver {
 
     /// Keeps the clips of a role that forgets where it stands.
     pub(in crate::saved_sacs) fn leave_clips(&mut self, playback: &mut Playback) {
-        let tracks = std::mem::take(&mut playback.tracks);
-        self.left_clips.extend(tracks);
+        self.left_clips.extend(playback.records());
         self.left_clips.retain(|(_, clip)| clip.strong_count() != 0);
     }
 
@@ -167,7 +174,11 @@ impl SavedDriver {
             .any(|role| self.bindings.get(role).is_some_and(|&object| object != 0));
         self.actors
             .values()
-            .flat_map(|playback| playback.tracks.values())
+            .flat_map(|p| {
+                p.tracks
+                    .values()
+                    .chain(p.older.iter().map(|(_, clip)| clip))
+            })
             .chain(self.left_clips.iter().map(|(_, clip)| clip))
             .filter_map(std::sync::Weak::upgrade)
             .any(|clip| props || clip.names_roles.get().is_some())

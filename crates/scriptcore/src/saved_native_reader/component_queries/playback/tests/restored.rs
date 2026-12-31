@@ -51,6 +51,40 @@ pub(super) fn load(record: &[u8]) -> AnimationTracks {
     std::mem::take(components.animation_mut().unwrap())
 }
 
+/// Clips wait behind one another, and a stop after them: a load plays all in
+/// the same order.
+#[test]
+fn a_save_keeps_everything_that_waits() -> anyhow::Result<()> {
+    let _world: World = clips()?;
+    let mut t = AnimationTracks::default();
+    t.play(4, Actor::load(key(1), 1., false)?);
+    t.mark_interruptible(4, false);
+    for id in [2, 3, 5] {
+        let mut waiting = Actor::load(key(id), 1., false)?;
+        waiting.paced = false;
+        t.queue_sacs(4, waiting, Turn::UnlessYielding, Arc::default());
+    }
+    t.stop_in_turn(4, Turn::Last);
+    t.advance(0.125);
+    let (record, mut loaded) = reloaded(&t);
+    assert_eq!(save(&load(&record), &record).0, record);
+    loaded.resume_clips();
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        for t in [&mut t, &mut loaded] {
+            t.advance(0.125);
+            seen.push(t.samples.first().map(|sample| sample.clip_instance));
+        }
+        let again = save(&loaded, &record).0;
+        assert_eq!(load(&again).samples.len(), loaded.samples.len());
+    }
+    assert!(seen.chunks(2).all(|both| both[0] == both[1]), "{seen:?}");
+    seen.dedup();
+    assert_eq!(seen, [Some(1), Some(2), Some(3), Some(5), None]);
+    assert!(!t.has(4) && !loaded.has(4));
+    Ok(())
+}
+
 /// Saves without losses and loads the result.
 fn reloaded(tracks: &AnimationTracks) -> (Vec<u8>, AnimationTracks) {
     let (record, lost) = save(tracks, EMPTY);
@@ -144,7 +178,7 @@ fn a_repeated_clip_goes_through_its_rounds_and_sends_their_events() -> anyhow::R
         clip.rounds.played = 1;
         clip.rounds.before = 0.5;
         let mut tracks = AnimationTracks::default();
-        tracks.queue_sacs(4, clip, 0, Arc::clone(&ticket));
+        tracks.queue_sacs(4, clip, Turn::AtOnce, Arc::clone(&ticket));
         tracks.advance(0.25);
         let mut tracks = reloaded(&tracks).1;
         let clip = RestoredClip {
@@ -267,7 +301,7 @@ fn a_driver_gets_its_saved_clip_back_with_the_rest_of_its_events() -> anyhow::Re
         ..ActiveClip::default()
     });
     let mut tracks = AnimationTracks::default();
-    tracks.queue_sacs(4, driven(&ticket, 1), 0, Arc::clone(&ticket));
+    tracks.queue_sacs(4, driven(&ticket, 1), Turn::AtOnce, Arc::clone(&ticket));
     tracks.advance(0.25);
     assert_eq!(heard(&mut tracks), [10, 11]);
     let (_, mut tracks) = reloaded(&tracks);
@@ -310,7 +344,7 @@ fn an_endless_clip_ends_for_the_driver_that_waits_for_it() -> anyhow::Result<()>
     let mut clip = driven(&ticket, 1);
     clip.rounds.asked = 0;
     let mut tracks = AnimationTracks::default();
-    tracks.queue_sacs(4, clip, 0, Arc::clone(&ticket));
+    tracks.queue_sacs(4, clip, Turn::AtOnce, Arc::clone(&ticket));
     let mut tracks = reloaded(&tracks).1;
     let clip = RestoredClip {
         object: 77,
@@ -401,7 +435,7 @@ fn a_new_clip_with_the_number_of_a_saved_one_gets_its_own_record() -> anyhow::Re
     let clip = |instance| {
         let ticket = Arc::new(ActiveClip::restored(4400, None, false, false));
         let mut tracks = AnimationTracks::default();
-        tracks.queue_sacs(4, driven(&ticket, instance), 0, ticket);
+        tracks.queue_sacs(4, driven(&ticket, instance), Turn::AtOnce, ticket);
         tracks.advance(0.25);
         tracks
     };
@@ -421,7 +455,7 @@ fn the_numbers_of_saved_clips_that_stand_still_are_not_given_again() -> anyhow::
     let _world = clips()?;
     let ticket = Arc::new(ActiveClip::default());
     let mut tracks = AnimationTracks::default();
-    tracks.queue_sacs(4, driven(&ticket, 1), 0, Arc::clone(&ticket));
+    tracks.queue_sacs(4, driven(&ticket, 1), Turn::AtOnce, Arc::clone(&ticket));
     let record = save(&tracks, EMPTY).0;
     let high = ticket.serial() + 1_000_000;
     let mut state = AnimationState::parse(&record)?;
@@ -444,7 +478,7 @@ fn untouched_tracks_are_written_back_byte_for_byte() -> anyhow::Result<()> {
     let _world = clips()?;
     let ticket = Arc::new(ActiveClip::default());
     let mut tracks = AnimationTracks::default();
-    tracks.queue_sacs(4, driven(&ticket, 1), 0, Arc::clone(&ticket));
+    tracks.queue_sacs(4, driven(&ticket, 1), Turn::AtOnce, Arc::clone(&ticket));
     tracks.hold(5, key(2));
     tracks.play(6, Actor::load(key(3), 2., false)?);
     tracks.play(7, Actor::load(key(4), 1., false)?);

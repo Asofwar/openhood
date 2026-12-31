@@ -699,7 +699,7 @@ fn play_mirrored(handle: u32) {
             priority: 1,
             clip: clip(2),
             speed: 1.,
-            flags: 1,
+            turn: crate::saved_sacs::Turn::UnlessYielding,
             ticket: Arc::new(ActiveClip {
                 mirrored: true,
                 ..ActiveClip::default()

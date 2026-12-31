@@ -1,13 +1,13 @@
 //! Tracks as a save left them. Their clips play on from the saved instant.
 
 use super::fade::Fade;
-use super::{Actor, Rounds, Track};
+use super::{Actor, Queued, Rounds, Track};
 use super::{AnimationTracks, Listener, SimSampleV1};
 use crate::saved_native_reader::Reader;
 use crate::saved_sacs::{reserve_serial, ActiveClip, Change, RestoredClip};
 use oh_dbpf::Tgi;
 use oh_formats::lot::animation::{
-    BoneMove, LinkSettings, MovingClip, MovingFade, SavedMotion, TrackMotion,
+    BoneMove, LinkSettings, MovingClip, MovingFade, SavedMotion, TrackMotion, Waiting,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -23,14 +23,15 @@ pub(super) fn sleepers(motion: &TrackMotion) -> usize {
     match motion {
         TrackMotion::Clips {
             current,
-            next,
+            queue,
             fade,
         } => {
             let leaving = fade
                 .iter()
                 .filter(|fade| fade.owes())
                 .map(|fade| &fade.from);
-            let clips = current.iter().chain(next).chain(leaving);
+            let waiting = queue.iter().filter_map(Waiting::clip);
+            let clips = current.iter().chain(waiting).chain(leaving);
             clips.filter(|clip| wakes_script(clip)).count()
         }
         TrackMotion::RandomClip { .. } | TrackMotion::Transform { .. } => 0,
@@ -49,7 +50,6 @@ impl Actor {
         actor.seconds = at.seconds.clamp(0., duration.max(0.));
         let flags = saved.settings.flags;
         actor.yields = flags & LinkSettings::INTERRUPTIBLE != 0;
-        actor.interruptible = actor.yields || flags & LinkSettings::CUT_HERE != 0;
         actor.rounds = Rounds {
             asked: at.rounds,
             played: at.played,
@@ -134,11 +134,10 @@ impl AnimationTracks {
             match &motion {
                 TrackMotion::Clips {
                     current,
-                    next,
+                    queue,
                     fade,
                 } => {
-                    let (current, next) = (current.as_ref(), next.as_ref());
-                    if !self.resume_track(priority, current, next, fade.as_deref()) {
+                    if !self.resume_track(priority, current.as_ref(), queue, fade.as_deref()) {
                         // The record stays as it is, and so does the pose.
                         self.playback.finished += sleepers(&motion);
                         if super::super::super::sacs::query_trace() {
@@ -191,19 +190,27 @@ impl AnimationTracks {
         &mut self,
         priority: u32,
         current: Option<&MovingClip>,
-        next: Option<&MovingClip>,
+        queue: &[Waiting],
         fade: Option<&MovingFade>,
     ) -> bool {
-        let actor = |saved: Option<&MovingClip>| saved.map(Actor::restored);
-        let (playing, queued) = (actor(current), actor(next));
-        if matches!(playing, Some(None)) || matches!(queued, Some(None)) {
+        let playing = current.map(Actor::restored);
+        if matches!(playing, Some(None)) {
             return false;
         }
+        let queued = |saved: &Waiting| match saved {
+            Waiting::Clip(clip) => Some(Queued::Clip(Actor::restored(clip)?, Some(ticket(clip)))),
+            &Waiting::Stop { serial, settings } => {
+                reserve_serial(serial);
+                Some(Queued::Stop(serial, Some(settings)))
+            }
+        };
+        let Some(queue) = queue.iter().map(queued).collect() else {
+            return false;
+        };
         let mut track = Track {
             current: playing.flatten(),
-            next: queued.flatten(),
+            queue,
             sacs: current.map(ticket),
-            next_sacs: next.map(ticket),
             ..Track::default()
         };
         if let (Some(actor), Some(ticket)) = (&track.current, &track.sacs) {
@@ -243,13 +250,15 @@ impl AnimationTracks {
             ..
         } = clip;
         for (&priority, track) in &mut self.playback.tracks {
-            let slots = [
-                (track.current.as_mut(), &mut track.sacs),
-                (track.next.as_mut(), &mut track.next_sacs),
-            ];
+            let playing = (track.current.as_mut(), &mut track.sacs);
+            let waiting = track.queue.iter_mut();
+            let waiting = waiting.filter_map(|queued| match queued {
+                Queued::Clip(actor, ticket) => Some((Some(actor), ticket)),
+                Queued::Stop(..) => None,
+            });
             let leaving = track.fades.iter_mut();
             let leaving = leaving.map(|fade| (Some(&mut fade.clip), &mut fade.ticket));
-            for (actor, slot) in slots.into_iter().chain(leaving) {
+            for (actor, slot) in std::iter::once(playing).chain(waiting).chain(leaving) {
                 let (Some(actor), Some(old)) = (actor, slot.as_ref()) else {
                     continue;
                 };
@@ -263,13 +272,7 @@ impl AnimationTracks {
                     actor.grips = heard.grips;
                     actor.skip_sent_events();
                 }
-                if actor
-                    .events
-                    .as_ref()
-                    .is_some_and(super::PendingEvents::name_roles)
-                {
-                    ticket.names_roles.get_or_init(|| ());
-                }
+                actor.introduce(&ticket);
                 if awaited {
                     // The game goes on at the end of a round. Here a looping
                     // state starts its clip anew for that.
