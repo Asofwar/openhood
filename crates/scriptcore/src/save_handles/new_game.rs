@@ -513,6 +513,64 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The fog emitters of the diving lots are saved in the state that hides
+    /// their marker ball. The script selects the same state at startup. The
+    /// plate of a tombstone is saved with the picture of a death by fire.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with Island Paradise"]
+    fn the_saved_looks_of_isla_paradiso_are_drawn() -> Result<()> {
+        use crate::saved_native_reader::{self as reader, scene_entry};
+        const EMITTER: u64 = 0x0098_9ED8;
+        const EMITTER_INVISIBLE: u32 = 0x4402_10E2;
+        const TOMBSTONE: u64 = 0x04FC_0054_53ED_C2F0;
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        resources::configure_for_tests()?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("OPENHOOD_GAME_DIR")?;
+        let path =
+            Path::new(&game).join("EP10/GameData/Shared/NonPackaged/Worlds/IslaParadiso.world");
+        let package = Arc::new(oh_dbpf::Package::open(&path)?);
+        let key = crate::save_slot::SAVE_OBJECTS_KEY;
+        let entry = package.entries().iter().find(|entry| entry.tgi == key);
+        let graph = package.read(entry.context("no script graph")?)?;
+        let name = "IslaParadiso";
+        let _world = stage(&package, Some(name), &save_objects::parse(&graph)?)?;
+        // Delivers the scene messages, as every frame of the game does.
+        reader::process_sound_completions();
+
+        let mut emitters = Vec::new();
+        for entry in package.entries() {
+            if entry.tgi.type_id != types::LOT_OBJECTS || entry.tgi.group != 0 {
+                continue;
+            }
+            let keys = Tgi {
+                type_id: types::LOT_KEYS,
+                group: saved_world_objects::LOT_KEYS_GROUP,
+                ..entry.tgi
+            };
+            let keys = package.entries().iter().find(|entry| entry.tgi == keys);
+            let keys = package.read(keys.context("no placement keys")?)?;
+            let keys = oh_formats::lot::parse_key_table(&keys)?;
+            let data = package.read(entry)?;
+            let placements = oh_formats::lot::parse_placements(&data)?;
+            placements.read_records(&keys, |placement| {
+                let product = keys.keys.get(&placement.prefix.catalog_ref);
+                if product.is_some_and(|key| key.instance == EMITTER) {
+                    emitters.push(placement.prefix.id);
+                }
+            })?;
+        }
+        let drawn = scene_entry::geometry_states(&emitters).context("no reader")?;
+        assert_eq!((emitters.len(), drawn.len()), (19, 19));
+        assert!(drawn.iter().all(|row| row.name == EMITTER_INVISIBLE));
+        // Two mesh groups in two levels of detail.
+        let plate = scene_entry::object_materials(&[TOMBSTONE]).context("no reader")?;
+        assert_eq!(plate.iter().filter(|row| row.lod_type != 0).count(), 4);
+        Ok(())
+    }
+
     /// The speedboat of the played household in the sessions of 28 December.
     /// Its shape in the world file is a contour that a script takes away when
     /// the boat casts off. Afterwards routes near that place were refused.
