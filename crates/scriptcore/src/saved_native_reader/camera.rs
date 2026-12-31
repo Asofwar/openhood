@@ -11,6 +11,7 @@ pub(crate) mod flight;
 pub(crate) mod map;
 pub(crate) mod motion;
 pub(crate) mod photo;
+pub(super) mod roof;
 pub(crate) mod shake;
 pub(crate) mod tether;
 pub(super) mod transition;

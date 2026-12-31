@@ -365,7 +365,12 @@ pub(super) fn eye_ground(
             floors,
             top: shown_level(package, *lot),
         });
-    ground_below(view, routing.map(|routing| &routing.heightmap), shown)
+    let ground = ground_below(view, routing.map(|routing| &routing.heightmap), shown);
+    let roof = super::camera::roof::under(reader, view.eye);
+    match (ground, roof) {
+        (Some(ground), Some(roof)) => Some(ground.max(roof)),
+        (ground, roof) => ground.or(roof),
+    }
 }
 
 /// `kMainMinPosHeight` of the scripts.

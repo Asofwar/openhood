@@ -350,6 +350,11 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
         let Some(mode) = clamp_view(reader, package.as_deref(), t, !following, &mut to) else {
             return;
         };
+        let raise = if following || mode {
+            Default::default()
+        } else {
+            super::roof::raise_end(reader, t, &mut to)
+        };
         let mut duration = duration;
         let (mut lift, mut carries_eye) = (None, places_eye);
         if !reader.camera_map && horizontal(from.target, to.target) > t[78] {
@@ -371,6 +376,7 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             lift,
             carries_eye,
         });
+        reader.camera_raise = raise;
         reader.camera_transition.clear_sky();
         // A follow leaves the mode to the orbit, which can be on its way down.
         let mode = if following { reader.camera_map } else { mode };

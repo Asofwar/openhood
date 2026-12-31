@@ -387,3 +387,71 @@ fn original_array_exports_borrow_seeds_and_replace_only_a_produced_result() -> R
         Ok(())
     })
 }
+
+/// The time portal stands beside a house: the scripts name only its place, and
+/// the camera comes to rest where the roof is.
+#[test]
+fn a_camera_that_ends_in_a_shown_roof_goes_up_above_it() -> Result<()> {
+    use crate::saved_native_reader::camera;
+    with_world(5, |_| {
+        let mut tuning = vec![0.; 95];
+        tuning[46] = 0.5;
+        tuning[49..53].copy_from_slice(&[2., 6., 16., 80.]);
+        tuning[57..61].fill(45.);
+        tuning[61..65].fill(-80.);
+        (tuning[71], tuning[72], tuning[90]) = (30., 10., 0.3);
+        tuning[78] = 1000.;
+        (tuning[88], tuning[89]) = (0.6, 1.);
+        camera::load_tuning(0, Some(Some(tuning)), 1);
+        let step = |millis: u16| {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            camera::controller::advance(reader, f32::from(millis) / 1000., [0.; 2]);
+        };
+        let above_roof = |eye: [f32; 3]| {
+            let readers = READERS.read().unwrap();
+            let roof = camera::roof::under(readers.active.as_ref().unwrap(), eye);
+            roof.map(|roof| roof - eye[1])
+        };
+        display_level::set_display_level(ID, 0);
+        camera::set_position_and_target([9., 0.7, 1.], [12., 0., 1.]);
+        // The lot shows its ground floor, so the roof is not in the way.
+        camera::travel::request(None, [4., 0., 1.], 0.2, true);
+        step(100);
+        step(200);
+        let low = camera::position();
+        assert!((low[0] - 1.).abs() < 0.01, "{low:?}");
+        assert_eq!(above_roof(low), None);
+
+        display_level::roof_up(ID);
+        assert!(above_roof(low).unwrap() > 0., "the eye is in the roof");
+        step(20);
+        let first = camera::position();
+        assert!(above_roof(first).unwrap() + 0.5 < 0.001, "{first:?}");
+        for _ in 0..500 {
+            step(20);
+        }
+        let (eye, target) = (camera::position(), camera::target());
+        // On a lot the target itself keeps the distance to the roof.
+        assert!((above_roof(target_over(eye, target)).unwrap() + 0.5).abs() < 0.001);
+        assert_eq!([eye[0], eye[2]], [low[0], low[2]]);
+        assert!((eye[1] - target[1] - 0.7).abs() < 0.001);
+
+        // The same order again leads to the same view.
+        camera::travel::request(None, [4., 0., 1.], 0.2, true);
+        step(100);
+        step(200);
+        assert!((camera::position()[1] - eye[1]).abs() < 0.001);
+
+        display_level::set_display_level(ID, 0);
+        for _ in 0..500 {
+            step(20);
+        }
+        assert!((camera::position()[1] - low[1]).abs() < 0.001);
+        Ok(())
+    })
+}
+
+fn target_over(eye: [f32; 3], target: [f32; 3]) -> [f32; 3] {
+    [eye[0], target[1], eye[2]]
+}

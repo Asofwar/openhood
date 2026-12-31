@@ -173,6 +173,7 @@ pub(in crate::saved_native_reader) fn advance(
     let zoom = map::advance(reader, seconds).or(moved);
     let (left, moved) = super::motion::advance(reader, seconds, delta);
     let zoom = map::seen_limit(reader, moved.or(zoom));
+    super::roof::step(reader, seconds);
     super::tether::constrain(reader);
     super::shake::advance(reader, seconds);
     (lost || left, zoom)
