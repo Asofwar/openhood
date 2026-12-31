@@ -1453,7 +1453,11 @@ fn emitter_axes(e: &ParticleRecord, frame: &Frame) -> [[f32; 3]; 2] {
     if e.align_mode == 6 {
         // Cylindrical sprites keep the emitter's local up axis. The view
         // supplies their horizontal axis when the render packet is consumed.
-        return [[1., 0., 0.], [0., 0., 1.]].map(|axis| world_vector(frame, placed(axis)));
+        // The size of the sprite already has the scale of the frame.
+        let (_, zoom) = split(&frame.pose);
+        return [[1., 0., 0.], [0., 0., 1.]].map(|axis| {
+            world_vector(frame, placed(axis)).map(|v| v / zoom.max(f32::MIN_POSITIVE))
+        });
     }
     let [x, y, z] = world_vector(frame, placed(direction));
     let dir = if e.align_mode == 1 {
@@ -1733,6 +1737,11 @@ pub(super) mod tests {
             ..FRAME
         };
         assert_eq!(emitter_axes(&e, &frame)[1], [0., 0., 1.]);
+        let frame = Frame {
+            pose: frame.pose.map(|row| row.map(|v| 2. * v)),
+            ..frame
+        };
+        assert_eq!(emitter_axes(&e, &frame)[1], [0., 0., 1.]);
     }
 
     fn run(e: &mut Emitter, steps: &[f32]) -> Result<Vec<(usize, bool)>> {
@@ -1853,6 +1862,75 @@ pub(super) mod tests {
         // Births share out the way of the owner within the frame.
         for pair in last[3..].windows(2) {
             assert!((pair[1][0] - pair[0][0] - 0.25).abs() < 0.01, "{last:?}");
+        }
+        Ok(())
+    }
+
+    /// The place and size of the only sprite of a visual with `flags` that has
+    /// it at `position`, after its owner went from one pose to another.
+    fn sprite_of(
+        flags: u32,
+        position: [f32; 3],
+        poses: [ParticlePose; 2],
+        view: View,
+    ) -> Result<([f32; 3], [f32; 2])> {
+        let mut r = row(MAINTAIN);
+        r.emitter.rate = vec![1.];
+        let mut source = visual(r);
+        let loaded = Arc::get_mut(&mut source).unwrap();
+        let effect = Arc::get_mut(&mut loaded.effect).unwrap();
+        effect.flags = flags;
+        effect.commands[0].placement.position = position;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(source, &mut host)?;
+        graph.start(&mut mixer, Some(poses[0]), &mut rng)?;
+        for pose in poses {
+            graph.advance(0.1, pose, view, &mut rng, &mut mixer, &mut host)?;
+        }
+        let mut out = Vec::new();
+        graph.visit([1.; 4], &mut |_, p| out.push((p.position, p.size)));
+        assert_eq!(out.len(), 1, "{out:?}");
+        Ok(out[0])
+    }
+
+    #[test]
+    fn a_rigid_visual_takes_along_what_it_has_emitted() -> Result<()> {
+        // Twice the size, turned a quarter about the vertical, 10 m along X.
+        let owner = [[0., 0., 2., 10.], [0., 2., 0., 0.], [-2., 0., 0., 0.]];
+        let poses = [IDENTITY, owner];
+        let place = [-1., 0., 0.5];
+        assert_eq!(sprite_of(0, place, poses, VIEW)?, ([1., 0.5, 0.], [1.; 2]));
+        assert_eq!(
+            sprite_of(1 << 7, place, poses, VIEW)?,
+            ([10., 1., -2.], [2.; 2])
+        );
+        // Without the turn of its owner.
+        assert_eq!(
+            sprite_of(1 << 7 | 1 << 11, place, poses, VIEW)?,
+            ([12., 1., 0.], [2.; 2])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_visual_that_faces_the_camera_keeps_its_parts_in_place_on_the_picture() -> Result<()> {
+        // The owner looks away. X leads to the camera, Y right and Z up.
+        let owner = [[0., 0., 2., 3.], [0., 2., 0., 1.], [-2., 0., 0., 0.]];
+        let front = View {
+            eye: [3., 1., 10.],
+            forward: [0., 0., -1.],
+        };
+        let side = View {
+            eye: [13., 1., 0.],
+            forward: [-1., 0., 0.],
+        };
+        for (view, expected) in [(front, [3.4, 1.6, 0.2]), (side, [3.2, 1.6, -0.4])] {
+            let (position, size) = sprite_of(0x883, [0.1, 0.2, 0.3], [owner; 2], view)?;
+            for (a, b) in position.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-5, "{position:?} is not {expected:?}");
+            }
+            assert_eq!(size, [2.; 2]);
         }
         Ok(())
     }
