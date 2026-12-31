@@ -887,6 +887,37 @@ pub(super) fn saved_or_catalog_exists(key: Tgi) -> Result<bool> {
         .any(|key| crate::save_resource_scope::contains(&key) || vfs.get(&key).is_some()))
 }
 
+/// Whether [`saved_or_catalog`] has data for `key`, without decoding it.
+#[cfg(native_stubs)]
+pub(super) fn saved_or_catalog_has_data(key: Tgi) -> Result<bool> {
+    has_data(key, crate::save_resource_scope::contains, player_vfs)
+}
+
+/// Whether [`catalog_resource`] has data for `key`, without decoding it.
+#[cfg(native_stubs)]
+pub(super) fn catalog_has_data(key: Tgi) -> Result<bool> {
+    has_data(key, |_| false, player_vfs)
+}
+
+/// A key that the winning package only marks as removed has no data.
+#[cfg(native_stubs)]
+fn has_data<'a>(
+    key: Tgi,
+    saved: impl Fn(&Tgi) -> bool,
+    player: impl Fn() -> Result<&'a oh_vfs::Vfs>,
+) -> Result<bool> {
+    for key in crate::manager_key::candidates(key) {
+        if saved(&key) {
+            return Ok(true);
+        }
+        let vfs = player()?;
+        if let Some(entry) = vfs.get(&key) {
+            return Ok(!vfs.is_removed(&entry)?);
+        }
+    }
+    Ok(false)
+}
+
 /// [`saved_or_catalog`] with the key the resource was found under.
 pub(super) fn find_saved_or_catalog(
     key: Tgi,
@@ -1120,6 +1151,33 @@ pub(crate) mod tests {
         assert!(stored(clip(0, 2), saved, Some(&player)));
         assert!(!stored(clip(0, 3), saved, Some(&player)));
         assert!(!stored(clip(0, 1), saved, None));
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_resource_that_a_patch_removed_has_no_data() -> Result<()> {
+        let image = |group, instance| Tgi {
+            type_id: types::DDS,
+            group,
+            instance,
+        };
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game.package");
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(image(0, 1), b"image", true)?;
+        writer.add(image(0, 2), b"image", true)?;
+        std::fs::write(&game, writer.finish()?)?;
+        let patch = temp.path().join("patch.package");
+        let marker = crate::object_audio::tests::marker_package(image(0, 2))?;
+        std::fs::write(&patch, marker)?;
+        let sources = vec![oh_vfs::Source::new(game, 0), oh_vfs::Source::new(patch, 1)];
+        let vfs = oh_vfs::Vfs::new(sources)?;
+        let found = |key| has_data(key, |key| *key == image(0, 3), || Ok(&vfs));
+        assert!(found(image(0, 1))?);
+        assert!(!found(image(0, 2))?);
+        assert!(found(image(0, 3))?);
+        assert!(!found(image(0, 4))?);
         Ok(())
     }
 
