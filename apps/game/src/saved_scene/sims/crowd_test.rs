@@ -16,9 +16,13 @@ use crate::saved_scene::{held_for_portraits, SavedSceneRenderer, ASSET_BUDGET};
 /// the outfit.
 pub(super) const SYNTHETIC: u32 = 0x5e5e_0001;
 const PAINT: u64 = 3;
-const MIB: usize = 1 << 20;
-/// One Sim of these tests in full detail: one map of 1024 by 1024.
-const FULL: usize = 4 * MIB;
+/// One Sim of these tests in full detail: one map of 1024 by 1024 with its
+/// smaller levels down to 32 by 32.
+const FULL: usize = 4 * 1024 * 1365;
+/// The same Sim with half the edges.
+const HALF: usize = 4 * 1024 * 341;
+/// Room for sixteen Sims in full detail.
+const ROOM: usize = 16 * FULL;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// Outfits whose geometry cannot be read, and those without their texture.
@@ -172,16 +176,16 @@ fn open_courtyard(render: &SavedSceneRenderer, folder: &std::path::Path) -> Resu
     Ok(lot)
 }
 
-/// Takes some MiB of the budget with reduced copies, which need no more than
-/// they keep.
+/// Takes some of the budget with reduced copies of [`HALF`], which need no more
+/// than they keep.
 fn fill(
     colors: &Compositor,
     source: &super::materials::Colors,
     gpu: Gpu<'_>,
-    mib: usize,
+    count: usize,
 ) -> Result<Vec<oh_render::character_material::ComposedMaterial>> {
     let copy = |_| colors.downsample(gpu.0, gpu.1, &source.maps[0]);
-    let copies = (0..mib).map(copy).collect::<Result<_>>()?;
+    let copies = (0..count).map(copy).collect::<Result<_>>()?;
     gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
     Ok(copies)
 }
@@ -293,7 +297,7 @@ fn row(count: u32) -> Vec<Sim> {
 #[ignore = "requires a local wgpu adapter, no game data"]
 fn a_crowd_beyond_the_budget_loses_detail_far_away_and_gets_it_back() -> Result<()> {
     let _alone = alone();
-    let budget = 64 * MIB;
+    let budget = ROOM;
     let mut stage = Stage::open(budget)?;
     let sims = row(30);
     assert!(sims.len() * FULL > budget);
@@ -324,7 +328,7 @@ fn a_crowd_beyond_the_budget_loses_detail_far_away_and_gets_it_back() -> Result<
 #[ignore = "requires a local wgpu adapter, no game data"]
 fn a_sim_on_the_street_ends_at_a_kilometre() -> Result<()> {
     let _alone = alone();
-    let mut stage = Stage::open(64 * MIB)?;
+    let mut stage = Stage::open(ROOM)?;
     let mut sims = row(3);
     // One on the lot and two beside it. The camera is at x = -1.
     for (sim, x) in sims.iter_mut().zip([4., 998., 1001.]) {
@@ -342,7 +346,7 @@ fn a_sim_on_the_street_ends_at_a_kilometre() -> Result<()> {
 #[ignore = "requires a local wgpu adapter, no game data"]
 fn a_sim_on_the_street_behind_the_camera_is_not_posed() -> Result<()> {
     let _alone = alone();
-    let mut stage = Stage::open(64 * MIB)?;
+    let mut stage = Stage::open(ROOM)?;
     let mut sims = row(2);
     let posed = |stage: &Stage, sim: Sim| {
         let last = stage.scene.actors[&sim.outfit].last.as_ref();
@@ -373,7 +377,7 @@ fn a_sim_on_the_street_behind_the_camera_is_not_posed() -> Result<()> {
 #[ignore = "requires a local wgpu adapter, no game data"]
 fn guests_go_on_coming_while_portraits_hold_maps() -> Result<()> {
     let _alone = alone();
-    let budget = 64 * MIB;
+    let budget = ROOM;
     let mut stage = Stage::open(budget)?;
     let held = stage.hold(3)?;
     assert_eq!(stage.colors.resident_bytes(), 3 * FULL);
@@ -399,7 +403,7 @@ fn only_the_sims_of_lots_that_are_not_shown_give_way() -> Result<()> {
     const SHOWN: u64 = 1;
     const OTHER: u64 = 2;
     let _alone = alone();
-    let mut stage = Stage::open(64 * MIB)?;
+    let mut stage = Stage::open(ROOM)?;
     stage.settle(&row(6), None)?;
     let lot = open_courtyard(&stage.render, stage._folder.path())?;
     let lot = std::mem::replace(&mut stage.lot, lot);
@@ -424,8 +428,8 @@ fn only_the_sims_of_lots_that_are_not_shown_give_way() -> Result<()> {
 
     // Nothing is free for the smaller copies: that is no failure of a Sim.
     let gpu = (&render.device, &render.queue);
-    let filler = fill(&colors, &held[0], gpu, 64 - 13 * 4)?;
-    assert_eq!(colors.resident_bytes(), colors.budget_bytes());
+    let filler = fill(&colors, &held[0], gpu, 12)?;
+    assert!(colors.budget_bytes() - colors.resident_bytes() < HALF);
     render.rest_sims(SHOWN);
     assert_eq!(levels(&render, OTHER), [0; 6]);
     assert!((1..=6).all(|handle| !render.lots[&OTHER].2.crowd.failed(handle)));
@@ -524,12 +528,12 @@ fn a_portrait_does_not_wait_for_a_lot_that_gets_no_frames() -> Result<()> {
 fn a_portrait_without_memory_comes_when_there_is_some() -> Result<()> {
     let _alone = alone();
     let pause = || std::thread::sleep(crowd::FULL_PAUSE + Duration::from_millis(50));
-    let stage = Stage::open(16 * MIB)?;
+    let stage = Stage::open(4 * FULL)?;
     let mut portraits = Elsewhere::sharing(&stage.render.device, &stage.colors)?;
     // Enough to begin with, too little to finish.
     let gpu = (&stage.render.device, &stage.render.queue);
     let held = stage.hold(1)?;
-    let filler = fill(&stage.colors, &held[0], gpu, 8)?;
+    let filler = fill(&stage.colors, &held[0], gpu, 7)?;
     let error = ask(&mut portraits, &stage, 1).expect_err("no memory");
     assert!(dresser::is_full(&error), "{error:#}");
     assert_eq!(ask(&mut portraits, &stage, 1)?, (false, false), "a pause");
@@ -537,7 +541,7 @@ fn a_portrait_without_memory_comes_when_there_is_some() -> Result<()> {
     // The log names the Sim once.
     assert_eq!(ask(&mut portraits, &stage, 1)?, (true, false));
     // Without room nobody tries.
-    let rest = fill(&stage.colors, &held[0], gpu, 4)?;
+    let rest = fill(&stage.colors, &held[0], gpu, 5)?;
     pause();
     assert_eq!(ask(&mut portraits, &stage, 1)?, (false, false));
     drop((held, filler, rest));
@@ -631,7 +635,7 @@ fn one_broken_sim_costs_neither_the_frame_nor_the_others() -> Result<()> {
 #[ignore = "requires a local wgpu adapter, no game data"]
 fn an_outfit_changed_two_hundred_times_leaves_nothing_behind() -> Result<()> {
     let _alone = alone();
-    let mut stage = Stage::open(48 * MIB)?;
+    let mut stage = Stage::open(12 * FULL)?;
     let mut sims = row(2);
     for change in 0..200 {
         // Back and forth, each time as a model of its own.

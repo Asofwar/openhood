@@ -146,6 +146,10 @@ pub(in crate::saved_native_reader) fn advance(
     delta: [f32; 2],
 ) -> (bool, Option<bool>) {
     let seconds = seconds.min(LONGEST_STEP);
+    if reader.camera_controller_type != super::MAIN_CONTROLLER {
+        // A walk under another camera is not one of the main camera.
+        super::forget_walk();
+    }
     if reader.camera_controller_type == super::cas::CONTROLLER {
         super::cas::advance(reader, seconds);
         return (false, None);
@@ -163,7 +167,8 @@ pub(in crate::saved_native_reader) fn advance(
     }
     let changing = reader.camera_transition.active();
     super::super::lot_state::houseboat::step(reader, changing);
-    let lost = super::update_follow(reader);
+    let left = super::take_walk(reader);
+    let lost = left || super::update_follow(reader);
     let moved = super::travel::advance(reader, seconds);
     let zoom = map::advance(reader, seconds).or(moved);
     let (left, moved) = super::motion::advance(reader, seconds, delta);

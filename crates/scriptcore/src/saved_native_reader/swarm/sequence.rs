@@ -10,16 +10,14 @@ use oh_audio::ObjectSounds;
 use oh_formats::swarm::ParticleEffect;
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
-use super::graph::{Graph, Host, View};
+use super::{
+    graph::{Graph, Host, View},
+    meta::Child,
+};
 
 const LOOP: u32 = 1;
 const HARD_STOP_CHILDREN: u32 = 4;
 const KEEP_RUNNING_CHILDREN: u32 = 8;
-
-struct Child {
-    graph: Graph,
-    pose: ParticlePose,
-}
 
 pub(super) struct Sequence {
     effect: Arc<ParticleEffect>,
@@ -142,23 +140,22 @@ impl Sequence {
     pub(super) fn advance(
         &mut self,
         dt: f32,
-        pose: ParticlePose,
+        [outer, pose]: [ParticlePose; 2],
         view: View,
         rng: &mut ParticleRandom,
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
         if self.running {
-            self.step(dt, pose, rng, mixer, host)?;
+            self.step(dt, [outer, pose], rng, mixer, host)?;
         }
         if let Some(child) = self.current.as_mut() {
-            child.pose = pose;
-            child.graph.advance(dt, pose, view, rng, mixer, host)?;
+            (child.outer, child.pose) = (Some(outer), pose);
+            child.advance(dt, view, rng, mixer, host)?;
         }
         for child in &mut self.lingering {
-            child
-                .graph
-                .advance(dt, child.pose, view, rng, mixer, host)?;
+            child.outer = Some(outer);
+            child.advance(dt, view, rng, mixer, host)?;
         }
         self.lingering.retain(|child| child.graph.is_live());
         Ok(())
@@ -167,7 +164,7 @@ impl Sequence {
     fn step(
         &mut self,
         dt: f32,
-        pose: ParticlePose,
+        [outer, pose]: [ParticlePose; 2],
         rng: &mut ParticleRandom,
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
@@ -205,9 +202,14 @@ impl Sequence {
         if let Some(source) = &self.visuals[self.element] {
             // Flag bit 2 asks the new visual to resume its clock; a newly
             // created visual has none, so both starts behave the same.
-            let mut graph = Graph::again(source.clone(), host)?;
-            graph.start(mixer, Some(pose), rng)?;
-            self.current = Some(Child { graph, pose });
+            let mut child = Child {
+                graph: Graph::again(source.clone(), host)?,
+                outer: Some(outer),
+                pose,
+            };
+            let world = child.world();
+            child.graph.start(mixer, Some(world), rng)?;
+            self.current = Some(child);
         }
         Ok(())
     }
@@ -258,7 +260,7 @@ mod tests {
         sequence.start();
         let mut seen = Vec::new();
         for &dt in steps {
-            sequence.advance(dt, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+            sequence.advance(dt, [IDENTITY; 2], VIEW, &mut rng, &mut mixer, &mut host)?;
             seen.push((sequence.element, sequence.waiting, sequence.is_active()));
         }
         Ok(seen)

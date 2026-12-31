@@ -2839,6 +2839,45 @@ fn the_check_of_the_query_cache_finds_stale_areas_and_off_keeps_none() {
     }
 }
 
+/// Every pass of a route call builds a world of its own. An area that changes
+/// without a word to any counter shows that the next pass kept what it read,
+/// and a counted change ends that.
+#[test]
+fn the_passes_of_a_route_call_keep_the_objects_until_the_world_changes() {
+    use crate::route_search::{
+        world::RouteFilter, world_callbacks::PortalCalls, world_candidate::WorldSources,
+    };
+    with_lot(|package| {
+        let object = neighbour(FREE_MODEL, 1);
+        let placed = |calls: &PortalCalls| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let world = SavedSearchWorld::from_routing(
+                reader,
+                package,
+                &reader.routes.cache,
+                &|_, _| None,
+                WorldSources::default(),
+                RouteFilter::default(),
+                Some(calls),
+            );
+            let tile = [[1.1, 0.1], [1.9, 0.1], [1.9, 0.9], [1.1, 0.9]];
+            let found = world.unwrap().lot_placement_ids(LOT, &tile, 0).unwrap();
+            found.contains(&object)
+        };
+        let calls = PortalCalls::new(1);
+        assert!(placed(&calls));
+        with_areas(object, vec![]);
+        assert!(placed(&calls), "the next pass read the floor again");
+        assert!(!placed(&PortalCalls::new(1)), "kept for another call");
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.query_revision += 1;
+        drop(readers);
+        assert!(!placed(&calls), "kept after a change");
+    });
+}
+
 /// The body of a Sim is read once for the worlds of a search. A move reaches
 /// the next world, a change without a word to any counter only the check.
 #[test]

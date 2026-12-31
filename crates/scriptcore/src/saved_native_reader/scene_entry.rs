@@ -334,7 +334,8 @@ fn is_outdoors(reader: &Reader, at: &SavedPlacedLocation) -> bool {
 
 /// Whether the object, or what it hangs on, stands outside every lot. The save
 /// writes an empty Location there, and nothing replaces it before the first
-/// move. A new object without a place may not be in the world yet.
+/// move. A created object put down there keeps its empty Location, as the
+/// kraken does. One that is out of the world stands at the detached position.
 fn is_outside(reader: &Reader, guid: u64) -> bool {
     if let Some(at) = location(reader, guid) {
         return at.lot == 0;
@@ -342,7 +343,11 @@ fn is_outside(reader: &Reader, guid: u64) -> bool {
     let root = (reader.world.handle_for_guid(guid))
         .and_then(|handle| super::location_root(reader, reader.world.get(handle)?));
     root.is_some_and(|root| {
-        !reader.dynamic.contains_key(&root.guid)
+        let in_world = reader.dynamic.get(&root.guid).map_or(true, |created| {
+            let pose = reader.world.world_pose(root.guid);
+            created.published && pose.is_some_and(|at| at.position != super::DETACHED_POSITION)
+        });
+        in_world
             && !reader.unmanaged.contains_key(&root.guid)
             && root.group == reader.global_object_group
             && root.location.is_some_and(super::unplaced_location)
@@ -1302,6 +1307,51 @@ mod tests {
         Ok(())
     }
 
+    /// The kraken is created out of the world and then put into the open sea.
+    #[test]
+    fn a_created_object_put_down_outside_every_lot_is_drawn_there() -> Result<()> {
+        use crate::object_factory::tests::{create_entry, objk_naming};
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            Some(crate::saved_world_routing::routing_fixture(0, false)),
+        )?;
+        let model = Tgi {
+            type_id: types::MODL,
+            group: 5,
+            instance: 6,
+        };
+        let data = objk_naming(&[0x54CB_7EBB, 0x2954_E734], "modelKey", model);
+        let kraken = create_entry(&data, &[])?.unwrap();
+        let away = crate::saved_native_reader::DETACHED_POSITION;
+        let sea = [30., -2., 40.];
+        let forward = [0., 0., 1.];
+        assert_eq!(reader::add_object_to_managers(kraken, 71, away, forward), 1);
+        let drawn = || {
+            pump();
+            let nodes = frame(9).unwrap();
+            let row = |n: &CreatedModelV4| (n.model.guid, n.model.level, n.model.world[3]);
+            nodes.iter().map(row).collect::<Vec<_>>()
+        };
+        assert!(drawn().is_empty(), "out of the world");
+        reader::set_object_hidden(kraken, u32::MAX);
+        reader::set_object_position(kraken, sea);
+        assert!(drawn().is_empty(), "hidden");
+        reader::set_object_hidden(kraken, 0);
+        assert_eq!(drawn(), [(kraken, 0, sea)]);
+        reader::set_object_position(kraken, away);
+        assert!(drawn().is_empty(), "taken away again");
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     #[test]
     #[allow(unsafe_code)]
     fn only_delivered_materials_reach_callbacks_after_unlock() -> Result<()> {
@@ -1484,6 +1534,90 @@ mod tests {
             Some(Command::Geometry(5)),
             "World_ObjectSetGeometryVisibilityState",
         );
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// The scene decodes the textures of a set, the call only looks them up.
+    /// So a texture that cannot be decoded does not stop it.
+    #[test]
+    fn a_material_is_set_without_decoding_its_textures() -> Result<()> {
+        use oh_formats::rcol::{MaterialVariant, TextureBinding, DIFFUSE_MAP};
+        use oh_world::native_objects::appearance::{CatalogMaterials, Command};
+        use oh_world::native_objects::NativeObjectState;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let texture = Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance: 5,
+        };
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(texture, &[7; 4096], true)?;
+        let mut bytes = writer.finish()?;
+        let package = oh_dbpf::Package::from_bytes(bytes.clone())?;
+        let entry = &package.entries()[0];
+        assert!(entry.compressed);
+        bytes[entry.offset as usize..][..entry.file_size as usize].fill(0);
+        let package = oh_dbpf::Package::from_bytes(bytes)?;
+        assert!(package.read(&package.entries()[0]).is_err());
+        let _mount = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+
+        let guid = (1 << 51) + 12;
+        let mut world = NativeObjects::from_saved([NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        }])?;
+        world.restore_appearance(guid, Appearance::from_saved(Some(0), Some((0, u32::MAX))));
+        let variant = |name, texture| MaterialVariant {
+            lod: texture,
+            group: 0,
+            name,
+            material: texture,
+            textures: vec![TextureBinding {
+                parameter: DIFFUSE_MAP,
+                texture,
+            }],
+        };
+        world.bind_catalog_materials(
+            guid,
+            CatalogMaterials {
+                materials: vec![variant(18, texture)].into(),
+                geometry: Default::default(),
+                base_geometry: Default::default(),
+            },
+        );
+        let mounted = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        assert!(reader::begin_initialization(mounted.handle()));
+        let command = Command::Material {
+            name: 18,
+            duration: 0.,
+            transition: true,
+        };
+        reader::update_appearance(guid, Some(command), "World_ObjectSetMaterial");
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }

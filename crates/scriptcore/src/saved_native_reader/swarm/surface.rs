@@ -5,7 +5,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result};
 use oh_formats::{swarm::Surface, types};
 use oh_world::particles::{ParticlePose, ParticleRandom};
 
@@ -86,8 +86,8 @@ pub(super) fn report_groundless(error: &anyhow::Error) {
 }
 
 /// Puts a newborn particle on the ground below it or on the water that its
-/// emitter found at its first update. The frame may move and scale the
-/// particles; a turned one has no known ground.
+/// emitter found at its first update. In a turned frame it moves along the
+/// up axis of that frame; one that lies on its side has no way to the ground.
 pub(super) fn place_on_ground(
     surfaces: &[Surface],
     water: Option<f32>,
@@ -97,23 +97,18 @@ pub(super) fn place_on_ground(
 ) -> Result<()> {
     for surface in surfaces {
         if supported_ground(surface) && surface.flags & SURFACE_PLACES != 0 {
-            let scale = frame.pose[1][1];
-            ensure!(
-                scale > 0.
-                    && (0..3).all(|row| {
-                        (0..3).all(|column| {
-                            frame.pose[row][column] == if row == column { scale } else { 0. }
-                        })
-                    }),
-                "unsupported snow or water surface in a turned frame"
-            );
+            let [across, rise, along, height] = frame.pose[1];
+            if rise.abs() <= f32::EPSILON {
+                continue;
+            }
             let level = if surface.id == WATER_SURFACE {
                 water.context("unresolved Swarm water")?
             } else {
                 host.snow_ground(world_point(&frame.pose, *position))?
             };
             let lift = surface.points.first().map_or(0., |point| point[0]);
-            position[2] = (level + lift - frame.pose[1][3]) / scale;
+            position[2] =
+                (level + lift - height + across * position[0] - along * position[1]) / rise;
         }
     }
     Ok(())

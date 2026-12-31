@@ -1,9 +1,13 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use oh_dbpf::Tgi;
 
 use super::{
-    ibuf, material::Material, mlod, modl::Lod, vbuf, vrtf, Error, Rcol, FULL_BRIGHT_SHADER,
+    ibuf,
+    material::{FullBright, Material},
+    mlod,
+    modl::Lod,
+    vbuf, vrtf, Error, Rcol,
 };
 
 /// A named texture parameter pointing at a package resource.
@@ -88,6 +92,62 @@ pub struct FullBrightMaterial {
     pub alpha_threshold: Option<f32>,
 }
 
+impl FullBrightMaterial {
+    /// Returns the tint scale, white for parts without a COLOR0 declaration.
+    pub fn tint(&self) -> Option<[f32; 3]> {
+        if self.has_color {
+            self.vertex_color_scale
+        } else {
+            Some([1.0; 3])
+        }
+    }
+}
+
+/// An `EmissionMap`, which adds light to a surface, as lit windows do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Emission {
+    /// Linear values.
+    pub map: Tgi,
+    pub light: f32,
+    /// What the map adds to the bloom besides its light.
+    pub bloom: f32,
+}
+
+/// The parts of a mesh that glow, by default or in a named material state.
+#[derive(Clone, Debug, Default)]
+pub struct Glow {
+    pub parts: Vec<(usize, Emission)>,
+    /// Name of a state, a part and its glow in that state, where it differs.
+    pub states: Vec<(u32, usize, Option<Emission>)>,
+    /// Texture coordinates of the maps, one per vertex of the mesh.
+    pub uvs: Vec<[f32; 2]>,
+    /// Name of a state, a first vertex and the coordinates from there on in that
+    /// state, where they differ.
+    pub uv_states: Vec<(u32, usize, Vec<[f32; 2]>)>,
+}
+
+impl Glow {
+    /// How a part glows while its model is in a named material state.
+    pub fn emission(&self, part: usize, state: Option<u32>) -> Option<Emission> {
+        let mut states = self.states.iter();
+        match states.find(|row| Some(row.0) == state && row.1 == part) {
+            Some(row) => row.2,
+            None => Some(self.parts.iter().find(|row| row.0 == part)?.1),
+        }
+    }
+
+    /// The texture coordinates of all vertices in a named material state.
+    pub fn uvs(&self, state: Option<u32>) -> Cow<'_, [[f32; 2]]> {
+        let mut uvs = Cow::Borrowed(self.uvs.as_slice());
+        for (name, first, other) in &self.uv_states {
+            if Some(*name) == state {
+                uvs.to_mut()[*first..first + other.len()].copy_from_slice(other);
+            }
+        }
+        uvs
+    }
+}
+
 /// Neutral triangle geometry in the source coordinate system.
 #[derive(Debug, Default)]
 pub struct Mesh {
@@ -121,8 +181,10 @@ pub struct Mesh {
     pub plain_colors: Vec<(usize, [f32; 3])>,
     /// Parts that mix with the scene instead of covering it.
     pub blends: Vec<(usize, Blend)>,
-    /// Name of a material state, a part of `blends` and how it mixes in that state.
-    pub blend_states: Vec<(u32, usize, Blend)>,
+    /// Name of a material state, a part and how it mixes in that state. None is solid.
+    pub blend_states: Vec<(u32, usize, Option<Blend>)>,
+    /// Parts that glow in some material state.
+    pub glow: Option<Box<Glow>>,
     /// DirtOverlay of each selected MATD, with trailing absences omitted.
     /// The broader texture lists include inactive named alternatives as well.
     pub part_overlays: Vec<Option<Tgi>>,
@@ -130,6 +192,9 @@ pub struct Mesh {
     pub drop_shadow_offsets: Vec<f32>,
     /// Selected FullBright materials by part ordinal, with trailing absences omitted.
     pub part_full_bright: Vec<Option<FullBrightMaterial>>,
+    /// Name of a material state, a part and its FullBright material in that state,
+    /// or none if the state is lit. Only states that differ from the default.
+    pub full_bright_states: Vec<(u32, usize, Option<FullBrightMaterial>)>,
     /// Parts using the refractive actor indicator technique and their authored inputs.
     pub indicators: Vec<(usize, super::IndicatorMaterial)>,
     /// ParticleJet vertex channels and selected material, grouped by draw range.
@@ -206,12 +271,7 @@ impl Mesh {
 
     /// Returns the FullBright tint scale, white for parts without a COLOR0 declaration.
     pub fn part_full_bright_tint(&self, index: usize) -> Option<[f32; 3]> {
-        let material = self.part_full_bright.get(index)?.as_ref()?;
-        if material.has_color {
-            material.vertex_color_scale
-        } else {
-            Some([1.0; 3])
-        }
+        self.part_full_bright.get(index)?.as_ref()?.tint()
     }
 }
 
@@ -238,12 +298,14 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         let source_indices = index.read(group.start_index, count)?;
         let bias = rebasing_offset(&source_indices, &group)?;
         let material = Material::load(graph, group.material, group.scale_material)?;
-        let full_bright = material.surface.shader == Some(FULL_BRIGHT_SHADER);
-        let (has_color, color) = if full_bright {
-            format.color0()
-        } else {
-            (false, None)
-        };
+        let full_bright = material.surface.full_bright();
+        let bright_states = &material.full_bright_states;
+        let (has_color, color) =
+            if full_bright.is_some() || bright_states.iter().any(|(_, state)| state.is_some()) {
+                format.color0()
+            } else {
+                (false, None)
+            };
 
         let vertex_bytes = group
             .vertex_count
@@ -286,6 +348,38 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
                     strength: light.strength,
                 });
             }
+        }
+
+        let emission = material.surface.emission;
+        let states = &material.emission_states;
+        let mut glows = emission
+            .into_iter()
+            .chain(states.iter().filter_map(|state| state.1));
+        if let Some(first) = glows.next() {
+            let read = |(set, scale): (u32, f32)| -> Result<Vec<[f32; 2]>, Error> {
+                let Some(uv) = format.element(2, set) else {
+                    return Ok(vec![[0.; 2]; group.vertex_count]);
+                };
+                let vertices = stream.chunks_exact(format.stride);
+                vertices
+                    .map(|vertex| uv.decode(vertex, scale).map(|[u, v, ..]| [u, v]))
+                    .collect()
+            };
+            let glow = mesh.glow.get_or_insert_with(Default::default);
+            glow.uvs.resize(base as usize, [0.; 2]);
+            glow.uvs.extend(read(first.uv)?);
+            for &(name, state) in states {
+                if let Some(state) = state.filter(|state| state.uv != first.uv) {
+                    let uvs = read(state.uv)?;
+                    glow.uv_states.push((name, base as usize, uvs));
+                }
+            }
+            let part = mesh.parts.len();
+            glow.parts
+                .extend(emission.map(|emission| (part, emission.map)));
+            let states = states.iter();
+            glow.states
+                .extend(states.map(|&(name, state)| (name, part, state.map(|state| state.map))));
         }
 
         let start = mesh.indices.len();
@@ -355,16 +449,23 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
                 stream,
             )?);
         }
-        if full_bright {
+        let full_bright_material = |surface: FullBright| FullBrightMaterial {
+            bloom_factor: surface.bloom_factor,
+            diffuse: surface.diffuse,
+            has_color,
+            vertex_color_scale: color.and(surface.vertex_color_scale),
+            alpha_threshold: surface.alpha_threshold,
+        };
+        if let Some(surface) = full_bright {
             mesh.part_full_bright.resize_with(mesh.parts.len(), || None);
-            mesh.part_full_bright.push(Some(FullBrightMaterial {
-                bloom_factor: material.surface.bloom_factor,
-                diffuse: material.surface.diffuse,
-                has_color,
-                vertex_color_scale: color.and(material.surface.vertex_color_scale),
-                alpha_threshold: material.surface.alpha_threshold,
-            }));
+            mesh.part_full_bright
+                .push(Some(full_bright_material(surface)));
         }
+        mesh.full_bright_states.extend(
+            bright_states
+                .iter()
+                .map(|&(name, state)| (name, mesh.parts.len(), state.map(full_bright_material))),
+        );
         // A damaged state leaves the model with its default triangles.
         for &(name, range) in group
             .geometry_states
@@ -390,6 +491,9 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
     if !room.parts.is_empty() {
         room.uvs.resize(mesh.positions.len(), [0.; 2]);
         mesh.lit_room = Some(Box::new(room));
+    }
+    if let Some(glow) = &mut mesh.glow {
+        glow.uvs.resize(mesh.positions.len(), [0.; 2]);
     }
     mesh.material_refs.sort_unstable();
     mesh.material_refs.dedup();

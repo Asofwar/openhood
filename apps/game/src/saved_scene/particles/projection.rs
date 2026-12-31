@@ -1,7 +1,12 @@
 //! Select a Swarm sprite technique using its draw state and the published view.
+use std::{
+    io::Write,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use anyhow::{ensure, Result};
 use glam::Vec3;
-use oh_render::preview::{CameraView, ParticleVelocityBasis, SceneLight};
+use oh_render::preview::{CameraView, ParticleBlend, ParticleVelocityBasis, SceneLight};
 use oh_scriptcore::particle_frame::{ParticlePacketV1, ParticlePacketV2};
 use oh_ui::lot_data::viewer::OpenLot;
 
@@ -13,8 +18,50 @@ pub(super) struct Projection<'a> {
 }
 
 pub(super) struct Draw {
+    pub blend: ParticleBlend,
     pub basis: Option<ParticleVelocityBasis>,
     pub light: Option<[f32; 3]>,
+}
+
+/// How the original draws a mode; `None` for the modes without a reading here.
+fn blend(p: &ParticlePacketV1) -> Option<ParticleBlend> {
+    use ParticleBlend::*;
+    // Only `clipAlpha` has an argument that is not a texture: its opacity.
+    let clipped = p.mode == 0xcb;
+    if !clipped && p.mode_word != 0 {
+        return None;
+    }
+    Some(match p.mode {
+        0xc0 => Alpha,
+        0xc1 => AlphaBehind,
+        0xc2 => AlphaOnTop,
+        0xc3 => Cutout,
+        0xc4 => Additive,
+        0xc5 => AdditiveBehind,
+        0xc6 => AdditiveOnTop,
+        0xcb => Clipped(Some(f32::from_bits(p.mode_word)).filter(|x| x.is_finite())?),
+        0xd1 => Subtractive,
+        _ => return None,
+    })
+}
+
+/// The authored name of a draw mode that is not drawn.
+fn mode_name(mode: u8) -> &'static str {
+    match mode & 0x3f {
+        7 => "modulate",
+        8 => "normalMap",
+        9 => "depthNormalMap",
+        10 => "alphaTestDissolve",
+        12..=15 => "user",
+        16 => "material",
+        _ => "unknown",
+    }
+}
+
+/// Whether `mode` comes here for the first time.
+fn first_time(seen: &AtomicU64, mode: u8) -> bool {
+    let bit = 1 << (mode & 0x3f);
+    seen.fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
 impl Projection<'_> {
@@ -25,12 +72,22 @@ impl Projection<'_> {
         position: [f32; 3],
         parent: u64,
     ) -> Result<Option<Draw>> {
+        let Some(blend) = blend(p) else {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            if first_time(&SEEN, p.mode) {
+                let _ = writeln!(
+                    std::io::stdout().lock(),
+                    "BOOT_STAGE\tEffect sprites of draw mode {} ({}) are not drawn",
+                    p.mode & 0x3f,
+                    mode_name(p.mode)
+                );
+            }
+            return Ok(None);
+        };
         if p.texture_type != oh_formats::types::DDS
             || p.texture_group != 0
             || p.format != 0
-            || !matches!(p.mode, 0xc0 | 0xc4)
             || p.buffer != 0
-            || p.mode_word != 0
             || p.mode_byte != 0
             || !p.sort_offset.is_finite()
             || p.secondary != u64::MAX
@@ -42,6 +99,7 @@ impl Projection<'_> {
             return Ok(
                 (p.mode == 0xc4 && p.flags == 1 && p.primary == 0x7944_5694_8d5d_8ef7).then_some(
                     Draw {
+                        blend,
                         basis: None,
                         light: None,
                     },
@@ -61,7 +119,13 @@ impl Projection<'_> {
         ensure!(v.velocity_stretch.is_finite(), "invalid particle stretch");
         let vector = |value| (self.local_vector)(Vec3::from_array(value));
         let axes = match v.align_mode {
-            0 if v.velocity_stretch == 0. => return Ok(Some(Draw { basis: None, light })),
+            0 if v.velocity_stretch == 0. => {
+                return Ok(Some(Draw {
+                    blend,
+                    basis: None,
+                    light,
+                }))
+            }
             0 => self.camera_axes,
             1 | 5 => v.emitter_axes.map(|axis| vector(axis).to_array()),
             6 => {
@@ -78,6 +142,7 @@ impl Projection<'_> {
             "invalid particle velocity or orientation"
         );
         Ok(Some(Draw {
+            blend,
             light,
             basis: Some(ParticleVelocityBasis {
                 axes,
@@ -135,6 +200,17 @@ fn minspec_light(sun: Vec3, toward_y: f32) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_that_is_not_drawn_is_named_once() {
+        let seen = AtomicU64::new(0);
+        let modes = [0xd0, 0xc7, 0xd0, 0xc7];
+        assert_eq!(
+            modes.map(|mode| first_time(&seen, mode)),
+            [true, true, false, false]
+        );
+        assert_eq!(mode_name(0xd0), "material");
+    }
 
     #[test]
     fn exterior_minimum_light_uses_the_vertical_component_and_the_night_floor() {

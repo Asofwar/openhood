@@ -330,6 +330,7 @@ fn zoomed_trail(flags: u32) -> Result<[f32; 2]> {
         seed: 0,
         lod_distances: vec![0., 80.],
         extended_lod_weights: [0.; 3],
+        screen_size_range: [0.; 2],
         commands: vec![place(CommandTarget::Ribbon(0))],
     });
     let mut host = TestHost::default();

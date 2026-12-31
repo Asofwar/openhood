@@ -30,7 +30,8 @@ pub use occults::OccultSurface;
 pub(super) use occults::{garment_layout, Occult};
 mod particles;
 pub use particles::{
-    ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+    ParticleBlend, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    ParticleVelocityBasis,
 };
 mod plants;
 pub(super) use plants::PlantPass;
@@ -752,7 +753,11 @@ impl SceneRenderer {
                 BatchPass::Material(
                     &self.resources.color,
                     bloom.map(|_| &self.resources.terrain_bloom),
-                    Some((&self.resources.fullbright, &self.resources.interior)),
+                    Some([
+                        &self.resources.fullbright,
+                        &self.resources.interior,
+                        &self.resources.emission,
+                    ]),
                 ),
             );
             if let Some(plants) = plants {
@@ -1214,8 +1219,8 @@ enum BatchPass<'a> {
     Material(
         &'a MaterialPipelines,
         Option<&'a TerrainBloomPipelines>,
-        // FullBright and room light-map pipelines of the main color pass.
-        Option<(&'a RenderPipeline, &'a RenderPipeline)>,
+        // FullBright, room light-map and emission pipelines of the main color pass.
+        Option<[&'a RenderPipeline; 3]>,
     ),
     Mirror {
         probe: Option<&'a GpuCube>,
@@ -1291,16 +1296,15 @@ fn draw_batches_with_casters(
                     parts,
                     instances,
                     bloom.is_some(),
-                    special
-                        .zip(regular)
-                        .map(
-                            |((fullbright, interior), (regular, rug))| SpecialPipelines {
-                                fullbright,
-                                interior,
-                                regular,
-                                rug,
-                            },
-                        ),
+                    special.zip(regular).map(
+                        |([fullbright, interior, emission], (regular, rug))| SpecialPipelines {
+                            fullbright,
+                            interior,
+                            emission,
+                            regular,
+                            rug,
+                        },
+                    ),
                 );
             }
             BatchPass::DropShadow => preview.draw_drop_shadows(pass, mesh, parts, instances),

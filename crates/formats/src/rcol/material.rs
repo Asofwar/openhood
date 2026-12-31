@@ -26,6 +26,15 @@ const CONTOUR_SMOOTHING: u32 = 0x1e27_dccd;
 /// Distance in metres up to which a glow keeps its strength.
 const FADE_DISTANCE: u32 = 0x9572_10ea;
 const NOISE_MAP_SCALE: u32 = 0x5e86_dea1;
+/// The effects that add an `EmissionMap` to the light of a surface:
+/// `RabbitHoleHighDetail`, `RabbitHoleMediumDetail` and one of windows alone.
+const HIGH_DETAIL_SHADER: u32 = 0x8d34_6bbc;
+const MEDIUM_DETAIL_SHADER: u32 = 0xaede_7105;
+const WINDOW_SHADER: u32 = 0x7b03_6c01;
+const EMISSION_MAP: u32 = 0xf303_d152;
+const EMISSION_UV_SELECTOR: u32 = 0xbc82_3ddc;
+const EMISSIVE_LIGHT: u32 = 0x8ef7_1c85;
+const EMISSIVE_BLOOM: u32 = 0x490e_6eb4;
 
 /// MATD parameters used by the Plumbob technique. The model supplies both
 /// its motion and its optical properties, even without texture references.
@@ -89,6 +98,14 @@ pub(super) struct RoomLight {
     pub(super) uv_scale: f32,
 }
 
+/// A map that lights a surface, and where it lies.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Emission {
+    pub(super) map: super::Emission,
+    /// Set of texture coordinates and the scale of its packed values.
+    pub(super) uv: (u32, f32),
+}
+
 #[derive(Default)]
 pub(super) struct Surface {
     pub(super) shader: Option<u32>,
@@ -104,6 +121,27 @@ pub(super) struct Surface {
     /// The Diffuse factor of a Phong material without a diffuse map.
     pub(super) plain_color: Option<[f32; 3]>,
     pub(super) blend: Option<Blend>,
+    pub(super) emission: Option<Emission>,
+}
+
+/// The parameters of a FullBright material.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FullBright {
+    pub(super) bloom_factor: Option<f32>,
+    pub(super) diffuse: Option<Tgi>,
+    pub(super) vertex_color_scale: Option<[f32; 3]>,
+    pub(super) alpha_threshold: Option<f32>,
+}
+
+impl Surface {
+    pub(super) fn full_bright(&self) -> Option<FullBright> {
+        (self.shader == Some(FULL_BRIGHT_SHADER)).then_some(FullBright {
+            bloom_factor: self.bloom_factor,
+            diffuse: self.diffuse,
+            vertex_color_scale: self.vertex_color_scale,
+            alpha_threshold: self.alpha_threshold,
+        })
+    }
 }
 
 /// A named material for one group of an internal MLOD.
@@ -170,8 +208,12 @@ pub(super) struct Material {
     pub(super) materials: Vec<Tgi>,
     pub(super) textures: Vec<TextureBinding>,
     pub(super) surface: Surface,
-    /// Named states of the material set that mix unlike its default.
-    pub(super) blend_states: Vec<(u32, Blend)>,
+    /// Named states of the material set that mix unlike its default. None is solid.
+    pub(super) blend_states: Vec<(u32, Option<Blend>)>,
+    /// Named states of which the default or the state itself is FullBright.
+    pub(super) full_bright_states: Vec<(u32, Option<FullBright>)>,
+    /// Named states that glow unlike the default.
+    pub(super) emission_states: Vec<(u32, Option<Emission>)>,
     pub(super) packed_uv_scale: f32,
     pub(super) uv_scale: [f32; 2],
     pub(super) uv_offset: [f32; 2],
@@ -186,6 +228,8 @@ impl Default for Material {
             textures: Vec::new(),
             surface: Surface::default(),
             blend_states: Vec::new(),
+            full_bright_states: Vec::new(),
+            emission_states: Vec::new(),
             packed_uv_scale: 1.0 / 32767.0,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
@@ -233,17 +277,28 @@ impl Material {
             for _ in 0..count {
                 let reference = set.word()?;
                 let name = set.word()?;
+                let other;
                 let state = if reference != default {
-                    self.read_ref(graph, reference, false)?.blend
+                    other = self.read_ref(graph, reference, false)?;
+                    &other
                 } else {
-                    surface.blend
+                    &surface
                 };
                 // The first entry of a name counts, even one like the default.
-                let first = named.insert(name);
-                if let Some(blend) = state.filter(|_| first) {
-                    if surface.blend.is_some_and(|default| default != blend) {
-                        self.blend_states.push((name, blend));
-                    }
+                if !named.insert(name) {
+                    continue;
+                }
+                // An unknown translucent shader must not make a part solid.
+                let solid = matches!(state.shader, Some(PHONG_SHADER | FULL_BRIGHT_SHADER));
+                if state.blend != surface.blend && (state.blend.is_some() || solid) {
+                    self.blend_states.push((name, state.blend));
+                }
+                let (bright, default) = (state.full_bright(), surface.full_bright());
+                if bright != default {
+                    self.full_bright_states.push((name, bright));
+                }
+                if state.emission != surface.emission {
+                    self.emission_states.push((name, state.emission));
                 }
             }
             self.packed_uv_scale = uv;
@@ -285,6 +340,13 @@ impl Material {
             blend: Blend::of(shader),
             ..Surface::default()
         };
+        let glows = matches!(
+            shader,
+            HIGH_DETAIL_SHADER | MEDIUM_DETAIL_SHADER | WINDOW_SHADER
+        );
+        let mut emission_map = None;
+        let mut emissive = [1.; 2];
+        let mut emission_uv = None;
         let mut has_map = false;
         for parameter in parameters(header.remaining())? {
             let Parameter {
@@ -301,6 +363,9 @@ impl Material {
                 };
                 if let Some(texture) = texture.filter(|key| key.type_id != 0) {
                     has_map |= parameter == DIFFUSE_MAP;
+                    if glows && parameter == EMISSION_MAP {
+                        emission_map.get_or_insert(texture);
+                    }
                     if parameter == super::DIRT_OVERLAY {
                         surface.overlay.get_or_insert(texture);
                     }
@@ -363,6 +428,19 @@ impl Material {
                             surface.alpha_threshold = Some(threshold);
                         }
                     }
+                    EMISSIVE_LIGHT if words == 1 => {
+                        read_components(&mut value, &mut emissive[..1])?;
+                    }
+                    EMISSIVE_BLOOM if words == 1 => {
+                        read_components(&mut value, &mut emissive[1..])?;
+                    }
+                    EMISSION_UV_SELECTOR if words == 3 => {
+                        let mut scales = [0.; 3];
+                        read_components(&mut value, &mut scales)?;
+                        // One of the three sets has a scale, the others have zero.
+                        let set = scales.iter().position(|scale| *scale != 0.).unwrap_or(0);
+                        emission_uv = Some((set as u32, scales[set]));
+                    }
                     UV_SCALES if words >= 1 => {
                         let scale = f32::from_le_bytes(value.array()?);
                         if scale.is_finite() && scale != 0.0 {
@@ -383,6 +461,21 @@ impl Material {
         if has_map {
             surface.plain_color = None;
         }
+        surface.emission = emission_map
+            .filter(|_| emissive.iter().all(|value| *value >= 0.))
+            .map(|map| Emission {
+                map: super::Emission {
+                    map,
+                    light: emissive[0],
+                    // This shader has no factor for the bloom.
+                    bloom: if shader == WINDOW_SHADER {
+                        0.
+                    } else {
+                        emissive[1]
+                    },
+                },
+                uv: emission_uv.unwrap_or((0, self.packed_uv_scale)),
+            });
         Ok(surface)
     }
 }

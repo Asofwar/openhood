@@ -128,16 +128,87 @@ fn a_key_does_not_throw_a_view_near_the_ground_back_to_the_map() {
         enable(1.);
         tick();
         // The window went to the selected Sim, and the player walked on.
-        show([0., 0., 30.], [0.; 3]);
+        show([0., 0., 12.], [0.; 3]);
         camera::motion::set(YAW_RIGHT, 1);
         frame(0.01);
         frame(0.01);
-        assert!(reader(|r| r.camera_map));
-        assert_near(game().eye, [0., 0., 30.], 2.);
+        assert_near(game().eye, [0., 0., 12.], 2.);
         camera::motion::set(YAW_RIGHT, 0);
         camera::motion::set(ZOOM_IN, 1);
         frame(0.1);
-        assert!(transition::separation(game().eye, [0.; 3]) < 29.);
+        assert!(transition::separation(game().eye, [0.; 3]) < 11.);
+    });
+}
+
+/// The payloads of the map events since the last call.
+fn map_events() -> Vec<u32> {
+    let told = events().into_iter().filter(|event| event.0 == 3);
+    told.map(|event| event.1).collect()
+}
+
+#[test]
+fn the_map_closes_when_the_window_shows_a_sim() {
+    mounted(|| {
+        start();
+        enable(1.);
+        // An opening map is not closed by a view from before it.
+        show([0., 2.75, 4.5], [0.; 3]);
+        frame(0.1);
+        assert!(reader(|r| r.camera_map));
+        // The window yields to the scripts' camera, then the player moves
+        // over the map.
+        reader(|r| r.camera_visibility.forget_player());
+        tick();
+        show([5., 0., 80.], [5., 0., 0.]);
+        frame(0.1);
+        assert!(reader(|r| r.camera_map));
+        assert_eq!(map_events(), [1]);
+        let sim = [30., 2., -20.];
+        let eye = [30., 4.75, -15.5];
+        show(eye, sim);
+        let before = requests();
+        frame(0.1);
+        assert!(!reader(|r| r.camera_map));
+        assert_eq!(map_events(), [0]);
+        // The scripts' camera is at the Sim too, so nothing goes back up.
+        assert_near(game().eye, eye, 1e-3);
+        assert_near(game().target, sim, 1e-3);
+        assert_ne!(requests(), before);
+        show(eye, sim);
+        frame(0.1);
+        assert_eq!(map_events(), [0; 0]);
+    });
+}
+
+#[test]
+fn placing_lots_near_the_ground_keeps_the_map() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        camera::controller::plop(true);
+        show([0., 0., 30.], [0.; 3]);
+        frame(0.1);
+        assert!(reader(|r| r.camera_map));
+    });
+}
+
+#[test]
+fn a_script_leaves_the_map_only_with_a_view_below_it() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        // A click on a portrait moves the target and keeps the distance.
+        camera::travel::request(None, [30., 0., -20.], 1., true);
+        tick();
+        assert_eq!(map_events(), [1]);
+        assert!((camera::zoom() - 80.).abs() < 0.01);
+        camera::set_position_and_target([0., 0., 80.], [0.; 3]);
+        assert_eq!(map_events(), [0; 0]);
+        camera::set_position_and_target([0., 0., 8.], [0.; 3]);
+        assert_eq!(map_events(), [0]);
+        assert!(!reader(|r| r.camera_map));
     });
 }
 
@@ -255,6 +326,7 @@ fn a_key_keeps_a_followed_object_until_the_player_walks_away() -> anyhow::Result
     let _mount = SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
     start();
     camera::enable_object_follow(11, [0.; 3]);
+    tick();
     let walk = |z: f32| reader(|r| r.camera_follow.as_mut().unwrap().offset[2] = z);
     show([1., 10., 1.], [7., 2., 1.]);
     walk(0.5);
@@ -331,4 +403,176 @@ fn the_limit_of_the_wheel_is_told_once_for_each_arrival() {
         assert_near(game().target, place, 1e-3);
         assert!((transition::separation(game().eye, place) - 80.).abs() < 1e-2);
     });
+}
+
+/// A world with the object 11, seen from 8 m beside another place.
+fn beside_an_object(test: impl FnOnce()) -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let world = NativeObjects::from_saved([object(11, Some([7., 2., 1.]))])?;
+    let _mount = SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+    start();
+    test();
+    Ok(())
+}
+
+fn followed() -> u64 {
+    let mut scene = crate::saved_camera::SavedCameraScene::default();
+    // SAFETY: the output lives through the call.
+    #[allow(unsafe_code)]
+    let status = unsafe { camera::openhood_get_saved_camera_v8(&mut scene) };
+    assert_eq!(status, 1);
+    scene.followed
+}
+
+/// The scripts ask for the move to a Sim and then for the follow of it.
+#[test]
+fn a_follow_begins_with_a_move_that_goes_along_with_a_walking_object() -> anyhow::Result<()> {
+    beside_an_object(|| {
+        for moves_first in [false, true] {
+            start();
+            if moves_first {
+                camera::travel::request(None, [7., 2., 1.], 1., true);
+            }
+            camera::enable_object_follow(11, [0.; 3]);
+            assert_eq!(followed(), 11);
+            assert_near(game().target, [0.; 3], 1e-3);
+            let mut last = game();
+            for step in 1..=20 {
+                reader(|r| {
+                    r.camera_follow.as_mut().unwrap().offset[2] = step as f32 * 0.05;
+                    // A step of its route moves the object after the camera.
+                    camera::update_follow(r);
+                });
+                assert_eq!(game(), last, "step {step} jumps");
+                frame(0.05);
+                let now = game();
+                assert!(transition::separation(now.target, last.target) < 1.3);
+                assert!(now.target[0] >= last.target[0]);
+                last = now;
+            }
+            frame(0.05);
+            assert_near(game().target, [7., 2., 2.], 1e-3);
+            assert_near(game().eye, [7., 2., 10.], 1e-3);
+        }
+    })
+}
+
+#[test]
+fn a_walk_of_the_player_ends_the_follow_and_the_move_to_it() -> anyhow::Result<()> {
+    beside_an_object(|| {
+        for frames in [2, 40] {
+            start();
+            camera::enable_object_follow(11, [0.; 3]);
+            for _ in 0..frames {
+                frame(0.05);
+            }
+            // A turn alone keeps the follow.
+            show([1., 10., 1.], game().target);
+            frame(0.05);
+            assert_eq!(followed(), 11);
+            camera::openhood_walk_camera_v1();
+            let (view, asked) = (game(), requests());
+            frame(0.05);
+            assert_eq!((followed(), game()), (0, view));
+            assert_eq!(requests(), asked, "the window keeps the view of the player");
+            frame(0.05);
+            assert_eq!(game(), view);
+        }
+        // A locked camera does not hear of it, nor does a later follow.
+        reader(|r| r.camera_controls.locked = true);
+        camera::openhood_walk_camera_v1();
+        frame(0.05);
+        reader(|r| r.camera_controls.locked = false);
+        camera::enable_object_follow(11, [0.; 3]);
+        frame(0.05);
+        assert_eq!(followed(), 11);
+    })
+}
+
+/// `Camera.LockToSim` on the open map.
+#[test]
+fn the_map_closes_for_a_follow_that_comes_near() -> anyhow::Result<()> {
+    beside_an_object(|| {
+        for beside in [0., 0.5] {
+            start();
+            enable(1.);
+            tick();
+            assert!(reader(|r| r.camera_map));
+            camera::travel::request(None, [7. + beside, 2., 1.], 1., true);
+            lerp(8., -30., -100., 1.);
+            camera::enable_object_follow(11, [0.; 3]);
+            tick();
+            frame(0.05);
+            assert!(!reader(|r| r.camera_map), "{beside}");
+            assert_near(game().target, [7., 2., 1.], 1e-3);
+            let distance = transition::separation(game().eye, game().target);
+            assert!((distance - 8.).abs() < 0.01, "{distance}");
+        }
+    })
+}
+
+#[test]
+fn a_walk_under_another_camera_keeps_the_follow() -> anyhow::Result<()> {
+    beside_an_object(|| {
+        for kind in [camera::cas::CONTROLLER, 5] {
+            start();
+            camera::enable_object_follow(11, [0.; 3]);
+            tick();
+            camera::controller::select(kind);
+            camera::openhood_walk_camera_v1();
+            frame(0.05);
+            camera::controller::select(camera::MAIN_CONTROLLER);
+            frame(0.05);
+            assert_eq!(followed(), 11, "{kind}");
+        }
+    })
+}
+
+/// The eye stands uphill of the Sim: the ground rises by 1 m for each 4 m of x.
+#[cfg(native_stubs)]
+#[test]
+fn a_follow_stays_above_a_slope_during_and_after_the_move() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let sim = [2., 0.5, 8.];
+    let world = NativeObjects::from_saved([object(11, Some(sim))])?;
+    let routing = crate::saved_world_routing::routing_fixture(0, false);
+    let _mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        1,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )?;
+    let mut values = tuned();
+    (values[45], values[46], values[88]) = (1.75, 0.5, 0.6);
+    camera::load_tuning(0, Some(Some(values)), 1);
+    camera::set_position_and_target([12., 4., 8.], [4., 3.5, 8.]);
+    camera::travel::request(None, sim, 1., true);
+    let end = || reader(|r| camera::travel::end(r).unwrap());
+    let asked = end();
+    camera::enable_object_follow(11, [0.; 3]);
+    frame(0.01);
+    // The Sim stands still, so the follow leaves the end of the move alone.
+    let heights = end();
+    assert_near(heights.eye, asked.eye, 1e-3);
+    // The target is 1.75 m above the Sim, and 0.55 m more for the slope.
+    assert_near(heights.target, [2., 2.8, 8.], 1e-3);
+    assert_near(heights.eye, [10., 3.3, 8.], 1e-3);
+    tick();
+    let stands = game();
+    assert_near(stands.target, heights.target, 1e-3);
+    assert_near(stands.eye, heights.eye, 1e-3);
+    frame(0.05);
+    assert_eq!(game(), stands);
+    // Uphill the ground raises the view more, and the way back lowers it again.
+    let walk = |x: f32| {
+        reader(|r| r.camera_follow.as_mut().unwrap().offset[0] = x);
+        frame(0.05);
+        game()
+    };
+    assert_near(walk(2.).eye, [12., 3.8, 8.], 1e-3);
+    assert_near(walk(0.).eye, stands.eye, 1e-3);
+    Ok(())
 }

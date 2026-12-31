@@ -57,16 +57,23 @@ pub const GET_SAVED_CAMERA_SYMBOL_V4: &[u8] = b"openhood_get_saved_camera_v4\0";
 
 /// `requests` counts what the scripts have asked of the camera. It also changes
 /// for a request that leaves the pose as it is, such as a look at a Sim that
-/// the camera is already on.
+/// the camera is already on, and when a camera key goes on from the view of the
+/// player. `followed` is the object that the camera follows, or 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct SavedCameraScene {
     pub view: SavedCameraProjection,
     pub requests: u32,
+    pub followed: u64,
 }
 
-pub type GetSavedCameraV5 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
-pub const GET_SAVED_CAMERA_SYMBOL_V5: &[u8] = b"openhood_get_saved_camera_v5\0";
+pub type GetSavedCameraV8 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V8: &[u8] = b"openhood_get_saved_camera_v8\0";
+
+/// Tells the camera that the player walks away with it. The window calls it for
+/// every frame of such a walk, and the next step of the camera hears of it.
+pub type WalkCameraV1 = extern "system" fn();
+pub const WALK_CAMERA_SYMBOL_V1: &[u8] = b"openhood_walk_camera_v1\0";
 
 /// Inward-facing unit planes in world coordinates. A point is inside a plane
 /// when the dot product with its first three entries plus the fourth is nonnegative.
@@ -113,10 +120,6 @@ pub struct WallCutawayFocus {
 pub type GetGroundInViewV1 =
     extern "system" fn(Option<&SavedCameraView>, Option<&mut [f32; 3]>) -> i32;
 pub const GET_GROUND_IN_VIEW_SYMBOL_V1: &[u8] = b"openhood_ground_in_view_v1\0";
-
-/// Writes the world position of an object. Returns 1, or 0 without one.
-pub type GetObjectPositionV1 = extern "system" fn(u64, Option<&mut [f32; 3]>) -> i32;
-pub const GET_OBJECT_POSITION_SYMBOL_V1: &[u8] = b"openhood_object_position_v1\0";
 
 /// What holds the window's own camera, by the tuning of the main camera.
 #[derive(Clone, Copy, Debug, PartialEq)]

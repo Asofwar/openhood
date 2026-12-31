@@ -140,6 +140,70 @@ fn decodes_triangle_with_private_chunks_and_delayed_texture() {
     assert_eq!(mesh.parts[0].indices, 0..3);
 }
 
+/// The skin of the triangle with two joints and these channels after the position.
+fn skinned_triangle(elements: &[u32], channels: [Vec<u8>; 3]) -> rcol::MeshSkin {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let lod = &mut chunks[0].1;
+    lod[12..16].copy_from_slice(&96u32.to_le_bytes());
+    lod[88..92].copy_from_slice(&0x1000_0005u32.to_le_bytes());
+    lod[92..96].copy_from_slice(&2u32.to_le_bytes());
+    lod.splice(96..96, [20u32, 30].into_iter().flat_map(u32::to_le_bytes));
+    let positions: Vec<_> = (0..3)
+        .map(|vertex| chunks[2].1[16 + 24 * vertex..][..12].to_vec())
+        .collect();
+    let stride = 12 + channels[0].len() as u32;
+    let count = 1 + elements.len() as u32;
+    chunks[1].1 = tagged(b"VRTF", &[2, stride, count, 0, 0x0002_0000]);
+    push(&mut chunks[1].1, elements);
+    chunks[2].1.truncate(16);
+    for (position, channel) in positions.iter().zip(&channels) {
+        chunks[2].1.extend(position);
+        chunks[2].1.extend(channel);
+    }
+    let mut skin = tagged(b"SKIN", &[1, 2, 20, 30]);
+    push(&mut skin, &[0; 24]);
+    chunks[5].1 = skin;
+    let input = container(1, &chunks, &[key(types::DDS, 100)]);
+    rcol::parse(&input).unwrap().decode_mesh_skin().unwrap()
+}
+
+#[test]
+fn a_vertex_without_weights_follows_the_joint_of_its_first_index() {
+    let channels = [0, 1, 0].map(|first| vec![first, 1, 1, 1]);
+    let skin = skinned_triangle(&[0x0c04_0003], channels);
+    let joints: Vec<_> = skin.palette.iter().map(|joint| joint.hash).collect();
+    assert_eq!(joints, [20, 30]);
+    let moved = |joint| ([joint, 0, 0, 0], [1., 0., 0., 0.]);
+    assert_eq!(skin.influences, [moved(0), moved(1), moved(0)]);
+    assert!(!skin.float_weights);
+}
+
+#[test]
+fn float_weights_belong_to_the_indices_in_their_order() {
+    let vertices = [
+        ([1, 0, 0, 0], [1f32, 0., 0., 0.]),
+        ([1, 0, 0, 0], [0.7, 0.3, 0., 0.]),
+        ([0, 1, 1, 0], [0.5, 0.2, 0.2, 0.1]),
+    ];
+    let channels = vertices.map(|(joints, weights)| {
+        let mut bytes = joints.to_vec();
+        bytes.extend(weights.into_iter().flat_map(f32::to_le_bytes));
+        bytes
+    });
+    let skin = skinned_triangle(&[0x0c04_0003, 0x1003_0004], channels);
+    assert!(skin.float_weights);
+    assert_eq!(
+        skin.influences,
+        vertices.map(|(joints, weights)| (joints.map(u32::from), weights))
+    );
+}
+
 /// The triangle with a CASRoom material, a second UV set and three geometry
 /// states: hidden, turned round, and one with an index outside the group.
 fn lit_room() -> Vec<u8> {
@@ -250,9 +314,115 @@ fn blended(shader: u32, diffuse: [f32; 4]) -> Vec<(usize, rcol::Blend)> {
     mesh.blends
 }
 
+/// Name of a material state.
+const LIT: u32 = 0x5137_1ab8;
+
+/// The triangle with the materials of its default, `LIT` and the state named 2.
+fn states(materials: [Vec<u8>; 3]) -> rcol::Mesh {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let first = 0x1000_0000 + u32::try_from(chunks.len()).unwrap();
+    let mut set = tagged(b"MTST", &[0x200, 0, first, 3]);
+    push(&mut set, &[first, 1, first + 1, LIT, first + 2, 2]);
+    chunks[4] = (u32::from_le_bytes(*b"MTST"), set);
+    chunks.extend(materials.map(|matd| (types::MATD, matd)));
+    let rebuilt = container(1, &chunks, &[key(types::DDS, 100)]);
+    rcol::parse(&rebuilt).unwrap().decode_mesh().unwrap()
+}
+
+#[test]
+fn a_material_state_can_change_the_shader_of_a_part() {
+    use rcol::Blend;
+    let matd = |shader, bloom: f32| {
+        let mut matd = tagged(b"MATD", &[0x103, 0, shader, 0, 0, 0]);
+        matd.extend(tagged(b"MTNF", &[0, 0, 1, 0x4168_508b, 1, 1, 32]));
+        push(&mut matd, &[bloom.to_bits()]);
+        matd
+    };
+    let phong = || matd(0xb910_5a6d, 0.);
+    let bright = |bloom| matd(rcol::FULL_BRIGHT_SHADER, bloom);
+    // The head lamps of a car: bright by default, lit when they are off.
+    let car = states([bright(4.), phong(), bright(4.)]);
+    assert!(car.part_full_bright[0].is_some());
+    assert!(matches!(car.full_bright_states[..], [(LIT, 0, None)]));
+    // A lamp that is lit by default and has two bright states.
+    let lamp = states([phong(), bright(4.), bright(2.)]);
+    assert!(lamp.part_full_bright.is_empty());
+    let factors: Vec<_> = lamp
+        .full_bright_states
+        .iter()
+        .map(|(name, part, state)| (*name, *part, state.as_ref().unwrap().bloom_factor))
+        .collect();
+    assert_eq!(factors, [(LIT, 0, Some(4.)), (2, 0, Some(2.))]);
+    assert!(lamp.blend_states.is_empty());
+    // A burnt screen is solid. A shader that is not known keeps the default.
+    let glass = states([
+        matd(rcol::PHONG_ALPHA_SHADER, 0.),
+        phong(),
+        matd(0x1234_5678, 0.),
+    ]);
+    assert_eq!(glass.blend_states, [(LIT, 0, None)]);
+    let ghost = states([phong(), matd(rcol::PHONG_ALPHA_SHADER, 0.), phong()]);
+    assert!(ghost.blends.is_empty());
+    assert_eq!(ghost.blend_states, [(LIT, 0, Some(Blend::Alpha))]);
+}
+
+#[test]
+fn the_windows_of_a_building_glow_in_one_material_state() {
+    const HIGH_DETAIL: u32 = 0x8d34_6bbc;
+    let matd = |shader, light: f32, selector: [f32; 3]| {
+        let mut matd = tagged(b"MATD", &[0x103, 0, shader, 0, 0, 0]);
+        matd.extend(tagged(b"MTNF", &[0, 0, 4, 0xf303_d152, 4, 4, 80]));
+        push(&mut matd, &[0x8ef7_1c85, 1, 1, 96, 0x490e_6eb4, 1, 1, 100]);
+        push(&mut matd, &[0xbc82_3ddc, 1, 3, 104, 0x3000_0001, 0, 0, 0]);
+        push(&mut matd, &[light, 0.5].map(f32::to_bits));
+        push(&mut matd, &selector.map(f32::to_bits));
+        matd
+    };
+    let first = [1., 0., 0.];
+    let second = [0., 1., 0.];
+    let glow = |light| rcol::Emission {
+        map: key(types::DDS, 100),
+        light,
+        bloom: 0.5,
+    };
+    // Dark by day. The third state is like the default.
+    let house = states([
+        matd(HIGH_DETAIL, 0., first),
+        matd(HIGH_DETAIL, 2., first),
+        matd(HIGH_DETAIL, 0., first),
+    ]);
+    let glows = house.glow.as_deref().unwrap();
+    assert_eq!(glows.emission(0, None), Some(glow(0.)));
+    assert_eq!(glows.emission(0, Some(LIT)), Some(glow(2.)));
+    assert_eq!(glows.states.len(), 1);
+    assert_eq!(glows.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+    assert_eq!(*glows.uvs(Some(LIT)), glows.uvs);
+    // Another shader of the state does not glow, and Phong ignores the map.
+    let ruin = states([
+        matd(HIGH_DETAIL, 1., first),
+        matd(0xb910_5a6d, 1., first),
+        matd(HIGH_DETAIL, 1., second),
+    ]);
+    let glows = ruin.glow.as_deref().unwrap();
+    assert_eq!(glows.emission(0, Some(LIT)), None);
+    // The mesh has no second set of coordinates.
+    assert_eq!(*glows.uvs(Some(2)), [[0.; 2]; 3]);
+    // The shader of shop windows has no factor for the bloom.
+    let shop = states([0, 1, 2].map(|_| matd(0x7b03_6c01, 2., first)));
+    let shop = shop.glow.as_deref().unwrap().emission(0, None).unwrap();
+    assert_eq!((shop.light, shop.bloom), (2., 0.));
+    let lamp = states([0, 1, 2].map(|_| matd(0xb910_5a6d, 1., first)));
+    assert!(lamp.glow.is_none());
+}
+
 #[test]
 fn a_lamp_glow_has_its_factors_in_each_material_state() {
-    const LIT: u32 = 0x5137_1ab8;
     let input = triangle();
     let graph = rcol::parse(&input).unwrap();
     let mut chunks: Vec<_> = graph
@@ -279,7 +449,7 @@ fn a_lamp_glow_has_its_factors_in_each_material_state() {
     let mesh = rcol::parse(&rebuilt).unwrap().decode_mesh().unwrap();
     assert!(matches!(mesh.blends[..], [(0, off)] if off.is_empty()));
     // The first entry of a name counts. A state like the default has no row.
-    assert!(matches!(mesh.blend_states[..], [(LIT, 0, on)] if !on.is_empty()));
+    assert!(matches!(mesh.blend_states[..], [(LIT, 0, Some(on))] if !on.is_empty()));
 }
 
 #[test]

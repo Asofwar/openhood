@@ -4,12 +4,12 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::{
-    wgpu, BakedLightPart, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance,
-    InstanceBatch, InstanceBuffer, MirrorMode, PlantDraw, PlantInstances, PreviewRenderer,
-    RenderTarget, SceneInstances,
+    wgpu, BakedLightPart, CameraView, EmissionPart, FullBrightPart, GpuCube, GpuImage, GpuMesh,
+    Instance, InstanceBatch, InstanceBuffer, MirrorMode, PlantDraw, PlantInstances,
+    PreviewRenderer, RenderTarget, SceneInstances,
 };
 
 use super::{
@@ -177,7 +177,7 @@ struct CachePlan<'a> {
 
 /// GPU bytes of object color images, including the mip levels generated on upload.
 fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
-    let parts = (0..lod.fullbright_parts.len()).filter_map(|index| key.fullbright_part(lod, index));
+    let parts = (0..lod.mesh.parts.len()).filter_map(|index| key.fullbright_part(lod, index));
     let vertex_bytes = if parts.clone().any(|part| part.tint_scale.is_some()) {
         lod.mesh.vertices.len() as u64 * std::mem::size_of::<[f32; 3]>() as u64
     } else {
@@ -189,6 +189,7 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
             .lit_room
             .as_ref()
             .map_or(0, |room| std::mem::size_of_val(room.uvs.as_slice()) as u64)
+        + (lod.glow.as_ref()).map_or(0, |glow| std::mem::size_of_val(glow.uvs.as_slice()) as u64)
         + if key.meteor {
             0
         } else {
@@ -716,6 +717,25 @@ impl LotObjectGpu {
                 }
                 renderer.set_mesh_baked_light(device, &mut mesh, &room.uvs, &maps, &parts)?;
             }
+            if let Some(glow) = lod.glow.as_ref().filter(|_| lod.lit_room.is_none()) {
+                let mut maps = Vec::new();
+                let parts: Vec<_> = (0..lod.mesh.parts.len())
+                    .map(|part| {
+                        let emission = glow.emission(part, key.material)?;
+                        let map = key.overlays.get(part).copied().flatten();
+                        maps.push(&self.images[&map.filter(|image| image.linear)?].0);
+                        Some(EmissionPart {
+                            map: maps.len() - 1,
+                            light: emission.light,
+                            bloom: emission.bloom,
+                        })
+                    })
+                    .collect();
+                if !maps.is_empty() {
+                    let uvs = glow.uvs(key.material);
+                    renderer.set_mesh_emission(device, &mut mesh, &uvs, &maps, &parts)?;
+                }
+            }
             if key.burned_glass {
                 // BurnedWindowGlass produces a degenerate clip position for
                 // every vertex. Retain the window frame around the opening.
@@ -728,8 +748,7 @@ impl LotObjectGpu {
             if !key.meteor && !lod.particle_jets.is_empty() {
                 renderer.set_mesh_particle_jets(device, &mut mesh, &lod.particle_jets, ramps)?;
             }
-            let parts =
-                (0..lod.fullbright_parts.len()).map(|index| key.fullbright_part(lod, index));
+            let parts = (0..lod.mesh.parts.len()).map(|index| key.fullbright_part(lod, index));
             if parts
                 .clone()
                 .flatten()
@@ -772,14 +791,15 @@ impl LotObjectGpu {
                     self.mirror_mode,
                 )?;
             }
-            if !key.meteor && !lod.blends.is_empty() {
-                let mut blends = lod.blends.clone();
-                for &(name, part, state) in &lod.blend_states {
-                    if key.material == Some(name) {
-                        let blend = blends.iter_mut().find(|blend| blend.0 == part);
-                        blend.context("a state of a solid part")?.1 = state;
-                    }
+            let mut blends = lod.blends.clone();
+            for &(name, part, state) in &lod.blend_states {
+                if key.material == Some(name) {
+                    blends.retain(|blend| blend.0 != part);
+                    blends.extend(state.map(|state| (part, state)));
                 }
+            }
+            blends.sort_by_key(|blend| blend.0);
+            if !key.meteor && !blends.is_empty() {
                 renderer.set_mesh_blends(device, &mut mesh, &blends)?;
             }
             let bytes = mesh_bytes(lod, &key);

@@ -331,8 +331,8 @@ impl WindowDriver for Menu<'_> {
         Ok(0)
     }
 
-    fn selected_actor(&mut self) -> Result<Option<u64>> {
-        Ok(None)
+    fn show_played_sim(&mut self) -> Result<()> {
+        Ok(())
     }
 
     fn ask_to_quit(&mut self) -> Result<()> {
@@ -535,12 +535,10 @@ impl WindowDriver for ScriptHost {
         i32::try_from(speed).context("the game reported an invalid speed")
     }
 
-    fn selected_actor(&mut self) -> Result<Option<u64>> {
-        let ManagedValue::I64(bits) = self.invoke_static(BOOT_TRACE, "SelectedActorGuid", &[])?
-        else {
-            anyhow::bail!("expected a 64-bit object GUID for the selected Sim");
-        };
-        Ok((bits != 0).then_some(u64::from_ne_bytes(bits.to_ne_bytes())))
+    fn show_played_sim(&mut self) -> Result<()> {
+        self.invoke_static(BOOT_TRACE, "ShowPlayedSim", &[])
+            .context("ask the game for the played Sim")?;
+        Ok(())
     }
 
     fn ask_to_quit(&mut self) -> Result<()> {

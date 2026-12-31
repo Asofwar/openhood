@@ -1,5 +1,6 @@
 //! Scripted orbit changes, map mode and the main camera's two boolean events.
 use super::{apply_pose, record_unimplemented_in, transition, travel, Reader, READERS};
+use crate::saved_camera::SavedCameraView;
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -176,6 +177,53 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
         reader.camera_map = true;
     }
     notify(MAP_VIEW_ENABLED, true);
+}
+
+/// Whether a view at this distance is too near for the map.
+fn below_map(reader: &Reader, distance: f32) -> bool {
+    let tuning = reader.camera_tuning.get(&0);
+    tuning
+        .and_then(|t| t.values.get(52))
+        .is_some_and(|map| distance + 2. <= *map)
+}
+
+/// Ends the map for a view that does not belong to it. The caller tells the
+/// scripts once the reader is unlocked if the result is true.
+pub(super) fn leave_for(reader: &mut Reader, view: SavedCameraView) -> bool {
+    let near = below_map(reader, transition::separation(view.eye, view.target));
+    near && std::mem::take(&mut reader.camera_map)
+}
+
+/// The player can be near the ground while the map is open, as after the
+/// placing of lots. The game has one camera, and a move that ends below the map
+/// closes it, so the scripts' camera takes this view and the map ends. Lots are placed from any distance,
+/// and a running move of the scripts comes first.
+pub(in crate::saved_native_reader) fn close_for_player() {
+    let left = {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_mut().filter(|r| {
+            r.camera_map
+                && r.camera_controller_type == super::MAIN_CONTROLLER
+                && !r.camera_controls.plop
+                && !r.camera_transition.active()
+                && r.camera_travel.is_none()
+        }) else {
+            return;
+        };
+        let Some(player) = reader.camera_visibility.player() else {
+            return;
+        };
+        if !leave_for(reader, player.pose) {
+            return;
+        }
+        super::take_player_view(reader)
+    };
+    if left {
+        super::disable_object_follow();
+    }
+    notify_mode(false);
 }
 
 /// Apply the sampled pose to the same view used by scripts, particles and

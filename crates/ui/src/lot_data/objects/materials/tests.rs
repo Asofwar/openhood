@@ -181,6 +181,87 @@ fn only_a_state_that_the_model_has_makes_a_batch_of_its_own() -> Result<()> {
     Ok(())
 }
 
+/// A car whose lamps are bright by default and lit in the state `STATE`.
+fn car() -> Result<Pair> {
+    Pair::with(|lod| {
+        lod.colors[1].truncate(1);
+        let lamp = crate::viewer_data::PartFullBright {
+            texture: lod.colors[1][0],
+            tint_scale: Some([1.; 3]),
+            bloom_factor: 0.,
+            alpha_threshold: None,
+        };
+        lod.fullbright_parts = Box::new([None, Some(lamp)]);
+        lod.fullbright_states = vec![(STATE, 1, None), (STATE + 1, 1, Some(lamp))];
+    })
+}
+
+/// The pair with a first part that a map lights by `day` and in the state `STATE`.
+fn windows(day: Option<f32>, light: f32) -> Result<Pair> {
+    Pair::with(move |lod| light_first_part(lod, day, light))
+}
+
+fn light_first_part(lod: &mut crate::viewer_data::ColorLod, day: Option<f32>, light: f32) {
+    let glow = |light| oh_formats::rcol::Emission {
+        map: texture(lod.key, 4),
+        light,
+        bloom: 0.,
+    };
+    lod.glow = Some(Box::new(oh_formats::rcol::Glow {
+        parts: day.into_iter().map(|day| (0, glow(day))).collect(),
+        states: vec![(STATE, 0, Some(glow(light)))],
+        uvs: vec![[0.5; 2]; lod.mesh.vertices.len()],
+        uv_states: Vec::new(),
+    }));
+}
+
+#[test]
+fn a_material_state_brings_the_map_of_lit_windows_to_its_owner() -> Result<()> {
+    let mut pair = windows(None, 1.)?;
+    let map = texture(pair.keys[0], 4);
+    let mut maps = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        let keys = frame.groups.iter().map(|group| {
+            let key = group.batch_key(&frame.models[&group.key]);
+            let map = key.overlays.first().copied().flatten();
+            (key.material, map.map(|image| (image.key, image.linear)))
+        });
+        anyhow::Ok(keys.collect::<BTreeSet<_>>())
+    };
+    assert_eq!(maps(&[])?, BTreeSet::from([(None, None)]));
+    let lit = (Some(STATE), Some((map, true)));
+    assert_eq!(
+        maps(&[(FIRST, STATE)])?,
+        BTreeSet::from([(None, None), lit])
+    );
+    assert_eq!(maps(&[(FIRST, STATE + 1)])?, BTreeSet::from([(None, None)]));
+    Ok(())
+}
+
+#[test]
+fn a_material_state_turns_off_the_bright_part_of_its_owner() -> Result<()> {
+    let mut pair = car()?;
+    let mut lamps = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        let lamp = |index| {
+            let mut groups = frame.groups.iter();
+            let group = groups.find(|g| g.instances.iter().any(|i| i.placement_index == index));
+            let group = group.unwrap();
+            let model = &frame.models[&group.key];
+            let key = group.batch_key(model);
+            key.fullbright_part(&model.lods[0], 1).is_some()
+        };
+        anyhow::Ok([lamp(0), lamp(1)])
+    };
+    assert_eq!(lamps(&[])?, [true, true]);
+    assert_eq!(lamps(&[(FIRST, STATE)])?, [false, true]);
+    assert_eq!(lamps(&[(FIRST, STATE + 1)])?, [true, true]);
+    assert_eq!(lamps(&[(FIRST, STATE + 2)])?, [true, true]);
+    Ok(())
+}
+
 #[test]
 fn scratch_follows_its_owner_across_lods_without_replacing_named_colors() -> Result<()> {
     let mut pair = Pair::new()?;

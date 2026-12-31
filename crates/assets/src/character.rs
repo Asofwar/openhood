@@ -26,7 +26,7 @@ pub struct CharacterSpec {
     version: u32,
     /// Selected parts in serialized order.
     pub parts: Vec<PartSelection>,
-    /// Named signed weights in the range -1 through 1.
+    /// Named finite weights; a negative one does not move vertices.
     #[serde(default)]
     pub morphs: BTreeMap<String, f32>,
 }
@@ -78,10 +78,9 @@ impl CharacterSpec {
         }
         for (name, &weight) in &self.morphs {
             ensure!(!name.trim().is_empty(), "empty morph name");
-            ensure!(
-                (-1.0..=1.0).contains(&weight),
-                "invalid morph weight for {name}"
-            );
+            // The game keeps a weight as written, also beyond the ends of a slider:
+            // Sims made for China and Egypt vary a preset of 1 by up to 0.05.
+            ensure!(weight.is_finite(), "invalid morph weight for {name}");
         }
         Ok(())
     }

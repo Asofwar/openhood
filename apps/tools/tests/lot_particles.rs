@@ -3,9 +3,9 @@ mod support;
 use anyhow::{Context, Result};
 use oh_render::{
     preview::{
-        wgpu, CameraView, CascadeSettings, ParticlePass, ParticleSprite, ParticleVelocityBasis,
-        PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
-        SceneRenderer, StaticBatch,
+        wgpu, CameraView, CascadeSettings, ParticleBlend, ParticlePass, ParticleSprite,
+        ParticleVelocityBasis, PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget,
+        SceneBatches, SceneLight, SceneRenderer, StaticBatch,
     },
     terrain::TerrainGrid,
 };
@@ -76,7 +76,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             .map(|&height| ParticleSprite {
                 key,
                 batch_id: -1,
-                additive: true,
+                blend: ParticleBlend::Additive,
                 ribbon: None,
                 position: [2., height, 2.],
                 size: [0.5; 2],
@@ -176,7 +176,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         let sprite = ParticleSprite {
             key,
             batch_id: -1,
-            additive: true,
+            blend: ParticleBlend::Additive,
             ribbon: None,
             position: [2., 0.5, 2.],
             size: [0.5; 2],
@@ -250,7 +250,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             light: None,
             color: [0., 1., 0., 1.],
             uv: [0., 0., 1., 1.],
-            additive: true,
+            blend: ParticleBlend::Additive,
             ribbon: None,
         };
         let strip = ParticleSprite {
@@ -263,7 +263,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             light: None,
             color: [0.; 4],
             uv: marker.uv,
-            additive: false,
+            blend: ParticleBlend::Alpha,
             ribbon: Some(
                 [[1., 0.5, 1.], [1., 0.5, 3.], [3., 0.5, 1.], [3., 0.5, 3.]]
                     .map(|position| (position, [1., 0., 0., 1.])),

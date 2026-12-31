@@ -2,9 +2,48 @@ use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec3};
 use oh_anim::ObjectSkin;
 use oh_dbpf::Tgi;
-use oh_formats::{rcol, rig, types};
+use oh_formats::{
+    rcol,
+    rig::{self, Bone, Rig},
+    types,
+};
 use oh_vfs::{GameInstall, Vfs};
 use std::{env, path::Path};
+
+#[test]
+fn a_mesh_rests_only_where_the_rig_leaves_it() {
+    let rests = |translation| {
+        let rig = Rig {
+            major: 4,
+            minor: 2,
+            name: "lamp".into(),
+            bones: vec![Bone {
+                name: "lamp".into(),
+                hash: 7,
+                parent: None,
+                opposite: None,
+                flags: 0,
+                translation,
+                rotation: [0., 0., 0., 1.],
+                scale: [1.; 3],
+                scale_shear: None,
+                inverse_bind: None,
+            }],
+        };
+        let skin = rcol::MeshSkin {
+            palette: vec![rcol::SkinJoint {
+                hash: 7,
+                inverse_bind: [[1., 0., 0., 0.], [0., 1., 0., -2.], [0., 0., 1., 0.]],
+            }],
+            influences: vec![([0; 4], [0.6, 0.4, 0., 0.])],
+            float_weights: true,
+        };
+        let skin = ObjectSkin::bind(skin, &rig).unwrap();
+        skin.rests_at([[1., 2., 3.]].into_iter()).unwrap()
+    };
+    assert!(rests([0., 2., 0.]));
+    assert!(!rests([0., 2.1, 0.]));
+}
 
 #[test]
 #[ignore = "requires installed Steam game content and P01 user profile"]
