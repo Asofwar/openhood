@@ -459,7 +459,8 @@ fn a_pool_follows_the_edits_of_the_lot() -> Result<()> {
 /// The editor builds a second pool upstairs, which the lot of an old world
 /// shows one storey above the first one through undo and redo.
 /// `OPENHOOD_TEST_EDITS` names the directory that the test
-/// `a_pool_upstairs_on_an_old_lot_keeps_its_level` of `oh-scriptcore` filled.
+/// `the_pools_of_an_old_lot_keep_their_level_and_get_a_new_one` of
+/// `oh-scriptcore` filled.
 #[test]
 #[ignore = "requires the installed game, an edit of the editor and a wgpu adapter"]
 fn a_pool_of_the_editor_is_drawn_on_its_storey() -> Result<()> {
@@ -493,6 +494,76 @@ fn a_pool_of_the_editor_is_drawn_on_its_storey() -> Result<()> {
     if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
         // The rows of this picture carry no padding.
         let picture = image::RgbaImage::from_raw(SIZE[0], SIZE[1], built).context("no picture")?;
+        image::DynamicImage::from(picture).to_rgb8().save(path)?;
+    }
+    Ok(())
+}
+
+/// A lot of the save that has no level under the ground gets a pool: its water
+/// lies in an open ground, over a bottom, while it is dragged, when it is
+/// built and when that is done again.
+/// `OPENHOOD_TEST_EDITS` names the directory that the test
+/// `a_dragged_pool_opens_the_ground_and_has_a_bottom` of `oh-scriptcore`
+/// filled. `OPENHOOD_TEST_PICTURE` gets each stage under the one before.
+#[test]
+#[ignore = "requires the installed game, the Aurora save, edits of the editor and a wgpu adapter"]
+fn a_pool_opens_the_ground_of_a_flat_lot() -> Result<()> {
+    let directory = std::env::var_os("OPENHOOD_TEST_EDITS").context("set OPENHOOD_TEST_EDITS")?;
+    let world = std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+    let edits = |number| dumped(Path::new(&directory), number);
+    let bench = Bench::new()?;
+    let id = edits(1)?[0].0.instance;
+    let open = |edits| bench.open_in(&world, id, edits);
+    let mut lot = open(Vec::new())?;
+    assert_eq!(lot.lot_lighting_lowest_level, 0);
+    let closed = rebuilt(&bench, &mut lot, Vec::new())?.floor_holes;
+
+    let mut wet = open(edits(3)?)?;
+    let water = wet.pools.shown.levels.remove(&1).context("no water")?;
+    let points = water.vertices.iter().map(|v| Vec3::from(v.position));
+    let middle = points.sum::<Vec3>() / water.vertices.len() as f32;
+    lot.start = LotCamera::facing(middle + Vec3::new(3., 7., 3.), middle);
+    let mut last = bench.settle(&mut lot)?;
+    let mut picture = last.clone();
+    let stages = [
+        ("dragged", 4),
+        ("dragged on", 16),
+        ("built", 16),
+        ("undone", 0),
+        ("redone", 16),
+    ];
+    for (number, (name, tiles)) in (1..).zip(stages) {
+        let edits = edits(number)?;
+        let holes = rebuilt(&bench, &mut lot, edits.clone())?.floor_holes;
+        let new = holes.iter().zip(&closed).filter(|(now, old)| now != old);
+        assert_eq!(new.count(), tiles, "{name}");
+        let fresh = open(edits.clone())?;
+        check_with(&bench, &mut lot, name, (edits, fresh))?;
+        let water = lot.pools.shown.levels.get(&1);
+        let water = water.map_or(0, |water| water.vertices.len());
+        assert_eq!(water, 4 * tiles, "{name}");
+        let shown = lot.scene.snapshot().context("no lot")?;
+        let below = i32::from(tiles > 0);
+        assert_eq!(lot.lot_lighting_lowest_level, -below, "{name}");
+        if tiles > 0 {
+            let bottom = shown.floors.iter().filter(|floor| floor.level == 0);
+            let area = bottom.map(|floor| {
+                let [min, max] = [floor.bounds.min, floor.bounds.max];
+                ((max[0] - min[0]) * (max[1] - min[1])) as usize
+            });
+            assert_eq!(area.sum::<usize>(), tiles, "{name}");
+        }
+        let now = bench.settle(&mut lot)?;
+        // The second drag and the pool that is built are the same.
+        let changed = difference(&last, &now) > 0.02;
+        assert_eq!(changed, name != "built", "{name}");
+        last.clone_from(&now);
+        picture.extend(now);
+    }
+    if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
+        // The rows of this picture carry no padding.
+        let height = SIZE[1] * (1 + stages.len() as u32);
+        let picture = image::RgbaImage::from_raw(SIZE[0], height, picture).context("no picture")?;
         image::DynamicImage::from(picture).to_rgb8().save(path)?;
     }
     Ok(())

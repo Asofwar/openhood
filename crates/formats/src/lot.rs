@@ -78,6 +78,25 @@ impl From<rcol::Error> for Error {
     }
 }
 
+/// The description of a lot that gets one more level below its lowest one.
+/// `height` is the lowest point of the floor of that level.
+pub fn description_with_level_below(bytes: &[u8], height: f32) -> Result<Vec<u8>, Error> {
+    let lowest = parse_description(bytes)?.level_range[0];
+    let mut reader = Reader::new(bytes, "LDES common fields");
+    let version = u16::from_le_bytes(reader.array()?);
+    reader.skip(24)?;
+    skip_utf16(&mut reader)?;
+    // Eight bytes of newer versions, the position, the heading and the size.
+    reader.skip(8 * usize::from(version >= 32) + 24)?;
+    let at = bytes.len() - reader.remaining().len();
+    let next = lowest.checked_sub(1).ok_or(Error::Invalid("LDES levels"))?;
+    let mut data = bytes.to_vec();
+    data[at..at + 4].copy_from_slice(&next.to_le_bytes());
+    // The bounds of the heights follow both levels.
+    data[at + 8..at + 12].copy_from_slice(&height.to_le_bytes());
+    Ok(data)
+}
+
 /// The stable fields of an LDES version whose layout has been confirmed.
 #[derive(Debug, Default)]
 pub struct Description<'a> {

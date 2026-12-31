@@ -19,8 +19,9 @@ mod finishes;
 pub(crate) use finishes::lay_floor;
 pub(super) use finishes::{applied, saved, texture};
 pub(crate) use finishes::{
-    blueprint_paint, floor_finish, floor_paint, floor_product, has_floor_changes, paint, pick,
-    preset, wall_product, FinishChange,
+    blueprint_paint, changed as finishes_moved, first_designs, floor_finish, floor_paint,
+    floor_product, has_floor_changes, lift_tiles, paint, pick, preset, wall_product, FinishChange,
+    Paint,
 };
 pub(crate) use finishes::{finish_key, has_finish, snapshot};
 

@@ -45,6 +45,7 @@ pub(crate) struct Gesture {
 /// What an edit depends on. Two gestures of one tool with the same steps make
 /// the same edit.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Steps {
     /// X and Z of both ends in quarters of a tile.
     ends: [i32; 4],
@@ -233,10 +234,23 @@ impl Gesture {
         let Some(change) = self.structure()? else {
             return Ok(false);
         };
-        Ok(
-            funds::charge(self.end, |cost| change.price(self.returned(), cost))
-                .is_some_and(|paid| history::structure(change, paid)),
-        )
+        let paint = change.basin_paint().unwrap_or_else(|error| {
+            // The pool is there without its designs too.
+            eprintln!("Cannot paint the new pool. {error:#}");
+            None
+        });
+        let Some(paid) = funds::charge(self.end, |cost| change.price(self.returned(), cost)) else {
+            return Ok(false);
+        };
+        let Some(paint) = paint else {
+            return Ok(history::structure(change, paid));
+        };
+        change.publish(true)?;
+        if let Some(materials) = paint.install() {
+            return Ok(history::surfaces(Some(change), materials, paid));
+        }
+        change.publish(false)?;
+        Ok(false)
     }
 
     /// The part of its price that a removed product gives back. Only a wall
@@ -337,6 +351,12 @@ impl Gesture {
             }
             26 => {
                 let lower = level.min(0).checked_sub(1).context("basement level")?;
+                if !ctrl {
+                    // The mask also marks tiles that no level can be put under.
+                    if let Err(error) = work.dig_to(lower) {
+                        work.log_dry("BasementToolWithoutLevel", lower, &error)?;
+                    }
+                }
                 for tile in rectangle(points, work.size, self.mode != 0) {
                     work.basement(tile, lower, !ctrl)?;
                 }

@@ -25,6 +25,23 @@ pub(super) fn renew(lot: u64) {
     }
 }
 
+/// Follows an edit of the building: the player's level stays while the lot
+/// still has it.
+pub(super) fn follow_edit(package: &Package, lot: u64) {
+    if let Some(fresh) = load(package, lot) {
+        display_levels::with_lot(
+            lot,
+            || Some(fresh),
+            |levels| {
+                levels.min = fresh.min;
+                levels.max = fresh.max;
+                levels.roof_on_top = fresh.roof_on_top;
+                levels.set(levels.current);
+            },
+        );
+    }
+}
+
 /// World event `OnLotLevelInfoChange`. Its handlers read the lot's levels, so
 /// it follows a finished query. The HUD floor buttons refresh on it.
 fn level_changed(lot: u64) {
