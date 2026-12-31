@@ -163,6 +163,17 @@ not blend. It keeps the pixels whose alpha byte exceeds 128 and writes depth.
 It has a queue of its own, unless layer 1, 2 or 4 gives it another one.
 OpenHood draws that queue before the blended sprites. This order is inferred,
 not confirmed in the original. The bubbles of thought balloons use the mode.
+The other modes write no depth. Modes 1 (`decalInvertDepth`) and 5
+(`additiveInvertDepth`) blend like 0 and 4, but only where the stored depth is
+nearer than the sprite or equal. Modes 2 (`decalIgnoreDepth`) and 6
+(`additiveIgnoreDepth`) have no depth test. Mode 17 (`subtractive`) subtracts
+the colour times its alpha from the picture. Mode 11 (`clipAlpha`) stores an
+opacity in the word after the mode. It drops the pixels where the texture
+alpha times the vertex alpha is below 0.2 and blends the others source-over
+with that opacity. Mode 7 (`modulate`) multiplies the picture by the colour;
+no installed effect uses it or mode 9. OpenHood does not draw it, the normal
+map modes and the sprites of a material (16), and names each such mode once
+in the log.
 
 ## Metaparticles and sequences
 
