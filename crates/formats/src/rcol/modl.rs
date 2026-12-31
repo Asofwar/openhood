@@ -38,6 +38,66 @@ pub struct LodLink {
     pub max_z: f32,
 }
 
+/// How close the camera comes before the original fades a model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FadeRange {
+    /// From this many metres on.
+    From(f32),
+    /// By the setting for rabbit holes.
+    RabbitHole,
+    /// By the setting for objects.
+    Object,
+}
+
+/// How a model fades in front of the camera.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraFade {
+    pub range: FadeRange,
+    /// Lowest and highest corner of the model. Farther from it than the range
+    /// nothing fades.
+    pub bounds: [[f32; 3]; 2],
+    /// The boxes the distance is measured to, in the space of the model.
+    pub boxes: Vec<[[f32; 3]; 2]>,
+}
+
+/// Reads how the model of a MODL block fades in front of the camera, if it does.
+pub fn camera_fade(data: &[u8]) -> Result<Option<CameraFade>, Error> {
+    fn corners(reader: &mut Reader<'_>) -> Result<[[f32; 3]; 2], Error> {
+        let mut corners = [[0.; 3]; 2];
+        for value in corners.as_flattened_mut() {
+            *value = f32::from_le_bytes(reader.array()?);
+        }
+        Ok(corners)
+    }
+    let mut reader = Reader::tagged(data, b"MODL", "MODL")?;
+    if reader.word()? < 0x102 {
+        return Ok(None);
+    }
+    reader.skip(4)?;
+    let bounds = corners(&mut reader)?;
+    let count = reader.count()?;
+    if count > reader.remaining().len() / 24 {
+        return Err(Error::Truncated("MODL boxes"));
+    }
+    let mut boxes = (0..count)
+        .map(|_| corners(&mut reader))
+        .collect::<Result<Vec<_>, _>>()?;
+    let range = match reader.word()? {
+        1 => FadeRange::From(f32::from_le_bytes(reader.array()?)),
+        2 => FadeRange::RabbitHole,
+        3 => FadeRange::Object,
+        _ => return Ok(None),
+    };
+    if boxes.is_empty() {
+        boxes.push(bounds);
+    }
+    Ok(Some(CameraFade {
+        range,
+        bounds,
+        boxes,
+    }))
+}
+
 /// Parses the model LOD directory from a MODL block.
 pub fn parse(data: &[u8]) -> Result<Vec<LodLink>, Error> {
     let mut reader = Reader::tagged(data, b"MODL", "MODL")?;

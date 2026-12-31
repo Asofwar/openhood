@@ -12,7 +12,7 @@ use oh_assets::{
     AssetRef, AssetServer, AssetState, Handle, LoadedAsset,
 };
 use oh_dbpf::Tgi;
-use oh_formats::{character_materials::Recipe, types};
+use oh_formats::{character_materials::Recipe, rcol::modl::CameraFade, types};
 use oh_render::preview::{
     CameraView, Instance, MipLevels, MirrorGlass, PrecipitationDraw, PreparedTexture, ViewFrustum,
     SHADOWLESS,
@@ -55,6 +55,8 @@ const CROWN_CORNERS: usize = 16;
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
     pub(super) radius: f32,
+    /// How the model fades in front of the camera.
+    pub(super) fade: Option<CameraFade>,
 }
 
 pub(super) enum ObjectImage {
@@ -151,9 +153,12 @@ fn register_decoders(
     server.register(move |vfs, key| {
         let catalog = Catalog::with_localization(vfs, &localization);
         let generated = if demo { super::demo::model(key)? } else { None };
-        let lods = match generated {
-            Some(lods) => lods,
-            None => load_placed_geometry(vfs, &catalog, key)?.2,
+        let (lods, fade) = match generated {
+            Some(lods) => (lods, None),
+            None => {
+                let (_, _, lods, fade) = load_placed_geometry(vfs, &catalog, key)?;
+                (lods, fade)
+            }
         };
         let radius = lods
             .iter()
@@ -202,7 +207,7 @@ fn register_decoders(
                         .sum::<usize>()
             })
             .sum();
-        Ok(LoadedAsset::new(ObjectModel { lods, radius }, bytes))
+        Ok(LoadedAsset::new(ObjectModel { lods, radius, fade }, bytes))
     })?;
     server.register(move |vfs, key| {
         let generated = if demo {
@@ -260,6 +265,14 @@ struct Placement {
     transform: Instance,
     lod: Option<usize>,
     diffuse: Option<Tgi>,
+}
+
+impl Placement {
+    /// A point of the scene in the space of the model.
+    fn in_model(&self, point: Vec3) -> Vec3 {
+        let turn = Quat::from_rotation_y(self.yaw) * self.tilt.unwrap_or(Quat::IDENTITY);
+        turn.normalize().inverse() * (point - self.position) / self.scale
+    }
 }
 
 /// The instance of a placement. A tilt rotates the model before its yaw;
@@ -1703,6 +1716,9 @@ impl LotObjects {
                             tree_opacity.insert(placement.id, opacity);
                         }
                     }
+                } else if let Some(fade) = model.fade.as_ref().filter(|_| assets.fade.is_some()) {
+                    opacity = self.tree_fading.by_boxes(fade, placement.in_model(eye));
+                    clickable = opacity >= tree_fade::UNCLICKABLE;
                 }
                 // A meteor can project into view even from outside the camera volume.
                 // Probe captures have no dynamic shadow map of their own.
@@ -2303,7 +2319,14 @@ mod tests {
                     vertices: Vec::new(),
                 });
             }
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 2.,
+                    fade: None,
+                },
+                1,
+            ))
         })?;
         let camera = CameraView::look_at([5., 3., 12.], [5., 3., 5.], 1., [0.1, 40.])?;
         let start = Instant::now();
@@ -2378,7 +2401,14 @@ mod tests {
                     lod.mirror_parts = vec![0];
                 }
             }
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 1. }, 1))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 1.,
+                    fade: None,
+                },
+                1,
+            ))
         })?;
         let toward = |z| CameraView::look_at([11., 1.5, 8.], [11., 1.5, z], 1., [0.1, 40.]);
         let drawn = |frame: &ObjectFrame| -> BTreeSet<u32> {
@@ -2450,6 +2480,69 @@ mod tests {
     }
 
     #[test]
+    fn a_building_fades_for_the_main_camera_and_keeps_its_shadow() -> Result<()> {
+        use crate::lot_data::demo;
+        use oh_formats::rcol::modl::FadeRange;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        lot.objects[0].position = [5., 0., 5.];
+        lot.objects[0].yaw = TAU / 4.;
+        lot.objects[0].scale = 1.;
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        objects.tree_fading = TreeFading::default();
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(|_, key| {
+            let mut lods = demo::model(key)?.unwrap();
+            for lod in &mut lods {
+                lod.colors.iter_mut().for_each(Vec::clear);
+            }
+            let bounds = [[-10., 0., -2.], [10., 8., 2.]];
+            let model = ObjectModel {
+                lods,
+                radius: 10.,
+                fade: Some(CameraFade {
+                    range: FadeRange::RabbitHole,
+                    bounds,
+                    boxes: vec![bounds],
+                }),
+            };
+            Ok(LoadedAsset::new(model, 1))
+        })?;
+        let start = Instant::now();
+        let mut drawn = |eye: Vec3, fade: Option<Duration>| -> Result<(f32, bool)> {
+            loop {
+                let assets = FrameAssets {
+                    server: &server,
+                    gpu: None,
+                    now: Instant::now(),
+                    fade,
+                    reflected: None,
+                };
+                let (frame, _) = objects.update_visible(assets, eye, None, None, |_| true);
+                if let Some(group) = frame.groups.first() {
+                    let instance = &group.instances[0];
+                    return Ok((instance.opacity, instance.clickable));
+                }
+                ensure!(start.elapsed() < Duration::from_secs(5), "never loaded");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let main = Some(Duration::ZERO);
+        // Turned by a quarter, the building is 20 metres long along Z. Without the
+        // file it fades over two metres.
+        let beside = |metres: f32| Vec3::new(7. + metres, 1., 13.);
+        assert_eq!(drawn(beside(2.1), main)?, (1., true));
+        let (half, clickable) = drawn(beside(1.), main)?;
+        assert!((half - 0.5).abs() < 1e-3 && clickable);
+        assert!(!drawn(beside(0.4), main)?.1);
+        assert_eq!(drawn(beside(-1.), main)?, (0., false));
+        // Shadows and mirrors keep the building.
+        assert_eq!(drawn(beside(-1.), None)?, (1., true));
+        assert_eq!(drawn(beside(2.1), main)?, (1., true));
+        Ok(())
+    }
+
+    #[test]
     fn a_probe_face_draws_only_the_objects_it_sees() -> Result<()> {
         use crate::lot_data::demo;
         let mut lot = demo::courtyard();
@@ -2464,7 +2557,14 @@ mod tests {
             for lod in &mut lods {
                 lod.colors.iter_mut().for_each(Vec::clear);
             }
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 2.,
+                    fade: None,
+                },
+                1,
+            ))
         })?;
         // The probe looks from 30 metres above the camera.
         let camera = CameraView::look_at([5., -29., 6.], [5., -29., 7.], 1., [0.1, 40.])?;
@@ -2562,7 +2662,14 @@ mod tests {
             for colors in &mut lods[0].colors {
                 *colors = vec![tgi(types::DDS, 1)];
             }
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, PART))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 2.,
+                    fade: None,
+                },
+                PART,
+            ))
         })?;
         server.register(|_, _| {
             let image = PreparedTexture {
@@ -2663,7 +2770,14 @@ mod tests {
             for colors in &mut lods[0].colors {
                 colors.clear();
             }
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 2.,
+                    fade: None,
+                },
+                1,
+            ))
         })?;
         let gate = Arc::new(Mutex::new(()));
         let blocked = gate.lock().unwrap();
@@ -2801,7 +2915,14 @@ mod tests {
             // An upright rectangle, three metres wide and five high.
             let bounds = [[-1., 0., -1.], [2., 5., 1.]];
             lods[0].vertical_billboard = tree(key).then(|| VerticalBillboard::of_bounds(bounds));
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 5. }, 1))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 5.,
+                    fade: None,
+                },
+                1,
+            ))
         })?;
         let mut lot = demo::courtyard();
         lot.objects.truncate(1);
@@ -3019,7 +3140,7 @@ mod tests {
             if !expected.contains(&object.model.0.instance) {
                 continue;
             }
-            let (tree, _, lods) = load_placed_geometry(&vfs, &catalog, placement.key)?;
+            let (tree, _, lods, _) = load_placed_geometry(&vfs, &catalog, placement.key)?;
             assert_eq!(tree.type_id, types::SPT2);
             let lod = &lods[0];
             assert!(lod.vertical_billboard.is_some());

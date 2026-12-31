@@ -323,7 +323,11 @@ mod tests {
                     lod.mesh.radius = 1.;
                 }
                 Ok(LoadedAsset::new(
-                    super::super::ObjectModel { lods, radius: 2. },
+                    super::super::ObjectModel {
+                        lods,
+                        radius: 2.,
+                        fade: None,
+                    },
                     1,
                 ))
             })?;

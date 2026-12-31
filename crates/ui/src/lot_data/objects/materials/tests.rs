@@ -79,7 +79,14 @@ impl Pair {
                 lod.colors[0][0].type_id = types::TXTC;
                 change(lod);
             }
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 2.,
+                    fade: None,
+                },
+                1,
+            ))
         })?;
         assets.register(|_, key| {
             let image = if let 6 | 7 = key.instance {

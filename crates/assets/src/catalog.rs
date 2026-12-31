@@ -5,7 +5,11 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{DbpfError, Tgi};
-use oh_formats::{objd, rcol, stbl, texture, types};
+use oh_formats::{
+    objd,
+    rcol::{self, modl::CameraFade},
+    stbl, texture, types,
+};
 use oh_vfs::Vfs;
 
 const SHADOW_LOD: u32 = 0x0001_0000;
@@ -29,7 +33,12 @@ impl ModelLod {
 /// Decodes each available LOD of a MODL or standalone MLOD.
 ///
 /// An unavailable or malformed child LOD leaves other detail levels available.
-pub fn visit_model_lods(vfs: &Vfs, key: Tgi, mut visit: impl FnMut(ModelLod)) -> Result<()> {
+/// Returns how the model fades in front of the camera, if it does.
+pub fn visit_model_lods(
+    vfs: &Vfs,
+    key: Tgi,
+    mut visit: impl FnMut(ModelLod),
+) -> Result<Option<CameraFade>> {
     ensure!(
         matches!(key.type_id, types::MODL | types::MLOD),
         "expected MODL or MLOD"
@@ -60,7 +69,7 @@ pub fn visit_model_lods(vfs: &Vfs, key: Tgi, mut visit: impl FnMut(ModelLod)) ->
             }
         }
     }
-    Ok(())
+    Ok(graph.camera_fade().unwrap_or_default())
 }
 
 /// An object catalog entry and the resources available in this installation.

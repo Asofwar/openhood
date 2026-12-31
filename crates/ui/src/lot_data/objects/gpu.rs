@@ -1111,6 +1111,7 @@ mod tests {
         let mut model = ObjectModel {
             lods: demo::model(mesh)?.expect("demo model"),
             radius: 0.,
+            fade: None,
         };
         let texture = |type_id, instance| Tgi {
             type_id,
@@ -1201,6 +1202,7 @@ mod tests {
         let model = ObjectModel {
             lods: demo::model(mesh)?.expect("demo model"),
             radius: 0.,
+            fade: None,
         };
         let instance = |placement_index, opacity, clickable| ObjectInstance {
             id: 0,

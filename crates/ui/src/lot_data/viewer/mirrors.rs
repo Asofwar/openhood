@@ -121,7 +121,11 @@ mod tests {
                 lod.mirror_parts = vec![0];
             }
             Ok(oh_assets::LoadedAsset::new(
-                objects::ObjectModel { lods, radius: 1. },
+                objects::ObjectModel {
+                    lods,
+                    radius: 1.,
+                    fade: None,
+                },
                 1,
             ))
         })?;
