@@ -29,7 +29,9 @@ pub(super) struct Fade {
     /// The clip plays to its own end, with its events, its way and the notice
     /// of its end.
     pub(super) owes: bool,
-    sample: SimSampleV1,
+    /// What shows of it. Only the pose a walk has left may be of several
+    /// clips, whose weights stay as they were.
+    samples: Vec<SimSampleV1>,
     /// How long the clip after this one takes over.
     pub(super) seconds: f32,
     /// The share of the clip after this one.
@@ -42,6 +44,7 @@ impl Fade {
         if let Some(end) = clip.duration {
             sample.seconds = sample.seconds.min(end.max(0.));
         }
+        sample.weight = 1.;
         let clip = Actor {
             events: None,
             grips: None,
@@ -55,7 +58,7 @@ impl Fade {
             ticket: None,
             held,
             owes: false,
-            sample,
+            samples: vec![sample],
             seconds,
             share: 0.,
         }
@@ -71,6 +74,28 @@ impl Fade {
         let part = ticket.as_deref().map(Part::from).unwrap_or_default();
         let fade = Self::new(&clip, part, false, sample, seconds);
         Self { ticket, ..fade }.owing(clip)
+    }
+
+    /// The still pose in which a walk has ended. A save, which has room for
+    /// one clip, gets the one that shows most.
+    fn walked(shown: Vec<SimSampleV1>, seconds: f32) -> Option<Self> {
+        let most = shown.iter().max_by(|a, b| a.weight.total_cmp(&b.weight));
+        let most = *most?;
+        let key = Tgi {
+            type_id: oh_formats::types::CLIP,
+            group: most.clip_group,
+            instance: most.clip_instance,
+        };
+        let clip = Actor {
+            seconds: most.seconds,
+            ..Actor::load(key, 1., false).ok()?
+        };
+        let part = Part::still(most.mirror != 0);
+        let fade = Self::new(&clip, part, true, most, seconds);
+        Some(Self {
+            samples: shown,
+            ..fade
+        })
     }
 
     /// Gives back what the clip still has to send.
@@ -140,7 +165,9 @@ impl Fade {
             }
         }
         self.clip.seconds = self.clip.seconds.min(end);
-        self.sample.seconds = self.clip.seconds;
+        for sample in &mut self.samples {
+            sample.seconds = self.clip.seconds;
+        }
         way
     }
 }
@@ -158,7 +185,8 @@ pub(super) fn advance(
 ) {
     for fade in fades.iter_mut() {
         if let Some(way) = fade.advance(seconds.max(0.), fired) {
-            let share = super::root::share(&fade.sample);
+            // A clip that still plays shows alone.
+            let share = fade.samples.first().map_or(1., super::root::share);
             steps.push((priority, share, way));
         }
     }
@@ -184,11 +212,11 @@ pub(super) fn publish(fades: &[Fade], samples: &mut Arc<[SimSampleV1]>, priority
     for (index, fade) in fades.iter().enumerate().rev() {
         free *= 1. - share;
         share = index.checked_sub(1).map_or(1., |older| fades[older].share);
-        updated.push(SimSampleV1 {
+        updated.extend(fade.samples.iter().map(|sample| SimSampleV1 {
             priority,
-            weight: free * share,
-            ..fade.sample
-        });
+            weight: free * share * sample.weight,
+            ..*sample
+        }));
     }
     updated.extend(samples[at..].iter().filter(others));
     *samples = updated.into();
@@ -198,11 +226,11 @@ impl Track {
     /// How long a clip that takes this track now shares it with the present
     /// one. `None` where the original does not blend.
     fn change_seconds(&self, turn: Turn, next: &Change) -> Option<f32> {
-        if self.route.is_some() || self.walked || self.random.is_some() {
+        if self.route.is_some() || self.random.is_some() {
             return None;
         }
         // A clip that has waited for the end starts from the held pose at once.
-        let waited = self.ended.is_some() && turn != Turn::AtOnce;
+        let waited = (self.ended.is_some() || self.walked) && turn != Turn::AtOnce;
         (!waited).then_some(next.enter)
     }
 
@@ -252,6 +280,13 @@ impl AnimationTracks {
             (None, Some(clip)) => {
                 let part = track.sacs.as_deref().map(Part::from);
                 Fade::new(clip, part.unwrap_or_default(), false, *sample, seconds)
+            }
+            (None, None) if track.walked => {
+                let shown = self.samples.iter().filter(|s| s.priority == priority);
+                match Fade::walked(shown.copied().collect(), seconds) {
+                    Some(fade) => fade,
+                    None => return Vec::new(),
+                }
             }
             // A pose that a script has set.
             (None, None) => {

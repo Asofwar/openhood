@@ -296,27 +296,98 @@ fn a_save_keeps_the_newest_of_two_changes_and_names_the_other() -> anyhow::Resul
     Ok(())
 }
 
-/// The walk shows two clips of one weight each. Which of them to leave is
-/// nowhere told.
-#[test]
-fn the_pose_a_route_has_left_behind_gives_way_at_once() {
+/// A walk of two clips has ended in this pose.
+fn walked(ids: [u64; 2]) -> (AnimationTracks, [SimSampleV1; 2]) {
     let mut t = AnimationTracks::default();
-    let pose = [21, 22].map(|clip_instance| SimSampleV1 {
+    let pose = [(ids[0], 0.75), (ids[1], 0.25)].map(|(clip_instance, weight)| SimSampleV1 {
         priority: ROUTE_PRIORITY,
+        clip_group: key(0).group,
         clip_instance,
-        weight: 0.5,
+        seconds: 0.375,
+        weight,
+        mirror: 1,
         ..SimSampleV1::default()
     });
     t.route_samples(1, &pose);
     t.release_route(1);
-    let clip = |id| (actor(id, 1., false), ticket(enter(0.25)));
-    let (walked, next) = (clip(11), clip(12));
-    t.queue_sacs(ROUTE_PRIORITY, walked.0, NOW, walked.1);
-    let shown = |t: &AnimationTracks| t.samples.iter().map(|s| s.weight).collect::<Vec<_>>();
-    assert_eq!(shown(&t), [1.]);
-    // The clip after it blends again.
-    t.queue_sacs(ROUTE_PRIORITY, next.0, NOW, next.1);
-    assert_eq!(shown(&t), [0., 1.]);
+    (t, pose)
+}
+
+/// Clip `id` of a graph takes the track of the walk.
+fn follow(t: &mut AnimationTracks, id: u64, turn: Turn, change: Change) {
+    let clip = Actor {
+        paced: false,
+        ..actor(id, 1., false)
+    };
+    t.queue_sacs(ROUTE_PRIORITY, clip, turn, ticket(change));
+}
+
+#[test]
+fn a_clip_takes_over_from_the_whole_pose_a_walk_has_left_behind() {
+    let (mut t, pose) = walked([21, 22]);
+    follow(&mut t, 11, NOW, enter(0.25));
+    // The picture does not change with the request.
+    assert_eq!(t.samples[0].weight, 0.);
+    assert_eq!(t.samples[1..], pose);
+    t.advance(0.125);
+    let weights = |t: &AnimationTracks| t.samples.iter().map(|s| s.weight).collect::<Vec<_>>();
+    assert_eq!(weights(&t), [0.5, 0.375, 0.125]);
+    assert_eq!(
+        (t.samples[0].clip_instance, t.samples[0].seconds),
+        (11, 0.125)
+    );
+    // The walk stands still, and carries its owner nowhere.
+    assert!(t.samples[1..].iter().all(|s| s.seconds == 0.375));
+    assert_eq!(t.playback.carried, None);
+    t.advance(0.125);
+    assert_eq!(weights(&t), [1.]);
+    assert!(t.playback.tracks[&ROUTE_PRIORITY].fades.is_empty());
+}
+
+#[test]
+fn a_clip_that_waits_or_has_no_length_starts_at_once_after_a_walk() {
+    for (turn, change) in [(WAITS, enter(0.25)), (NOW, Change::default())] {
+        let (mut t, _) = walked([21, 22]);
+        follow(&mut t, 11, turn, change);
+        assert_eq!(t.samples.len(), 1);
+        assert_eq!((t.samples[0].clip_instance, t.samples[0].weight), (11, 1.));
+    }
+}
+
+/// A walk that begins again in the middle of the change takes the track.
+#[test]
+fn a_new_walk_ends_the_change_from_the_last_one() {
+    let (mut t, pose) = walked([21, 22]);
+    follow(&mut t, 11, NOW, enter(0.25));
+    t.advance(0.125);
+    t.route_samples(2, &pose);
+    t.advance(0.125);
+    assert_eq!(t.samples[..], pose);
+}
+
+/// A save has room for one clip that leaves: the one that shows most.
+#[test]
+fn a_load_in_the_middle_of_a_change_from_a_walk_plays_it_to_its_end() -> anyhow::Result<()> {
+    let _world: World = clips()?;
+    let (mut t, pose) = walked([1, 2]);
+    let mut clip = Actor::load(key(3), 1., false)?;
+    clip.paced = false;
+    t.queue_sacs(ROUTE_PRIORITY, clip, NOW, ticket(enter(0.25)));
+    t.advance(0.0625);
+    let (mut loaded, lost) = reloaded(&t);
+    assert_eq!(lost, Lost::default());
+    let walk = SimSampleV1 {
+        weight: 0.75,
+        ..pose[0]
+    };
+    assert_eq!(loaded.samples[0], t.samples[0]);
+    assert_eq!(loaded.samples[1..], [walk]);
+    for tracks in [&mut t, &mut loaded] {
+        tracks.advance(0.1875);
+        assert_eq!(tracks.samples.len(), 1);
+        assert_eq!(tracks.samples[0].seconds, 0.25);
+    }
+    Ok(())
 }
 
 /// Clip 11, which nothing may cut short, and `next` behind it.
