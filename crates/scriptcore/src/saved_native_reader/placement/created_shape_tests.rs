@@ -165,7 +165,8 @@ fn a_saved_flight_without_a_record_is_named_once() {
 fn settled(object: u64) -> Option<Settled> {
     let readers = READERS.lock().unwrap();
     let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
-    routing.settled().get(&object).cloned()
+    let settled = routing.settled().get(&object)?;
+    Some(Settled::clone(settled))
 }
 
 /// Whether routing shapes leave a small square on this floor free.
