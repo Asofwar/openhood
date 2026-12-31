@@ -31,7 +31,7 @@ use oh_ui::{
         structures::BuildingView,
         viewer::{LotCamera, OpenLot, OrbitLimits},
     },
-    native::{ensure_viewport, lot_camera_input, paint_viewport},
+    native::{lot_camera_input, paint_viewport, show_target, viewport_size},
 };
 
 use crate::session_chain::Notes;
@@ -175,6 +175,18 @@ impl Drop for ManualCamera {
     }
 }
 
+/// What the render target of the window holds.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Fill {
+    /// Nothing yet, or a picture of another lot.
+    #[default]
+    Blank,
+    /// Nothing yet, and the window shows the last picture until it is drawn.
+    Waiting,
+    /// A complete picture.
+    Drawn,
+}
+
 #[derive(Default)]
 pub(super) struct Viewport {
     pub(super) scene_hidden: bool,
@@ -183,6 +195,9 @@ pub(super) struct Viewport {
     pub(super) portrait_subjects: Vec<u64>,
     pub(super) heads: super::sims::private::Images,
     pub(super) image: Option<(RenderTarget, egui::TextureId)>,
+    fill: Fill,
+    /// egui still shows, and alone holds, the last picture instead of `image`.
+    kept: bool,
     /// The device of `image`, `heads` and the models in `portrait_models`.
     device: Option<DeviceLoss>,
     pub(super) camera: Option<LotCamera>,
@@ -261,7 +276,52 @@ impl Viewport {
             if let Some((target, _)) = &mut self.image {
                 *target = RenderTarget::new(device, target.size);
             }
+            (self.fill, self.kept) = (Fill::Blank, false);
         }
+    }
+
+    /// Called by the render worker when the target holds a complete picture.
+    pub(super) fn picture_done(&mut self) {
+        self.fill = Fill::Drawn;
+    }
+
+    /// Gives the target the size of this window frame. Until the first picture
+    /// of a new size is complete, the window goes on showing the last one,
+    /// unless it is `hidden` or has no area.
+    fn fit(
+        &mut self,
+        gpu: &egui_wgpu::RenderState,
+        size: [u32; 2],
+        hidden: bool,
+    ) -> egui::TextureId {
+        let keep = !hidden && !size.contains(&1);
+        if self.fill == Fill::Waiting && !keep {
+            self.fill = Fill::Blank;
+        }
+        if let Some((target, id)) = &self.image {
+            if self.kept && self.fill != Fill::Waiting {
+                show_target(gpu, target, Some(*id));
+                self.kept = false;
+            }
+            if target.size == size {
+                return *id;
+            }
+        }
+        let old = self.image.take();
+        let target = RenderTarget::new(&gpu.device, size);
+        let id = match old {
+            Some((old, id)) if keep && self.fill != Fill::Blank && !old.size.contains(&1) => {
+                (self.fill, self.kept) = (Fill::Waiting, true);
+                id
+            }
+            old => {
+                (self.fill, self.kept) = (Fill::Blank, false);
+                show_target(gpu, &target, old.map(|(_, id)| id))
+            }
+        };
+        self.image = Some((target, id));
+        self.view_revision += 1;
+        id
     }
 
     pub(super) fn view_revision(&self) -> u64 {
@@ -300,6 +360,8 @@ impl Viewport {
     /// coordinates, so the window's camera is carried over through the world.
     /// The floor keys counted the floors of the old lot.
     pub(super) fn change_lot(&mut self, old: Option<&OpenLot>, new: &OpenLot) -> Result<()> {
+        // A picture of the old lot is not kept for another size.
+        self.fill = Fill::Blank;
         let camera = self.camera.take().zip(old).filter(|_| self.free_camera);
         if let Some((camera, old)) = camera {
             let turned = LotCamera::facing(camera.eye, camera.target()).view([16, 9])?;
@@ -1400,9 +1462,8 @@ impl<'a> LiveApp<'a> {
         }
     }
 
-    /// Sizes the render target for this frame. A new target is blank until
-    /// the next frame or redraw fills it.
-    fn target(&mut self, ui: &egui::Ui, rect: egui::Rect) -> Result<egui::TextureId> {
+    /// Sizes the render target for this frame and returns the image to show.
+    fn target(&mut self, ui: &egui::Ui, rect: egui::Rect) -> egui::TextureId {
         let mut viewport = self.session.surface.lock();
         let render_rect = self.hud.render_rect(ui, rect);
         if !std::mem::replace(&mut self.owns_image, true) {
@@ -1410,17 +1471,9 @@ impl<'a> LiveApp<'a> {
             viewport.image = None;
             viewport.move_to(&self.gpu.device, &self.device);
         }
-        let before = viewport.image.as_ref().map(|(t, id)| (t.size, *id));
-        ensure_viewport(ui, &self.gpu, &mut viewport.image, render_rect);
-        let (target, id) = viewport
-            .image
-            .as_ref()
-            .context("allocate a live render target")?;
-        let (size, id) = (target.size, *id);
-        if before != Some((size, id)) {
-            viewport.view_revision += 1;
-        }
-        Ok(id)
+        let hidden = matches!(self.session.shown, Some((_, true)));
+        let size = viewport_size(ui, &self.gpu, render_rect);
+        viewport.fit(&self.gpu, size, hidden)
     }
 
     /// Applies a completed step: the same checks and HUD inputs that used to
@@ -1531,7 +1584,7 @@ impl<'a> LiveApp<'a> {
             }
         }
         let boundary = !self.session.steps.link.in_flight();
-        let id = self.target(ui, rect)?;
+        let id = self.target(ui, rect);
         if let Some((_, false)) = self.session.shown {
             paint_viewport(ui, rect, id);
         }
@@ -1552,7 +1605,7 @@ impl<'a> LiveApp<'a> {
             if self.hud.apply_control(ui) || self.session.reached_target() {
                 return Ok(true);
             }
-            self.target(ui, rect)?;
+            self.target(ui, rect);
             {
                 let viewport = self.session.surface.lock();
                 let (target, _) = viewport
@@ -2863,6 +2916,172 @@ pub(super) mod tests {
         }
     }
 
+    fn cleared(gpu: &egui_wgpu::RenderState, target: &RenderTarget, color: wgpu::Color) {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        drop(clearing(&mut encoder, target, color));
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    fn clearing<'a>(
+        encoder: &'a mut wgpu::CommandEncoder,
+        target: &RenderTarget,
+        color: wgpu::Color,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.color,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, clears small offscreen textures only"]
+    fn a_new_size_shows_the_last_picture_until_its_own_is_complete() -> Result<()> {
+        use crate::saved_scene::sims::portrait::readback;
+        const NOTHING: [u8; 4] = [0, 0, 255, 255];
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        let renderer = SavedSceneRenderer::open()?;
+        let surface = Surface::new(7, no_display);
+        let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
+        let mut gpu = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration {
+                wgpu_setup: window.gpu.setup.into(),
+                ..Default::default()
+            },
+            &renderer.instance,
+            None,
+            Default::default(),
+        ))?;
+        let screen = RenderTarget::new(&gpu.device, [64, 64]);
+        let format = screen.color.texture().format();
+        let painter = egui_wgpu::Renderer::new(&gpu.device, format, Default::default());
+        gpu.renderer = Arc::new(egui::mutex::RwLock::new(painter));
+        let (link, _server) = step::pair();
+        let mut session = Session::new(window.surface, link, None);
+        let hud = hud::Layer::new(window.source);
+        let mut app = LiveApp::new(gpu.clone(), hud, renderer.loss.clone(), &mut session);
+
+        // What the middle of a window of this size shows.
+        let show = |app: &mut LiveApp, ctx: &egui::Context, size: [f32; 2]| -> Result<[u8; 4]> {
+            let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64., 64.));
+            let place = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+            let input = egui::RawInput {
+                screen_rect: Some(whole),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let id = app.target(ui, place);
+                paint_viewport(ui, whole, id);
+            });
+            let meshes = ctx.tessellate(output.shapes, 1.);
+            let mut painter = gpu.renderer.write();
+            for (id, deltas) in output.textures_delta.set.drain() {
+                for delta in deltas {
+                    painter.update_texture(&gpu.device, &gpu.queue, id, &delta);
+                }
+            }
+            output.textures_delta.clear();
+            let area = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: screen.size,
+                pixels_per_point: 1.,
+            };
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let commands =
+                painter.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &meshes, &area);
+            let pass = clearing(&mut encoder, &screen, wgpu::Color::BLUE);
+            painter.render(&mut pass.forget_lifetime(), &meshes, &area);
+            gpu.queue
+                .submit(commands.into_iter().chain([encoder.finish()]));
+            let pixels = readback((&gpu.device, &gpu.queue), &screen)?;
+            Ok(pixels[(32 * 64 + 32) * 4..][..4].try_into()?)
+        };
+        let draw = |color| {
+            let mut viewport = surface.lock();
+            cleared(&gpu, &viewport.image.as_ref().unwrap().0, color);
+            viewport.picture_done();
+        };
+        let size = || surface.lock().image.as_ref().unwrap().0.size;
+        let (red, green) = (wgpu::Color::RED, wgpu::Color::GREEN);
+        let ctx = egui::Context::default();
+
+        // The first picture has nothing before it.
+        assert_eq!(show(&mut app, &ctx, [300., 200.])?, NOTHING);
+        assert_eq!(show(&mut app, &ctx, [310., 200.])?, NOTHING);
+        draw(red);
+        assert_eq!(show(&mut app, &ctx, [310., 200.])?, RED);
+        // Several sizes before one picture. The renderer gets the new size.
+        for width in [320, 330, 340] {
+            let revision = surface.lock().view_revision();
+            assert_eq!(show(&mut app, &ctx, [width as f32, 200.])?, RED);
+            assert_eq!(size(), [width, 200]);
+            assert_eq!(surface.lock().view_revision(), revision + 1);
+        }
+        draw(green);
+        // Complete, and resized again before the window has shown it.
+        assert_eq!(show(&mut app, &ctx, [350., 200.])?, GREEN);
+        draw(red);
+        assert_eq!(show(&mut app, &ctx, [350., 200.])?, RED);
+
+        // Old targets are freed, whether they were drawn or not.
+        let used = |app: &mut LiveApp| -> Result<u64> {
+            show(app, &ctx, [1000., 1000.])?;
+            draw(red);
+            show(app, &ctx, [1000., 1000.])?;
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            let report = gpu.device.generate_allocator_report();
+            Ok(report.context("no allocator report")?.total_allocated_bytes)
+        };
+        let before = used(&mut app)?;
+        for width in 1001..1013 {
+            assert_eq!(show(&mut app, &ctx, [width as f32, 1000.])?, RED);
+            if width % 3 == 0 {
+                draw(red);
+            }
+        }
+        let after = used(&mut app)?;
+        // One target has 8 MB.
+        assert!(after < before + 4_000_000, "{before} grew to {after} bytes");
+
+        // A hidden scene and a window without an area keep nothing.
+        app.session.shown = Some((0., true));
+        assert_eq!(show(&mut app, &ctx, [300., 200.])?, NOTHING);
+        app.session.shown = Some((0., false));
+        draw(red);
+        assert_eq!(show(&mut app, &ctx, [310., 200.])?, RED);
+        assert_eq!(show(&mut app, &ctx, [0., 0.])?, NOTHING);
+        draw(red);
+        assert_eq!(show(&mut app, &ctx, [300., 200.])?, NOTHING);
+
+        // Neither does another lot, before or after the change of size.
+        let lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        draw(red);
+        assert_eq!(show(&mut app, &ctx, [310., 200.])?, RED);
+        surface.lock().change_lot(None, &lot)?;
+        assert_eq!(show(&mut app, &ctx, [310., 200.])?, NOTHING);
+        draw(green);
+        assert_eq!(show(&mut app, &ctx, [310., 200.])?, GREEN);
+        surface.lock().change_lot(None, &lot)?;
+        assert_eq!(show(&mut app, &ctx, [300., 200.])?, NOTHING);
+
+        // Another window has an egui of its own.
+        draw(red);
+        app.owns_image = false;
+        assert_eq!(show(&mut app, &ctx, [310., 200.])?, NOTHING);
+        Ok(())
+    }
+
     /// A window that eframe draws or not, with the game it runs.
     struct UnseenRig<'a, 'b> {
         app: &'a mut LiveApp<'b>,
@@ -3683,8 +3902,10 @@ pub(super) mod tests {
             let (target, _) = viewport.image.as_ref().unwrap();
             readback((&renderer.device, &renderer.queue), target)
         };
+        assert!(surface.lock().fill == Fill::Blank);
         assert!(renderer.redraw()?);
         assert_eq!(surface.lock().game_view, Some((302, 1, 0)));
+        assert!(surface.lock().fill == Fill::Drawn);
         let first = pixels(&renderer)?;
         {
             let mut viewport = surface.lock();

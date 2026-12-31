@@ -10,28 +10,38 @@ pub fn ensure_viewport(
     viewport: &mut Option<(RenderTarget, egui::TextureId)>,
     rect: egui::Rect,
 ) {
-    let pixels = ui.ctx().pixels_per_point();
-    let limit = gpu.device.limits().max_texture_dimension_2d;
-    let size = [rect.width(), rect.height()]
-        .map(|points| ((points * pixels).round() as u32).clamp(1, limit));
+    let size = viewport_size(ui, gpu, rect);
     if viewport
         .as_ref()
         .is_none_or(|(target, _)| target.size != size)
     {
         let target = RenderTarget::new(&gpu.device, size);
-        let mut renderer = gpu.renderer.write();
-        let id = if let Some((_, id)) = viewport {
-            renderer.update_egui_texture_from_wgpu_texture(
-                &gpu.device,
-                &target.color,
-                wgpu::FilterMode::Linear,
-                *id,
-            );
-            *id
-        } else {
-            renderer.register_native_texture(&gpu.device, &target.color, wgpu::FilterMode::Linear)
-        };
+        let id = show_target(gpu, &target, viewport.as_ref().map(|(_, id)| *id));
         *viewport = Some((target, id));
+    }
+}
+
+/// The physical size of a scene target that fills `rect`.
+pub fn viewport_size(ui: &egui::Ui, gpu: &egui_wgpu::RenderState, rect: egui::Rect) -> [u32; 2] {
+    let pixels = ui.ctx().pixels_per_point();
+    let limit = gpu.device.limits().max_texture_dimension_2d;
+    [rect.width(), rect.height()].map(|points| ((points * pixels).round() as u32).clamp(1, limit))
+}
+
+/// Lets egui show `target` as the image `id`, or as a new image. The target
+/// that `id` showed before is released.
+pub fn show_target(
+    gpu: &egui_wgpu::RenderState,
+    target: &RenderTarget,
+    id: Option<egui::TextureId>,
+) -> egui::TextureId {
+    let mut renderer = gpu.renderer.write();
+    let (color, filter) = (&target.color, wgpu::FilterMode::Linear);
+    if let Some(id) = id {
+        renderer.update_egui_texture_from_wgpu_texture(&gpu.device, color, filter, id);
+        id
+    } else {
+        renderer.register_native_texture(&gpu.device, color, filter)
     }
 }
 
