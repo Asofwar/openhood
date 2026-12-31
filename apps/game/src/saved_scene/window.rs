@@ -22,7 +22,8 @@ use oh_render::preview::{CameraView, RenderTarget};
 use oh_scriptcore::{
     lot_focus::{LiveViewV1, ShownLevel, WallMode},
     saved_camera::{
-        ManualCameraView, ScreenCameraPlanes, SetManualCameraV2, SET_MANUAL_CAMERA_SYMBOL_V2,
+        CameraBoundsV1, GetCameraBoundsV1, ManualCameraView, ScreenCameraPlanes, SetManualCameraV2,
+        GET_CAMERA_BOUNDS_SYMBOL_V1, SET_MANUAL_CAMERA_SYMBOL_V2,
     },
 };
 use oh_ui::{
@@ -127,6 +128,7 @@ struct Follow {
 /// Only the interactive window may replace the current controller view.
 pub(super) struct ManualCamera {
     setter: SetManualCameraV2,
+    bounds: GetCameraBoundsV1,
     last: Option<ManualCameraView>,
     // Keep the setter mapped until the window has released its last view.
     _library: Option<Arc<libloading::Library>>,
@@ -137,8 +139,12 @@ impl ManualCamera {
         // SAFETY: the versioned setter's ABI is shared with ScriptCore.
         let setter = *unsafe { library.get::<SetManualCameraV2>(SET_MANUAL_CAMERA_SYMBOL_V2) }
             .context("find the live screen camera setter")?;
+        // SAFETY: as above.
+        let bounds = *unsafe { library.get::<GetCameraBoundsV1>(GET_CAMERA_BOUNDS_SYMBOL_V1) }
+            .context("find the bounds of the camera")?;
         Ok(Self {
             setter,
+            bounds,
             last: None,
             _library: Some(library),
         })
@@ -180,6 +186,10 @@ pub(super) struct Viewport {
     /// The scripts' camera requests when `pose` was read.
     camera_requests: Option<u32>,
     pub(super) free_camera: bool,
+    /// The bounds of the camera at the last frame of the simulation.
+    bounds: CameraBoundsV1,
+    /// How far the ground raised the last view above `camera`.
+    lift: f32,
     manual: Option<ManualCamera>,
     follow: Option<Follow>,
     /// The world position of the followed Sim, on whichever lot it is.
@@ -447,6 +457,29 @@ impl Viewport {
                 .context("active lot has no camera")?
                 .view(target.size)?,
         };
+        let world = lot.camera_world_pose(&camera);
+        if let Some((manual, (eye, target))) = self.manual.as_ref().filter(|_| publish).zip(world) {
+            let mut bounds = CameraBoundsV1::default();
+            let pose = SavedCameraView { eye, target };
+            if (manual.bounds)(Some(&pose), Some(&mut bounds)) == 1 {
+                self.bounds = bounds;
+            }
+        }
+        self.lift = world
+            .filter(|_| self.free_camera || pose.is_none())
+            .map_or(0., |(eye, _)| (self.bounds.lowest - eye[1]).max(0.));
+        let camera = match self.camera.filter(|_| self.lift > 0.) {
+            // As in the game, the target goes up with the eye. The next turn
+            // of the wheel still starts from the place below.
+            Some(mut raised) => {
+                raised.eye.y += self.lift;
+                raised.view(target.size)?
+            }
+            None => camera,
+        };
+        if let Some(camera) = &mut self.camera {
+            camera.keep_target(self.bounds.distances);
+        }
         let camera =
             camera.with_projection_offset(frame.map_or([0.; 2], |f| f.projection_offset))?;
         if let Some(manual) = self.manual.as_mut().filter(|_| publish) {
@@ -527,8 +560,12 @@ impl Viewport {
             response.request_focus();
         }
         if let Some(camera) = self.camera.as_mut().filter(|_| !hud_drag) {
-            let eye = camera.eye;
+            let (eye, distance) = (camera.eye, camera.distance());
             lot_camera_input(ui, response, camera);
+            if camera.eye != eye && camera.distance() == distance {
+                // A walk goes on from where the player sees the camera.
+                camera.eye.y += std::mem::take(&mut self.lift);
+            }
             if response.dragged() || camera.eye != eye {
                 self.follow = None;
                 self.free_camera = true;
@@ -2141,6 +2178,12 @@ pub(super) mod tests {
     #[test]
     fn manual_screen_is_interactive_only_and_cleared_on_release() -> Result<()> {
         static PUBLISHED: Mutex<Vec<Option<ManualCameraView>>> = Mutex::new(Vec::new());
+        extern "system" fn no_bounds(
+            _: Option<&SavedCameraView>,
+            _: Option<&mut CameraBoundsV1>,
+        ) -> i32 {
+            0
+        }
         unsafe extern "C" fn record(view: *const ManualCameraView) -> i32 {
             let Ok(mut calls) = PUBLISHED.lock() else {
                 return 0;
@@ -2152,6 +2195,7 @@ pub(super) mod tests {
         let camera = || {
             Some(ManualCamera {
                 setter: record,
+                bounds: no_bounds,
                 last: None,
                 _library: None,
             })
@@ -3242,11 +3286,34 @@ pub(super) mod tests {
             target: [0., 0., 0.],
         };
         let sim = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
-        // The wheel goes on past the Sim and through the land.
-        viewport.camera.as_mut().unwrap().dolly(30.);
+        // Forty clicks of the wheel end in front of the Sim.
+        for _ in 0..40 {
+            viewport.camera.as_mut().unwrap().dolly(0.88);
+        }
         viewport.free_camera = true;
         let away = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
-        assert!(away.eye()[1] < 0., "{:?}", away.eye());
+        let eye = Vec3::from_array(away.eye());
+        assert!((eye.length() - 2.5).abs() < 1e-3, "{eye}");
+        assert!(eye.y > 0. && Vec3::from_array(away.target()).length() < 1e-3);
+        // Forty clicks back end at the farthest distance.
+        for _ in 0..40 {
+            viewport.camera.as_mut().unwrap().dolly(-0.88);
+        }
+        let far = Vec3::from_array(
+            viewport
+                .prepare(&lot, Some(scene), None, None, true)?
+                .1
+                .eye(),
+        );
+        assert!((far.length() - 30.).abs() < 1e-3, "{far}");
+        // A hill raises the eye together with the target, and leaves no trace.
+        viewport.bounds.lowest = far.y + 2.;
+        let hill = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        assert!((hill.eye()[1] - far.y - 2.).abs() < 1e-3);
+        assert!((hill.target()[1] - 2.).abs() < 1e-3);
+        viewport.bounds.lowest = f32::NEG_INFINITY;
+        let flat = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+        assert!(Vec3::from_array(flat.eye()).distance(far) < 1e-3);
         scene.requests += 1;
         let back = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
         assert_eq!((back.eye(), back.target()), (sim.eye(), sim.target()));

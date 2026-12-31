@@ -115,7 +115,7 @@ pub(super) struct Seen {
 }
 
 /// Where a camera looks. The camera of the scripts moves with its target. The
-/// window's own one keeps a target at a fixed distance, which tells nothing,
+/// window's own one may have a target anywhere after a turn or a walk,
 /// unless it is on a Sim: then the place of the Sim counts. Above the horizon
 /// the ray would meet a far hill, while the target of the game stays near its
 /// camera. There the place of the camera itself counts when it is `over_lot`.

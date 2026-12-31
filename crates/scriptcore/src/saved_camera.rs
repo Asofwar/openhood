@@ -118,6 +118,31 @@ pub const GET_GROUND_IN_VIEW_SYMBOL_V1: &[u8] = b"openhood_ground_in_view_v1\0";
 pub type GetObjectPositionV1 = extern "system" fn(u64, Option<&mut [f32; 3]>) -> i32;
 pub const GET_OBJECT_POSITION_SYMBOL_V1: &[u8] = b"openhood_object_position_v1\0";
 
+/// What holds the window's own camera, by the tuning of the main camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct CameraBoundsV1 {
+    /// Nearest and farthest distance to the target outside the map view.
+    pub distances: [f32; 2],
+    /// Least world height of the eye, or minus infinity where no ground is known.
+    pub lowest: f32,
+}
+
+impl Default for CameraBoundsV1 {
+    /// The values of the scripts before any tuning.
+    fn default() -> Self {
+        Self {
+            distances: [2.5, 30.],
+            lowest: f32::NEG_INFINITY,
+        }
+    }
+}
+
+/// Writes the bounds of a camera at this world pose. Returns 1, or 0 without a world.
+pub type GetCameraBoundsV1 =
+    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV1>) -> i32;
+pub const GET_CAMERA_BOUNDS_SYMBOL_V1: &[u8] = b"openhood_camera_bounds_v1\0";
+
 pub type GetWallCutawayFocusV1 = extern "C" fn() -> WallCutawayFocus;
 
 pub const GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1: &[u8] = b"openhood_get_wall_cutaway_focus_v1\0";
