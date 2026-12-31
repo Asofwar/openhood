@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
-    wgpu, CameraView, ParticlePass, ParticleSprite, ParticleVelocityBasis, PixelLayout,
-    PreparedTexture, PreviewRenderer, SceneLight,
+    wgpu, CameraView, ParticleBlend, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+    PixelLayout, PreparedTexture, PreviewRenderer, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
     ParticleImageV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4,
@@ -470,7 +470,11 @@ impl Collector<'_> {
         let sprite = ParticleSprite {
             key,
             batch_id,
-            additive: packet.mode == 0xc4,
+            blend: match packet.mode {
+                0xc3 => ParticleBlend::Cutout,
+                0xc4 => ParticleBlend::Additive,
+                _ => ParticleBlend::Alpha,
+            },
             ribbon,
             position,
             size: packet.size,
@@ -643,9 +647,40 @@ mod tests {
         }
         let frame = Frame::read(Reader::V2(fire), 1, false, projection(), &|p, _| Some(p))?
             .context("expected a fire")?;
-        let additive: Vec<_> = frame.sprites.iter().map(|s| s.additive).collect();
-        assert_eq!(additive, [true, true, false]);
+        let blends: Vec<_> = frame.sprites.iter().map(|s| s.blend).collect();
+        use ParticleBlend::{Additive, Alpha};
+        assert_eq!(blends, [Additive, Additive, Alpha]);
         assert_eq!((frame.masks.len(), frame.unsupported), (1, 1));
+        Ok(())
+    }
+
+    /// The rows of `thoughtBalloonThumbnail`: the bubble and the picture in it.
+    #[test]
+    fn a_thought_balloon_has_its_bubble_behind_the_picture() -> Result<()> {
+        extern "C" fn balloon(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [11, 22, 33, 44];
+            let mut packet = ParticlePacketV2 {
+                base: sprite(&pixels),
+                velocity: [0.; 3],
+                velocity_stretch: 0.,
+                align_mode: 0,
+                emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+            };
+            for (mode, layer) in [(0xc3, 0), (0xc0, 4)] {
+                packet.base.mode = mode;
+                packet.base.flags = 0x21;
+                packet.base.layer = layer;
+                packet.base.sort_offset = 5.;
+                visit(context, &packet);
+            }
+            2
+        }
+        let frame = Frame::read(Reader::V2(balloon), 1, false, projection(), &|p, _| Some(p))?
+            .context("expected a balloon")?;
+        let blends: Vec<_> = frame.sprites.iter().map(|s| s.blend).collect();
+        assert_eq!(blends, [ParticleBlend::Cutout, ParticleBlend::Alpha]);
+        assert_eq!(frame.unsupported, 0);
         Ok(())
     }
 
@@ -779,7 +814,10 @@ mod tests {
         assert_eq!(frame.unsupported, 0);
         assert_eq!(frame.images.len(), 1);
         assert_eq!(frame.sprites.len(), 2);
-        assert!(frame.sprites.iter().all(|sprite| sprite.additive));
+        assert!(frame
+            .sprites
+            .iter()
+            .all(|sprite| sprite.blend == ParticleBlend::Additive));
         assert_eq!(frame.sprites[0].key, frame.sprites[1].key);
         assert_eq!(
             [frame.sprites[0].batch_id, frame.sprites[1].batch_id],
@@ -789,7 +827,7 @@ mod tests {
         let (owner, mask) = &frame.masks[0];
         assert_eq!((*owner, mask.batch_id), (9, 17));
         assert_eq!(mask.key, frame.sprites[0].key);
-        assert!(!mask.additive);
+        assert_eq!(mask.blend, ParticleBlend::Alpha);
         Ok(())
     }
 
@@ -927,9 +965,11 @@ mod tests {
         assert_eq!(frame.unsupported, 0);
         assert_eq!(frame.images.len(), 1);
         assert_eq!(frame.sprites.len(), 6);
-        assert!(frame.sprites[0].additive);
-        assert!(!frame.sprites[5].additive && frame.sprites[5].light.is_none());
-        assert!(!frame.sprites[1].additive && !frame.sprites[2].additive);
+        assert_eq!(frame.sprites[0].blend, ParticleBlend::Additive);
+        assert_eq!(frame.sprites[5].blend, ParticleBlend::Alpha);
+        assert!(frame.sprites[5].light.is_none());
+        assert_eq!(frame.sprites[1].blend, ParticleBlend::Alpha);
+        assert_eq!(frame.sprites[2].blend, ParticleBlend::Alpha);
         assert_eq!(frame.sprites[1].light, Some([0.5; 3]));
         let strip = frame.sprites[1].ribbon.context("missing ribbon")?;
         assert_eq!(strip[0], ([2., 0., 0.], [1.; 4]));

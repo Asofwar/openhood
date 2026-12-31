@@ -157,7 +157,11 @@ emitters lacking a resolved parent pose. A standalone scene renderer with
 no mounted managed world reports the native visitor as unavailable. Version
 one supplies the decoded base image level. Version four includes explicit
 four-corner segments for ribbons. Each edge carries its own
-colour values. The draw mode selects either additive or source-over blending.
+colour values. The low six bits of the draw mode select the blending: 0
+(`decal`) is source-over and 4 (`additive`) adds. Mode 3 (`depthDecal`) does
+not blend. It keeps the pixels whose alpha byte exceeds 128, writes depth and
+is drawn before the blended sprites, unless layer 1, 2 or 4 gives it another
+queue. The bubbles of thought balloons use it.
 
 ## Metaparticles and sequences
 
