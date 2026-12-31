@@ -102,6 +102,24 @@ pub(crate) fn contains(id: u64) -> bool {
     })
 }
 
+/// Draws the material and geometry states of an imported object, as for the
+/// objects of a loaded world. The creation bound the sets of the catalog
+/// model, but the object can come with another model.
+fn show_look(reader: &mut super::Reader, id: u64, created_model: Option<Tgi>) {
+    let model = reader.world.saved_model_source(id);
+    if let Some(model) = model.filter(|_| model != created_model) {
+        let read = crate::object_factory::saved_or_catalog;
+        match crate::object_factory::read_model_bindings(model, read) {
+            Ok(bindings) => reader.world.bind_catalog_materials(id, bindings),
+            Err(error) => {
+                eprintln!("Cannot read the saved look of {model}: {error:#}");
+                return;
+            }
+        }
+    }
+    reader.world.queue_saved_look(id);
+}
+
 /// Restore only components that exist in the selected catalog product.
 /// The second pass attaches children once all new IDs exist.
 pub(crate) fn install(id: u64, mut saved: State, replaced: bool) -> Option<()> {
@@ -114,6 +132,7 @@ pub(crate) fn install(id: u64, mut saved: State, replaced: bool) -> Option<()> {
     let mut readers = READERS.lock().ok()?;
     let reader = readers.active.as_mut()?;
     let mut appearance = reader.world.inventory_appearance(id)?;
+    let created_model = appearance.model_source;
     if appearance.visual.is_some() && saved.appearance.visual.is_some() {
         appearance.visual = saved.appearance.visual;
     }
@@ -125,6 +144,7 @@ pub(crate) fn install(id: u64, mut saved: State, replaced: bool) -> Option<()> {
     reader
         .world
         .import_detached(id, saved.pose, preset, appearance)?;
+    show_look(reader, id, created_model);
     if !replaced {
         if let Some((registered, states)) = saved.footprint {
             if let Some(footprint) = reader.footprints.get_mut(&id) {
@@ -335,4 +355,93 @@ pub(crate) fn from_placement(
             .collect();
     }
     (extra != Extras::default()).then(|| Box::new(extra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved_native_reader::{self as reader, SavedNativeReader};
+    use oh_formats::rcol::{mlod::GeometryVariant, MaterialVariant};
+    use oh_world::native_objects::{
+        appearance::{CatalogMaterials, Command},
+        NativeObjects,
+    };
+
+    /// An import replaces the scene node of the created object, and the
+    /// script then selects the state that the object already names.
+    #[test]
+    fn an_imported_object_draws_the_states_it_was_stored_with() -> anyhow::Result<()> {
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let catalog = key(oh_formats::types::OBJD, 0x59);
+        let model = key(oh_formats::types::VPXY, 0x60);
+        let lod = key(oh_formats::types::MLOD, 0x61);
+        let shown = GeometryVariant {
+            lod,
+            group: 0,
+            name: 0,
+            indices: vec![0, 1, 2],
+        };
+        let hidden = GeometryVariant {
+            name: 5,
+            indices: Vec::new(),
+            ..shown.clone()
+        };
+        let burnt = MaterialVariant {
+            lod,
+            group: 0,
+            name: 7,
+            material: lod,
+            textures: Vec::new(),
+        };
+        // The proxy of the other model is in no package, so it has no sets.
+        for (stored, expected) in [(model, 1), (key(oh_formats::types::VPXY, 0x62), 0)] {
+            let mut look = Appearance::from_catalog(true, true);
+            look.model_source = Some(model);
+            let object = reader::stage_object(catalog, None, None, None, true, look)?;
+            reader::bind_catalog_materials(
+                object,
+                CatalogMaterials {
+                    materials: vec![burnt.clone()].into(),
+                    geometry: vec![hidden.clone()].into(),
+                    base_geometry: vec![shown.clone()].into(),
+                },
+            );
+            let mut saved = snapshot(object.guid).unwrap();
+            saved.appearance.model_source = Some(stored);
+            saved.appearance.material = Some(7);
+            saved.appearance.visual.as_mut().unwrap().geometry = 5;
+            install(object.guid, saved, false).unwrap();
+
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            let again = Command::Material {
+                name: 7,
+                duration: 0.,
+                transition: false,
+            };
+            assert!(!world.update_appearance(object.guid, again).material);
+            world.advance_material_blends(0.);
+            let drawn = world.model_draw_state(object.guid).unwrap();
+            assert_eq!(drawn.bound_materials.len(), expected);
+            assert_eq!(drawn.bound_geometry.len(), expected);
+            assert!(drawn.bound_geometry.iter().all(|row| *row == hidden));
+        }
+        Ok(())
+    }
 }

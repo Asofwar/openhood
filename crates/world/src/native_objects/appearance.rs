@@ -706,6 +706,9 @@ impl NativeObjects {
         if let Some(materials) = self.catalog_bindings(source).cloned() {
             self.bind_catalog_materials(target, materials);
         }
+        // The new node draws the copied material state. The geometry state of
+        // the copy is the one of the catalog.
+        self.queue_saved_look(target);
     }
 
     pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {

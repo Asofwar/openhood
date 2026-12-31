@@ -2336,13 +2336,13 @@ mod tests {
             );
         }
         assert_eq!(world.saved_look_owners(), [1, 3, 4]);
-        let again = Command::Material {
+        let again = || Command::Material {
             name: 7,
             duration: 0.,
             transition: false,
         };
         assert!(!world.update_appearance(1, Command::Geometry(5)).geometry);
-        assert!(!world.update_appearance(3, again).material);
+        assert!(!world.update_appearance(3, again()).material);
         for guid in 1..=4 {
             world.queue_saved_look(guid);
         }
@@ -2356,6 +2356,13 @@ mod tests {
         assert_eq!(drawn(2), (0, [].as_slice()));
         assert_eq!(drawn(3), (1, [].as_slice()));
         assert_eq!(drawn(4), (1, hidden));
+        // A copy draws the same material and the geometry of the catalog.
+        world.copy_model_components(4, 2);
+        assert!(!world.update_appearance(2, again()).material);
+        world.advance_material_blends(0.);
+        let copy = world.model_draw_state(2).unwrap();
+        assert_eq!(copy.bound_materials, [burnt]);
+        assert!(copy.bound_geometry.is_empty());
         Ok(())
     }
 
