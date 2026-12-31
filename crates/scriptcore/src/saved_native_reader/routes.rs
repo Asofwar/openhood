@@ -8,7 +8,9 @@ use std::{
 
 use oh_dbpf::Package;
 
-use super::{follower_pose, ground_height, terrain_type_at, Reader, SavedPayload};
+use super::{
+    follower_pose, ground_height, ground_height_with, terrain_type_with, Reader, SavedPayload,
+};
 use crate::{
     route_plan::{Unsupported, RESULT_SIZE},
     route_search::{
@@ -20,6 +22,7 @@ use crate::{
         world_candidate::WorldSources,
         SearchWorld, TsRouteSearch,
     },
+    save_handles::streams::KeptStreams,
     saved_routes::{replan_unavailable, SavedRoute},
 };
 
@@ -247,8 +250,9 @@ fn search_world(
         return Attempt::unavailable("world.routing");
     }
     // These closures must never acquire READERS again.
-    let ground = |x, z| ground_height(reader, package, x, z);
-    let surface = |x, z| terrain_type_at(reader, Some(package), x, z, 0).map(|kind| kind as u32);
+    let streams = KeptStreams::new(package);
+    let ground = |x, z| ground_height_with(reader, &streams, x, z);
+    let surface = |x, z| terrain_type_with(reader, Some(&streams), x, z, 0).map(|kind| kind as u32);
     let sources = WorldSources {
         surface: Some(&surface),
         ..WorldSources::default()

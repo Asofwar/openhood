@@ -89,6 +89,10 @@ pub(crate) struct PortalCalls {
     stopped: Cell<bool>,
     disabled: RefCell<BTreeSet<u64>>,
     history: Option<&'static Mutex<LockHistory>>,
+    /// What the passes read about objects and walls, while the state of the
+    /// world that it depends on stays the same.
+    #[cfg(native_stubs)]
+    pub(super) learned: RefCell<super::world_candidate::Learned>,
     pub(crate) timestamp: u32,
 }
 

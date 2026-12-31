@@ -1,6 +1,8 @@
 //! Scoped native state for managed save diagnostics.
 
 #[cfg(native_stubs)]
+use crate::save_handles::streams::{KeptStreams, LotStreams};
+#[cfg(native_stubs)]
 use crate::{
     saved_world_objects::resource_substitutions::VisualBinding,
     saved_world_routing::SavedWorldRouting,
@@ -3821,6 +3823,20 @@ fn terrain_type_at(
     z: f32,
     level: i32,
 ) -> Option<i32> {
+    let streams = package.map(KeptStreams::new);
+    terrain_type_with(reader, streams.as_ref(), x, z, level)
+}
+
+/// [`terrain_type_at`] for many points: what `streams` has read is kept.
+#[cfg(native_stubs)]
+fn terrain_type_with(
+    reader: &Reader,
+    streams: Option<&KeptStreams<'_>>,
+    x: f32,
+    z: f32,
+    level: i32,
+) -> Option<i32> {
+    let package = streams.map(LotStreams::package);
     let routing = reader.routing.as_ref()?;
     let lot = manager_for_position(
         reader.global_object_group,
@@ -3833,7 +3849,7 @@ fn terrain_type_at(
     if level == 0 {
         let water = ponds::SavedWater::new(reader, routing, package);
         let floor = if on_lot {
-            floor_at_lot(package?, lot, x, z)?
+            floor_at_lot(streams?, lot, x, z)?
         } else {
             None
         };
@@ -3845,7 +3861,7 @@ fn terrain_type_at(
         }
     }
     if on_lot {
-        return crate::save_handles::lot_surface(package?, lot, [x, z], &mut foundation_kind).ok();
+        return crate::save_handles::lot_surface(streams?, lot, [x, z], &mut foundation_kind).ok();
     }
     // The road query excludes sidewalks and standalone footpaths.
     Some(
@@ -3919,7 +3935,7 @@ pub(crate) fn place_on_road(
 #[cfg(native_stubs)]
 fn lot_floor_height(
     reader: &Reader,
-    package: &oh_dbpf::Package,
+    package: &impl LotStreams,
     x: f32,
     z: f32,
 ) -> Option<Option<f32>> {
@@ -3938,7 +3954,7 @@ fn lot_floor_height(
 }
 
 #[cfg(native_stubs)]
-fn floor_at_lot(package: &oh_dbpf::Package, lot: u64, x: f32, z: f32) -> Option<Option<f32>> {
+fn floor_at_lot(package: &impl LotStreams, lot: u64, x: f32, z: f32) -> Option<Option<f32>> {
     let height =
         crate::save_handles::lot_terrain_height(package, lot, [x, z], &mut foundation_kind).ok()?;
     // A floor at the outside-world height counts as no floor.
@@ -3950,6 +3966,12 @@ fn floor_at_lot(package: &oh_dbpf::Package, lot: u64, x: f32, z: f32) -> Option<
 /// an unresolved lot floor.
 #[cfg(native_stubs)]
 fn ground_height(reader: &Reader, package: &oh_dbpf::Package, x: f32, z: f32) -> Option<f32> {
+    ground_height_with(reader, package, x, z)
+}
+
+/// [`ground_height`] for many points, with streams that can be kept.
+#[cfg(native_stubs)]
+fn ground_height_with(reader: &Reader, package: &impl LotStreams, x: f32, z: f32) -> Option<f32> {
     if let Some(floor) = lot_floor_height(reader, package, x, z)? {
         return Some(floor);
     }

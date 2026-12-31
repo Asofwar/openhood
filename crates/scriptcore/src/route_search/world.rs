@@ -747,6 +747,9 @@ impl<'a> SavedSearchWorld<'a> {
         world.candidate.sources = sources;
         world.filter = filter;
         world.callbacks = calls;
+        if let Some(calls) = calls {
+            world.share(&mut calls.learned.borrow_mut());
+        }
         cache.renew_ground(package, routing);
         world.portals = cache.edited_portals(routing)?;
         if world.refresh_portals(cache.refreshed()).is_err() {
