@@ -317,42 +317,80 @@ namespace OpenHood.Compat
                         site = instruction;
                     }
                 }
-                if (site == null)
-                    throw Reject(index, method, "word " + frame.Word + " matches no call");
-                int ordinal = instructions.IndexOf(site);
-                plan.Site = plan.Ops[loaded == null ? ordinal : loaded[ordinal]];
-                plan.CaptureSite = TaskFrameCapture.Site(definition, ordinal);
-                plan.Leaf = index == frames.Length - 1;
+                Rejected refusal;
+                try
+                {
+                    if (site == null)
+                        throw Reject(index, method, "word " + frame.Word + " matches no call");
+                    plan.Settle(frames, definition, loaded, layout, site);
+                    return plan;
+                }
+                catch (Rejected rejected)
+                {
+                    refusal = rejected;
+                }
+                // Saves of earlier versions can hold a smaller word. It counts only if a single
+                // call fits the whole frame.
+                CecilInstruction earlier = null;
+                foreach (var instruction in instructions)
+                {
+                    if (!layout.WasReturn(instruction, frame.Word))
+                        continue;
+                    try
+                    {
+                        plan.Settle(frames, definition, loaded, layout, instruction);
+                    }
+                    catch (Rejected)
+                    {
+                        continue;
+                    }
+                    if (earlier != null)
+                        throw refusal;
+                    earlier = instruction;
+                }
+                if (earlier == null)
+                    throw refusal;
+                plan.Settle(frames, definition, loaded, layout, earlier);
+                return plan;
+            }
 
-                foreach (var block in plan.Blocks)
-                    if (block.Handles(plan.Site.Offset))
-                        throw Reject(index, method, "the pending call is inside an exception handler");
+            // Takes a call as the position of the frame, or rejects it.
+            private void Settle(SavedTaskFrame[] frames, CecilMethod definition, int[] loaded, MintLayout layout,
+                CecilInstruction site)
+            {
+                int ordinal = definition.Body.Instructions.IndexOf(site);
+                Site = Ops[loaded == null ? ordinal : loaded[ordinal]];
+                CaptureSite = TaskFrameCapture.Site(definition, ordinal);
+                Leaf = Index == frames.Length - 1;
 
-                var target = plan.ResolveCall(plan.Site);
+                foreach (var block in Blocks)
+                    if (block.Handles(Site.Offset))
+                        throw Reject(Index, Method, "the pending call is inside an exception handler");
+
+                var target = ResolveCall(Site);
                 int arguments = target.GetParameters().Length + (target.IsStatic ? 0 : 1);
                 int depth;
-                if (!layout.TryGetDepth(site, out depth) || depth - arguments != frame.Evaluation.Length)
-                    throw Reject(index, method, "the saved evaluation stack does not fit the pending call");
-                if (plan.Leaf)
+                if (!layout.TryGetDepth(site, out depth) || depth - arguments != Frame.Evaluation.Length)
+                    throw Reject(Index, Method, "the saved evaluation stack does not fit the pending call");
+                if (Leaf)
                 {
                     if (!IsSleep(target))
-                        throw Reject(index, method, "the leaf does not wait in Simulator.Sleep");
-                    plan.SleepFacade = target.DeclaringType;
+                        throw Reject(Index, Method, "the leaf does not wait in Simulator.Sleep");
+                    SleepFacade = target.DeclaringType;
                 }
                 else
                 {
-                    var next = frames[index + 1];
+                    var next = frames[Index + 1];
                     Type receiver = next.This == null ? null : next.This.GetType();
                     var dispatched = AssemblyRewriter.ResolveCilDispatch(target, receiver,
-                        plan.Site.Code.Value == OpCodes.Callvirt.Value);
+                        Site.Code.Value == OpCodes.Callvirt.Value);
                     if (dispatched == null || next.Method == null
                         || !dispatched.MethodHandle.Equals(next.Method.MethodHandle)
                         || dispatched.DeclaringType != next.Method.DeclaringType)
-                        throw Reject(index, method, "the pending call does not reach the next frame: "
+                        throw Reject(Index, Method, "the pending call does not reach the next frame: "
                             + Name(dispatched ?? target) + (receiver == null ? ", no object" : ", object " + receiver.FullName)
                             + ", next " + Name(next.Method));
                 }
-                return plan;
             }
 
             // The runtime supplies this body, so the saved word has no CIL to match. The saved
