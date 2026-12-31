@@ -1704,3 +1704,82 @@ fn a_building_that_is_an_object_is_in_the_view_of_every_other_lot() -> anyhow::R
     assert_eq!(shown(LOT), [(BUILDING, 0)]);
     Ok(())
 }
+
+/// The view of a lot has the Sims that are outdoors on the others near the
+/// camera, with what they hold. Those in the houses and far away are left out.
+#[test]
+fn a_sim_outdoors_on_another_lot_is_in_the_view() -> anyhow::Result<()> {
+    use crate::{saved_camera::SavedCameraView, saved_native_reader::sim_frame, sim_models};
+    const SIM: u64 = 1;
+    const PROP: u64 = 2;
+    const YARD: i16 = 5;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _models = (sim_models::SERIAL.lock()).unwrap_or_else(PoisonError::into_inner);
+    let states = [(SIM, None), (PROP, Some(SIM))].map(|(guid, parent)| {
+        let mut state = object(guid, parent);
+        state.spatial.sim = guid == SIM;
+        state.spatial.model = guid == PROP;
+        state
+    });
+    let hand = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+    let world = NativeObjects::from_saved_with_slots(states, [((SIM, 0), hand)])?;
+    let lot = |id| SavedLotBinding {
+        id,
+        editable: 1,
+        reserved: 0,
+    };
+    let lots = [LOT, OTHER].map(lot).to_vec();
+    let mounted =
+        SavedNativeReader::mount(world, [], Vec::new(), GLOBAL, lots, HashMap::new(), None)?;
+    let mut outdoors = 13_u16.to_le_bytes().to_vec();
+    outdoors.extend(1_u32.to_le_bytes());
+    outdoors.extend(YARD.to_le_bytes());
+    outdoors.extend(0_u32.to_le_bytes());
+    let key = oh_formats::lot::rooms::classification_key(OTHER);
+    let package = lot_package(0., [0; 2]).with_overlay([(key, Some(outdoors))])?;
+    let _world = mount_saved_world(Arc::new(package), None, None)?;
+    let _jobs = sim_models::begin(mounted.handle(), [SIM]);
+    let look = Appearance {
+        model_source: Some(LITE),
+        ..Appearance::from_catalog(true, true)
+    };
+    with(|reader| {
+        reader.world.restore_appearance(SIM, look);
+        reader.world.restore_appearance(PROP, look);
+    });
+    // The Sim stands at a height of 7 m on the second floor of its own lot.
+    let shown = |room: Option<i16>, distance: f32| {
+        with(|reader| {
+            for guid in [SIM, PROP] {
+                let place = SavedPlacedLocation {
+                    room,
+                    ..placed(OTHER, 1, 0)
+                };
+                reader.locations.insert(guid, place);
+            }
+            reader.world.set_saved_position(SIM, [0.5, 7., 0.25]);
+            reader.applied_camera = Some(SavedCameraView {
+                eye: [0.5 + distance, 7., 0.25],
+                target: [0.5, 7., 0.25],
+            });
+        });
+        let sims = sim_frame(LOT).unwrap();
+        let sims = sims.iter().map(|sim| (sim.level, sim.world.unwrap()[3][1]));
+        let held = scene_entry::slot_models(LOT).unwrap();
+        let held = held.iter().map(|held| (held.guid, held.level));
+        (sims.collect::<Vec<_>>(), held.collect::<Vec<_>>())
+    };
+    let seen = (vec![(0, 7.)], vec![(PROP, 0)]);
+    let nobody = (vec![], vec![]);
+    assert_eq!(shown(Some(0), 990.), seen, "on the open ground");
+    assert_eq!(shown(Some(YARD), 990.), seen, "in a fenced yard");
+    assert_eq!(shown(Some(YARD + 1), 10.), nobody, "in the house");
+    assert_eq!(shown(None, 10.), nobody, "in a room that is unknown");
+    assert_eq!(shown(Some(-1), 10.), nobody, "in no room");
+    assert_eq!(shown(Some(0), 1010.), nobody, "far away");
+    // The view of its own lot has it on its floor, wherever it is.
+    let own = sim_frame(OTHER).unwrap();
+    assert_eq!(own.iter().map(|sim| sim.level).collect::<Vec<_>>(), [1]);
+    sim_models::clear(mounted.handle());
+    Ok(())
+}

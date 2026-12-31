@@ -450,17 +450,26 @@ fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraVi
 
 fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
     let readers = READERS.lock().ok()?;
-    let reader = readers.active.as_ref()?;
+    controller_pose(readers.active.as_ref()?).map(|(pose, centre)| read(pose, centre))
+}
+
+/// Position of the eye, for a caller that already holds the readers.
+pub(super) fn eye(reader: &Reader) -> Option<[f32; 3]> {
+    controller_pose(reader).map(|(pose, _)| pose.eye)
+}
+
+/// The pose of the active controller and the centre of its orbit.
+fn controller_pose(reader: &Reader) -> Option<(SavedCameraView, [f32; 3])> {
     if reader.camera_controller_type == cas::CONTROLLER {
         let pose = reader.applied_camera?;
-        return Some(read(pose, pose.target));
+        return Some((pose, pose.target));
     }
     if let Some(pose) = reader.camera_visibility.manual_pose() {
         // The free camera has no scripted orbit or independent sky projection.
-        return Some(read(pose, pose.target));
+        return Some((pose, pose.target));
     }
     let pose = reader.applied_camera?;
-    Some(read(pose, reader.camera_transition.centre(pose)))
+    Some((pose, reader.camera_transition.centre(pose)))
 }
 
 pub(crate) fn orientation() -> [f32; 2] {
