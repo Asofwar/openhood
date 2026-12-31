@@ -55,6 +55,19 @@ pub struct SavedCameraProjection {
 pub type GetSavedCameraV4 = unsafe extern "C" fn(*mut SavedCameraProjection) -> i32;
 pub const GET_SAVED_CAMERA_SYMBOL_V4: &[u8] = b"openhood_get_saved_camera_v4\0";
 
+/// `requests` counts what the scripts have asked of the camera. It also changes
+/// for a request that leaves the pose as it is, such as a look at a Sim that
+/// the camera is already on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct SavedCameraScene {
+    pub view: SavedCameraProjection,
+    pub requests: u32,
+}
+
+pub type GetSavedCameraV5 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V5: &[u8] = b"openhood_get_saved_camera_v5\0";
+
 /// Inward-facing unit planes in world coordinates. A point is inside a plane
 /// when the dot product with its first three entries plus the fourth is nonnegative.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,6 +117,31 @@ pub const GET_GROUND_IN_VIEW_SYMBOL_V1: &[u8] = b"openhood_ground_in_view_v1\0";
 /// Writes the world position of an object. Returns 1, or 0 without one.
 pub type GetObjectPositionV1 = extern "system" fn(u64, Option<&mut [f32; 3]>) -> i32;
 pub const GET_OBJECT_POSITION_SYMBOL_V1: &[u8] = b"openhood_object_position_v1\0";
+
+/// What holds the window's own camera, by the tuning of the main camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct CameraBoundsV1 {
+    /// Nearest and farthest distance to the target outside the map view.
+    pub distances: [f32; 2],
+    /// Least world height of the eye, or minus infinity where no ground is known.
+    pub lowest: f32,
+}
+
+impl Default for CameraBoundsV1 {
+    /// The values of the scripts before any tuning.
+    fn default() -> Self {
+        Self {
+            distances: [2.5, 30.],
+            lowest: f32::NEG_INFINITY,
+        }
+    }
+}
+
+/// Writes the bounds of a camera at this world pose. Returns 1, or 0 without a world.
+pub type GetCameraBoundsV1 =
+    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV1>) -> i32;
+pub const GET_CAMERA_BOUNDS_SYMBOL_V1: &[u8] = b"openhood_camera_bounds_v1\0";
 
 pub type GetWallCutawayFocusV1 = extern "C" fn() -> WallCutawayFocus;
 

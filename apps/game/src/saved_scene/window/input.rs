@@ -392,6 +392,14 @@ mod tests {
     }
 
     #[test]
+    fn enter_is_a_key() {
+        assert_eq!(
+            script("0 press Enter").steps[0].action,
+            Action::Key(Key::Enter, true)
+        );
+    }
+
+    #[test]
     fn keys_and_the_wheel_have_the_form_of_real_ones() {
         let mut player = Player::new(script(
             "0 move 0 0\n0 wheel -2\n0 press ctrl\n0 press Z\n0 release Z",

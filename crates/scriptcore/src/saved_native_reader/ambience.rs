@@ -299,6 +299,161 @@ pub extern "system" fn openhood_ground_in_view_v1(
     }
 }
 
+/// The bounds of the window's own camera: the zoom limits and the clearance of
+/// the main camera's tuning, and the ground under the eye.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_camera_bounds_v1(
+    view: Option<&crate::saved_camera::SavedCameraView>,
+    out: Option<&mut crate::saved_camera::CameraBoundsV1>,
+) -> i32 {
+    let (Some(view), Some(out)) = (view, out) else {
+        return 0;
+    };
+    let bounds = READERS.lock().ok().and_then(|mut readers| {
+        let reader = readers.active.as_mut()?;
+        let mut bounds = crate::saved_camera::CameraBoundsV1::default();
+        let mut clearance = MIN_EYE_HEIGHT;
+        if let Some(tuning) = reader.camera_tuning.get(&0) {
+            if let Some(&[near, _, far]) = tuning.values.get(49..=51) {
+                if near > 0. && near < far && far.is_finite() {
+                    bounds.distances = [near, far];
+                }
+            }
+            if let Some(&height) = tuning.values.get(46).filter(|v| v.is_finite()) {
+                clearance = height;
+            }
+        }
+        let ground = reader.ambience.as_mut().and_then(|world| {
+            let package = world.package.clone();
+            let sea = reader.routing.as_ref().and_then(|r| r.sea_level);
+            let lots = world.floor_lots.get_or_insert_with(|| {
+                read_floors(
+                    package.clone(),
+                    &reader.lot_ids,
+                    reader.global_object_group,
+                    sea,
+                )
+            });
+            let shown = lots
+                .iter()
+                .filter(|(_, floors, _)| over_lot(floors, view.eye))
+                .map(|(lot, floors, _)| Shown {
+                    floors,
+                    top: shown_level(package.as_deref(), *lot),
+                });
+            let terrain = reader.routing.as_ref().map(|routing| &routing.heightmap);
+            ground_below(view, terrain, shown)
+        });
+        if let Some(ground) = ground {
+            bounds.lowest = ground + clearance;
+        }
+        Some(bounds)
+    });
+    match bounds {
+        Some(bounds) => {
+            *out = bounds;
+            1
+        }
+        None => 0,
+    }
+}
+
+/// `kMainMinPosHeight` of the scripts.
+const MIN_EYE_HEIGHT: f32 = 0.5;
+
+/// Where a point is in the frame of a lot.
+fn in_lot(lot: &impl crate::scene_ray::FloorLot, point: [f32; 3]) -> [f32; 3] {
+    let ray = crate::scene_ray::Ray {
+        origin: point,
+        direction: [0., -1., 0.],
+        length: 1.,
+    };
+    ray.in_frame(lot.frame()).origin
+}
+
+fn over_lot(lot: &impl crate::scene_ray::FloorLot, point: [f32; 3]) -> bool {
+    let [x, _, z] = in_lot(lot, point);
+    let [width, depth] = lot.dimensions().map(|cells| cells as f32);
+    (0. ..=width).contains(&x) && (0. ..=depth).contains(&z)
+}
+
+/// World height that the eye of a camera must stay above: the terrain, or a
+/// shown floor that carries the target. A lot that shows a basement is open
+/// down to that level. `lots` are those under the eye.
+fn ground_below<L: crate::scene_ray::FloorLot>(
+    view: &crate::saved_camera::SavedCameraView,
+    terrain: Option<&impl crate::scene_ray::Terrain>,
+    lots: impl IntoIterator<Item = L>,
+) -> Option<f32> {
+    use crate::scene_ray::{lot_hit_where, terrain_hit, Ray, RAY_LENGTH};
+
+    let [x, _, z] = view.eye;
+    let down = |top: f32| Ray::view([x, top, z], [x, top - 1., z]);
+    let above = view.eye[1] + 0.9 * RAY_LENGTH;
+    let mut ground = terrain
+        .and_then(|terrain| Some((down(above)?, terrain)))
+        .and_then(|(ray, terrain)| Some(ray.at(terrain_hit(ray, terrain)?)[1]));
+    for lot in lots {
+        let [_, top] = lot.levels();
+        if top < 0 {
+            let [x, _, z] = in_lot(&lot, view.eye);
+            if let Some(floor) = lot.floor(top, [x, z]) {
+                ground = Some(floor as f32 + lot.frame().0[1]);
+            }
+            continue;
+        }
+        // Floors above the target do not carry what the camera looks at.
+        let floor = down(view.target[1]).and_then(|ray| {
+            let hit = lot_hit_where(ray, &lot, |level, _, _, _| level >= 0)?;
+            Some(ray.at(hit)[1])
+        });
+        ground = match (ground, floor) {
+            (Some(ground), Some(floor)) => Some(ground.max(floor)),
+            (ground, floor) => ground.or(floor),
+        };
+    }
+    ground
+}
+
+/// The floors and walls of the saved lots.
+fn read_floors(
+    package: Option<Arc<Package>>,
+    lots: &std::collections::BTreeSet<u64>,
+    global: u64,
+    sea: Option<f32>,
+) -> Vec<SceneLot> {
+    let Some(package) = package else {
+        return Vec::new();
+    };
+    let mut modes = HashMap::new();
+    lots.iter()
+        .filter(|&&lot| lot != global)
+        .filter_map(|&lot| {
+            let floors = crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()??;
+            // Audio keeps the floors when the walls cannot be read.
+            let walls = floors.wall_boxes(&mut modes).unwrap_or_else(|error| {
+                if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                    eprintln!("AMBIENCE_WALLS_FAIL lot={lot:016X} error={error:#}");
+                }
+                Vec::new()
+            });
+            Some((lot, floors, walls))
+        })
+        .collect()
+}
+
+/// The level that a lot shows. The floors above it are switched off.
+fn shown_level(package: Option<&Package>, lot: u64) -> Option<i32> {
+    package.and_then(|package| {
+        crate::display_levels::with_lot(
+            lot,
+            || super::display_level::load(package, lot),
+            |levels| levels.current,
+        )
+    })
+}
+
 /// Where the view ray first meets the terrain or a lot floor. The ray is
 /// cast again only when the camera moves; otherwise the last hit holds.
 fn scene_hit(
@@ -311,40 +466,15 @@ fn scene_hit(
     use crate::scene_ray::{self, MOVE_TOLERANCE};
 
     let lots = floor_lots.get_or_insert_with(|| {
-        let Some(package) = package else {
-            return Vec::new();
-        };
         let sea = probe.routing.and_then(|routing| routing.sea_level);
-        let mut modes = HashMap::new();
-        probe
-            .lots
-            .iter()
-            .filter(|&&lot| lot != probe.global)
-            .filter_map(|&lot| {
-                let floors = crate::save_handles::puddle_lot(package.clone(), lot, sea).ok()??;
-                // Audio keeps the floors when the walls cannot be read.
-                let walls = floors.wall_boxes(&mut modes).unwrap_or_else(|error| {
-                    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-                        eprintln!("AMBIENCE_WALLS_FAIL lot={lot:016X} error={error:#}");
-                    }
-                    Vec::new()
-                });
-                Some((lot, floors, walls))
-            })
-            .collect()
+        read_floors(package, probe.lots, probe.global, sea)
     });
     // Each lot's floors above its shown level are switched off.
     let shown: Vec<Shown<'_>> = lots
         .iter()
         .map(|(lot, floors, _)| Shown {
             floors,
-            top: probe.package.and_then(|package| {
-                crate::display_levels::with_lot(
-                    *lot,
-                    || super::display_level::load(package, *lot),
-                    |levels| levels.current,
-                )
-            }),
+            top: shown_level(probe.package, *lot),
         })
         .collect();
     // The ray is cast again when the camera moves, a lot changes the level
@@ -690,6 +820,64 @@ impl AmbienceHost for Voices<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_eye_stays_above_a_hill_the_floor_of_the_target_and_a_shown_basement() {
+        use crate::saved_camera::SavedCameraView;
+        use crate::scene_ray::{FloorLot, Terrain};
+        /// Ground at 5 m that rises by half a metre a metre from x = 50 on.
+        struct Hill;
+        impl Terrain for Hill {
+            fn spacing(&self) -> f32 {
+                10.
+            }
+            fn vertices(&self) -> [usize; 2] {
+                [11, 11]
+            }
+            fn height(&self, column: usize, _: usize) -> Option<f32> {
+                Some(5. + (column as f32 * 10. - 50.).max(0.) / 2.)
+            }
+        }
+        /// Levels of 3 m, the ground floor 1 m above the ground.
+        struct House {
+            top: i32,
+        }
+        impl FloorLot for House {
+            fn dimensions(&self) -> [u32; 2] {
+                [20, 20]
+            }
+            fn levels(&self) -> [i32; 2] {
+                [-1, self.top]
+            }
+            fn floor(&self, level: i32, _: [f32; 2]) -> Option<f64> {
+                Some(f64::from(1 + 3 * level))
+            }
+            fn has_floor(&self, _: i32, [x, _]: [i32; 2], _: u8) -> bool {
+                x < 10
+            }
+            fn frame(&self) -> ([f32; 3], f32) {
+                ([10., 5., 10.], 0.)
+            }
+        }
+        let ground = |eye, target, lots: Vec<House>| {
+            assert!(lots.iter().all(|lot| over_lot(lot, eye)));
+            let view = SavedCameraView { eye, target };
+            ground_below(&view, Some(&Hill), lots).unwrap()
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} is not {b}");
+        // The eye may already be in the hill.
+        for y in [40., 8.] {
+            near(ground([72.3, y, 50.4], [50., 6., 50.], Vec::new()), 16.15);
+        }
+        let house = |top| vec![House { top }];
+        let inside = [14.3, 7., 14.4];
+        near(ground(inside, [15., 10., 14.], house(1)), 9.);
+        near(ground(inside, [15., 7., 14.], house(1)), 6.);
+        // No floor here, only the garden.
+        near(ground([24.3, 7., 14.4], [15., 10., 14.], house(1)), 5.);
+        near(ground(inside, [15., 4., 14.], house(-1)), 3.);
+        assert!(!over_lot(&House { top: 0 }, [9., 7., 14.]));
+    }
 
     #[test]
     fn the_view_ray_stops_at_the_ground_or_the_wall_in_front_of_it() {

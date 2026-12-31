@@ -414,3 +414,35 @@ fn a_zoom_requested_during_a_move_of_the_eye_changes_where_the_move_ends() {
         );
     });
 }
+
+/// A second click on the portrait of a Sim that sits still asks for the view
+/// the camera already has. The window must hear of it all the same.
+#[test]
+fn a_request_for_the_view_the_camera_has_is_counted() {
+    let requests = || {
+        let mut scene = crate::saved_camera::SavedCameraScene::default();
+        // SAFETY: the output lives through the call.
+        #[allow(unsafe_code)]
+        let status = unsafe { camera::openhood_get_saved_camera_v5(&mut scene) };
+        assert_eq!(status, 1);
+        (scene.view.optics.pose, scene.requests)
+    };
+    mounted(|| {
+        scene(6.);
+        let (pose, first) = requests();
+        second();
+        assert_eq!(requests(), (pose, first), "no request, no count");
+        camera::travel::request(None, pose.target, 1., true);
+        assert_eq!(requests(), (pose, first + 1));
+        camera::travel::request(None, pose.target, 1., true);
+        assert_eq!(requests(), (pose, first + 2), "the move is under way");
+        second();
+        second();
+        assert_eq!(requests(), (pose, first + 2), "the camera stays");
+        lerp(6., -100., -100., 0.);
+        assert_eq!(requests().1, first + 3);
+        reader(|r| r.camera_controls.locked = true);
+        camera::travel::request(None, [9., 0., 0.], 1., true);
+        assert_eq!(requests().1, first + 3, "a locked camera refuses");
+    });
+}

@@ -233,6 +233,8 @@ pub struct LotCamera {
     yaw: f32,
     pitch: f32,
     focus_distance: f32,
+    /// Nearest and farthest distance to the target, unless the camera flies free.
+    distances: Option<[f32; 2]>,
     projection: LotProjection,
     clear_noon_fog: Option<ClearNoonFog>,
     clear_noon_sky: Option<SkyGradient>,
@@ -296,6 +298,7 @@ impl LotCamera {
             } else {
                 1.
             },
+            distances: None,
             projection: LotProjection::Preview,
             clear_noon_fog: None,
             clear_noon_sky: None,
@@ -327,8 +330,26 @@ impl LotCamera {
         self.eye += travel.normalize_or_zero() * meters;
     }
 
+    /// Makes [`Self::dolly`] keep the target and stay within these distances to it.
+    pub fn keep_target(&mut self, distances: [f32; 2]) {
+        self.distances = Some(distances);
+    }
+
+    /// Distance to the target.
+    pub fn distance(&self) -> f32 {
+        self.focus_distance
+    }
+
     /// Moves along the current line of sight.
     pub fn dolly(&mut self, meters: f32) {
+        let mut meters = meters;
+        if let Some([near, far]) = self.distances {
+            // A view from outside the limits, such as the map, does not jump into them.
+            let now = self.focus_distance;
+            let next = (now - meters).clamp(near.min(now), far.max(now));
+            meters = now - next;
+            self.focus_distance = next;
+        }
         self.eye += self.direction() * meters;
     }
 
@@ -4660,6 +4681,27 @@ mod camera_tests {
             select_base_world(save, &sources, &installed(&ambiguous)),
             (Some(sources[1].as_path()), Some(1))
         );
+    }
+
+    #[test]
+    fn the_wheel_keeps_the_target_and_the_distances_to_it() {
+        let target = Vec3::new(3., 1., 4.);
+        let mut camera = LotCamera::facing(Vec3::new(9., 8., 10.), target);
+        camera.keep_target([2.5, 30.]);
+        let turn = |camera: &mut LotCamera, meters| {
+            (0..40).for_each(|_| camera.dolly(meters));
+            assert!((camera.eye + camera.direction() * camera.distance()).distance(target) < 1e-3);
+            camera.eye.distance(target)
+        };
+        assert!((turn(&mut camera, 0.88) - 2.5).abs() < 1e-3);
+        assert!((turn(&mut camera, -0.88) - 30.).abs() < 1e-3);
+        // The map view is farther away. The wheel leaves it without a jump.
+        let mut map = LotCamera::facing(target + Vec3::new(0., 350., 1.), target);
+        map.keep_target([2.5, 30.]);
+        map.dolly(-0.88);
+        assert!((map.eye.distance(target) - 350.).abs() < 0.01);
+        map.dolly(0.88);
+        assert!((map.eye.distance(target) - 349.12).abs() < 0.01);
     }
 
     #[test]

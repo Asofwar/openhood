@@ -85,6 +85,7 @@ pub(crate) fn lerp(zoom: f32, pitch: f32, yaw: f32, seconds: f32) {
             record_unimplemented_in(reader, LERP);
             return;
         }
+        super::count_request(reader);
         let enabled = match travel::redirect(reader, package.as_deref(), [zoom, pitch, yaw]) {
             Some(map) => {
                 reader.camera_transition.cancel();
@@ -141,6 +142,7 @@ fn request(seconds: f32, exit: Option<(f32, f32)>) {
                 (reenter, redirected) = (map, true);
             }
         }
+        super::count_request(reader);
         (reader.handle, !enabled && reenter, redirected)
     };
 
