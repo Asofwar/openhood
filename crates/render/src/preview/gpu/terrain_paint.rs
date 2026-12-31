@@ -420,6 +420,42 @@ impl LocalPaint {
     }
 }
 
+impl TerrainPaintGpu {
+    pub(super) fn update_light_map(
+        &self,
+        queue: &Queue,
+        layer: u32,
+        mips: &[PreparedTexture],
+    ) -> Result<()> {
+        let ground = self.ground.as_ref().filter(|_| self.light_maps);
+        let texture = ground
+            .context("the ground has no light maps")?
+            .light_maps
+            .texture();
+        ensure!(
+            layer < texture.depth_or_array_layers()
+                && mips.len() == texture.mip_level_count() as usize
+                && (0..).zip(mips).all(|(level, mip)| {
+                    let size = texture.size().mip_level_size(level, texture.dimension());
+                    mip.size == [size.width, size.height]
+                }),
+            "a light map of the ground changed its size"
+        );
+        for (level, mip) in (0..).zip(mips) {
+            world_terrain::write_slice(
+                queue,
+                texture,
+                level,
+                layer,
+                mip.size,
+                mip.row_pitch,
+                &mip.data,
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn upload(
     gpu: (&Device, &Queue),
     layout: &BindGroupLayout,

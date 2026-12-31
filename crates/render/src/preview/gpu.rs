@@ -641,6 +641,17 @@ impl GpuMesh {
         }
     }
 
+    /// Replaces one light map of the world terrain, counted in the order of its origins.
+    pub fn update_world_light_map(
+        &self,
+        queue: &Queue,
+        layer: u32,
+        mips: &[PreparedTexture],
+    ) -> Result<()> {
+        let paint = self.terrain_paint.as_ref().context("no terrain paint")?;
+        paint.update_light_map(queue, layer, mips)
+    }
+
     /// Marks authored mirror parts using the Sharp color mode.
     pub fn set_mirror_parts(&mut self, parts: &[usize], cube: Option<Arc<GpuCube>>) -> Result<()> {
         self.set_mirror_parts_with_mode(parts, cube, MirrorMode::Sharp)

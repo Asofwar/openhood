@@ -670,6 +670,13 @@ struct WorldPaintSample {
     // Lighting multiplier for the mapped world color, with an enable flag in W.
     mapped_lighting: vec4<f32>,
     far_world: bool,
+    // Light of the lamps at night.
+    glow: vec3<f32>,
+}
+
+// The color of the light map is the light of the lamps at night.
+fn lamp_glow(light: vec3<f32>) -> vec3<f32> {
+    return light * sunlight.diffuse_probe.w;
 }
 
 fn far_terrain_normal(sampled: vec4<f32>) -> vec3<f32> {
@@ -699,8 +706,7 @@ fn sample_far_world(
         let light = textureSampleGrad(
             world_far_lights, world_composite_sampler, uv, light_layer, dx, dy,
         );
-        // The color of this map is the light of the street lamps at night.
-        glow = light.rgb * sunlight.diffuse_probe.w;
+        glow = lamp_glow(light.rgb);
         if use_far_light {
             world_visibility = far_light_visibility(input.world, light.a, input.far_light_weight);
         }
@@ -724,7 +730,9 @@ fn sample_far_world(
         let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
         mapped_lighting = vec4(lighting + glow, 1.0);
     }
-    return WorldPaintSample(color, ordinary_visibility - world_visibility, mapped_lighting, true);
+    return WorldPaintSample(
+        color, ordinary_visibility - world_visibility, mapped_lighting, true, glow,
+    );
 }
 
 fn min_footprint(gradient: vec2<f32>, minimum: f32) -> vec2<f32> {
@@ -777,10 +785,18 @@ fn sample_world_paint(
                     color = mix(color, source.rgb, clamp(4.0 * (source.a + mask), 0.0, 1.0));
                 }
             }
-            return WorldPaintSample(color * world_paint.shape.z, 0.0, vec4(0.0), false);
+            let light_layer = world_paint.light_layers[index];
+            var glow = vec3(0.0);
+            if light_layer != 0xffffffffu && sunlight.diffuse_probe.w > 0.0 {
+                glow = lamp_glow(textureSampleGrad(
+                    world_far_lights, world_composite_sampler, chunk_uv, light_layer,
+                    composite_dx, composite_dy,
+                ).rgb);
+            }
+            return WorldPaintSample(color * world_paint.shape.z, 0.0, vec4(0.0), false, glow);
         }
     }
-    return WorldPaintSample(base, 0.0, vec4(0.0), false);
+    return WorldPaintSample(base, 0.0, vec4(0.0), false, vec3(0.0));
 }
 
 struct TerrainPaintSample {
@@ -804,7 +820,8 @@ fn sample_terrain_paint(
             return TerrainPaintSample(vec4(0.0, 0.0, 0.0, 1.0), vec3(0.0), mapped_light, true);
         }
         return TerrainPaintSample(
-            vec4(world.color, 1.0), world.color * world.visibility_subtraction, vec3(0.0), true,
+            vec4(world.color, 1.0), world.color * world.visibility_subtraction,
+            world.color * world.glow, true,
         );
     }
     let meters = input.world.xz;
@@ -841,10 +858,12 @@ fn sample_terrain_paint(
     if world.mapped_lighting.w != 0.0 {
         // Light the mapped world contribution separately from the local paint.
         let painted_color = vec4(color.rgb - visible_world, color.a);
-        let mapped_light = visible_world * world.mapped_lighting.rgb;
+        let mapped_light = visible_world * world.mapped_lighting.rgb + painted_color.rgb * world.glow;
         return TerrainPaintSample(painted_color, vec3(0.0), mapped_light, world.far_world);
     }
-    return TerrainPaintSample(color, visible_world * world.visibility_subtraction, vec3(0.0), world.far_world);
+    return TerrainPaintSample(
+        color, visible_world * world.visibility_subtraction, color.rgb * world.glow, world.far_world,
+    );
 }
 
 @fragment
