@@ -4,8 +4,8 @@ use oh_formats::rcol::{Blend, Mesh, MeshPart};
 use oh_render::preview::{
     prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, Instance, InstanceBatch,
     InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
-    SceneBatches, SceneInstances, SceneLight, SceneRenderer, SeaMaterialSource, SeaProfile,
-    StaticBatch, WaterLight,
+    SceneBatches, SceneInstances, SceneLight, SceneRenderer, SceneSurface, SeaMaterialSource,
+    SeaProfile, StaticBatch, WaterLight,
 };
 
 const CORNERS: [[f32; 2]; 4] = [[-9., -9.], [9., -9.], [9., 9.], [-9., 9.]];
@@ -348,6 +348,49 @@ fn a_pond_and_the_sea_take_the_light_of_the_hour() -> Result<()> {
         };
         let [facing, turned] = [sided([0., 0., -1.])?, sided([0., 0., 1.])?];
         assert!(facing[2] > turned[2] + 0.1, "{facing:?} {turned:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_material_has_its_own_factor_and_holes() -> Result<()> {
+    let stage = stage()?;
+    let (device, queue, preview) = (&stage.device, &stage.queue, &stage.preview);
+    let wall = preview.upload_image(device, queue, &texel([0, 188, 0, 255]));
+    let pane = preview.upload_image(device, queue, &texel([188, 188, 188, 51]));
+    let shot = |style| {
+        let slots = [(&wall, None, SceneSurface::Object), (&pane, None, style)];
+        let images = preview.bind_scene_images(device, slots);
+        let mesh = prepare_mesh(&room([0., 0., 1.]))?;
+        let mesh = preview.upload(device, &mesh, &images, &[Some(0), Some(1)])?;
+        let objects = SceneInstances {
+            buffer: &InstanceBuffer::new(device, 1)?,
+            transforms: &[Instance::new([0.; 3], 1., 0.)],
+            batches: &[InstanceBatch {
+                mesh: &mesh,
+                instances: 0..1,
+                opacity: 1.,
+            }],
+            individual_draws: false,
+        };
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: Some(objects),
+        };
+        stage.shot(&scene, [0., 0., 5.], [0.; 3], None)
+    };
+    let material = |color, cutoff| shot(SceneSurface::Material { color, cutoff });
+    let behind = shot(SceneSurface::Object)?;
+    assert_eq!((behind[0], behind[2]), (0., 0.));
+    // The map alone would leave a hole. The material decides.
+    let white = material([1.; 3], 0.)?;
+    assert!(white[0] > 0.05, "{white:?}");
+    assert_eq!(material([1.; 3], 51. / 255.)?, white);
+    assert_eq!(material([1.; 3], 52. / 255.)?, behind);
+    let wilted = material([0.5, 0.25, 0.], 0.)?;
+    for (value, expected) in wilted.iter().zip([0.5, 0.25, 0.]) {
+        assert!((value - white[0] * expected).abs() < 0.01, "{wilted:?}");
     }
     Ok(())
 }

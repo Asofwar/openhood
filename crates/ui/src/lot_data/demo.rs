@@ -383,6 +383,7 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             geometry_states: Box::default(),
             lit_room: None,
             glow: None,
+            diffuse_uses: Default::default(),
             mesh: prepare_mesh(&mesh)?,
             placement_diffuse: vec![false; palette.len()],
             mirror_parts: Vec::new(),
