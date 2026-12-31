@@ -227,6 +227,9 @@ fn begin_follow(guid: u64, offset: [f32; 3], duration: f32) {
     }
 }
 
+/// Metres that a height of a view may differ by for its rounding alone.
+const ROUNDING: f32 = 1e-3;
+
 /// True when the current target became invalid and needs a stop event
 /// after the reader lock is released.
 pub(super) fn update_follow(reader: &mut Reader) -> bool {
@@ -241,10 +244,15 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     };
     // A view of the sky has its target above the centre that follows.
     let centre = reader.camera_transition.centre(camera);
-    if follow.closing || centre == target && reader.camera_travel.is_none() {
+    if follow.closing || !reader.camera_controls.stairs && travel::redirect_to(reader, target) {
         return false;
     }
-    if !reader.camera_controls.stairs && travel::redirect_to(reader, target) {
+    let sight = std::array::from_fn(|i| camera.eye[i] - centre[i]);
+    let target = travel::follow_centre(reader, target, sight);
+    // The height comes from a sum that rounds anew at each step.
+    let there = [centre[0], centre[2]] == [target[0], target[2]]
+        && (centre[1] - target[1]).abs() <= ROUNDING;
+    if there && reader.camera_travel.is_none() {
         return false;
     }
     let moved = |point: [f32; 3]| std::array::from_fn(|i| target[i] + (point[i] - centre[i]));
@@ -482,11 +490,15 @@ pub extern "system" fn openhood_walk_camera_v1() {
     PLAYER_WALKS.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Returns whether the player has walked since the last call.
+fn forget_walk() -> bool {
+    PLAYER_WALKS.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// As in the original, a walk ends the move to a place and the follow, but not
 /// a change of the distance or the turn. Returns whether a follow has to end.
 fn take_walk(reader: &mut Reader) -> bool {
-    let walks = PLAYER_WALKS.swap(false, std::sync::atomic::Ordering::AcqRel);
-    if !walks || reader.camera_controls.locked {
+    if !forget_walk() || reader.camera_controls.locked {
         return false;
     }
     reader.camera_travel = None;

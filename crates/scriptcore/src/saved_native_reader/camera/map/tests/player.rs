@@ -510,3 +510,69 @@ fn the_map_closes_for_a_follow_that_comes_near() -> anyhow::Result<()> {
         }
     })
 }
+
+#[test]
+fn a_walk_under_another_camera_keeps_the_follow() -> anyhow::Result<()> {
+    beside_an_object(|| {
+        for kind in [camera::cas::CONTROLLER, 5] {
+            start();
+            camera::enable_object_follow(11, [0.; 3]);
+            tick();
+            camera::controller::select(kind);
+            camera::openhood_walk_camera_v1();
+            frame(0.05);
+            camera::controller::select(camera::MAIN_CONTROLLER);
+            frame(0.05);
+            assert_eq!(followed(), 11, "{kind}");
+        }
+    })
+}
+
+/// The eye stands uphill of the Sim: the ground rises by 1 m for each 4 m of x.
+#[cfg(native_stubs)]
+#[test]
+fn a_follow_stays_above_a_slope_during_and_after_the_move() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let sim = [2., 0.5, 8.];
+    let world = NativeObjects::from_saved([object(11, Some(sim))])?;
+    let routing = crate::saved_world_routing::routing_fixture(0, false);
+    let _mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        1,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )?;
+    let mut values = tuned();
+    (values[45], values[46], values[88]) = (1.75, 0.5, 0.6);
+    camera::load_tuning(0, Some(Some(values)), 1);
+    camera::set_position_and_target([12., 4., 8.], [4., 3.5, 8.]);
+    camera::travel::request(None, sim, 1., true);
+    let end = || reader(|r| camera::travel::end(r).unwrap());
+    let asked = end();
+    camera::enable_object_follow(11, [0.; 3]);
+    frame(0.01);
+    // The Sim stands still, so the follow leaves the end of the move alone.
+    let heights = end();
+    assert_near(heights.eye, asked.eye, 1e-3);
+    // The target is 1.75 m above the Sim, and 0.55 m more for the slope.
+    assert_near(heights.target, [2., 2.8, 8.], 1e-3);
+    assert_near(heights.eye, [10., 3.3, 8.], 1e-3);
+    tick();
+    let stands = game();
+    assert_near(stands.target, heights.target, 1e-3);
+    assert_near(stands.eye, heights.eye, 1e-3);
+    frame(0.05);
+    assert_eq!(game(), stands);
+    // Uphill the ground raises the view more, and the way back lowers it again.
+    let walk = |x: f32| {
+        reader(|r| r.camera_follow.as_mut().unwrap().offset[0] = x);
+        frame(0.05);
+        game()
+    };
+    assert_near(walk(2.).eye, [12., 3.8, 8.], 1e-3);
+    assert_near(walk(0.).eye, stands.eye, 1e-3);
+    Ok(())
+}

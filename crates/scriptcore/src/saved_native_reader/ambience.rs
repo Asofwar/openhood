@@ -326,28 +326,7 @@ pub extern "system" fn openhood_camera_bounds_v2(
                 clearance = height;
             }
         }
-        let ground = reader.ambience.as_ref().and_then(|world| {
-            let package = world.package.clone();
-            let sea = reader.routing.as_ref().and_then(|r| r.sea_level);
-            let lots = world.floor_lots.get_or_init(|| {
-                read_floors(
-                    package.clone(),
-                    &reader.lot_ids,
-                    reader.global_object_group,
-                    sea,
-                )
-            });
-            let shown = lots
-                .iter()
-                .filter(|(_, floors, _)| over_lot(floors, view.eye))
-                .map(|(lot, floors, _)| Shown {
-                    floors,
-                    top: shown_level(package.as_deref(), *lot),
-                });
-            let terrain = reader.routing.as_ref().map(|routing| &routing.heightmap);
-            ground_below(view, terrain, shown)
-        });
-        if let Some(ground) = ground {
+        if let Some(ground) = eye_ground(reader, view) {
             bounds.lowest = ground + clearance;
         }
         Some(bounds)
@@ -359,6 +338,34 @@ pub extern "system" fn openhood_camera_bounds_v2(
         }
         None => 0,
     }
+}
+
+/// What the eye of a view must stay above in the active world.
+pub(super) fn eye_ground(
+    reader: &Reader,
+    view: &crate::saved_camera::SavedCameraView,
+) -> Option<f32> {
+    let routing = reader.routing.as_ref();
+    let world = reader.ambience.as_ref();
+    let package = world.and_then(|world| world.package.as_deref());
+    let lots = world.map_or(&[][..], |world| {
+        world.floor_lots.get_or_init(|| {
+            read_floors(
+                world.package.clone(),
+                &reader.lot_ids,
+                reader.global_object_group,
+                routing.and_then(|r| r.sea_level),
+            )
+        })
+    });
+    let shown = lots
+        .iter()
+        .filter(|(_, floors, _)| over_lot(floors, view.eye))
+        .map(|(lot, floors, _)| Shown {
+            floors,
+            top: shown_level(package, *lot),
+        });
+    ground_below(view, routing.map(|routing| &routing.heightmap), shown)
 }
 
 /// `kMainMinPosHeight` of the scripts.

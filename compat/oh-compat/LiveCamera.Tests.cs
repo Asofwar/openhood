@@ -121,6 +121,15 @@ public static class LiveCameraTests
         Sims3.SimIFace.Simulator.RunTasks();
         Require(Camera.Calls == 0, "no call without a Sim");
         PlumbBob.SelectedActor = LotManager.Actors[0];
+        foreach (var other in new[] { Sims3.SimIFace.CameraControllerType.CAS, Sims3.SimIFace.CameraControllerType.Video })
+        {
+            Sims3.SimIFace.CameraController.Type = other;
+            Show(camera);
+            Sims3.SimIFace.Simulator.RunTasks();
+            Sims3.SimIFace.CameraController.Type = Sims3.SimIFace.CameraControllerType.Main;
+            Sims3.SimIFace.Simulator.RunTasks();
+            Require(Camera.Calls == 0, "no call under another camera, nor after it");
+        }
         Show(camera);
         Show(camera);
         Require(Sims3.SimIFace.Simulator.Tasks.Count == 1 && Camera.Calls == 0, "one call, from a script task");
@@ -271,6 +280,9 @@ public static class LiveCameraTests
             && gameplay.GetType("Sims3.Gameplay.Core.LotManager", true).GetProperty("Actors", Any) != null, "the Sims");
         Require(sim.GetProperty("SimDescription", Any) != null && sim.GetProperty("ObjectId", Any) != null
             && description.GetProperty("FullName", Any) != null && description.GetProperty("FirstName", Any) != null, "the name");
+        var controller = simInterface.GetType("Sims3.SimIFace.CameraController", true)
+            .GetMethod("GetControllerType", Type.EmptyTypes).ReturnType;
+        Require((int)Enum.Parse(controller, "Main") == 1, "the main camera");
         Require(simInterface.GetType("Sims3.SimIFace.ObjectGuid", true).GetField("mValue", Any) != null
             && simInterface.GetType("Sims3.SimIFace.Simulator", true).GetMethod("AddObject", new[] { typeof(object) }) != null
             && gameplay.GetType("Sims3.Gameplay.OneShotFunctionTask", true)
@@ -327,6 +339,14 @@ namespace Sims3.SimIFace
     public struct ObjectGuid
     {
         public ulong mValue;
+    }
+
+    public enum CameraControllerType { Fly, Main, MainOld, Debug, CAS, Video }
+
+    public static class CameraController
+    {
+        public static CameraControllerType Type = CameraControllerType.Main;
+        public static CameraControllerType GetControllerType() { return Type; }
     }
 
     public static class Simulator

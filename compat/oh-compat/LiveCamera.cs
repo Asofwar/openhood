@@ -175,6 +175,10 @@ namespace OpenHood.Compat
         {
             bool pressed = toPlayed;
             toPlayed = false;
+            // Create-a-Sim and the photo mode have cameras of their own. The move
+            // would start from their view and run after them.
+            if (pressed && !MainCamera())
+                return;
             // The Sim can leave between the request and the task.
             object sim = pressed ? Played() : Find();
             // A click on a portrait leaves a Sim outside the world alone as well.
@@ -206,6 +210,12 @@ namespace OpenHood.Compat
                 if (sim != null && (name == null ? Id(sim) == joined : Named(sim)))
                     return sim;
             return null;
+        }
+
+        private bool MainCamera()
+        {
+            return simInterface.GetType("Sims3.SimIFace.CameraController", true)
+                .GetMethod("GetControllerType", Type.EmptyTypes).Invoke(null, null).ToString() == "Main";
         }
 
         private object Played()

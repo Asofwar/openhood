@@ -603,7 +603,18 @@ impl Viewport {
                 self.keyboard_floors = true;
                 self.floors_below_roof = self.floors_below_roof.saturating_sub(1);
                 self.view_revision += 1;
-            } else if input.key_pressed(egui::Key::F) {
+            } else if input.events.iter().any(|event| {
+                // A held key must not begin the follow again and again.
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::F,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            }) {
                 // The scripts move the camera and choose the storey.
                 self.find_sim = true;
                 self.floors_below_roof = 0;
@@ -3429,6 +3440,16 @@ pub(super) mod tests {
             assert_eq!(viewport.floors_below_roof, 0);
             assert_eq!(viewport.follow_game(Some(live(302, 0))), Some(live(302, 0)));
         }
+    }
+
+    #[test]
+    fn a_held_key_of_the_played_sim_asks_once() {
+        let ctx = egui::Context::default();
+        let mut viewport = Viewport::default();
+        send_key(&ctx, &mut viewport, press(egui::Key::F));
+        assert!(std::mem::take(&mut viewport.find_sim));
+        send_key(&ctx, &mut viewport, press(egui::Key::F));
+        assert!(!viewport.find_sim);
     }
 
     #[test]
