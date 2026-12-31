@@ -2,11 +2,15 @@
 //! readiness and controller state. GPU resources live only as long as this lot.
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     ffi::c_void,
     io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{ensure, Context, Result};
@@ -141,13 +145,13 @@ struct Collector<'a> {
     error: Option<anyhow::Error>,
 }
 
-extern "system" fn need_model(context: *mut c_void, guid: u64, handle: u32) -> i32 {
+pub(super) extern "system" fn need_model(context: *mut c_void, guid: u64, handle: u32) -> i32 {
     // SAFETY: read_frame lends the collector for this synchronous visit only.
     let state = unsafe { &*context.cast::<Collector<'_>>() };
     i32::from(!(state.active)(handle, guid))
 }
 
-extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
+pub(super) extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
     receive(context, actor, None);
 }
 
@@ -361,6 +365,50 @@ fn read_frame(
     active: &dyn Fn(u32, u64) -> bool,
     waits: &dyn Fn(i32, [f32; 3]) -> bool,
 ) -> Result<(BTreeMap<u32, Input>, Stats)> {
+    collect(active, waits, |context| source.visit(lot, context))
+}
+
+impl Source {
+    fn visit(self, lot: u64, context: *mut c_void) -> i32 {
+        match self {
+            Source::V2(visit) => visit(lot, Some(need_model), Some(accept), context),
+            Source::V3(visit) => visit(lot, Some(need_model), Some(accept_live), context),
+            Source::V4(visit) => visit(lot, Some(need_model), Some(accept_complete), context),
+            Source::V5(visit) => visit(lot, Some(need_model), Some(accept_faded), context),
+            Source::V6(visit) => visit(lot, Some(need_model), Some(accept_ghostly), context),
+            Source::V7(visit) => visit(lot, Some(need_model), Some(accept_reaching), context),
+        }
+    }
+}
+
+/// Reads one model from a visitor. This deforms the model, which takes most of
+/// a second, so it belongs on a worker. Nothing is returned if the visitor no
+/// longer names this model or nobody needs it any more.
+fn fetch(
+    (handle, guid): (u32, u64),
+    stop: &AtomicBool,
+    visit: impl FnOnce(*mut c_void) -> i32,
+) -> Result<Option<portrait::Packed>> {
+    let asked = Cell::new(false);
+    let held = |id, owner| {
+        let wanted = (id, owner) == (handle, guid) && !stop.load(Ordering::Relaxed);
+        asked.set(asked.get() || wanted);
+        !wanted
+    };
+    let (mut inputs, _) = collect(&held, &|_, _| false, visit)?;
+    if !asked.get() {
+        return Ok(None);
+    }
+    let model = inputs.remove(&handle).and_then(|input| input.model);
+    model.context("its model was not supplied")?.map(Some)
+}
+
+/// Runs a visitor whose callbacks are those of this module.
+fn collect(
+    active: &dyn Fn(u32, u64) -> bool,
+    waits: &dyn Fn(i32, [f32; 3]) -> bool,
+    visit: impl FnOnce(*mut c_void) -> i32,
+) -> Result<(BTreeMap<u32, Input>, Stats)> {
     let mut collector = Collector {
         waits,
         active,
@@ -369,15 +417,7 @@ fn read_frame(
         stats: Stats::default(),
         error: None,
     };
-    let context = std::ptr::from_mut(&mut collector).cast();
-    let count = match source {
-        Source::V2(visit) => visit(lot, Some(need_model), Some(accept), context),
-        Source::V3(visit) => visit(lot, Some(need_model), Some(accept_live), context),
-        Source::V4(visit) => visit(lot, Some(need_model), Some(accept_complete), context),
-        Source::V5(visit) => visit(lot, Some(need_model), Some(accept_faded), context),
-        Source::V6(visit) => visit(lot, Some(need_model), Some(accept_ghostly), context),
-        Source::V7(visit) => visit(lot, Some(need_model), Some(accept_reaching), context),
-    };
+    let count = visit(std::ptr::from_mut(&mut collector).cast());
     if let Some(error) = collector.error {
         return Err(error);
     }
@@ -405,6 +445,12 @@ pub(super) type ParticleAnchors = BTreeMap<u64, (u32, [f32; 3])>;
 pub(super) struct Scene {
     actors: BTreeMap<u32, Actor>,
     pub(super) pool_surface: Option<oh_scriptcore::sim_frame::GetPoolSurfaceV1>,
+    /// The Sims in the HUD. Their models come before those of all others.
+    pub(super) urgent: Vec<u64>,
+    /// The Sims that a photo waits for. Their models come before all others.
+    pub(super) photographed: Vec<u64>,
+    /// The Sims of the last frame whose first model is on its way.
+    awaited: Vec<u64>,
     private: private::Cache,
     pub(super) particle_anchors: ParticleAnchors,
     pipelines: Option<Pipelines>,
@@ -604,11 +650,20 @@ impl Scene {
         }))
     }
 
-    /// Whether the lot of this scene holds the model with this handle or is
-    /// preparing it.
+    /// Whether the lot of this scene holds the model with this handle.
     pub(super) fn holds(&self, handle: u32, guid: u64) -> bool {
         self.actors.get(&handle).is_some_and(|a| a.guid == guid)
-            || self.crowd.works_on(handle, guid)
+    }
+
+    /// Whether the lot of this scene is preparing the model with this handle.
+    /// Only its own frames take the result.
+    pub(super) fn prepares(&self, handle: u32, guid: u64) -> bool {
+        self.crowd.works_on(handle, guid)
+    }
+
+    /// Whether the first model of one of these Sims is on its way.
+    pub(super) fn awaits(&self, guids: &[u64]) -> bool {
+        guids.iter().any(|guid| self.awaited.contains(guid))
     }
 
     /// The current deformation, including actors outside the live frustum.
@@ -671,6 +726,7 @@ impl Scene {
         preview: &PreviewRenderer,
         selected: Option<u64>,
     ) -> Result<Option<Focus>> {
+        self.awaited.clear();
         let Some(source) = source else {
             self.particle_anchors.clear();
             for &id in self.actors.keys() {
@@ -678,58 +734,77 @@ impl Scene {
             }
             return Ok(None);
         };
-        let asking = self
-            .crowd
-            .asking(self.pipelines.as_ref().map(|p| &*p.colors));
+        // The frame takes no model itself, as the native side would deform it
+        // meanwhile. It notes which ones are absent, the nearest first.
+        let absent = RefCell::new(Vec::new());
         let (mut inputs, mut stats) = read_frame(
             source,
             lot_id,
             &|id, guid| {
-                self.actors.get(&id).is_some_and(|actor| actor.guid == guid)
-                    || asking.declines(id, guid)
+                let worn = self.actors.get(&id).is_some_and(|actor| actor.guid == guid);
+                if !worn && self.crowd.lacks(id, guid) {
+                    absent.borrow_mut().push((id, guid));
+                }
+                true
             },
             &|level, place| waits_for(lot, level, place),
         )?;
-        let asked = asking.asked.into_inner();
         self.tick = self
             .tick
             .checked_add(1)
             .context("Sim frame counter overflow")?;
         self.particle_anchors.clear();
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-        for (&id, input) in &mut inputs {
-            let packed = match input.model.take() {
-                Some(packed) => packed,
-                None if asked.contains(&id) => Err(anyhow::anyhow!("its model was not supplied")),
-                None => continue,
+        if self.crowd.has_room(&pipelines.colors) {
+            let rank = |guid| match guid {
+                _ if self.photographed.contains(&guid) => 0,
+                _ if self.urgent.contains(&guid) || selected == Some(guid) => 1,
+                _ => 2,
             };
-            match packed {
-                Ok(packed) => {
-                    self.crowd
-                        .start((id, input.guid), packed, lot, gpu, &pipelines.colors);
-                }
-                Err(error) => self.crowd.fail((id, input.guid), &error),
+            let next = absent.into_inner().into_iter();
+            // The first of the most urgent ones.
+            if let Some(id) = next.min_by_key(|&(_, guid)| rank(guid)) {
+                let read = move |stop: &AtomicBool| {
+                    fetch(id, stop, |context| source.visit(lot_id, context))
+                };
+                self.crowd
+                    .fetch(id, Box::new(read), lot, gpu, &pipelines.colors);
             }
         }
         // Work for an old look goes on while the Sim wears it.
         let named = |id: u32, guid: u64| inputs.get(&id).is_some_and(|i| i.guid == guid);
-        let actors = &self.actors;
-        let wanted =
-            |id: u32, guid: u64| named(id, guid) || actors.get(&id).is_some_and(|a| a.guid == guid);
-        if let Some((id, dressed)) = self.crowd.take(wanted) {
-            if let Err(error) = dressed.and_then(|dressed| {
-                Self::dress(
+        loop {
+            let actors = &self.actors;
+            let worn = |id, guid| actors.get(&id).is_some_and(|a| a.guid == guid);
+            let Some((id, done)) = self
+                .crowd
+                .take(|id, guid| named(id, guid) || worn(id, guid))
+            else {
+                break;
+            };
+            let dressed = match done {
+                Ok(dresser::Done::Fetched(packed)) => {
+                    if let Some(packed) = packed {
+                        self.crowd.start(id, packed, lot, gpu, &pipelines.colors);
+                    }
+                    continue;
+                }
+                Ok(dresser::Done::Dressed(dressed)) => Self::dress(
                     (&mut self.actors, &mut self.crowd),
                     id,
-                    dressed,
+                    *dressed,
                     pipelines,
                     lot,
                     gpu,
                     preview,
-                )
-            }) {
+                ),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = dressed {
                 self.crowd.fail(id, &error);
             }
+            // The upload of one look is enough for one frame.
+            break;
         }
         // Until a new look is ready, the Sim keeps the one it had.
         let worn: BTreeMap<u32, u32> = inputs
@@ -752,7 +827,11 @@ impl Scene {
         self.crowd.waiting = false;
         let dressed: std::collections::BTreeSet<u32> = worn.values().copied().collect();
         for (&id, input) in &inputs {
-            if !worn.contains_key(&id) && !self.crowd.failed(id) {
+            let failed = self.crowd.failed(id);
+            if !dressed.contains(&id) && (!failed || self.crowd.works_on(id, input.guid)) {
+                self.awaited.push(input.guid);
+            }
+            if !worn.contains_key(&id) && !failed {
                 self.crowd.waiting = true;
                 // Nobody waits for the model of a Sim that is not drawn, and
                 // an old look will do for now.

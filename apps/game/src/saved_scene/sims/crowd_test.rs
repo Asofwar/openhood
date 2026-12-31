@@ -1,12 +1,16 @@
 //! Many Sims, broken ones and changes of outfit on a lot without game data.
-use std::{collections::BTreeSet, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use oh_formats::types;
 use oh_render::preview::{prepare_mesh, CameraView, Influence};
 use oh_ui::lot_data::{demo, viewer::open_lot};
 
 use super::{portrait::elsewhere::Elsewhere, *};
-use crate::saved_scene::{SavedSceneRenderer, ASSET_BUDGET};
+use crate::saved_scene::{held_for_portraits, SavedSceneRenderer, ASSET_BUDGET};
 
 /// The type of rig keys whose models [`model`] builds. The instance selects
 /// the outfit.
@@ -77,9 +81,16 @@ struct Sim {
     place: [f32; 3],
 }
 
-thread_local! {
-    static SIMS: std::cell::RefCell<Vec<Sim>> = const { std::cell::RefCell::new(Vec::new()) };
-    static SENT: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+/// The frames and the workers look at the same Sims.
+static SIMS: Mutex<Vec<Sim>> = Mutex::new(Vec::new());
+/// The outfits whose models were sent.
+static SENT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Held by a test that wants the models to take long.
+static SLOW: Mutex<()> = Mutex::new(());
+
+fn locked<T>(list: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    list.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 extern "system" fn visit(
@@ -91,46 +102,46 @@ extern "system" fn visit(
     let (Some(need), Some(sink)) = (need, sink) else {
         return -1;
     };
-    SIMS.with_borrow(|sims| {
-        for sim in sims {
-            let key = |type_id| abi::SimKeyV1 {
-                type_id,
-                group: 0,
-                instance: u64::from(sim.outfit),
-            };
-            let model = abi::SimModelV2 {
-                rig: key(SYNTHETIC),
-                outfit: key(types::SIMO),
-                outfit_bytes: [].as_slice().into(),
-                meshes: [].as_slice().into(),
-                deltas: [].as_slice().into(),
-            };
-            let needed = need(context, sim.guid, sim.outfit) != 0;
-            if needed {
-                SENT.with_borrow_mut(|sent| sent.push(sim.outfit));
-            }
-            let actor = SimActorV5 {
-                base: SimActorV4 {
-                    base: SimActorV3 {
-                        base: SimActorV2 {
-                            guid: sim.guid,
-                            handle: sim.outfit,
-                            level: 1,
-                            world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], sim.place],
-                            status: abi::READY,
-                            samples: [].as_slice().into(),
-                            model: if needed { &model } else { std::ptr::null() },
-                        },
-                        rotations: [].as_slice().into(),
-                    },
-                    translations: [].as_slice().into(),
-                },
-                opacity: 1.,
-            };
-            sink(context, &actor);
+    let sims = locked(&SIMS).clone();
+    for sim in &sims {
+        let key = |type_id| abi::SimKeyV1 {
+            type_id,
+            group: 0,
+            instance: u64::from(sim.outfit),
+        };
+        let model = abi::SimModelV2 {
+            rig: key(SYNTHETIC),
+            outfit: key(types::SIMO),
+            outfit_bytes: [].as_slice().into(),
+            meshes: [].as_slice().into(),
+            deltas: [].as_slice().into(),
+        };
+        let needed = need(context, sim.guid, sim.outfit) != 0;
+        if needed {
+            drop(locked(&SLOW));
+            locked(&SENT).push(sim.outfit);
         }
-        sims.len() as i32
-    })
+        let actor = SimActorV5 {
+            base: SimActorV4 {
+                base: SimActorV3 {
+                    base: SimActorV2 {
+                        guid: sim.guid,
+                        handle: sim.outfit,
+                        level: 1,
+                        world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], sim.place],
+                        status: abi::READY,
+                        samples: [].as_slice().into(),
+                        model: if needed { &model } else { std::ptr::null() },
+                    },
+                    rotations: [].as_slice().into(),
+                },
+                translations: [].as_slice().into(),
+            },
+            opacity: 1.,
+        };
+        sink(context, &actor);
+    }
+    sims.len() as i32
 }
 
 /// An uncompressed DDS of 1024 by 1024.
@@ -208,7 +219,7 @@ impl Stage {
 
     /// One frame as the renderer draws it, seen from beside the first Sim.
     fn frame(&mut self, sims: &[Sim], selected: Option<u64>) -> Result<()> {
-        SIMS.set(sims.to_vec());
+        *locked(&SIMS) = sims.to_vec();
         let gpu = (&self.render.device, &self.render.queue);
         self.scene.prepare(
             Some(Source::V5(visit)),
@@ -429,9 +440,21 @@ fn only_the_sims_of_lots_that_are_not_shown_give_way() -> Result<()> {
 /// One frame in which the HUD asks for the portrait model of one Sim. Returns
 /// whether the model was sent and whether it is there.
 fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, bool)> {
-    let mut sent = false;
+    ask_beside(portraits, stage, outfit, |_, _| false)
+}
+
+/// [`ask`] while lots have the models that `open` tells.
+fn ask_beside(
+    portraits: &mut Elsewhere,
+    stage: &Stage,
+    outfit: u32,
+    open: impl Fn(u32, u64) -> bool,
+) -> Result<(bool, bool)> {
+    let sent = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&sent);
     portraits.refresh(
-        |need, sink, context| {
+        &[5],
+        move |_, context| {
             let key = |type_id| abi::SimKeyV1 {
                 type_id,
                 group: 0,
@@ -444,7 +467,8 @@ fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, b
                 meshes: [].as_slice().into(),
                 deltas: [].as_slice().into(),
             };
-            sent = need(context, 5, outfit) != 0;
+            let sent = need_model(context, 5, outfit) != 0;
+            asked.fetch_or(sent, Ordering::Relaxed);
             let actor = SimActorV2 {
                 guid: 5,
                 handle: outfit,
@@ -454,10 +478,10 @@ fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, b
                 samples: [].as_slice().into(),
                 model: if sent { &model } else { std::ptr::null() },
             };
-            sink(context, &actor);
+            accept(context, &actor);
             1
         },
-        |_, _| false,
+        open,
         stage.lot.character_assets(),
         (&stage.render.device, &stage.render.queue),
         &stage.render.preview,
@@ -465,7 +489,34 @@ fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, b
     (stage.render.device).poll(wgpu::PollType::wait_indefinitely())?;
     let mut models = Vec::new();
     portraits.publish([].into_iter(), &mut models);
-    Ok((sent, models.len() == 1))
+    Ok((sent.load(Ordering::Relaxed), models.len() == 1))
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_portrait_does_not_wait_for_a_lot_that_gets_no_frames() -> Result<()> {
+    const SHOWN: u64 = 1;
+    const OTHER: u64 = 2;
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let mut sims = row(1);
+    sims[0].guid = 5;
+    stage.frame(&sims, None)?;
+    let lot = open_courtyard(&stage.render, stage._folder.path())?;
+    let lot = std::mem::replace(&mut stage.lot, lot);
+    let scene = std::mem::take(&mut stage.scene);
+    assert!(scene.prepares(1, 5) && !scene.holds(1, 5));
+    let lots = BTreeMap::from([(OTHER, (Default::default(), lot, scene))]);
+    let mut portraits = Elsewhere::sharing(&stage.render.device, &stage.colors)?;
+    // While the lot is shown, its next frame brings the model.
+    let open = held_for_portraits(&lots, OTHER);
+    let asked = ask_beside(&mut portraits, &stage, 1, open)?;
+    assert_eq!(asked, (false, false));
+    let open = held_for_portraits(&lots, SHOWN);
+    let asked = ask_beside(&mut portraits, &stage, 1, open)?;
+    assert_eq!(asked, (true, true));
+    Ok(())
 }
 
 #[test]
@@ -520,9 +571,9 @@ fn one_broken_sim_costs_neither_the_frame_nor_the_others() -> Result<()> {
     // Without a mesh there is nothing to draw; without a texture there is.
     assert_eq!(stage.drawn(), [1, 3, 4]);
     // Nobody asks for the broken model in every frame.
-    SENT.take();
+    locked(&SENT).clear();
     stage.frame(&sims, None)?;
-    assert!(SENT.take().is_empty());
+    assert!(locked(&SENT).is_empty());
 
     // Good Sims that change into something broken keep what they wear.
     set(&NO_MESH, &[2, 11]);
@@ -583,7 +634,10 @@ fn a_sim_wears_the_old_outfit_until_the_new_one_is_ready() -> Result<()> {
     sims[0].outfit = 7;
     stage.frame(&sims, None)?;
     assert_eq!(stage.drawn(), [1], "the frame does not wait");
-    assert!(stage.scene.holds(7, sims[0].guid), "but the work goes on");
+    assert!(
+        stage.scene.prepares(7, sims[0].guid),
+        "but the work goes on"
+    );
     assert!(!stage.scene.nodes_pending(), "nor does the lot");
     for _ in 0..2000 {
         stage.frame(&sims, None)?;
@@ -594,6 +648,159 @@ fn a_sim_wears_the_old_outfit_until_the_new_one_is_ready() -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     }
     anyhow::bail!("the new outfit never came")
+}
+
+impl Stage {
+    /// Frames that do not wait, until the scene draws exactly these models.
+    /// No frame may draw anything but these or the `old` ones.
+    fn draw_only(&mut self, sims: &[Sim], old: &[u32], new: &[u32]) -> Result<()> {
+        for _ in 0..5000 {
+            self.frame(sims, None)?;
+            let drawn = self.drawn();
+            if drawn == new {
+                return Ok(());
+            }
+            assert_eq!(drawn, old, "neither the old models nor the new ones");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        anyhow::bail!("the models {new:?} never came")
+    }
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn no_frame_waits_for_a_model_and_the_old_one_stays() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let mut sims = row(1);
+    let slow = locked(&SLOW);
+    // A frame that waits for the model never ends here.
+    stage.frame(&sims, None)?;
+    assert!(stage.drawn().is_empty(), "nothing is drawn for a new Sim");
+    assert!(stage.scene.crowd.waiting);
+    drop(slow);
+    stage.draw_only(&sims, &[], &[1])?;
+
+    let slow = locked(&SLOW);
+    sims[0].outfit = 7;
+    for step in 0..5 {
+        sims[0].place[0] = step as f32;
+        stage.frame(&sims, None)?;
+        assert_eq!(stage.drawn(), [1], "the old outfit stays");
+        let place = stage.lot.photo_character(1).context("the Sim")?.position;
+        assert_eq!(place[0], step as f32, "and goes on moving");
+    }
+    drop(slow);
+    stage.draw_only(&sims, &[1], &[7])
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn the_newest_of_three_changes_wins() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let mut sims = row(1);
+    stage.draw_only(&sims, &[], &[1])?;
+    let slow = locked(&SLOW);
+    for outfit in [7, 8, 9] {
+        sims[0].outfit = outfit;
+        stage.frame(&sims, None)?;
+        assert_eq!(stage.drawn(), [1]);
+    }
+    drop(slow);
+    // Neither 7 nor 8 may show itself.
+    stage.draw_only(&sims, &[1], &[9])?;
+    stage.settle(&sims, None)?;
+    assert_eq!(stage.drawn(), [9]);
+    assert_eq!(stage.colors.resident_bytes(), FULL);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_sim_that_is_gone_leaves_nothing_and_may_come_back() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let sims = row(1);
+    let slow = locked(&SLOW);
+    stage.frame(&sims, None)?;
+    stage.frame(&[], None)?;
+    drop(slow);
+    stage.settle(&[], None)?;
+    assert!(stage.scene.actors.is_empty() && stage.drawn().is_empty());
+    assert_eq!(stage.colors.resident_bytes(), 0);
+
+    // It is back before the work for it has stopped. That is no failure.
+    let slow = locked(&SLOW);
+    stage.frame(&sims, None)?;
+    stage.frame(&[], None)?;
+    stage.frame(&sims, None)?;
+    drop(slow);
+    stage.draw_only(&sims, &[], &[1])?;
+    assert!(!stage.scene.crowd.failed(1));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn the_household_comes_first_and_then_the_nearest() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let sims = row(5);
+    stage.scene.urgent = vec![sims[3].guid];
+    let slow = locked(&SLOW);
+    for _ in 0..3 {
+        stage.frame(&sims, None)?;
+    }
+    let works = |sim: &&Sim| stage.scene.crowd.works_on(sim.outfit, sim.guid);
+    let first: Vec<u32> = sims.iter().filter(works).map(|sim| sim.outfit).collect();
+    assert_eq!(first, [1, 4], "two workers");
+    drop(slow);
+    stage.settle(&sims, None)?;
+    assert_eq!(stage.drawn(), [1, 2, 3, 4, 5]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn the_sim_of_a_photo_comes_before_the_household() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let sims = row(5);
+    stage.scene.urgent = vec![sims[1].guid, sims[2].guid];
+    stage.scene.photographed = vec![sims[4].guid];
+    let slow = locked(&SLOW);
+    stage.frame(&sims, None)?;
+    let works = |sim: &&Sim| stage.scene.crowd.works_on(sim.outfit, sim.guid);
+    let first: Vec<u32> = sims.iter().filter(works).map(|sim| sim.outfit).collect();
+    assert_eq!(first, [5]);
+    assert!(stage.scene.awaits(&[sims[4].guid]));
+    drop(slow);
+    stage.settle(&sims, None)?;
+    assert!(!stage.scene.awaits(&[sims[4].guid]), "it has its model");
+    Ok(())
+}
+
+/// The native side may wait for a lock that the scripts hold.
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_scene_ends_while_a_model_is_stuck() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let slow = locked(&SLOW);
+    stage.frame(&row(2), None)?;
+    stage.frame(&row(2), None)?;
+    let start = Instant::now();
+    stage.scene = Scene::default();
+    assert!(start.elapsed() < Duration::from_secs(4), "one short wait");
+    drop(slow);
+    Ok(())
 }
 
 /// The lot of these tests has no menu lights, so no head can be drawn.

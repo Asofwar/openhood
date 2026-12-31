@@ -1,6 +1,6 @@
 //! Pictures of every kind of ghost and occult Sim, and what a crowd of ghosts
 //! costs. The Sims come from a saved world, the places and looks from the test.
-use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
 
 use oh_render::preview::{RenderTarget, SceneLight};
 use oh_ui::lot_data::{
@@ -36,10 +36,8 @@ const LIVING: Crowd = Crowd {
     occult: 0,
 };
 
-thread_local! {
-    static CROWD: Cell<Crowd> = const { Cell::new(LIVING) };
-    static ACTORS: RefCell<Option<(AssetServer, Vec<Entry>)>> = const { RefCell::new(None) };
-}
+static CROWD: Mutex<Crowd> = Mutex::new(LIVING);
+static ACTORS: Mutex<Option<(AssetServer, Vec<Entry>)>> = Mutex::new(None);
 
 extern "system" fn visit(
     _: u64,
@@ -50,69 +48,68 @@ extern "system" fn visit(
     let (Some(need), Some(sink)) = (need, sink) else {
         return -1;
     };
-    let crowd = CROWD.get();
-    ACTORS.with_borrow(|actors| {
-        let Some((server, actors)) = actors else {
-            return -1;
-        };
-        let count = crowd.copies * actors.len();
-        for index in 0..count {
-            let (copy, entry) = (index / actors.len(), &actors[index % actors.len()]);
-            // Each copy is a Sim of its own: a Sim wears one model at a time.
-            let guid = entry.sim.guid ^ ((copy as u64) << 48);
-            let mut world = entry.world;
-            world[3][2] += 1.2 * copy as f32 * (actors.len() as f32 / 9.).ceil();
-            let state = entry.character.outfit.appearance.age_gender_species();
-            let kind = if index < crowd.ghosts { crowd.kind } else { 0 };
-            let ghost = SimActorV6 {
-                base: SimActorV5 {
-                    base: SimActorV4 {
-                        base: SimActorV3 {
-                            base: SimActorV2 {
-                                guid,
-                                handle: index as u32 + 1,
-                                level: 0,
-                                world,
-                                status: abi::READY,
-                                samples: entry.sim.samples.as_slice().into(),
-                                model: std::ptr::null(),
-                            },
-                            rotations: [].as_slice().into(),
+    let crowd = *CROWD.lock().unwrap();
+    let actors = ACTORS.lock().unwrap();
+    let Some((server, actors)) = &*actors else {
+        return -1;
+    };
+    let count = crowd.copies * actors.len();
+    for index in 0..count {
+        let (copy, entry) = (index / actors.len(), &actors[index % actors.len()]);
+        // Each copy is a Sim of its own: a Sim wears one model at a time.
+        let guid = entry.sim.guid ^ ((copy as u64) << 48);
+        let mut world = entry.world;
+        world[3][2] += 1.2 * copy as f32 * (actors.len() as f32 / 9.).ceil();
+        let state = entry.character.outfit.appearance.age_gender_species();
+        let kind = if index < crowd.ghosts { crowd.kind } else { 0 };
+        let ghost = SimActorV6 {
+            base: SimActorV5 {
+                base: SimActorV4 {
+                    base: SimActorV3 {
+                        base: SimActorV2 {
+                            guid,
+                            handle: index as u32 + 1,
+                            level: 0,
+                            world,
+                            status: abi::READY,
+                            samples: entry.sim.samples.as_slice().into(),
+                            model: std::ptr::null(),
                         },
-                        translations: [].as_slice().into(),
+                        rotations: [].as_slice().into(),
                     },
-                    opacity: crowd.opacity,
+                    translations: [].as_slice().into(),
                 },
-                ghost: [kind, state],
-                shader_seconds: 3.,
-            };
-            let mut actor = abi::SimActorV7 {
-                base: ghost,
-                ik_targets: [].as_slice().into(),
-                occult: crowd.occult,
-            };
-            if need(context, guid, index as u32 + 1) == 0 {
-                sink(context, &actor);
-                continue;
-            }
-            let sent = abi::with_model(
-                &entry.character,
-                &entry.outfit_bytes,
-                &entry.scene,
-                Some(entry.sim.rig),
-                server.vfs(),
-                |model| {
-                    actor.base.base.base.base.base.model = model;
-                    sink(context, &actor);
-                },
-            );
-            if let Err(error) = sent {
-                eprintln!("saved Sim {:016X}: {error:#}", entry.sim.guid);
-                return -1;
-            }
+                opacity: crowd.opacity,
+            },
+            ghost: [kind, state],
+            shader_seconds: 3.,
+        };
+        let mut actor = abi::SimActorV7 {
+            base: ghost,
+            ik_targets: [].as_slice().into(),
+            occult: crowd.occult,
+        };
+        if need(context, guid, index as u32 + 1) == 0 {
+            sink(context, &actor);
+            continue;
         }
-        count as i32
-    })
+        let sent = abi::with_model(
+            &entry.character,
+            &entry.outfit_bytes,
+            &entry.scene,
+            Some(entry.sim.rig),
+            server.vfs(),
+            |model| {
+                actor.base.base.base.base.base.model = model;
+                sink(context, &actor);
+            },
+        );
+        if let Err(error) = sent {
+            eprintln!("saved Sim {:016X}: {error:#}", entry.sim.guid);
+            return -1;
+        }
+    }
+    count as i32
 }
 
 /// The lot with the actors in rows and the camera before them.
@@ -186,7 +183,7 @@ fn stage(columns: usize, pick: impl Fn(&[Saved], &Saved) -> bool) -> Result<Stag
         let bytes = &outfits[&sim.outfit];
         actors.push(Entry::assemble(&server, sim, bytes, world)?);
     }
-    ACTORS.set(Some((server, actors)));
+    *ACTORS.lock().unwrap() = Some((server, actors));
     let level = lot.level_id(0).context("missing ground floor")?;
     let distance = 2. + 0.9 * columns as f32 + 0.3 * rows as f32;
     Ok(Stage {
@@ -202,7 +199,7 @@ fn stage(columns: usize, pick: impl Fn(&[Saved], &Saved) -> bool) -> Result<Stag
 
 impl Stage {
     fn frame(&mut self, scene: &mut Scene, target: &RenderTarget, crowd: Crowd) -> Result<bool> {
-        CROWD.set(crowd);
+        *CROWD.lock().unwrap() = crowd;
         let gpu = (&self.render.device, &self.render.queue);
         let camera =
             self.lot
@@ -290,7 +287,7 @@ fn every_kind_of_ghost_is_drawn_and_can_come_back_to_life() -> Result<()> {
     for kind in [KINDS + 1, 0] {
         assert!(changed(&shot(ghosts(kind, 1.))?) <= noise + 200);
     }
-    ACTORS.set(None);
+    *ACTORS.lock().unwrap() = None;
     Ok(())
 }
 
@@ -308,11 +305,11 @@ fn every_occult_look_shows_on_a_face_and_goes_away() -> Result<()> {
         chosen.is_empty() && sim.rig.instance == adult
     })?;
     // Its clip could take it out of the picture.
-    ACTORS.with_borrow_mut(|actors| {
-        for actor in actors.iter_mut().flat_map(|(_, actors)| actors) {
+    for (_, actors) in ACTORS.lock().unwrap().iter_mut() {
+        for actor in actors {
             actor.sim.samples.clear();
         }
-    });
+    }
     let place = stage.aim - Vec3::Y * 0.8;
     (stage.eye, stage.aim) = (place + Vec3::new(0.1, 1.68, -0.9), place + Vec3::Y * 1.62);
     let mut scene = Scene::default();
@@ -346,7 +343,7 @@ fn every_occult_look_shows_on_a_face_and_goes_away() -> Result<()> {
         sheet.save(path.join("occult.png"))?;
     }
     assert!(counts.iter().all(|&n| n > noise + 50), "{counts:?}");
-    ACTORS.set(None);
+    *ACTORS.lock().unwrap() = None;
     Ok(())
 }
 
@@ -397,6 +394,6 @@ fn the_frame_time_of_a_crowd_with_and_without_ghosts() -> Result<()> {
             at(0.9)
         );
     }
-    ACTORS.set(None);
+    *ACTORS.lock().unwrap() = None;
     Ok(())
 }

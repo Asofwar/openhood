@@ -1,5 +1,6 @@
-//! Composes the colors of Sims away from the thread that draws the frames.
-//! One Sim takes about a second of decoding and painting.
+//! Reads the models of Sims and composes their colors away from the thread
+//! that draws the frames. One Sim takes about a second or two of deforming,
+//! decoding and painting.
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,7 +20,7 @@ use super::{
     *,
 };
 
-/// Sims composed at the same time.
+/// Sims prepared at the same time.
 pub(super) const WORKERS: usize = 2;
 /// How long the end of a scene waits for its work, which looks at the stop
 /// flag between two maps.
@@ -27,13 +28,27 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 /// The GPU copies a few textures for one map. Longer means a lost device.
 const GPU_WAIT: Duration = Duration::from_secs(5);
 
+/// Asks the native side for one model, which it deforms on the thread that
+/// asks. The result is nothing if the Sim has gone or changed meanwhile.
+pub(super) type Fetch = Box<dyn FnOnce(&AtomicBool) -> Result<Option<Packed>> + Send>;
+
 /// What one Sim needs.
 pub(super) enum Work {
+    /// The arrays of a new model.
+    Fetch(Fetch),
     /// A new model, perhaps with colors that are composed already. The flag
     /// tells that someone else counts and releases them.
     New(Box<Packed>, Option<(Colors, bool)>),
     /// The maps of a resident model once more.
     Again(Arc<Appearance>),
+}
+
+/// What a worker has finished.
+pub(super) enum Done {
+    /// The model that was asked for. Its colors are the next work, and the
+    /// frame knows which of them are composed already.
+    Fetched(Option<Box<Packed>>),
+    Dressed(Box<Dressed>),
 }
 
 /// The result, without anything bound to the renderer.
@@ -51,10 +66,10 @@ struct Job {
     handle: u32,
     guid: u64,
     stop: Arc<AtomicBool>,
-    done: mpsc::Receiver<Result<Dressed>>,
+    done: mpsc::Receiver<Result<Done>>,
 }
 
-/// The Sims whose colors are being composed.
+/// The Sims that are being prepared.
 #[derive(Default)]
 pub(super) struct Dresser(Vec<Job>);
 
@@ -117,15 +132,22 @@ impl Dresser {
     }
 
     /// Takes one finished Sim.
-    pub fn take(&mut self) -> Option<((u32, u64), Result<Dressed>)> {
-        for index in 0..self.0.len() {
-            let job = &self.0[index];
+    pub fn take(&mut self) -> Option<((u32, u64), Result<Done>)> {
+        let mut index = 0;
+        while let Some(job) = self.0.get(index) {
             let result = match job.done.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Empty) => {
+                    index += 1;
+                    continue;
+                }
                 Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("the Sim dresser died")),
             };
             let job = self.0.remove(index);
+            // The Sim was gone for a while. That is no failure of its model.
+            if result.is_err() && job.stop.load(Ordering::Relaxed) {
+                continue;
+            }
             return Some(((job.handle, job.guid), result));
         }
         None
@@ -163,7 +185,7 @@ fn dress(
     gpu: Gpu<'_>,
     colors: &Compositor,
     stop: &AtomicBool,
-) -> Result<Dressed> {
+) -> Result<Done> {
     // Error scopes belong to a thread, so the frame does not see this one.
     let validation = gpu.0.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = compose(work, vfs, gpu, colors, stop);
@@ -181,7 +203,7 @@ fn compose(
     gpu: Gpu<'_>,
     colors: &Compositor,
     stop: &AtomicBool,
-) -> Result<Dressed> {
+) -> Result<Done> {
     let mut flaw = None;
     let mut step = |outcome: Result<()>| {
         ensure!(
@@ -199,6 +221,7 @@ fn compose(
         }
     };
     let (model, colors, shared) = match work {
+        Work::Fetch(fetch) => return Ok(Done::Fetched(fetch(stop)?.map(Box::new))),
         Work::New(packed, Some((colors, shared))) => (Some(packed.unpack(vfs)?), colors, shared),
         Work::New(packed, None) => {
             let model = packed.unpack(vfs)?;
@@ -211,12 +234,12 @@ fn compose(
             false,
         ),
     };
-    Ok(Dressed {
+    Ok(Done::Dressed(Box::new(Dressed {
         model,
         colors,
         shared,
         flaw,
-    })
+    })))
 }
 
 /// Whether the error passes once other Sims release their maps.

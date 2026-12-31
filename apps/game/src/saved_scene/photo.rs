@@ -1,4 +1,5 @@
 //! Memory photos use a separate view of the resident saved world.
+use super::photo_queue::Arrival;
 use super::{finish_gpu_work, sims, wgpu, OpenLot, RenderTarget, SavedSceneRenderer};
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
@@ -178,6 +179,18 @@ impl SavedSceneRenderer {
         subjects
             .iter()
             .any(|&guid| self.photo_absence(lot, guid).is_none())
+    }
+
+    /// What the last frame of the lot knows of the subjects of a photo.
+    pub(super) fn photo_subject(&self, lot: u64, subjects: &[u64]) -> Arrival {
+        let coming = |(_, _, sims): &(_, _, sims::Scene)| sims.awaits(subjects);
+        if self.has_photo_subject(lot, subjects) {
+            Arrival::Ready
+        } else if self.lots.get(&lot).is_some_and(coming) {
+            Arrival::Coming
+        } else {
+            Arrival::Absent
+        }
     }
 
     fn photo_absence(&self, lot: u64, guid: u64) -> Option<Absence> {

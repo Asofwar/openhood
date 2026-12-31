@@ -63,20 +63,23 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
             let lost = Cell::new(false);
             // One frame in which the HUD asks for `sims` and lots hold `open`.
             let frame = |portraits: &mut Elsewhere, sims: &[(u32, u64)], open: &HashSet<u32>| {
-                let mut sent = Vec::new();
+                let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let asked = Arc::clone(&sent);
+                let named = sims.to_vec();
+                let origin = [if lost.get() { f32::NAN } else { 0. }; 3];
+                let broken = broken.get();
+                // These frames wait for the worker, so the models outlive it.
+                let models = [model, &without_rig].map(|m| std::ptr::from_ref(m) as usize);
+                let guids: Vec<u64> = sims.iter().map(|&(_, guid)| guid).collect();
                 portraits.refresh(
-                    |need, sink, context| {
-                        for &(handle, guid) in sims {
-                            let needed = need(context, guid, handle) != 0;
+                    &guids,
+                    move |guids, context| {
+                        for &(handle, guid) in named.iter().filter(|(_, g)| guids.contains(g)) {
+                            let needed = need_model(context, guid, handle) != 0;
                             if needed {
-                                sent.push(handle);
+                                asked.lock().unwrap().push(handle);
                             }
-                            let origin = [if lost.get() { f32::NAN } else { 0. }; 3];
-                            let model = if broken.get() && handle == FIRST.0 {
-                                &without_rig
-                            } else {
-                                model
-                            };
+                            let model = models[usize::from(broken && handle == FIRST.0)];
                             let actor = SimActorV2 {
                                 guid,
                                 level: 0,
@@ -84,11 +87,15 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
                                 status: abi::READY,
                                 world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], origin],
                                 samples: [].as_slice().into(),
-                                model: if needed { model } else { std::ptr::null() },
+                                model: if needed {
+                                    model as *const SimModelV2
+                                } else {
+                                    std::ptr::null()
+                                },
                             };
-                            sink(context, &actor);
+                            accept(context, &actor);
                         }
-                        sims.len() as i32
+                        guids.len() as i32
                     },
                     |handle, _| open.contains(&handle),
                     &server,
@@ -97,6 +104,7 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
                 )?;
                 let mut models = Vec::new();
                 portraits.publish([].into_iter(), &mut models);
+                let sent = std::mem::take(&mut *sent.lock().unwrap());
                 Ok::<_, anyhow::Error>((sent, models))
             };
             let none = HashSet::new();
