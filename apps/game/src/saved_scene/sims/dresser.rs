@@ -15,6 +15,7 @@ use oh_assets::SharedVfs;
 use oh_render::character_material::BudgetExceeded;
 
 use super::{
+    super::surface_setup,
     materials::{Appearance, Colors},
     portrait::Packed,
     *,
@@ -205,6 +206,8 @@ fn compose(
     stop: &AtomicBool,
 ) -> Result<Done> {
     let mut flaw = None;
+    // The scripts answer a fetch, and they may wait for a frame.
+    let mut permit = (!matches!(work, Work::Fetch(_))).then(surface_setup::work);
     let mut step = |outcome: Result<()>| {
         ensure!(
             !stop.load(Ordering::Relaxed),
@@ -212,6 +215,9 @@ fn compose(
         );
         // Frees the sources of this map before the next one needs room.
         settle(gpu)?;
+        // A window that is set up gets its turn between two maps.
+        drop(permit.take());
+        permit = Some(surface_setup::work());
         match outcome {
             Err(error) if !is_full(&error) => {
                 flaw.get_or_insert(error);

@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{anyhow, Result};
 
-use super::wgpu;
+use super::{surface_setup::Refused, wgpu};
 
 /// Seconds before each attempt to build a device again. A machine at its limit
 /// gets more time with every loss or failure in [`WINDOW`], then no more devices.
@@ -30,7 +30,7 @@ const NEWS: Duration = Duration::from_secs(5);
 /// worker. egui's renderer panics on its next buffer upload to a lost device,
 /// so the window must stop painting as soon as the latch is set.
 #[derive(Clone, Default)]
-pub(super) struct DeviceLoss(Arc<AtomicBool>);
+pub(super) struct DeviceLoss(Arc<AtomicBool>, Refused);
 
 impl DeviceLoss {
     /// Takes the device's only loss callback and logs the loss once.
@@ -40,6 +40,7 @@ impl DeviceLoss {
     pub(super) fn watch(device: &wgpu::Device, adapter: &wgpu::AdapterInfo) -> Self {
         log_backend_errors();
         let loss = Self::default();
+        loss.1.watch(device);
         let lost = loss.0.clone();
         let adapter = format!(
             "backend={:?} adapter={:?} driver={:?} {:?}",
@@ -56,6 +57,11 @@ impl DeviceLoss {
             }
         });
         loss
+    }
+
+    /// Tells when the window's surface on this device has to be set up again.
+    pub(super) fn refused(&self) -> &Refused {
+        &self.1
     }
 
     /// Whether both belong to one device. wgpu compares devices by an id that

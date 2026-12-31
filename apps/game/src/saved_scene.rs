@@ -79,6 +79,7 @@ mod recording;
 mod screen_effect;
 mod sims;
 pub(super) mod startup_thumbnails;
+mod surface_setup;
 mod view_lot;
 mod weather;
 mod window;
@@ -982,6 +983,7 @@ impl SavedSceneWorker {
                         message => message,
                     };
                     let Some(message) = message else { continue };
+                    let _permit = surface_setup::work();
                     match message {
                         SceneRequest::Patient(work) => ready.push_back(*work),
                         SceneRequest::Gpu(reply) => {
