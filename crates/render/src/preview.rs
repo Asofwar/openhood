@@ -50,8 +50,8 @@ pub struct PreparedMesh {
     drop_shadows: Vec<usize>,
     /// Parts that lie in the plane of the floor and cover it.
     rugs: Vec<usize>,
-    /// Parts that are black where they have no image.
-    black_parts: Vec<usize>,
+    /// Linear colours of parts for the case that they have no image.
+    plain_colors: Vec<(usize, [f32; 3])>,
     /// Refractive actor indicator parts and their material parameters.
     pub indicators: Vec<(usize, oh_formats::rcol::IndicatorMaterial)>,
     pub center: [f32; 3],
@@ -59,6 +59,11 @@ pub struct PreparedMesh {
 }
 
 impl PreparedMesh {
+    /// Whether the material of a part names a colour in place of an image.
+    pub fn has_plain_color(&self, part: usize) -> bool {
+        self.plain_colors.iter().any(|&(plain, _)| plain == part)
+    }
+
     /// Offsets positions and the culling center without modifying normals or bounds.
     pub fn translate(&mut self, offset: [f32; 3]) {
         for vertex in &mut self.vertices {
@@ -186,7 +191,7 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
         parts,
         drop_shadows,
         rugs,
-        black_parts: mesh.black_parts.clone(),
+        plain_colors: mesh.plain_colors.clone(),
         indicators: mesh.indicators.clone(),
         center,
         radius,

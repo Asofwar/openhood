@@ -101,8 +101,8 @@ pub(super) struct Surface {
     pub(super) vertex_color_scale: Option<[f32; 3]>,
     pub(super) alpha_threshold: Option<f32>,
     pub(super) room: Option<RoomLight>,
-    /// The Diffuse factor of a Phong material leaves nothing of any map.
-    pub(super) black: bool,
+    /// The Diffuse factor of a Phong material without a diffuse map.
+    pub(super) plain_color: Option<[f32; 3]>,
     pub(super) blend: Option<Blend>,
 }
 
@@ -285,6 +285,7 @@ impl Material {
             blend: Blend::of(shader),
             ..Surface::default()
         };
+        let mut has_map = false;
         for parameter in parameters(header.remaining())? {
             let Parameter {
                 hash: parameter,
@@ -299,6 +300,7 @@ impl Material {
                     _ => None,
                 };
                 if let Some(texture) = texture.filter(|key| key.type_id != 0) {
+                    has_map |= parameter == DIFFUSE_MAP;
                     if parameter == super::DIRT_OVERLAY {
                         surface.overlay.get_or_insert(texture);
                     }
@@ -331,7 +333,8 @@ impl Material {
                     DIFFUSE if shader == PHONG_SHADER && words >= 3 => {
                         let mut color = [f32::NAN; 3];
                         read_components(&mut value, &mut color)?;
-                        surface.black = color == [0.; 3];
+                        surface.plain_color =
+                            Some(color).filter(|color| color.iter().all(|c| c.is_finite()));
                     }
                     ROOM_LIGHT_SCALE if words >= 3 => {
                         if let Some(room) = surface.room.as_mut() {
@@ -376,6 +379,9 @@ impl Material {
                     _ => {}
                 }
             }
+        }
+        if has_map {
+            surface.plain_color = None;
         }
         Ok(surface)
     }
@@ -729,23 +735,31 @@ mod tests {
     }
 
     #[test]
-    fn a_phong_material_without_any_diffuse_light_is_black() {
+    fn a_phong_material_without_a_map_has_its_diffuse_color() {
         let graph = Rcol {
             version: 3,
             public: 0,
             external: Vec::new(),
             chunks: Vec::new(),
         };
-        for (shader, color, black) in [
-            (PHONG_SHADER, [0., 0., 0., 1.], true),
-            (PHONG_SHADER, [0., 0.01, 0., 1.], false),
-            (PHONG_SHADER, [0., f32::NAN, 0., 1.], false),
-            (FULL_BRIGHT_SHADER, [0., 0., 0., 1.], false),
+        let map = Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance: 1,
+        };
+        for (shader, map, color, read) in [
+            (PHONG_SHADER, EMPTY_KEY, [0., 0.96, 1.], true),
+            (PHONG_SHADER, EMPTY_KEY, [0.; 3], true),
+            (PHONG_SHADER, EMPTY_KEY, [0., f32::NAN, 0.], false),
+            (PHONG_SHADER, map, [0., 0.96, 1.], false),
+            (PHONG_SHADER, map, [0.; 3], false),
+            (FULL_BRIGHT_SHADER, EMPTY_KEY, [0.; 3], false),
         ] {
-            let words = color.map(f32::to_bits);
-            let bytes = matd(shader, EMPTY_KEY, Some((DIFFUSE, 1, &words)));
+            let words = [color[0], color[1], color[2], 1.].map(f32::to_bits);
+            let bytes = matd(shader, map, Some((DIFFUSE, 1, &words)));
             let surface = Material::default().read_material(&graph, &bytes).unwrap();
-            assert_eq!(surface.black, black, "{shader:08X} {color:?}");
+            let expected = read.then_some(color);
+            assert_eq!(surface.plain_color, expected, "{shader:08X} {color:?}");
         }
     }
 

@@ -37,6 +37,7 @@ pub fn load_thumbnail(
             for (part, candidates) in lod.colors.iter_mut().enumerate() {
                 if lod.placement_diffuse.get(part) == Some(&true)
                     || candidates.is_empty()
+                        && !lod.mesh.has_plain_color(part)
                         && lod.source_groups.get(part).is_some_and(Option::is_some)
                 {
                     candidates.clone_from(&surface.diffuse);

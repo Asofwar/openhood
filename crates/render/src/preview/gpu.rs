@@ -141,7 +141,8 @@ pub struct GpuMesh {
     lines: Buffer,
     materials: GpuMaterials,
     part_images: Vec<Option<usize>>,
-    black_parts: Vec<usize>,
+    /// Bindings of the parts without an image whose material names a colour.
+    plain_parts: Vec<(usize, BindGroup)>,
     bloom_parts: Vec<Option<BindGroup>>,
     fullbright: Option<FullBrightMesh>,
     particle_jets: Vec<particle_jet::Part>,
@@ -933,12 +934,12 @@ pub struct PreviewRenderer {
     no_bloom: Buffer,
     overlay_params: Buffer,
     neutral: BindGroup,
-    /// For a part whose material lets no diffuse light through.
-    black: BindGroup,
     neutral_view: TextureView,
     /// Diffuse map of an unlit material without one.
     white_view: TextureView,
     identity: Buffer,
+    /// Fills the texel of a part that has a colour instead of an image.
+    queue: Queue,
 }
 
 struct MirrorPipeline {
@@ -1065,26 +1066,15 @@ impl PreviewRenderer {
             ..Default::default()
         });
         let no_bloom = material_uniform(device, 0., [1.; 3], None);
-        let plain = |rgba: [u8; 4]| {
-            let texture = PreparedTexture {
-                size: [1, 1],
-                row_pitch: 4,
-                layout: PixelLayout::Rgba8,
-                data: rgba.to_vec(),
-            };
-            let view = upload(device, queue, &texture, true).create_view(&Default::default());
-            let binding = material_binding(
-                device,
-                &material_layout,
-                (&sampler, &bloom_sampler),
-                (&view, &view),
-                &no_bloom,
-            );
-            (view, binding)
-        };
-        let (neutral_view, neutral) = plain([185, 193, 204, 255]);
-        let (_, black) = plain([0, 0, 0, 255]);
-        let (white_view, _) = plain([255; 4]);
+        let neutral_view = plain_view(device, queue, [185, 193, 204]);
+        let neutral = material_binding(
+            device,
+            &material_layout,
+            (&sampler, &bloom_sampler),
+            (&neutral_view, &neutral_view),
+            &no_bloom,
+        );
+        let white_view = plain_view(device, queue, [255; 3]);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Preview shader"),
             source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
@@ -1172,11 +1162,11 @@ impl PreviewRenderer {
                 usage: BufferUsages::UNIFORM,
             }),
             neutral,
-            black,
             neutral_view,
             white_view,
             portrait: Default::default(),
             identity,
+            queue: queue.clone(),
         }
     }
 
@@ -2117,6 +2107,23 @@ impl PreviewRenderer {
             bytemuck::cast_slice(&mesh.lines),
             BufferUsages::INDEX,
         )?;
+        let plain_parts = mesh
+            .plain_colors
+            .iter()
+            .filter(|(part, _)| part_images.get(*part).is_some_and(Option::is_none))
+            .map(|&(part, color)| {
+                let texel = color.map(super::linear_to_srgb);
+                let view = plain_view(device, &self.queue, texel);
+                let binding = material_binding(
+                    device,
+                    &self.material_layout,
+                    (&self.sampler, &self.bloom_sampler),
+                    (&view, &view),
+                    &self.no_bloom,
+                );
+                (part, binding)
+            })
+            .collect();
         Ok(GpuMesh {
             vertex,
             fade: None,
@@ -2131,7 +2138,7 @@ impl PreviewRenderer {
             lines,
             materials: materials.clone(),
             part_images: part_images.to_vec(),
-            black_parts: mesh.black_parts.clone(),
+            plain_parts,
             bloom_parts: Vec::new(),
             fullbright: None,
             particle_jets: Vec::new(),
@@ -2447,11 +2454,11 @@ impl PreviewRenderer {
         }
         .or_else(|| mesh.lighting_parts.get(part).and_then(Option::as_ref))
         .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
-        .unwrap_or(if mesh.black_parts.contains(&part) {
-            &self.black
-        } else {
-            &self.neutral
+        .or_else(|| {
+            let mut plain = mesh.plain_parts.iter();
+            plain.find_map(|(plain, binding)| (*plain == part).then_some(binding))
         })
+        .unwrap_or(&self.neutral)
     }
 
     /// The room light and waterline of a surface, or none of both.
@@ -2830,6 +2837,17 @@ pub(crate) fn lightmap_vertex_layouts() -> [Option<VertexBufferLayout<'static>>;
             attributes: &LIGHTMAP_ATTRIBUTES,
         }),
     ]
+}
+
+/// One opaque texel of an sRGB colour.
+fn plain_view(device: &Device, queue: &Queue, [r, g, b]: [u8; 3]) -> TextureView {
+    let texture = PreparedTexture {
+        size: [1, 1],
+        row_pitch: 4,
+        layout: PixelLayout::Rgba8,
+        data: vec![r, g, b, 255],
+    };
+    upload(device, queue, &texture, true).create_view(&Default::default())
 }
 
 fn material_uniform(

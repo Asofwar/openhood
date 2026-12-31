@@ -506,6 +506,9 @@ pub(crate) fn load_placed_geometry(
                 .iter()
                 .enumerate()
                 .map(|(index, part)| {
+                    if mesh.has_plain_color(index) {
+                        return Vec::new();
+                    }
                     part_textures(lod.mesh.part_shader(index), &part.textures, &presets)
                 })
                 .collect();
@@ -736,7 +739,9 @@ mod tests {
                     let bindings = lod.mesh.parts.iter().flat_map(|part| &part.textures);
                     let maps = bindings.filter(|map| map.parameter == rcol::DIFFUSE_MAP);
                     named.extend(maps.map(|map| map.texture));
-                    black &= lod.mesh.black_parts.len() == lod.mesh.parts.len();
+                    let colors = &lod.mesh.plain_colors;
+                    black &= colors.len() == lod.mesh.parts.len()
+                        && colors.iter().all(|&(_, color)| color == [0.; 3]);
                 }
             })?;
             ensure!(named.is_empty(), "{key} lacks its textures {named:?}");
@@ -769,6 +774,34 @@ mod tests {
         // The ball that marks rooms, lots and islands.
         assert!(counts.get("black").is_some_and(|&count| count >= 10));
         assert!(counts.values().sum::<usize>() * 100 < items.len());
+        Ok(())
+    }
+
+    /// The bench and the nectar rack have a coloured part beside those with the
+    /// design of the object, the marker of the fog has no image at all.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing to a local game installation"]
+    fn installed_parts_without_a_map_do_not_take_the_design_of_their_object() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(&PathBuf::from(root))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        for (group, instance, plain) in [
+            (0, 0x060d, 0),
+            (0x0800_0000, 0x0098_96ed, 3),
+            (0, 0x0098_9ed8, 0),
+        ] {
+            let key = Tgi {
+                type_id: types::OBJD,
+                group,
+                instance,
+            };
+            let (_, _, lods) = load_geometry(&vfs, &catalog, key)?;
+            for (part, colors) in lods[0].colors.iter().enumerate() {
+                assert_eq!(colors.is_empty(), part == plain, "{key} part {part}");
+                assert_eq!(lods[0].mesh.has_plain_color(part), part == plain);
+            }
+        }
         Ok(())
     }
 

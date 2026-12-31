@@ -152,13 +152,35 @@ fn atlas_modulates_the_visible_surface_without_writing_depth() -> Result<()> {
             "{nearer:?} → {both:?}"
         );
     }
-    // A part without an image is grey, unless its material makes it black.
-    for (black_parts, black) in [(Vec::new(), false), (vec![0], true)] {
+    // A part without an image has the linear colour of its material, else it is grey.
+    // The sRGB texel 188 is half of the light.
+    let colored = |color: Option<[f32; 3]>, texel: [u8; 4]| -> Result<[[u8; 4]; 2]> {
         let mut plain = triangle(None, 0.);
-        plain.black_parts = black_parts;
-        let plain = preview.upload(&device, &prepare_mesh(&plain)?, &images, &[None])?;
-        assert_eq!(draw(&plain, &[0.25])?[..3] == [0; 3], black);
+        plain.plain_colors = color.map(|color| (0, color)).into_iter().collect();
+        let plain = prepare_mesh(&plain)?;
+        let image = preview.upload_images(&device, &queue, &[texture(texel)]);
+        Ok([
+            draw(&preview.upload(&device, &plain, &images, &[None])?, &[0.25])?,
+            draw(
+                &preview.upload(&device, &plain, &image, &[Some(0)])?,
+                &[0.25],
+            )?,
+        ])
+    };
+    for (color, texel) in [
+        (None, [185, 193, 204, 255]),
+        (Some([0.; 3]), [0, 0, 0, 255]),
+        (Some([0., 0.5, 1.]), [0, 188, 255, 255]),
+    ] {
+        let [plain, mapped] = colored(color, texel)?;
+        assert_eq!(plain, mapped, "{color:?}");
     }
+    // An image counts more than the colour.
+    let [plain, mapped] = colored(Some([1., 0., 0.]), [0, 255, 0, 255])?;
+    assert!(
+        plain[0] > plain[1] && mapped[0] < mapped[1],
+        "{plain:?} {mapped:?}"
+    );
     assert!(pollster::block_on(scope.pop()).is_none());
     Ok(())
 }
