@@ -117,9 +117,8 @@ pub struct Mesh {
     pub geometry_states: Vec<GeometryState>,
     /// Materials of a room with baked light, only for such a model.
     pub lit_room: Option<Box<LitRoom>>,
-    /// Parts that the Diffuse factor of their material makes black, whatever
-    /// map they have.
-    pub black_parts: Vec<usize>,
+    /// Linear Diffuse colour of the Phong parts whose material names no diffuse map.
+    pub plain_colors: Vec<(usize, [f32; 3])>,
     /// Parts that mix with the scene instead of covering it.
     pub blends: Vec<(usize, Blend)>,
     /// Name of a material state, a part of `blends` and how it mixes in that state.
@@ -324,8 +323,8 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
             .extend(material.textures.iter().map(|binding| binding.texture));
         mesh.part_groups.push(ordinal);
         mesh.part_shaders.push(material.surface.shader);
-        if material.surface.black {
-            mesh.black_parts.push(mesh.parts.len());
+        if let Some(color) = material.surface.plain_color {
+            mesh.plain_colors.push((mesh.parts.len(), color));
         }
         if let Some(blend) = material.surface.blend {
             mesh.blends.push((mesh.parts.len(), blend));

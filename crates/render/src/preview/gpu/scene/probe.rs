@@ -699,7 +699,7 @@ mod tests {
             parts: vec![0..6, 6..12],
             drop_shadows: Vec::new(),
             rugs: Vec::new(),
-            black_parts: Vec::new(),
+            plain_colors: Vec::new(),
             indicators: Vec::new(),
             center: [0., 30., 8.],
             radius: 6.,

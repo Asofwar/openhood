@@ -10,7 +10,9 @@ use super::{
 /// Keep material slot selection in source group order, before the preview
 /// conversion drops shader metadata and links identical source images.
 pub(super) fn parts(lod: &ColorLod) -> Vec<usize> {
-    targets(&lod.source_groups, &lod.placement_diffuse, &lod.colors)
+    let mut parts = targets(&lod.source_groups, &lod.placement_diffuse, &lod.colors);
+    parts.retain(|&part| !lod.mesh.has_plain_color(part));
+    parts
 }
 
 fn targets(groups: &[Option<usize>], placement: &[bool], colors: &[Vec<Tgi>]) -> Vec<usize> {
