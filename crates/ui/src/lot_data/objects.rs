@@ -378,6 +378,8 @@ struct BatchKey {
     fullbright_placement: Option<Tgi>,
     /// The selected geometry state, if this LOD has it.
     geometry: Option<u32>,
+    /// The selected material state, if parts of this LOD mix otherwise in it.
+    material: Option<u32>,
 }
 
 impl BatchKey {
@@ -438,6 +440,10 @@ impl ObjectGroup {
                 .surface
                 .geometry
                 .filter(|name| lod.geometry_states.iter().any(|state| state.0 == *name)),
+            material: self
+                .surface
+                .material
+                .filter(|name| lod.blend_states.iter().any(|state| state.0 == *name)),
         }
     }
 }

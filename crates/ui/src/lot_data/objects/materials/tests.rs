@@ -34,6 +34,11 @@ fn texture(lod: Tgi, instance: u64) -> Tgi {
 
 impl Pair {
     fn new() -> Result<Self> {
+        Self::with(|_| {})
+    }
+
+    /// The pair with changed levels of their common model.
+    fn with(change: impl Fn(&mut ColorLod) + Send + Sync + 'static) -> Result<Self> {
         let mut lot = demo::courtyard();
         let mut first = lot
             .objects
@@ -63,7 +68,7 @@ impl Pair {
         objects.bind_native_ids(&ids, &Default::default());
         objects.apply_placement_appearance(&presets, &Default::default());
         let mut assets = AssetServer::new(Vfs::new(Vec::new())?, 1, 8 << 20)?;
-        assets.register(|_, key| {
+        assets.register(move |_, key| {
             let mut lods = demo::model(key)?.unwrap();
             for (i, lod) in lods.iter_mut().enumerate() {
                 lod.source_groups = vec![Some(3), Some(7)].into();
@@ -72,6 +77,7 @@ impl Pair {
                 lod.overlay_slots[i] = Some(crate::viewer_data::OverlaySlot { authored: None });
                 lod.placement_diffuse[0] = true;
                 lod.colors[0][0].type_id = types::TXTC;
+                change(lod);
             }
             Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
         })?;

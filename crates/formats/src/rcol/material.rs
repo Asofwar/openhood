@@ -170,6 +170,8 @@ pub(super) struct Material {
     pub(super) materials: Vec<Tgi>,
     pub(super) textures: Vec<TextureBinding>,
     pub(super) surface: Surface,
+    /// Named states of the material set that mix unlike its default.
+    pub(super) blend_states: Vec<(u32, Blend)>,
     pub(super) packed_uv_scale: f32,
     pub(super) uv_scale: [f32; 2],
     pub(super) uv_offset: [f32; 2],
@@ -183,6 +185,7 @@ impl Default for Material {
             materials: Vec::new(),
             textures: Vec::new(),
             surface: Surface::default(),
+            blend_states: Vec::new(),
             packed_uv_scale: 1.0 / 32767.0,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
@@ -226,11 +229,21 @@ impl Material {
             }
             let surface = self.read_ref(graph, default, false)?;
             let uv = self.packed_uv_scale;
+            let mut named = std::collections::BTreeSet::new();
             for _ in 0..count {
                 let reference = set.word()?;
-                set.skip(4)?;
-                if reference != default {
-                    let _ = self.read_ref(graph, reference, false)?;
+                let name = set.word()?;
+                let state = if reference != default {
+                    self.read_ref(graph, reference, false)?.blend
+                } else {
+                    surface.blend
+                };
+                // The first entry of a name counts, even one like the default.
+                let first = named.insert(name);
+                if let Some(blend) = state.filter(|_| first) {
+                    if surface.blend.is_some_and(|default| default != blend) {
+                        self.blend_states.push((name, blend));
+                    }
                 }
             }
             self.packed_uv_scale = uv;

@@ -122,6 +122,8 @@ pub struct Mesh {
     pub black_parts: Vec<usize>,
     /// Parts that mix with the scene instead of covering it.
     pub blends: Vec<(usize, Blend)>,
+    /// Name of a material state, a part of `blends` and how it mixes in that state.
+    pub blend_states: Vec<(u32, usize, Blend)>,
     /// DirtOverlay of each selected MATD, with trailing absences omitted.
     /// The broader texture lists include inactive named alternatives as well.
     pub part_overlays: Vec<Option<Tgi>>,
@@ -328,6 +330,9 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         if let Some(blend) = material.surface.blend {
             mesh.blends.push((mesh.parts.len(), blend));
         }
+        let states = material.blend_states.iter();
+        mesh.blend_states
+            .extend(states.map(|&(name, blend)| (name, mesh.parts.len(), blend)));
         if let Some(overlay) = material.surface.overlay {
             mesh.part_overlays.resize(mesh.parts.len(), None);
             mesh.part_overlays.push(Some(overlay));

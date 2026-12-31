@@ -303,6 +303,50 @@ pub(crate) fn collect_geometry<'a>(
         .collect()
 }
 
+/// The named material each owner draws. Only an owner whose model has the
+/// name has a row.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn collect_states<'a>(
+    owners: &[u64],
+    mut lookup: impl FnMut(u64) -> Option<&'a oh_world::native_objects::appearance::ModelDrawState>,
+) -> Vec<GeometryStateV1> {
+    owners
+        .iter()
+        .filter_map(|&guid| {
+            // All groups are selected by the same name.
+            let name = lookup(guid)?.bound_materials.first()?.name;
+            Some(GeometryStateV1 { guid, name })
+        })
+        .collect()
+}
+
+/// Visits the models that draw a named material state, in the rows of the
+/// geometry states.
+///
+/// # Safety
+/// The caller lends `count` aligned and initialized owner IDs, and a valid
+/// context for all callbacks. A callback must not retain a borrowed row.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_saved_visit_material_states_v1(
+    ids: *const u64,
+    count: usize,
+    sink: Option<GeometryStateSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    // SAFETY: the caller lends the ID array and callback context for this visit.
+    unsafe {
+        visit(
+            ids,
+            count,
+            sink,
+            context,
+            crate::saved_native_reader::scene_entry::material_states,
+        )
+    }
+}
+
 /// Visits the models that draw a named geometry state.
 ///
 /// # Safety
@@ -584,7 +628,15 @@ mod tests {
                 diffuse_group: 4,
             }]
         );
+        // A lamp glow has no diffuse map, so its state goes by name.
+        let state = GeometryStateV1 {
+            guid: owner,
+            name: 4,
+        };
+        let states = collect_states(&[17, owner], |id| (id == owner).then_some(&draw));
+        assert_eq!(states, [state]);
         draw.bound_materials.clear();
         assert!(collect(&[owner], |_| Some(&draw)).unwrap().is_empty());
+        assert!(collect_states(&[owner], |_| Some(&draw)).is_empty());
     }
 }
