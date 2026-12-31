@@ -39,6 +39,18 @@ pub(crate) fn lift(lot: u64) -> u32 {
     shown.map_or(0, |shown| if shown.lot == lot { shown.lift } else { 0 })
 }
 
+/// Shows `edited` in place of the current lot, with `lift` levels below it.
+#[cfg(test)]
+pub(crate) fn show_package(lot: u64, base: &Arc<Package>, edited: Package, lift: u32) {
+    *SHOWN.lock().unwrap() = Some(Preview {
+        steps: Default::default(),
+        lot,
+        base: base.clone(),
+        edited: Some(Arc::new(edited)),
+        lift,
+    });
+}
+
 /// Shows what the gesture would do if it ended here. The error names why it
 /// would do nothing, and the scene then shows the lot as it is.
 pub(crate) fn show(gesture: &Gesture) -> Result<()> {

@@ -208,6 +208,15 @@ pub(super) fn mounted<'a>(
     })
 }
 
+/// Follows a lot that got `by` levels below its lowest one or lost them again.
+/// A cell names its level, so it stays, and one on a lost level waits for a
+/// redo out of reach.
+pub(in crate::saved_native_reader) fn lower(reader: &mut Reader, lot: u64, by: i32) {
+    if let Some(grid) = reader.floor_features.get_mut(&lot) {
+        grid.levels[0] -= by;
+    }
+}
+
 // Each coordinate crosses the lot API as one signed byte, including X and Z.
 fn point(location: [u8; 12]) -> Point {
     [0, 4, 8].map(|offset| i32::from(location[offset] as i8))
@@ -268,6 +277,19 @@ pub(crate) fn tiles_to(
             write(&words)
         },
     )
+}
+
+/// The words of [`tiles`] by the first definition of rooms.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn listed(id: u64, flags: i32) -> Vec<u32> {
+    static WORDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    WORDS.lock().unwrap().clear();
+    tiles_to(id, 0, flags, u16::MAX, |words| {
+        *WORDS.lock().unwrap() = words.to_vec();
+        Ok(std::ptr::null_mut())
+    });
+    let words = WORDS.lock().unwrap();
+    words.clone()
 }
 
 // The PC accessor reads puddle coverage regardless of the requested feature.

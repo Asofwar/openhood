@@ -331,6 +331,28 @@ fn a_pool_or_a_basement_brings_its_level_to_a_flat_lot() {
             assert!(below(place));
             tool_edit::change_history(false);
         }
+
+        // The tool once marked the tiles without a level under them.
+        assert!(cellar.run(place));
+        let world = || {
+            let package = crate::save_resource_scope::active_package();
+            package.unwrap().unwrap()
+        };
+        let mask = oh_formats::lot::floors::basement_mask_key(place.lot);
+        let marked = edited(&world(), place.lot).into_iter();
+        let marked: Vec<_> = marked.filter(|(key, _)| *key == mask).collect();
+        assert_eq!(marked.len(), 1);
+        tool_edit::change_history(false);
+        let old = world();
+        let next = old.with_overlay(marked).unwrap();
+        crate::save_resource_scope::install_lot(&old, next, &[mask].into(), || Some(())).unwrap();
+        assert!(!below(place));
+        assert!(cellar.run(place));
+        assert!(below(place));
+        // It is there now, so the same basement changes nothing.
+        assert!(!cellar.run(place));
+        tool_edit::change_history(false);
+        assert!(!below(place));
         editing(place.lot, false);
     });
 }

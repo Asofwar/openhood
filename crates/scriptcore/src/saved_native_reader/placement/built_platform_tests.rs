@@ -11,12 +11,14 @@ use super::*;
 use crate::user_tools::PlayMode;
 use crate::{
     catalog_products::lists,
+    display_levels,
     object_factory::test_proxies,
     route_search::{world::FULL_READS, world_candidate::OtherAreas},
     save_resource_scope::active_package,
     saved_native_reader::{
-        finish_editor_routing,
+        display_level, finish_editor_routing,
         footprints::{self, ObjectFootprint, ENABLE_CHANGED, ENABLE_UNCHANGED},
+        rooms::features,
         routes::{deck_owners, edited_lots},
         tool_edit::structure::{self, pools::POOL},
     },
@@ -841,6 +843,11 @@ fn streams(lot: u64) -> BTreeMap<Tgi, Vec<u8>> {
     streams.collect()
 }
 
+fn shown_levels(lot: u64) -> [i32; 2] {
+    let levels = |levels: &mut display_levels::DisplayLevels| [levels.min, levels.current];
+    display_levels::with_lot(lot, || None, levels).unwrap()
+}
+
 fn description(lot: u64) -> Vec<u8> {
     listed(lot, types::LDES).unwrap()
 }
@@ -885,7 +892,37 @@ fn a_lot_without_a_level_below_the_ground_gets_it_with_its_pool() {
         lay_floor(lot, 0, tile, 0, Some((product, None)));
         let floor = || [0, 1].map(|layer| floor_product(lot, layer, tile, 0));
 
+        // So are its puddles, by the level. Some lie in the rooms of the house.
+        const PUDDLE: i32 = 1;
+        let at = |[x, z]: [u32; 2], level: i32| {
+            let mut location = [0; 12];
+            for (to, n) in location.chunks_mut(4).zip([x as i32, z as i32, level]) {
+                to.copy_from_slice(&n.to_le_bytes());
+            }
+            location
+        };
+        let [width, depth] = lot::parse_description(&description(lot))
+            .unwrap()
+            .dimensions;
+        for tile in block([0, 0], width, depth) {
+            features::set(lot, at(tile, 0), PUDDLE, true, u16::MAX);
+        }
+        let puddles = features::listed(lot, PUDDLE);
+        assert_eq!(puddles.len() as u32, 2 * width * depth);
+        assert!(puddles.chunks(2).any(|tile| tile[1] >> 16 != 0));
+        let deep = || features::has(lot, at([x, z], -1), PUDDLE, u16::MAX);
+        // The lowest and the shown level.
+        let show = |level| {
+            display_level::set_display_level(lot, level);
+            shown_levels(lot)
+        };
+        assert_eq!(show(-1), [0, 0]);
+
         let build = structure::pool_in(lot, &block([x, z], 3, 3));
+        assert_eq!(show(-1), [-1, -1]);
+        assert_eq!(features::listed(lot, PUDDLE), puddles);
+        features::set(lot, at([x, z], -1), PUDDLE, true, u16::MAX);
+        assert_eq!(deep(), 1);
         settle(lot, true);
         assert_eq!(levels(lot), [-1, top]);
         assert_eq!(floor(), [None, Some(product)]);
@@ -898,11 +935,18 @@ fn a_lot_without_a_level_below_the_ground_gets_it_with_its_pool() {
         switch_lanes_of("Pool", owner, 12);
 
         build(false);
+        assert_eq!(shown_levels(lot), [0, 0]);
+        assert_eq!(features::listed(lot, PUDDLE), puddles);
+        assert_eq!(deep(), 0);
         settle(lot, true);
         assert!(streams(lot) == before);
         assert_eq!(floor(), [Some(product), None]);
         assert_eq!(new(), None);
         build(true);
+        assert_eq!(show(-1), [-1, -1]);
+        assert_eq!(deep(), 1);
+        features::set(lot, at([x, z], -1), PUDDLE, false, u16::MAX);
+        assert_eq!(features::listed(lot, PUDDLE), puddles);
         settle(lot, true);
         assert!(streams(lot) == after);
         assert_eq!(floor(), [None, Some(product)]);

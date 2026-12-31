@@ -123,25 +123,53 @@ fn removing_a_roof_preserves_other_finishes_decks_and_unrelated_walls() -> Resul
         }
         let attrs = lot::parse_wall_edge_attributes(&get(SIDES)?)?;
         assert_eq!(attrs.keys().copied().collect::<Vec<_>>(), [2, 3]);
-        let mut curve = 0;
-        let ids = [];
-        let mut rises = [];
-        let tiles = [[1, 0, 0]];
-        let mut erased = [0];
-        let target = crate::lot_focus::RoofBuffersV1 {
-            count: 0,
-            ids: ids.as_ptr(),
-            rises: rises.as_mut_ptr(),
-            curve: &mut curve,
-            floor_count: 1,
-            floor_tiles: tiles.as_ptr(),
-            erased: erased.as_mut_ptr(),
-        };
-        // SAFETY: only the curve and one live tile are requested.
-        #[allow(unsafe_code)]
-        let revision = unsafe { oh_copy_roof_rises_v1(ID, 0, &target) };
-        assert!((1..u64::MAX).contains(&revision));
-        assert_eq!(erased[0] & 0x07, 1);
+        assert_eq!(erased_at([1, 0, 0]) & 0x07, 1);
+        Ok(())
+    })
+}
+
+/// The sectors of a flat roof tile that are gone.
+fn erased_at(tile: [u32; 3]) -> u8 {
+    let mut curve = 0;
+    let ids = [];
+    let mut rises = [];
+    let tiles = [tile];
+    let mut erased = [0];
+    let target = crate::lot_focus::RoofBuffersV1 {
+        count: 0,
+        ids: ids.as_ptr(),
+        rises: rises.as_mut_ptr(),
+        curve: &mut curve,
+        floor_count: 1,
+        floor_tiles: tiles.as_ptr(),
+        erased: erased.as_mut_ptr(),
+    };
+    // SAFETY: only the curve and one live tile are requested.
+    #[allow(unsafe_code)]
+    let revision = unsafe { oh_copy_roof_rises_v1(ID, 0, &target) };
+    assert!((1..u64::MAX).contains(&revision));
+    erased[0]
+}
+
+/// While a pool is dragged the scene has a level that the lot has yet to get.
+#[test]
+fn a_flat_roof_is_found_over_the_level_of_a_shown_pool() -> Result<()> {
+    use crate::saved_native_reader::tool_edit::preview;
+    with_package(mixed_lot()?, |_| {
+        edit::remove_all(ID);
+        let current = active_package()?.unwrap();
+        let key = floors::floor_pattern_key(ID);
+        let mut patterns = saved_resource(&current, key)?.unwrap().into_owned();
+        let layers = u32::from_le_bytes(patterns[12..16].try_into()?);
+        let plane = (patterns.len() - 16) / layers as usize;
+        patterns[12..16].copy_from_slice(&(layers + 1).to_le_bytes());
+        patterns.splice(16..16, vec![0; plane]);
+        let edited = current.with_overlay([(key, Some(patterns))])?;
+        preview::show_package(ID, &current, edited, 1);
+        let shown = std::panic::catch_unwind(|| erased_at([2, 0, 0]));
+        preview::clear();
+        assert_eq!(shown.expect("the roof under the preview") & 0x07, 1);
+        assert_eq!(erased_at([1, 0, 0]) & 0x07, 1);
         Ok(())
     })
 }

@@ -47,17 +47,8 @@ pub(crate) fn invalidate(reader: &mut super::Reader, id: u64, removed: bool) {
     reader.routes.cache = Default::default();
     reader.terrain_surfaces = Default::default();
     super::lot_state::worth::invalidate(reader, id);
-    if let Some(fresh) = package.and_then(|p| super::display_level::load(&p, id)) {
-        display_levels::with_lot(
-            id,
-            || Some(fresh),
-            |levels| {
-                levels.min = fresh.min;
-                levels.max = fresh.max;
-                levels.roof_on_top = fresh.roof_on_top;
-                levels.set(levels.current);
-            },
-        );
+    if let Some(package) = package {
+        super::display_level::follow_edit(&package, id);
     }
 }
 
@@ -296,6 +287,8 @@ pub unsafe extern "C" fn oh_copy_roof_rises_v1(
                 && !target.erased.is_null(),
             "missing roof buffers"
         );
+        // The tiles are those of the scene, which draws the edit that is shown.
+        let package = super::tool_edit::preview::package(id, &package).unwrap_or(package);
         let roof = read(&package, id)?.context("missing roof")?;
         let edits: HashMap<_, _> = roof.pieces.iter().map(|p| (p.id, p.height)).collect();
         // SAFETY: the renderer provides matching, nonoverlapping slices.

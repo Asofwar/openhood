@@ -45,6 +45,7 @@ pub(crate) struct Gesture {
 /// What an edit depends on. Two gestures of one tool with the same steps make
 /// the same edit.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Steps {
     /// X and Z of both ends in quarters of a tile.
     ends: [i32; 4],
@@ -340,7 +341,7 @@ impl Gesture {
                 if !ctrl {
                     // The mask also marks tiles that no level can be put under.
                     if let Err(error) = work.dig_to(lower) {
-                        eprintln!("BasementToolWithoutLevel: lot {id:016X}: {error:#}");
+                        work.log_dry("BasementToolWithoutLevel", lower, &error)?;
                     }
                 }
                 for tile in rectangle(points, work.size, self.mode != 0) {

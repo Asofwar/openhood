@@ -17,7 +17,9 @@ use super::{Reader, READERS};
 use crate::{
     route_search::height::foundation::deck_bytes,
     save_resource_scope,
-    saved_native_reader::{motion, record_unimplemented_in, routes::built_lots},
+    saved_native_reader::{
+        display_level, motion, record_unimplemented_in, rooms::features, routes::built_lots,
+    },
     user_tools::funds,
 };
 use anyhow::{ensure, Context, Result};
@@ -113,7 +115,12 @@ impl Change {
         .context("concurrent lot edit")?;
         if self.added.is_some() {
             let by = self.added_levels() as i32;
-            crate::design::swap::lift_tiles(self.lot, if redo { by } else { -by });
+            let by = if redo { by } else { -by };
+            crate::design::swap::lift_tiles(self.lot, by);
+            features::lower(reader, self.lot, by);
+            if let Ok(Some(package)) = save_resource_scope::active_package() {
+                display_level::follow_edit(&package, self.lot);
+            }
         }
         if let Some(removed) = roof {
             crate::saved_native_reader::roofs::invalidate(reader, self.lot, removed);
@@ -556,6 +563,9 @@ impl Workspace {
             self.streams.insert(key, table);
         }
         let mut streams = Vec::new();
+        // The mask of a basement may be older than its level.
+        let basement = lot::floors::basement_mask_key(self.lot);
+        let dug = self.added.is_some() && self.streams.contains_key(&basement);
         for (key, after) in std::mem::take(&mut self.streams) {
             let saved = self.saved(key)?;
             if saved.as_ref() != Some(&after) {
@@ -563,7 +573,7 @@ impl Workspace {
                 streams.push(Stream { key, before, after });
             }
         }
-        if !streams.is_empty() {
+        if dug || !streams.is_empty() {
             let edited: BTreeSet<_> = streams.iter().map(|stream| stream.key).collect();
             let levels = self.level_streams()?.into_iter();
             streams.extend(levels.filter(|stream| !edited.contains(&stream.key)));

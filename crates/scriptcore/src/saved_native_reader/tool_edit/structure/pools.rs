@@ -6,7 +6,7 @@ use anyhow::ensure;
 use super::{
     bytes, lot,
     platforms::{decks, edges, Decks, Kinds},
-    rooms, types, walls, BTreeMap, BTreeSet, Context, Result, Tgi, Workspace, READERS,
+    rooms, types, walls, BTreeMap, BTreeSet, Context, Result, Tgi, Workspace,
 };
 use crate::save_handles::WALL_QUERY_GRAPH_GROUP;
 use lot::floors::deck_foundation_key;
@@ -81,14 +81,7 @@ impl Workspace {
         let level = surface - 1;
         if let Err(error) = self.dig_to(level) {
             // Like any place where nothing can be built, it only refuses the edit.
-            let mut readers = READERS.lock().map_err(|_| anyhow::anyhow!("no reader"))?;
-            let reader = readers.active.as_mut().context("no reader")?;
-            if reader.dry_lots.insert(self.lot) {
-                let lot = self.lot;
-                eprintln!(
-                    "PoolToolWithoutLevelBelow: lot {lot:016X} gets no level {level}: {error:#}"
-                );
-            }
+            self.log_dry("PoolToolWithoutLevelBelow", level, &error)?;
             anyhow::bail!("no level for the water");
         }
         Ok(level)

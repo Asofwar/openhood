@@ -3,7 +3,7 @@
 
 use anyhow::ensure;
 
-use super::{bytes, lot, types, Arc, Context, Result, Stream, Tgi, Workspace};
+use super::{bytes, lot, types, Arc, Context, Result, Stream, Tgi, Workspace, READERS};
 use crate::route_search::height::foundation::deck_bytes;
 use lot::floors;
 
@@ -172,7 +172,8 @@ impl Frame {
 
 impl Workspace {
     /// Adds levels to the lot until it has `level`. They reach the lot with
-    /// the rest of the edit, and an edit that changes nothing else adds none.
+    /// the rest of the edit. An edit that changes nothing else adds none, unless
+    /// it is a basement.
     /// The lot is as it was after a refusal.
     pub(in crate::saved_native_reader::tool_edit) fn dig_to(&mut self, level: i32) -> Result<()> {
         if level >= self.levels[0] {
@@ -226,6 +227,22 @@ impl Workspace {
             before,
             count: u32::try_from(before.levels[0] - level)?,
         });
+        Ok(())
+    }
+
+    /// Logs once for each lot that `tool` found no level under it.
+    pub(in crate::saved_native_reader::tool_edit) fn log_dry(
+        &self,
+        tool: &'static str,
+        level: i32,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let mut readers = READERS.lock().map_err(|_| anyhow::anyhow!("no reader"))?;
+        let reader = readers.active.as_mut().context("no reader")?;
+        if reader.dry_lots.insert((self.lot, tool)) {
+            let lot = self.lot;
+            eprintln!("{tool}: lot {lot:016X} gets no level {level}: {error:#}");
+        }
         Ok(())
     }
 
