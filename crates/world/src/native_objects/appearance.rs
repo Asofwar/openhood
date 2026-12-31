@@ -216,6 +216,12 @@ impl Appearance {
         }
     }
 
+    /// The named material state and geometry state, without the zero names.
+    fn states(&self) -> [Option<u32>; 2] {
+        let geometry = self.visual.map(|visual| visual.geometry);
+        [self.material, geometry].map(|name| name.filter(|&name| name != 0))
+    }
+
     /// Publish the native component changes and identify any downstream scene work.
     pub fn apply(&mut self, command: Command) -> Changes {
         let mut dirty = Changes::default();
@@ -927,27 +933,31 @@ impl NativeObjects {
         self.queue_model_action(owner, SceneAction::Opacity(opacity))
     }
 
-    /// Objects whose restored VisualState names a geometry state.
-    pub fn saved_geometry_owners(&mut self) -> Vec<u64> {
+    /// Objects whose restored components name a material or geometry state.
+    pub fn saved_look_owners(&mut self) -> Vec<u64> {
         self.world
             .query::<(&super::NativeObjectState, &Appearance)>()
             .iter(&self.world)
-            .filter(|(_, look)| look.visual.is_some_and(|visual| visual.geometry != 0))
+            .filter(|(_, look)| look.states() != [None; 2])
             .map(|(object, _)| object.guid)
             .collect()
     }
 
-    /// Post the geometry state that the VisualState already names. A restored
-    /// name reaches the scene no other way: selecting it again is no change.
-    pub fn queue_saved_geometry(&mut self, owner: u64) -> bool {
-        let visual = self
+    /// Post the states that the Model and the VisualState already name, in this
+    /// order. A restored name reaches the scene no other way: selecting it
+    /// again is no change.
+    pub fn queue_saved_look(&mut self, owner: u64) {
+        let look = self
             .handle_for_guid(owner)
             .and_then(|handle| self.entity_for_handle(handle))
-            .and_then(|entity| self.world.get::<Appearance>(entity)?.visual);
-        visual.is_some_and(|visual| {
-            visual.geometry != 0
-                && self.queue_model_action(owner, SceneAction::Geometry(visual.geometry))
-        })
+            .and_then(|entity| self.world.get::<Appearance>(entity));
+        let [material, geometry] = look.map_or([None; 2], Appearance::states);
+        if let Some(name) = material {
+            self.queue_model_action(owner, SceneAction::Material(name));
+        }
+        if let Some(name) = geometry {
+            self.queue_model_action(owner, SceneAction::Geometry(name));
+        }
     }
 
     fn queue_model_action(&mut self, owner: u64, action: SceneAction) -> bool {

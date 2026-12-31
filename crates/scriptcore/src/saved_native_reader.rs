@@ -1252,7 +1252,7 @@ impl SavedNativeReader {
         reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.look_bindings.get_mut().clear();
         slot_links::follow_saved_bones(reader);
-        show_saved_geometry(reader);
+        show_saved_look(reader);
         Ok(())
     }
 
@@ -2004,13 +2004,14 @@ fn saved_model(reader: &Reader, guid: u64) -> Result<Tgi> {
     .context("unresolved visual resource")
 }
 
-/// The models of the loaded objects draw the geometry states saved with them.
+/// The models of the loaded objects draw the material and geometry states
+/// saved with them, before any script selects another.
 /// A script that selects the saved state again changes nothing, so no later
 /// call would bring it to the scene.
 #[cfg(native_stubs)]
-fn show_saved_geometry(reader: &mut Reader) {
+fn show_saved_look(reader: &mut Reader) {
     let mut models = HashMap::new();
-    for guid in reader.world.saved_geometry_owners() {
+    for guid in reader.world.saved_look_owners() {
         let Ok(model) = saved_model(reader, guid) else {
             continue;
         };
@@ -2022,7 +2023,7 @@ fn show_saved_geometry(reader: &mut Reader) {
         });
         if let Some(bindings) = bindings {
             reader.world.bind_catalog_materials(guid, bindings.clone());
-            reader.world.queue_saved_geometry(guid);
+            reader.world.queue_saved_look(guid);
         }
     }
 }

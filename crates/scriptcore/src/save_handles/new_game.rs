@@ -514,14 +514,16 @@ mod tests {
     }
 
     /// The fog emitters of the diving lots are saved in the state that hides
-    /// their marker ball. The script selects the same state at startup.
+    /// their marker ball. The script selects the same state at startup. The
+    /// plate of a tombstone is saved with the picture of a death by fire.
     #[cfg(native_stubs)]
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with Island Paradise"]
-    fn the_fog_emitters_of_isla_paradiso_hide_their_marker() -> Result<()> {
-        use crate::saved_native_reader::{self as reader, scene_entry::geometry_states};
+    fn the_saved_looks_of_isla_paradiso_are_drawn() -> Result<()> {
+        use crate::saved_native_reader::{self as reader, scene_entry};
         const EMITTER: u64 = 0x0098_9ED8;
         const EMITTER_INVISIBLE: u32 = 0x4402_10E2;
+        const TOMBSTONE: u64 = 0x04FC_0054_53ED_C2F0;
         let _guard = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -560,9 +562,12 @@ mod tests {
                 }
             })?;
         }
-        let drawn = geometry_states(&emitters).context("no reader")?;
+        let drawn = scene_entry::geometry_states(&emitters).context("no reader")?;
         assert_eq!((emitters.len(), drawn.len()), (19, 19));
         assert!(drawn.iter().all(|row| row.name == EMITTER_INVISIBLE));
+        // Two mesh groups in two levels of detail.
+        let plate = scene_entry::object_materials(&[TOMBSTONE]).context("no reader")?;
+        assert_eq!(plate.iter().filter(|row| row.lod_type != 0).count(), 4);
         Ok(())
     }
 

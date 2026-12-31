@@ -2295,9 +2295,9 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_geometry_state_is_drawn_although_a_script_selects_it_again() -> Result<()> {
+    fn a_restored_look_is_drawn_although_a_script_selects_it_again() -> Result<()> {
         use appearance::{Appearance, CatalogMaterials, Command};
-        use oh_formats::rcol::mlod::GeometryVariant;
+        use oh_formats::rcol::{mlod::GeometryVariant, MaterialVariant};
         let base = GeometryVariant {
             lod: Tgi {
                 type_id: 0x01d1_0f34,
@@ -2313,28 +2313,49 @@ mod tests {
             indices: Vec::new(),
             ..base.clone()
         };
-        let mut world = NativeObjects::from_saved([object(1, None), object(2, None)])?;
-        for (guid, name) in [(1, 5), (2, 0)] {
+        let burnt = MaterialVariant {
+            lod: base.lod,
+            group: 0,
+            name: 7,
+            material: base.lod,
+            textures: Vec::new(),
+        };
+        let mut world = NativeObjects::from_saved([1, 2, 3, 4].map(|guid| object(guid, None)))?;
+        for (guid, material, name) in [(1, 0, 5), (2, 0, 0), (3, 7, 0), (4, 7, 5)] {
             world.restore_appearance(
                 guid,
-                Appearance::from_saved(Some(0), Some((name, u32::MAX))),
+                Appearance::from_saved(Some(material), Some((name, u32::MAX))),
             );
             world.bind_catalog_materials(
                 guid,
                 CatalogMaterials {
-                    materials: Default::default(),
+                    materials: vec![burnt.clone()].into(),
                     geometry: vec![hidden.clone()].into(),
                     base_geometry: vec![base.clone()].into(),
                 },
             );
         }
-        assert_eq!(world.saved_geometry_owners(), [1]);
+        assert_eq!(world.saved_look_owners(), [1, 3, 4]);
+        let again = Command::Material {
+            name: 7,
+            duration: 0.,
+            transition: false,
+        };
         assert!(!world.update_appearance(1, Command::Geometry(5)).geometry);
-        assert!(world.queue_saved_geometry(1));
-        assert!(!world.queue_saved_geometry(2));
+        assert!(!world.update_appearance(3, again).material);
+        for guid in 1..=4 {
+            world.queue_saved_look(guid);
+        }
         world.advance_material_blends(0.);
-        assert_eq!(world.model_draw_state(1).unwrap().bound_geometry, [hidden]);
-        assert!(world.model_draw_state(2).unwrap().bound_geometry.is_empty());
+        let drawn = |guid| {
+            let state = world.model_draw_state(guid).unwrap();
+            (state.bound_materials.len(), state.bound_geometry.as_slice())
+        };
+        let hidden = std::slice::from_ref(&hidden);
+        assert_eq!(drawn(1), (0, hidden));
+        assert_eq!(drawn(2), (0, [].as_slice()));
+        assert_eq!(drawn(3), (1, [].as_slice()));
+        assert_eq!(drawn(4), (1, hidden));
         Ok(())
     }
 
