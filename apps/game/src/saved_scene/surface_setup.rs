@@ -68,7 +68,7 @@ pub(super) fn is_closed() -> bool {
 }
 
 /// How many permits and how many pauses are out.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn turns() -> (usize, usize) {
     let state = WORK.lock();
     (state.working, state.quiet)
@@ -274,17 +274,9 @@ fn same_but_unequal(mut config: SurfaceConfig) -> SurfaceConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::device::DeviceLoss, *};
+    use super::*;
     use anyhow::{Context, Result};
-    use eframe::{egui, egui_wgpu};
-    use std::{num::NonZeroU32, sync::atomic::AtomicUsize, thread};
-    use winit::{
-        application::ApplicationHandler,
-        dpi::PhysicalSize,
-        event::WindowEvent,
-        event_loop::{ActiveEventLoop, EventLoop},
-        window::{Window, WindowId},
-    };
+    use std::{sync::atomic::AtomicUsize, thread};
 
     const LONG: Duration = Duration::from_secs(60);
 
@@ -395,6 +387,23 @@ mod tests {
         assert!(repair.end_pass(&refused, Some(next)).is_none());
         assert!(!paused());
     }
+}
+
+/// A real window beside a thread that submits.
+#[cfg(all(test, windows))]
+mod device_tests {
+    use super::{super::device::DeviceLoss, *};
+    use anyhow::{Context, Result};
+    use eframe::{egui, egui_wgpu};
+    use std::{num::NonZeroU32, thread};
+    use winit::{
+        application::ApplicationHandler,
+        dpi::PhysicalSize,
+        event::WindowEvent,
+        event_loop::{ActiveEventLoop, EventLoop},
+        platform::windows::EventLoopBuilderExtWindows,
+        window::{Window, WindowId},
+    };
 
     /// Paints a hidden window the way eframe does, at a new size each time.
     struct Resizes {
@@ -474,11 +483,9 @@ mod tests {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
     }
 
-    #[cfg(windows)]
     #[test]
     #[ignore = "requires a desktop and a DX12 adapter, opens a hidden window"]
     fn a_surface_is_set_up_while_another_thread_submits_without_a_pause() -> Result<()> {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         // Always DX12. With Vulkan this load made the NVIDIA driver 635.05 reset
         // the GPU in some runs. wgpu refuses the setup before any backend.
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
