@@ -11,6 +11,7 @@ use glam::{Vec2, Vec3};
 use oh_formats::rcol::Mesh;
 use oh_render::preview::{PreparedMesh, Vertex};
 
+use super::super::land_rim::Rim;
 use super::{with_parts, CARRIAGEWAY_LIFT, PARTS, SIDEWALK, SIDEWALK_LIFT};
 
 /// Side of the squares that sort the triangles of the streets.
@@ -43,59 +44,62 @@ impl<'a> Drape<'a> {
 
     /// Cuts the streets along the triangles of the land and lifts each piece above
     /// its triangle. The draw ranges stay. Streets beside the land are left out,
-    /// and nothing remains when no street crosses it.
-    pub fn over(&self, land: &[PreparedMesh]) -> Result<Option<PreparedMesh>> {
+    /// and nothing remains when no street crosses it. The rim of the land gives the
+    /// one of the streets, so that they stay on the land when its border moves.
+    pub fn over(&self, land: &PreparedMesh, rim: &Rim) -> Result<Option<(PreparedMesh, Rim)>> {
         let mut mesh = Mesh::default();
+        let feet = rim.feet(land.vertices.len());
+        let mut rim = Rim::default();
         let mut parts = vec![Vec::new(); self.streets.parts.len()];
         let mut known = HashMap::new();
         let mut found = Vec::new();
-        for land in land {
-            for first in (0..land.triangles.len()).step_by(3) {
-                let ground = corners(land, first).1;
-                let Some(on_ground) = Plane::new(ground) else {
+        for first in (0..land.triangles.len()).step_by(3) {
+            let ground = corners(land, first).1;
+            let Some(on_ground) = Plane::new(ground) else {
+                continue;
+            };
+            let feet = std::array::from_fn(|corner| feet[land.triangles[first + corner] as usize]);
+            found.clear();
+            found.extend((squares(ground).filter_map(|cell| self.cells.get(&cell))).flatten());
+            found.sort_unstable();
+            found.dedup();
+            for &(part, first) in &found {
+                let (vertices, street) = corners(self.streets, first);
+                let Some(on_street) = Plane::new(street) else {
                     continue;
                 };
-                found.clear();
-                found.extend((squares(ground).filter_map(|cell| self.cells.get(&cell))).flatten());
-                found.sort_unstable();
-                found.dedup();
-                for &(part, first) in &found {
-                    let (vertices, street) = corners(self.streets, first);
-                    let Some(on_street) = Plane::new(street) else {
-                        continue;
-                    };
-                    let lift = if part % PARTS == SIDEWALK {
-                        SIDEWALK_LIFT
-                    } else {
-                        CARRIAGEWAY_LIFT
-                    };
-                    let mut corner = |point: Vec2| {
-                        let point = (point * GRID).round() / GRID;
-                        let weights = on_street.weights(point);
-                        let uv = blend(vertices.map(|v| Vec2::from_array(v.uv)), weights);
-                        let key = [point.x, point.y, uv.x, uv.y].map(|v| (v * GRID).round() as i32);
-                        *known.entry((part, key)).or_insert_with(|| {
-                            let height = blend(ground.map(|p| p.y), on_ground.weights(point));
-                            let normal =
-                                blend(vertices.map(|v| Vec3::from_array(v.normal)), weights);
-                            let index = mesh.positions.len() as u32;
-                            mesh.positions.push([point.x, height + lift, point.y]);
-                            mesh.normals
-                                .push(normal.try_normalize().unwrap_or(Vec3::Y).to_array());
-                            mesh.uvs.push(uv.to_array());
-                            index
-                        })
-                    };
-                    let piece: Vec<u32> = common(street, ground)
-                        .into_iter()
-                        .map(&mut corner)
-                        .collect();
-                    for pair in piece.windows(2).skip(1) {
-                        let face = [piece[0], pair[0], pair[1]];
-                        let [a, b, c] = face.map(|index| mesh.positions[index as usize]);
-                        if twice_area([a, b, c].map(Vec3::from_array)) < 0. {
-                            parts[part].extend(face);
-                        }
+                let lift = if part % PARTS == SIDEWALK {
+                    SIDEWALK_LIFT
+                } else {
+                    CARRIAGEWAY_LIFT
+                };
+                let mut corner = |point: Vec2| {
+                    let point = (point * GRID).round() / GRID;
+                    let weights = on_street.weights(point);
+                    let uv = blend(vertices.map(|v| Vec2::from_array(v.uv)), weights);
+                    let key = [point.x, point.y, uv.x, uv.y].map(|v| (v * GRID).round() as i32);
+                    *known.entry((part, key)).or_insert_with(|| {
+                        let on_land = on_ground.weights(point);
+                        let height = blend(ground.map(|p| p.y), on_land) + lift;
+                        let normal = blend(vertices.map(|v| Vec3::from_array(v.normal)), weights);
+                        let index = mesh.positions.len() as u32;
+                        mesh.positions.push([point.x, height, point.y]);
+                        rim.add_on(index, height, feet, on_land);
+                        mesh.normals
+                            .push(normal.try_normalize().unwrap_or(Vec3::Y).to_array());
+                        mesh.uvs.push(uv.to_array());
+                        index
+                    })
+                };
+                let piece: Vec<u32> = common(street, ground)
+                    .into_iter()
+                    .map(&mut corner)
+                    .collect();
+                for pair in piece.windows(2).skip(1) {
+                    let face = [piece[0], pair[0], pair[1]];
+                    let [a, b, c] = face.map(|index| mesh.positions[index as usize]);
+                    if twice_area([a, b, c].map(Vec3::from_array)) < 0. {
+                        parts[part].extend(face);
                     }
                 }
             }
@@ -103,7 +107,7 @@ impl<'a> Drape<'a> {
         if parts.iter().all(Vec::is_empty) {
             return Ok(None);
         }
-        with_parts(mesh, parts).map(Some)
+        Ok(Some((with_parts(mesh, parts)?, rim)))
     }
 }
 
@@ -191,6 +195,7 @@ fn common(street: Corners, ground: Corners) -> Vec<Vec2> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::land_rim::distant_neighbours;
     use super::super::*;
     use super::*;
     use oh_formats::lot;
@@ -259,8 +264,9 @@ mod tests {
             build(&roads, &|_| 0., Frame::new([0.; 3], 0.), Vec2::ZERO)?.context("no street")?;
         assert!(above(&street, &land) < -2.9, "the ridge covers the street");
         let laid = Drape::new(&street)
-            .over(std::slice::from_ref(&land))?
-            .context("no street on the land")?;
+            .over(&land, &Rim::default())?
+            .context("no street on the land")?
+            .0;
         assert!((above(&laid, &land) - SIDEWALK_LIFT).abs() < 1e-3);
         // Nothing is lost, turned over or drawn with another image.
         assert_eq!(laid.parts.len(), street.parts.len());
@@ -279,12 +285,52 @@ mod tests {
         // Other land has no streets.
         let mut away = land;
         away.translate([0., 0., 100.]);
-        assert!(Drape::new(&street).over(&[away])?.is_none());
+        assert!(Drape::new(&street).over(&away, &Rim::default())?.is_none());
         Ok(())
     }
 
     /// The asphalt goes on into a rounded corner without a step, and no land shows in the
     /// step from there down to the sidewalk of the streets.
+    #[test]
+    fn a_street_stays_on_a_border_that_moves() -> Result<()> {
+        let positions: Vec<_> = [230., 243., 256.]
+            .into_iter()
+            .flat_map(|x| [100., 140.].map(|z| [x, 0., z]))
+            .collect();
+        let mut rim = Rim::default();
+        for (index, &[x, y, z]) in positions.iter().enumerate() {
+            rim.add(index, y, Vec2::new(x, z), 3.);
+        }
+        let mut land = land(positions, vec![0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5])?;
+        let line = Curve {
+            points: [[228., 120.], [238., 120.], [248., 120.], [258., 120.]],
+        };
+        let roads = Network {
+            nodes: Vec::new(),
+            roads: vec![(line, 1)],
+            sets: Vec::new(),
+        };
+        let (street, _) = build(
+            &roads,
+            &|_| 0.,
+            Frame::new([0.; 3], 0.),
+            Vec2::new(240., 120.),
+        )?
+        .context("no street")?;
+        let (mut laid, streets) = Drape::new(&street)
+            .over(&land, &rim)?
+            .context("no street on the land")?;
+        for distant in [vec![[256, 0]], vec![]] {
+            let distant = distant_neighbours([0, 0], |tile| distant.contains(&tile));
+            rim.level(distant, &mut land.vertices);
+            streets.level(distant, &mut laid.vertices);
+            let highest = (land.vertices.iter()).fold(0f32, |top, v| top.max(v.position[1]));
+            assert_eq!(highest, if distant == 0 { 0. } else { 3. });
+            assert!((above(&laid, &land) - SIDEWALK_LIFT).abs() < 1e-3);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_rounded_corner_is_level_with_the_crossings() -> Result<()> {
         let positions = [-20., 20.]
@@ -305,8 +351,9 @@ mod tests {
         let (street, _) =
             build(&roads, &|_| 0., Frame::new([0.; 3], 0.), Vec2::ZERO)?.context("no junction")?;
         let laid = Drape::new(&street)
-            .over(&[land])?
-            .context("no junction on the land")?;
+            .over(&land, &Rim::default())?
+            .context("no junction on the land")?
+            .0;
         for (part, lift) in [
             (CROSSING, CARRIAGEWAY_LIFT),
             (CORNER, CARRIAGEWAY_LIFT),
@@ -353,10 +400,10 @@ mod tests {
                 let (mut bytes, mut triangles) = (0, 0);
                 for &tile in &crossed {
                     let place = (lot.origin, [frame.x_axis, frame.z_axis]);
-                    let land =
+                    let (land, rim) =
                         world_mesh::read_tile(&package, (tile, sparse), heights.scale, place)?;
                     sunk = sunk.min(above(&streets, &land));
-                    let Some(laid) = drape.over(std::slice::from_ref(&land))? else {
+                    let Some((laid, _)) = drape.over(&land, &rim)? else {
                         continue;
                     };
                     let lift = above(&laid, &land);

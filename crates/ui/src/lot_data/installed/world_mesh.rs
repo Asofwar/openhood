@@ -11,7 +11,7 @@ use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot::world_mesh, rcol::Mesh, types};
 use oh_render::preview::{prepare_mesh, PreparedMesh};
 
-use super::world_ground::WorldGround;
+use super::{land_rim::Rim, world_ground::WorldGround};
 
 const CHUNK_METRES: u32 = 256;
 const CHUNK_CENTRE: f32 = CHUNK_METRES as f32 / 2.;
@@ -33,6 +33,8 @@ pub(in crate::lot_data) struct WorldMeshChunk {
     pub origin: [u32; 2],
     pub sparse: Option<PreparedMesh>,
     pub dense: Option<PreparedMesh>,
+    /// The border of the dense mesh.
+    pub rim: Rim,
 }
 
 /// One authored sparse terrain mesh in the selected lot frame.
@@ -79,13 +81,16 @@ pub(in crate::lot_data) fn load(
         let dense = matches!(levels, Levels::Dense | Levels::Both)
             .then(|| read_mesh(&package, origin, false, height_scale, frame))
             .transpose()?;
+        let (dense, rim) = dense.unzip();
         let sparse = matches!(levels, Levels::Sparse | Levels::Both)
             .then(|| read_mesh(&package, origin, true, height_scale, frame))
-            .transpose()?;
+            .transpose()?
+            .map(|(mesh, _)| mesh);
         chunks.push(WorldMeshChunk {
             origin,
             sparse,
             dense,
+            rim: rim.unwrap_or_default(),
         });
     }
     Ok(chunks)
@@ -108,7 +113,7 @@ pub(in crate::lot_data) fn load_distant(
     origins
         .iter()
         .map(|&origin| {
-            let mesh = read_mesh(&package, origin, true, height_scale, frame)?;
+            let (mesh, _) = read_mesh(&package, origin, true, height_scale, frame)?;
             Ok(DistantMeshChunk { origin, mesh })
         })
         .collect()
@@ -120,7 +125,7 @@ pub(super) fn read_tile(
     (tile, sparse): ([u32; 2], bool),
     height_scale: f32,
     ([x, origin_y, z], axes): ([f32; 3], [Vec2; 2]),
-) -> Result<PreparedMesh> {
+) -> Result<(PreparedMesh, Rim)> {
     let frame = LotFrame {
         origin: Vec2::new(x, z),
         axes,
@@ -223,7 +228,7 @@ fn read_mesh(
     sparse: bool,
     height_scale: f32,
     frame: LotFrame,
-) -> Result<PreparedMesh> {
+) -> Result<(PreparedMesh, Rim)> {
     let [x, z] = origin.map(|coordinate| coordinate / CHUNK_METRES);
     let [x, z] = [u8::try_from(x)?, u8::try_from(z)?];
     let key = Tgi {
@@ -302,7 +307,7 @@ fn prepare(
     origin: [u32; 2],
     height_scale: f32,
     frame: LotFrame,
-) -> Result<PreparedMesh> {
+) -> Result<(PreparedMesh, Rim)> {
     let centre_from_lot =
         Vec2::new(origin[0] as f32, origin[1] as f32) + Vec2::splat(CHUNK_CENTRE) - frame.origin;
     let mut positions: Vec<Vec3> = chunk
@@ -332,8 +337,14 @@ fn prepare(
     // After the normals, which the skirt takes part in.
     lengthen_skirt(chunk, &mut positions);
 
-    // Base geometry is authored; the fourth lane is reserved for camera-dependent morphing.
-    prepare_mesh(&Mesh {
+    // The fourth lane leads to the surface of the sparse mesh, whose own lane is zero.
+    let mut rim = Rim::default();
+    for (index, (&[x, _, z, way], position)) in chunk.vertices.iter().zip(&positions).enumerate() {
+        let place = Vec2::new(f32::from(x), f32::from(z)) * XZ_SCALE + CHUNK_CENTRE;
+        rim.add(index, position.y, place, f32::from(way) * height_scale);
+    }
+
+    let mesh = prepare_mesh(&Mesh {
         positions: positions
             .into_iter()
             .map(|position| position.to_array())
@@ -353,11 +364,13 @@ fn prepare(
             .collect(),
         indices: chunk.indices.iter().copied().map(u32::from).collect(),
         ..Default::default()
-    })
+    })?;
+    Ok((mesh, rim))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::land_rim::distant_neighbours;
     use super::*;
     use oh_formats::lot;
     use std::path::PathBuf;
@@ -398,12 +411,27 @@ mod tests {
             axes: [Vec2::NEG_Y, Vec2::X],
             origin_y: 2.,
         };
-        let mesh = prepare(&chunk, [0, 0], 0.02, frame)?;
+        let (mesh, rim) = prepare(&chunk, [0, 0], 0.02, frame)?;
         assert_eq!(mesh.triangles, [0, 1, 2]);
         assert_eq!(mesh.vertices[0].position, [1., -2., -2.]);
         assert_eq!(mesh.vertices[1].position, [0., -2., -2.]);
         assert_eq!(mesh.vertices[2].position, [1., -2., -1.]);
         assert_eq!(mesh.vertices[0].normal, [0., 1., 0.]);
+        // The sources lie 128 m from the border, where nothing moves.
+        assert_eq!(rim.heights(), None);
+
+        // On the border the fourth lane is the way to the distant surface.
+        let mut chunk = chunk;
+        chunk.vertices = [[8192, 0, 0, 50], [7680, 0, 64, 50], [7168, 0, 0, 50]]
+            .map(|[x, _, z, way]| [x, i16::MIN, z, way])
+            .to_vec();
+        let (mut mesh, rim) = prepare(&chunk, [0, 0], 0.02, frame)?;
+        rim.level(
+            distant_neighbours([0, 0], |tile| tile == [256, 0]),
+            &mut mesh.vertices,
+        );
+        let heights: Vec<_> = mesh.vertices.iter().map(|v| v.position[1]).collect();
+        assert_eq!(heights, [-1., -1.5, -2.]);
         Ok(())
     }
 
