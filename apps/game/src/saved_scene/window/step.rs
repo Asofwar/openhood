@@ -225,11 +225,14 @@ impl Server {
                     follow,
                     read_speed,
                 } => loop {
-                    let told = if self.shared.closes.swap(false, Ordering::AcqRel) {
-                        driver.ask_to_quit()
-                    } else {
-                        Ok(())
-                    };
+                    // No script runs beside the picture of the last step.
+                    let told = surface.picture.finish().and_then(|()| {
+                        if self.shared.closes.swap(false, Ordering::AcqRel) {
+                            driver.ask_to_quit()
+                        } else {
+                            Ok(())
+                        }
+                    });
                     let mut done = match told
                         .and_then(|()| step(driver, surface, speed, follow, read_speed, profile))
                     {
@@ -257,7 +260,8 @@ impl Server {
                     }
                     speed = speeds.next();
                     drop(speeds);
-                    surface.lock().completed_seconds = None;
+                    surface.picture.wait();
+                    surface.picture.frame().completed_seconds = None;
                 },
             }
         }
@@ -276,10 +280,12 @@ pub(super) fn finish_without_window(
     limit: i64,
 ) -> Result<i64> {
     while ticks < limit {
-        surface.lock().completed_seconds = None;
+        surface.picture.frame().completed_seconds = None;
         ticks = step(driver, surface, -1, false, false, profile)?.ticks;
+        surface.picture.finish()?;
         let seconds = surface
-            .lock()
+            .picture
+            .frame()
             .completed_seconds
             .context("the active lot did not deliver a timed live frame")?;
         ensure!(seconds.is_finite(), "invalid saved game clock");
@@ -295,6 +301,7 @@ fn step(
     read_speed: bool,
     profile: Option<NativeProfile>,
 ) -> Result<Completed> {
+    surface.picture.finish()?;
     surface.doors.ask();
     if follow {
         let selected = driver.selected_actor()?;
@@ -311,15 +318,18 @@ fn step(
     }
     let current = read_speed.then(|| driver.current_speed()).transpose()?;
     let ended = driver.ended()?;
-    let viewport = surface.lock();
+    if ended {
+        surface.picture.finish()?;
+    }
+    let frame = surface.picture.frame();
     Ok(Completed {
         ticks,
         started,
         finished,
         speed: current,
         ended,
-        seconds: viewport.completed_seconds,
-        scene_hidden: viewport.scene_hidden,
+        seconds: frame.completed_seconds,
+        scene_hidden: frame.scene_hidden,
         command: speed,
         goes_on: false,
     })
@@ -451,6 +461,115 @@ mod tests {
         Ok(())
     }
 
+    /// Each step gets its answer while its picture holds the viewport.
+    struct Recorded {
+        surface: Surface,
+        pictures: Sender<Recording>,
+        ended: Arc<AtomicI64>,
+        ticks: i64,
+    }
+
+    type Recording = (i64, Sender<Result<super::super::CompletedSavedFrame>>);
+
+    impl WindowDriver for Recorded {
+        fn advance(&mut self, _: i32) -> Result<i64> {
+            assert_eq!(self.ended.load(Ordering::Acquire), self.ticks);
+            self.ticks += 1;
+            let (reply, answer) = mpsc::channel();
+            self.pictures.send((self.ticks, reply))?;
+            answer.recv()??;
+            assert!(self.surface.viewport.try_lock().is_err());
+            Ok(self.ticks)
+        }
+        fn current_speed(&mut self) -> Result<i32> {
+            Ok(1)
+        }
+        fn selected_actor(&mut self) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    /// Records the pictures of [`Recorded`]. The one of step `fails` fails.
+    fn record(surface: &Surface, pictures: Receiver<Recording>, ended: &AtomicI64, fails: i64) {
+        use crate::saved_scene::{picture, CompletedSavedFrame, Status};
+        for (number, reply) in pictures {
+            let answer = picture::Answer::new(reply);
+            let viewport = surface.lock();
+            let step = picture::StepFrame {
+                completed_seconds: Some(number as f32),
+                scene_hidden: false,
+            };
+            let frame = || CompletedSavedFrame {
+                number: number as u64,
+                lot_id: 7,
+                status: Default::default(),
+                pending_nodes: 0,
+                wall_geometry: Status::Complete,
+                room_lighting: Status::Complete,
+            };
+            answer.give(&surface.picture, step, frame());
+            thread::sleep(Duration::from_millis(60));
+            drop(viewport);
+            ended.store(number, Ordering::Release);
+            answer.end(if number == fails {
+                Err(anyhow::anyhow!("recording failed"))
+            } else {
+                Ok(frame())
+            });
+        }
+    }
+
+    #[test]
+    fn a_step_ends_before_its_picture_and_the_next_one_starts_after_it() {
+        let surface = Surface::new(7, no_display);
+        let ended = Arc::new(AtomicI64::new(0));
+        let (pictures, recordings) = mpsc::channel();
+        let mut driver = Recorded {
+            surface: surface.clone(),
+            pictures,
+            ended: ended.clone(),
+            ticks: 0,
+        };
+        thread::scope(|scope| {
+            let (shown, ended) = (surface.clone(), &ended);
+            scope.spawn(move || record(&shown, recordings, ended, 3));
+            for number in 1..=3 {
+                let done = step(&mut driver, &surface, -1, false, false, None).unwrap();
+                // The picture of the step still sleeps.
+                assert_eq!(ended.load(Ordering::Acquire), number - 1);
+                assert_eq!(done.seconds, Some(number as f32));
+            }
+            let error = step(&mut driver, &surface, -1, false, false, None);
+            let error = error.err().unwrap().to_string();
+            assert!(error.contains("recording failed"), "{error}");
+            assert_eq!(driver.ticks, 3, "no script ran after the failed picture");
+            drop(driver);
+        });
+    }
+
+    #[test]
+    fn a_session_without_a_window_ends_after_its_last_picture() {
+        for fails in [0, 2] {
+            let surface = Surface::new(7, no_display);
+            let ended = Arc::new(AtomicI64::new(0));
+            let (pictures, recordings) = mpsc::channel();
+            let mut driver = Recorded {
+                surface: surface.clone(),
+                pictures,
+                ended: ended.clone(),
+                ticks: 0,
+            };
+            thread::scope(|scope| {
+                let (shown, ended) = (surface.clone(), &ended);
+                scope.spawn(move || record(&shown, recordings, ended, fails));
+                let result = finish_without_window(&mut driver, &surface, None, 0, 2);
+                assert_eq!(ended.load(Ordering::Acquire), 2);
+                assert_eq!(result.is_err(), fails == 2);
+                drop(driver);
+            });
+        }
+    }
+
     #[test]
     fn a_slow_step_does_not_stop_window_frames() -> Result<()> {
         let surface = Surface::new(7, no_display);
@@ -523,7 +642,7 @@ mod tests {
             self.speeds.push(speed);
             self.ticks += 25;
             if self.frames {
-                self.surface.lock().completed_seconds = Some(self.ticks as f32);
+                self.surface.picture.frame().completed_seconds = Some(self.ticks as f32);
             }
             Ok(self.ticks)
         }
@@ -794,7 +913,7 @@ mod tests {
                 if ticks == 5 {
                     self.0.speed = 1;
                 }
-                self.1.lock().completed_seconds = Some(ticks as f32);
+                self.1.picture.frame().completed_seconds = Some(ticks as f32);
                 Ok(ticks)
             }
             fn current_speed(&mut self) -> Result<i32> {
@@ -844,7 +963,7 @@ mod tests {
     #[test]
     fn an_unseen_step_without_a_frame_is_the_last_one() {
         let (seen, ticks, _) = unseen_rig(false, |mut link, surface| {
-            surface.lock().completed_seconds = None;
+            surface.picture.frame().completed_seconds = None;
             link.set_unseen(true);
             link.launch(-1, false, false).unwrap();
             settle(&mut link)

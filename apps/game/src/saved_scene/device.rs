@@ -290,11 +290,13 @@ pub(super) trait Rebuild {
 
 /// Runs `draw`, again on a new device when it failed or panicked because the
 /// device was lost, and `undrawn` while no device can be built. A panic with a
-/// working device goes on to the caller.
+/// working device goes on to the caller. A step that is `answered` already gets
+/// no second drawing and does not wait for a device either.
 pub(super) fn draw_past_losses<D: Rebuild, R>(
     device: &mut D,
     mut draw: impl FnMut(&mut D) -> Result<R>,
     undrawn: impl FnOnce(&mut D) -> Result<R>,
+    answered: impl Fn() -> bool,
 ) -> Result<R> {
     loop {
         let result = catch_unwind(AssertUnwindSafe(|| draw(device)));
@@ -302,7 +304,7 @@ pub(super) fn draw_past_losses<D: Rebuild, R>(
         if !device.loss().is_lost() && !(failed && device.loss().explains_failure()) {
             return result.unwrap_or_else(|panic| resume_unwind(panic));
         }
-        if device.restore() != Next::Now {
+        if answered() || device.restore() != Next::Now {
             return undrawn(device);
         }
     }
@@ -455,6 +457,7 @@ mod tests {
                 Ok(tries)
             },
             |_| unreachable!("the first attempt has no pause"),
+            || false,
         );
         assert_eq!(drawn.unwrap(), 2);
     }
@@ -478,6 +481,7 @@ mod tests {
                 Ok(tries)
             },
             |_| unreachable!("the first attempt has no pause"),
+            || false,
         );
         assert_eq!(drawn.unwrap(), 2);
     }
@@ -486,15 +490,42 @@ mod tests {
     fn a_device_lost_in_the_making_is_a_failed_attempt() {
         let mut machine = Machine::new([false, true]);
         machine.loss.lose();
-        let frame = |machine: &mut Machine| draw_past_losses(machine, |_| Ok(1), |_| Ok(0));
+        let frame =
+            |machine: &mut Machine| draw_past_losses(machine, |_| Ok(1), |_| Ok(0), || false);
         let lost = |machine: &mut Machine| {
-            draw_past_losses(machine, |_| -> Result<i32> { panic!("lost") }, |_| Ok(0))
+            draw_past_losses(
+                machine,
+                |_| -> Result<i32> { panic!("lost") },
+                |_| Ok(0),
+                || false,
+            )
         };
         assert_eq!(lost(&mut machine).unwrap(), 0, "no picture meanwhile");
         assert_eq!(machine.restore(), Next::Later);
         machine.retry.due = Some(Instant::now());
         assert_eq!(machine.restore(), Next::Now);
         assert_eq!(frame(&mut machine).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_step_with_its_answer_gets_no_second_drawing() {
+        // Without an attempt the device must not even be asked to reopen.
+        let mut machine = Machine::new([]);
+        let answered = std::cell::Cell::new(false);
+        let mut tries = 0;
+        let drawn = draw_past_losses(
+            &mut machine,
+            |machine| -> Result<i32> {
+                tries += 1;
+                answered.set(true);
+                machine.loss.lose();
+                anyhow::bail!("lost while the picture is recorded")
+            },
+            |_| Ok(0),
+            || answered.get(),
+        );
+        assert_eq!((drawn.unwrap(), tries), (0, 1));
+        assert!(machine.loss.is_lost());
     }
 
     #[test]
@@ -505,6 +536,7 @@ mod tests {
                 &mut machine,
                 |_| -> Result<()> { panic!("a fault of ours") },
                 |_| unreachable!(),
+                || false,
             )
         }));
         assert!(panicked.is_err());

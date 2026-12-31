@@ -1305,6 +1305,26 @@ impl LotObjects {
         self.clock_bindings.set(poses);
     }
 
+    /// The objects of which a level of detail has particle jets, seen or not.
+    pub(super) fn particle_jet_owners(&self) -> BTreeSet<u64> {
+        let jets: BTreeSet<_> = (self.models.iter())
+            .filter(|(_, handle)| match handle.state() {
+                AssetState::Ready(model) => {
+                    (model.lods.iter()).any(|lod| !lod.particle_jets.is_empty())
+                }
+                _ => false,
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        if jets.is_empty() {
+            return BTreeSet::new();
+        }
+        (self.placements.iter())
+            .filter(|placement| jets.contains(&placement.key))
+            .map(|placement| placement.native_id.unwrap_or_default())
+            .collect()
+    }
+
     pub(super) fn apply_particle_jet_rates(
         &self,
         frame: &mut ObjectFrame,
@@ -2310,6 +2330,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         };
         assert_eq!(frame.groups.len(), 1);
+        assert_eq!(
+            objects.particle_jet_owners(),
+            BTreeSet::from([first, second])
+        );
         let reads = std::cell::RefCell::new(BTreeSet::new());
         objects.apply_particle_jet_rates(&mut frame, &|guid| {
             reads.borrow_mut().insert(guid);

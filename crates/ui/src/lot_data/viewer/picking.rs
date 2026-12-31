@@ -271,6 +271,11 @@ impl OpenLot {
         self.objects.waiting_doors().collect()
     }
 
+    /// Whose jet rates a draw can ask for, among the models that are loaded.
+    pub fn particle_jet_owners(&self) -> std::collections::BTreeSet<u64> {
+        self.objects.particle_jet_owners()
+    }
+
     /// Arm the next visible view. Coordinates start at the upper left.
     pub fn set_pick_cursor(&mut self, cursor: Option<[f32; 2]>) {
         self.picking.request(cursor);

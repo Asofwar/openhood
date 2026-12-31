@@ -76,6 +76,7 @@ mod particles;
 mod photo;
 mod photo_queue;
 mod pick;
+mod picture;
 mod recording;
 mod screen_effect;
 mod sims;
@@ -1137,6 +1138,7 @@ impl SavedSceneWorker {
                                     },
                                 );
                             }
+                            let answer = picture::Answer::new(request.reply);
                             let mut detail_request = None;
                             let result = (|| {
                                 let selection = selections
@@ -1159,7 +1161,7 @@ impl SavedSceneWorker {
                                     selection,
                                     live,
                                     live.map(|sources| (sources, request.world_seconds)),
-                                    window_frame,
+                                    window_frame.then_some(&answer),
                                 )?;
                                 worker_details.lock().map_err(|_| {
                                     anyhow::anyhow!("saved lot detail lock poisoned")
@@ -1178,7 +1180,7 @@ impl SavedSceneWorker {
                                 );
                             }
                             let drawn = result.is_ok();
-                            let _ = request.reply.send(result);
+                            answer.end(result);
                             let device = match &mut renderer {
                                 Some(Ok(renderer)) => renderer.restore(),
                                 _ => Next::Now,
@@ -1210,7 +1212,7 @@ impl SavedSceneWorker {
                             } else if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
                                 let result = if request.lot == shown {
-                                    draw_lot(&mut renderer, &game, selection, live, None, false).map(Some)
+                                    draw_lot(&mut renderer, &game, selection, live, None, None).map(Some)
                                 } else {
                                     saved_renderer(&mut renderer).and_then(|renderer| {
                                         renderer.advance_loading(&game, &selections, live);
@@ -1251,7 +1253,7 @@ impl SavedSceneWorker {
                             let selection = &selections[&request.lot];
                             let scan = live.map(|sources| (sources, None));
                             let result = if request.lot == shown {
-                                draw_lot(&mut renderer, &game, selection, live, scan, false).map(Some)
+                                draw_lot(&mut renderer, &game, selection, live, scan, None).map(Some)
                             } else {
                                 saved_renderer(&mut renderer).and_then(|renderer| {
                                     renderer.advance_loading(&game, &selections, live);
@@ -1417,8 +1419,9 @@ fn draw_lot(
     selection: &SavedLotSelection,
     sources: Option<LiveSceneSources>,
     live: Option<(LiveSceneSources, Option<f32>)>,
-    // Whether the HUD gets its portrait models with this frame.
-    portraits: bool,
+    // The step that waits for this frame of the window. The HUD gets its
+    // portrait models with it.
+    answer: Option<&picture::Answer>,
 ) -> Result<CompletedSavedFrame> {
     // The step that asked for this frame must not notice a device loss.
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -1429,8 +1432,8 @@ fn draw_lot(
                 if live.is_some() {
                     renderer.rest_sims(selection.key.instance);
                 }
-                let frame = renderer.draw(game, selection, live)?;
-                if let Some(sources) = sources.filter(|_| portraits) {
+                let frame = renderer.draw_answering(game, selection, live, answer)?;
+                if let Some(sources) = sources.filter(|_| answer.is_some()) {
                     renderer.publish_portraits(sources, selection.key.instance)?;
                 }
                 Ok(frame)
@@ -1439,6 +1442,9 @@ fn draw_lot(
                 let seconds = live.and_then(|(_, seconds)| seconds);
                 Ok(renderer.undrawn_frame(selection.key.instance, seconds))
             },
+            // The scripts may have gone on since, so the world is not read
+            // again for this step.
+            || answer.is_some_and(picture::Answer::given),
         )
     }));
     result.unwrap_or_else(|_| {
@@ -1825,7 +1831,7 @@ impl SavedSceneRenderer {
             room_lighting,
         };
         if let Some(window) = self.window.as_ref().filter(|window| window.lot == lot) {
-            window.lock().completed_seconds = seconds;
+            window.picture.frame().completed_seconds = seconds;
         }
         frame
     }
@@ -2043,6 +2049,18 @@ impl SavedSceneRenderer {
         selection: &SavedLotSelection,
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<CompletedSavedFrame> {
+        self.draw_answering(game, selection, live, None)
+    }
+
+    /// Reads what the picture needs from the world, gives `answer` if the
+    /// window shows the picture, and only then records and submits it.
+    fn draw_answering(
+        &mut self,
+        game: &Path,
+        selection: &SavedLotSelection,
+        live: Option<(LiveSceneSources, Option<f32>)>,
+        answer: Option<&picture::Answer>,
+    ) -> Result<CompletedSavedFrame> {
         let lot_id = selection.key.instance;
         let weather = live
             .map(|(sources, _)| weather::read(sources.weather, lot_id))
@@ -2218,12 +2236,18 @@ impl SavedSceneRenderer {
                 eprintln!("ROOM_LIGHTS lights={} rooms={rooms}", lights.len());
             }
         }
-        let jet_rate = |guid| {
+        let read_jet = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)
             });
             (jet.seconds, (jet.enabled != 0).then_some(jet.control))
         };
+        let jets: BTreeMap<_, _> = (lot.particle_jet_owners().into_iter())
+            .map(|guid| (guid, read_jet(guid)))
+            .collect();
+        // A model that finishes loading during the draw is not in the copy.
+        // No script runs before the picture ends, so its rate is the same.
+        let jet_rate = |guid| jets.get(&guid).copied().unwrap_or_else(|| read_jet(guid));
         lot.refresh_floor_marks(
             live.map(|(sources, _)| floor_marks::read(sources.floor_marks, lot_id))
                 .transpose()?
@@ -2334,6 +2358,38 @@ impl SavedSceneRenderer {
                 settings,
             });
         }
+        let segments = match live {
+            Some((sources, Some(_))) if scene_visible && settings.no_render == 0 => {
+                Some(debug_lines::read(sources.debug_lines, lot))
+            }
+            _ => None,
+        };
+        let step = |seconds| picture::StepFrame {
+            completed_seconds: seconds,
+            scene_hidden: !scene_visible,
+        };
+        // The first frame tells the log what it drew, so its step waits.
+        if let (Some(answer), Some(window), Some((_, seconds)), true, true) =
+            (answer, &self.window, live, has_ui, self.frames > 0)
+        {
+            let number = (self.frames.checked_add(1)).context("saved frame counter overflowed")?;
+            let (pending_nodes, wall_geometry, room_lighting) = (self.last_answer)
+                .filter(|(drawn, ..)| *drawn == lot_id)
+                .map_or(
+                    (SIM | OBJECT, Status::Pending, Status::Pending),
+                    |(_, nodes, walls, light)| (nodes, walls, light),
+                );
+            // The step reads the number only. The rest follows with the picture.
+            let frame = CompletedSavedFrame {
+                number,
+                lot_id,
+                status: LotFrameStatus::default(),
+                pending_nodes,
+                wall_geometry,
+                room_lighting,
+            };
+            answer.give(&window.picture, step(seconds), frame);
+        }
         let frame = if cas {
             lot.draw_cas(
                 (&self.device, &self.queue),
@@ -2374,10 +2430,7 @@ impl SavedSceneRenderer {
                 effect.draw(&self.device, &self.queue, target, settings.style);
             }
         }
-        if let Some((sources, Some(_))) =
-            live.filter(|_| frame.is_ok() && scene_visible && settings.no_render == 0)
-        {
-            let segments = debug_lines::read(sources.debug_lines, lot);
+        if let Some(segments) = segments.filter(|_| frame.is_ok()) {
             self.preview
                 .draw_debug_lines(&self.device, &self.queue, target, &camera, &segments);
         }
@@ -2422,8 +2475,12 @@ impl SavedSceneRenderer {
             room_lighting: lot.lot_lighting_readiness(),
         };
         if let Some(viewport) = &mut viewport {
-            viewport.scene_hidden = !scene_visible;
-            viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
+            if let Some(window) =
+                (self.window.as_ref()).filter(|_| !answer.is_some_and(picture::Answer::given))
+            {
+                *window.picture.frame() = step(live.and_then(|(_, seconds)| seconds));
+            }
+            viewport.report(&frame);
             self.last_answer = Some((
                 lot_id,
                 frame.pending_nodes,
@@ -2590,22 +2647,27 @@ mod tests {
             let seconds = device::draw_past_losses(
                 &mut scene,
                 |scene| {
-                    let mut viewport = scene.window.lock();
+                    let _viewport = scene.window.lock();
                     if std::mem::take(&mut lose) {
                         scene.loss.lose();
                         panic!("wgpu on a lost device");
                     }
-                    viewport.completed_seconds = Some(100. + loss);
+                    scene.window.picture.frame().completed_seconds = Some(100. + loss);
                     Ok(100. + loss)
                 },
                 |scene| {
-                    scene.window.lock().completed_seconds = Some(100. * loss);
+                    scene.window.picture.frame().completed_seconds = Some(100. * loss);
                     Ok(100. * loss)
                 },
+                || false,
             );
             assert_eq!(seconds.unwrap(), expected);
             // The window and the step thread read what the frame left.
-            assert_eq!(scene.window.lock().completed_seconds, Some(expected));
+            drop(scene.window.lock());
+            assert_eq!(
+                scene.window.picture.frame().completed_seconds,
+                Some(expected)
+            );
         }
     }
 

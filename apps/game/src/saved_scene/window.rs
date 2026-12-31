@@ -73,6 +73,7 @@ pub(super) struct Surface {
     viewport: Arc<Mutex<Viewport>>,
     redraw_queued: Arc<AtomicBool>,
     pub(super) doors: super::doors::Doors,
+    pub(super) picture: super::picture::Picture,
 }
 
 impl Surface {
@@ -83,6 +84,7 @@ impl Surface {
             viewport: Arc::default(),
             redraw_queued: Arc::default(),
             doors: Default::default(),
+            picture: Default::default(),
         }
     }
 
@@ -177,7 +179,6 @@ impl Drop for ManualCamera {
 
 #[derive(Default)]
 pub(super) struct Viewport {
-    pub(super) scene_hidden: bool,
     pub(super) portrait_models: Vec<super::sims::portrait::ModelId>,
     /// The Sims whose portraits the HUD renders from their models.
     pub(super) portrait_subjects: Vec<u64>,
@@ -204,7 +205,6 @@ pub(super) struct Viewport {
     game_view: Option<(u32, u32, i32)>,
     /// A floor key overrides the game's view until the game changes it.
     keyboard_floors: bool,
-    pub(super) completed_seconds: Option<f32>,
     last_progress: Option<(bool, bool, usize, Status, Status)>,
     /// What the log has told about the lots that could not be shown in full.
     told_issues: BTreeSet<(u64, String)>,
@@ -542,9 +542,8 @@ impl Viewport {
         (!self.keyboard_floors).then_some(live)
     }
 
-    pub(super) fn report(&mut self, frame: &CompletedSavedFrame, seconds: Option<f32>) {
+    pub(super) fn report(&mut self, frame: &CompletedSavedFrame) {
         use std::io::Write;
-        self.completed_seconds = seconds;
         let status = &frame.status;
         let progress = (
             status.loading == 0,
@@ -906,6 +905,9 @@ impl LiveWindow {
                 })
                 .context("start the live window thread")?;
             let served = server.serve(driver, &surface, native_profile);
+            // Nothing that follows the session meets a picture under way.
+            let drawn = surface.picture.finish();
+            let served = served.and_then(|ticks| drawn.map(|()| ticks));
             // A panic of the window thread ends the window, never the process.
             let (closed, lost) = window.join().unwrap_or_else(|_| (None, false));
             let panicked = closed.is_none();
@@ -1188,6 +1190,7 @@ impl Session {
 
     /// Notes a completed step and returns its game clock.
     fn finish_step(&mut self, done: &step::Completed) -> Result<f32> {
+        self.surface.picture.finish()?;
         let seconds = done
             .seconds
             .context("the active lot did not deliver a timed live frame")?;
@@ -1201,8 +1204,8 @@ impl Session {
     /// Starts the next step and returns its speed command, or -1.
     fn start_step(&mut self) -> Result<i32> {
         let follow = {
-            let mut viewport = self.surface.lock();
-            viewport.completed_seconds = None;
+            let viewport = self.surface.lock();
+            self.surface.picture.frame().completed_seconds = None;
             self.target.is_none() && viewport.follow.is_some()
         };
         // The step calls back into the render worker. Never wait for Mono
@@ -1426,6 +1429,8 @@ impl<'a> LiveApp<'a> {
     /// Applies a completed step: the same checks and HUD inputs that used to
     /// follow `advance` in the same window frame.
     fn complete(&mut self, ctx: &egui::Context, done: &step::Completed) -> Result<()> {
+        // The window shows the picture of this step, not the one before.
+        self.session.surface.picture.finish()?;
         {
             let mut viewport = self.session.surface.lock();
             viewport.portrait_subjects.clear();
@@ -2099,7 +2104,7 @@ pub(super) mod tests {
                 assert_eq!(renderer.restore(), Next::Later);
                 let frame = renderer.undrawn_frame(7, Some(7200.));
                 assert_eq!((frame.number, frame.lot_id), (42, 7));
-                assert_eq!(surface.lock().completed_seconds, Some(7200.));
+                assert_eq!(surface.picture.frame().completed_seconds, Some(7200.));
                 std::thread::sleep(std::time::Duration::from_millis(1100));
             }
             assert_eq!(renderer.restore(), Next::Now);
@@ -2159,7 +2164,7 @@ pub(super) mod tests {
                     }
                     Err(_) => self.unseen += 1,
                 }
-                self.surface.lock().completed_seconds = Some(7200.);
+                self.surface.picture.frame().completed_seconds = Some(7200.);
                 Ok(ticks)
             }
             fn ended(&mut self) -> Result<bool> {
@@ -2764,7 +2769,7 @@ pub(super) mod tests {
         let mut game = ProfileDriver(|_| {
             std::thread::sleep(std::time::Duration::from_millis(5));
             count += 1;
-            timed.lock().completed_seconds = Some(count as f32);
+            timed.picture.frame().completed_seconds = Some(count as f32);
             Ok(count)
         });
         std::thread::scope(|scope| {
@@ -2842,7 +2847,7 @@ pub(super) mod tests {
             ensure!(ticks != self.fails, "the step failed");
             self.game.lock().unwrap().leaves = ticks == self.leaves;
             let seconds = (ticks != self.leaves).then_some(ticks as f32);
-            self.surface.lock().completed_seconds = seconds;
+            self.surface.picture.frame().completed_seconds = seconds;
             Ok(ticks)
         }
 
@@ -3579,17 +3584,15 @@ pub(super) mod tests {
                         light: SceneLight::default(),
                     },
                 )?;
-                viewport.report(
-                    &CompletedSavedFrame {
-                        number: 1,
-                        lot_id: 7,
-                        pending_nodes: crate::saved_scene::pending_nodes(&status, false),
-                        status,
-                        wall_geometry: lot.wall_geometry_readiness(),
-                        room_lighting: lot.lot_lighting_readiness(),
-                    },
-                    Some(7200.),
-                );
+                viewport.report(&CompletedSavedFrame {
+                    number: 1,
+                    lot_id: 7,
+                    pending_nodes: crate::saved_scene::pending_nodes(&status, false),
+                    status,
+                    wall_geometry: lot.wall_geometry_readiness(),
+                    room_lighting: lot.lot_lighting_readiness(),
+                });
+                surface.picture.frame().completed_seconds = Some(7200.);
             }
             Ok(count)
         });

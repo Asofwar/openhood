@@ -53,14 +53,14 @@ impl<S: Scripts> Linked<S> {
     /// Gives a step without a scene its frame. A main menu has only the game's
     /// interface. A world that the game has left keeps its last picture.
     fn complete_frame(&mut self) {
-        let mut viewport = self.surface.lock();
+        let mut frame = self.surface.picture.frame();
         if self.surface.lot == 0 {
-            viewport.scene_hidden = true;
+            frame.scene_hidden = true;
         } else if !self.waits {
-            self.seconds = viewport.completed_seconds.unwrap_or(self.seconds);
+            self.seconds = frame.completed_seconds.unwrap_or(self.seconds);
             return;
         }
-        viewport.completed_seconds.get_or_insert(self.seconds);
+        frame.completed_seconds.get_or_insert(self.seconds);
     }
 }
 
@@ -132,8 +132,7 @@ mod tests {
     impl WindowDriver for Played {
         fn advance(&mut self, _: i32) -> Result<i64> {
             self.steps += 1;
-            let mut viewport = self.surface.lock();
-            viewport.completed_seconds =
+            self.surface.picture.frame().completed_seconds =
                 (self.surface.lot != 0 && self.steps < 3).then_some(600. + self.steps as f32);
             Ok(self.steps)
         }
@@ -190,13 +189,13 @@ mod tests {
         for step in 1..=5 {
             assert_eq!(game.advance(-1)?, step);
             assert!(!game.ended()?, "step {step}");
-            let viewport = game.surface.lock();
+            let frame = game.surface.picture.frame();
             assert_eq!(
-                viewport.completed_seconds,
+                frame.completed_seconds,
                 Some(600. + step.min(2) as f32),
                 "each step has a frame"
             );
-            assert!(!viewport.scene_hidden);
+            assert!(!frame.scene_hidden);
         }
         let note = std::fs::read_to_string(folder.path().join("next.json"))?;
         assert_eq!(note, "\"Menu\"");
@@ -211,8 +210,8 @@ mod tests {
         let (mut menu, folder) = linked(0, Some(town))?;
         for step in 1..=3 {
             menu.advance(-1)?;
-            let viewport = menu.surface.lock();
-            assert!(viewport.scene_hidden && viewport.completed_seconds == Some(0.));
+            let frame = menu.surface.picture.frame();
+            assert!(frame.scene_hidden && frame.completed_seconds == Some(0.));
             // The first drawn frame is known only with the next step.
             assert_eq!(folder.path().join("shown").exists(), step > 1);
             assert_eq!(folder.path().join("next.json").exists(), step > 2);
