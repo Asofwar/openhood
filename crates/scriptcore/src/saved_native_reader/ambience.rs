@@ -310,10 +310,8 @@ pub extern "system" fn openhood_camera_bounds_v2(
         let mut bounds = crate::saved_camera::CameraBoundsV2::default();
         let mut clearance = MIN_EYE_HEIGHT;
         if let Some(tuning) = reader.camera_tuning.get(&0) {
-            if let Some(&[near, _, far]) = tuning.values.get(49..=51) {
-                if near > 0. && near < far && far.is_finite() {
-                    bounds.distances = [near, far];
-                }
+            if let Some(distances) = super::camera::motion::distances(reader, &tuning.values) {
+                bounds.distances = distances;
             }
             if let Some(pitch) = super::camera::pitch_limits(tuning, view) {
                 bounds.pitch = pitch;

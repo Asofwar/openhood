@@ -4835,7 +4835,17 @@ mod camera_tests {
         camera.wheel(1.);
         (0..10).for_each(|_| parts.wheel(0.1));
         assert!(parts.eye.distance(camera.eye) < 1e-2);
-        // The map view is farther away. The wheel leaves it without a jump,
+        // The map view allows no other distance, all the way in and out.
+        let mut map = LotCamera::facing(target + Vec3::new(0., 700., 400.), target);
+        let far = map.eye.distance(target);
+        map.keep_target(OrbitLimits {
+            distances: [far, far],
+            ..LIMITS
+        });
+        for clicks in [1., -1., 0.1] {
+            assert!((turn(&mut map, clicks) - far).abs() < 0.01);
+        }
+        // A view from beyond the limits comes into them without a jump,
         // and in fewer clicks than the way has metres.
         let mut map = LotCamera::facing(target + Vec3::new(0., 700., 400.), target);
         map.keep_target(LIMITS);

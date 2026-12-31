@@ -86,6 +86,21 @@ impl Motion {
     }
 }
 
+/// The nearest and farthest distance the player's input reaches. The map view
+/// stays at its own distance, so no zoom leaves it. Only the placing of lots
+/// in the town may come nearer.
+pub(in crate::saved_native_reader) fn distances(reader: &Reader, t: &[f32]) -> Option<[f32; 2]> {
+    let &[near, _, far, map] = t.get(49..=52)? else {
+        return None;
+    };
+    let bounds = match (reader.camera_map, reader.camera_controls.plop) {
+        (_, true) => [near, map],
+        (true, false) => [map, map],
+        (false, false) => [near, far],
+    };
+    (near > 0. && near < bounds[1] && bounds[1].is_finite()).then_some(bounds)
+}
+
 /// What one click of the wheel does to the distance: the way in and out at the
 /// nearest distance, and the growth of both for each metre beyond it.
 ///
@@ -141,9 +156,7 @@ fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
         t[51]
     };
     let speed = motion.zoom(t, current, limit, speed);
-    // With the wheel the player can come nearer without leaving the map mode.
-    let on_map = reader.camera_transition.active() || current + 2. > limit;
-    let zoom = if reader.camera_map && !state.plop && on_map {
+    let zoom = if reader.camera_map && !state.plop {
         limit
     } else {
         (current + speed * dt).clamp(t[49], limit)
