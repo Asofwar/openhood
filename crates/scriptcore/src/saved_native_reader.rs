@@ -336,12 +336,6 @@ pub(crate) struct Reader {
     /// How often the scripts have asked the camera for a view or a follow.
     #[cfg(native_stubs)]
     camera_requests: u32,
-    /// The same without the keys that go on from the player's view.
-    #[cfg(native_stubs)]
-    camera_orders: u32,
-    /// Where the last of these orders moves the camera, if it only does that.
-    #[cfg(native_stubs)]
-    camera_aim: Option<[f32; 3]>,
     #[cfg(native_stubs)]
     camera_shake: camera::shake::Shake,
     /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
@@ -1020,10 +1014,6 @@ impl SavedNativeReader {
             camera_travel: None,
             #[cfg(native_stubs)]
             camera_requests: 0,
-            #[cfg(native_stubs)]
-            camera_orders: 0,
-            #[cfg(native_stubs)]
-            camera_aim: None,
             #[cfg(native_stubs)]
             camera_shake: camera::shake::Shake::default(),
             #[cfg(native_stubs)]
@@ -1956,14 +1946,16 @@ fn apply_appearance(
     }
     reader.world.catalog_bindings(guid)?;
     if let Some(name) = material.filter(|_| changes.material) {
-        let read = if dynamic {
-            crate::object_factory::catalog_resource
+        // Only the scene needs the decoded textures. Decoding them here too
+        // stopped the scripts for up to 0.4 s.
+        let has_data = if dynamic {
+            crate::object_factory::catalog_has_data
         } else {
-            crate::object_factory::saved_or_catalog
+            crate::object_factory::saved_or_catalog_has_data
         };
         let mut missing = None;
         let bound = reader.world.can_bind_material(guid, name, |texture| {
-            let found = matches!(read(texture), Ok(Some(_)));
+            let found = matches!(has_data(texture), Ok(true));
             if !found {
                 missing = Some(texture);
             }

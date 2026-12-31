@@ -296,10 +296,13 @@ namespace OpenHood.Compat
                 ProfileWorkload(1);
         }
 
-        /// <summary>Reads the current selection for the window without changing the game camera.</summary>
-        public static long SelectedActorGuid()
+        /// <summary>
+        /// Moves the scripts' camera to the played Sim and keeps it there, with the call that
+        /// the game makes for a click on a portrait. It runs in the next pass of the scheduler.
+        /// </summary>
+        public static void ShowPlayedSim()
         {
-            return SavedProfileWorkload.SelectedActorGuid();
+            SavedProfileWorkload.ShowPlayedSim(Assembly.Load("SimIFace"));
         }
 
         /// <summary>Reads the speed the game runs at, for a window that keeps a requested one.</summary>

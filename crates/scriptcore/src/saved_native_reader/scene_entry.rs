@@ -1538,6 +1538,90 @@ mod tests {
         Ok(())
     }
 
+    /// The scene decodes the textures of a set, the call only looks them up.
+    /// So a texture that cannot be decoded does not stop it.
+    #[test]
+    fn a_material_is_set_without_decoding_its_textures() -> Result<()> {
+        use oh_formats::rcol::{MaterialVariant, TextureBinding, DIFFUSE_MAP};
+        use oh_world::native_objects::appearance::{CatalogMaterials, Command};
+        use oh_world::native_objects::NativeObjectState;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let texture = Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance: 5,
+        };
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(texture, &[7; 4096], true)?;
+        let mut bytes = writer.finish()?;
+        let package = oh_dbpf::Package::from_bytes(bytes.clone())?;
+        let entry = &package.entries()[0];
+        assert!(entry.compressed);
+        bytes[entry.offset as usize..][..entry.file_size as usize].fill(0);
+        let package = oh_dbpf::Package::from_bytes(bytes)?;
+        assert!(package.read(&package.entries()[0]).is_err());
+        let _mount = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+
+        let guid = (1 << 51) + 12;
+        let mut world = NativeObjects::from_saved([NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: Default::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        }])?;
+        world.restore_appearance(guid, Appearance::from_saved(Some(0), Some((0, u32::MAX))));
+        let variant = |name, texture| MaterialVariant {
+            lod: texture,
+            group: 0,
+            name,
+            material: texture,
+            textures: vec![TextureBinding {
+                parameter: DIFFUSE_MAP,
+                texture,
+            }],
+        };
+        world.bind_catalog_materials(
+            guid,
+            CatalogMaterials {
+                materials: vec![variant(18, texture)].into(),
+                geometry: Default::default(),
+                base_geometry: Default::default(),
+            },
+        );
+        let mounted = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        assert!(reader::begin_initialization(mounted.handle()));
+        let command = Command::Material {
+            name: 18,
+            duration: 0.,
+            transition: true,
+        };
+        reader::update_appearance(guid, Some(command), "World_ObjectSetMaterial");
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     /// A meteor chars every Sim it hits, which selects "Burnt" on the Model
     /// component of a Sim. Its look comes from an outfit without such sets.
     #[test]

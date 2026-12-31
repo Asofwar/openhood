@@ -382,6 +382,7 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             overlay_slots: Box::default(),
             geometry_states: Box::default(),
             lit_room: None,
+            glow: None,
             mesh: prepare_mesh(&mesh)?,
             placement_diffuse: vec![false; palette.len()],
             mirror_parts: Vec::new(),

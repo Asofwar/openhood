@@ -143,6 +143,8 @@ pub(crate) struct ColorLod {
     pub geometry_states: Box<[(u32, usize, Range<u32>)]>,
     /// Materials of a room with baked light.
     pub lit_room: Option<Box<rcol::LitRoom>>,
+    /// Parts that glow in some material state.
+    pub glow: Option<Box<rcol::Glow>>,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
     /// Name of a material state, a part and how it is drawn unlit in that state.
@@ -563,6 +565,7 @@ pub(crate) fn load_placed_geometry(
                 mesh,
                 geometry_states,
                 lit_room: lod.mesh.lit_room,
+                glow: lod.mesh.glow,
                 colors,
                 fullbright_parts,
                 fullbright_states,

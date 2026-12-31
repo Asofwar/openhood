@@ -9,7 +9,7 @@ mod view;
 
 pub use gpu::{
     mirror_view, BakedLightPart, BurntFloor, BurntMaterial, BurntVertex, CaptureLight,
-    FullBrightPart, GhostFrame, GhostMaterial, GhostSurface, GlassSight, GpuCube,
+    EmissionPart, FullBrightPart, GhostFrame, GhostMaterial, GhostSurface, GlassSight, GpuCube,
     GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, HeadDraw, HeadLights, HeadPipeline,
     IndicatorDraw, Influence, InstanceBatch, InstanceBuffer, InteriorLightmapPart, LightmapUse,
     MirrorGlass, MirrorMode, OccultSurface, OrbitCamera, PartLighting, ParticleBlend,

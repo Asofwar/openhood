@@ -182,6 +182,11 @@ fn register_decoders(
                         .lit_room
                         .as_ref()
                         .map_or(0, |room| std::mem::size_of_val(room.uvs.as_slice()))
+                    + lod.glow.as_ref().map_or(0, |glow| {
+                        let other = glow.uv_states.iter().map(|state| state.2.as_slice());
+                        std::mem::size_of_val(glow.uvs.as_slice())
+                            + other.map(std::mem::size_of_val).sum::<usize>()
+                    })
                     + std::mem::size_of_val(lod.placement_diffuse.as_slice())
                     + std::mem::size_of_val(lod.mirror_parts.as_slice())
                     + lod.vertical_billboard.as_ref().map_or(0, |atlas| {
@@ -413,6 +418,7 @@ impl ObjectGroup {
         let material = self.surface.material.filter(|name| {
             lod.blend_states.iter().any(|state| state.0 == *name)
                 || lod.fullbright_states.iter().any(|state| state.0 == *name)
+                || (lod.glow.iter()).any(|glow| glow.states.iter().any(|state| state.0 == *name))
         });
         let fullbright_placement = self.surface.diffuse.filter(|&key| {
             self.colors.iter().enumerate().any(|(index, image)| {
@@ -2050,8 +2056,11 @@ fn resolve_colors(
         .iter()
         .map(|jet| (jet.material.ramp.as_slice(), false));
     let light = |part| {
-        let room = lod.lit_room.as_ref()?;
-        Some(room.parts.iter().find(|lit| lit.part == part)?.map)
+        if let Some(room) = &lod.lit_room {
+            return Some(room.parts.iter().find(|lit| lit.part == part)?.map);
+        }
+        let glow = lod.glow.as_ref()?;
+        Some(glow.emission(part, group.surface.material)?.map)
     };
     // The overlay uses a second sampler. It must not replace the saved preset
     // or be treated as one of the jet's optional ramps.

@@ -53,28 +53,6 @@ impl ObjectFollow {
     }
 }
 
-/// Where an object is in the world, on whichever lot. The result is 0 for an
-/// object without a place, which the scripts' camera does not follow either.
-#[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn openhood_object_position_v1(guid: u64, out: Option<&mut [f32; 3]>) -> i32 {
-    let position = READERS.read().ok().and_then(|readers| {
-        let follow = ObjectFollow {
-            guid,
-            offset: [0.; 3],
-            closing: false,
-        };
-        follow.target(readers.active.as_ref()?)
-    });
-    match (out, position.filter(|&point| point != [0.; 3])) {
-        (Some(out), Some(position)) => {
-            *out = position;
-            1
-        }
-        _ => 0,
-    }
-}
-
 pub(super) const MAIN_CONTROLLER: u32 = 1;
 
 /// The camera manager selects Main at startup. Map view and manual navigation
@@ -187,7 +165,7 @@ pub(crate) fn lock(guid: u64, offset: [f32; 3], zoom: f32, pitch: f32, yaw: f32,
     if !controller::main_mode(|state| state.locked = false) {
         return;
     }
-    begin_follow(guid, offset, Some(duration));
+    begin_follow(guid, offset, duration);
     map::lerp(zoom, pitch, yaw, duration);
     let changed = READERS.lock().is_ok_and(|mut readers| {
         let Some(r) = readers
@@ -206,10 +184,14 @@ pub(crate) fn lock(guid: u64, offset: [f32; 3], zoom: f32, pitch: f32, yaw: f32,
 }
 
 pub(crate) fn enable_object_follow(guid: u64, offset: [f32; 3]) {
-    begin_follow(guid, offset, None);
+    begin_follow(guid, offset, FOLLOW_SECONDS);
 }
 
-fn begin_follow(guid: u64, offset: [f32; 3], move_time: Option<f32>) {
+/// How long the original moves its camera to an object that it begins to
+/// follow. A move that already goes there keeps its own time.
+const FOLLOW_SECONDS: f32 = 1.;
+
+fn begin_follow(guid: u64, offset: [f32; 3], duration: f32) {
     disable_object_follow();
     {
         let Ok(mut readers) = READERS.lock() else {
@@ -233,26 +215,20 @@ fn begin_follow(guid: u64, offset: [f32; 3], move_time: Option<f32>) {
     }
     notify(guid, true);
     // Follow callbacks can detach the camera or select a different object.
-    if let Some(duration) = move_time {
-        let target = READERS.lock().ok().and_then(|readers| {
-            let r = readers.active.as_ref()?;
-            let follow = r.camera_follow.filter(|f| !f.closing && f.guid == guid)?;
-            Some(follow.target(r))
-        });
-        match target {
-            Some(Some(point)) => travel::to_follow(point, duration),
-            Some(None) => disable_object_follow(),
-            None => {}
-        }
-        return;
-    }
-    let lost = READERS
-        .lock()
-        .is_ok_and(|mut readers| readers.active.as_mut().is_some_and(update_follow));
-    if lost {
-        disable_object_follow();
+    let target = READERS.lock().ok().and_then(|readers| {
+        let r = readers.active.as_ref()?;
+        let follow = r.camera_follow.filter(|f| !f.closing && f.guid == guid)?;
+        Some(follow.target(r))
+    });
+    match target {
+        Some(Some(point)) => travel::to_follow(point, duration),
+        Some(None) => disable_object_follow(),
+        None => {}
     }
 }
+
+/// Metres that a height of a view may differ by for its rounding alone.
+const ROUNDING: f32 = 1e-3;
 
 /// True when the current target became invalid and needs a stop event
 /// after the reader lock is released.
@@ -268,10 +244,15 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     };
     // A view of the sky has its target above the centre that follows.
     let centre = reader.camera_transition.centre(camera);
-    if follow.closing
-        || (reader.camera_controls.locked && reader.camera_travel.is_some())
-        || centre == target
-    {
+    if follow.closing || !reader.camera_controls.stairs && travel::redirect_to(reader, target) {
+        return false;
+    }
+    let sight = std::array::from_fn(|i| camera.eye[i] - centre[i]);
+    let target = travel::follow_centre(reader, target, sight);
+    // The height comes from a sum that rounds anew at each step.
+    let there = [centre[0], centre[2]] == [target[0], target[2]]
+        && (centre[1] - target[1]).abs() <= ROUNDING;
+    if there && reader.camera_travel.is_none() {
         return false;
     }
     let moved = |point: [f32; 3]| std::array::from_fn(|i| target[i] + (point[i] - centre[i]));
@@ -291,14 +272,6 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
 /// Tells the window that the scripts want their view seen, even when the
 /// request does not move the camera. What the player chose before is over.
 fn count_request(reader: &mut Reader) {
-    reader.camera_orders = reader.camera_orders.wrapping_add(1);
-    reader.camera_aim = None;
-    show_game_view(reader);
-}
-
-/// A window with a view of its own gives way to the game's camera. This alone
-/// is no order of the scripts, so a window at a followed Sim stays there.
-fn show_game_view(reader: &mut Reader) {
     reader.camera_requests = reader.camera_requests.wrapping_add(1);
     reader.camera_visibility.forget_player();
 }
@@ -343,7 +316,7 @@ fn take_player_view(reader: &mut Reader) -> bool {
     reader.camera_transition = transition;
     // The scripts still have to hear where the player brought the camera.
     reader.camera_controls.limit.by_player = true;
-    show_game_view(reader);
+    count_request(reader);
     left
 }
 
@@ -506,6 +479,30 @@ pub unsafe extern "C" fn openhood_set_manual_camera_v2(view: *const ManualCamera
     }
     let view = unsafe { view.read_unaligned() };
     publish_manual(Some(view.frustum), Some(view.pose))
+}
+
+/// Set by the window, which never waits for the simulation here.
+static PLAYER_WALKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_walk_camera_v1() {
+    PLAYER_WALKS.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns whether the player has walked since the last call.
+fn forget_walk() -> bool {
+    PLAYER_WALKS.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// As in the original, a walk ends the move to a place and the follow, but not
+/// a change of the distance or the turn. Returns whether a follow has to end.
+fn take_walk(reader: &mut Reader) -> bool {
+    if !forget_walk() || reader.camera_controls.locked {
+        return false;
+    }
+    reader.camera_travel = None;
+    reader.camera_follow.is_some()
 }
 
 fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraView>) -> i32 {
@@ -745,9 +742,10 @@ fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
     Some(crate::saved_camera::SavedCameraScene {
         view,
         requests: r.camera_requests,
-        orders: r.camera_orders,
-        map: u32::from(r.camera_map),
-        aim: r.camera_aim.unwrap_or_default(),
+        followed: r
+            .camera_follow
+            .filter(|follow| !follow.closing)
+            .map_or(0, |follow| follow.guid),
     })
 }
 
@@ -768,13 +766,13 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
     1
 }
 
-/// Reads the view, the scripts' requests and the map in one lock.
+/// Reads the view, the scripts' requests and the followed object in one lock.
 ///
 /// # Safety
 /// A non-null output is writable for one SavedCameraScene.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_get_saved_camera_v7(
+pub unsafe extern "C" fn openhood_get_saved_camera_v8(
     out: *mut crate::saved_camera::SavedCameraScene,
 ) -> i32 {
     if out.is_null() {
@@ -944,10 +942,6 @@ pub(super) mod tests {
         let mut read = || oh_script_camera_v1(Some(&mut pose), Some(&mut followed));
         assert_eq!(read(), 1);
         assert_eq!((pose, followed), ([6., 7., 5., 7., 3., -1.], 11));
-        let mut place = [0.; 3];
-        assert_eq!(openhood_object_position_v1(11, Some(&mut place)), 1);
-        assert_eq!(place, [7., 2., 1.]);
-        assert_eq!(openhood_object_position_v1(12, Some(&mut place)), 0);
         disable_object_follow();
         assert_eq!(oh_script_camera_v1(Some(&mut pose), Some(&mut followed)), 1);
         assert_eq!(followed, 0);
