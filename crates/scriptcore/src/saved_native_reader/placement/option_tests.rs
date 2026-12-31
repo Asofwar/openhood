@@ -2963,6 +2963,54 @@ fn a_wall_edited_while_a_script_answers_counts_in_the_next_run() {
     });
 }
 
+/// What a search keeps about the sectors of a lot reads as the lot itself,
+/// also after an edit of the lot.
+#[test]
+fn the_kept_sectors_of_a_lot_follow_an_edit_of_the_lot() {
+    use crate::saved_native_reader::QueryCacheMode::On;
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
+    let learned = &mut Default::default();
+    with_lot(|_| {
+        let mut platforms = || {
+            let package = crate::save_resource_scope::active_package();
+            let package = package.unwrap().unwrap();
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let cache = &reader.routes.cache;
+            let world = SavedSearchWorld::for_lot_queries(reader, &package, cache, &|_, _| None);
+            let mut world = world.unwrap();
+            world.share_as(learned, On);
+            let (lot, sea) = (world.lot(LOT).unwrap(), world.sea_height());
+            let tiles = (0..4).flat_map(|z| (0..6).map(move |x| [x, z]));
+            let all: Vec<_> = tiles.flat_map(|t| (0..4).map(move |s| (t, s))).collect();
+            let direct = all
+                .iter()
+                .map(|&(t, s)| lot.area_sector(t, 0, s, sea).unwrap());
+            let direct: Vec<_> = direct.collect();
+            for _ in 0..2 {
+                assert_eq!(world.area_sectors(lot, 0, &all).unwrap(), direct);
+            }
+            let outside = ([6, 0], 1);
+            let asked = [all[0], outside, all[1]];
+            assert_eq!(world.area_sectors(lot, 0, &asked), Err(outside));
+            direct.iter().filter(|s| s.sector_kind == Some(5)).count()
+        };
+        assert_eq!(platforms(), 4);
+        let package = crate::save_resource_scope::active_package();
+        let mut deck = words(&[1, 6, 4, 1]);
+        deck.extend([0xff; 6 * 4 * 16]);
+        publish(
+            &package.unwrap().unwrap(),
+            floors::deck_foundation_key(LOT),
+            deck,
+        );
+        let mut readers = READERS.lock().unwrap();
+        crate::saved_native_reader::routes::built_lots::mark(readers.active.as_mut().unwrap(), LOT);
+        drop(readers);
+        assert_eq!(platforms(), 0);
+    });
+}
+
 /// The lot with a room below tile (0, 0), and a catalog with `flags`.
 fn over_a_basement(flags: u32, test: impl FnOnce()) {
     // Moving an object reads one more room grid.

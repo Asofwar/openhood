@@ -5,14 +5,17 @@ use crate::route_search::candidate::OCCUPYING_OBJECT;
 use crate::route_search::planner::world_grid::{bounds, overlap};
 #[cfg(native_stubs)]
 use crate::{
-    route_search::world_candidate::area_queries::WallCache,
+    route_search::{
+        world_candidate::area_queries::{SectorCache, WallCache},
+        world_lot::LotView,
+    },
     saved_native_reader::{query_cache_mode, QueryCacheMode},
 };
 use oh_formats::objd::Routing;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeObjectState;
 #[cfg(native_stubs)]
-use std::{cell::OnceCell, rc::Rc};
+use std::{cell::OnceCell, rc::Rc, sync::Arc};
 use std::{cell::RefCell, collections::HashMap};
 
 type Point = [f32; 2];
@@ -178,6 +181,10 @@ pub(crate) struct Learned {
     /// each of its runs.
     package: u64,
     walls: Rc<WallCache>,
+    /// The lots that `sectors` was read from. An edited lot comes in a new
+    /// list, and holding this one keeps its address from being used again.
+    lots: Option<Arc<[LotView]>>,
+    sectors: Rc<SectorCache>,
     /// How often `objects` were taken over by a next world.
     reused: u32,
 }
@@ -331,6 +338,12 @@ impl SavedSearchWorld<'_> {
             learned.walls = Rc::default();
         }
         self.candidate.walls = Rc::clone(&learned.walls);
+        let same = |lots: &Arc<[LotView]>| Arc::ptr_eq(lots, &self.lots);
+        if !learned.lots.as_ref().is_some_and(same) {
+            learned.lots = Some(Arc::clone(&self.lots));
+            learned.sectors = Rc::default();
+        }
+        self.candidate.sectors = Rc::clone(&learned.sectors);
         let mut kept = learned.objects.take().filter(|kept| kept.state == state);
         if let (Some(objects), QueryCacheMode::Check) = (&kept, mode) {
             // A script can refuse thousands of places, so the checks of one
