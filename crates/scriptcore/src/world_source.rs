@@ -258,4 +258,63 @@ mod tests {
         assert!(worlds > 0);
         Ok(())
     }
+
+    /// A placement test meets every object of a world, and one unread catalog
+    /// entry refuses all places beside it. Some worlds name products that no
+    /// package has; those are missing and not unread.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn every_catalog_object_of_the_installation_is_read() -> Result<()> {
+        use crate::{catalog_products::object_price, object_factory::saved_or_catalog, resources};
+        use oh_formats::{objd, types};
+        use std::collections::BTreeMap;
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        // Another test in this process may have mounted the packages.
+        resources::oh_xml_enable(Some(no_xml));
+        let read = |key: Tgi| -> Result<bool> {
+            let data = saved_or_catalog(key).with_context(|| key.to_string())?;
+            let entry = data.map(|data| objd::catalog_entry(&data)).transpose();
+            Ok(entry.with_context(|| key.to_string())?.is_some())
+        };
+        let (mut products, mut removed) = (0, 0);
+        for row in resources::player_vfs()?.iter_type(types::OBJD) {
+            products += 1;
+            // A patch leaves the key of a removed product without a stream.
+            removed += usize::from(!read(row.tgi())?);
+        }
+        println!("{products} products, {removed} removed by patches");
+        assert!(products > 0);
+
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let install = oh_vfs::GameInstall::discover_with_user_content(Path::new(&root), None)?;
+        let mut worlds = 0;
+        for path in install.sources().iter().map(|source| source.path()) {
+            let extension = path.extension();
+            if !extension.is_some_and(|extension| extension.eq_ignore_ascii_case("world")) {
+                continue;
+            }
+            let source = WorldSource::read(path, Package::open(path)?, sky_time::shared)?;
+            let graph = source.objects()?;
+            let graph = save_objects::parse(&graph)?;
+            let placed = crate::saved_world_objects::new_world::read(&source.package, &graph)?;
+            let keys = placed.objects.iter().filter_map(|object| object.catalog);
+            let (mut objects, mut missing) = (0, BTreeMap::<Tgi, usize>::new());
+            for key in keys.filter(|key| key.type_id == types::OBJD) {
+                objects += 1;
+                if !read(key)? {
+                    *missing.entry(key).or_default() += 1;
+                }
+            }
+            println!("{}: {objects} objects", source.file_name);
+            for (key, count) in missing {
+                println!("  missing {key} x{count}");
+                assert_eq!(object_price(key), Some(0.), "{key}");
+            }
+            worlds += 1;
+        }
+        assert!(worlds > 0);
+        Ok(())
+    }
 }

@@ -159,6 +159,18 @@ impl SavedSearchWorld<'_> {
         Ok(*catalog)
     }
 
+    /// Whether the object names a product that no package has. Every catalog
+    /// test of the original fails for it, and placement passes over it.
+    #[cfg(native_stubs)]
+    pub(super) fn lacks_product(&self, object: u64) -> bool {
+        let state = self.objects.handle_for_guid(object);
+        let state = state.and_then(|handle| self.objects.get(handle));
+        state
+            .and_then(|state| state.catalog)
+            .is_some_and(|key| key.type_id == oh_formats::types::OBJD)
+            && self.catalog(object) == Ok(None)
+    }
+
     /// The first routing row of this name. The ordinary goal lookup checks
     /// availability separately. The alternate segment endpoint also uses disabled rows.
     pub(super) fn routing_slot(
