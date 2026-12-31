@@ -285,6 +285,7 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
             mesh,
             colors: vec![Vec::new(); count],
             fullbright_parts: Box::default(),
+            fullbright_states: Vec::new(),
             particle_jets: Vec::new(),
             vertex_colors: Box::default(),
             placement_diffuse: vec![false; count],

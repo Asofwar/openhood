@@ -388,6 +388,7 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             blends: Vec::new(),
             blend_states: Vec::new(),
             fullbright_parts: Box::default(),
+            fullbright_states: Vec::new(),
             particle_jets: Vec::new(),
             vertex_colors: Box::default(),
             vertical_billboard: None,

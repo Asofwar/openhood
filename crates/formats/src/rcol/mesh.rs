@@ -3,7 +3,11 @@ use std::ops::Range;
 use oh_dbpf::Tgi;
 
 use super::{
-    ibuf, material::Material, mlod, modl::Lod, vbuf, vrtf, Error, Rcol, FULL_BRIGHT_SHADER,
+    ibuf,
+    material::{FullBright, Material},
+    mlod,
+    modl::Lod,
+    vbuf, vrtf, Error, Rcol,
 };
 
 /// A named texture parameter pointing at a package resource.
@@ -88,6 +92,17 @@ pub struct FullBrightMaterial {
     pub alpha_threshold: Option<f32>,
 }
 
+impl FullBrightMaterial {
+    /// Returns the tint scale, white for parts without a COLOR0 declaration.
+    pub fn tint(&self) -> Option<[f32; 3]> {
+        if self.has_color {
+            self.vertex_color_scale
+        } else {
+            Some([1.0; 3])
+        }
+    }
+}
+
 /// Neutral triangle geometry in the source coordinate system.
 #[derive(Debug, Default)]
 pub struct Mesh {
@@ -121,8 +136,8 @@ pub struct Mesh {
     pub plain_colors: Vec<(usize, [f32; 3])>,
     /// Parts that mix with the scene instead of covering it.
     pub blends: Vec<(usize, Blend)>,
-    /// Name of a material state, a part of `blends` and how it mixes in that state.
-    pub blend_states: Vec<(u32, usize, Blend)>,
+    /// Name of a material state, a part and how it mixes in that state. None is solid.
+    pub blend_states: Vec<(u32, usize, Option<Blend>)>,
     /// DirtOverlay of each selected MATD, with trailing absences omitted.
     /// The broader texture lists include inactive named alternatives as well.
     pub part_overlays: Vec<Option<Tgi>>,
@@ -130,6 +145,9 @@ pub struct Mesh {
     pub drop_shadow_offsets: Vec<f32>,
     /// Selected FullBright materials by part ordinal, with trailing absences omitted.
     pub part_full_bright: Vec<Option<FullBrightMaterial>>,
+    /// Name of a material state, a part and its FullBright material in that state,
+    /// or none if the state is lit. Only states that differ from the default.
+    pub full_bright_states: Vec<(u32, usize, Option<FullBrightMaterial>)>,
     /// Parts using the refractive actor indicator technique and their authored inputs.
     pub indicators: Vec<(usize, super::IndicatorMaterial)>,
     /// ParticleJet vertex channels and selected material, grouped by draw range.
@@ -206,12 +224,7 @@ impl Mesh {
 
     /// Returns the FullBright tint scale, white for parts without a COLOR0 declaration.
     pub fn part_full_bright_tint(&self, index: usize) -> Option<[f32; 3]> {
-        let material = self.part_full_bright.get(index)?.as_ref()?;
-        if material.has_color {
-            material.vertex_color_scale
-        } else {
-            Some([1.0; 3])
-        }
+        self.part_full_bright.get(index)?.as_ref()?.tint()
     }
 }
 
@@ -238,12 +251,14 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         let source_indices = index.read(group.start_index, count)?;
         let bias = rebasing_offset(&source_indices, &group)?;
         let material = Material::load(graph, group.material, group.scale_material)?;
-        let full_bright = material.surface.shader == Some(FULL_BRIGHT_SHADER);
-        let (has_color, color) = if full_bright {
-            format.color0()
-        } else {
-            (false, None)
-        };
+        let full_bright = material.surface.full_bright();
+        let bright_states = &material.full_bright_states;
+        let (has_color, color) =
+            if full_bright.is_some() || bright_states.iter().any(|(_, state)| state.is_some()) {
+                format.color0()
+            } else {
+                (false, None)
+            };
 
         let vertex_bytes = group
             .vertex_count
@@ -355,16 +370,23 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
                 stream,
             )?);
         }
-        if full_bright {
+        let full_bright_material = |surface: FullBright| FullBrightMaterial {
+            bloom_factor: surface.bloom_factor,
+            diffuse: surface.diffuse,
+            has_color,
+            vertex_color_scale: color.and(surface.vertex_color_scale),
+            alpha_threshold: surface.alpha_threshold,
+        };
+        if let Some(surface) = full_bright {
             mesh.part_full_bright.resize_with(mesh.parts.len(), || None);
-            mesh.part_full_bright.push(Some(FullBrightMaterial {
-                bloom_factor: material.surface.bloom_factor,
-                diffuse: material.surface.diffuse,
-                has_color,
-                vertex_color_scale: color.and(material.surface.vertex_color_scale),
-                alpha_threshold: material.surface.alpha_threshold,
-            }));
+            mesh.part_full_bright
+                .push(Some(full_bright_material(surface)));
         }
+        mesh.full_bright_states.extend(
+            bright_states
+                .iter()
+                .map(|&(name, state)| (name, mesh.parts.len(), state.map(full_bright_material))),
+        );
         // A damaged state leaves the model with its default triangles.
         for &(name, range) in group
             .geometry_states
