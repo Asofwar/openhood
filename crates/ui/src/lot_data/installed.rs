@@ -1018,6 +1018,8 @@ pub(super) struct ObjectAppearance {
     pub stilt_scale: BTreeMap<u32, f32>,
     pub stair_parts: BTreeMap<u32, (u64, Option<u32>)>,
     pub native_ids: BTreeMap<u32, u64>,
+    /// The products that stand in for those no package has.
+    alternates: BTreeMap<u32, Tgi>,
     /// Owners of the slots that placements stand in.
     pub parents: BTreeMap<u32, u64>,
     pub hideable: BTreeSet<u32>,
@@ -1043,10 +1045,24 @@ impl ObjectAppearance {
             }
         }
         copy(&mut self.native_ids, first, id);
+        copy(&mut self.alternates, first, id);
         copy(&mut self.plant_models, first, id);
         copy(&mut self.wall_locations, first, id);
         if self.hideable.contains(&first) {
             self.hideable.insert(id);
+        }
+    }
+
+    /// Shows an object whose product no package has through the alternate
+    /// product of its row, which the script side also gives it.
+    pub fn use_alternate_products(&self, lot: &mut LotSpec, vfs: &oh_vfs::Vfs) {
+        for object in &mut lot.objects {
+            let Some(&alternate) = self.alternates.get(&object.id) else {
+                continue;
+            };
+            if vfs.find(&object.model.0).is_none() && vfs.find(&alternate).is_some() {
+                object.model = AssetKey(alternate);
+            }
         }
     }
 }
@@ -1188,6 +1204,10 @@ fn read_objects(
             .copied()
             .filter(|key| key.type_id == types::RSLT);
         recipes.native_ids.insert(index, placement.prefix.id);
+        let alternate = keys.keys.get(&placement.prefix.preset_ref).copied();
+        if let Some(alternate) = alternate.filter(|key| key.type_id == types::OBJD) {
+            recipes.alternates.insert(index, alternate);
+        }
         // The visual state already carries the inherited location bit and
         // the inverse of the model's allowObjectHiding property.
         if placement
@@ -1401,6 +1421,44 @@ mod tests {
                 || (Quat::from_rotation_y(tilted.yaw) * tilt).abs_diff_eq(-lying, 1e-5)
         );
         assert!(spec(lying * 2.).is_none());
+    }
+
+    #[test]
+    fn only_an_object_of_a_missing_product_shows_the_alternate_one() -> Result<()> {
+        let key = |instance| Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance,
+        };
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("catalog.package");
+        let mut package = oh_dbpf::PackageWriter::new();
+        package.add(key(1), &[0], false)?;
+        package.add(key(2), &[0], false)?;
+        std::fs::write(&path, package.finish()?)?;
+        let vfs = oh_vfs::Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        let mut lot = crate::lot_data::demo::courtyard();
+        let mut appearance = ObjectAppearance::default();
+        // Product, alternate product and the one that is shown.
+        let rows = [
+            (1, Some(2), 1),
+            (8, Some(2), 2),
+            (8, Some(9), 8),
+            (8, None, 8),
+        ];
+        lot.objects = (1..)
+            .zip(rows)
+            .filter_map(|(id, (product, alternate, _))| {
+                if let Some(alternate) = alternate {
+                    appearance.alternates.insert(id, key(alternate));
+                }
+                object_spec([8, 8], id, 0, key(product), Vec3::ONE, Quat::IDENTITY)
+            })
+            .collect();
+        appearance.use_alternate_products(&mut lot, &vfs);
+        let shown: Vec<_> = lot.objects.iter().map(|object| object.model.0).collect();
+        assert_eq!(shown, rows.map(|(.., shown)| key(shown)));
+        Ok(())
     }
 
     #[test]

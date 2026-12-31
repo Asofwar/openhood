@@ -157,6 +157,22 @@ pub(crate) fn stage(
     let mut placed = new_world::read(package, graph)?;
     let signatures = resource_substitutions::player_signatures()
         .context("read the installed catalog signatures")?;
+    let substitutions = resource_substitutions::audit(
+        &placed.substitution_requests,
+        package,
+        resources::player_vfs()?,
+        signatures,
+    )
+    .context("check the installed catalog signatures")?;
+    resource_substitutions::substitute(&mut placed.objects, &substitutions);
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tChecked the products of a new game ({} direct, {} refreshed, {} substitutions, {} unresolved)",
+        substitutions.matching_signatures,
+        substitutions.refreshed_catalogs,
+        substitutions.substitutions.len(),
+        substitutions.unresolved
+    );
     let FollowedCatalog {
         unchanged,
         renamed,
@@ -272,13 +288,6 @@ pub(crate) fn stage(
     set_visual_bindings(&reader, &placed.objects, signatures)?;
     set_component_records(&reader, &placed.objects)?;
     reader.set_footprints(saved_footprints(&placed.objects))?;
-    let substitutions = resource_substitutions::audit(
-        &placed.substitution_requests,
-        package,
-        resources::player_vfs()?,
-        signatures,
-    )
-    .context("check the installed catalog signatures")?;
     reader.set_refreshed_lots(refreshed_lots(
         &placed.group_signatures,
         Some(signatures),

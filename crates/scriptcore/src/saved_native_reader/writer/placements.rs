@@ -111,6 +111,7 @@ impl Keys {
 
 struct SourceRow {
     keys: Arc<Ordinals>,
+    product: Option<Tgi>,
     /// The catalog key that loads the object when the first one is missing.
     alternate: Option<Tgi>,
     parts: Vec<(u32, Vec<u8>)>,
@@ -136,6 +137,23 @@ struct Group {
 fn alternate_catalog(live: Option<Tgi>, saved: Option<Tgi>) -> Option<Tgi> {
     let is_catalog = |key: &Tgi| key.type_id != DESIGN_PRESET;
     live.filter(is_catalog).or_else(|| saved.filter(is_catalog))
+}
+
+/// The first catalog key of a placement. An object that was loaded through its
+/// alternate key keeps the missing product of its row, so a package that brings
+/// the product back finds it again.
+fn primary_catalog(
+    live: Option<Tgi>,
+    row: Option<&SourceRow>,
+    exists: impl FnOnce(Tgi) -> Result<bool>,
+) -> Result<Option<Tgi>> {
+    let missing = row
+        .filter(|row| live.is_some() && row.alternate == live && row.product != live)
+        .and_then(|row| row.product);
+    Ok(match missing {
+        Some(product) if !exists(product)? => Some(product),
+        _ => live,
+    })
 }
 
 /// The third key of a placement always names a visual proxy. A model key stands
@@ -211,13 +229,15 @@ impl Group {
                 .zip(parts.iter().map(|p| p.to_vec()))
                 .collect();
             let script = row.script.map(|s| (s.class_name.to_owned(), s.flag != 0));
-            local.push((row.prefix.id, row.prefix.preset_ref, parts, script));
+            let products = (row.prefix.catalog_ref, row.prefix.preset_ref);
+            local.push((row.prefix.id, products, parts, script));
         })?;
         let keys = Keys::new(&key_bytes, table);
-        for (guid, alternate, parts, script) in local {
+        for (guid, (product, alternate), parts, script) in local {
             let alternate = keys.input.get(&alternate).copied();
             let row = SourceRow {
                 keys: Arc::clone(&keys.input),
+                product: keys.input.get(&product).copied(),
                 alternate: alternate.filter(|key| key.type_id != 0),
                 parts,
                 script,
@@ -251,6 +271,8 @@ impl Group {
     ) -> Result<()> {
         let saved = original.as_ref().and_then(|row| row.alternate);
         let alternate = alternate_catalog(object.preset, saved);
+        let exists = |key| Ok(crate::object_factory::find_saved_or_catalog(key)?.is_some());
+        let product = primary_catalog(object.catalog, original.as_ref(), exists)?;
         let parts = components::encode(
             reader,
             writer,
@@ -270,10 +292,8 @@ impl Group {
             );
             self.head.extend(kind.to_le_bytes());
         }
-        let proxy = proxy_key(object.visual, |key| {
-            Ok(crate::object_factory::find_saved_or_catalog(key)?.is_some())
-        })?;
-        for key in [object.catalog, alternate, Some(proxy)] {
+        let proxy = proxy_key(object.visual, exists)?;
+        for key in [product, alternate, Some(proxy)] {
             self.head.extend(self.keys.index(key)?.to_le_bytes());
         }
         for (kind, data) in parts {
@@ -642,6 +662,33 @@ pub(crate) fn graph(
 mod tests {
     use super::*;
     use oh_dbpf::PackageWriter;
+
+    #[test]
+    fn a_replaced_product_stays_in_its_row() -> Result<()> {
+        let key = |instance| {
+            Some(Tgi {
+                type_id: types::OBJD,
+                group: 0,
+                instance,
+            })
+        };
+        let row = SourceRow {
+            keys: Default::default(),
+            product: key(1),
+            alternate: key(2),
+            parts: Vec::new(),
+            script: None,
+            sequence: 0,
+        };
+        let written = |live, row, exists| primary_catalog(live, row, |_| Ok(exists));
+        assert_eq!(written(key(2), Some(&row), false)?, key(1));
+        // The script chose the alternate product although the first one exists.
+        assert_eq!(written(key(2), Some(&row), true)?, key(2));
+        assert_eq!(written(key(1), Some(&row), false)?, key(1));
+        assert_eq!(written(key(3), Some(&row), false)?, key(3));
+        assert_eq!(written(key(2), None, false)?, key(2));
+        Ok(())
+    }
 
     #[test]
     fn a_design_does_not_take_the_place_of_the_alternate_catalog() {

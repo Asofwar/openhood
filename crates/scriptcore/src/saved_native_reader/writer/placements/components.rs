@@ -374,6 +374,7 @@ pub(super) fn encode(
     let look = reader.world.inventory_appearance(id);
     let dynamic = reader.dynamic.get(&id);
     let original = original.unwrap_or_else(|| SourceRow {
+        product: None,
         alternate: None,
         keys: keys.input.clone(),
         parts: Vec::new(),
@@ -854,6 +855,7 @@ mod tests {
             );
             // Three keys, no presets, no design and no flags before the tail.
             let original = matches!(guid, KEPT | CHANGED).then(|| super::SourceRow {
+                product: None,
                 alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(
@@ -899,6 +901,7 @@ mod tests {
                 },
             );
             let row = super::SourceRow {
+                product: None,
                 alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(kind, vec![0; 47])],
@@ -1059,6 +1062,7 @@ mod tests {
             // The saved lamp comes from a container with a table of its own.
             let source = std::sync::Arc::new([(3, lite(8))].into());
             let original = original.map(|bytes| super::SourceRow {
+                product: None,
                 alternate: None,
                 keys: source,
                 parts: vec![(super::LIGHT, bytes)],
@@ -1167,6 +1171,7 @@ mod tests {
             };
             let mut keys = super::super::Keys::new(&[], table);
             let original = old.map(|bytes| super::SourceRow {
+                product: None,
                 alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(super::TREE, bytes)],
@@ -1273,6 +1278,7 @@ mod tests {
                 &mut super::Writer::default(),
                 &object,
                 Some(super::SourceRow {
+                    product: None,
                     alternate: None,
                     keys: source,
                     parts: vec![(super::ANIMATION, saved.clone())],
@@ -1353,6 +1359,7 @@ mod tests {
             };
             let mut keys = super::Keys::new(&[], table);
             let source = super::SourceRow {
+                product: None,
                 alternate: None,
                 keys: keys.input.clone(),
                 parts: record
@@ -1445,6 +1452,7 @@ mod tests {
             };
             let mut keys = super::Keys::new(&[], table);
             let source = super::SourceRow {
+                product: None,
                 alternate: None,
                 keys: keys.input.clone(),
                 parts: vec![(super::ANIMATION, record.to_vec())],

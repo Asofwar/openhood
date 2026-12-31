@@ -3410,6 +3410,11 @@ pub(crate) fn stage_native_world(
     let world_load_version = slot
         .installed_base()
         .and_then(resource_substitutions::world_load_version);
+    if let (Ok(version), Ok(report)) = (&world_load_version, &substitutions) {
+        if resource_substitutions::uses_modern_group_reader(*version) {
+            resource_substitutions::substitute(&mut saved.objects, report);
+        }
+    }
     let deferred_catalog_changes = match (&world_load_version, &signatures) {
         (Ok(version), Ok(signatures)) if resource_substitutions::uses_modern_group_reader(*version) => {
             resources::player_vfs().ok().map(|vfs| {
