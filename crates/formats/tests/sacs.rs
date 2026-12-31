@@ -586,6 +586,19 @@ fn masked_fixed_clips_require_the_full_animation_controller() {
 }
 
 #[test]
+fn a_play_node_gives_the_lengths_of_its_changes() {
+    let mut words = play_words(0x1000_0001, 0);
+    // Flags, priority, a third length, then the ways in and out.
+    let at = words.iter().position(|&word| word == 0x20e7).unwrap();
+    words[at + 2..at + 6].copy_from_slice(&[7, 8, 9, 10]);
+    let graph = sacs::parse_graph_definitions(&play_graph(3, &words, b"/DGN")).unwrap();
+    assert!(matches!(
+        graph.transitions[&0x60e2_831a].nodes[&0x1000_0005],
+        sacs::Action::Animate { blend: [8, 9], .. }
+    ));
+}
+
+#[test]
 fn null_actor_uses_the_state_owner_but_dangling_actors_are_invalid() {
     let parse = |actor| {
         sacs::parse_graph_definitions(&play_graph(0x103, &play_words(actor, 0), b"/DGN")).unwrap()

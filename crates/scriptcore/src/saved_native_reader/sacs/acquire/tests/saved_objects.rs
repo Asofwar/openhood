@@ -61,6 +61,7 @@ fn haunt(object: u64) -> u32 {
         mask: None,
         flags: 1,
         priority: 0,
+        blend: [0; 2],
         speed: 1f32.to_bits(),
         links: vec![],
     };

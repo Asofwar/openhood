@@ -1,6 +1,7 @@
 use super::super::{key_bytes, SavedComponents};
 use super::*;
 
+mod fades;
 #[cfg(native_stubs)]
 mod poses;
 mod restored;
@@ -206,6 +207,7 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         speed,
         notify,
         interruptible: true,
+        yields: true,
         rounds: Rounds::default(),
         paced: true,
         sent: -1,
@@ -740,6 +742,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
                 mask: Some(mask),
                 flags: 5,
                 priority: 11,
+                blend: [0; 2],
                 speed: 2f32.to_bits(),
                 links: vec![],
             },

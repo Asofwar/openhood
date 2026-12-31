@@ -5,8 +5,9 @@
 //! the record cannot hold leaves its pose, and its kind is named.
 
 use super::super::transform;
+use super::fade::Fade;
 use super::{Actor, AnimationTracks, SimSampleV1, Track, ROUTE_PRIORITY};
-use crate::saved_sacs::{next_serial, ActiveClip};
+use crate::saved_sacs::{next_serial, ActiveClip, Change};
 use oh_dbpf::Tgi;
 use oh_formats::clip;
 use oh_formats::lot::animation::{
@@ -24,11 +25,12 @@ pub(in crate::saved_native_reader) type Lost = BTreeMap<&'static str, usize>;
 
 /// What the record of a clip needs from its driver.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Part {
+pub(super) struct Part {
     serial: Option<u32>,
     mask: Option<Tgi>,
     mirrored: bool,
     holds_pose: bool,
+    change: Change,
     /// Names the clip uses with the objects they mean.
     roles: Vec<(u32, u64)>,
 }
@@ -43,8 +45,15 @@ impl From<&ActiveClip> for Part {
             mask: ticket.mask,
             mirrored: ticket.mirrored,
             holds_pose: ticket.holds_pose,
+            change: ticket.change,
             roles: links.iter().map(|&(n, role)| (n, object(role))).collect(),
         }
+    }
+}
+
+impl Part {
+    pub(super) fn mirrored(&self) -> bool {
+        self.mirrored
     }
 }
 
@@ -70,6 +79,10 @@ impl Ended {
 
     pub(super) fn actor(&self) -> &Actor {
         &self.actor
+    }
+
+    pub(super) fn part(&self) -> &Part {
+        &self.part
     }
 
     /// Whether the last pose stays on the track. A clip a script plays
@@ -188,7 +201,11 @@ fn link<'a>(
     lost: &mut Lost,
 ) -> Link<'a> {
     // The clip a script sleeps for is the one that nothing may cut short.
-    let interruptible = actor.interruptible && !actor.notify;
+    let interruptible = actor.yields && !actor.notify;
+    let mut allows = u32::from(interruptible);
+    if !interruptible && actor.interruptible && !actor.notify {
+        allows |= LinkSettings::CUT_HERE;
+    }
     let mut playback = Playback {
         seconds: actor.seconds,
         total: actor.rounds.before + actor.seconds,
@@ -219,11 +236,11 @@ fn link<'a>(
             }
             controller.set_playback(playback, false);
         }
-        link.settings.flags &= !LinkSettings::INTERRUPTIBLE;
+        link.settings.flags &= !(LinkSettings::INTERRUPTIBLE | LinkSettings::CUT_HERE);
         if started {
             link.settings.flags &= !LinkSettings::NOT_READY;
         }
-        link.settings.flags |= u32::from(interruptible);
+        link.settings.flags |= allows;
         return link;
     }
     if actor.procedural.is_some() {
@@ -231,7 +248,7 @@ fn link<'a>(
         *lost.entry("the way of a pet jump").or_default() += 1;
     }
     let clip = owner.clip(actor.key, part, playback);
-    let mut flags = u32::from(interruptible);
+    let mut flags = allows;
     if actor.paced || part.holds_pose {
         flags |= LinkSettings::HOLDS_POSE;
     }
@@ -243,8 +260,43 @@ fn link<'a>(
     if actor.speed != 1. {
         *lost.entry("the speed of a state clip").or_default() += 1;
     }
-    settings.blend_in = 0.;
+    settings.blend_in = part.change.enter;
+    settings.blend_out = part.change.leave.unwrap_or(-1.);
     Link::new(clip, settings)
+}
+
+impl Fade {
+    /// The clip this transition leaves. One without events has sent them.
+    fn link<'a>(
+        &self,
+        owner: Owner,
+        priority: u32,
+        saved: Option<&Controller<'a>>,
+        lost: &mut Lost,
+    ) -> Link<'a> {
+        let mut link = link(owner, priority, &self.clip, &self.part, true, saved, lost);
+        link.settings.flags &= !LinkSettings::CUT_HERE;
+        if !self.held && !self.owes {
+            link.settings.flags |= LinkSettings::CUT_HERE;
+        }
+        let sent = self.clip.events.is_none();
+        if let Some(controller) = link.controller.as_mut().filter(|_| sent) {
+            if let Some(playback) = controller.playback() {
+                let bytes = crate::object_factory::saved_or_catalog(self.clip.key).ok();
+                let all = Playback {
+                    seconds: f32::MAX,
+                    ..playback
+                };
+                let event = last_event(bytes.flatten().as_deref().unwrap_or_default(), &all);
+                controller.set_playback(Playback { event, ..playback }, true);
+            }
+        }
+        if self.held {
+            link.held(next_serial())
+        } else {
+            link
+        }
+    }
 }
 
 impl AnimationTracks {
@@ -391,7 +443,15 @@ impl AnimationTracks {
                 let root = Some(root.clone());
                 return Some(AnimationTrack { priority, root });
             }
-            return Some(new_track(priority, None, Some(link), next));
+            let track = new_track(priority, None, Some(link), next);
+            let Some(fade) = live.fades.last() else {
+                return Some(track);
+            };
+            if live.fades.len() > 1 {
+                *lost.entry("a transition out of another one").or_default() += 1;
+            }
+            let from = fade.link(owner, priority, saved, lost);
+            return Some(track.fading(from, fade.seconds, fade.share));
         }
         let next = next?;
         let pose = saved.and_then(Controller::waiting_pose).cloned();

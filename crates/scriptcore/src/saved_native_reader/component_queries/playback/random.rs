@@ -420,6 +420,7 @@ mod tests {
                 paced: true,
                 notify: false,
                 interruptible: true,
+                yields: true,
                 sent: -1,
                 procedural: None,
                 root: None,

@@ -60,10 +60,21 @@ impl Mix {
     }
 }
 
+/// The `part` of a step, 1 for all of it.
+fn portion(part: f32, step: NativeTransform) -> Option<NativeTransform> {
+    let mut mix = Mix::default();
+    mix.add(part, step);
+    mix.add(1. - part, STILL);
+    mix.finish()
+}
+
 /// What the clips together do with their owner. A priority takes the share of
-/// the root that the ones above leave, held poses included.
+/// the root that the ones above leave, held poses included. The steps in
+/// `leaving` are of clips on their way out, with the share of the root that
+/// their own masks leave them. They come before those of `steps`.
 fn mix(
     samples: &[SimSampleV1],
+    leaving: &[Step],
     steps: &[Step],
     share: impl Fn(&SimSampleV1) -> f32,
 ) -> Option<NativeTransform> {
@@ -72,14 +83,21 @@ fn mix(
     for layer in samples.chunk_by(|a, b| a.priority == b.priority).rev() {
         let covered: f32 = layer.iter().map(|s| s.weight * share(s)).sum();
         let covered = covered.min(1.);
+        let before = || leaving.iter().filter(|(p, ..)| *p == layer[0].priority);
+        let whole = before().fold(covered, |most, &(_, share, _)| most.max(share));
         let mut own = Mix::default();
         let here = steps.iter().filter(|(p, ..)| *p == layer[0].priority);
         here.for_each(|&(_, weight, step)| own.add(weight, step));
         // A clip without root motion holds its owner in place.
         own.add((1. - own.weight).max(0.), STILL);
-        if covered > 0. {
-            total.add(free * covered, own.finish()?);
-            free *= 1. - covered;
+        if whole > 0. {
+            let mut way = None;
+            for &(_, share, step) in before() {
+                way = both(way, portion(share / whole, step));
+            }
+            way = both(way, portion(covered / whole, own.finish()?));
+            total.add(free * whole, way?);
+            free *= 1. - whole;
         }
         if free <= 0. {
             break;
@@ -105,6 +123,19 @@ fn mask_share(mask: Tgi) -> f32 {
         // Bones past the end of a mask take the clip in full.
         weights.map_or(1., |weights| weights.first().copied().unwrap_or(1.))
     })
+}
+
+/// How much of the root the mask of a sample leaves to its clip.
+pub(super) fn share(sample: &SimSampleV1) -> f32 {
+    sample.mask.key().map_or(1., mask_share)
+}
+
+/// One way after the other.
+fn both(first: Option<NativeTransform>, then: Option<NativeTransform>) -> Option<NativeTransform> {
+    match (first, then) {
+        (Some(first), Some(then)) => Some(first.compose_child(then)),
+        (first, then) => first.or(then),
+    }
 }
 
 impl Actor {
@@ -135,12 +166,21 @@ impl Actor {
 }
 
 impl AnimationTracks {
-    pub(super) fn carry(&mut self, steps: &[Step]) {
-        if steps.is_empty() {
+    pub(super) fn carry(&mut self, leaving: &[Step], steps: &[Step]) {
+        if leaving.is_empty() && steps.is_empty() {
             return;
         }
-        let share = |sample: &SimSampleV1| sample.mask.key().map_or(1., mask_share);
-        if let Some(step) = mix(&self.samples, steps, share) {
+        // A clip carries its owner in full from its start, also while the one
+        // before it still shows.
+        let mut settled = Vec::new();
+        let samples = if self.fades() {
+            settled.extend_from_slice(&self.samples);
+            self.settle(&mut settled);
+            &settled[..]
+        } else {
+            &self.samples[..]
+        };
+        if let Some(step) = mix(samples, leaving, steps, share) {
             let before = self.playback.carried.unwrap_or(STILL);
             self.playback.carried = Some(before.compose_child(step));
         }
@@ -170,4 +210,4 @@ pub(super) fn carry(reader: &mut Reader, owner: u64, step: NativeTransform) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

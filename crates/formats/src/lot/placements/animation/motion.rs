@@ -24,6 +24,8 @@ pub enum TrackMotion {
     Clips {
         current: Option<MovingClip>,
         next: Option<MovingClip>,
+        /// What `current` still takes over from.
+        fade: Option<Box<MovingFade>>,
     },
     RandomClip {
         serial: u32,
@@ -48,6 +50,26 @@ pub struct MovingClip {
     pub speed: Option<f32>,
     pub settings: LinkSettings,
     pub playback: Playback,
+}
+
+/// The clip a running transition leaves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovingFade {
+    pub from: MovingClip,
+    /// The clip has ended, and its last pose is left.
+    pub held: bool,
+    /// Length of the transition.
+    pub seconds: f32,
+    /// Share of the clip that takes over.
+    pub share: f32,
+}
+
+impl MovingFade {
+    /// Whether the clip still plays to its own end, with its events, its way
+    /// and the notice of its end.
+    pub fn owes(&self) -> bool {
+        !self.held && self.from.settings.flags & LinkSettings::CUT_HERE == 0
+    }
 }
 
 /// The way of one bone between two offsets, in game minutes.
@@ -97,7 +119,10 @@ impl BoneMove {
 impl<'a> Link<'a> {
     /// The clip of this link, bare or paced by a script.
     fn clip(&self) -> Option<MovingClip> {
-        let root = self.controller.as_deref()?;
+        self.clip_of(self.controller.as_deref()?)
+    }
+
+    fn clip_of(&self, root: &Controller<'_>) -> Option<MovingClip> {
         let (controller, speed) = match &root.body {
             ControllerBody::TimeScale { nested, timing } => (&**nested, Some(timing[0])),
             _ => (root, None),
@@ -121,9 +146,38 @@ impl<'a> Link<'a> {
     }
 }
 
+impl Link<'_> {
+    /// The transition that leaves this link. One that leaves another
+    /// transition or anything but a clip is not told.
+    fn fade(&self, timing: &[u8; 8], share: f32) -> Option<MovingFade> {
+        let [_, _, _, _, seconds @ ..] = *timing;
+        let seconds = f32::from_le_bytes(seconds);
+        if !(seconds.is_finite() && seconds > 0. && (0. ..1.).contains(&share)) {
+            return None;
+        }
+        let root = self.controller.as_deref()?;
+        let (from, held) = match &root.body {
+            ControllerBody::HoldPose(nested) => (self.clip_of(nested.as_deref()?)?, true),
+            _ => (self.clip()?, false),
+        };
+        Some(MovingFade {
+            from,
+            held,
+            seconds,
+            share,
+        })
+    }
+}
+
 impl<'a> Controller<'a> {
     pub(super) fn motion(&self) -> Option<TrackMotion> {
-        let ControllerBody::Sequence { links, queue, .. } = &self.body else {
+        let ControllerBody::Sequence {
+            links,
+            queue,
+            timing,
+            blend,
+        } = &self.body
+        else {
             return None;
         };
         let next = match &queue[..] {
@@ -136,12 +190,14 @@ impl<'a> Controller<'a> {
             return next.map(|next| TrackMotion::Clips {
                 current: None,
                 next: Some(next),
+                fade: None,
             });
         };
         if let Some(clip) = links[1].clip() {
             return Some(TrackMotion::Clips {
                 current: Some(clip),
                 next,
+                fade: links[0].fade(timing, *blend).map(Box::new),
             });
         }
         if next.is_some() {
@@ -298,6 +354,30 @@ impl<'a> AnimationTrack<'a> {
             priority,
             root: Some(Controller::new(serial, body)),
         }
+    }
+
+    /// The same track while its current controller still takes over from
+    /// `from`: for `length` seconds in all, with a present share of `share`.
+    pub fn fading(mut self, from: Link<'a>, length: f32, share: f32) -> Self {
+        if let Some(ControllerBody::Sequence {
+            timing,
+            blend,
+            links,
+            ..
+        }) = self.root.as_mut().map(|root| &mut root.body)
+        {
+            timing[4..].copy_from_slice(&length.to_le_bytes());
+            *blend = share;
+            links[0] = Link {
+                settings: LinkSettings {
+                    flags: from.settings.flags & LinkSettings::CUT_HERE,
+                    blend_out: NO_TRANSITION,
+                    ..LinkSettings::default()
+                },
+                ..from
+            };
+        }
+        self
     }
 }
 
