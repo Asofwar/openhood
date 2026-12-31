@@ -151,10 +151,15 @@ struct Scope {
     cut: bool,
     /// Whether the roll of its selection group took it.
     chosen: bool,
-    /// Its frame in the visual, without the zoom of any LOD.
-    frame: ParticlePose,
-    /// The world transform that the size of its LOD band gives its contents.
-    zoom: ParticlePose,
+    flags: u32,
+    /// Its place in the visual that holds it, from that visual's `root`.
+    place: ParticlePose,
+    /// The size multiplier of its LOD band when it was last selected.
+    size: f32,
+    /// The transform that the places of its components start from.
+    root: ParticlePose,
+    /// The moving frame that everything in the visual lives in.
+    space: ParticlePose,
 }
 
 impl Scope {
@@ -169,7 +174,10 @@ struct Occurrence {
     scope: usize,
     /// Whether that visual waits for this component to finish.
     counts: bool,
+    /// Its place in the whole graph, before any visual turns.
     parent: ParticlePose,
+    /// Its place from the `root` of the visual that holds it.
+    place: ParticlePose,
     force_hard_stop: bool,
     gates: Vec<Gate>,
     selected: bool,
@@ -445,8 +453,11 @@ impl Graph {
                 left: None,
                 cut: false,
                 chosen: true,
-                frame: IDENTITY,
-                zoom: IDENTITY,
+                flags: effect.flags,
+                place: IDENTITY,
+                size: 1.,
+                root: IDENTITY,
+                space: IDENTITY,
             }],
             choices: Vec::new(),
             started: false,
@@ -463,7 +474,7 @@ impl Graph {
             &effect,
             &effect.commands,
             0,
-            IDENTITY,
+            [IDENTITY; 2],
             effect.flags & ALWAYS_HARD_STOP != 0,
             &[],
             Bounds::root(&effect)?,
@@ -634,7 +645,8 @@ impl Graph {
         effect: &Arc<ParticleEffect>,
         commands: &[VisualCommand],
         scope: usize,
-        parent: ParticlePose,
+        // Where the visual is in the whole graph and from its `root`.
+        [parent, base]: [ParticlePose; 2],
         force_hard_stop: bool,
         parents: &[Gate],
         bounds: Bounds,
@@ -763,6 +775,7 @@ impl Graph {
             let mut gates = parents.to_vec();
             gates.push(own_gate);
             let frame = compose(parent, local_frame(placement));
+            let place = compose(base, local_frame(placement));
             if let CommandTarget::Visual(visual) = command.target {
                 let node = match nested_visual(effect, visual, placement) {
                     Ok(node) => node,
@@ -789,8 +802,11 @@ impl Graph {
                     left: None,
                     cut: false,
                     chosen: placement.selection_group == 0,
-                    frame,
-                    zoom: IDENTITY,
+                    flags: node.flags,
+                    place,
+                    size: 1.,
+                    root: IDENTITY,
+                    space: IDENTITY,
                 });
                 if placement.selection_group != 0 {
                     self.choices[choice].member = Member::Scope(nested);
@@ -800,7 +816,14 @@ impl Graph {
                     effect,
                     &node.commands,
                     nested,
-                    frame,
+                    [
+                        frame,
+                        if has_own_root(node.flags) {
+                            IDENTITY
+                        } else {
+                            place
+                        },
+                    ],
                     force_hard_stop || node.flags & 0x40 != 0,
                     &gates,
                     Bounds::nested(node)?,
@@ -898,6 +921,7 @@ impl Graph {
                 scope,
                 counts,
                 parent: frame,
+                place,
                 force_hard_stop,
                 gates,
                 selected: false,
@@ -1136,8 +1160,30 @@ impl Graph {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
+        self.advance_in(seconds, [IDENTITY, pose], view, random, mixer, host)
+    }
+
+    /// Advances a visual at `own` in the moving frame `outer` that the
+    /// contents of its holder live in.
+    pub(super) fn advance_in(
+        &mut self,
+        seconds: f32,
+        [outer, own]: [ParticlePose; 2],
+        view: View,
+        random: &mut ParticleRandom,
+        mixer: &mut ObjectSounds,
+        host: &mut dyn Host,
+    ) -> Result<()> {
+        let pose = if outer == IDENTITY {
+            own
+        } else {
+            compose(outer, own)
+        };
         if self.started {
             self.select_scopes(pose, view, random);
+        }
+        for index in 0..self.scopes.len() {
+            self.place_scope(index, [outer, own], view);
         }
         for left in self.scopes.iter_mut().filter_map(|s| s.left.as_mut()) {
             *left -= seconds;
@@ -1151,7 +1197,7 @@ impl Graph {
                 .iter()
                 .try_fold([1.; 3], |_, gate| gate.sample(pose, view));
             let holder = &self.scopes[occurrence.scope];
-            let zoom = holder.zoom;
+            let (space, root) = (holder.space, holder.root);
             let scales = scales.filter(|_| holder.running && occurrence.chosen);
             if self.started {
                 match (scales, occurrence.selected) {
@@ -1164,18 +1210,19 @@ impl Graph {
             if let Some(scales) = scales {
                 occurrence.scales = scales;
             }
-            let world = compose(pose, occurrence.parent);
-            // Particles, metaparticles and trails live in the world. Only
-            // what is still to be born follows the owner.
+            let local = compose(root, occurrence.place);
+            // Particles, metaparticles and trails live in the frame of their
+            // visual, which is the world unless the visual is rigid. Only
+            // what is still to be born follows the owner there.
             let frame = meta::Frame {
-                pose: zoom,
-                local: from_swarm(world),
+                pose: space,
+                local: from_swarm(local),
                 lod: occurrence.scales,
             };
-            let zoomed = if zoom == IDENTITY {
-                world
+            let world = if space == IDENTITY {
+                local
             } else {
-                compose(zoom, world)
+                compose(space, local)
             };
             if let Some(left) = &mut occurrence.release_left {
                 *left -= seconds;
@@ -1194,7 +1241,7 @@ impl Graph {
                 Child::Sound { voice, .. } => {
                     if let Some(instance) = voice {
                         if instance.is_active(mixer) {
-                            instance.update(mixer, seconds, zoomed.map(|row| row[3]));
+                            instance.update(mixer, seconds, world.map(|row| row[3]));
                         } else {
                             *voice = None;
                         }
@@ -1204,16 +1251,16 @@ impl Graph {
                     meta.advance(seconds, &frame, view, random, mixer, host)?;
                 }
                 Child::Ribbon(trail) => {
-                    trail.advance(seconds, zoom, world, view, occurrence.scales);
+                    trail.advance(seconds, space, local, view, occurrence.scales);
                 }
                 Child::Sequence(sequence) => {
-                    sequence.advance(seconds, zoomed, view, random, mixer, host)?;
+                    sequence.advance(seconds, [space, local], view, random, mixer, host)?;
                 }
-                Child::Model(model) => model.advance(zoomed, occurrence.scales),
+                Child::Model(model) => model.advance(world, occurrence.scales),
                 Child::Beam(beam) => beam.advance(
                     seconds,
-                    compose(zoom, pose),
-                    occurrence.parent,
+                    compose(space, root),
+                    occurrence.place,
                     view,
                     occurrence.scales,
                     random,
@@ -1246,26 +1293,35 @@ impl Graph {
             }
             scope.selected = selected;
             if selected {
-                self.zoom_scope(index, pose, view);
+                let band = scope.gates.last().and_then(|g| g.sample(pose, view));
+                scope.size = band.map_or(1., |[_, size, _]| size);
             }
             self.choose(index, pose, view, random);
         }
     }
 
-    /// The size of the LOD band scales a nested visual about its own origin,
-    /// together with everything that lives in it.
-    fn zoom_scope(&mut self, index: usize, pose: ParticlePose, view: View) {
+    /// Finds the frame that the contents of a visual live in. The size of the
+    /// LOD band scales a nested visual about its own origin, together with
+    /// everything that lives in it. The flags of the visual then decide
+    /// whether it takes the axes of its owner, whether its contents move with
+    /// it, and whether it turns to the camera.
+    fn place_scope(&mut self, index: usize, [outer, own]: [ParticlePose; 2], view: View) {
         let scope = &self.scopes[index];
-        let Some(parent) = scope.parent else { return };
-        let outer = self.scopes[parent].zoom;
-        let band = scope.gates.last().and_then(|g| g.sample(pose, view));
-        let size = band.map_or(1., |[_, size, _]| size);
-        self.scopes[index].zoom = if size == 1. {
-            outer
-        } else {
-            let origin = compose(pose, scope.frame).map(|row| row[3]);
-            compose(
-                outer,
+        let (mut space, mut root) = match scope.parent {
+            Some(parent) => (self.scopes[parent].space, self.scopes[parent].root),
+            None => (outer, own),
+        };
+        let (flags, size) = (scope.flags, scope.size);
+        let mut source = compose(root, scope.place);
+        if flags & WORLD_AXES != 0 {
+            space = without_turn(&space);
+            source = without_turn(&source);
+            root = source;
+        }
+        let origin = source.map(|row| row[3]);
+        if size != 1. {
+            space = compose(
+                space,
                 std::array::from_fn(|row| {
                     std::array::from_fn(|column| match column {
                         3 => origin[row] * (1. - size),
@@ -1273,8 +1329,18 @@ impl Graph {
                         _ => 0.,
                     })
                 }),
-            )
-        };
+            );
+        }
+        let origin = meta::transform_point(&space, origin);
+        if flags & RIGID != 0 {
+            space = compose(space, source);
+            root = IDENTITY;
+        }
+        if flags & FACE_CAMERA == FACE_CAMERA {
+            space = compose(facing(origin, view), space);
+        }
+        let scope = &mut self.scopes[index];
+        (scope.space, scope.root) = (space, root);
     }
 
     /// Rolls for the commands of a visual that the LOD has just reached.
@@ -1992,9 +2058,67 @@ const VIEW_LOD: u32 = 1 << 20;
 const PERSISTENT: u32 = 1 << 5;
 /// Visual flag: every stop is a hard one.
 const ALWAYS_HARD_STOP: u32 = 1 << 6;
+/// Visual flags: the visual turns about its origin until its X axis points at
+/// the camera. TS3W does something else with the first bit alone.
+const FACE_CAMERA: u32 = 1 | 1 << 1;
+/// Visual flag: what the visual has emitted moves, turns and scales with it.
+const RIGID: u32 = 1 << 7;
+/// Visual flag: the visual keeps the place and scale of its owner, not its turn.
+const WORLD_AXES: u32 = 1 << 11;
 /// Visual flags: the clock of the visual. Without either it follows the game.
 const GAME_TIME: u32 = 1 << 13;
 const REAL_TIME: u32 = 1 << 14;
+
+/// Whether the places of the components of a visual start from its own frame
+/// and not from that of the visual that holds it.
+fn has_own_root(flags: u32) -> bool {
+    flags & (RIGID | WORLD_AXES) != 0
+}
+
+/// The transform with its place and scale only.
+fn without_turn(m: &ParticlePose) -> ParticlePose {
+    let (_, scale) = meta::split(m);
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| match column {
+            3 => m[row][3],
+            _ if column == row => scale,
+            _ => 0.,
+        })
+    })
+}
+
+/// The turn about `origin` that points the Swarm X axis at the camera. The Y
+/// axis goes to the right of the picture and the Z axis to its top.
+fn facing(origin: [f32; 3], view: View) -> ParticlePose {
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |v: [f32; 3]| {
+        let length = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        (length > 0.).then(|| v.map(|x| x / length))
+    };
+    let swarm = |[x, y, z]: [f32; 3]| [-x, z, y];
+    let Some(toward) = unit(swarm(std::array::from_fn(|i| view.eye[i] - origin[i]))) else {
+        return IDENTITY;
+    };
+    // The camera never rolls, so its forward axis gives its up axis.
+    let [x, y, z] = swarm(view.forward);
+    let up = unit([-z * x, -z * y, 1. - z * z]).unwrap_or([0., 0., 1.]);
+    let (side, top) = match unit(cross(up, toward)) {
+        Some(side) => (side, cross(toward, side)),
+        None => ([1., 0., 0.], [0., 1., 0.]),
+    };
+    let mut turn = from_swarm(std::array::from_fn(|i| [toward[i], side[i], top[i], 0.]));
+    let moved = meta::transform_point(&turn, origin);
+    for (row, (old, new)) in turn.iter_mut().zip(origin.iter().zip(moved)) {
+        row[3] = old - new;
+    }
+    turn
+}
 
 fn ensure_plain_placement(p: &ComponentPlacement) -> Result<()> {
     ensure!(
@@ -2475,6 +2599,51 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// The parts of a balloon over a Sim that looks away from the camera, as
+    /// override set, place to the camera, to the right and up, and size.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with the Steam Swarm library"]
+    fn installed_thought_balloon_leads_up_from_the_head_to_its_picture() -> Result<()> {
+        let mut host = TestHost {
+            installed: true,
+            ..Default::default()
+        };
+        let source = host
+            .effect("thoughtBalloonThumbnailNeutralFx")?
+            .context("missing balloon")?;
+        let (mut random, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        let mut graph = Graph::new(source, &mut host)?;
+        let head = [[-1., 0., 0., 2.], [0., 1., 0., 1.7], [0., 0., -1., 5.]];
+        let view = View {
+            eye: [2., 1.7, 15.],
+            forward: [0., 0., -1.],
+        };
+        graph.start(&mut mixer, Some(head), &mut random)?;
+        for _ in 0..60 {
+            graph.advance(1. / 30., head, view, &mut random, &mut mixer, &mut host)?;
+        }
+        let mut parts = Vec::new();
+        graph.visit([1.; 4], &mut |_, p| {
+            let [x, y, z] = p.position;
+            parts.push((p.override_set, [z - 5., x - 2., y - 1.7], p.size[0]));
+        });
+        parts.sort_by(|a, b| a.1[2].total_cmp(&b.1[2]).then(a.1[0].total_cmp(&b.1[0])));
+        let [first, second, bubble, picture] = parts[..] else {
+            anyhow::bail!("not four parts: {parts:?}");
+        };
+        assert_eq!(picture.0, Some(2));
+        assert!(first.2 < second.2 && second.2 < 0.5 * bubble.2, "{parts:?}");
+        assert!((0.4..0.6).contains(&(picture.2 / bubble.2)), "{parts:?}");
+        // The dots stay below the picture, which lies on the bubble.
+        let bottom = picture.1[2] - 0.5 * picture.2;
+        assert!(second.1[2] + 0.5 * second.2 < bottom, "{parts:?}");
+        assert!(picture.1[0] > bubble.1[0], "{parts:?}");
+        for axis in 1..3 {
+            assert!((picture.1[axis] - bubble.1[axis]).abs() < 0.1 * bubble.2);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the installed Seasons Swarm library"]
     fn installed_lightning_is_drawn_completely() -> Result<()> {
@@ -2844,6 +3013,7 @@ pub(super) mod tests {
             seed: 0,
             lod_distances: vec![0., 100., 200.],
             extended_lod_weights: [0.; 3],
+            screen_size_range: [0.; 2],
             commands: vec![burst(0, own_end)],
         };
         started(PERSISTENT, vec![place], vec![node])
@@ -2874,6 +3044,7 @@ pub(super) mod tests {
             seed: 0,
             lod_distances: vec![0., 100., 200.],
             extended_lod_weights: [0.; 3],
+            screen_size_range: [0.; 2],
             commands: vec![command],
         };
         started(
@@ -2916,6 +3087,7 @@ pub(super) mod tests {
             seed: 0,
             lod_distances: vec![0., 100., 200.],
             extended_lod_weights: [0.; 3],
+            screen_size_range: [0.; 2],
             commands: vec![burst(0, 3)],
         };
         started(0, vec![place], vec![node])
@@ -3036,6 +3208,7 @@ pub(super) mod tests {
                 seed: 0,
                 lod_distances: vec![0., 100., 200.],
                 extended_lod_weights: [0.; 3],
+                screen_size_range: [0.; 2],
                 commands: vec![endless],
             };
             let mut stage = started(0, vec![place, burst(0, 3)], vec![node]);
@@ -3186,6 +3359,7 @@ pub(super) mod tests {
                 seed: 0,
                 lod_distances: vec![0., 100., 200.],
                 extended_lod_weights: [0.; 3],
+                screen_size_range: [0.; 2],
                 commands: vec![inner],
             }
         };
@@ -3213,6 +3387,7 @@ pub(super) mod tests {
             seed: 0,
             lod_distances: vec![0., 100., 200.],
             extended_lod_weights: [0.; 3],
+            screen_size_range: [0.; 2],
             commands,
         }
     }
