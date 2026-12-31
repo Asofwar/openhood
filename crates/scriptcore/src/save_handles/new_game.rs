@@ -331,7 +331,7 @@ pub(crate) fn scripts_to_create(placed: &new_world::NewWorldObjects) -> Vec<NewS
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::saved_native_reader::component_queries;
     use std::path::{Path, PathBuf};
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(name("My.Town.world", 0), "My.Town_0x00000000.nhd");
     }
 
-    fn worlds(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+    pub(crate) fn worlds(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
         for entry in std::fs::read_dir(directory)? {
             let path = entry?.path();
             if path.is_dir() {

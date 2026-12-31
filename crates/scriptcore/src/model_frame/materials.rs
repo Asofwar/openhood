@@ -60,6 +60,43 @@ pub extern "system" fn oh_saved_visit_surface_materials_v1(
     revision
 }
 
+/// A rug that lies on others: how many lie under it, one upon the other.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RugOrderV1 {
+    pub guid: u64,
+    pub under: u32,
+    pub reserved: u32,
+}
+
+pub type RugOrderSinkV1 = extern "system" fn(*mut c_void, *const RugOrderV1);
+pub type VisitRugOrderV1 = extern "system" fn(u64, Option<RugOrderSinkV1>, *mut c_void) -> u64;
+
+/// Visits the rugs of all lots that lie on others, unless `previous` is still
+/// the revision of their order. Returns the present revision.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_rug_order_v1(
+    previous: u64,
+    sink: Option<RugOrderSinkV1>,
+    context: *mut c_void,
+) -> u64 {
+    let Some(sink) = sink else {
+        return previous;
+    };
+    let (revision, rows) = crate::saved_native_reader::rug_order::snapshot(previous);
+    for (guid, under) in rows {
+        let row = RugOrderV1 {
+            guid,
+            under: under.into(),
+            reserved: 0,
+        };
+        sink(context, &row);
+    }
+    revision
+}
+
 /// A zero LOD type applies to the whole model. Otherwise the row describes
 /// the selected material of one mesh group, with zero for each absent texture.
 #[repr(C)]

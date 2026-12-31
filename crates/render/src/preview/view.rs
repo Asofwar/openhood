@@ -873,6 +873,8 @@ pub(super) struct InstanceTransform {
     interior_light: [f32; 4],
     interior_direct: [f32; 3],
     interior_direction: [f32; 3],
+    /// Surfaces are cut below this height. `f32::MIN` cuts nothing, and so do
+    /// the heights that number the layers of rugs: see `with_rug_layer`.
     pub(super) waterline: f32,
     /// Quaternion (x, y, z, w) applied before the yaw. The identity
     /// keeps an upright model's vertices exactly as without it.
@@ -890,7 +892,25 @@ pub(super) struct BillboardInstance {
     blend_and_depth: [f32; 2],
 }
 
+/// One layer of rugs in `waterline`, far below any world. The shader has the
+/// same number.
+const RUG_LAYER: f32 = -1e6;
+
+/// A saved order is a u16. More layers than this would only lift a rug far off
+/// its floor.
+const MOST_RUG_LAYERS: u16 = 64;
+
 impl Instance {
+    /// Draws the rugs of the model above this many others, each of them one
+    /// step nearer.
+    pub fn with_rug_layer(mut self, under: u16) -> Self {
+        self.transform.waterline = match under.min(MOST_RUG_LAYERS) {
+            0 => f32::MIN,
+            under => RUG_LAYER * f32::from(under),
+        };
+        self
+    }
+
     pub(super) fn position(&self) -> Vec3 {
         let [x, y, z, _] = self.transform.position_scale;
         Vec3::new(x, y, z)

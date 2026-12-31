@@ -719,6 +719,7 @@ pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
         }
     }
     crate::design::save_resources(owner, &mut state.resources)?;
+    crate::saved_native_reader::rug_order::save_resources(&mut state.resources);
     Ok(state)
 }
 
