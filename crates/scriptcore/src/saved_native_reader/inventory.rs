@@ -231,7 +231,7 @@ pub(crate) fn finish_lot(lot: u64, ids: &[u64]) {
     };
     reader.lot_state.remove(&lot);
     reader.terrain_edits.remove(&lot);
-    reader.floor_features.remove(&lot);
+    reader.floor_features.get_mut().remove(&lot);
     reader.map_tag_lots.remove(&lot);
     reader.terrain_surfaces = Default::default();
     reader.query_revision = reader.query_revision.wrapping_add(1);

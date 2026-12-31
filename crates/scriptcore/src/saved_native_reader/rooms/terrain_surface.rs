@@ -75,7 +75,7 @@ impl Filter {
 
     pub(in crate::saved_native_reader) fn allows(
         self,
-        reader: &mut Reader,
+        reader: &Reader,
         package: &Package,
         position: [f32; 3],
         polygon: bool,
@@ -127,7 +127,7 @@ impl Filter {
     /// tile, and the rounding of a turned lot moves it to another sector.
     pub(in crate::saved_native_reader) fn allows_tile(
         self,
-        reader: &mut Reader,
+        reader: &Reader,
         package: &Package,
         id: u64,
         tile: [i32; 2],
@@ -192,7 +192,7 @@ enum Hit {
 }
 
 pub(super) fn resolve(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     [x, z]: [f32; 2],
     level: i32,
@@ -252,7 +252,7 @@ pub(super) fn resolve(
 
 /// The material index off lots, or on one at the ground level.
 pub(in crate::saved_native_reader) fn ground(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     point: [f32; 2],
 ) -> Result<u32> {
@@ -262,7 +262,7 @@ pub(in crate::saved_native_reader) fn ground(
 /// The material index of a part of a lot under finish and paint. Unlike
 /// [`ground`], it does not go on to the material map of the world.
 pub(in crate::saved_native_reader) fn lot_ground(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     id: u64,
     part: Part,
@@ -273,7 +273,7 @@ pub(in crate::saved_native_reader) fn lot_ground(
 /// The material name of a sector with this finish, empty if its product has
 /// none or is unknown. `None` for a sector without a product.
 pub(in crate::saved_native_reader) fn finish_name(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     id: u64,
     part: Part,
@@ -296,24 +296,24 @@ pub(in crate::saved_native_reader) fn finish_name(
     if finish == 0 {
         return Ok(None);
     }
-    let palettes = &mut reader.terrain_surfaces.palettes;
-    let palette = palettes.entry(id).or_default();
+    let mut surfaces = reader.terrain_surfaces.borrow_mut();
+    let palette = surfaces.palettes.entry(id).or_default();
     palette.step_material(package, id, finish)
 }
 
 /// A puddle somebody has left on the tile.
 pub(in crate::saved_native_reader) fn has_puddle(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     id: u64,
     part: Part,
 ) -> Result<bool> {
     let [x, z] = part.tile;
-    Ok(features::mounted(reader, package, id)?.has([x, z, part.level], 1, u16::MAX))
+    features::holds(reader, package, id, [x, z, part.level], 1, u16::MAX)
 }
 
 fn lot_surface(
-    reader: &mut Reader,
+    reader: &Reader,
     package: &Package,
     id: u64,
     part: Part,
@@ -343,7 +343,7 @@ fn lot_surface(
 }
 
 /// The material of the floor laid on a part, or zero.
-fn finish(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
+fn finish(reader: &Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
     let finish = with_world(reader, Some(package), |world| {
         let lot = world.lot(id).ok_or(crate::route_plan::Unsupported)?;
         if lot.layer(part.level).is_none() {
@@ -356,14 +356,15 @@ fn finish(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result
     if finish == 0 {
         return Ok(0);
     }
-    let palettes = &mut reader.terrain_surfaces.palettes;
-    let palette = palettes.entry(id).or_default();
+    let mut surfaces = reader.terrain_surfaces.borrow_mut();
+    let palette = surfaces.palettes.entry(id).or_default();
     palette.mounted_surface(package, id, finish)
 }
 
 /// The material of the paint on a part, or zero.
-fn painted(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
-    let paint = match reader.terrain_surfaces.paint.entry(id) {
+fn painted(reader: &Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
+    let mut surfaces = reader.terrain_surfaces.borrow_mut();
+    let paint = match surfaces.paint.entry(id) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(paint::Paint::read(&Lot::read(package, id)?)?),
     };

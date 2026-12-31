@@ -112,7 +112,7 @@ fn costs(bytes: &[u8]) -> Result<Vec<f32>> {
 
 /// The material that the contours of a level give to a part, or what they
 /// would give when the record of the lot was saved without them.
-pub(super) fn contour(reader: &mut Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
+pub(super) fn contour(reader: &Reader, package: &Package, id: u64, part: Part) -> Result<u32> {
     let drawn = with_world(reader, Some(package), |world| {
         let lot = world.lot(id).ok_or(Unsupported)?;
         let [width, depth, _] = lot.grid_dimensions()?;

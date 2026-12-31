@@ -70,7 +70,7 @@ pub(super) fn cover(
     owners: &[u64],
 ) -> Result<Vec<Cover>> {
     let snowy = snow_amount > 0.;
-    let leaves = reader.floor_features.get(&id);
+    let leaves = reader.floor_features.get_mut().get(&id);
     if !snowy && leaves.map_or(true, |grid| grid.leaf_cells().next().is_none()) {
         return Ok(Vec::new());
     }
@@ -92,7 +92,7 @@ pub(super) fn cover(
         shade(reader, package, id, owners)?;
     }
     let mut density = [0u8; 64 * 64];
-    if let Some(grid) = reader.floor_features.get(&id) {
+    if let Some(grid) = reader.floor_features.get_mut().get(&id) {
         for ([x, z], value) in grid.leaf_cells() {
             if x < 64 && z < 64 {
                 density[usize::from(z) * 64 + usize::from(x)] = value;

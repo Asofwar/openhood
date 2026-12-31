@@ -400,9 +400,9 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     room_markers: crate::room_markers::RoomMarkers,
     #[cfg(native_stubs)]
-    floor_features: HashMap<u64, rooms::features::Grid>,
+    floor_features: std::cell::RefCell<HashMap<u64, rooms::features::Grid>>,
     #[cfg(native_stubs)]
-    terrain_surfaces: rooms::terrain_surface::Cache,
+    terrain_surfaces: std::cell::RefCell<rooms::terrain_surface::Cache>,
     #[cfg(native_stubs)]
     rugs: footsteps::Rugs,
     #[cfg(any(native_stubs, test))]
@@ -1067,7 +1067,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             room_markers: crate::room_markers::RoomMarkers::default(),
             #[cfg(native_stubs)]
-            floor_features: HashMap::new(),
+            floor_features: Default::default(),
             #[cfg(native_stubs)]
             terrain_surfaces: Default::default(),
             #[cfg(native_stubs)]
@@ -4490,7 +4490,7 @@ pub(crate) fn process_sound_completions() {
             let seconds = (now - reader.scene_clock).as_secs_f32();
             reader.world.advance_material_blends(seconds);
             reader.presentation.advance(seconds);
-            for grid in reader.floor_features.values_mut() {
+            for grid in reader.floor_features.get_mut().values_mut() {
                 grid.advance_marks(seconds);
             }
             (target_lost, zoom_event) = camera::controller::advance(reader, seconds, pointer_delta);

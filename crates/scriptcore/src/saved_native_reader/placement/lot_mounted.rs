@@ -1,9 +1,9 @@
 //! Lot-local placement over saved surfaces and routing geometry.
 
 use super::{
-    depth, level_text,
+    count_rejected, depth, level_text,
     lot::{facings, LotSearch, Rooms},
-    mounted::{angle_step, draw_facing, material, model_bounds, Ground, Request},
+    mounted::{angle_step, draw_facing, model_bounds, Request},
     options::{
         IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, STAIR_LANDINGS, TEMPORARY,
         TUNNELS,
@@ -20,7 +20,9 @@ use crate::{
         world_lot::{LotPoint, LotView},
         SearchWorld,
     },
-    saved_native_reader::{ground_height, offscreen_road::slope, Reader, READERS},
+    saved_native_reader::{
+        ground_height, offscreen_road::slope, rooms::terrain_surface::Filter, Reader, READERS,
+    },
 };
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, types};
@@ -70,8 +72,6 @@ type Hit = ([f32; 3], f32);
 type Line = [[f32; 2]; 2];
 
 struct Probe {
-    tile: [i32; 2],
-    level: i32,
     position: [f32; 3],
     angle: f32,
     lift: f32,
@@ -311,8 +311,6 @@ impl Placement {
                 continue;
             }
             let Some(Probe {
-                tile,
-                level,
                 mut position,
                 angle,
                 lift,
@@ -323,11 +321,7 @@ impl Placement {
             // The script may move or remove objects. The next batch reads the
             // new routing state, and the placements again if they changed.
             let about = || format!("{} candidates={}", self.about(request), self.tried);
-            let lot = self.lot;
-            let ground = Ground::Tile { lot, tile, level };
-            if !Step::LotMaterial.named(material(handle, package, request.flags, ground), about)? {
-                self.rejected.count("material");
-            } else if Step::LotValidator.named(validate(position, angle), about)? {
+            if Step::LotValidator.named(validate(position, angle), about)? {
                 position[1] += lift;
                 return Ok(Some((position, angle + self.heading)));
             } else {
@@ -387,6 +381,7 @@ impl Placement {
         Step::LotFailure.named(world.world_failure(), about)?;
         let lot = Step::LotMissing.named(world.lot(self.lot).ok_or(Unsupported), about)?;
         let routable = request.flags & ROUTABLE != 0;
+        let material = Filter::from_options(request.flags);
         // TemporaryPlacement switches the whole-tile test to routing areas.
         let tile_areas = if request.flags & TEMPORARY != 0 {
             OtherAreas::Routing
@@ -481,6 +476,17 @@ impl Placement {
                     continue;
                 }
             }
+            // The ground decides before the object is turned, so a script
+            // hears nothing about a tile without the material. Ground that
+            // cannot be read refuses only a tile that passes all the rest.
+            let ground = material.map_or(Ok(true), |filter| {
+                filter.allows_tile(reader, package, self.lot, tile, level)
+            });
+            let ground = ground.map_err(|_| Unsupported);
+            if matches!(ground, Ok(false)) {
+                count_rejected("material");
+                continue;
+            }
             // The full transform used for validation and output adds the
             // origin before the sine terms, changing the rounding order.
             let position = lot.world_tile_center(tile, storey, |_| {
@@ -539,13 +545,12 @@ impl Placement {
                 if !Step::LotContour.named_since(mark, placed, about)? {
                     continue;
                 }
+                Step::LotMaterial.named(ground, about)?;
                 // The validator gets the unadjusted floor. The returned
                 // position includes the platform offset.
                 let lift = self.subject.lift(&world, lot, &test);
                 let lift = Step::LotFountain.named(lift, about)?;
                 return Ok(Some(Probe {
-                    tile,
-                    level,
                     position,
                     angle,
                     lift,
