@@ -79,6 +79,37 @@ impl PortalCheckCache {
             || self.params.is_some_and(|params| params.router == owner)
     }
 
+    /// A copy without the portal states, which no geometry query reads.
+    pub(crate) fn filters(&self) -> Self {
+        Self {
+            states: HashMap::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether every geometry query gives the same answer with both.
+    pub(crate) fn same_filters(&self, other: &Self) -> bool {
+        let Self {
+            params,
+            flags,
+            options,
+            ignored,
+            excepted,
+            forbidden,
+            footprints,
+            removed_footprints,
+            states: _,
+        } = self;
+        *params == other.params
+            && *flags == other.flags
+            && *options == other.options
+            && *ignored == other.ignored
+            && *excepted == other.excepted
+            && *forbidden == other.forbidden
+            && *footprints == other.footprints
+            && *removed_footprints == other.removed_footprints
+    }
+
     /// The packed value of a cache entry, for tests and diagnostics.
     pub(crate) fn entry(&self, portal: &PortalObject) -> Option<u32> {
         self.states.get(&key(portal)).copied()

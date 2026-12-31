@@ -94,6 +94,7 @@ impl super::world::SavedSearchWorld<'_> {
             crate::native_profile::tally("cache.portals.hit");
             self.portals = Arc::clone(&known.after);
             self.updated_exits.take();
+            self.searches.take();
             return Ok(());
         }
         crate::native_profile::tally("cache.portals.miss");
@@ -127,6 +128,7 @@ impl super::world::SavedSearchWorld<'_> {
             *last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(refreshed));
         }
         self.updated_exits.take();
+        self.searches.take();
         Ok(())
     }
 
