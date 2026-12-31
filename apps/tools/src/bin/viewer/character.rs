@@ -799,7 +799,7 @@ impl Session {
     fn read_texture_format(&self, key: Tgi, compressed: bool) -> Result<PreparedTexture> {
         let vfs = self.assets.vfs();
         let resource = vfs
-            .get(&key)
+            .find(&key)
             .with_context(|| format!("missing DDS {key}"))?;
         let bytes = vfs.read(&resource)?;
         prepare_texture(&bytes, compressed)

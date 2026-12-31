@@ -19,7 +19,7 @@ use super::{
 };
 use crate::ui_image_frame::{UiImageKeyV1, UiImageV1, PRIVATE_THUMBNAIL};
 
-const STANDARD: u32 = 0xb03c_196f;
+pub(super) const STANDARD: u32 = 0xb03c_196f;
 const BUTTON: u32 = 0xaf3a_9e26;
 const RADIO: u32 = 0x2f3a_dc5d;
 const IMAGE: u32 = 0xcf3c_4eae;

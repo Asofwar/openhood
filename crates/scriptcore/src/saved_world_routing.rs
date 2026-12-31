@@ -80,7 +80,7 @@ pub(crate) struct SavedWorldRouting {
     removed_owners: Tracked<HashSet<u64>>,
     /// Shapes on another lot or level than their saved ones, which are not
     /// registered meanwhile. Kept while the footprint is hidden.
-    settled: Tracked<HashMap<u64, Settled>>,
+    settled: Tracked<HashMap<u64, std::sync::Arc<Settled>>>,
     /// The ground of lots saved without its materials, once it is asked for.
     grounds: Tracked<HashMap<u64, std::sync::Arc<LotGround>>>,
     footings: HashMap<u64, settled::Footing>,
@@ -577,7 +577,7 @@ impl SavedWorldRouting {
                 self.outlines.insert(key, outline);
             }
             Registration::Settled(settled) => {
-                self.settled.insert(owner, settled);
+                self.settled.insert(owner, settled.into());
             }
         }
         if !self.refresh_world_owner(owner) {

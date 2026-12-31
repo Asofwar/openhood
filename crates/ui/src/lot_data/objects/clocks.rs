@@ -107,10 +107,15 @@ fn load_skin(vfs: &Vfs, lod: &ColorLod, rig_key: Tgi) -> Result<ObjectSkin> {
     };
     let rig_bytes = read(rig_key)?;
     let rig = rig::parse(&rig_bytes)?;
+    let float_weights = weights.float_weights;
     let skin = ObjectSkin::bind(weights, &rig)?;
     ensure!(
         skin.influences().len() == lod.mesh.vertices.len(),
         "mesh/weight vertex counts differ"
+    );
+    ensure!(
+        !float_weights || skin.rests_at(lod.mesh.vertices.iter().map(|v| v.position))?,
+        "the rest pose of the rig differs from the mesh"
     );
     Ok(skin)
 }

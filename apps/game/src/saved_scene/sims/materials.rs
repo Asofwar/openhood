@@ -2,6 +2,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{ensure, Context, Result};
+use oh_assets::game_character::drawn_layer;
 use oh_dbpf::Tgi;
 use oh_formats::{
     character_materials::{SkinRegion, Tone},
@@ -246,6 +247,7 @@ impl Appearance {
         let overlay = material
             .overlay
             .filter(|key| use_direct && Some(*key) != material.diffuse)
+            .and_then(|key| drawn_layer(vfs, key))
             .map(|key| image(vfs, key))
             .transpose()?;
         let hair = self

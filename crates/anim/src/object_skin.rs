@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use glam::{Mat4, Quat};
+use glam::{Mat4, Quat, Vec3};
 use oh_formats::{rcol::MeshSkin, rig::Rig};
 
 use crate::{Skeleton, Transform};
@@ -50,6 +50,23 @@ impl ObjectSkin {
     /// VBUF influences in original vertex order, with indices into `palette`.
     pub fn influences(&self) -> &[([u32; 4], [f32; 4])] {
         &self.influences
+    }
+
+    /// Whether the rest pose of the rig leaves these vertices of the mesh in place.
+    pub fn rests_at(&self, positions: impl Iterator<Item = [f32; 3]>) -> Result<bool> {
+        let palette = self.palette(&[])?;
+        let palette: Vec<_> = palette.iter().map(Mat4::from_cols_array_2d).collect();
+        Ok(positions
+            .zip(&self.influences)
+            .all(|(position, (joints, weights))| {
+                let position = Vec3::from_array(position);
+                joints.iter().zip(weights).all(|(&joint, &weight)| {
+                    weight == 0.
+                        || palette[joint as usize]
+                            .transform_point3(position)
+                            .abs_diff_eq(position, 1e-3)
+                })
+            }))
     }
 
     /// Evaluate registered local-space rotation channels, leaving translation and scale at bind.

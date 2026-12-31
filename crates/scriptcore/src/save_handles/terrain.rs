@@ -1,13 +1,11 @@
 //! Surface flags on a lot after the world water tests.
 
-use anyhow::{ensure, Context, Result};
-use oh_dbpf::{Package, Tgi};
-use oh_formats::{
-    lot::{self, floors},
-    types,
-};
+use std::borrow::Cow;
 
-use super::read_lot_resource;
+use anyhow::{ensure, Context, Result};
+use oh_formats::lot::{self, floors};
+
+use super::{lot_description_key, streams::LotStreams};
 use crate::route_search::{
     height::foundation::{cell_kind, deck_bytes, sector_mask, FoundationCell},
     world_lot::LotView,
@@ -21,19 +19,12 @@ pub(crate) const LOT_POND: i32 = 0x80;
 /// The requested world level only controls the preceding world water checks.
 /// The lot itself starts at level zero, clamped to the available levels.
 pub(crate) fn lot_surface(
-    package: &Package,
+    package: &impl LotStreams,
     lot_id: u64,
     [x, z]: [f32; 2],
     kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
 ) -> Result<i32> {
-    let bytes = read_lot_resource(
-        package,
-        Tgi {
-            type_id: types::LDES,
-            group: 0,
-            instance: lot_id,
-        },
-    )?;
+    let bytes = package.resource(lot_description_key(lot_id))?;
     let desc = lot::parse_description(&bytes)?;
     let [low, high] = desc.level_range;
     ensure!(
@@ -57,6 +48,7 @@ pub(crate) fn lot_surface(
     });
 
     if let Some(deck) = package.stream(floors::deck_foundation_key(lot_id))? {
+        let deck = Cow::Borrowed(&**deck);
         let bytes = deck_bytes(deck, desc.dimensions, desc.level_range, desc.version)?;
         let grid = floors::DeckFoundationLayer::parse(&bytes)?;
         let mut curves = None;
@@ -79,7 +71,7 @@ pub(crate) fn lot_surface(
             // A pool needs the whole foundation tile, but a curved edge
             // tests the centre and two vertices of just the selected sector.
             if curves.is_none() {
-                curves = LotView::read(package, lot_id);
+                curves = LotView::read(package.package(), lot_id);
             }
             if curves
                 .as_ref()
@@ -95,7 +87,7 @@ pub(crate) fn lot_surface(
     if level == 0 {
         if let Some(bytes) = package.stream(floors::terrain_grid_key(lot_id))? {
             let water = floors::TerrainGrid::parse(&bytes)?;
-            let bytes = read_lot_resource(package, floors::height_grid_key(lot_id))?;
+            let bytes = package.resource(floors::height_grid_key(lot_id))?;
             let heights = floors::HeightGrid::parse(&bytes)?;
             let [x, z] = tile.map(|v| v as u32);
             let [a, b] = match sector {
@@ -125,7 +117,7 @@ pub(crate) fn lot_surface(
         .pattern(tile, layer, sector.trailing_zeros() as usize)
         .context("missing lot floor pattern sector")?;
     if pattern != 0 {
-        let bytes = read_lot_resource(package, floors::floor_mask_key(lot_id))?;
+        let bytes = package.resource(floors::floor_mask_key(lot_id))?;
         let mask = floors::FloorMask::parse(&bytes)?;
         if mask
             .sectors(tile, layer)
