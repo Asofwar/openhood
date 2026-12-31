@@ -82,13 +82,17 @@ impl Sequence {
         self.effect.sequences[self.index].flags
     }
 
-    /// Script starts pass zero, so each run begins at the first element.
-    pub(super) fn start(&mut self) {
+    /// A soft start begins at the first element. A hard start goes on from
+    /// where the last run stopped.
+    pub(super) fn start(&mut self, hard: bool) {
         if self.visuals.is_empty() {
             self.running = false;
             return;
         }
         self.running = true;
+        if hard {
+            return;
+        }
         self.time = 0.;
         self.element = 0;
         self.switch = 0.;
@@ -200,8 +204,8 @@ impl Sequence {
             self.waiting = true;
         }
         if let Some(source) = &self.visuals[self.element] {
-            // Flag bit 2 asks the new visual to resume its clock; a newly
-            // created visual has none, so both starts behave the same.
+            // The original starts the visual hard with flag bit 1 (value 2).
+            // This start is always soft.
             let mut child = Child {
                 graph: Graph::again(source.clone(), host)?,
                 outer: Some(outer),
@@ -257,7 +261,7 @@ mod tests {
         let effect = Arc::new(effect_with(Vec::new(), vec![Row { elements, flags }]));
         let mut sequence = Sequence::new(effect, 0, &mut host)?;
         let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
-        sequence.start();
+        sequence.start(false);
         let mut seen = Vec::new();
         for &dt in steps {
             sequence.advance(dt, [IDENTITY; 2], VIEW, &mut rng, &mut mixer, &mut host)?;
