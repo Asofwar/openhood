@@ -33,7 +33,7 @@ struct Centre {
 #[cfg(native_stubs)]
 pub(super) fn from_saved(
     objects: &[crate::saved_world_objects::SavedWorldObject],
-    components: &std::collections::HashMap<u64, super::component_queries::SavedComponents>,
+    components: &oh_world::native_objects::GuidMap<super::component_queries::SavedComponents>,
 ) -> std::collections::HashMap<u64, GroupBounds> {
     use oh_dbpf::Tgi;
     use oh_formats::{speedtree, types};

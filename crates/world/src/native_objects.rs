@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     sync::Mutex,
 };
 
@@ -22,6 +23,32 @@ mod slot_links;
 pub use rigid::{rotate_vector, slot_rotation};
 pub use slot_links::SlotAttachment;
 pub mod vehicle;
+
+/// A table by GUID. A frame of the world looks up tens of thousands of them, and
+/// most of that time would go to the default hash. Nothing may depend on the
+/// order of the entries.
+pub type GuidMap<V> = HashMap<u64, V, BuildHasherDefault<GuidHasher>>;
+
+#[derive(Default)]
+pub struct GuidHasher(u64);
+
+impl Hasher for GuidHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        let mixed = self.0.rotate_left(5) ^ value;
+        // The high half also has to reach the low bits, before and after.
+        self.0 = (mixed ^ (mixed >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
 
 /// The failure result of a native object lookup.
 pub const INVALID_NATIVE_OBJECT: u32 = u32::MAX;
@@ -432,7 +459,7 @@ struct DynamicObject {
 /// Owns saved and dynamically created native ECS entities for one world.
 pub struct NativeObjects {
     world: World,
-    by_guid: HashMap<u64, u32>,
+    by_guid: GuidMap<u32>,
     first_handle: u32,
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<SavedPose>>,
@@ -587,7 +614,7 @@ impl NativeObjects {
         let first = reserve_native_handles(count)?;
 
         let mut world = World::new();
-        let mut by_guid = HashMap::with_capacity(objects.len());
+        let mut by_guid = GuidMap::with_capacity_and_hasher(objects.len(), Default::default());
         let mut by_handle = Vec::with_capacity(objects.len());
         let mut links = slot_links::Links::default();
         let mut saved = Vec::with_capacity(objects.len());
@@ -1640,7 +1667,7 @@ fn parent_first_order(parents: &HashMap<u64, Option<u64>>) -> Result<Vec<u64>> {
 fn resolve_world_poses(
     world: &World,
     entities: &[Entity],
-    by_guid: &HashMap<u64, u32>,
+    by_guid: &GuidMap<u32>,
     first: u32,
     parent_order: Vec<u64>,
     slots: impl IntoIterator<Item = ((u64, u32, bool), Affine)>,
@@ -1739,6 +1766,7 @@ mod tests {
     mod slot_links;
 
     use super::*;
+    use std::hash::BuildHasher;
 
     mod route_pose;
 
@@ -3684,6 +3712,19 @@ mod tests {
         assert_eq!(last.position, [COUNT as f32, 0.0, 0.0]);
         assert_eq!(last.up, [0.0, 1.0, 0.0]);
         Ok(())
+    }
+
+    #[test]
+    fn guids_that_differ_anywhere_spread_over_the_table() {
+        // A table takes the place from the low bits and a tag from the top seven.
+        const COUNT: u64 = 4096;
+        for shift in [0, 8, 16, 32, 44, 52] {
+            let hash = |i: u64| BuildHasherDefault::<GuidHasher>::default().hash_one(i << shift);
+            let places: HashSet<u64> = (0..COUNT).map(|i| hash(i) % COUNT).collect();
+            let tags: HashSet<u64> = (0..COUNT).map(|i| hash(i) >> 57).collect();
+            assert!(places.len() > 2000, "shift {shift}: {}", places.len());
+            assert_eq!(tags.len(), 128, "shift {shift}");
+        }
     }
 
     #[test]

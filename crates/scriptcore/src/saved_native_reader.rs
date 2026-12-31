@@ -22,7 +22,7 @@ use oh_world::lot_detail::Status as LotDetailStatus;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeTransform;
 use oh_world::native_objects::{
-    NativeLocation, NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT,
+    GuidMap, NativeLocation, NativeObjectState, NativeObjects, INVALID_NATIVE_OBJECT,
 };
 #[cfg(any(native_stubs, test))]
 use {oh_dbpf::Tgi, oh_formats::save_native::sacs::GraphDefinitions, std::sync::Arc};
@@ -367,7 +367,7 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     slot_joints: BTreeMap<u64, slot_links::Joint>,
     #[cfg(native_stubs)]
-    components: HashMap<u64, component_queries::SavedComponents>,
+    components: GuidMap<component_queries::SavedComponents>,
     /// `Some(refreshed)` per saved group; `None` when the result is unknown.
     #[cfg(native_stubs)]
     refreshed_lots: HashMap<u64, Option<bool>>,
@@ -408,7 +408,7 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     rug_order: rug_order::RugOrder,
     #[cfg(any(native_stubs, test))]
-    dynamic: HashMap<u64, DynamicObject>,
+    dynamic: GuidMap<DynamicObject>,
     /// The saved objects with a light resource, in the order of the save.
     #[cfg(native_stubs)]
     lites: Vec<(u64, Tgi)>,
@@ -1042,7 +1042,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             slot_joints: BTreeMap::new(),
             #[cfg(native_stubs)]
-            components: HashMap::new(),
+            components: GuidMap::default(),
             #[cfg(native_stubs)]
             refreshed_lots: HashMap::new(),
             #[cfg(native_stubs)]
@@ -1079,7 +1079,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             rug_order: Default::default(),
             #[cfg(any(native_stubs, test))]
-            dynamic: HashMap::new(),
+            dynamic: GuidMap::default(),
             #[cfg(native_stubs)]
             lites: Vec::new(),
             #[cfg(native_stubs)]
@@ -1298,7 +1298,7 @@ impl SavedNativeReader {
         &self,
         objects: &[crate::saved_world_objects::SavedWorldObject],
     ) -> Result<()> {
-        let components = objects
+        let components: GuidMap<_> = objects
             .iter()
             .map(|object| {
                 (
@@ -2142,7 +2142,7 @@ pub(super) fn update_vehicle_route(
 #[cfg(native_stubs)]
 fn follower_pose(
     world: &NativeObjects,
-    dynamic: &HashMap<u64, DynamicObject>,
+    dynamic: &GuidMap<DynamicObject>,
     guid: u64,
 ) -> Result<Option<crate::route_plan::FollowerPose>, crate::route_plan::Unsupported> {
     let known = dynamic.contains_key(&guid) || world.handle_for_guid(guid).is_some();
