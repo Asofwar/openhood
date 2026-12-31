@@ -24,6 +24,7 @@ const COVER_STEP: f32 = 1.;
 pub(super) struct Textures {
     pub asphalt: Tgi,
     pub sidewalk: Tgi,
+    pub corner: Tgi,
     pub crossing: Tgi,
     pub markings: Tgi,
 }
@@ -39,6 +40,7 @@ const BASE_GAME: Textures = {
     Textures {
         asphalt: image(0x78A5_C93F_C007_FCD8),
         sidewalk: image(0x737D_FF3D_A3AD_FE19),
+        corner: image(0xC7F0_F2E7_BA6C_9FA8),
         crossing: image(0x12FD_C40E_2798_C4A9),
         markings: image(0x1A13_BEF8_8A9F_C51B),
     }
@@ -56,11 +58,9 @@ pub(super) struct Node {
 }
 
 impl Node {
-    /// Directions from the centre to the linked sides.
-    pub fn arms(&self) -> impl Iterator<Item = Vec2> + '_ {
-        (self.linked.iter().enumerate())
-            .filter(|(_, linked)| **linked)
-            .map(|(side, _)| Vec2::from_angle(side as f32 * FRAC_PI_2 - self.angle))
+    /// Direction from the centre to a side.
+    pub fn side(&self, side: usize) -> Vec2 {
+        Vec2::from_angle(side as f32 * FRAC_PI_2 - self.angle)
     }
 }
 
@@ -110,7 +110,11 @@ impl Network {
             nodes.push(Node {
                 centre,
                 set: set(node.texture_set),
-                angle: node.angle,
+                angle: if node.angle.is_finite() {
+                    node.angle
+                } else {
+                    0.
+                },
                 linked,
             });
         }
@@ -124,12 +128,13 @@ impl Network {
         };
         let mut sets = vec![BASE_GAME];
         for set in network.texture_sets {
-            let [asphalt, sidewalk, _, crossing, markings, ..] = set.layers.as_slice() else {
+            let [asphalt, sidewalk, corner, crossing, markings, ..] = set.layers.as_slice() else {
                 bail!("world road texture set lacks surface layers");
             };
             sets.push(Textures {
                 asphalt: primary(asphalt),
                 sidewalk: primary(sidewalk),
+                corner: primary(corner),
                 crossing: primary(crossing),
                 markings: primary(markings),
             });
@@ -243,6 +248,7 @@ mod tests {
         let second = net.textures(2)?;
         assert_eq!(second.sidewalk.group, 7);
         assert_eq!(second.sidewalk.instance, (2 << 32) | 1);
+        assert_eq!(second.corner.instance, (2 << 32) | 2);
         assert_eq!(second.markings.instance, (2 << 32) | 4);
         // Barnacle Bay has no sets at all, and Bridgeport roads of set 0.
         assert_eq!(net.textures(0)?, BASE_GAME);
