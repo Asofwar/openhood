@@ -21,8 +21,13 @@ fn wakes_script(clip: &MovingClip) -> bool {
 /// How many scripts sleep until clips of this track end.
 pub(super) fn sleepers(motion: &TrackMotion) -> usize {
     match motion {
-        TrackMotion::Clips { current, next, .. } => {
-            let clips = current.iter().chain(next);
+        TrackMotion::Clips {
+            current,
+            next,
+            fade,
+        } => {
+            let leaving = fade.iter().filter(|fade| !fade.held).map(|fade| &fade.from);
+            let clips = current.iter().chain(next).chain(leaving);
             clips.filter(|clip| wakes_script(clip)).count()
         }
         TrackMotion::RandomClip { .. } | TrackMotion::Transform { .. } => 0,
@@ -39,7 +44,9 @@ impl Actor {
         actor.paced = saved.speed.is_some();
         // A clip without frames has a negative length.
         actor.seconds = at.seconds.clamp(0., duration.max(0.));
-        actor.interruptible = saved.settings.flags & LinkSettings::INTERRUPTIBLE != 0;
+        let flags = saved.settings.flags;
+        actor.yields = flags & LinkSettings::INTERRUPTIBLE != 0;
+        actor.interruptible = actor.yields || flags & LinkSettings::CUT_HERE != 0;
         actor.rounds = Rounds {
             asked: at.rounds,
             played: at.played,
@@ -208,6 +215,9 @@ impl AnimationTracks {
                 track.fades.extend(fade.and_then(Fade::restored));
             }
         }
+        if let Some(fade) = fade.filter(|fade| !fade.held && track.fades.is_empty()) {
+            self.playback.finished += usize::from(wakes_script(&fade.from));
+        }
         if !track.fades.is_empty() {
             super::fade::publish(&track.fades, &mut self.samples, priority);
         }
@@ -231,10 +241,12 @@ impl AnimationTracks {
         } = clip;
         for (&priority, track) in &mut self.playback.tracks {
             let slots = [
-                (&mut track.current, &mut track.sacs),
-                (&mut track.next, &mut track.next_sacs),
+                (track.current.as_mut(), &mut track.sacs),
+                (track.next.as_mut(), &mut track.next_sacs),
             ];
-            for (actor, slot) in slots {
+            let leaving = track.fades.iter_mut();
+            let leaving = leaving.map(|fade| (Some(&mut fade.clip), &mut fade.ticket));
+            for (actor, slot) in slots.into_iter().chain(leaving) {
                 let (Some(actor), Some(old)) = (actor, slot.as_ref()) else {
                     continue;
                 };

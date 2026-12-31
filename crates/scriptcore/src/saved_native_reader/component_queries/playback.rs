@@ -499,7 +499,11 @@ struct Actor {
     /// A script plays the clip itself, at a speed of its choice.
     paced: bool,
     notify: bool,
+    /// No script forbids to cut the clip short.
     interruptible: bool,
+    /// The original lets another clip take the place of this one before its
+    /// end. A script overrules the clip.
+    yields: bool,
     /// The last event a save had sent, or -1.
     sent: i32,
     procedural: Option<procedural::Motion>,
@@ -536,6 +540,7 @@ impl Actor {
             paced: driver.is_none(),
             notify,
             interruptible: true,
+            yields: true,
             sent: -1,
             procedural: None,
             root: bytes.as_deref().and_then(RootMotion::read),
@@ -614,6 +619,9 @@ const CLIP_END: f32 = 16. / 30.;
 struct Track {
     // A route controller already sampled this priority for the current tick.
     route: Option<u64>,
+    /// A route has ended here, and its last pose, which may be of two clips,
+    /// still shows.
+    walked: bool,
     random: Option<Box<random::Sequence>>,
     current: Option<Actor>,
     next: Option<Actor>,
@@ -634,6 +642,7 @@ impl Track {
         self.current
             .iter()
             .chain(&self.next)
+            .chain(self.fades.iter().map(|fade| &fade.clip))
             .filter(|actor| actor.notify)
             .count()
     }
@@ -651,7 +660,7 @@ impl Track {
         };
         replace_sample(samples, occupied, priority, next.contributes());
         next.fire(fired);
-        self.fades.clear();
+        self.walked = false;
         self.held = None;
         self.ended = None;
         self.current = Some(next);
@@ -695,6 +704,9 @@ impl Playback {
         }
         if let Some(track) = self.tracks.remove(&priority) {
             self.finished += track.cancellations();
+            for fade in track.fades {
+                fade.clip.stop(&mut self.fired);
+            }
             if let Some(actor) = track.current {
                 actor.stop(&mut self.fired);
             }
@@ -823,6 +835,7 @@ impl AnimationTracks {
         if let Some(track) = self.playback.tracks.get_mut(&ROUTE_PRIORITY) {
             if track.route == Some(run) {
                 track.route = None;
+                track.walked = true;
             }
         }
     }
@@ -892,11 +905,19 @@ impl AnimationTracks {
             track.next_sacs = None;
             let queued = track.next.take();
             self.playback.finished += usize::from(queued.is_some_and(|clip| clip.notify));
+        } else if let Some(at) = track.fades.iter().position(|fade| owns(&fade.ticket)) {
+            for fade in track.fades.drain(..=at) {
+                self.playback.finished += fade.end(&mut self.playback.fired);
+            }
+            fade::publish(&track.fades, &mut self.samples, priority);
         } else if owns(&track.sacs) {
             if track.next.is_none() {
                 self.stop(priority);
                 self.flags |= 0x40;
                 return;
+            }
+            for fade in std::mem::take(&mut track.fades) {
+                self.playback.finished += fade.end(&mut self.playback.fired);
             }
             if let Some(mut current) = track.current.take() {
                 self.playback.finished += current.finish();
@@ -916,12 +937,14 @@ impl AnimationTracks {
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
             for node in track.current.iter_mut().chain(&mut track.next) {
                 node.interruptible = enabled;
+                node.yields = enabled;
             }
         }
     }
 
-    fn queue_sacs(&mut self, priority: u32, actor: Actor, flags: u32, ticket: Arc<ActiveClip>) {
+    fn queue_sacs(&mut self, priority: u32, mut actor: Actor, flags: u32, ticket: Arc<ActiveClip>) {
         self.resume_clips();
+        actor.yields = ticket.change.yields;
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
             let busy = track.current.as_mut().filter(|clip| !clip.interruptible);
             if let Some(current) = busy.filter(|_| flags & 1 != 0) {
@@ -1040,6 +1063,20 @@ impl AnimationTracks {
             }
             // A track tests remaining time before forwarding the interval to
             // its actor. The last evaluation survives as the held pose.
+            if let Some((leaving, seconds)) = track.overlap() {
+                if let Some(sample) = self.samples.iter().find(|s| s.priority == priority) {
+                    let ticket = track.sacs.take();
+                    let fade = fade::Fade::overlapping(leaving, ticket, *sample, seconds);
+                    track.current = None;
+                    track.promote(
+                        &mut self.samples,
+                        &mut self.occupied,
+                        priority,
+                        &mut self.playback.fired,
+                    );
+                    track.fades.push(fade);
+                }
+            }
             if let Some(current) = &mut track.current {
                 if current.expired() {
                     self.playback.finished += current.finish();
@@ -1057,7 +1094,8 @@ impl AnimationTracks {
                     }
                 }
             }
-            if track.current.is_none() {
+            // Like the original, a transition runs to its end first.
+            if track.current.is_none() && track.fades.is_empty() {
                 track.promote(
                     &mut self.samples,
                     &mut self.occupied,
@@ -1065,8 +1103,10 @@ impl AnimationTracks {
                     &mut self.playback.fired,
                 );
             }
+            let mut way = None;
             if !track.fades.is_empty() {
-                fade::advance(&mut track.fades, seconds);
+                let (fired, finished) = (&mut self.playback.fired, &mut self.playback.finished);
+                way = fade::advance(&mut track.fades, seconds, fired, finished);
                 fade::publish(&track.fades, &mut self.samples, priority);
             }
             let Some(actor) = &mut track.current else {
@@ -1074,9 +1114,11 @@ impl AnimationTracks {
                     .ended
                     .as_ref()
                     .is_some_and(|ended| !ended.holds_pose())
+                    && track.next.is_none()
                 {
                     over.push(priority);
                 }
+                steps.extend(way.map(|way| (priority, 1., way)));
                 continue;
             };
             let Some(end) = actor.duration else { continue };
@@ -1088,9 +1130,7 @@ impl AnimationTracks {
                     }
                 }
                 let mirrored = track.sacs.as_ref().is_some_and(|ticket| ticket.mirrored);
-                if let Some(step) = actor.travel(delta, end, mirrored) {
-                    steps.push((priority, 1., step));
-                }
+                way = root::both(way, actor.travel(delta, end, mirrored));
                 actor.seconds += delta;
                 actor.fire(&mut self.playback.fired);
                 if let Some(ticket) = track
@@ -1115,6 +1155,7 @@ impl AnimationTracks {
                     sample.seconds = actor.seconds;
                 }
             }
+            steps.extend(way.map(|way| (priority, 1., way)));
         }
         self.carry(&steps);
         self.uncover(&over);

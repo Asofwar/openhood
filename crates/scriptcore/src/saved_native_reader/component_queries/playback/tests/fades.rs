@@ -23,7 +23,11 @@ fn enter(seconds: f32) -> Change {
 
 /// Clip `id` of half a second.
 fn play(t: &mut AnimationTracks, id: u64, flags: u32, change: Change) {
-    t.queue_sacs(4, actor(id, 1., false), flags, ticket(change));
+    let clip = Actor {
+        paced: false,
+        ..actor(id, 1., false)
+    };
+    t.queue_sacs(4, clip, flags, ticket(change));
 }
 
 /// What shows: clip, time and weight.
@@ -257,5 +261,221 @@ fn a_save_keeps_the_newest_of_two_changes_and_names_the_other() -> anyhow::Resul
     let (loaded, lost) = reloaded(&t);
     assert_eq!(shown(&loaded), [(3, 0.0625, 0.25), (2, 0.125, 0.75)]);
     assert_eq!(lost, [("a transition out of another one", 1)].into());
+    Ok(())
+}
+
+/// The walk shows two clips of one weight each. Which of them to leave is
+/// nowhere told.
+#[test]
+fn the_pose_a_route_has_left_behind_gives_way_at_once() {
+    let mut t = AnimationTracks::default();
+    let pose = [21, 22].map(|clip_instance| SimSampleV1 {
+        priority: ROUTE_PRIORITY,
+        clip_instance,
+        weight: 0.5,
+        ..SimSampleV1::default()
+    });
+    t.route_samples(1, &pose);
+    t.release_route(1);
+    let clip = |id| (actor(id, 1., false), ticket(enter(0.25)));
+    let (walked, next) = (clip(11), clip(12));
+    t.queue_sacs(ROUTE_PRIORITY, walked.0, 0, walked.1);
+    let shown = |t: &AnimationTracks| t.samples.iter().map(|s| s.weight).collect::<Vec<_>>();
+    assert_eq!(shown(&t), [1.]);
+    // The clip after it blends again.
+    t.queue_sacs(ROUTE_PRIORITY, next.0, 0, next.1);
+    assert_eq!(shown(&t), [0., 1.]);
+}
+
+/// Clip 11, which nothing may cut short, and `next` behind it.
+fn queued(old: Change, next: Change) -> AnimationTracks {
+    let mut t = AnimationTracks::default();
+    play(&mut t, 11, 0, old);
+    t.mark_interruptible(4, false);
+    play(&mut t, 12, WAITS, next);
+    t
+}
+
+#[test]
+fn a_queued_clip_comes_in_over_the_last_moments_of_the_one_before() {
+    let mut t = queued(Change::default(), enter(0.25));
+    t.advance(0.25);
+    assert_eq!(shown(&t), [(11, 0.25, 1.)]);
+    t.advance(0.125);
+    assert_eq!(shown(&t), [(12, 0.125, 0.5), (11, 0.375, 0.5)]);
+    t.advance(0.125);
+    assert_eq!(shown(&t), [(12, 0.25, 1.)]);
+
+    // The way out of the old clip and its rest are limits too.
+    let leave = Change {
+        leave: Some(0.125),
+        ..Change::default()
+    };
+    for (old, next, at, seconds) in [
+        (leave, enter(0.25), 0.375, Some(0.125)),
+        (leave, enter(0.25), 0.25, None),
+        (Change::default(), enter(0.25), 0.4375, Some(0.0625)),
+        (leave, Change::default(), 0.4375, None),
+    ] {
+        let mut t = queued(old, next);
+        t.advance(at);
+        t.advance(0.03125);
+        let fade = t.playback.tracks[&4].fades.first();
+        assert_eq!(fade.map(|fade| fade.seconds), seconds, "{old:?} {next:?}");
+    }
+
+    // A clip a script plays itself takes the length of the one before.
+    let mut t = AnimationTracks::default();
+    play(&mut t, 11, 0, leave);
+    t.play(4, actor(12, 1., true));
+    t.advance(0.375);
+    t.advance(0.0625);
+    assert_eq!(shown(&t), [(12, 0.0625, 0.5), (11, 0.4375, 0.5)]);
+}
+
+#[test]
+fn a_running_change_ends_before_a_queued_clip_comes_in() {
+    let mut t = AnimationTracks::default();
+    play(&mut t, 11, 0, Change::default());
+    play(&mut t, 12, 0, enter(0.5));
+    t.mark_interruptible(4, false);
+    play(&mut t, 13, WAITS, enter(0.25));
+    t.advance(0.375);
+    t.advance(0.0625);
+    assert_eq!(shown(&t), [(12, 0.4375, 0.875), (11, 0.4375, 0.125)]);
+    t.advance(0.0625);
+    assert_eq!(shown(&t), [(12, 0.5, 1.)]);
+    t.advance(0.0625);
+    assert_eq!(shown(&t), [(13, 0.0625, 1.)]);
+}
+
+/// The old clip sends what is left of it in its own time, wakes its script at
+/// its end and holds its driver until then.
+#[test]
+fn a_clip_that_a_queued_one_overlaps_keeps_its_events_and_its_end() {
+    let start = || {
+        let mut t = AnimationTracks::default();
+        let first = ticket(Change::default());
+        let waiter = Arc::downgrade(&first);
+        let mut old = scripted(1.);
+        old.notify = true;
+        t.queue_sacs(4, old, 0, first);
+        t.mark_interruptible(4, false);
+        t.queue_sacs(4, actor(12, 1., false), WAITS, ticket(enter(0.375)));
+        t.advance(0.1875);
+        assert_eq!(fired(&mut t), [1]);
+        t.advance(0.03125);
+        assert_eq!(shown(&t).len(), 2);
+        (t, waiter)
+    };
+    let (mut t, waiter) = start();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        t.advance(0.09375);
+        let holds = waiter.strong_count() != 0;
+        seen.push((fired(&mut t), t.take_finished(), holds));
+    }
+    assert_eq!(
+        seen,
+        [
+            (vec![2, 3], 0, true),
+            (vec![], 0, true),
+            (vec![4], 1, false),
+            (vec![], 0, false)
+        ]
+    );
+
+    // Cut short, it owes them at once.
+    for stop in [
+        |t: &mut AnimationTracks, _: &Arc<ActiveClip>| t.stop(4),
+        |t: &mut AnimationTracks, ticket: &Arc<ActiveClip>| t.stop_clip(4, ticket),
+    ] {
+        let (mut t, waiter) = start();
+        let first = waiter.upgrade().unwrap();
+        stop(&mut t, &first);
+        assert_eq!((fired(&mut t), t.take_finished()), (vec![2, 4], 1));
+        assert!(shown(&t).iter().all(|s| (s.0, s.2) == (12, 1.)));
+        drop(first);
+        assert_eq!(waiter.strong_count(), 0);
+    }
+}
+
+#[test]
+fn a_save_keeps_who_may_cut_a_clip_short() -> anyhow::Result<()> {
+    use oh_formats::lot::animation::{AnimationState, LinkSettings};
+    let _world: World = clips()?;
+    // What the clip says, what a script says, and what the game reads.
+    for (yields, pinned, game) in [
+        (false, None, false),
+        (true, None, true),
+        (true, Some(false), false),
+        (false, Some(true), true),
+    ] {
+        let mut t = AnimationTracks::default();
+        let mut old = Actor::load(key(1), 1., false)?;
+        old.paced = false;
+        let change = Change {
+            yields,
+            leave: Some(0.125),
+            ..Change::default()
+        };
+        t.queue_sacs(4, old, 0, ticket(change));
+        if let Some(enabled) = pinned {
+            t.mark_interruptible(4, enabled);
+        }
+        t.advance(0.125);
+        let owner = Owner {
+            guid: 77,
+            sim: true,
+            clock: false,
+        };
+        let record = t.written(owner, EMPTY, &mut Lost::default())?.unwrap();
+        let state = AnimationState::parse(&record)?;
+        let TrackMotion::Clips { current, .. } = &state.motions()[0].motion else {
+            panic!("the track plays a clip");
+        };
+        let flags = current.as_ref().unwrap().settings.flags;
+        assert_eq!(flags & LinkSettings::INTERRUPTIBLE != 0, game);
+        // The next change is the same with and without the load.
+        let mut loaded = reloaded(&t).0;
+        for t in [&mut t, &mut loaded] {
+            let mut new = Actor::load(key(2), 1., false)?;
+            new.paced = false;
+            t.queue_sacs(4, new, WAITS, ticket(enter(0.25)));
+        }
+        assert_eq!(shown(&loaded), shown(&t), "{yields} {pinned:?}");
+        let blends = shown(&t).len() == 2;
+        assert_eq!(blends, !yields && pinned.is_none());
+        let waits = |t: &AnimationTracks| t.playback.tracks[&4].next.is_some();
+        assert_eq!(
+            (waits(&loaded), waits(&t)),
+            (pinned == Some(false), pinned == Some(false))
+        );
+    }
+    Ok(())
+}
+
+/// A script sleeps until the clip on its way out ends, also after a load.
+#[test]
+fn a_load_keeps_what_a_clip_on_its_way_out_still_owes() -> anyhow::Result<()> {
+    let _world: World = clips()?;
+    let mut t = AnimationTracks::default();
+    t.play(4, Actor::load(key(1), 1., true)?);
+    t.mark_interruptible(4, false);
+    let mut new = Actor::load(key(2), 1., false)?;
+    new.paced = false;
+    t.queue_sacs(4, new, WAITS, ticket(enter(0.25)));
+    t.advance(0.25);
+    t.advance(0.0625);
+    assert_eq!(shown(&t).len(), 2);
+    let (mut loaded, _) = reloaded(&t);
+    for t in [&mut t, &mut loaded] {
+        assert_eq!(t.take_finished(), 0);
+        t.advance(0.125);
+        assert_eq!(t.take_finished(), 0);
+        t.advance(0.125);
+        assert_eq!(t.take_finished(), 1);
+        assert_eq!(shown(t), [(2, 0.3125, 1.)]);
+    }
     Ok(())
 }

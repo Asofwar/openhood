@@ -1,12 +1,15 @@
 //! The change from one clip to the next on a track. The old clip plays on
 //! while the new one takes over in equal steps. Only the pose changes softly:
-//! events, ends and root motion follow the new clip from its start.
+//! events, ends and root motion follow the new clip from its start. A clip
+//! that gives way to a queued one in its last moments still sends its own
+//! events and its end, and carries its owner to its end.
 
 use super::save::Part;
-use super::{Actor, AnimationTracks, SimSampleV1, Track};
-use crate::saved_sacs::Change;
+use super::{Actor, AnimationTracks, ClipAction, SimSampleV1, Track, CLIP_END};
+use crate::saved_sacs::{ActiveClip, Change};
 use oh_dbpf::Tgi;
 use oh_formats::lot::animation::MovingFade;
+use oh_world::native_objects::NativeTransform;
 use std::sync::Arc;
 
 /// A clip on its way out.
@@ -14,6 +17,8 @@ use std::sync::Arc;
 pub(super) struct Fade {
     pub(super) clip: Actor,
     pub(super) part: Part,
+    /// The driver that still waits for the end of the clip.
+    pub(super) ticket: Option<Arc<ActiveClip>>,
     /// The clip has ended, and its last pose is left.
     pub(super) held: bool,
     sample: SimSampleV1,
@@ -24,6 +29,7 @@ pub(super) struct Fade {
 }
 
 impl Fade {
+    /// A clip that owes nobody anything any more.
     fn new(clip: &Actor, part: Part, held: bool, mut sample: SimSampleV1, seconds: f32) -> Self {
         if let Some(end) = clip.duration {
             sample.seconds = sample.seconds.min(end.max(0.));
@@ -31,17 +37,48 @@ impl Fade {
         let clip = Actor {
             events: None,
             grips: None,
+            root: None,
             notify: false,
             ..clip.clone()
         };
         Self {
             clip,
             part,
+            ticket: None,
             held,
             sample,
             seconds,
             share: 0.,
         }
+    }
+
+    /// A clip whose last `seconds` the next one shares.
+    pub(super) fn overlapping(
+        clip: Actor,
+        ticket: Option<Arc<ActiveClip>>,
+        sample: SimSampleV1,
+        seconds: f32,
+    ) -> Self {
+        let part = ticket.as_deref().map(Part::from).unwrap_or_default();
+        let fade = Self::new(&clip, part, false, sample, seconds);
+        Self { ticket, ..fade }.owing(clip)
+    }
+
+    /// Gives back what the clip still has to send.
+    fn owing(self, clip: Actor) -> Self {
+        let clip = Actor {
+            grips: None,
+            ..clip
+        };
+        Self { clip, ..self }
+    }
+
+    /// The transition is over or cut short. Returns how many scripts slept
+    /// until now.
+    pub(super) fn end(mut self, fired: &mut Vec<ClipAction>) -> usize {
+        let woken = self.clip.finish();
+        self.clip.stop(fired);
+        woken
     }
 
     /// The transition a save caught, `None` if no package has its clip.
@@ -58,34 +95,57 @@ impl Fade {
         };
         let part = Part::from(&*ticket);
         let fade = Self::new(&clip, part, saved.held, sample, saved.seconds);
-        Some(Self {
+        let fade = Self {
             share: saved.share,
             ..fade
-        })
+        };
+        if saved.held {
+            return Some(fade);
+        }
+        // Its driver may ask for it, and what it had not sent is still due.
+        let ticket = Some(ticket);
+        Some(Self { ticket, ..fade }.owing(clip))
     }
 
-    fn advance(&mut self, seconds: f32) {
+    /// Returns where the clip carries its owner.
+    fn advance(&mut self, seconds: f32, fired: &mut Vec<ClipAction>) -> Option<NativeTransform> {
         self.share = (self.share + seconds / self.seconds).clamp(0., 1.);
-        let Some(end) = self.clip.duration.filter(|_| !self.held) else {
-            return;
-        };
-        self.clip.seconds += (seconds * self.clip.speed).max(0.);
-        // Nobody hears of its rounds. Past the last one its end shows.
-        self.clip.next_round(end, &mut Vec::new());
+        let end = self.clip.duration.filter(|_| !self.held)?;
+        let delta = (seconds * self.clip.speed).max(0.);
+        let way = self.clip.travel(delta, end, self.part.mirrored());
+        self.clip.seconds += delta;
+        self.clip.fire(fired);
+        if let Some(ticket) = &self.ticket {
+            if self.clip.rounds.on_last() && end - self.clip.seconds < CLIP_END {
+                ticket.end.mark();
+            }
+        }
+        // Past the last round its end shows.
+        self.clip.next_round(end, fired);
         self.clip.seconds = self.clip.seconds.min(end);
         self.sample.seconds = self.clip.seconds;
+        way
     }
 }
 
 /// Moves the transitions of one track on. Behind one that is over nothing
-/// older shows.
-pub(super) fn advance(fades: &mut Vec<Fade>, seconds: f32) {
+/// older shows. Returns where the clips on their way out carry their owner.
+pub(super) fn advance(
+    fades: &mut Vec<Fade>,
+    seconds: f32,
+    fired: &mut Vec<ClipAction>,
+    finished: &mut usize,
+) -> Option<NativeTransform> {
+    let mut way = None;
     for fade in fades.iter_mut() {
-        fade.advance(seconds.max(0.));
+        way = super::root::both(way, fade.advance(seconds.max(0.), fired));
     }
     if let Some(over) = fades.iter().rposition(|fade| fade.share >= 1.) {
-        fades.drain(..=over);
+        for fade in fades.drain(..=over) {
+            *finished += fade.end(fired);
+        }
     }
+    way
 }
 
 /// Puts the clips on their way out behind the present one, which is the first
@@ -118,7 +178,7 @@ impl Track {
     /// one. `None` where the original does not blend or its choice is not
     /// known.
     fn change_seconds(&self, flags: u32, next: &Change) -> Option<f32> {
-        if self.route.is_some() || self.random.is_some() {
+        if self.route.is_some() || self.walked || self.random.is_some() {
             return None;
         }
         let waits = flags & 1 != 0;
@@ -136,8 +196,30 @@ impl Track {
         let shared = next.enter.min(left).min(leave.unwrap_or(f32::MAX));
         // The original lets a clip wait even for one that yields in some
         // requests and not in others.
-        let yields = change.map_or(clip.interruptible, |change| change.yields);
-        (!yields || shared == next.enter).then_some(shared)
+        (!clip.yields || shared == next.enter).then_some(shared)
+    }
+
+    /// The playing clip and the seconds left of it, once the queued one has to
+    /// come in over them.
+    pub(super) fn overlap(&self) -> Option<(Actor, f32)> {
+        let (current, next) = (self.current.as_ref()?, self.next.as_ref()?);
+        // The way of a pet jump belongs to the playing clip alone.
+        if !self.fades.is_empty() || current.procedural.is_some() || !current.rounds.on_last() {
+            return None;
+        }
+        next.duration?;
+        let change = |ticket: &Option<Arc<ActiveClip>>| ticket.as_ref().map(|t| t.change);
+        let enter = change(&self.next_sacs).map_or(0., |change| change.enter);
+        let leave = change(&self.sacs).and_then(|change| change.leave);
+        // A clip a script plays itself has no length of its own and takes
+        // that of the clip before it.
+        let shared = if enter == 0. && next.paced {
+            leave?
+        } else {
+            enter.min(leave.unwrap_or(f32::MAX))
+        };
+        let left = (current.duration? - current.seconds) / current.speed;
+        (left > 0. && left <= shared).then(|| (current.clone(), left))
     }
 }
 

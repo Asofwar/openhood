@@ -107,6 +107,17 @@ fn mask_share(mask: Tgi) -> f32 {
     })
 }
 
+/// One way after the other.
+pub(super) fn both(
+    first: Option<NativeTransform>,
+    then: Option<NativeTransform>,
+) -> Option<NativeTransform> {
+    match (first, then) {
+        (Some(first), Some(then)) => Some(first.compose_child(then)),
+        (first, then) => first.or(then),
+    }
+}
+
 impl Actor {
     /// Where the clip takes its owner during its next `delta` seconds.
     pub(super) fn travel(&self, delta: f32, end: f32, mirrored: bool) -> Option<NativeTransform> {

@@ -168,6 +168,10 @@ impl LinkSettings {
     /// Set on every track but the main one of a Sim: the transition into the
     /// controller runs on an empty track too.
     pub const BLENDS_FROM_NOTHING: u32 = 16;
+    /// Only OpenHood knows this one: the controller is not interruptible, but
+    /// no script asked for that, and here the next one cuts it short. The game
+    /// tests single bits of the word and keeps the others.
+    pub const CUT_HERE: u32 = 1 << 31;
 }
 
 /// State of one playing clip.

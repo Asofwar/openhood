@@ -207,6 +207,7 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         speed,
         notify,
         interruptible: true,
+        yields: true,
         rounds: Rounds::default(),
         paced: true,
         sent: -1,

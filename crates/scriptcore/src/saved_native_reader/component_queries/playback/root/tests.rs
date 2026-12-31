@@ -252,3 +252,29 @@ fn the_owner_stands_where_the_clip_left_him() -> anyhow::Result<()> {
     assert_eq!(parent.map(|link| link.guid), Some(2));
     Ok(())
 }
+
+/// Both clips carry their owner in full, however they share the pose.
+#[test]
+fn two_clips_that_overlap_take_their_owner_as_far_as_one_after_the_other() {
+    let way = |enter: f32| {
+        let mut tracks = AnimationTracks::default();
+        tracks.queue_sacs(4, carrying(1.), 0, Arc::default());
+        tracks.mark_interruptible(4, false);
+        let next = ActiveClip {
+            change: crate::saved_sacs::Change {
+                enter,
+                ..Default::default()
+            },
+            ..ActiveClip::default()
+        };
+        tracks.queue_sacs(4, carrying(1.), 1, Arc::new(next));
+        for _ in 0..20 {
+            tracks.advance(0.0625);
+        }
+        tracks.playback.carried.unwrap().position
+    };
+    let (hard, soft) = (way(0.), way(0.25));
+    let far = |way: [f32; 3]| way[0].hypot(way[2]);
+    assert!(far(hard) > 3.);
+    assert!((far(hard) - far(soft)).abs() < 0.5, "{hard:?} {soft:?}");
+}

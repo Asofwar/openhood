@@ -51,6 +51,12 @@ impl From<&ActiveClip> for Part {
     }
 }
 
+impl Part {
+    pub(super) fn mirrored(&self) -> bool {
+        self.mirrored
+    }
+}
+
 /// A clip that has ended and leaves its last pose on the track.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Ended {
@@ -195,7 +201,11 @@ fn link<'a>(
     lost: &mut Lost,
 ) -> Link<'a> {
     // The clip a script sleeps for is the one that nothing may cut short.
-    let interruptible = actor.interruptible && !actor.notify;
+    let interruptible = actor.yields && !actor.notify;
+    let mut allows = u32::from(interruptible);
+    if !interruptible && actor.interruptible && !actor.notify {
+        allows |= LinkSettings::CUT_HERE;
+    }
     let mut playback = Playback {
         seconds: actor.seconds,
         total: actor.rounds.before + actor.seconds,
@@ -226,11 +236,11 @@ fn link<'a>(
             }
             controller.set_playback(playback, false);
         }
-        link.settings.flags &= !LinkSettings::INTERRUPTIBLE;
+        link.settings.flags &= !(LinkSettings::INTERRUPTIBLE | LinkSettings::CUT_HERE);
         if started {
             link.settings.flags &= !LinkSettings::NOT_READY;
         }
-        link.settings.flags |= u32::from(interruptible);
+        link.settings.flags |= allows;
         return link;
     }
     if actor.procedural.is_some() {
@@ -238,7 +248,7 @@ fn link<'a>(
         *lost.entry("the way of a pet jump").or_default() += 1;
     }
     let clip = owner.clip(actor.key, part, playback);
-    let mut flags = u32::from(interruptible);
+    let mut flags = allows;
     if actor.paced || part.holds_pose {
         flags |= LinkSettings::HOLDS_POSE;
     }
@@ -256,7 +266,7 @@ fn link<'a>(
 }
 
 impl Fade {
-    /// The clip this transition leaves. It has sent its events already.
+    /// The clip this transition leaves. One without events has sent them.
     fn link<'a>(
         &self,
         owner: Owner,
@@ -265,7 +275,8 @@ impl Fade {
         lost: &mut Lost,
     ) -> Link<'a> {
         let mut link = link(owner, priority, &self.clip, &self.part, true, saved, lost);
-        if let Some(controller) = &mut link.controller {
+        let sent = self.clip.events.is_none();
+        if let Some(controller) = link.controller.as_mut().filter(|_| sent) {
             if let Some(playback) = controller.playback() {
                 let bytes = crate::object_factory::saved_or_catalog(self.clip.key).ok();
                 let all = Playback {
