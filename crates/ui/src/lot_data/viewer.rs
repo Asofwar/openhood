@@ -710,9 +710,13 @@ pub fn open_lot_with_edits(
         budget,
         gpu,
         preview,
-        &running,
+        (&running, &|| Box::new(())),
     )
 }
+
+/// Asks the host for its turn to submit GPU work, which lasts until the
+/// returned value is dropped. A window may be set up on the same device.
+pub type Turn<'a> = &'a dyn Fn() -> Box<dyn std::any::Any>;
 
 /// Threads that compose the textures of one lot, first of its walls and floors
 /// and then of its objects, which is most of the wait for it. Of the
@@ -740,7 +744,8 @@ fn ensure_wanted(stop: &AtomicBool) -> Result<()> {
 }
 
 /// [`open_lot_with_edits`] for a thread of its own: it fails soon after
-/// `stop` is set. The GPU work of the thread shares the device and the queue.
+/// `stop` is set. The GPU work of the thread shares the device and the queue,
+/// and it submits only within a turn.
 #[allow(clippy::too_many_arguments)]
 pub fn open_lot_until(
     preset: &str,
@@ -750,7 +755,7 @@ pub fn open_lot_until(
     budget: usize,
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
-    stop: &AtomicBool,
+    (stop, turn): (&AtomicBool, Turn<'_>),
 ) -> Result<OpenLot> {
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
@@ -843,7 +848,7 @@ pub fn open_lot_until(
         world_source,
         gpu,
         preview,
-        stop,
+        (stop, turn),
     )?;
     match fading {
         Ok(fading) => {
@@ -922,7 +927,7 @@ pub fn open_courtyard(
         None,
         gpu,
         preview,
-        &AtomicBool::new(false),
+        (&AtomicBool::new(false), &|| Box::new(())),
     )
 }
 
@@ -940,7 +945,7 @@ fn prepare_open_lot(
     world_source: Option<PathBuf>,
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
-    stop: &AtomicBool,
+    (stop, turn): (&AtomicBool, Turn<'_>),
 ) -> Result<OpenLot> {
     ensure_wanted(stop)?;
     let (device, queue) = gpu;
@@ -1059,6 +1064,16 @@ fn prepare_open_lot(
             .map(|(id, err)| format!("Terrain material {id}: {err}")),
     );
     let compositor = Compositor::new(device, budget);
+    // The only work that opening a lot submits.
+    let paint_base = |base| {
+        let _turn = turn();
+        let paint = Paint {
+            output_size: dimensions,
+            base,
+            layers: &[],
+        };
+        terrain::paint(device, queue, &compositor, &paint)
+    };
     let upload_terrain = |color| {
         let materials = preview.bind_terrain_color(device, color);
         preview.upload(
@@ -1091,16 +1106,7 @@ fn prepare_open_lot(
             let mut remaining = paint_budget;
             let (mask_size, mips) = read_live_paint(assets.vfs(), &lot, &mut remaining)?;
             let layers = live_layers(&lot, &mips);
-            let color = terrain::paint(
-                device,
-                queue,
-                &compositor,
-                &Paint {
-                    output_size: dimensions,
-                    base,
-                    layers: &[],
-                },
-            )?;
+            let color = paint_base(base)?;
             let mut mesh = upload_terrain(color)?;
             if let Some(((ground, origin_y), settings)) = world_ground
                 .as_ref()
@@ -1303,18 +1309,15 @@ fn prepare_open_lot(
                     image
                 }
             };
-            upload_terrain(terrain::paint(
-                device,
-                queue,
-                &compositor,
-                &Paint {
-                    output_size: dimensions,
-                    base,
-                    layers: &[],
-                },
-            )?)?
+            upload_terrain(paint_base(base)?)?
         }
-        (None, None) => upload_terrain(terrain.paint(device, queue, &compositor, dimensions)?)?,
+        (None, None) => {
+            let color = {
+                let _turn = turn();
+                terrain.paint(device, queue, &compositor, dimensions)?
+            };
+            upload_terrain(color)?
+        }
     };
     terrain.mark_as_terrain();
     let mut context_budget = budget
@@ -4920,6 +4923,33 @@ mod camera_tests {
         let camera = |height| CameraView::look_at([12., height, 8.], target, 1.0, [0.08, 1_000.]);
         assert_eq!(selection.near_chunks(&camera(554.)?), 0b11);
         assert_eq!(selection.near_chunks(&camera(575.)?), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn opening_a_lot_submits_within_one_turn() -> Result<()> {
+        use std::cell::Cell;
+
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let turns = Cell::new(0);
+        open_lot_until(
+            demo::PRESET,
+            (&[], Vec::new()),
+            (None, None),
+            0,
+            256 << 20,
+            (&device, &queue),
+            &preview,
+            (&AtomicBool::new(false), &|| {
+                turns.set(turns.get() + 1);
+                Box::new(())
+            }),
+        )?;
+        assert_eq!(turns.get(), 1);
         Ok(())
     }
 

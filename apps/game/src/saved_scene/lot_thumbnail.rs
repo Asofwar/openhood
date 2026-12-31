@@ -8,7 +8,7 @@ use oh_render::preview::CameraView;
 use oh_scriptcore::lot_thumbnail_frame::{
     LotThumbnailV1, SetLotThumbnailProducerV1, SET_LOT_THUMBNAIL_PRODUCER_V1,
 };
-use oh_ui::lot_data::viewer::open_lot_with_edits;
+use oh_ui::lot_data::viewer::open_lot_until;
 use std::time::{Duration, Instant};
 
 pub(super) struct Registration(SetLotThumbnailProducerV1);
@@ -293,15 +293,18 @@ impl Resident {
             Some(sources) => lot_edits::read(sources.lot_edits, id)?,
             None => Vec::new(),
         };
-        let mut lot = open_lot_with_edits(
-            &preset,
-            (&[], edits),
-            (Some(game), user.as_deref()),
-            0,
-            ASSET_BUDGET,
-            (&renderer.device, &renderer.queue),
-            &renderer.preview,
-        )?;
+        let mut lot = surface_setup::rest(|| {
+            open_lot_until(
+                &preset,
+                (&[], edits),
+                (Some(game), user.as_deref()),
+                0,
+                ASSET_BUDGET,
+                (&renderer.device, &renderer.queue),
+                &renderer.preview,
+                (&AtomicBool::new(false), &|| Box::new(surface_setup::work())),
+            )
+        })?;
         let camera = Camera::installed(&lot)?;
         if let Some(sources) = sources {
             let gpu = (&renderer.device, &renderer.queue, &*renderer.preview);
@@ -331,7 +334,8 @@ impl Resident {
                 start.elapsed() < Duration::from_secs(60),
                 "lot thumbnail asset deadline exceeded"
             );
-            renderer.device.poll(wgpu::PollType::wait_indefinitely())?;
+            // A window that is set up gets its turn between two frames.
+            surface_setup::rest(|| renderer.device.poll(wgpu::PollType::wait_indefinitely()))?;
         }
         sims::portrait::readback(gpu, &target)
     }
