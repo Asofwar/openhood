@@ -859,10 +859,15 @@ fn a_diving_lot_is_in_the_sea_on_two_levels() {
         with_lot_scene(FRAME, false, &scene, |_| {
             set_sea(20.);
             let divers = on_ground(0x4003, 0.4);
-            for (spot, answer) in [FREE_SPOT, ABOVE].into_iter().zip(levels) {
+            for (spot, answer) in [FREE_SPOT, ABOVE].into_iter().zip(levels.clone()) {
                 assert_eq!(pose_answer(divers, 0, spot), answer, "{class} {spot:?}");
             }
             assert_eq!(pose_answer(on_ground(0x3, 0.4), 0, FREE_SPOT), NO);
+            // A diver comes up to the storey without a floor. The script asks
+            // for a temporary place in the sea.
+            const SURFACE: u32 = SEA | 0x40;
+            assert_eq!(pose_answer(7, SURFACE, ABOVE), levels[1], "{class}");
+            assert_eq!(pose_answer(7, 0x40, ABOVE), NO, "{class}");
         });
     }
 }
