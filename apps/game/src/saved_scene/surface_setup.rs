@@ -1,13 +1,14 @@
 //! Set the window's surface up while other threads send work to its device.
 //!
 //! wgpu waits for the device before it sets a surface up, and refuses when
-//! another thread submitted meanwhile. egui sets a surface up when the window
-//! opens and at every change of its size, where no call of ours comes first.
-//! So the refusal is noted, and [`Repair`] lets egui do it again before the
-//! next paint, while the other threads hold their work back.
+//! another thread submitted meanwhile. Vulkan even forbids such a submission.
+//! So the other threads hold their work back while [`pause`] is in force:
+//! [`super::event_loop`] takes it before eframe sets a surface up or drops it.
+//! A wait has a limit, so a refusal is still possible. It is noted, and
+//! [`Repair`] lets egui set the surface up again before the next paint.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     error::Error,
     marker::PhantomData,
     sync::{
@@ -31,6 +32,46 @@ static WORK: Turns = Turns::new();
 thread_local! {
     /// The permits of this thread.
     static HELD: Cell<usize> = const { Cell::new(0) };
+    /// The pause that this window thread has taken.
+    static PAUSE: RefCell<Option<Quiet<'static>>> = const { RefCell::new(None) };
+    /// Whether the app of this thread's window was told that it exits.
+    static CLOSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Holds the work of the other threads back until [`lift`], and waits for the
+/// work under way.
+pub(super) fn pause() {
+    if PAUSE.with_borrow(Option::is_none) {
+        let quiet = WORK.quiet(TURN_WAIT);
+        PAUSE.set(Some(quiet));
+    }
+}
+
+/// Lets the other threads go on. The window may wait for them after it.
+pub(super) fn lift() {
+    drop(PAUSE.take());
+}
+
+/// A new window begins on this thread.
+pub(super) fn open() {
+    CLOSED.set(false);
+}
+
+/// The app exits. eframe drops the surface next, within the same event.
+pub(super) fn close() {
+    CLOSED.set(true);
+    pause();
+}
+
+pub(super) fn is_closed() -> bool {
+    CLOSED.get()
+}
+
+/// How many permits and how many pauses are out.
+#[cfg(test)]
+pub(super) fn turns() -> (usize, usize) {
+    let state = WORK.lock();
+    (state.working, state.quiet)
 }
 
 /// Tells that this thread may submit until the permit is dropped. A thread
@@ -149,16 +190,24 @@ impl Refused {
         }));
     }
 
-    /// egui makes a lost surface anew at the start of a paint and uses it at
-    /// once, so the workers have to be quiet for that paint.
+    /// Whether a setup was refused since the last call.
+    pub(super) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+
+    /// egui sets an outdated surface up right after this decision. It makes a
+    /// lost one anew at the start of the next paint and uses it at once, so the
+    /// workers have to be quiet for that paint.
     pub(super) fn configuration(&self) -> WgpuConfiguration {
         let refused = self.clone();
         let mut configuration = WgpuConfiguration::default();
         let decide = configuration.on_surface_status;
         configuration.on_surface_status = Arc::new(move |status| {
             let action = decide(status);
-            if matches!(action, SurfaceErrorAction::RecreateSurface) {
-                refused.0.store(true, Ordering::Release);
+            match action {
+                SurfaceErrorAction::Reconfigure => pause(),
+                SurfaceErrorAction::RecreateSurface => refused.0.store(true, Ordering::Release),
+                SurfaceErrorAction::SkipFrame => {}
             }
             action
         });
@@ -181,7 +230,6 @@ fn is_refused_setup(error: &wgpu::Error) -> bool {
 /// Has a refused setup done again in the paint that follows an egui pass.
 #[derive(Default)]
 pub(super) struct Repair {
-    quiet: Option<Quiet<'static>>,
     /// The paint of this frame sets the surface up. egui may run several
     /// passes before it.
     in_frame: bool,
@@ -190,12 +238,7 @@ pub(super) struct Repair {
 impl Repair {
     pub(super) fn begin_frame(&mut self) {
         self.in_frame = false;
-        self.begin_pass();
-    }
-
-    /// Lets the workers go on. A pass may wait for them.
-    pub(super) fn begin_pass(&mut self) {
-        self.quiet = None;
+        lift();
     }
 
     /// Ends a pass. After this the thread only paints. Returns the
@@ -205,11 +248,11 @@ impl Repair {
         refused: &Refused,
         current: Option<SurfaceConfig>,
     ) -> Option<SurfaceConfig> {
-        let again = refused.0.swap(false, Ordering::AcqRel);
+        let again = refused.take();
         self.in_frame |= again;
         if self.in_frame {
             let started = Instant::now();
-            self.quiet = Some(WORK.quiet(TURN_WAIT));
+            pause();
             eprintln!(
                 "LIVE_WINDOW_SURFACE_AGAIN waited_ms={}",
                 started.elapsed().as_millis()
@@ -331,25 +374,26 @@ mod tests {
 
     #[test]
     fn a_refused_setup_is_repeated_once_and_stays_quiet_for_the_whole_frame() {
+        let paused = || PAUSE.with_borrow(Option::is_some);
         let refused = Refused::default();
         let config = SurfaceConfig::HIGH_THROUGHPUT;
         let mut repair = Repair::default();
         repair.begin_frame();
         assert!(repair.end_pass(&refused, Some(config)).is_none());
-        assert!(repair.quiet.is_none());
+        assert!(!paused());
         refused.0.store(true, Ordering::Release);
-        repair.begin_pass();
+        lift();
         let next = repair.end_pass(&refused, Some(config)).unwrap();
         assert!(next != config && same_but_unequal(next) == config);
         // A second pass of this frame keeps the new configuration.
-        repair.begin_pass();
-        assert!(repair.quiet.is_none());
+        lift();
+        assert!(!paused());
         assert!(repair.end_pass(&refused, Some(next)).is_none());
-        assert!(repair.quiet.is_some());
+        assert!(paused());
         repair.begin_frame();
-        assert!(repair.quiet.is_none());
+        assert!(!paused());
         assert!(repair.end_pass(&refused, Some(next)).is_none());
-        assert!(repair.quiet.is_none());
+        assert!(!paused());
     }
 
     /// Paints a hidden window the way eframe does, at a new size each time.

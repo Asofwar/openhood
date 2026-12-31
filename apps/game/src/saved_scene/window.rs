@@ -37,9 +37,12 @@ use oh_ui::{
 use crate::session_chain::Notes;
 
 use super::{
-    device::DeviceLoss, hud, sims::Focus, surface_setup::Repair, wgpu, CompletedSavedFrame,
-    SavedCameraProjection, SavedCameraScene, SavedCameraView, SavedSceneRenderer, SceneRequest,
-    Status, WgpuSetupExisting,
+    device::DeviceLoss,
+    event_loop, hud,
+    sims::Focus,
+    surface_setup::{self, Repair},
+    wgpu, CompletedSavedFrame, SavedCameraProjection, SavedCameraScene, SavedCameraView,
+    SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
 
 mod chain;
@@ -820,7 +823,7 @@ impl NativeProfile {
 
 /// winit refuses an event loop off the main thread unless asked. The main
 /// thread owns Mono, so the window gets a thread of its own.
-fn event_loop_on_any_thread(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
+pub(super) fn event_loop_on_any_thread(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
     #[cfg(windows)]
     winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(builder, true);
     #[cfg(any(
@@ -1288,7 +1291,7 @@ impl Session {
         } else {
             "OpenHood · Live"
         };
-        eframe::run_native(
+        event_loop::run(
             title,
             options,
             Box::new(|cc| {
@@ -1754,12 +1757,12 @@ impl eframe::App for LiveApp<'_> {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.repair.begin_pass();
+        surface_setup::lift();
         self.logic_pass(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.repair.begin_pass();
+        surface_setup::lift();
         self.pass(ui);
         if !self.device.is_lost() {
             let current = frame.wgpu_surface_config();
@@ -1768,6 +1771,10 @@ impl eframe::App for LiveApp<'_> {
                 frame.set_wgpu_surface_config(config);
             }
         }
+    }
+
+    fn on_exit(&mut self) {
+        surface_setup::close();
     }
 }
 

@@ -59,6 +59,7 @@ mod created_models;
 mod debug_lines;
 mod device;
 mod doors;
+mod event_loop;
 mod export_portrait;
 mod floor_marks;
 mod hud;

@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{anyhow, Result};
 
-use super::{surface_setup::Refused, wgpu};
+use super::{event_loop, surface_setup::Refused, wgpu};
 
 /// Seconds before each attempt to build a device again. A machine at its limit
 /// gets more time with every loss or failure in [`WINDOW`], then no more devices.
@@ -113,6 +113,8 @@ fn log_backend_errors() {
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata()) {
                 eprintln!("GPU_ERROR {}: {}", record.target(), record.args());
+            } else if record.level() == log::Level::Error && record.target().starts_with("eframe") {
+                event_loop::note_error(record.args().to_string());
             }
         }
         fn flush(&self) {}
