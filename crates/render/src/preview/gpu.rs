@@ -674,6 +674,8 @@ pub struct GpuMaterials {
 pub struct GpuImage {
     binding: BindGroup,
     view: TextureView,
+    /// The map that colors a roof, and the metres over which it repeats.
+    noise: Option<(TextureView, f32)>,
 }
 
 impl GpuImage {
@@ -1032,6 +1034,16 @@ impl PreviewRenderer {
                     },
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&SamplerDescriptor {
@@ -1291,6 +1303,7 @@ impl PreviewRenderer {
                 };
                 GpuImage {
                     view: base.view.clone(),
+                    noise: None,
                     binding: material_binding(
                         device,
                         &self.material_layout,
@@ -1375,7 +1388,39 @@ impl PreviewRenderer {
             (&view, &self.neutral_view),
             &self.no_bloom,
         );
-        GpuImage { binding, view }
+        GpuImage {
+            binding,
+            view,
+            noise: None,
+        }
+    }
+
+    /// Multiplies `image` by `noise`, which lies on the lot from above and repeats
+    /// every `metres`. For surfaces lit by [`PartLighting::Exterior`] and for a
+    /// [`LightmapUse::Roof`].
+    pub fn color_by_noise(
+        &self,
+        device: &Device,
+        image: &GpuImage,
+        noise: &GpuImage,
+        metres: f32,
+    ) -> GpuImage {
+        let params = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Roof noise material"),
+            contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., -metres, 0.]]),
+            usage: BufferUsages::UNIFORM,
+        });
+        GpuImage {
+            binding: noise_binding(
+                device,
+                &self.material_layout,
+                (&self.sampler, &self.bloom_sampler),
+                (&image.view, &self.neutral_view, &noise.view),
+                &params,
+            ),
+            view: image.view.clone(),
+            noise: Some((noise.view.clone(), metres)),
+        }
     }
 
     /// Attaches installed AO images by baked-lot draw ordinal, reusing the uploaded albedo.
@@ -1540,22 +1585,23 @@ impl PreviewRenderer {
                 if let Some(binding) = made.get(&key) {
                     return Some(BindGroup::clone(binding));
                 }
+                let GpuImage { view, noise, .. } = &mesh.materials.bindings[image];
+                let noise = noise.as_ref().filter(|_| part.shows == LightmapUse::Roof);
+                let (noise, metres) =
+                    noise.map_or((&self.neutral_view, 0.), |(view, metres)| (view, *metres));
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Preview interior light-map material"),
                     contents: bytemuck::bytes_of(&[
                         [0.0f32, r, g, b],
-                        [0., 0., part.shows.flag(), part.uv_scale],
+                        [0., metres, part.shows.flag(), part.uv_scale],
                     ]),
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
-                let binding = material_binding(
+                let binding = noise_binding(
                     device,
                     &self.material_layout,
                     (&self.sampler, &self.bloom_sampler),
-                    (
-                        &mesh.materials.bindings[image].view,
-                        &lightmaps[part.lightmap].view,
-                    ),
+                    (view, &lightmaps[part.lightmap].view, noise),
                     &params,
                 );
                 if let Some(room) = part.room {
@@ -2847,6 +2893,18 @@ fn material_binding(
     (view, auxiliary): (&TextureView, &TextureView),
     bloom: &Buffer,
 ) -> BindGroup {
+    let views = (view, auxiliary, auxiliary);
+    noise_binding(device, layout, (sampler, bloom_sampler), views, bloom)
+}
+
+/// [`material_binding`] of a material that `noise` colors. The uniform turns it on.
+fn noise_binding(
+    device: &Device,
+    layout: &BindGroupLayout,
+    (sampler, bloom_sampler): (&Sampler, &Sampler),
+    (view, auxiliary, noise): (&TextureView, &TextureView, &TextureView),
+    bloom: &Buffer,
+) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
         label: Some("Preview diffuse material"),
         layout,
@@ -2870,6 +2928,10 @@ fn material_binding(
             BindGroupEntry {
                 binding: 6,
                 resource: BindingResource::TextureView(auxiliary),
+            },
+            BindGroupEntry {
+                binding: 12,
+                resource: BindingResource::TextureView(noise),
             },
         ],
     })

@@ -31,6 +31,8 @@ pub use skin::{MeshSkin, SkinJoint};
 
 use reader::Reader;
 
+/// MATD shader parameter for the map that colors a roof by the place on the lot.
+pub const NOISE_MAP: u32 = 0xE19F_D579;
 /// MATD shader parameter for a diffuse color map.
 pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
 
@@ -175,6 +177,14 @@ pub fn parse(input: &[u8]) -> Result<Rcol<'_>, Error> {
 }
 
 impl Rcol<'_> {
+    /// Metres over which the noise map of a standalone material repeats.
+    pub fn noise_map_scale(&self) -> Result<Option<f32>, Error> {
+        let chunk = (self.chunks.iter())
+            .find(|chunk| chunk.has_tag(b"MATD"))
+            .ok_or(Error::Invalid("MATD chunk"))?;
+        material::noise_map_scale(chunk.data)
+    }
+
     /// Reads texture bindings from a standalone material container.
     pub fn material_textures(&self) -> Result<Vec<mesh::TextureBinding>, Error> {
         let mut material = material::Material::default();

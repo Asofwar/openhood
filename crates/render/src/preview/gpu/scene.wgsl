@@ -29,6 +29,16 @@ struct SceneLight {
 @group(2) @binding(7) var exterior_diffuse_sampler: sampler;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
 
+@group(1) @binding(12) var roof_noise: texture_2d<f32>;
+
+// The Roof effect multiplies its atlas by a map laid over the lot from above. A
+// face that looks down has one color, that of the corner of the map.
+fn roof_color(input: VertexOutput, color: vec4<f32>, metres: f32) -> vec4<f32> {
+    if metres <= 0.0 { return color; }
+    let uv = select(vec2(0.0), input.world.xz / metres, input.normal.y >= 0.0);
+    return vec4(color.rgb * textureSample(roof_noise, diffuse_sampler, uv).rgb, color.a);
+}
+
 fn authored_bloom_alpha(alpha: f32) -> f32 {
     return clamp(alpha * authored_material.bloom_and_tint.x * 0.5, 0.0, 1.0);
 }
@@ -250,6 +260,7 @@ fn scene_color(input: VertexOutput, front: bool) -> vec4<f32> {
     color = seasonal_color(color, input, front);
     let visibility = light_visibility(input.world);
     let lighting = authored_material.alpha_test.z;
+    color = roof_color(input, color, -lighting);
     if lighting == 3.0 {
         return encode_scene_lighting(color.rgb, bloom_alpha);
     }
@@ -267,7 +278,7 @@ fn scene_color(input: VertexOutput, front: bool) -> vec4<f32> {
         // or the exterior probe, and the pixel shader doubles the clamped half-scaled light.
         if color.a < cutout { discard; }
         lit = room_fog(color.rgb * (2.0 * input.interior_light), input.world);
-    } else if lighting != 0.0 {
+    } else if lighting > 0.0 {
         // Room floors and wall sides without a light map (see `shaded_interior`) keep the
         // probe-free model instead of exterior light.
         lit = shade_material_linear(
@@ -379,7 +390,9 @@ fn shaded_interior(
         var share = light.a;
         if authored_material.alpha_test.z == 3.0 { share = 0.5 + 0.5 * light.a; }
         if authored_material.alpha_test.z == 4.0 { share = 0.75; }
-        let shaded = vec4(color.rgb * share, color.a);
+        let metres = select(0.0, authored_material.alpha_test.y, authored_material.alpha_test.z == 2.0);
+        let base = roof_color(input, color, metres);
+        let shaded = vec4(base.rgb * share, color.a);
         let lamps = shaded.rgb * light.rgb * sunlight.diffuse_probe.w;
         let day = shade_exterior_material(
             input, shaded, front, light_visibility(input.world), vec3(0.0),
@@ -441,7 +454,8 @@ fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
     if authored_material.alpha_test.z == 3.0 {
         return encode_scene_lighting(sample_object_color(input).rgb, 0.0);
     }
-    return shade_capture(input, sample_object_color(input), front);
+    let color = roof_color(input, sample_object_color(input), -authored_material.alpha_test.z);
+    return shade_capture(input, color, front);
 }
 
 // A capture for an hour of the day has its light, any other one that of a model.
