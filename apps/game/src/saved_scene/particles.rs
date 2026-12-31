@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
-    wgpu, CameraView, ParticleBlend, ParticlePass, ParticleSprite, ParticleVelocityBasis,
-    PixelLayout, PreparedTexture, PreviewRenderer, SceneLight,
+    wgpu, CameraView, ParticlePass, ParticleSprite, ParticleVelocityBasis, PixelLayout,
+    PreparedTexture, PreviewRenderer, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
     ParticleImageV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4,
@@ -470,11 +470,7 @@ impl Collector<'_> {
         let sprite = ParticleSprite {
             key,
             batch_id,
-            blend: match packet.mode {
-                0xc3 => ParticleBlend::Cutout,
-                0xc4 => ParticleBlend::Additive,
-                _ => ParticleBlend::Alpha,
-            },
+            blend: draw.blend,
             ribbon,
             position,
             size: packet.size,
@@ -496,6 +492,7 @@ impl Collector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_render::preview::ParticleBlend;
     use oh_scriptcore::particle_frame::{ParticleVisitorV1, ParticleVisitorV2, ParticleVisitorV3};
 
     fn projection() -> Projection<'static> {
@@ -684,6 +681,56 @@ mod tests {
         Ok(())
     }
 
+    /// Build arrows, target markers, dark fairy dust and puddle splashes.
+    #[test]
+    fn every_read_draw_mode_keeps_its_blending() -> Result<()> {
+        extern "C" fn modes(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [11, 22, 33, 44];
+            let mut packet = ParticlePacketV2 {
+                base: sprite(&pixels),
+                velocity: [0.; 3],
+                velocity_stretch: 0.,
+                align_mode: 0,
+                emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+            };
+            for (mode, argument) in [
+                (0xc1, 0.),
+                (0xc2, 0.),
+                (0xc5, 0.),
+                (0xc6, 0.),
+                (0xcb, 0.125),
+                (0xd1, 0.),
+                // An opacity that is no number, and modes without a reading.
+                (0xcb, f32::NAN),
+                (0xc7, 0.),
+                (0xd0, 0.),
+            ] {
+                packet.base.mode = mode;
+                packet.base.mode_word = f32::to_bits(argument);
+                visit(context, &packet);
+            }
+            9
+        }
+        let frame = Frame::read(Reader::V2(modes), 1, false, projection(), &|p, _| Some(p))?
+            .context("expected sprites")?;
+        let blends: Vec<_> = frame.sprites.iter().map(|s| s.blend).collect();
+        use ParticleBlend::*;
+        assert_eq!(
+            blends,
+            [
+                AlphaBehind,
+                AlphaOnTop,
+                AdditiveBehind,
+                AdditiveOnTop,
+                Clipped(0.125),
+                Subtractive
+            ]
+        );
+        assert_eq!(frame.unsupported, 3);
+        Ok(())
+    }
+
     #[test]
     fn v2_selects_the_camera_draw_by_orientation_and_material_across_images() -> Result<()> {
         extern "C" fn mixed(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
@@ -710,7 +757,7 @@ mod tests {
             packet.align_mode = 8;
             visit(context, &packet);
             packet.align_mode = 0;
-            packet.base.mode = 0xc5;
+            packet.base.mode = 0xc7;
             visit(context, &packet);
             packet.base.mode = 0xc4;
             packet.base.flags = 0;

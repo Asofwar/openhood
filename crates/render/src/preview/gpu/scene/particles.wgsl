@@ -27,3 +27,12 @@ fn fragment_color(input: Varying) -> vec4<f32> {
     }
     return color;
 }
+
+// The vertex alpha moves the clipped edge. The opacity of the rest is constant.
+@fragment fn clipped(input: Varying) -> @location(0) vec4<f32> {
+    let sample = textureSample(atlas, atlas_sampler, input.uv) * input.color;
+    if sample.a < 0.2 {
+        discard;
+    }
+    return vec4<f32>(saturate(sample.rgb * input.light.rgb), input.light.w);
+}
