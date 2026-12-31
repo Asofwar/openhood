@@ -96,7 +96,7 @@ fn samples_resource_channels_on_joint_hashes_and_preserves_missing_channels() {
     };
     let clip = Clip::from_resource(source, &skeleton).unwrap();
     assert_eq!(clip.duration(), 1.);
-    let pose = clip.sample(&skeleton, 0.5, Playback::Clamp).unwrap();
+    let pose = clip.sample(&skeleton, 0.875, Playback::Clamp).unwrap();
     assert_eq!(pose.local()[0].translation, Vec3::new(2., 0., 3.));
     assert!(pose.local()[0].rotation.abs_diff_eq(Quat::IDENTITY, 0.0001));
     assert_eq!(pose.local()[1].translation, Vec3::Y);
@@ -132,6 +132,60 @@ fn turns(keys: &[(u16, [f32; 4])], times: &[f32]) -> Vec<Quat> {
         pose.local()[0].rotation
     };
     times.iter().map(turn).collect()
+}
+
+#[test]
+fn a_key_holds_until_the_last_frame_before_the_next_one() {
+    let skeleton =
+        Skeleton::from_json(br#"{"version": 1, "joints": [{"id": 42, "name": "root"}]}"#).unwrap();
+    let key = |frame, flags, x| Key {
+        frame,
+        flags,
+        value: [x, 0., 0.],
+    };
+    let source = ResourceClip {
+        name: "a_test",
+        seconds_per_frame: 0.25,
+        frame_count: 13,
+        channels: vec![Channel {
+            joint: 42,
+            // Bit 7 of the last key suppresses the way to it.
+            values: Values::Translation(vec![key(2, 0, 1.), key(6, 0, 3.), key(10, 0x80, 7.)]),
+        }],
+    };
+    let clip = Clip::from_resource(source, &skeleton).unwrap();
+    let x = |frame: f32, playback| {
+        let pose = clip.sample(&skeleton, frame * 0.25, playback).unwrap();
+        pose.local()[0].translation.x
+    };
+    for (frame, expected) in [
+        (0., 1.),
+        (1.5, 1.),
+        (2., 1.),
+        (4., 1.),
+        (5., 1.),
+        (5.5, 2.),
+        (6., 3.),
+        (9.5, 3.),
+        (10., 7.),
+        (12., 7.),
+    ] {
+        assert_eq!(x(frame, Playback::Clamp), expected, "frame {frame}");
+    }
+    // The last key does not lead back to the first one.
+    assert_eq!(x(11.5, Playback::Loop), 7.);
+    assert_eq!(x(12., Playback::Loop), 1.);
+
+    let after = Quat::from_rotation_y(1.);
+    let keys = [(0, Quat::IDENTITY.to_array()), (4, after.to_array())];
+    let found = turns(&keys, &[2., 3., 3.5, 4.]);
+    let half = Quat::from_rotation_y(0.5);
+    for (found, expected) in found
+        .iter()
+        .zip([Quat::IDENTITY, Quat::IDENTITY, half, after])
+    {
+        assert!(found.abs_diff_eq(expected, 1e-6), "{found} {expected}");
+    }
 }
 
 #[test]

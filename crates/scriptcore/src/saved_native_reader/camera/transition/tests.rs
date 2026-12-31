@@ -93,6 +93,23 @@ fn the_raw_pitch_interpolates_before_the_frame_limits_apply() {
 }
 
 #[test]
+fn a_window_view_gets_the_slopes_of_its_distance() {
+    let mut tuning = tuning();
+    tuning.values[53..57].copy_from_slice(&[0., -10., -20., -55.]);
+    let degrees = |tuning: &CameraTuning, distance| {
+        let limits = pitch_limits(tuning, &tilted(distance, -20.)).unwrap();
+        limits.map(|v| v.to_degrees().round())
+    };
+    // Without the sky the view stops where the eye does.
+    assert_eq!(degrees(&tuning, 6.), [-80., -10., -10.]);
+    tuning.flag = true;
+    assert_eq!(degrees(&tuning, 6.), [-80., 45., -10.]);
+    assert_eq!(degrees(&tuning, 80.), [-80., 45., -55.]);
+    tuning.values.pop();
+    assert!(pitch_limits(&tuning, &tilted(6., -20.)).is_none());
+}
+
+#[test]
 fn a_nonpositive_or_epsilon_duration_has_no_interpolated_frame() {
     for seconds in [-1., 0., f32::EPSILON] {
         let mut t = Transition::default();

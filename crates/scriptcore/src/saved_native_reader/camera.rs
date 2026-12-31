@@ -223,6 +223,7 @@ fn begin_follow(guid: u64, offset: [f32; 3], move_time: Option<f32>) {
         {
             return;
         }
+        take_player_view(reader);
         reader.camera_follow = Some(ObjectFollow {
             guid,
             offset,
@@ -265,13 +266,16 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     let Some(camera) = reader.applied_camera else {
         return false;
     };
+    // A view of the sky has its target above the centre that follows.
+    let centre = reader.camera_transition.centre(camera);
     if follow.closing
         || (reader.camera_controls.locked && reader.camera_travel.is_some())
-        || camera.target == target
+        || centre == target
     {
         return false;
     }
-    let eye = std::array::from_fn(|axis| target[axis] + (camera.eye[axis] - camera.target[axis]));
+    let moved = |point: [f32; 3]| std::array::from_fn(|i| target[i] + (point[i] - centre[i]));
+    let (eye, target) = (moved(camera.eye), moved(camera.target));
     if reader.camera_controls.stairs
         && travel::step_follow(reader, camera, SavedCameraView { eye, target })
     {
@@ -285,9 +289,54 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
 }
 
 /// Tells the window that the scripts want their view seen, even when the
-/// request does not move the camera.
+/// request does not move the camera. What the player chose before is over.
 fn count_request(reader: &mut Reader) {
     reader.camera_requests = reader.camera_requests.wrapping_add(1);
+    reader.camera_visibility.forget_player();
+}
+
+/// How far the player may be beside a followed object and still be on it.
+const ON_FOLLOWED: f32 = 0.1;
+
+/// The game has one camera, so a command goes on from the view the player
+/// sees. Returns whether the player has left the followed object, which the
+/// caller then releases without the reader lock.
+fn take_player_view(reader: &mut Reader) -> bool {
+    let Some(player) = reader.camera_visibility.player().filter(|_| {
+        reader.camera_controller_type == MAIN_CONTROLLER && reader.camera_travel.is_none()
+    }) else {
+        return false;
+    };
+    let mut transition = reader.camera_transition;
+    transition.see(player.pose, reader.camera_tuning.get(&0));
+    let mut pose = player.pose;
+    let mut left = false;
+    if let Some((beside, now)) = player
+        .beside
+        .zip(reader.applied_camera)
+        .filter(|_| reader.camera_follow.is_some())
+        .map(|(beside, view)| (beside, reader.camera_transition.centre(view)))
+    {
+        let seen = transition.centre(pose);
+        left = (seen[0] - beside[0]).hypot(seen[2] - beside[2]) > ON_FOLLOWED;
+        if !left {
+            // The object has moved on since the player's last frame.
+            for i in 0..3 {
+                let step = now[i] - beside[i];
+                pose.eye[i] += step;
+                pose.target[i] += step;
+            }
+            transition.see(pose, reader.camera_tuning.get(&0));
+        }
+    }
+    if !apply_pose(reader, pose.eye, pose.target) {
+        return false;
+    }
+    reader.camera_transition = transition;
+    // The scripts still have to hear where the player brought the camera.
+    reader.camera_controls.limit.by_player = true;
+    count_request(reader);
+    left
 }
 
 pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -> bool {
@@ -453,7 +502,10 @@ fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraVi
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    i32::from(reader.camera_visibility.set_manual(planes, pose))
+    let beside = reader
+        .applied_camera
+        .map(|view| reader.camera_transition.centre(view));
+    i32::from(reader.camera_visibility.set_manual(planes, pose, beside))
 }
 
 fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
@@ -478,6 +530,10 @@ fn controller_pose(reader: &Reader) -> Option<(SavedCameraView, [f32; 3])> {
     }
     let pose = reader.applied_camera?;
     Some((pose, reader.camera_transition.centre(pose)))
+}
+
+pub(super) fn pitch_limits(tuning: &CameraTuning, view: &SavedCameraView) -> Option<[f32; 3]> {
+    transition::pitch_limits(tuning, view)
 }
 
 pub(crate) fn orientation() -> [f32; 2] {
@@ -749,7 +805,7 @@ fn camera_getters_use_the_last_applied_view_of_the_mounted_world() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
     use oh_world::native_objects::{
