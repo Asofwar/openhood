@@ -180,9 +180,12 @@ impl SavedDriver {
             return;
         }
         p.forget_ended_tracks();
-        if !p.has_held_track() {
+        let graph = Arc::clone(&self.graph);
+        let ended = !p.has_held_track();
+        if ended {
             p.forget_stopped_holders();
-            let graph = Arc::clone(&self.graph);
+        }
+        if ended || p.is_let_go(&graph) {
             self.finish_wait(actor, p, &graph, out);
         }
     }

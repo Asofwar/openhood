@@ -272,13 +272,7 @@ impl AnimationTracks {
                     actor.grips = heard.grips;
                     actor.skip_sent_events();
                 }
-                if actor
-                    .events
-                    .as_ref()
-                    .is_some_and(super::PendingEvents::name_roles)
-                {
-                    ticket.names_roles.get_or_init(|| ());
-                }
+                actor.introduce(&ticket);
                 if awaited {
                     // The game goes on at the end of a round. Here a looping
                     // state starts its clip anew for that.

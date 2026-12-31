@@ -47,6 +47,16 @@ const CONTROL_ACTIVE_ACTORS: u32 = 1;
 const HOLD_POSES: u32 = 8;
 /// A clip of this priority holds its pose on an object that has SACS.
 const HELD_PRIORITY: u32 = 10_000;
+/// Flag of a graph: a clip that carries its owner lets its actor go before
+/// its end like any other.
+const MOVERS_OVERLAP: u32 = 4;
+
+/// The game lets an actor go these many seconds before the end of its clip:
+/// on the way to a requested state, and otherwise.
+const SCRIPT_RETURN: f32 = 16. / 30.;
+const LOOP_DELAY: f32 = 35. / 30.;
+/// An actor in its loop goes on once its track has no more than this to play.
+const QUEUE_LIMIT: f32 = 60. / 30.;
 
 /// `Play` and `Stop` nodes: which clip of an entry leads it. Both bits
 /// together leave the choice to the other nodes.
@@ -380,6 +390,8 @@ pub(super) struct Playback {
     loose: BTreeSet<(u64, u32)>,
     callbacks: Vec<(u32, Bridge)>,
     dirty: bool,
+    /// The present request waits for clips and has not been completed.
+    asked: bool,
 }
 
 /// The actors of a save by an older OpenHood build that waited for a bridge.
@@ -468,6 +480,30 @@ impl Playback {
         })
     }
 
+    /// Whether the clips the actor waits for play only their last moments,
+    /// which hold nobody. All others have to be near their end by then too.
+    fn is_let_go(&self, graph: &GraphDefinitions) -> bool {
+        let early = if self.asked {
+            SCRIPT_RETURN
+        } else {
+            LOOP_DELAY
+        };
+        let live = |clip: &std::sync::Weak<ActiveClip>| clip.upgrade();
+        let mut others = self.older.iter().filter_map(|(_, clip)| live(clip));
+        others.all(|clip| clip.end.left() <= LOOP_DELAY)
+            && self.tracks.iter().all(|(key, clip)| {
+                let Some(clip) = live(clip) else {
+                    return true;
+                };
+                let left = clip.end.left();
+                if self.loose.contains(key) && !self.holders.contains_key(key) {
+                    return left <= LOOP_DELAY;
+                }
+                let whole = clip.moves_owner.get().is_some() && graph.flags & MOVERS_OVERLAP == 0;
+                left < if whole { 0. } else { early }
+            })
+    }
+
     /// Whether the end of the clips lets the request go on without its bridge,
     /// once none of them plays.
     fn end_frees(&self) -> bool {
@@ -507,6 +543,7 @@ impl Playback {
             // Here the flag of the destination carries the wait.
             control: if waits { 0 } else { actor.control },
             playing: matches!(actor.control, 1..=3 | 7),
+            asked: target != 0 && actor.flags & NORMAL != 0,
             callbacks: actor
                 .operations
                 .iter()
@@ -776,6 +813,7 @@ impl SavedDriver {
             request.flags &= !WAIT_BRIDGE;
         }
         playback.destination = Some(request);
+        playback.asked = request.flags & NORMAL != 0;
         playback.dirty = request.flags & WAIT_BRIDGE == 0;
         // The original keeps one word for what an actor waits for: the bridge
         // replaces the clip, which plays on and ends the wait at its end.
@@ -1357,6 +1395,14 @@ impl SavedDriver {
             if !p.has_held_track() {
                 p.forget_stopped_holders();
                 self.finish_wait(actor, p, &graph, out);
+            } else if p.is_let_go(&graph) {
+                // A loop must not queue its rounds faster than they play.
+                let loops = p.loop_state != 0 && p.destination.is_none();
+                let object = self.bindings.get(&actor).copied().unwrap_or(0);
+                let priority = self.animation_priority(0, 0);
+                if !(loops && scene.rest(object, priority) > QUEUE_LIMIT) {
+                    self.finish_wait(actor, p, &graph, out);
+                }
             }
         } else if p.playing {
             // A restored actor can carry the playing word without any clip
@@ -1609,6 +1655,9 @@ impl SavedDriver {
         out: &mut Frame,
     ) {
         p.playing = false;
+        p.asked &= p.destination.is_some();
+        // Those that play on hold nobody any more.
+        p.loose.extend(p.tracks.keys());
         self.report_clip(actor, p.current, graph, out);
     }
 
@@ -1620,7 +1669,7 @@ impl SavedDriver {
             return;
         }
         let freed = p.end_frees();
-        let plays = p.hears_live_clip();
+        let plays = p.hears_live_clip() && !p.is_let_go(&self.graph);
         p.forget_ended_tracks();
         if plays {
             return;

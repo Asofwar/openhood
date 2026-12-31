@@ -217,6 +217,7 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         seconds: 0.,
         events: None,
         grips: None,
+        moves_owner: false,
     }
 }
 
@@ -290,6 +291,35 @@ fn event_times_follow_the_speed_of_the_clip() {
     assert_eq!(fired(&mut t), [4]);
     t.advance(0.5);
     assert_eq!(fired(&mut t), [0; 0]);
+}
+
+#[test]
+fn a_driver_hears_how_near_the_end_of_its_clip_is_after_the_last_event() {
+    let mut t = AnimationTracks::default();
+    let clips = [scripted(1.), actor(12, 1., false)];
+    let tickets = clips.map(|clip| {
+        let ticket = Arc::new(ActiveClip::default());
+        t.queue_sacs(4, clip, Turn::Last, Arc::clone(&ticket));
+        ticket
+    });
+    let left = || tickets.each_ref().map(|ticket| ticket.end.left());
+    assert_eq!(t.rest(4), 1.);
+    t.advance(0.375);
+    // The last event of the first clip is due at its very end.
+    assert_eq!(left(), [f32::INFINITY; 2]);
+    assert_eq!(t.rest(4), 0.625);
+    t.advance(0.125);
+    t.advance(0.125);
+    assert_eq!(left()[1], 0.375);
+    assert_eq!((t.rest(4), t.rest(5)), (0.375, 0.));
+
+    // One without a resource has nothing left from its first step on.
+    let ticket = Arc::new(ActiveClip::default());
+    let mut absent = actor(13, 1., false);
+    absent.duration = None;
+    t.queue_sacs(5, absent, Turn::AtOnce, Arc::clone(&ticket));
+    t.advance(0.);
+    assert_eq!(ticket.end.left(), 0.);
 }
 
 #[test]

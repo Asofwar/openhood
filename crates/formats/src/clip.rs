@@ -192,6 +192,11 @@ pub fn name(data: &[u8]) -> Result<&str, Error> {
     section_name(section(data)?)
 }
 
+/// Whether the clip carries the object it plays on along with its root.
+pub fn moves_owner(data: &[u8]) -> Result<bool, Error> {
+    Ok(word(data, 28, "clip flags")? & 2 != 0)
+}
+
 /// The file the animation was made in, as its section names it.
 pub fn source_name(data: &[u8]) -> Result<&str, Error> {
     let section = section(data)?;
@@ -283,7 +288,7 @@ fn parse_channels(data: &[u8], root_only: bool) -> Result<Clip<'_>, Error> {
         return Err(Error::Invalid("channel directory range"));
     }
     let frames_start = payload + floats.len();
-    let motion = root_only && word(data, 28, "clip flags")? & 2 != 0;
+    let motion = root_only && moves_owner(data)?;
     let mut channels = Vec::with_capacity(if root_only { 2 } else { count });
     let mut channel_ranges = BTreeMap::new();
     for rule in rules.chunks_exact(20) {

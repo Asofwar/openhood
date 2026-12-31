@@ -6,7 +6,7 @@
 
 use super::root::Step;
 use super::save::Part;
-use super::{Actor, AnimationTracks, ClipAction, SimSampleV1, Track, CLIP_END};
+use super::{Actor, AnimationTracks, ClipAction, SimSampleV1, Track};
 use crate::saved_sacs::{ActiveClip, Change, Turn};
 use oh_dbpf::Tgi;
 use oh_formats::lot::animation::MovingFade;
@@ -128,11 +128,7 @@ impl Fade {
         let way = self.clip.travel(delta, end, self.part.mirrored());
         self.clip.seconds += delta;
         self.clip.fire(fired);
-        if let Some(ticket) = &self.ticket {
-            if self.clip.rounds.on_last() && end - self.clip.seconds < CLIP_END {
-                ticket.end.mark();
-            }
-        }
+        self.clip.tell(self.ticket.as_ref());
         // Past the last round its end shows.
         self.clip.next_round(end, fired);
         let left = end - self.clip.seconds;

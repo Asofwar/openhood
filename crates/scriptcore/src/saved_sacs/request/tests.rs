@@ -179,8 +179,14 @@ fn the_way_back_into_a_loop_avoids_public_and_explicit_states() {
 
 /// Role 22 enters the loop 4 of a graph made of `states`.
 fn round(states: Vec<(u32, State)>) -> (SavedDriver, Frame) {
+    round_in(fixture().graph.flags, states)
+}
+
+/// The same in a graph with these flags.
+fn round_in(flags: u32, states: Vec<(u32, State)>) -> (SavedDriver, Frame) {
     let mut driver = fixture();
     let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.flags = flags;
     graph.states = states.iter().map(|&(name, _)| name).collect();
     graph.transitions = states.into_iter().collect();
     subscribe(&mut driver);
@@ -3007,6 +3013,7 @@ fn a_clip_waits_its_turn_except_right_after_an_interrupt() {
 }
 
 /// A stop lets the clip before it end, and the save names that clip as well.
+#[cfg(native_stubs)]
 #[test]
 fn a_save_names_the_clip_that_a_later_one_or_a_stop_waits_for() {
     for last in [animate(None, 1, 98), animate(None, 1, 0)] {
@@ -3040,4 +3047,106 @@ fn a_save_names_the_clip_that_a_later_one_or_a_stop_waits_for() {
         driver.actors[&22].persist_clips(&mut actor, |_| true);
         assert_eq!(actor.track.layers.len(), usize::from(plays));
     }
+}
+
+/// The game lets an actor go before the end of its clip, once that and all
+/// others of it have sent their events.
+#[test]
+fn a_clip_lets_its_actor_go_in_its_last_moments() {
+    let begin = |flags| {
+        let (mut driver, mut out) = round_in(
+            flags,
+            vec![
+                (4, state(3, &[2], vec![animate(None, 1, 97)])),
+                (2, state(3, &[4], vec![animate(None, 1, 98)])),
+            ],
+        );
+        let Some(TrackChange::Play { ticket, .. }) = out.changes.pop() else {
+            panic!("no clip");
+        };
+        assert_eq!(driver.request(22, 2, NORMAL, &mut out), 0);
+        (driver, out, ticket)
+    };
+    let goes = |driver: &mut SavedDriver, out: &mut Frame| {
+        step(driver, out);
+        driver.actors[&22].current == 2
+    };
+
+    let (mut driver, mut out, clip) = begin(0);
+    assert!(!goes(&mut driver, &mut out));
+    clip.end.draws_near(0.54);
+    assert!(!goes(&mut driver, &mut out));
+    clip.end.draws_near(0.53);
+    assert!(goes(&mut driver, &mut out));
+    // The clip that still plays holds nobody, and the save names both.
+    assert_eq!(driver.actors[&22].older.len(), 1);
+
+    // One that carries its owner plays out, unless the graph says otherwise.
+    for (flags, early) in [(0, false), (MOVERS_OVERLAP, true)] {
+        let (mut driver, mut out, clip) = begin(flags);
+        clip.moves_owner.get_or_init(|| ());
+        clip.end.draws_near(0.01);
+        assert_eq!(goes(&mut driver, &mut out), early);
+        // Its end, however it comes, always lets the actor go.
+        drop(clip);
+        step(&mut driver, &mut out);
+        assert_eq!(driver.actors[&22].current, 2);
+    }
+
+    // Another clip of the actor still has events to send.
+    let (mut driver, mut out, clip) = begin(0);
+    let other = Arc::new(ActiveClip::default());
+    let record = ((801, 7), Arc::downgrade(&other));
+    driver.actors.get_mut(&22).unwrap().older.push(record);
+    clip.end.draws_near(0.1);
+    assert!(!goes(&mut driver, &mut out));
+    other.end.draws_near(1.);
+    assert!(goes(&mut driver, &mut out));
+}
+
+/// A stage on which a priority has so many seconds left to play.
+struct Busy(f32);
+
+impl props::Scene for Busy {
+    fn live(&self, _: u64) -> bool {
+        true
+    }
+    fn random(&mut self) -> f64 {
+        0.
+    }
+    fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> props::PropOutcome {
+        props::PropOutcome::Absent
+    }
+    fn retire_prop(&mut self, _: u64) {}
+    fn rest(&self, _: u64, _: u32) -> f32 {
+        self.0
+    }
+}
+
+#[test]
+fn a_loop_goes_on_early_but_not_ahead_of_a_long_queue() {
+    let (mut driver, mut out) = round(vec![
+        (3, state(1, &[4], vec![animate(None, 1, 97)])),
+        (4, state(9, &[4, 3], vec![animate(None, 1, 11)])),
+    ]);
+    let Some(TrackChange::Play { ticket, .. }) = out.changes.pop() else {
+        panic!("no clip");
+    };
+    let mut plays = |rest| {
+        assert!(driver.advance_in(&mut out, &mut Busy(rest)).is_ok());
+        match out.changes.pop() {
+            Some(TrackChange::Play { ticket, .. }) => Some(ticket),
+            _ => None,
+        }
+    };
+    // The first round still belongs to the request that led here.
+    ticket.end.draws_near(1.16);
+    assert!(plays(0.).is_none());
+    ticket.end.draws_near(0.53);
+    let ticket = plays(0.).expect("the second round");
+    ticket.end.draws_near(1.17);
+    assert!(plays(0.).is_none());
+    ticket.end.draws_near(1.16);
+    assert!(plays(2.1).is_none());
+    assert!(plays(2.).is_some());
 }

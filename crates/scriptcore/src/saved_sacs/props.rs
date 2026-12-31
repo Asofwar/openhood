@@ -34,6 +34,10 @@ pub(crate) trait Scene {
     fn has_sacs(&self, _guid: u64) -> bool {
         false
     }
+    /// Seconds of clips that a priority of `guid` still has to play.
+    fn rest(&self, _guid: u64, _priority: u32) -> f32 {
+        0.
+    }
     /// Whether playback would find the clip. Without a catalog to ask, the graph
     /// still selects its primary key, and playback checks it again.
     fn has_clip(&self, _key: Tgi) -> bool {

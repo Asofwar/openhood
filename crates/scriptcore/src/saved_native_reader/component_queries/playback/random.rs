@@ -425,6 +425,7 @@ mod tests {
                 root: None,
                 events: None,
                 grips: None,
+                moves_owner: false,
             }),
         }
     }

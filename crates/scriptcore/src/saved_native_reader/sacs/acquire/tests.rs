@@ -25,6 +25,8 @@ mod release;
 mod saved_objects;
 #[cfg(native_stubs)]
 mod schedule;
+#[cfg(native_stubs)]
+mod timing;
 
 fn key(group: u32) -> Tgi {
     Tgi {
