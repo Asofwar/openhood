@@ -7,6 +7,53 @@ pub struct SavedCameraView {
     pub target: [f32; 3],
 }
 
+/// How far a shown roof has moved the eye and the target of a view up, in
+/// metres, and how fast that height still changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct CameraRaise {
+    pub height: f32,
+    pub speed: f32,
+}
+
+impl CameraRaise {
+    /// After a longer frame the original does not smooth the height.
+    const LONGEST_STEP: f32 = 0.1;
+
+    /// Goes on to the height `end`. The spring is `kMainHeightSpringConstant`,
+    /// `kMainHeightDampingConstant` and `kMainHeightSpringMinClamp` of the scripts.
+    #[must_use]
+    pub fn toward(self, end: f32, [pull, damping, slowest]: [f32; 3], seconds: f32) -> Self {
+        let left = end - self.height;
+        // The sums behind `end` round anew at each step.
+        let there = self.speed == 0. && left.abs() <= 0.001;
+        if there || seconds.is_nan() || seconds <= 0. {
+            return self;
+        }
+        let end = Self {
+            height: end,
+            speed: 0.,
+        };
+        if seconds >= Self::LONGEST_STEP {
+            return end;
+        }
+        let force = left * pull - self.speed * damping;
+        let mut speed = self.speed + force * seconds;
+        if speed.abs() < slowest && force * left > 0. && speed * left >= 0. {
+            speed = slowest.copysign(left);
+        }
+        let way = speed * seconds;
+        // A roof that is gone again finds the height still on its way up.
+        if left == 0. || way * left > 0. && way.abs() >= left.abs() {
+            return end;
+        }
+        Self {
+            height: self.height + way,
+            speed,
+        }
+    }
+}
+
 /// Writes the applied pose and returns 1, or returns 0 until a pose exists.
 pub type GetSavedCameraV1 = unsafe extern "C" fn(*mut SavedCameraView) -> i32;
 
@@ -58,17 +105,19 @@ pub const GET_SAVED_CAMERA_SYMBOL_V4: &[u8] = b"openhood_get_saved_camera_v4\0";
 /// `requests` counts what the scripts have asked of the camera. It also changes
 /// for a request that leaves the pose as it is, such as a look at a Sim that
 /// the camera is already on, and when a camera key goes on from the view of the
-/// player. `followed` is the object that the camera follows, or 0.
+/// player. `followed` is the object that the camera follows, or 0. The pose of
+/// `view` contains the height of `raised`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct SavedCameraScene {
     pub view: SavedCameraProjection,
     pub requests: u32,
     pub followed: u64,
+    pub raised: CameraRaise,
 }
 
-pub type GetSavedCameraV8 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
-pub const GET_SAVED_CAMERA_SYMBOL_V8: &[u8] = b"openhood_get_saved_camera_v8\0";
+pub type GetSavedCameraV9 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V9: &[u8] = b"openhood_get_saved_camera_v9\0";
 
 /// Tells the camera that the player walks away with it. The window calls it for
 /// every frame of such a walk, and the next step of the camera hears of it.
@@ -91,17 +140,19 @@ pub const SET_MANUAL_CAMERA_SYMBOL_V1: &[u8] = b"openhood_set_manual_camera_v1\0
 
 /// The planes and actual focus of one displayed frame in world space.
 /// Planes alone identify a viewing direction but not the distance to its target.
+/// The pose contains the height of `raised`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct ManualCameraView {
     pub frustum: ScreenCameraPlanes,
     pub pose: SavedCameraView,
+    pub raised: CameraRaise,
 }
 
 /// A null pointer gives control back to the most recent scripted pose.
-pub type SetManualCameraV2 = unsafe extern "C" fn(*const ManualCameraView) -> i32;
+pub type SetManualCameraV3 = unsafe extern "C" fn(*const ManualCameraView) -> i32;
 
-pub const SET_MANUAL_CAMERA_SYMBOL_V2: &[u8] = b"openhood_set_manual_camera_v2\0";
+pub const SET_MANUAL_CAMERA_SYMBOL_V3: &[u8] = b"openhood_set_manual_camera_v3\0";
 
 /// Last cutaway point and the lot and signed floor that received it.
 /// A zero lot means that no building is in focus.
@@ -124,7 +175,7 @@ pub const GET_GROUND_IN_VIEW_SYMBOL_V1: &[u8] = b"openhood_ground_in_view_v1\0";
 /// What holds the window's own camera, by the tuning of the main camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct CameraBoundsV2 {
+pub struct CameraBoundsV3 {
     /// Nearest and farthest distance to the target. Both are the distance of
     /// the map while the view is there or on its way.
     pub distances: [f32; 2],
@@ -136,9 +187,13 @@ pub struct CameraBoundsV2 {
     pub wheel: [f32; 3],
     /// Least world height of the eye, or minus infinity where no ground is known.
     pub lowest: f32,
+    /// How far the shown roof under the eye moves this view up in the end.
+    pub roof: f32,
+    /// The spring that moves it there, see [`CameraRaise::toward`].
+    pub spring: [f32; 3],
 }
 
-impl Default for CameraBoundsV2 {
+impl Default for CameraBoundsV3 {
     /// The distances and the wheel of the scripts before any tuning. Their slopes depend on
     /// the distance, so a view without tuning only stays off the vertical.
     fn default() -> Self {
@@ -147,14 +202,16 @@ impl Default for CameraBoundsV2 {
             pitch: [-1.5, 1.5, 1.5],
             wheel: [0.4915, 0.4915, 0.2849],
             lowest: f32::NEG_INFINITY,
+            roof: 0.,
+            spring: [30., 10., 0.3],
         }
     }
 }
 
 /// Writes the bounds of a camera at this world pose. Returns 1, or 0 without a world.
-pub type GetCameraBoundsV2 =
-    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV2>) -> i32;
-pub const GET_CAMERA_BOUNDS_SYMBOL_V2: &[u8] = b"openhood_camera_bounds_v2\0";
+pub type GetCameraBoundsV3 =
+    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV3>) -> i32;
+pub const GET_CAMERA_BOUNDS_SYMBOL_V3: &[u8] = b"openhood_camera_bounds_v3\0";
 
 pub type GetWallCutawayFocusV1 = extern "C" fn() -> WallCutawayFocus;
 
