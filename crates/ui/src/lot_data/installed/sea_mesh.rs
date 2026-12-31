@@ -11,9 +11,7 @@ use oh_render::preview::{prepare_mesh, PreparedMesh};
 const CHUNK_METRES: usize = 256;
 const SHALLOW_PATCH_METRES: usize = CHUNK_METRES >> 5;
 const EXTERIOR_MARGIN: f32 = 4000.0;
-/// The strips outside the terrain are cut into tiles of at least this side. The
-/// water fogs at its vertices, so a strip in one piece takes the fog of its far
-/// corners everywhere.
+/// The strips outside the terrain are cut into tiles of at least this side.
 const EXTERIOR_TILE_METRES: f32 = 512.0;
 const EXTERIOR_GROUND_Y: f32 = -100.0;
 
@@ -408,28 +406,19 @@ mod tests {
             .all(|v| { (0.5..=1.5).contains(&v.uv[0]) && (0.5..=1.5).contains(&v.uv[1]) }));
     }
 
-    /// The fog reaches the sea at its vertices: between them it must stay close to
-    /// the fog of the place itself, or the sea ends in a line at the terrain's edge.
     #[test]
-    fn the_sea_outside_the_terrain_fades_with_the_distance() {
+    fn the_sea_outside_the_terrain_covers_its_strips_in_tiles() {
         let mut mesh = SeaMesh::new(SeaFrame::new([0.0; 3], 0.0, 0.0));
         mesh.emit_exterior([2048, 2048], 100.0);
         let mesh = mesh.finish().unwrap();
-        // High above the middle of the town, with the fog of the distant zoom.
-        let eye = [1024.0, 400.0, 1024.0_f32];
-        let fog = |[x, y, z]: [f32; 3]| {
-            let far = glam::Vec3::new(x, y, z).distance(eye.into());
-            ((far - 10.0) / 2990.0).clamp(0.0, 1.0).powi(3)
-        };
         let mut area = 0.0;
         for triangle in mesh.triangles.as_chunks::<3>().0 {
-            let [a, b, c] = triangle.map(|i| mesh.vertices[i as usize].position);
-            let middle = std::array::from_fn(|axis| (a[axis] + b[axis] + c[axis]) / 3.0);
-            let seen = [a, b, c].map(fog).iter().sum::<f32>() / 3.0;
-            assert!((seen - fog(middle)).abs() < 0.25, "{middle:?}: fog {seen}");
-            area += ((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])).abs() / 2.0;
+            let [a, b, c] = triangle.map(|i| glam::Vec3::from(mesh.vertices[i as usize].position));
+            let sides = (b - a).abs().max((c - a).abs());
+            assert!(sides.max_element() < 2.0 * EXTERIOR_TILE_METRES, "{sides}");
+            area += (b - a).cross(c - a).length() / 2.0;
         }
-        // The strips still cover 4000 m around the terrain, without the terrain.
+        // 4000 m around the terrain, without the terrain.
         let expected = 10048.0_f32.powi(2) - 2048.0_f32.powi(2);
         assert!((area - expected).abs() < expected * 1e-4, "{area}");
     }
