@@ -17,6 +17,7 @@ pub(in crate::saved_native_reader) struct State {
     pub(super) entry: bool,
     pub(super) tutorial: bool,
     pub(super) motion: super::motion::Motion,
+    pub(super) limit: super::map::Limit,
     pub(super) tether: Option<super::tether::Tether>,
     pub(in crate::saved_native_reader) boat: Option<super::super::lot_state::houseboat::Tracking>,
 }
@@ -166,7 +167,7 @@ pub(in crate::saved_native_reader) fn advance(
     let moved = super::travel::advance(reader, seconds);
     let zoom = map::advance(reader, seconds).or(moved);
     let (left, moved) = super::motion::advance(reader, seconds, delta);
-    let zoom = moved.or(zoom);
+    let zoom = map::seen_limit(reader, moved.or(zoom));
     super::tether::constrain(reader);
     super::shake::advance(reader, seconds);
     (lost || left, zoom)

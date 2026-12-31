@@ -333,6 +333,8 @@ fn take_player_view(reader: &mut Reader) -> bool {
         return false;
     }
     reader.camera_transition = transition;
+    // The scripts still have to hear where the player brought the camera.
+    reader.camera_controls.limit.by_player = true;
     count_request(reader);
     left
 }

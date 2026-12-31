@@ -195,3 +195,55 @@ fn a_key_keeps_a_followed_object_until_the_player_walks_away() -> anyhow::Result
     assert_near(game().target, [30., 0., 0.], 1e-3);
     Ok(())
 }
+
+#[test]
+fn the_limit_of_the_wheel_is_told_once_for_each_arrival() {
+    mounted(|| {
+        start();
+        // Far from the origin of the world, as the towns are.
+        let place = [1201.3, 71.7, 933.1];
+        let see = |distance: f32, turn: f32| {
+            let (sin, cos) = turn.sin_cos();
+            let [x, y, z] = place;
+            show([x + distance * sin, y, z + distance * cos], place);
+            frame(0.01);
+        };
+        see(10., 0.);
+        assert!(events().is_empty());
+        see(16., 0.);
+        assert_eq!(events(), [(4, 1, 0)]);
+        // More clicks at the limit, turns and frames without a new view.
+        see(16., 0.);
+        see(16., 1.);
+        second();
+        assert!(events().is_empty());
+        see(12., 1.);
+        assert_eq!(events(), [(4, 0, 0)]);
+        see(16., 1.);
+        assert_eq!(events(), [(4, 1, 0)]);
+        // A key takes the view over at the limit and then leaves it.
+        camera::motion::set(YAW_RIGHT, 1);
+        frame(0.01);
+        camera::motion::set(YAW_RIGHT, 0);
+        assert!(events().is_empty());
+        camera::motion::set(ZOOM_IN, 1);
+        frame(0.1);
+        camera::motion::set(ZOOM_IN, 0);
+        assert_eq!(events(), [(4, 0, 0)]);
+        // An arrival while the turn of the key still runs out counts too.
+        assert_ne!(reader(|r| r.camera_controls.motion.running()), [0.; 3]);
+        // A new pose of the scripts ends the player's stay at the limit.
+        see(16., 0.);
+        assert_eq!(events(), [(4, 1, 0)]);
+        start();
+        frame(0.01);
+        assert_eq!(events(), [(4, 0, 0)]);
+        // The button opens the map around the place and the limit is left.
+        see(16., 0.);
+        enable(1.);
+        tick();
+        assert_eq!(events(), [(4, 1, 0), (3, 1, 1), (4, 0, 1)]);
+        assert_near(game().target, place, 1e-3);
+        assert!((transition::separation(game().eye, place) - 80.).abs() < 1e-2);
+    });
+}

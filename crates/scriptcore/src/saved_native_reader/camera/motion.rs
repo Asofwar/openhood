@@ -27,6 +27,11 @@ pub(crate) fn rotate(enabled: i8) {
 }
 
 impl Motion {
+    #[cfg(test)]
+    pub(super) fn running(&self) -> [f32; 3] {
+        self.rate
+    }
+
     fn input(&mut self, t: &[f32], dt: f32, [x, y]: [f32; 2], flips: [bool; 2]) -> [f32; 3] {
         let axis = |positive: u32, negative: u32| {
             f32::from(u8::from(self.flags & positive != 0))

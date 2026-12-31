@@ -205,6 +205,41 @@ pub(in crate::saved_native_reader) fn advance(reader: &mut Reader, seconds: f32)
     (was != now).then_some(now)
 }
 
+/// What the scripts know about the limit of the regular distance.
+#[derive(Default)]
+pub(super) struct Limit {
+    told: bool,
+    /// The camera came where it is by the player's hand in the window.
+    pub(super) by_player: bool,
+}
+
+/// Adds the arrivals and departures of the view that the player moves in the
+/// window to `moved`, the event of the game's own camera in this step.
+pub(super) fn seen_limit(reader: &mut Reader, moved: Option<bool>) -> Option<bool> {
+    let limit = &mut reader.camera_controls.limit;
+    if let Some(now) = moved {
+        *limit = Limit {
+            told: now,
+            by_player: false,
+        };
+        return moved;
+    }
+    let regular_max = *reader.camera_tuning.get(&0)?.values.get(51)?;
+    let player = reader.camera_visibility.player().map(|view| view.pose);
+    let distance = match player {
+        Some(view) => transition::separation(view.eye, view.target),
+        None => reader.camera_transition.zoom(reader.applied_camera?),
+    };
+    let now = !reader.camera_map && (distance - regular_max).abs() <= AT_LIMIT;
+    let heard = player.is_some() || limit.by_player;
+    let changed = heard && now != limit.told;
+    *limit = Limit {
+        told: now,
+        by_player: heard && now,
+    };
+    changed.then_some(now)
+}
+
 pub(in crate::saved_native_reader) fn notify_zoom(at_max_zoom: bool) {
     notify(AT_MAX_ZOOM, at_max_zoom);
 }
