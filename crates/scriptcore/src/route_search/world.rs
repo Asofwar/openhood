@@ -1406,6 +1406,37 @@ pub(crate) mod tests {
         assert_eq!(register.shape(id), base.shape(id));
     }
 
+    /// A created object that another edit leaves alone is not copied, and the
+    /// tables are those of a fresh start.
+    #[cfg(native_stubs)]
+    #[test]
+    fn an_edit_shares_the_shapes_from_elsewhere() {
+        use crate::route_search::geometry::tests::{changes::object_lot, Fixture};
+        let mut lot = Fixture::default().lot();
+        lot.geometry = Some(object_lot());
+        let base: PortalTables = vec![(5, lot)].into();
+        let cache = SearchCache(OnceLock::from(Some(SavedLots {
+            portals: Arc::clone(&base),
+            ..SavedLots::empty()
+        })));
+        let mut routing =
+            crate::saved_world_routing::SavedWorldRouting::shoreline_fixture().unwrap();
+        let contour = |x: f32| vec![[x, 41.], [x + 0.5, 41.], [x + 0.5, 41.5], [x, 41.5]];
+        for (sim, x) in [(900, 31.), (901, 32.), (900, 33.)] {
+            routing
+                .register_sim_contour(sim, (5, 0), 0, contour(x), false, None)
+                .unwrap();
+            let edited = cache.edited_portals(&routing).unwrap();
+            let mut fresh = Arc::clone(&base);
+            super::super::geometry::apply_updates(&mut fresh, None, &routing);
+            assert_eq!(edited, fresh);
+            assert_ne!(edited, base);
+            for shape in routing.settled().values() {
+                assert_eq!(Arc::strong_count(shape), 2);
+            }
+        }
+    }
+
     /// A visitor without a registered shape walks across a lot.
     #[cfg(native_stubs)]
     #[test]
