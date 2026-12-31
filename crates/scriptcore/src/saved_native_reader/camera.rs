@@ -555,6 +555,25 @@ fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Opti
     controller_pose(readers.active.as_ref()?).map(|(pose, centre)| read(pose, centre))
 }
 
+/// As [`with_controller`]. While a save is written the scripts keep the answer
+/// in it, so the height for a roof is left out: a load finds it anew.
+fn with_kept_controller<T>(read: impl Fn(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
+    let saving = super::writer::saving();
+    let readers = READERS.read().ok()?;
+    let reader = readers.active.as_ref()?;
+    let (mut pose, mut centre) = controller_pose(reader)?;
+    if saving == Some(reader.handle) {
+        let raise = match reader.camera_visibility.player() {
+            Some(player) => player.raised,
+            None => roof::held(reader),
+        };
+        for point in [&mut pose.eye, &mut pose.target, &mut centre] {
+            point[1] -= raise.height;
+        }
+    }
+    Some(read(pose, centre))
+}
+
 /// Position of the eye, for a caller that already holds the readers.
 pub(super) fn eye(reader: &Reader) -> Option<[f32; 3]> {
     controller_pose(reader).map(|(pose, _)| pose.eye)
@@ -662,13 +681,13 @@ fn object_plane_changes_camera_distance_even_with_the_same_horizontal_point() {
 
 /// Position of the active controller's eye in world space.
 pub(crate) fn position() -> [f32; 3] {
-    with_controller(|view, _| view.eye).unwrap_or_default()
+    with_kept_controller(|view, _| view.eye).unwrap_or_default()
 }
 
 /// Current controller target, independent of the sky projection and any
 /// future destination of the interpolation.
 pub(crate) fn target() -> [f32; 3] {
-    with_controller(|_, centre| centre).unwrap_or_default()
+    with_kept_controller(|_, centre| centre).unwrap_or_default()
 }
 
 /// The main controller publishes its visual focus for scene detail selection.

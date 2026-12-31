@@ -1,7 +1,7 @@
 //! The tether limits the horizontal orbit centre. The camera can still turn,
 //! zoom, and move within the region while the attached object moves.
 use super::super::lot_state::houseboat;
-use super::{apply_pose, map, travel, Reader, READERS};
+use super::{map, travel, Reader, READERS};
 
 #[derive(Clone, Copy)]
 pub(super) enum Tether {
@@ -62,7 +62,7 @@ fn correction(centre: [f32; 3], point: [f32; 3], radius: f32) -> Option<[f32; 2]
 }
 
 pub(super) fn constrain(r: &mut Reader) {
-    let (Some(tether), Some(mut view), Some(tuning)) = (
+    let (Some(tether), Some(view), Some(tuning)) = (
         r.camera_controls.tether,
         r.applied_camera,
         r.camera_tuning.get(&0),
@@ -108,11 +108,7 @@ pub(super) fn constrain(r: &mut Reader) {
     };
     let radius = t[start] + (t[start + 1] - t[start]) * u;
     if let Some([x, z]) = correction(centre, point, radius) {
-        for p in [&mut view.eye, &mut view.target] {
-            p[0] += x;
-            p[2] += z;
-        }
-        apply_pose(r, view.eye, view.target);
+        super::roof::carry(r, |p| [p[0] + x, p[1], p[2] + z]);
     }
 }
 

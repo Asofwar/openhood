@@ -3609,12 +3609,22 @@ pub(super) mod tests {
         assert!(taken.distance(shown) < 1e-3, "{taken} {shown}");
         let raised = viewport.manual.as_ref().unwrap().last.unwrap().raised;
         assert_eq!(raised.height, 12.);
+        // A houseboat takes the camera along, and the height is not added again.
+        for point in [
+            &mut scene.view.optics.pose.eye,
+            &mut scene.view.optics.pose.target,
+        ] {
+            point[0] += 3.;
+        }
+        let moved = eye(viewport.prepare(&lot, Some(scene), None, true)?.1);
+        let along = moved - taken;
+        assert!(along.distance(Vec3::X * 3.) < 1e-3, "{moved} {taken}");
         ROOF.set(0.);
         while viewport.roof.height > 0. {
             viewport.prepare(&lot, Some(scene), None, true)?;
         }
         let low = eye(viewport.prepare(&lot, Some(scene), None, true)?.1);
-        assert!(low.distance(Vec3::new(8., 10., 12.)) < 1e-3, "{low}");
+        assert!(low.distance(Vec3::new(11., 10., 12.)) < 1e-3, "{low}");
         Ok(())
     }
 

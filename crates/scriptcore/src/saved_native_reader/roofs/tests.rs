@@ -594,6 +594,135 @@ fn a_followed_object_takes_the_camera_over_the_edge_of_a_roof_without_a_jump() -
     })
 }
 
+/// Lets the camera come to rest above the roof, moves it by `delta` with `act`
+/// and hides the roof.
+fn a_moved_camera_comes_down(delta: [f32; 3], act: impl FnOnce() -> Result<()>) -> Result<()> {
+    use crate::saved_native_reader::camera;
+    tune_camera();
+    display_level::set_display_level(ID, 0);
+    display_level::roof_up(ID);
+    camera::set_position_and_target([1., 0.7, 1.], [4., 0., 1.]);
+    for _ in 0..500 {
+        camera_step(0.02);
+    }
+    let before = camera_scene();
+    assert!(before.raised.height > 5., "{before:?}");
+    act()?;
+    camera_step(0.02);
+    let after = camera_scene();
+    assert!(after.raised.height > 5., "{after:?}");
+    // The window moves its own camera by the change of this pose.
+    let (old, new) = (rest(&before), rest(&after));
+    for i in 0..3 {
+        for (old, new) in [(old.eye, new.eye), (old.target, new.target)] {
+            let step = new[i] - old[i];
+            assert!((step - delta[i]).abs() < 0.002, "{old:?} {new:?}");
+        }
+    }
+    display_level::set_display_level(ID, 0);
+    for _ in 0..500 {
+        camera_step(0.02);
+    }
+    assert_eq!(camera_scene().raised, CameraRaise::default());
+    let height = camera::target()[1];
+    assert!((height - delta[1]).abs() < 0.002, "{height}");
+    Ok(())
+}
+
+fn place_object(at: [f32; 3]) -> Result<()> {
+    let object = crate::saved_native_reader::camera::tests::object(11, Some(at));
+    let mut readers = READERS.lock().unwrap();
+    readers.active.as_mut().unwrap().world = NativeObjects::from_saved([object])?;
+    Ok(())
+}
+
+#[test]
+fn a_tether_takes_the_height_for_a_roof_along() -> Result<()> {
+    use crate::saved_native_reader::camera::tether;
+    with_world(5, |_| {
+        place_object([4.5, 0., 1.])?;
+        a_moved_camera_comes_down([0.5, 0., 0.], || {
+            tether::object(11);
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn a_houseboat_takes_the_height_for_a_roof_along() -> Result<()> {
+    use crate::saved_native_reader::lot_state::houseboat;
+    with_world(5, |_| {
+        place_object([0.; 3])?;
+        houseboat::bind(ID, 11);
+        assert_eq!(houseboat::parent(ID), 11);
+        houseboat::follow(ID);
+        a_moved_camera_comes_down([0.5, 0.25, 0.], || place_object([0.5, 0.25, 0.]))
+    })
+}
+
+/// The scripts put the position and the target of the camera into the save, and
+/// a load takes them for a view without such a height.
+#[test]
+#[allow(unsafe_code)]
+fn a_save_does_not_keep_the_height_for_a_roof() -> Result<()> {
+    use crate::saved_native_reader::{camera, writer::Session};
+    with_world(5, |_| {
+        tune_camera();
+        display_level::set_display_level(ID, 0);
+        display_level::roof_up(ID);
+        camera::set_position_and_target([1., 0.7, 1.], [4., 0., 1.]);
+        for _ in 0..500 {
+            camera_step(0.02);
+        }
+        let scene = camera_scene();
+        let shown = scene.view.optics.pose;
+        assert!(scene.raised.height > 5., "{scene:?}");
+        let handle = READERS.read().unwrap().active.as_ref().unwrap().handle;
+        let check = |pose: SavedCameraView| -> Result<()> {
+            assert_eq!(
+                (camera::position(), camera::target()),
+                (pose.eye, pose.target)
+            );
+            let session = Session::begin(handle, None)?;
+            let low = SavedCameraScene {
+                view: crate::saved_camera::SavedCameraProjection {
+                    optics: crate::saved_camera::SavedCameraOptics {
+                        pose,
+                        ..scene.view.optics
+                    },
+                    ..scene.view
+                },
+                ..scene
+            };
+            let low = rest(&low);
+            assert_eq!(
+                (camera::position(), camera::target()),
+                (low.eye, low.target)
+            );
+            drop(session);
+            assert_eq!(
+                (camera::position(), camera::target()),
+                (pose.eye, pose.target)
+            );
+            Ok(())
+        };
+        check(shown)?;
+        // The view of the player has the same height in it.
+        let mut pose = shown;
+        pose.target[2] += 0.5;
+        let manual = ManualCameraView {
+            frustum: ScreenCameraPlanes {
+                planes: [[0., 0., -1., 0.]; 6],
+            },
+            pose,
+            raised: scene.raised,
+        };
+        // SAFETY: the setter borrows the view for this call only.
+        unsafe { camera::openhood_set_manual_camera_v3(&manual) };
+        check(pose)
+    })
+}
+
 fn target_over(eye: [f32; 3], target: [f32; 3]) -> [f32; 3] {
     [eye[0], target[1], eye[2]]
 }
