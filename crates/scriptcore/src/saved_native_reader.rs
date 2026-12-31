@@ -2579,7 +2579,8 @@ type SimPlacement = (i32, Option<[[f32; 3]; 4]>, f32);
 fn sim_nodes(
     placement: impl Fn(&Reader, u64) -> Option<SimPlacement>,
 ) -> Option<Vec<crate::sim_frame::publish::Node>> {
-    let readers = READERS.lock().ok()?;
+    // A worker of the renderer asks while the scripts run.
+    let readers = READERS.read().ok()?;
     let Some(reader) = readers.active.as_ref() else {
         return Some(Vec::new());
     };

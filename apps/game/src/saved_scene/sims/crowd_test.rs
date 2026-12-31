@@ -10,7 +10,7 @@ use oh_render::preview::{prepare_mesh, CameraView, Influence};
 use oh_ui::lot_data::{demo, viewer::open_lot};
 
 use super::{portrait::elsewhere::Elsewhere, *};
-use crate::saved_scene::{SavedSceneRenderer, ASSET_BUDGET};
+use crate::saved_scene::{held_for_portraits, SavedSceneRenderer, ASSET_BUDGET};
 
 /// The type of rig keys whose models [`model`] builds. The instance selects
 /// the outfit.
@@ -440,6 +440,16 @@ fn only_the_sims_of_lots_that_are_not_shown_give_way() -> Result<()> {
 /// One frame in which the HUD asks for the portrait model of one Sim. Returns
 /// whether the model was sent and whether it is there.
 fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, bool)> {
+    ask_beside(portraits, stage, outfit, |_, _| false)
+}
+
+/// [`ask`] while lots have the models that `open` tells.
+fn ask_beside(
+    portraits: &mut Elsewhere,
+    stage: &Stage,
+    outfit: u32,
+    open: impl Fn(u32, u64) -> bool,
+) -> Result<(bool, bool)> {
     let sent = Arc::new(AtomicBool::new(false));
     let asked = Arc::clone(&sent);
     portraits.refresh(
@@ -471,7 +481,7 @@ fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, b
             accept(context, &actor);
             1
         },
-        |_, _| false,
+        open,
         stage.lot.character_assets(),
         (&stage.render.device, &stage.render.queue),
         &stage.render.preview,
@@ -480,6 +490,33 @@ fn ask(portraits: &mut Elsewhere, stage: &Stage, outfit: u32) -> Result<(bool, b
     let mut models = Vec::new();
     portraits.publish([].into_iter(), &mut models);
     Ok((sent.load(Ordering::Relaxed), models.len() == 1))
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_portrait_does_not_wait_for_a_lot_that_gets_no_frames() -> Result<()> {
+    const SHOWN: u64 = 1;
+    const OTHER: u64 = 2;
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let mut sims = row(1);
+    sims[0].guid = 5;
+    stage.frame(&sims, None)?;
+    let lot = open_courtyard(&stage.render, stage._folder.path())?;
+    let lot = std::mem::replace(&mut stage.lot, lot);
+    let scene = std::mem::take(&mut stage.scene);
+    assert!(scene.prepares(1, 5) && !scene.holds(1, 5));
+    let lots = BTreeMap::from([(OTHER, (Default::default(), lot, scene))]);
+    let mut portraits = Elsewhere::sharing(&stage.render.device, &stage.colors)?;
+    // While the lot is shown, its next frame brings the model.
+    let open = held_for_portraits(&lots, OTHER);
+    let asked = ask_beside(&mut portraits, &stage, 1, open)?;
+    assert_eq!(asked, (false, false));
+    let open = held_for_portraits(&lots, SHOWN);
+    let asked = ask_beside(&mut portraits, &stage, 1, open)?;
+    assert_eq!(asked, (true, true));
+    Ok(())
 }
 
 #[test]
@@ -597,7 +634,10 @@ fn a_sim_wears_the_old_outfit_until_the_new_one_is_ready() -> Result<()> {
     sims[0].outfit = 7;
     stage.frame(&sims, None)?;
     assert_eq!(stage.drawn(), [1], "the frame does not wait");
-    assert!(stage.scene.holds(7, sims[0].guid), "but the work goes on");
+    assert!(
+        stage.scene.prepares(7, sims[0].guid),
+        "but the work goes on"
+    );
     assert!(!stage.scene.nodes_pending(), "nor does the lot");
     for _ in 0..2000 {
         stage.frame(&sims, None)?;
@@ -722,6 +762,27 @@ fn the_household_comes_first_and_then_the_nearest() -> Result<()> {
     drop(slow);
     stage.settle(&sims, None)?;
     assert_eq!(stage.drawn(), [1, 2, 3, 4, 5]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn the_sim_of_a_photo_comes_before_the_household() -> Result<()> {
+    let _alone = alone();
+    let mut stage = Stage::open(ASSET_BUDGET)?;
+    stage.scene.impatient = true;
+    let sims = row(5);
+    stage.scene.urgent = vec![sims[1].guid, sims[2].guid];
+    stage.scene.photographed = vec![sims[4].guid];
+    let slow = locked(&SLOW);
+    stage.frame(&sims, None)?;
+    let works = |sim: &&Sim| stage.scene.crowd.works_on(sim.outfit, sim.guid);
+    let first: Vec<u32> = sims.iter().filter(works).map(|sim| sim.outfit).collect();
+    assert_eq!(first, [5]);
+    assert!(stage.scene.awaits(&[sims[4].guid]));
+    drop(slow);
+    stage.settle(&sims, None)?;
+    assert!(!stage.scene.awaits(&[sims[4].guid]), "it has its model");
     Ok(())
 }
 

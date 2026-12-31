@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use oh_scriptcore::photo_frame::{PHOTO_BYTES, PHOTO_WAIT_ABORTED, PHOTO_WAIT_EXPIRED};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub(super) struct Request {
     /// The scripts' active lot when they asked, or zero. They ask only for a
@@ -29,6 +30,12 @@ const LOAD_FRAMES: u32 = 1800;
 /// ready subject may still load before it is photographed as it is. The
 /// original too takes its picture after 16 tries, loaded or not.
 const TRIES: u32 = 16;
+
+/// How long the frames of a photo do not count while the model of its subject
+/// is being built away from them. This is an OpenHood allowance too: a model
+/// takes a second or two, and those begun before it are finished first. After
+/// that the frames count as if nothing was on its way.
+const MODEL_WAIT: Duration = Duration::from_secs(15);
 
 /// Live frames an unrequested lot stays open after its last photo, so that
 /// the next memory on it does not open it again. One lot at most is kept.
@@ -71,6 +78,15 @@ impl Models {
     }
 }
 
+/// What a drawn frame knows of the subjects of a photo.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Arrival {
+    Ready,
+    /// No subject has a model yet, but the lot has asked for one.
+    Coming,
+    Absent,
+}
+
 /// Why a photo left the wait without a capture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WaitEnded {
@@ -109,15 +125,22 @@ pub(super) struct Released<R> {
 }
 
 /// Photos whose subjects have no model on their lot yet, in arrival
-/// order, each with the live frames it has waited. A photo that needs
-/// no wait is captured at once and may overtake the waiting ones.
+/// order, each with the live frames it has waited and the time when its model
+/// was first on the way. A photo that needs no wait is captured at once and
+/// may overtake the waiting ones.
 ///
 /// A waiting photo blocks its script worker and, through it, the detach of
 /// the scene. Whoever stops the frames must therefore [`Self::abandon`] or
 /// [`Self::close`] the queue.
 pub(super) struct Waiting<R> {
-    queue: Vec<(Request, R, u32)>,
+    queue: Vec<(Request, R, Waited)>,
     closed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Waited {
+    frames: u32,
+    coming: Option<Instant>,
 }
 
 impl<R> Default for Waiting<R> {
@@ -141,8 +164,16 @@ impl<R> Waiting<R> {
         if ready || self.closed {
             return Some((request, reply));
         }
-        self.queue.push((request, reply, 0));
+        self.queue.push((request, reply, Waited::default()));
         None
+    }
+
+    /// The Sims that the waiting photos are of.
+    pub(super) fn subjects(&self) -> Vec<u64> {
+        let photos = self.queue.iter();
+        photos
+            .flat_map(|(request, ..)| request.subjects.iter().copied())
+            .collect()
     }
 
     /// The lot of the first waiting photo that the frames of `home` do not
@@ -154,12 +185,14 @@ impl<R> Waiting<R> {
 
     /// After a drawn live frame of `lot`. While the lot still loads its
     /// models or its light a photo with a ready subject waits on, but not
-    /// beyond [`Models::patience`].
-    pub(super) fn after_frame(
+    /// beyond [`Models::patience`]. For [`MODEL_WAIT`] a frame without a
+    /// subject costs nothing while the model is on its way.
+    pub(super) fn after_frame_at(
         &mut self,
+        now: Instant,
         lot: u64,
         models: Models,
-        ready: impl Fn(&[u64]) -> bool,
+        subject: impl Fn(&[u64]) -> Arrival,
     ) -> Released<R> {
         let mut released = Released {
             capture: Vec::new(),
@@ -168,16 +201,26 @@ impl<R> Waiting<R> {
         if models == Models::Opening {
             return released;
         }
-        for (request, reply, frames) in std::mem::take(&mut self.queue) {
-            let tried = frames + 1;
+        for (request, reply, mut waited) in std::mem::take(&mut self.queue) {
             if request.lot != lot {
-                self.queue.push((request, reply, frames));
-            } else if tried >= models.patience() && ready(&request.subjects) {
+                self.queue.push((request, reply, waited));
+                continue;
+            }
+            let subject = subject(&request.subjects);
+            if subject == Arrival::Coming {
+                let since = *waited.coming.get_or_insert(now);
+                if now.saturating_duration_since(since) < MODEL_WAIT {
+                    self.queue.push((request, reply, waited));
+                    continue;
+                }
+            }
+            waited.frames += 1;
+            if waited.frames >= models.patience() && subject == Arrival::Ready {
                 released.capture.push((request, reply));
-            } else if tried >= models.limit() {
+            } else if waited.frames >= models.limit() {
                 released.expired.push((request, reply));
             } else {
-                self.queue.push((request, reply, tried));
+                self.queue.push((request, reply, waited));
             }
         }
         released
@@ -198,7 +241,7 @@ impl<R> Waiting<R> {
             .into_iter()
             .partition(|(request, ..)| request.lot == lot);
         self.queue = kept;
-        let gone: Vec<(Request, R, u32)> = gone;
+        let gone: Vec<(Request, R, Waited)> = gone;
         gone.into_iter()
             .map(|(request, reply, _)| (request, reply))
             .collect()
@@ -214,7 +257,7 @@ impl<R> Waiting<R> {
 /// The renderer side of a lot that the window does not show.
 pub(super) trait OtherLot {
     fn draw(&mut self, lot: u64) -> Result<Models>;
-    fn has_subject(&self, lot: u64, subjects: &[u64]) -> bool;
+    fn subject(&self, lot: u64, subjects: &[u64]) -> Arrival;
     fn capture(&mut self, request: &Request) -> Result<Vec<u8>>;
     /// Why the subjects of an ended wait could not be framed.
     fn absent(&self, request: &Request) -> String;
@@ -259,8 +302,9 @@ pub(super) fn serve_other_lot(
     match scene.draw(lot) {
         Ok(models) => {
             kept.0 = Some((lot, KEEP_FRAMES));
-            let released =
-                waiting.after_frame(lot, models, |subjects| scene.has_subject(lot, subjects));
+            let released = waiting.after_frame_at(Instant::now(), lot, models, |subjects| {
+                scene.subject(lot, subjects)
+            });
             for (request, reply) in released.capture {
                 let _ = reply.send(scene.capture(&request));
             }
@@ -354,6 +398,24 @@ mod tests {
     use super::*;
 
     const HOME: u64 = 0x20;
+
+    impl<R> Waiting<R> {
+        /// A frame of a lot that builds no model.
+        fn after_frame(
+            &mut self,
+            lot: u64,
+            models: Models,
+            ready: impl Fn(&[u64]) -> bool,
+        ) -> Released<R> {
+            self.after_frame_at(Instant::now(), lot, models, |subjects| {
+                if ready(subjects) {
+                    Arrival::Ready
+                } else {
+                    Arrival::Absent
+                }
+            })
+        }
+    }
 
     fn request(subject: u64) -> Request {
         on_lot(HOME, subject)
@@ -510,6 +572,39 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_does_not_run_out_of_frames_while_its_model_is_built() {
+        let start = Instant::now();
+        for (models, limit) in [(Models::Unknown, WAIT_FRAMES), (Models::Settled, TRIES)] {
+            let mut waiting = Waiting::default();
+            assert!(waiting.offer(request(7), 'a', false).is_none());
+            let mut frame = |after: Duration, subject| {
+                waiting.after_frame_at(start + after, HOME, models, |_| subject)
+            };
+            for _ in 0..limit * 2 {
+                let released = frame(Duration::from_secs(2), Arrival::Coming);
+                assert!(released.capture.is_empty() && released.expired.is_empty());
+            }
+            let released = frame(Duration::from_secs(3), Arrival::Ready);
+            assert_eq!(replies(&released.capture), ['a']);
+        }
+    }
+
+    #[test]
+    fn a_model_that_never_comes_does_not_hold_the_photo() {
+        let start = Instant::now();
+        let mut waiting = Waiting::default();
+        assert!(waiting.offer(request(7), 'a', false).is_none());
+        let mut frame = |after: Duration| {
+            waiting.after_frame_at(start + after, HOME, Models::Settled, |_| Arrival::Coming)
+        };
+        assert!(frame(Duration::ZERO).expired.is_empty());
+        for _ in 1..TRIES {
+            assert!(frame(MODEL_WAIT).expired.is_empty());
+        }
+        assert_eq!(replies(&frame(MODEL_WAIT).expired), ['a']);
+    }
+
+    #[test]
     fn a_lot_that_cannot_be_drawn_releases_only_its_own_photos() {
         let mut waiting = Waiting::default();
         assert!(waiting.offer(on_lot(5, 7), 'a', false).is_none());
@@ -531,8 +626,12 @@ mod tests {
             self.log.push(format!("draw {lot}"));
             self.models.context("broken lot")
         }
-        fn has_subject(&self, _: u64, _: &[u64]) -> bool {
-            self.subject
+        fn subject(&self, _: u64, _: &[u64]) -> Arrival {
+            if self.subject {
+                Arrival::Ready
+            } else {
+                Arrival::Absent
+            }
         }
         fn capture(&mut self, request: &Request) -> Result<Vec<u8>> {
             self.log.push(format!("capture {}", request.lot));

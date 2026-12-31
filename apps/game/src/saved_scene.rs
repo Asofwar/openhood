@@ -1117,6 +1117,9 @@ impl SavedSceneWorker {
                             if let Some(sources) = live.filter(|_| window_frame) {
                                 // Before the window's frame, which then leaves its own
                                 // particle view, mosaic and screen coverage as the last.
+                                if let Some(Ok(renderer)) = &mut renderer {
+                                    renderer.photo_subjects = waiting_photos.subjects();
+                                }
                                 photo_queue::serve_other_lot(
                                     &mut waiting_photos,
                                     &mut kept_lot,
@@ -1184,8 +1187,8 @@ impl SavedSceneWorker {
                                 // No later frame is promised, and a waiting photo blocks detach.
                                 end_photo_waits(&renderer, waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
                             } else if live.is_some() && window_frame {
-                                let released = waiting_photos.after_frame(shown, photo_queue::Models::Unknown, |subjects| {
-                                    has_photo_subject(&renderer, shown, subjects)
+                                let released = waiting_photos.after_frame_at(Instant::now(), shown, photo_queue::Models::Unknown, |subjects| {
+                                    photo_subject(&renderer, shown, subjects)
                                 });
                                 for (request, reply) in released.capture {
                                     let _ = reply.send(capture_photo(&mut renderer, &request, live));
@@ -1461,6 +1464,17 @@ fn has_photo_subject(
     matches!(renderer, Some(Ok(renderer)) if renderer.has_photo_subject(lot, subjects))
 }
 
+fn photo_subject(
+    renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
+    lot: u64,
+    subjects: &[u64],
+) -> photo_queue::Arrival {
+    match renderer {
+        Some(Ok(renderer)) => renderer.photo_subject(lot, subjects),
+        _ => photo_queue::Arrival::Absent,
+    }
+}
+
 fn absent_photo_subjects(
     renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
     request: &photo_queue::Request,
@@ -1521,8 +1535,8 @@ impl photo_queue::OtherLot for PhotoLots<'_> {
         })
     }
 
-    fn has_subject(&self, lot: u64, subjects: &[u64]) -> bool {
-        has_photo_subject(self.renderer, lot, subjects)
+    fn subject(&self, lot: u64, subjects: &[u64]) -> photo_queue::Arrival {
+        photo_subject(self.renderer, lot, subjects)
     }
 
     fn capture(&mut self, request: &photo_queue::Request) -> Result<Vec<u8>> {
@@ -1650,6 +1664,8 @@ struct SavedSceneRenderer {
     active_lot_high_lod: Option<bool>,
     particles: particles::SceneParticles,
     portraits: Elsewhere,
+    /// The Sims that the waiting memory photos are of.
+    photo_subjects: Vec<u64>,
     frames: u64,
     /// The pending nodes, walls and lighting of the last drawn active lot.
     last_answer: Option<(u64, u32, Status, Status)>,
@@ -1700,6 +1716,8 @@ impl Rebuild for SavedSceneRenderer {
         self.sim_colors = Arc::new(Compositor::new(&self.device, budget));
         self.bad_images = old.bad_images;
         self.portraits = Elsewhere::sharing(&self.device, &self.sim_colors)?;
+        // It waits for the model that it is preparing.
+        lot_loader::discard(old.portraits);
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
         self.last_view = old.last_view;
@@ -1711,6 +1729,19 @@ impl Rebuild for SavedSceneRenderer {
             started.elapsed().as_millis()
         );
         Ok(())
+    }
+}
+
+/// Tells which models the portraits need not load. The shown lot also answers
+/// for those it is preparing. Another lot may get no frame that takes them.
+fn held_for_portraits(
+    lots: &BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
+    shown: u64,
+) -> impl Fn(u32, u64) -> bool + '_ {
+    move |handle, guid| {
+        lots.iter().any(|(&lot, (.., sims))| {
+            sims.holds(handle, guid) || (lot == shown && sims.prepares(handle, guid))
+        })
     }
 }
 
@@ -1763,6 +1794,7 @@ impl SavedSceneRenderer {
             active_lot_high_lod: None,
             particles: Default::default(),
             portraits,
+            photo_subjects: Vec::new(),
             frames: 0,
             last_view: None,
             redraw_failed: false,
@@ -1934,7 +1966,7 @@ impl SavedSceneRenderer {
         } = &mut *viewport;
         let (_, lot, sims) = self.lots.get(&shown).context("missing the shown lot")?;
         sims.publish_models(models);
-        let lots = &self.lots;
+        let open = held_for_portraits(&self.lots, shown);
         let loaded = self.portraits.refresh(
             subjects,
             // SAFETY: Mono keeps the DLL loaded, the call borrows the list.
@@ -1947,7 +1979,7 @@ impl SavedSceneRenderer {
                     context,
                 )
             },
-            |handle, guid| lots.values().any(|(.., sims)| sims.holds(handle, guid)),
+            open,
             lot.character_assets(),
             (&self.device, &self.queue),
             &self.preview,
@@ -2105,6 +2137,7 @@ impl SavedSceneRenderer {
         };
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         sims.pool_surface = live.map(|(sources, _)| sources.pool_surface);
+        sims.photographed.clone_from(&self.photo_subjects);
         sims.urgent.clear();
         if let Some(viewport) = &viewport {
             sims.urgent.extend(&viewport.portrait_subjects);

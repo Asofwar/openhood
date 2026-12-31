@@ -447,6 +447,10 @@ pub(super) struct Scene {
     pub(super) pool_surface: Option<oh_scriptcore::sim_frame::GetPoolSurfaceV1>,
     /// The Sims in the HUD. Their models come before those of all others.
     pub(super) urgent: Vec<u64>,
+    /// The Sims that a photo waits for. Their models come before all others.
+    pub(super) photographed: Vec<u64>,
+    /// The Sims of the last frame whose first model is on its way.
+    awaited: Vec<u64>,
     private: private::Cache,
     pub(super) particle_anchors: ParticleAnchors,
     pipelines: Option<Pipelines>,
@@ -646,11 +650,20 @@ impl Scene {
         }))
     }
 
-    /// Whether the lot of this scene holds the model with this handle or is
-    /// preparing it.
+    /// Whether the lot of this scene holds the model with this handle.
     pub(super) fn holds(&self, handle: u32, guid: u64) -> bool {
         self.actors.get(&handle).is_some_and(|a| a.guid == guid)
-            || self.crowd.works_on(handle, guid)
+    }
+
+    /// Whether the lot of this scene is preparing the model with this handle.
+    /// Only its own frames take the result.
+    pub(super) fn prepares(&self, handle: u32, guid: u64) -> bool {
+        self.crowd.works_on(handle, guid)
+    }
+
+    /// Whether the first model of one of these Sims is on its way.
+    pub(super) fn awaits(&self, guids: &[u64]) -> bool {
+        guids.iter().any(|guid| self.awaited.contains(guid))
     }
 
     /// The current deformation, including actors outside the live frustum.
@@ -713,6 +726,7 @@ impl Scene {
         preview: &PreviewRenderer,
         selected: Option<u64>,
     ) -> Result<Option<Focus>> {
+        self.awaited.clear();
         let Some(source) = source else {
             self.particle_anchors.clear();
             for &id in self.actors.keys() {
@@ -742,10 +756,14 @@ impl Scene {
         self.particle_anchors.clear();
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
         if self.crowd.has_room(&pipelines.colors) {
-            let urgent = |guid| self.urgent.contains(&guid) || selected == Some(guid);
+            let rank = |guid| match guid {
+                _ if self.photographed.contains(&guid) => 0,
+                _ if self.urgent.contains(&guid) || selected == Some(guid) => 1,
+                _ => 2,
+            };
             let next = absent.into_inner().into_iter();
             // The first of the most urgent ones.
-            if let Some(id) = next.min_by_key(|&(_, guid)| !urgent(guid)) {
+            if let Some(id) = next.min_by_key(|&(_, guid)| rank(guid)) {
                 let read = move |stop: &AtomicBool| {
                     fetch(id, stop, |context| source.visit(lot_id, context))
                 };
@@ -809,7 +827,11 @@ impl Scene {
         self.crowd.waiting = false;
         let dressed: std::collections::BTreeSet<u32> = worn.values().copied().collect();
         for (&id, input) in &inputs {
-            if !worn.contains_key(&id) && !self.crowd.failed(id) {
+            let failed = self.crowd.failed(id);
+            if !dressed.contains(&id) && (!failed || self.crowd.works_on(id, input.guid)) {
+                self.awaited.push(input.guid);
+            }
+            if !worn.contains_key(&id) && !failed {
                 self.crowd.waiting = true;
                 // Nobody waits for the model of a Sim that is not drawn, and
                 // an old look will do for now.
