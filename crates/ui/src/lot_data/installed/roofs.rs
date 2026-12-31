@@ -21,7 +21,9 @@ use super::{
     roof_grid::RoofSurfaceGrid,
     wall_lighting::Lookup,
 };
-use crate::lot_data::structures::{GableWall, RoofDetails, RoofSurface, RoofWallFace, RoofWalls};
+use crate::lot_data::structures::{
+    GableWall, RoofDetails, RoofNoise, RoofSurface, RoofWallFace, RoofWalls,
+};
 
 const DISTANCE_MODEL_GROUP: u32 = 0x00b0_c507;
 
@@ -260,7 +262,7 @@ impl RoofResources {
                         level,
                         shape,
                         texture,
-                        check_gable_atlas(vfs, texture).is_ok(),
+                        check_gable_atlas(vfs, texture.0).is_ok(),
                     )
                 })();
                 if let Err(error) = surface {
@@ -269,13 +271,14 @@ impl RoofResources {
                 continue;
             }
             match self.surface(world, vfs, piece, elevation.map(|(level, _)| level), style) {
-                Ok((mut roof, texture)) => {
+                Ok((mut roof, (texture, noise))) => {
                     let material = world.materials.len() as u32;
                     world.materials.push(MaterialSpec {
                         id: material,
                         color: [128, 128, 128, 255],
                         texture: Some(AssetKey(texture)),
                     });
+                    details.noise.extend(noise.map(|noise| (material, noise)));
                     roof.material = material;
                     // The atlas layout is known for an unobstructed TallGable.
                     if self.roof.pieces.len() == 1 {
@@ -578,7 +581,7 @@ impl RoofResources {
         piece: &lot::RoofPiece,
         level: Option<u32>,
         style: objd::RoofStyle,
-    ) -> Result<(RoofSpec, Tgi)> {
+    ) -> Result<(RoofSpec, (Tgi, Option<RoofNoise>))> {
         ensure!(
             style.kind == 2 && style.flags == 0,
             "unsupported roof shape {}",
@@ -619,7 +622,7 @@ impl RoofResources {
         Ok((roof, self.top_texture(vfs, style)?))
     }
 
-    fn top_texture(&self, vfs: &Vfs, style: objd::RoofStyle) -> Result<Tgi> {
+    fn top_texture(&self, vfs: &Vfs, style: objd::RoofStyle) -> Result<(Tgi, Option<RoofNoise>)> {
         let pattern = self
             .key(self.roof.material_refs[0], types::ROOF_PATTERN)
             .or(style.default_pattern)
@@ -1093,8 +1096,8 @@ fn overlaps_box(points: [glam::Vec2; 3], min: glam::Vec2, max: glam::Vec2) -> bo
     })
 }
 
-/// The diffuse map of the top material of a roof pattern.
-fn pattern_texture(vfs: &Vfs, pattern: Tgi) -> Result<Tgi> {
+/// The diffuse map of the top material of a roof pattern and what colors it.
+fn pattern_texture(vfs: &Vfs, pattern: Tgi) -> Result<(Tgi, Option<RoofNoise>)> {
     let proxy = objd::parse_roof_pattern(&read_catalog(vfs, pattern)?)?[0]
         .context("missing roof top material proxy")?;
     let material = objd::parse_vpxy_references(&read_catalog(vfs, proxy)?)?
@@ -1102,12 +1105,16 @@ fn pattern_texture(vfs: &Vfs, pattern: Tgi) -> Result<Tgi> {
         .find(|link| link.key.type_id == types::MATD)
         .context("missing roof top MATD")?;
     let bytes = read_catalog(vfs, material.key)?;
-    let texture = rcol::parse(&bytes)?
-        .material_textures()?
-        .into_iter()
-        .find(|binding| binding.parameter == rcol::DIFFUSE_MAP)
-        .context("missing roof top diffuse map")?;
-    Ok(texture.texture)
+    let material = rcol::parse(&bytes)?;
+    let textures = material.material_textures()?;
+    let map = |parameter| {
+        let binding = textures.iter().find(|map| map.parameter == parameter)?;
+        Some(binding.texture)
+    };
+    let texture = map(rcol::DIFFUSE_MAP).context("missing roof top diffuse map")?;
+    let noise = map(rcol::NOISE_MAP).zip(material.noise_map_scale()?);
+    let noise = noise.map(|(texture, metres)| RoofNoise { texture, metres });
+    Ok((texture, noise))
 }
 
 fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
@@ -1250,7 +1257,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires local Steam 1.67.2 game content"]
-    fn every_installed_roof_pattern_has_its_top_texture() -> Result<()> {
+    fn every_installed_roof_pattern_has_its_top_texture_and_color() -> Result<()> {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         let install =
             oh_vfs::GameInstall::discover_with_user_content(std::path::Path::new(&game), None)?;
@@ -1262,8 +1269,12 @@ mod tests {
             }
             patterns += 1;
             let texture = pattern_texture(&vfs, row.tgi());
-            if !texture.is_ok_and(|key| vfs.find(&key).is_some()) {
-                println!("ROOF {} has no top texture", row.tgi());
+            let read = texture.as_ref().is_ok_and(|(key, noise)| {
+                let noise = noise.map(|noise| noise.texture);
+                vfs.find(key).is_some() && noise.is_some_and(|key| vfs.find(&key).is_some())
+            });
+            if !read {
+                println!("ROOF {} lacks a texture: {texture:?}", row.tgi());
                 failed += 1;
             }
         }
