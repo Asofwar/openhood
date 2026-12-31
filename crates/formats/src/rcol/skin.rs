@@ -110,14 +110,15 @@ fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
 }
 
 /// The joints in the order of the mesh, which the blend indices count. SKIN can
-/// have them in another one, as in the model of the kraken.
+/// have them in another one, as in the model of the kraken, and can have joints
+/// that the mesh does not use, as in the skill meter.
 fn skin_joints(data: &[u8], bones: &[u32]) -> Result<Vec<SkinJoint>, Error> {
     let mut reader = Reader::tagged(data, b"SKIN", "SKIN")?;
-    if reader.word()? != 1 || reader.count()? != bones.len() {
-        return Err(Error::Invalid("SKIN version or joint count"));
+    if reader.word()? != 1 {
+        return Err(Error::Invalid("SKIN version"));
     }
     let mut names = Vec::new();
-    for _ in bones {
+    for _ in 0..reader.count()? {
         names.push(reader.word()?);
     }
     let mut joints = Vec::new();
@@ -176,26 +177,30 @@ mod tests {
     use super::*;
     #[test]
     fn joints_follow_the_order_of_the_mesh_and_not_of_the_skin() {
-        let skin = |names: [u32; 2]| {
+        let skin = |names: &[u32]| {
             let mut data = b"SKIN".to_vec();
-            for word in [1, 2].into_iter().chain(names) {
+            for word in [1, names.len() as u32].iter().chain(names) {
                 data.extend(word.to_le_bytes());
             }
-            for value in [7_f32, 8.].into_iter().flat_map(|value| [value; 12]) {
+            for value in (0..names.len()).flat_map(|joint| [joint as f32 + 7.; 12]) {
                 data.extend(value.to_le_bytes());
             }
             data
         };
-        let read = |names| -> Vec<_> {
+        let read = |names: &[u32]| -> Vec<_> {
             let joints = skin_joints(&skin(names), &[20, 30]).unwrap();
             joints
                 .iter()
                 .map(|j| (j.hash, j.inverse_bind[0][0]))
                 .collect()
         };
-        assert_eq!(read([20, 30]), [(20, 7.), (30, 8.)]);
-        assert_eq!(read([30, 20]), [(20, 8.), (30, 7.)]);
-        assert!(skin_joints(&skin([20, 40]), &[20, 30]).is_err());
+        assert_eq!(read(&[20, 30]), [(20, 7.), (30, 8.)]);
+        assert_eq!(read(&[30, 20]), [(20, 8.), (30, 7.)]);
+        // Joints that the mesh does not use change nothing.
+        assert_eq!(read(&[30, 40, 20, 50]), [(20, 9.), (30, 7.)]);
+        for names in [&[20, 40][..], &[20], &[20, 40, 50]] {
+            assert!(skin_joints(&skin(names), &[20, 30]).is_err());
+        }
     }
     #[test]
     fn fractional_blend_weights_follow_color_lanes_and_local_palette() {
