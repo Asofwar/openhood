@@ -14,6 +14,9 @@ pub struct SkinJoint {
 pub struct MeshSkin {
     pub palette: Vec<SkinJoint>,
     pub influences: Vec<([u32; 4], [f32; 4])>,
+    /// Some part stores its weights as FLOAT4. The rest pose of such a model
+    /// can differ from its mesh.
+    pub float_weights: bool,
 }
 
 impl Rcol<'_> {
@@ -51,8 +54,8 @@ impl Rcol<'_> {
 
 /// The weights of a vertex that declares none, as in the doors of rabbit holes.
 /// The vertex shaders for such meshes move it with the joint of the first index
-/// alone; the other three can name another joint. In the byte order BGRA.
-const RIGID: [u8; 4] = [0, 0, 255, 0];
+/// alone; the other three can name another joint.
+const RIGID: [f32; 4] = [1., 0., 0., 0.];
 
 fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
     let mut result = MeshSkin::default();
@@ -86,12 +89,13 @@ fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
                     && indices.format == 4
                     && weights
                         .iter()
-                        .all(|item| item.index == 0 && item.format == 5) =>
+                        .all(|item| item.index == 0 && matches!(item.format, 3 | 5)) =>
             {
                 let joints = skin_joints(
                     graph.chunk(group.skin, b"SKIN", "SKIN block")?.data,
                     &group.bones,
                 )?;
+                result.float_weights |= weights.is_some_and(|item| item.format == 3);
                 let base = u32::try_from(result.palette.len())
                     .map_err(|_| Error::Invalid("skin palette size"))?;
                 for vertex in bytes.chunks_exact(layout.stride) {
@@ -101,11 +105,15 @@ fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<MeshSkin, Error> {
                         .copied()
                         .ok_or(Error::Truncated("blend indices"))?;
                     let w = match weights {
+                        Some(weights) if weights.format == 3 => {
+                            float_weights(weights.decode(vertex, 1.)?)?
+                        }
                         Some(weights) => vertex
                             .get(weights.offset..)
                             .and_then(|tail| tail.first_chunk())
                             .copied()
-                            .ok_or(Error::Truncated("blend weights"))?,
+                            .ok_or(Error::Truncated("blend weights"))
+                            .and_then(color_weights)?,
                         None => RIGID,
                     };
                     result.influences.push(influence(i, w, base, joints.len())?);
@@ -151,23 +159,35 @@ fn skin_joints(data: &[u8], bones: &[u32]) -> Result<Vec<SkinJoint>, Error> {
         .ok_or(Error::Invalid("MLOD/SKIN palette disagreement"))
 }
 
-fn influence(
-    indices: [u8; 4],
-    weights: [u8; 4],
-    base: u32,
-    count: usize,
-) -> Result<([u32; 4], [f32; 4]), Error> {
-    // The declaration is UBYTE4 indices and D3DCOLOR weights (memory order BGRA).
-    let [b, g, r, a] = weights;
+/// D3DCOLOR weights, in the memory order BGRA.
+fn color_weights([b, g, r, a]: [u8; 4]) -> Result<[f32; 4], Error> {
     let weights = [r, g, b, a];
     // The downstream palette expects normalized influences; preserve authored
     // values instead of rescaling an unverified blend declaration.
     if !matches!(weights.iter().map(|&w| u16::from(w)).sum::<u16>(), 0 | 255) {
         return Err(Error::Invalid("unnormalized object blend weights"));
     }
+    Ok(weights.map(|w| f32::from(w) / 255.))
+}
+
+/// FLOAT4 weights, in the order of the indices. The vertex shaders use them as
+/// they are, without the sum. In the game it differs from 1 by rounding alone.
+fn float_weights(weights: [f32; 4]) -> Result<[f32; 4], Error> {
+    if weights.iter().any(|&w| w < 0.) || (weights.iter().sum::<f32>() - 1.).abs() > 1e-5 {
+        return Err(Error::Invalid("unnormalized object blend weights"));
+    }
+    Ok(weights)
+}
+
+fn influence(
+    indices: [u8; 4],
+    weights: [f32; 4],
+    base: u32,
+    count: usize,
+) -> Result<([u32; 4], [f32; 4]), Error> {
     let mut joints = [0; 4];
     for lane in 0..4 {
-        if weights[lane] == 0 {
+        if weights[lane] == 0. {
             continue;
         }
         let slot = indices[lane];
@@ -178,7 +198,7 @@ fn influence(
             .checked_add(u32::from(slot))
             .ok_or(Error::Invalid("skin palette size"))?;
     }
-    Ok((joints, weights.map(|w| f32::from(w) / 255.)))
+    Ok((joints, weights))
 }
 
 #[cfg(test)]
@@ -213,10 +233,19 @@ mod tests {
     }
     #[test]
     fn fractional_blend_weights_follow_color_lanes_and_local_palette() {
-        let (j, w) = influence([3, 2, 1, 255], [25, 100, 130, 0], 7, 4).unwrap();
+        let weights = color_weights([25, 100, 130, 0]).unwrap();
+        let (j, w) = influence([3, 2, 1, 255], weights, 7, 4).unwrap();
         assert_eq!(j, [10, 9, 8, 0]);
         assert_eq!(w, [130. / 255., 100. / 255., 25. / 255., 0.]);
-        assert!(influence([4, 0, 0, 0], [0, 0, 255, 0], 0, 4).is_err());
-        assert!(influence([0; 4], [0, 0, 200, 0], 0, 4).is_err());
+        assert!(influence([4, 0, 0, 0], RIGID, 0, 4).is_err());
+        assert!(color_weights([0, 0, 200, 0]).is_err());
+    }
+    #[test]
+    fn float_weights_keep_their_order_and_must_make_one() {
+        let weights = [0.7, 0.2, 0.1000005, 0.];
+        assert_eq!(float_weights(weights).unwrap(), weights);
+        for weights in [[0.; 4], [0.5, 0.4, 0., 0.], [1.5, -0.5, 0., 0.]] {
+            assert!(float_weights(weights).is_err());
+        }
     }
 }
