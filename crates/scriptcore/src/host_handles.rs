@@ -67,6 +67,9 @@ impl<T> Table<T> {
     pub(crate) fn get(&self, id: &u32) -> Option<&T> {
         self.0.get(id)
     }
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+        self.0.values()
+    }
     pub(crate) fn get_mut(&mut self, id: &u32) -> Option<&mut T> {
         self.0.get_mut(id)
     }
