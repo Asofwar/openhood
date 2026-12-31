@@ -1273,6 +1273,103 @@ fn skip_route_obstacle_diagonal_wall_and_floor_hole_before_validation() {
     });
 }
 
+/// The line of a search whose places the script rejects, after its inputs.
+fn why_not(package: &Package, query: &mounted::Request) -> String {
+    let log = super::SearchLog::default();
+    let found = mounted::search(query, Some(package), &log, |_, _| Ok(false));
+    let line = log.line(query, &found);
+    line[line.find(" lot=").unwrap() + 1..].to_owned()
+}
+
+/// A diver that could not come up and the horses of Appaloosa Plains stayed
+/// hidden because these rules said nothing.
+#[test]
+fn a_search_without_a_place_names_what_rejected_each_candidate() {
+    with_lot(|package| {
+        let mut query = request();
+        query.radius = f32::MAX;
+        let every = |query: &mounted::Request| {
+            let line = why_not(package, query);
+            let number = |word: &str| word.split_once('=').unwrap().1.parse::<u32>().unwrap();
+            let mut words = line.split(' ').skip(2);
+            let tried = number(words.next().unwrap());
+            assert_eq!(words.next(), Some("result=none"));
+            assert_eq!(words.map(number).sum::<u32>(), tried, "{line}");
+            line
+        };
+        assert_eq!(
+every(&query),
+"lot=0000000000000049 level=0 candidates=24 result=none script=20 subject_no_floor=1 subject_no_route=1 tile_centre_blocked=1 tile_diagonal_wall=1"
+);
+        query.flags = 0;
+        assert_eq!(
+every(&query),
+"lot=0000000000000049 level=0 candidates=24 result=none script=22 subject_no_floor=1 tile_diagonal_wall=1"
+);
+        query.lot.room = 13;
+        assert_eq!(
+every(&query),
+"lot=0000000000000049 level=0 candidates=24 result=none tile_diagonal_wall=1 tile_other_room=23"
+);
+        // The room of the start is another one.
+        query.flags = 2;
+        assert_eq!(
+            why_not(package, &query),
+            "lot=0000000000000049 level=none candidates=0 result=none lot_start_room=1"
+        );
+        (query.flags, query.lot.facings) = (0, 0x100);
+        assert_eq!(
+            why_not(package, &query),
+            "lot=0000000000000049 level=none candidates=0 result=refused refusal=lot_options"
+        );
+        query.object = 12345;
+        assert_eq!(
+            why_not(package, &query),
+            "lot=none level=none candidates=0 result=none object_missing=1"
+        );
+    });
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        let mut query = request();
+        query.start = [5.75, 20., 9.25];
+        (query.flags, query.radius) = (0, 2.);
+        assert_eq!(
+            why_not(package, &query),
+            "lot=none level=none candidates=20 result=none script=20"
+        );
+        (query.flags, query.world_only) = (0x10, true);
+        assert_eq!(
+            why_not(package, &query),
+            "lot=none level=none candidates=13 result=none script=13"
+        );
+    });
+}
+
+#[test]
+fn an_occupied_tile_and_an_occupied_outline_have_names_of_their_own() {
+    use crate::saved_native_reader::footprints::ObjectFootprint;
+    with_lot(|package| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&8) else {
+                unreachable!()
+            };
+            // A placement area without the routing bit on tile (1, 0).
+            assert!(state.enable(3, true));
+        }
+        let mut query = request();
+        for (flags, name) in [
+            (super::CHECK_TILE, "tile_occupied"),
+            (0, "subject_occupied"),
+        ] {
+            query.flags = flags;
+            let line = why_not(package, &query);
+            assert!(line.contains(&format!(" {name}=")), "{line}");
+            assert_eq!(line.matches("occupied=").count(), 1, "{line}");
+        }
+    });
+}
+
 #[test]
 fn mismatched_anchor_and_unsupported_queries_have_different_outcomes() {
     with_lot(|package| {

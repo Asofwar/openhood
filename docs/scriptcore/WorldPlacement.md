@@ -1265,11 +1265,34 @@ OpenHood проверяет собственные области у любог�
 один раз). Строка непосредственно перед итоговой называет самое
 внутреннее правило. Текст строки собирается только при отказе.
 
-Отклонённый кандидат отказом не считается. Поиск на участке печатает
-первые восемь таких кандидатов строками `area_*`, а в конце одну строку
-`PLACEMENT_SEARCH`: вход поиска, число клеток, итог (`found`, `none` или
-`refused`) и сколько кандидатов отклонило каждое правило. `script` считает
-отказы делегата сценария, `material` — неподходящую поверхность. Полный
+Отклонённый кандидат отказом не считается. Поиск печатает строками
+`PLACEMENT_FAIL` первые восемь таких кандидатов и первого для каждого
+правила, а в конце одну строку `PLACEMENT_SEARCH`: вход поиска, число
+клеток и точек мира, итог (`found`, `none` или `refused` с шагом отказа в
+`refusal`) и сколько раз отклонило каждое правило. Правила поворота
+(`area_*`, `whole_*`, `subject_*`, `tile_depth_fit`) считаются за каждый
+поворот. `script` считает отказы делегата сценария, `material` —
+неподходящую поверхность. Имена остальных правил:
+
+- клетка: `tile_diagonal_wall`, `tile_occupied`, `tile_out_of_sight`,
+  `tile_other_room`, `tile_centre_blocked`, `tile_under_roof`, `tile_depth`,
+  `tile_depth_fit`;
+- контур Сима и предметы в его слотах: `subject_outside`,
+  `subject_no_level`, `subject_no_floor`, `subject_on_platform`,
+  `subject_behind_wall`, `subject_occupied`, `subject_no_route`,
+  `held_outside`;
+- точка мира: `world_unroutable`, `world_off_pond`, `world_slope`,
+  `world_depth`, `world_depth_fit`, `world_road`, `world_sidewalk`,
+  `world_occupied`;
+- поиск без кандидатов: `object_missing`, `object_no_location`,
+  `lot_for_pond`, `lot_start_room`, `world_start_not_finite`.
+
+Если номер причины в оригинале не установлен, строка области кончается на
+`code=unknown`.
+
+Поиск сценария без места пишет строку `PLACEMENT_SEARCH` и без
+`OPENHOOD_QUERY_TRACE`, но для одного объекта с теми же признаками не чаще
+раза в минуту. Полный
 перебор участка (восемь поворотов на клетку) бывает и у правильного поиска.
 Но девять полных переборов при загрузке сохранения P01 вызвал пробел
 OpenHood. `Sim.DoReset` ищет Симу место у входа, а делегат отклоняет каждую

@@ -6,8 +6,8 @@ use super::super::{
     with_query_cache, NativeObjectState, RangeCache, RangeRecord, Reader, READERS,
 };
 use super::{
-    depth, lot_mounted, slope_facing, Candidate, Pose, Search, Step, Unsupported, ROUTABLE,
-    SIDEWALKS, STREETS,
+    count_rejected, depth, lot_mounted, slope_facing, trace_rejected, Candidate, Pose, Search,
+    SearchLog, Step, Unsupported, ROUTABLE, SIDEWALKS, STREETS,
 };
 use crate::route_search::{
     candidate::CandidateWorld,
@@ -251,10 +251,13 @@ fn candidate(
     };
     let chosen = Cell::new((initial, point.position));
     let mut ocean = None;
+    // The rule tested last. It is the one that rejects a closed point.
+    let rule = Cell::new("world_unroutable");
     let open = point.available(
         flags,
         || {
             if flags & depth::POND != 0 {
+                rule.set("world_off_pond");
                 let pond = depth::on_pond(world, request.start, [x, z], bounds()?, initial);
                 if !Step::WorldOnPond.named(pond, about)? {
                     return Ok(false);
@@ -275,6 +278,7 @@ fn candidate(
                         world.ground_sample(xz, 0, true, false, false)
                     })
                 });
+                rule.set("world_slope");
                 let Some(slot) = Step::WorldSlope.named(slot, about)? else {
                     return Ok(false);
                 };
@@ -284,12 +288,14 @@ fn candidate(
             if custom {
                 let sample =
                     depth::Depth::probe(world, [x, z], false, bounds()?, request.lot.depth);
+                rule.set("world_depth");
                 let Some(sample) = Step::WorldDepth.named(sample, about)? else {
                     return Ok(false);
                 };
                 let slot = depth::orientation(facing, request.lot.facings, |slot| {
                     sample.fits(world, slot)
                 });
+                rule.set("world_depth_fit");
                 let Some(slot) = Step::WorldDepthFit.named(slot, about)? else {
                     return Ok(false);
                 };
@@ -300,9 +306,16 @@ fn candidate(
             Ok(true)
         },
         || Step::WorldBridge.named(world.bridge_at(x, z), about),
-        || roads.is_some_and(|data| data.on_road([x, z])),
-        || roads.is_some_and(|data| data.on_sidewalk([x, z], true)),
+        || {
+            rule.set("world_road");
+            roads.is_some_and(|data| data.on_road([x, z]))
+        },
+        || {
+            rule.set("world_sidewalk");
+            roads.is_some_and(|data| data.on_sidewalk([x, z], true))
+        },
         |_| {
+            rule.set("world_occupied");
             let (facing, at) = chosen.get();
             if let Some([low, high]) = bounds()? {
                 if custom || (high[0] - low[0]).max(high[2] - low[2]) > CLEARANCE {
@@ -319,6 +332,9 @@ fn candidate(
             Step::WorldOccupancy.covering(|| occupied(reader, &cache.extra, at), about)
         },
     )?;
+    if !open {
+        trace_rejected(rule.get(), || format!("{} point=[{x}, {z}]", about()));
+    }
     let (facing, position) = chosen.get();
     Ok(open.then_some(WorldPose {
         pose: (position, facing as f32 * angle_step()),
@@ -370,6 +386,7 @@ fn crossed_lot(
         .handle_for_guid(request.object)
         .and_then(|key| reader.world.get(key))
     else {
+        count_rejected("object_missing");
         return Ok(None);
     };
     let ground = |x, z| ground_height(reader, package, x, z);
@@ -379,19 +396,30 @@ fn crossed_lot(
     lot_mounted::Placement::new(request, package, reader, subject, &world, lot, anchor)
 }
 
-/// Dispatch the initial probe before drawing a world-space angle.
+/// Answers a script. A search without a place says why in the log.
 pub(super) fn find(
     request: Request,
     package: Option<&oh_dbpf::Package>,
+    validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
+) -> Result<Option<([f32; 3], f32)>, Unsupported> {
+    let log = SearchLog::default();
+    let result = search(&request, package, &log, validate);
+    log.end(&request, &result);
+    result
+}
+
+/// Dispatch the initial probe before drawing a world-space angle.
+pub(super) fn search(
+    request: &Request,
+    package: Option<&oh_dbpf::Package>,
+    log: &SearchLog,
     mut validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
 ) -> Result<Option<([f32; 3], f32)>, Unsupported> {
-    // Points taken from the world search so far, for the trace.
-    let probed = Cell::new(0_u32);
     let (object, flags, start) = (request.object, request.flags, request.start);
     let about = || {
         format!(
             "object={object:016X} flags={flags:#x} start={start:?} lot=none level=none candidates={}",
-            probed.get()
+            log.tried.get()
         )
     };
     let (handle, lot, extents) = {
@@ -404,6 +432,7 @@ pub(super) fn find(
             .handle_for_guid(request.object)
             .and_then(|h| reader.world.get(h))
         else {
+            log.count("object_missing");
             return Ok(None);
         };
         let package = Step::WorldPackage.named(package.ok_or(Unsupported), about)?;
@@ -412,6 +441,7 @@ pub(super) fn find(
             // The facing draw precedes the search. No finite offset can reach a
             // routable cell or a bridge from this horizontal position.
             draw_facing(false);
+            log.count("world_start_not_finite");
             return Ok(None);
         }
         let mut search = None;
@@ -422,15 +452,11 @@ pub(super) fn find(
                     .ok_or(Unsupported);
             let world = Step::WorldLotQueries.named(world, about)?;
             if let Some(lot) = Step::WorldStartLot.named(world.lot_containing(x, z), about)? {
-                search = lot_mounted::Placement::new(
-                    &request,
-                    package,
-                    reader,
-                    subject,
-                    &world,
-                    lot,
-                    request.start,
-                )?;
+                log.lot.set(Some(lot.id));
+                search = log.during(|| {
+                    let at = request.start;
+                    lot_mounted::Placement::new(request, package, reader, subject, &world, lot, at)
+                })?;
                 if search.is_none() {
                     return Ok(None);
                 }
@@ -444,7 +470,7 @@ pub(super) fn find(
     };
     let package = Step::WorldPackage.named(package.ok_or(Unsupported), about)?;
     if let Some(search) = lot {
-        return search.find(&request, package, handle, validate);
+        return search.find(request, package, handle, log, validate);
     }
     let [x0, z0, x1, z1] = Step::WorldExtents.named(extents.ok_or(Unsupported), about)?;
     let side = (x1 - x0).max(z1 - z0) as u32;
@@ -460,6 +486,7 @@ pub(super) fn find(
     let mut tried = HashSet::new();
     probes.find_placement(
         |points| {
+            let _counting = log.counting();
             // Release READERS before invoking a script that may call us again.
             let readers =
                 Step::WorldReaderLock.named(READERS.lock().map_err(|_| Unsupported), about)?;
@@ -490,16 +517,17 @@ pub(super) fn find(
                 .handle_for_guid(request.object)
                 .and_then(|key| reader.world.get(key))
             else {
+                count_rejected("object_missing");
                 return Ok(None);
             };
             let cache = ProbeCache::default();
             for [x, z] in points {
-                probed.set(probed.get() + 1);
+                log.tried.set(log.tried.get() + 1);
                 let y = world.ground_sample([x, z], 0, true, true, false);
                 let y = Step::WorldGround.named(y, about)?;
                 let anchor = [x, y, z];
                 let pose = candidate(
-                    reader, &cache, subject, &world, &request, initial, anchor, &about,
+                    reader, &cache, subject, &world, request, initial, anchor, &about,
                 )?;
                 // A crossing invokes plain lot placement with zero depth limits.
                 let crossing = if request.world_only || request.flags & depth::CUSTOM != 0 {
@@ -524,11 +552,14 @@ pub(super) fn find(
                 ocean,
             }) = probe.pose
             {
-                if Step::WorldMaterial
+                if !Step::WorldMaterial
                     .named(material(handle, package, request.flags, position), about)?
-                    && Step::WorldValidator.named(validate(position, angle), about)?
                 {
+                    log.count("material");
+                } else if Step::WorldValidator.named(validate(position, angle), about)? {
                     return Ok(Some((position, ocean.unwrap_or(angle))));
+                } else {
+                    log.count("script");
                 }
             }
             // Exhaust a lot at most once, then resume at the next world offset.
@@ -540,16 +571,21 @@ pub(super) fn find(
                         depth: [0.; 2],
                         ..request.lot
                     },
-                    ..request
+                    ..*request
                 };
+                let inner = SearchLog::default();
+                inner.lot.set(Some(id));
                 // The lot search names its own refusals.
                 let lot = Step::WorldCrossedLot.covering(
-                    || crossed_lot(&crossed, package, handle, id, anchor),
+                    || inner.during(|| crossed_lot(&crossed, package, handle, id, anchor)),
                     || format!("{} crossed={id:016X}", about()),
                 )?;
-                if let Some(search) = lot {
-                    return search.find(&crossed, package, handle, &mut validate);
-                }
+                let found = lot.map_or(Ok(None), |search| {
+                    search.find(&crossed, package, handle, &inner, &mut validate)
+                });
+                inner.trace(&crossed, &found);
+                log.absorb(inner.tried.get(), &inner.rejected.borrow());
+                return found;
             }
             Ok(None)
         },

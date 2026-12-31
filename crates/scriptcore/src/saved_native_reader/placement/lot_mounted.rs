@@ -8,8 +8,8 @@ use super::{
         IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, STAIR_LANDINGS, TEMPORARY,
         TUNNELS,
     },
-    refuse, PlacementSubject, PlacementTest, Rejected, Step, Unsupported, ALLOW_OFF_LOT, BRIDGES,
-    ROUTABLE, SIDEWALKS, STREETS,
+    refuse, trace_rejected, PlacementSubject, PlacementTest, Rejected, SearchLog, Step,
+    Unsupported, ALLOW_OFF_LOT, BRIDGES, ROUTABLE, SIDEWALKS, STREETS,
 };
 use crate::{
     roof_volumes::outline::Roofs,
@@ -183,6 +183,7 @@ impl Placement {
             }
         };
         if request.flags & depth::POND != 0 {
+            count_rejected("lot_for_pond");
             return Ok(None);
         }
         if request.flags & !LOT_FLAGS != 0 || (options.facings != 0 && options.facings & 255 == 0) {
@@ -194,6 +195,7 @@ impl Placement {
             });
         }
         if subject.location.is_none() {
+            count_rejected("object_no_location");
             return Ok(None);
         }
         let start = lot.local(anchor);
@@ -224,6 +226,7 @@ impl Placement {
             world.placement_room(lot.id, level, corner, kind)
         });
         let Some(rooms) = Step::LotStartRoom.named(rooms, about(at))? else {
+            count_rejected("lot_start_room");
             return Ok(None);
         };
         let from_pool = if level < 0 && request.flags & STAY_IN_ROOM == 0 {
@@ -275,21 +278,12 @@ impl Placement {
         request: &Request,
         package: &Package,
         handle: u32,
+        log: &SearchLog,
         validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
     ) -> Result<Option<Hit>, Unsupported> {
         let result = self.search(request, package, handle, validate);
-        self.rejected.report(|| {
-            let end = match &result {
-                Ok(Some(_)) => "found",
-                Ok(None) => "none",
-                Err(_) => "refused",
-            };
-            format!(
-                "{} candidates={} result={end}",
-                self.about(request),
-                self.tried
-            )
-        });
+        log.level.set(Some(self.level));
+        log.absorb(self.tried, &self.rejected);
         result
     }
 
@@ -362,6 +356,7 @@ impl Placement {
             about,
         )?;
         if reader.world.handle_for_guid(request.object).is_none() {
+            count_rejected("object_missing");
             return Ok(None);
         }
         let ground = |x, z| ground_height(reader, package, x, z);
@@ -404,6 +399,7 @@ impl Placement {
                 && !Step::LotLevelFloor.named(lot.floor_in_sectors(tile, base, 15), about)?;
             let level = base + i32::from(raised);
             self.subject.level = level;
+            let rejected = || format!("{} tile={tile:?} at_level={level}", about());
             let storey =
                 Step::LotStorey.named(i8::try_from(level).map_err(|_| Unsupported), about)?;
             let walls = self.walls[usize::from(raised)]
@@ -412,6 +408,7 @@ impl Placement {
                 .map_err(|_| Unsupported);
             let walls = Step::LotWalls.named(walls, about)?;
             if walls.contains(&tile) {
+                trace_rejected("tile_diagonal_wall", rejected);
                 continue;
             }
             let [x, z] = tile.map(|v| v as f32);
@@ -424,6 +421,7 @@ impl Placement {
                     about,
                 )?
             {
+                trace_rejected("tile_occupied", rejected);
                 continue;
             }
             let centre = [x + 0.5, z + 0.5];
@@ -440,6 +438,7 @@ impl Placement {
                     .iter()
                     .any(|wall| crate::save_handles::segment_crosses_wall(line, *wall));
                 if hidden {
+                    trace_rejected("tile_out_of_sight", rejected);
                     continue;
                 }
             }
@@ -447,6 +446,7 @@ impl Placement {
                 .rooms
                 .allows(|kind| world.placement_room(self.lot, level, centre, kind));
             if !Step::LotRoom.named(allowed, about)? {
+                trace_rejected("tile_other_room", rejected);
                 continue;
             }
             let point = LotPoint {
@@ -459,6 +459,7 @@ impl Placement {
                 let floor = Step::LotFloor.named(lot.floor_at(point, level, true), about)?;
                 let clear = world.placement_centre_clear(self.lot, [wx, floor, wz], level);
                 if !Step::LotCentreClear.named(clear, about)? {
+                    trace_rejected("tile_centre_blocked", rejected);
                     continue;
                 }
             }
@@ -473,6 +474,7 @@ impl Placement {
                 .map(|roofs| roofs.covers(package, centre, level, true))
                 .map_err(|_| Unsupported);
                 if Step::LotRoof.named(covered, about)? {
+                    trace_rejected("tile_under_roof", rejected);
                     continue;
                 }
             }
@@ -502,6 +504,7 @@ impl Placement {
                     request.lot.depth,
                 );
                 let Some(sample) = Step::LotDepth.named(probe, about)? else {
+                    trace_rejected("tile_depth", rejected);
                     continue;
                 };
                 Some(sample)
@@ -523,6 +526,7 @@ impl Placement {
                 if let Some(sample) = &sample {
                     let slot = if request.lot.facings == 0 { 0 } else { facing };
                     if !Step::LotDepthFit.named(sample.fits(&world, slot), about)? {
+                        trace_rejected("tile_depth_fit", rejected);
                         continue;
                     }
                 }

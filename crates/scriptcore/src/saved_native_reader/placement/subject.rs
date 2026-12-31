@@ -8,7 +8,7 @@ use super::{
     },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     product::Product,
-    refuse, trace,
+    refuse, trace, trace_rejected,
     wall_fit::WallObject,
     Unsupported, ALLOW_OFF_LOT, ROUTABLE,
 };
@@ -143,6 +143,26 @@ pub(in crate::saved_native_reader) enum Refusal {
         code: Option<(u64, u64)>,
         owner: u64,
     },
+}
+
+impl Refusal {
+    /// The name of the rule in the trace, or `None` for an area failure:
+    /// many rules end in it, and each names itself.
+    pub(super) fn rule(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::InvalidInput => "subject_input",
+            Self::Outside => "subject_outside",
+            Self::MissingLevel => "subject_no_level",
+            Self::MissingFloor(_) => "subject_no_floor",
+            Self::Overlap(_) => "subject_occupied",
+            Self::NoRoute => "subject_no_route",
+            Self::Slope => "subject_slope",
+            Self::Follower(_) => "subject_follower",
+            Self::Pond => "subject_pond",
+            Self::Material => "subject_material",
+            Self::Area { .. } => return None,
+        })
+    }
 }
 
 /// Keep the catalog and attachment checks out of the per-facing loop.
@@ -369,7 +389,13 @@ impl PlacementSubject {
     ) -> Result<Option<Refusal>, Unsupported> {
         match self.refusal_alone(world, test, holder)? {
             None => self.held_refusal(world, test),
-            refusal => Ok(refusal),
+            Some(refusal) => {
+                // An area failure was named where its rule is known.
+                if let Some(rule) = refusal.rule() {
+                    trace_rejected(rule, || format!("{} {refusal:?}", self.about(&test)));
+                }
+                Ok(Some(refusal))
+            }
         }
     }
 
@@ -407,6 +433,9 @@ impl PlacementSubject {
             let [x, y, z] = pose.position;
             let point = LotPoint { x, y, z };
             if !lot.contains(point) {
+                trace_rejected("held_outside", || {
+                    format!("{} held={guid:016X}", self.about(&test))
+                });
                 return Ok(Some(Refusal::Outside));
             }
             let level = answered("held_level", lot.floor_level(point), about)?;
@@ -474,6 +503,9 @@ impl PlacementSubject {
                 let platform = lot.deck.fountain(test.local, level);
                 answered("whole_platform", platform, about)?
             };
+            if platform {
+                trace_rejected("whole_platform", about);
+            }
             return Ok(platform.then_some(Refusal::Area {
                 code: Some((0xf2, 0)),
                 owner: self.owner,
@@ -505,6 +537,7 @@ impl PlacementSubject {
         }
         let platform = test.on_one_platform(lot, level, &touched);
         if !answered("subject_platform", platform, about)? {
+            trace_rejected("subject_on_platform", about);
             return Ok(Some(Refusal::Area {
                 code: None,
                 owner: self.owner,
@@ -517,6 +550,7 @@ impl PlacementSubject {
                 Ok(Crossing::Unread(_)) | Err(Unsupported) => return refuse("subject_held", about),
             };
             if let Some(code) = code {
+                trace_rejected("subject_behind_wall", about);
                 let owner = self.owner;
                 return Ok(Some(Refusal::Area { code, owner }));
             }

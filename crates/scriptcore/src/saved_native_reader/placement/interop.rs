@@ -76,6 +76,14 @@ pub(crate) unsafe fn find_good_location(
     }
 }
 
+/// The line of a search that ends before its first candidate.
+fn unstarted(step: Step, about: &str) -> String {
+    format!(
+        "PLACEMENT_SEARCH {about} result=refused refusal={}",
+        step.name()
+    )
+}
+
 /// The export name selects the representation before any pointer is read.
 pub(crate) enum PlacementCall {
     /// The redirected Mono import: a counted exclusion array.
@@ -139,6 +147,7 @@ pub(crate) unsafe fn find_at_depth(
     };
     let Some(ids) = ids else {
         Step::IgnoredArray.report(about);
+        super::no_place(object, flags, || unstarted(Step::IgnoredArray, &about()));
         super::super::record_unimplemented(entry);
         return 0;
     };
@@ -147,6 +156,7 @@ pub(crate) unsafe fn find_at_depth(
     let adapted = if from_interface {
         let Some(lease) = (unsafe { crate::native::delegate::Placement::borrow(check) }) else {
             Step::ValidatorLease.report(about);
+            super::no_place(object, flags, || unstarted(Step::ValidatorLease, &about()));
             super::super::record_unimplemented(entry);
             return 0;
         };
