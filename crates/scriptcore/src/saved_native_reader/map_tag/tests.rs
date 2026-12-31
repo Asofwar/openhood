@@ -323,7 +323,7 @@ fn a_catalog_refresh_uses_its_new_key_and_preserves_the_box_when_the_proxy_is_mi
             saved,
             Some(VisualBinding::RefreshPrimary),
             Some(old),
-            || Ok(primary),
+            || Ok(Some(primary)),
             |proxy| {
                 assert_eq!(proxy, PROXY);
                 Ok(loaded)
@@ -331,6 +331,22 @@ fn a_catalog_refresh_uses_its_new_key_and_preserves_the_box_when_the_proxy_is_mi
         )?;
         assert_eq!(bounds, loaded.unwrap_or(saved.corners));
     }
+    // A product that no package has names no proxy. One that is there but
+    // names none stays an error.
+    let product = Tgi {
+        type_id: oh_formats::types::OBJK,
+        ..PROXY
+    };
+    let unproductive = refreshed_proxy(product, &mut |_| Ok(Some(vec![0; 4].into())));
+    assert!(unproductive.is_err());
+    let bounds = restored_bounds(
+        saved,
+        Some(VisualBinding::RefreshPrimary),
+        Some(old),
+        || refreshed_proxy(product, &mut |_| Ok(None)),
+        |_| unreachable!(),
+    )?;
+    assert_eq!(bounds, saved.corners);
     assert!(restored_bounds(
         saved,
         Some(VisualBinding::Unresolved),

@@ -74,17 +74,18 @@ pub(super) fn model_state(key: Option<Tgi>) -> u8 {
 }
 
 /// On scene entry the model only reloads the proxy if its state requests
-/// it or the catalog was refreshed. A missing proxy keeps the saved box.
+/// it or the catalog was refreshed. A missing proxy keeps the saved box, and
+/// so does a product that no package has.
 fn restored_bounds(
     saved: ModelBounds,
     binding: Option<VisualBinding>,
     model: Option<Tgi>,
-    catalog: impl FnOnce() -> Result<Tgi>,
+    catalog: impl FnOnce() -> Result<Option<Tgi>>,
     load: impl FnOnce(Tgi) -> Result<Option<Bounds>>,
 ) -> Result<Bounds> {
     let key = match binding {
         Some(VisualBinding::Unresolved) => return Err(anyhow!("ambiguous model signatures")),
-        Some(VisualBinding::RefreshPrimary) => Some(catalog()?),
+        Some(VisualBinding::RefreshPrimary) => catalog()?,
         _ if saved.proxy_state == u8::MAX => model,
         _ => None,
     };
@@ -144,7 +145,7 @@ type Remembered<T> = RefCell<HashMap<Tgi, Option<T>>>;
 /// measure these objects as often as the others.
 #[derive(Default)]
 pub(super) struct RefreshedBoxes {
-    proxies: Remembered<Tgi>,
+    proxies: Remembered<Option<Tgi>>,
     bounds: Remembered<Option<Bounds>>,
 }
 
@@ -167,6 +168,15 @@ fn remember<T: Copy>(
         cache.borrow_mut().insert(key, known);
     }
     result
+}
+
+/// The proxy the catalog gives a refreshed object, `None` when no package has
+/// its product.
+fn refreshed_proxy(catalog: Tgi, mut read: &mut Lookup<'_>) -> Result<Option<Tgi>> {
+    if read(catalog)?.is_none() {
+        return Ok(None);
+    }
+    crate::time_controller::catalog_proxy(catalog, &mut read).map(Some)
 }
 
 /// The box the scene queries measure an object by.
@@ -197,7 +207,7 @@ pub(crate) fn local_bounds(
                     &reader.refreshed_boxes.proxies,
                     catalog,
                     &mut crate::object_factory::saved_or_catalog,
-                    |mut read| crate::time_controller::catalog_proxy(catalog, &mut read),
+                    |read| refreshed_proxy(catalog, read),
                 )
             },
             |key| {
