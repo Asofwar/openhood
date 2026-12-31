@@ -3,6 +3,8 @@
 
 mod ground;
 mod motion;
+#[cfg(test)]
+pub(crate) mod pass_speed;
 mod phase;
 mod pose_rates;
 mod queue;

@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use oh_anim::{
     look_at::{Parameters, State},
     slope::Slope,
+    Skeleton, Transform,
 };
 use oh_dbpf::Tgi;
 
@@ -82,8 +83,9 @@ impl Motion {
             self.translations = Arc::default();
             return Ok(());
         }
-        let updates = look_target::with_pose(reader, owner, |skeleton, pose| {
-            let mut local = pose.local().to_vec();
+        let whole = lean.is_some();
+        let mut turn = |skeleton: &Skeleton, pose: &[Transform]| {
+            let mut local = pose.to_vec();
             if let Some((body, slope)) = lean {
                 slope.apply(body, skeleton, &mut local)?;
             }
@@ -93,7 +95,7 @@ impl Motion {
             }
             let mut rotations = Vec::new();
             let mut translations = Vec::new();
-            for (i, (previous, next)) in pose.local().iter().zip(local).enumerate() {
+            for (i, (previous, next)) in pose.iter().zip(local).enumerate() {
                 if previous.rotation != next.rotation {
                     rotations.push(JointRotationV1 {
                         index: u32::try_from(i)?,
@@ -108,7 +110,13 @@ impl Motion {
                 }
             }
             Ok((rotations, translations))
-        })?;
+        };
+        // A slope bends more joints than a look.
+        let updates = if whole {
+            look_target::with_pose(reader, owner, |skeleton, pose| turn(skeleton, pose.local()))?
+        } else {
+            look_target::with_look(reader, owner, turn)?
+        };
         if let Some((state, ..)) = gaze {
             self.state = Some(state);
         }

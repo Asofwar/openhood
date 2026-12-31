@@ -25,6 +25,8 @@ pub(in crate::saved_native_reader) struct Binding {
     model: Weak<Model>,
     pub(in crate::saved_native_reader) skeleton: Skeleton,
     adjustments: Vec<(BoneDelta, f32)>,
+    /// The joints that a look needs.
+    look: Vec<bool>,
     playing: pose::Playing,
     last: Option<Sample>,
 }
@@ -63,9 +65,10 @@ impl Binding {
             parent,
             rig,
             model: Arc::downgrade(model),
+            look: oh_anim::look_at::joints(&skeleton),
             skeleton,
             adjustments,
-            playing: pose::Playing::default(),
+            playing: pose::Playing::of_packages(rig),
             last: None,
         })
     }
@@ -87,6 +90,16 @@ impl Binding {
         playing: &mut pose::Playing,
     ) -> Result<oh_anim::Pose> {
         playing.sample_pose(&self.skeleton, tracks, &self.adjustments, read)
+    }
+
+    /// The local part of [`Self::full_pose`] for the joints that a look
+    /// needs. The others stay at rest.
+    pub(in crate::saved_native_reader) fn look_pose(
+        &self,
+        tracks: &[SimSampleV1],
+        playing: &mut pose::Playing,
+    ) -> Result<Vec<oh_anim::Transform>> {
+        playing.sample_joints(&self.skeleton, tracks, &self.adjustments, &self.look, read)
     }
 
     fn sample<'a>(
@@ -273,6 +286,7 @@ mod tests {
                 },
                 0.25,
             )],
+            look: Vec::new(),
             playing: pose::Playing::default(),
             last: None,
         };

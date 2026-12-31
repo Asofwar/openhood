@@ -164,6 +164,32 @@ impl Rig {
         };
         Some(Self { spine, head, neck })
     }
+
+    fn slots(&self) -> Vec<usize> {
+        let mut slots = vec![self.spine, self.head];
+        match self.neck {
+            Neck::Single {
+                slot,
+                eye_area,
+                eyes,
+            } => {
+                slots.extend([slot, eye_area]);
+                slots.extend(eyes.into_iter().flatten());
+            }
+            Neck::Chain { slots: neck, eyes } => {
+                slots.extend(neck);
+                slots.extend(eyes);
+            }
+        }
+        slots
+    }
+}
+
+/// The joints whose sampled pose [`State::apply`] depends on, by their slots.
+/// It neither uses nor changes any other, which may stay at rest.
+pub fn joints(skeleton: &Skeleton) -> Vec<bool> {
+    let slots = Rig::resolve(skeleton).map(|rig| rig.slots());
+    skeleton.needed(slots.unwrap_or_default())
 }
 
 // Evaluate only the affected paths. A parent composes scale and orientation
