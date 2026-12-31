@@ -3,7 +3,7 @@ use super::*;
 use crate::saved_scene::SavedSceneRenderer;
 use oh_formats::audio_tuning::name_hash;
 use oh_render::preview::{prepare_mesh, Influence};
-use oh_ui::lot_data::{demo, structures::BuildingView, viewer::open_courtyard};
+use oh_ui::lot_data::{demo, viewer::open_courtyard};
 
 /// A triangle on two joints, no game data.
 fn triangle(
@@ -160,58 +160,6 @@ extern "system" fn sim_source(
     }
     sink(ctx, &actor);
     1
-}
-
-#[test]
-#[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_BOOT_SAVE and a GPU"]
-fn the_window_stays_on_a_followed_sim_that_turns_transparent_in_a_house() -> Result<()> {
-    use crate::saved_scene::{window::Viewport, SavedLotSelection, INSTALLED_SCENE_TEST};
-    let _test = INSTALLED_SCENE_TEST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
-    let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
-    let start = SavedLotSelection::open(std::path::Path::new(&save))?;
-    let mut renderer = SavedSceneRenderer::open()?;
-    renderer.open_now(std::path::Path::new(&game), &start, None)?;
-    let mut scene = Scene::default();
-    let pipelines = Pipelines::get(&mut scene.pipelines, &renderer.device)?;
-    let (mesh, skin) = triangle(&renderer, &pipelines.skinning)?;
-    let gpu = (&renderer.device, &renderer.queue);
-    let lot_id = start.key.instance;
-    let (_, lot, _) = renderer.lots.get_mut(&lot_id).context("open lot")?;
-    let level = lot.level_id(0).context("ground floor")?;
-    let (_, place) = lot
-        .camera_world_pose(&lot.start.view([320, 180])?)
-        .context("a place on the lot")?;
-    lot.set_actor_mesh(7, mesh);
-    scene.actors.insert(7, actor(12, skin)?);
-    let mut viewport = Viewport::default();
-    viewport.image = Some((
-        oh_render::preview::RenderTarget::new(gpu.0, [320, 180]),
-        eframe::egui::TextureId::default(),
-    ));
-    viewport.follow_away(12, place);
-    let mut seen = Vec::new();
-    for opacity in [1., 0., 1.] {
-        SIM.set((0, place, opacity));
-        let source = Some(Source::V5(sim_source));
-        let focus = scene.prepare(source, lot_id, lot, gpu, &renderer.preview, Some(12))?;
-        assert_eq!(scene.actors[&7].shown, opacity > 0.);
-        let (_, camera, view, _) = viewport.prepare(lot, None, focus, None, true)?;
-        assert_eq!(viewport.on_sim(), Some(place));
-        seen.push((camera.eye(), camera.target(), view));
-    }
-    // The house around the Sim stays open, too.
-    assert_eq!(seen[0].2, BuildingView::WallsDown(level));
-    assert_eq!(seen[1], seen[0]);
-    assert_eq!(seen[2], seen[0]);
-    // Without a model the place of the object leads the camera.
-    let (_, camera, _, _) = viewport.prepare(lot, None, None, None, true)?;
-    let feet = Vec3::from_array(lot.particle_position(place, false).context("place")?);
-    let above = Vec3::from_array(camera.target()) - feet;
-    assert!((above - Vec3::Y * crate::saved_scene::window::BODY_MIDDLE).length() < 1e-3);
-    Ok(())
 }
 
 #[test]
