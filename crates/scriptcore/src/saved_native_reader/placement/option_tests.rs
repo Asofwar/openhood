@@ -225,6 +225,34 @@ fn a_discouraging_area_is_skipped_only_on_request() {
     });
 }
 
+/// Worlds place products that no package has. The original leaves such an
+/// object out of the test, whatever its areas say.
+#[test]
+fn an_object_whose_product_is_missing_takes_no_place() {
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    for intersection in [0, 0x100, 0x200] {
+        with_lot(|_| {
+            let jig = jig(FREE_MODEL);
+            let other = scripted_neighbour(MOVABLE_MODEL, [1., 0.], 0.3);
+            let mut own = area(5, 0.3, 1);
+            own.intersection = intersection;
+            placed_areas(other, vec![own]);
+            for object in [jig, 7] {
+                assert_eq!(pose_answer(object, 0, SPOT), NO);
+            }
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let mut catalogs = reader.resources().catalogs.borrow_mut();
+            catalogs.insert(MOVABLE_MODEL, None);
+            drop(catalogs);
+            drop(readers);
+            for object in [jig, 7] {
+                assert_eq!(pose_answer(object, 0, SPOT), YES, "{intersection:#x}");
+            }
+        });
+    }
+}
+
 /// Saved steps within level 0 over x..x + 1 and z 0..3.
 fn level_flight(x: f32) -> Vec<u8> {
     let mut bytes = words(&[6, 1, 42]);

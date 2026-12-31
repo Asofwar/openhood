@@ -2026,8 +2026,11 @@ fn other_object(
     if skip_helper && is_platform_helper(key) {
         return Ok(Other::Skip);
     }
-    let Ok(Some(catalog)) = world.catalog(id) else {
-        return Ok(Other::Unknown("catalog"));
+    let catalog = match world.catalog(id) {
+        Ok(Some(catalog)) => catalog,
+        // A product that no package has is not tested.
+        Ok(None) => return Ok(Other::Skip),
+        Err(_) => return Ok(Other::Unknown("catalog")),
     };
     let product = Product::words(&catalog);
     let categories = product.categories;
@@ -2175,9 +2178,16 @@ fn apart(subject: Bounds, other: Bounds, raised: bool, door: bool) -> bool {
 
 /// Whether an object in a slot takes part in the overlap check: its catalog
 /// or its slot says so. A parent without this slot, as a bone, never does.
-fn slot_child_counts(reader: &Reader, child: &NativeObjectState, objd: &[u8]) -> Option<bool> {
-    if objd::slot_placement_flags(objd).ok()? & 0x800_0000 != 0 {
-        return Some(true);
+fn slot_child_counts(
+    reader: &Reader,
+    child: &NativeObjectState,
+    objd: Option<&[u8]>,
+) -> Option<bool> {
+    // Without a catalog entry the slot alone decides.
+    if let Some(objd) = objd {
+        if objd::slot_placement_flags(objd).ok()? & 0x800_0000 != 0 {
+            return Some(true);
+        }
     }
     let parent = child.transform?.parent?;
     let holder = reader
@@ -2204,8 +2214,8 @@ pub(crate) fn idle_in_slot(reader: &Reader, id: u64) -> Option<bool> {
     let Some(key) = state.catalog.filter(|key| key.type_id == types::OBJD) else {
         return Some(true);
     };
-    let data = crate::object_factory::saved_or_catalog(key).ok()??;
-    Some(!slot_child_counts(reader, state, &data)?)
+    let data = crate::object_factory::saved_or_catalog(key).ok()?;
+    Some(!slot_child_counts(reader, state, data.as_deref())?)
 }
 
 /// Whether the storeys above leave a corner free outside any roof: `high` is

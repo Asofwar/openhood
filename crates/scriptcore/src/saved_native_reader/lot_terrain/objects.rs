@@ -569,11 +569,14 @@ fn rest(reader: &Reader, object: &NativeObjectState, uneven: bool) -> Rest {
     if object.spatial.tree {
         return Rest::Planted;
     }
-    let Some(key) = object.catalog.filter(|key| key.type_id == types::OBJD) else {
-        return if uneven { Rest::Ground } else { Rest::Stays };
+    let key = object.catalog.filter(|key| key.type_id == types::OBJD);
+    let data = match key.map(crate::object_factory::saved_or_catalog) {
+        // Without an entry in the catalog only the ground counts, no post.
+        None | Some(Ok(None)) => return if uneven { Rest::Ground } else { Rest::Stays },
+        Some(Ok(Some(data))) => data,
+        Some(Err(_)) => return Rest::Unknown("catalog"),
     };
-    let data = crate::object_factory::saved_or_catalog(key).ok().flatten();
-    let Some(product) = data.and_then(|data| objd::catalog_entry(&data).ok()) else {
+    let Ok(product) = objd::catalog_entry(&data) else {
         return Rest::Unknown("catalog");
     };
     let categories = CatalogPlacement {

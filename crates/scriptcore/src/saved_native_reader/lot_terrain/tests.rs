@@ -682,6 +682,36 @@ fn an_object_on_a_fence_keeps_to_the_top_of_its_post() -> Result<()> {
     Ok(())
 }
 
+/// Without its product an object that can stand on a slope still follows the
+/// ground, and one that needs level ground still refuses the edit.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH to look in all packages"]
+fn an_object_whose_product_is_missing_follows_the_ground() -> Result<()> {
+    const LOOSE: u64 = 51;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let missing = Tgi {
+        instance: 0xDEAD_BEEF_0BAD_F00D,
+        ..product([0; 6]).0
+    };
+    assert!(crate::object_factory::saved_or_catalog(missing)?.is_none());
+    let mut loose = object(LOOSE, [2.5, 2.5], 0., 0);
+    loose.catalog = Some(missing);
+    let reader = mount_with(vec![loose])?;
+    give_area(LOOSE, true);
+    set_height(ID, 2., 2., 6.);
+    let ground = level_height(2.5, 2.5, 0);
+    assert!(ground > 5.);
+    assert!((height(LOOSE) - ground).abs() < 0.001);
+    give_area(LOOSE, false);
+    set_height(ID, 2., 2., 7.);
+    assert_eq!(level_height(2.5, 2.5, 0), ground);
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 /// Such an object stands where the ground meets the wall half a metre behind
 /// it, unless it is turned to a corner of the grid. One that hangs there keeps
 /// its height over that point.

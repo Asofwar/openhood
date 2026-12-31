@@ -1113,7 +1113,8 @@ impl SavedSearchWorld<'_> {
                 // when `other` selects the routing areas for the overlap.
                 return Ok((!object.projection.tile_exempt).then_some(object.owner));
             }
-            if self.skipped(object, area, skip)?
+            if self.lacks_product(object.owner)
+                || self.skipped(object, area, skip)?
                 || self.idle_in_slot(object.owner).ok_or(Unsupported)?
             {
                 return Ok(None);
@@ -1153,7 +1154,10 @@ impl SavedSearchWorld<'_> {
     ) -> Result<Vec<u64>, Unsupported> {
         self.intersections(lot, polygon, level, false, other, |object, area| {
             let mask = area.intersection;
-            if ignore(object.owner) || self.skipped(object, area, skip)? {
+            if ignore(object.owner)
+                || self.lacks_product(object.owner)
+                || self.skipped(object, area, skip)?
+            {
                 return Ok(None);
             }
             if mask & 0x80 != 0 && self.stacked(object.owner, skip.subject)? {

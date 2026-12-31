@@ -509,9 +509,13 @@ fn shown_price(key: Tgi, object: &objd::Object) -> f32 {
 }
 
 /// What the tools charge for an object or for one unit of a building product.
+/// An object that is not in the catalog costs nothing.
 pub(crate) fn object_price(key: Tgi) -> Option<f32> {
     let product = match key.type_id {
-        types::OBJD | types::OBJK => resolve(key).ok().flatten()?,
+        types::OBJD | types::OBJK => match resolve(key).ok()? {
+            Some(product) => product,
+            None => return Some(0.),
+        },
         _ => lists::building_product(key)?,
     };
     Some(shown_price(product.key, &product.object))
