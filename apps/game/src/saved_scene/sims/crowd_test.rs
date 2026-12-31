@@ -554,9 +554,9 @@ fn a_portrait_without_memory_comes_when_there_is_some() -> Result<()> {
 #[ignore = "requires a local wgpu adapter, no game data"]
 fn maps_that_do_not_fit_together_are_composed_one_after_another() -> Result<()> {
     let _alone = alone();
-    // Each of the four maps keeps 4 MiB and needs 12 more until it is done:
-    // 28 for the last one after the others, 32 for any two at once.
-    let stage = Stage::open(28 * MIB)?;
+    // Each of the four maps keeps FULL and needs 12 MiB more until it is done:
+    // that much for the last one after the others, more for any two at once.
+    let stage = Stage::open(4 * FULL + (12 << 20))?;
     let mut look = model(1)?.appearance;
     let first = look.materials[0];
     look.materials = (0..4)
