@@ -123,7 +123,7 @@ pub const GET_OBJECT_POSITION_SYMBOL_V1: &[u8] = b"openhood_object_position_v1\0
 #[repr(C)]
 pub struct CameraBoundsV2 {
     /// Nearest and farthest distance to the target. Both are the distance of
-    /// the map while the map view is on.
+    /// the map while the view is there or on its way.
     pub distances: [f32; 2],
     /// Lowest and highest slope of the view at its distance, in radians, and
     /// the one from which on only the view goes up and the eye stays.

@@ -121,15 +121,55 @@ fn the_keys_turn_the_map_and_do_not_bring_it_nearer() {
     });
 }
 
+#[test]
+fn a_key_does_not_throw_a_view_near_the_ground_back_to_the_map() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        // The window went to the selected Sim, and the player walked on.
+        show([0., 0., 30.], [0.; 3]);
+        camera::motion::set(YAW_RIGHT, 1);
+        frame(0.01);
+        frame(0.01);
+        assert!(reader(|r| r.camera_map));
+        assert_near(game().eye, [0., 0., 30.], 2.);
+        camera::motion::set(YAW_RIGHT, 0);
+        camera::motion::set(ZOOM_IN, 1);
+        frame(0.1);
+        assert!(transition::separation(game().eye, [0.; 3]) < 29.);
+    });
+}
+
 /// The distances between which the wheel moves the window's camera.
 fn reach() -> [f32; 2] {
+    reach_from(game())
+}
+
+fn reach_from(view: SavedCameraView) -> [f32; 2] {
     let mut bounds = crate::saved_camera::CameraBoundsV2::default();
     let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v2(
-        Some(&game()),
+        Some(&view),
         Some(&mut bounds),
     );
     assert_eq!(status, 1);
     bounds.distances
+}
+
+#[test]
+fn the_wheel_works_at_a_sim_the_window_shows_while_the_map_is_open() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        // The place from which the window looks at the selected Sim.
+        let sim = SavedCameraView {
+            eye: [0., 2.75, 4.5],
+            target: [0.; 3],
+        };
+        assert_eq!(reach_from(sim), [2., 16.]);
+        assert_eq!(reach(), [80., 80.]);
+    });
 }
 
 #[test]
