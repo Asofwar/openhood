@@ -919,7 +919,7 @@ pub(super) mod tests {
         super::super::portrait_sims(&[guid]);
         // And the window, which asks for the bounds of its camera every frame.
         let view = crate::saved_camera::SavedCameraView::default();
-        super::super::ambience::openhood_camera_bounds_v1(Some(&view), Some(&mut <_>::default()));
+        super::super::ambience::openhood_camera_bounds_v2(Some(&view), Some(&mut <_>::default()));
         assert_eq!(super::super::READERS.writes(), writes);
         const KEY: &str = "R20 batch test";
         let first = PortalQuery {

@@ -27,6 +27,11 @@ pub(crate) fn rotate(enabled: i8) {
 }
 
 impl Motion {
+    #[cfg(test)]
+    pub(super) fn running(&self) -> [f32; 3] {
+        self.rate
+    }
+
     fn input(&mut self, t: &[f32], dt: f32, [x, y]: [f32; 2], flips: [bool; 2]) -> [f32; 3] {
         let axis = |positive: u32, negative: u32| {
             f32::from(u8::from(self.flags & positive != 0))
@@ -81,15 +86,39 @@ impl Motion {
     }
 }
 
-pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
-    if reader.camera_controls.locked || dt <= 0. || !dt.is_finite() {
+/// What one click of the wheel does to the distance: the way in and out at the
+/// nearest distance, and the growth of both for each metre beyond it.
+///
+/// A click is an eighth of a second at the speed of the mouse. The camera then
+/// rolls on from that speed and stops below a tenth.
+pub(in crate::saved_native_reader) fn wheel(t: &[f32]) -> Option<[f32; 3]> {
+    if t.len() != 95 || !(t[42] > 0. && t[42] < 1.) || t[49] <= 0. || t[52] <= t[49] {
         return None;
     }
+    let way = |speed: f32| 0.125 * speed + (speed - 0.1).max(0.) / -t[42].ln();
+    let wheel = [way(t[10]), way(t[18]), (t[44] - 1.) / (t[52] - t[49])];
+    wheel
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.)
+        .then_some(wheel)
+}
+
+/// Returns whether the player has left the followed object, and an arrival at
+/// the limit of the regular distance or a departure from it.
+pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> (bool, Option<bool>) {
+    let state = &reader.camera_controls;
+    let motion = &state.motion;
+    let idle = motion.flags & 63 == 0 && motion.rate == [0.; 3] && delta == [0.; 2];
+    if state.locked || dt <= 0. || !dt.is_finite() || idle {
+        return (false, None);
+    }
+    let left = super::take_player_view(reader);
+    (left, turn(reader, dt, delta))
+}
+
+fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
     let state = &mut reader.camera_controls;
     let motion = &mut state.motion;
-    if motion.flags & 63 == 0 && motion.rate == [0.; 3] && delta == [0.; 2] {
-        return None;
-    }
     let tuning = reader.camera_tuning.get(&0)?;
     let t = tuning.values.as_slice();
     if t.len() != 95
@@ -112,7 +141,9 @@ pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<b
         t[51]
     };
     let speed = motion.zoom(t, current, limit, speed);
-    let zoom = if reader.camera_map && !state.plop {
+    // With the wheel the player can come nearer without leaving the map mode.
+    let on_map = reader.camera_transition.active() || current + 2. > limit;
+    let zoom = if reader.camera_map && !state.plop && on_map {
         limit
     } else {
         (current + speed * dt).clamp(t[49], limit)
@@ -144,6 +175,37 @@ mod tests {
         assert_eq!(motion.input(&t, 1., [0.; 2], [false; 2]), [0., -3., 0.]);
         motion.flags &= !32;
         assert_eq!(motion.input(&t, 1., [0.; 2], [true, true]), [-2., 3., 0.]);
+    }
+
+    /// Runs the camera itself: the click is one frame long, then it rolls on.
+    #[test]
+    fn a_click_of_the_wheel_goes_as_far_as_the_camera_rolls() {
+        let mut t = [0.; 95];
+        (t[10], t[18], t[14], t[22]) = (0.6, 0.8, 1.5, 1.5);
+        (t[41], t[42], t[44]) = (0.01, 0.05, 900.);
+        (t[49], t[51], t[52]) = (3., 110., 750.);
+        let [near, out, growth] = wheel(&t).unwrap();
+        const DT: f32 = 1e-3;
+        for (way, sign, speed) in [(near, -1., t[10]), (out, 1., t[18])] {
+            for from in [10_f32, 40.] {
+                let mut distance = from;
+                let mut motion = Motion::default();
+                motion.rate[2] = sign * 0.125 * speed / DT;
+                distance += motion.zoom(&t, distance, t[51], motion.rate[2]) * DT;
+                while motion.rate[2].abs() > 0.1 {
+                    let [_, _, speed] = motion.input(&t, DT, [0.; 2], [false; 2]);
+                    distance += motion.zoom(&t, distance, t[51], speed) * DT;
+                }
+                let base = from - t[49] + 1. / growth;
+                let expected = from + base * ((sign * growth * way).exp() - 1.);
+                assert!(
+                    (distance - expected).abs() < 0.02 * (from - expected).abs(),
+                    "{from}: {distance} is not {expected}"
+                );
+            }
+        }
+        t[42] = 1.;
+        assert!(wheel(&t).is_none());
     }
 
     #[test]
