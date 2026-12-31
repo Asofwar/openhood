@@ -452,6 +452,67 @@ mod tests {
         Ok(())
     }
 
+    /// A car of the traffic leaves from any point of the streets to a hidden
+    /// place 100 m away. Some streets run through a lot. Set
+    /// `OPENHOOD_TEST_WORLD` as above.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn a_car_finds_a_street_in_every_installed_world() -> Result<()> {
+        use crate::saved_native_reader::offscreen_road;
+        const OBJD: u32 = 0x319E_4F1D;
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        resources::configure_for_tests()?;
+        let folder = |name| std::env::var_os(name).map(PathBuf::from).context(name);
+        let mut paths = Vec::new();
+        worlds(&folder("OPENHOOD_GAME_DIR")?, &mut paths)?;
+        worlds(
+            &folder("OPENHOOD_USER_DIR")?.join("InstalledWorlds"),
+            &mut paths,
+        )?;
+        paths.sort();
+        let only = std::env::var("OPENHOOD_TEST_WORLD").unwrap_or_default();
+        let sedan = resources::guid_by_name(Some("CarServiceSedan"));
+        let sedan = resources::player_vfs()?.instance_matches(OBJD, sedan);
+        let sedan = sedan.first().context("no service car")?.tgi();
+        let (mut searched, mut refused) = (0, Vec::new());
+        for path in paths {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            if !name.contains(&only) {
+                continue;
+            }
+            let package = Arc::new(oh_dbpf::Package::open(&path)?);
+            let key = crate::save_slot::SAVE_OBJECTS_KEY;
+            let entry = package.entries().iter().find(|entry| entry.tgi == key);
+            let bytes = package.read(entry.context("no script graph")?)?;
+            let world = stage(&package, Some(&name), &save_objects::parse(&bytes)?)?;
+            let identity = Some(crate::world_name::for_world(&package, &name)?);
+            let _mount = save_resource_scope::mount_saved_world(package.clone(), identity, None)?;
+            world.reader.initialize_grid(&package, identity)?;
+            world.reader.shape_decks();
+            let car = crate::object_factory::create_without_script(sedan).context("no car")?;
+            let (mut found, mut nowhere, mut on_lots) = (0, 0, 0);
+            for at in offscreen_road::street_points() {
+                match offscreen_road::object_place(car, at, 0, 100.) {
+                    Some(Some(place)) => {
+                        found += 1;
+                        on_lots += usize::from(offscreen_road::inside_a_lot(place));
+                    }
+                    Some(None) => nowhere += 1,
+                    None => refused.push(format!("{name}: {at:?}")),
+                }
+            }
+            println!(
+                "STREETS\t{name}\t{found} found\t{on_lots} on lots\t{nowhere} without a place"
+            );
+            ensure!(found > 0 || nowhere == 0, "{name}: no place at all");
+            searched += found + nowhere;
+        }
+        ensure!(searched > 0 && refused.is_empty(), "refused: {refused:#?}");
+        Ok(())
+    }
+
     /// The speedboat of the played household in the sessions of 28 December.
     /// Its shape in the world file is a contour that a script takes away when
     /// the boat casts off. Afterwards routes near that place were refused.
