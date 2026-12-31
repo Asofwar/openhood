@@ -152,3 +152,37 @@ pub type VisitParticleFrameV7 = extern "C" fn(
     *mut c_void,
 ) -> isize;
 pub const SYMBOL_V7: &[u8] = b"openhood_visit_particle_frame_v7\0";
+
+/// The material of a sprite that bends the scene behind it. The packet of the
+/// sprite carries its diffuse map. The pixels are RGBA, borrowed for one call.
+#[repr(C)]
+pub struct ParticleFluidV1 {
+    pub normal_instance: u64,
+    pub normal_width: u32,
+    pub normal_height: u32,
+    pub normal_pixels: *const u8,
+    pub normal_pixel_bytes: usize,
+    pub alpha_cutoff: f32,
+    pub clip_alpha_opacity: f32,
+    pub specular_scale: f32,
+    pub refraction_distortion_scale: f32,
+    pub edge_darkening: f32,
+    pub multiply_value: f32,
+    pub additive_value: f32,
+}
+
+/// V8 adds the refractive material of a sprite, null for any other one.
+pub type ParticleVisitorV7 = extern "C" fn(
+    *mut c_void,
+    *const ParticlePacketV4,
+    *const ParticleImageV1,
+    i32,
+    *const ParticleFluidV1,
+);
+pub type VisitParticleFrameV8 = extern "C" fn(
+    Option<ParticleVisitorV7>,
+    Option<TimedModelVisitorV1>,
+    Option<MosaicVisitorV1>,
+    *mut c_void,
+) -> isize;
+pub const SYMBOL_V8: &[u8] = b"openhood_visit_particle_frame_v8\0";

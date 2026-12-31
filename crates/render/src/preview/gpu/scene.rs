@@ -30,7 +30,7 @@ pub use occults::OccultSurface;
 pub(super) use occults::{garment_layout, Occult};
 mod particles;
 pub use particles::{
-    ParticleBlend, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    ParticleBlend, ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
     ParticleVelocityBasis,
 };
 mod plants;
@@ -203,6 +203,7 @@ struct Refraction {
     pools: Option<pools::PoolPass>,
     ghosts: Option<ghosts::GhostPass>,
     indicators: Option<indicator::IndicatorPass>,
+    fluids: Option<particles::fluid::FluidPass>,
 }
 
 impl SceneRenderer {
@@ -715,7 +716,9 @@ impl SceneRenderer {
         for (_, water) in &seas {
             water.prepare(queue, camera, direction);
         }
-        let refract = !(effects.indicators.is_empty() && ghosts.is_empty() && pools.is_empty());
+        let fluids = effects.particles.is_some_and(ParticlePass::refracts);
+        let refract =
+            fluids || !(effects.indicators.is_empty() && ghosts.is_empty() && pools.is_empty());
         {
             let mut pass = scene_pass(
                 &mut encoder,
@@ -834,7 +837,7 @@ impl SceneRenderer {
                 falling.draw(gpu, &mut pass, preview, rain, lighting.as_ref())?;
             }
             if let Some(particles) = effects.particles.filter(|_| !refract) {
-                particles.draw(&mut pass);
+                particles.draw(&mut pass, None)?;
             }
         }
         if refract {
@@ -848,11 +851,13 @@ impl SceneRenderer {
                 pools: pool_pass,
                 ghosts: ghost_pass,
                 indicators: indicator_pass,
+                fluids: fluid_pass,
             } = cache.get_or_insert_with(|| Refraction {
                 snapshot: snapshot::Snapshot::new(device),
                 pools: None,
                 ghosts: None,
                 indicators: None,
+                fluids: None,
             });
             let ghost_pass = (!ghosts.is_empty()).then(|| {
                 let pass = ghost_pass.get_or_insert_with(|| {
@@ -899,6 +904,21 @@ impl SceneRenderer {
                 pass.prepare((device, queue), draws, (camera, direction, yaw))?;
                 Some((pass, cube))
             };
+            let fluid_pass = if fluids {
+                if fluid_pass.is_none() {
+                    let gpu = (device, queue);
+                    *fluid_pass = Some(particles::fluid::FluidPass::new(
+                        gpu,
+                        preview,
+                        &snapshot.layout,
+                    )?);
+                }
+                fluid_pass
+                    .as_ref()
+                    .inspect(|pass| pass.prepare(queue, camera, yaw))
+            } else {
+                None
+            };
             let background = snapshot.take(device, &mut encoder, color.texture());
             let mut pass = scene_pass(
                 &mut encoder,
@@ -920,7 +940,12 @@ impl SceneRenderer {
                 indicators.draw(&mut pass, preview, (cube, background), draws);
             }
             if let Some(particles) = effects.particles {
-                particles.draw(&mut pass);
+                let fluid = fluid_pass.map(|pass| particles::fluid::View {
+                    pass,
+                    cube,
+                    snapshot: background,
+                });
+                particles.draw(&mut pass, fluid.as_ref())?;
             }
         }
         if let Some(particles) = effects.particles {

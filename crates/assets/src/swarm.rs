@@ -5,7 +5,8 @@
 //! default particle image `birch_leaf` instead; a model emitter always names
 //! its geometry by key and simply draws nothing when that model does not
 //! exist. Sprites whose draw mode is a Swarm material take the material's
-//! diffuse map. `docs/formats/swarm.md` describes the rules in prose.
+//! diffuse map, and those of the refractive shader also its normal map and
+//! numbers. `docs/formats/swarm.md` describes the rules in prose.
 
 use std::{
     collections::BTreeMap,
@@ -26,6 +27,16 @@ pub const MODEL_PARTICLES: u32 = 1 << 21;
 pub const MATERIAL_MODE: u8 = 0x10;
 /// The 32-bit FNV-1 hash of `diffusemap`.
 const DIFFUSE_MAP: u32 = 0x6cc0_fd85;
+/// The 32-bit FNV-1 hashes of the shader `FluidEffect` and its parameters.
+const FLUID_EFFECT: u32 = 0x8fab_3764;
+const NORMAL_MAP: u32 = 0x6e56_548a;
+const ALPHA_CUTOFF: u32 = 0x5560_10dc;
+const CLIP_ALPHA_OPACITY: u32 = 0x6a20_3374;
+const SPECULAR_SCALE: u32 = 0xf2fc_ad8c;
+const REFRACTION_DISTORTION_SCALE: u32 = 0xc3c4_72a1;
+const EDGE_DARKENING: u32 = 0x8c27_d8c9;
+const MULTIPLY_VALUE: u32 = 0xf43d_2bdc;
+const ADDITIVE_VALUE: u32 = 0x3965_ece0;
 
 /// A named Swarm effect and the original images it uses.
 pub struct LoadedParticleEffect {
@@ -41,6 +52,57 @@ pub struct ParticleTexture {
     pub key: Tgi,
     pub dimensions: [u32; 2],
     pub rgba8: Vec<u8>,
+    /// The rest of a refractive material whose diffuse map this image is.
+    pub fluid: Option<Box<FluidMaterial>>,
+}
+
+/// A Swarm material of the shader `FluidEffect`, which bends the scene behind
+/// the sprite.
+pub struct FluidMaterial {
+    pub normal: ParticleTexture,
+    pub numbers: FluidNumbers,
+}
+
+/// The numbers of a `FluidEffect` material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FluidNumbers {
+    pub alpha_cutoff: f32,
+    pub clip_alpha_opacity: f32,
+    pub specular_scale: f32,
+    pub refraction_distortion_scale: f32,
+    pub edge_darkening: f32,
+    pub multiply_value: f32,
+    pub additive_value: f32,
+}
+
+impl FluidNumbers {
+    /// A number the material lacks has the default of the shader. The last
+    /// two and the distortion have none there: zero leaves them out.
+    fn read(material: &swarm::Material) -> Self {
+        let number = |name, default| {
+            material
+                .properties
+                .iter()
+                .find_map(|(key, value)| match value {
+                    swarm::MaterialValue::Float(value)
+                        if *key as u32 == name && value.is_finite() =>
+                    {
+                        Some(*value)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(default)
+        };
+        Self {
+            alpha_cutoff: number(ALPHA_CUTOFF, 0.2),
+            clip_alpha_opacity: number(CLIP_ALPHA_OPACITY, 0.5),
+            specular_scale: number(SPECULAR_SCALE, 1.),
+            multiply_value: number(MULTIPLY_VALUE, 1.),
+            refraction_distortion_scale: number(REFRACTION_DISTORTION_SCALE, 0.),
+            edge_darkening: number(EDGE_DARKENING, 0.),
+            additive_value: number(ADDITIVE_VALUE, 0.),
+        }
+    }
 }
 
 /// The key a model particle draws: the authored instance as a model in group 1.
@@ -74,12 +136,25 @@ pub fn load_particle_effect(vfs: &Vfs, name: &str) -> Result<Option<LoadedPartic
         if model || textures.contains_key(&primary) {
             continue;
         }
-        let image = if draw.mode & 0x3f == MATERIAL_MODE {
-            material_diffuse(&bytes, primary)?
+        let texture = if draw.mode & 0x3f == MATERIAL_MODE {
+            let material = find_material(&bytes, primary)?;
+            let map = |name| material.and_then(|m| image_of(m, name));
+            let mut texture = load_particle_image(vfs, map(DIFFUSE_MAP), 0)?;
+            texture.fluid = material
+                .filter(|m| m.header as u32 == FLUID_EFFECT)
+                .and_then(|m| {
+                    // A sprite without its normal map is not worth the visual.
+                    let normal = load_particle_image(vfs, map(NORMAL_MAP), 0).ok()?;
+                    Some(Box::new(FluidMaterial {
+                        normal,
+                        numbers: FluidNumbers::read(m),
+                    }))
+                });
+            texture
         } else {
-            Some(primary)
+            load_particle_image(vfs, Some(primary), 0)?
         };
-        textures.insert(primary, load_particle_image(vfs, image, 0)?);
+        textures.insert(primary, texture);
     }
     Ok(Some(LoadedParticleEffect {
         effect: Arc::new(effect),
@@ -117,12 +192,13 @@ pub fn load_particle_image(
         key,
         dimensions: [width, height],
         rgba8: image.to_rgba8(0)?,
+        fluid: None,
     })
 }
 
-/// The diffuse map of the Swarm material a sprite names, if it has one.
+/// The Swarm material a sprite names, if the library has it.
 /// Materials are compared by the low 32 bits the draw descriptor keeps.
-fn material_diffuse(library: &[u8], id: u64) -> Result<Option<u64>> {
+fn find_material(library: &[u8], id: u64) -> Result<Option<&'static swarm::Material>> {
     static MATERIALS: OnceLock<Vec<swarm::Material>> = OnceLock::new();
     let materials = match MATERIALS.get() {
         Some(materials) => materials,
@@ -131,16 +207,49 @@ fn material_diffuse(library: &[u8], id: u64) -> Result<Option<u64>> {
             MATERIALS.get_or_init(|| parsed)
         }
     };
-    let Some(material) = materials.iter().find(|m| m.id as u32 == id as u32) else {
-        return Ok(None);
-    };
-    Ok(material
+    Ok(materials.iter().find(|m| m.id as u32 == id as u32))
+}
+
+fn image_of(material: &swarm::Material, name: u32) -> Option<u64> {
+    material
         .properties
         .iter()
         .find_map(|(key, value)| match value {
-            swarm::MaterialValue::Resource(instance) if *key as u32 == DIFFUSE_MAP => {
-                Some(*instance)
-            }
+            swarm::MaterialValue::Resource(instance) if *key as u32 == name => Some(*instance),
             _ => None,
-        }))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fluid_material_keeps_its_numbers_and_the_defaults_of_the_shader() {
+        let float = |key: u32, value| (u64::from(key), swarm::MaterialValue::Float(value));
+        let material = swarm::Material {
+            id: 1,
+            header: u64::from(FLUID_EFFECT),
+            properties: vec![
+                float(ALPHA_CUTOFF, 0.05),
+                float(REFRACTION_DISTORTION_SCALE, 15.),
+                float(EDGE_DARKENING, -0.5),
+                (u64::from(NORMAL_MAP), swarm::MaterialValue::Resource(7)),
+            ],
+        };
+        assert_eq!(image_of(&material, NORMAL_MAP), Some(7));
+        assert_eq!(image_of(&material, DIFFUSE_MAP), None);
+        assert_eq!(
+            FluidNumbers::read(&material),
+            FluidNumbers {
+                alpha_cutoff: 0.05,
+                clip_alpha_opacity: 0.5,
+                specular_scale: 1.,
+                refraction_distortion_scale: 15.,
+                edge_darkening: -0.5,
+                multiply_value: 1.,
+                additive_value: 0.,
+            }
+        );
+    }
 }

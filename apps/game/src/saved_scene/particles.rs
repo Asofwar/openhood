@@ -8,15 +8,15 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
-    wgpu, CameraView, ParticlePass, ParticleSprite, ParticleVelocityBasis, PixelLayout,
-    PreparedTexture, PreviewRenderer, SceneLight,
+    wgpu, CameraView, ParticleBlend, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+    PixelLayout, PreparedTexture, PreviewRenderer, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
-    ParticleImageV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4,
-    SetParticleViewV1, VisitParticleFrameV1, VisitParticleFrameV2, VisitParticleFrameV3,
-    VisitParticleFrameV4, VisitParticleFrameV5, VisitParticleFrameV6, VisitParticleFrameV7,
-    SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4, SYMBOL_V5, SYMBOL_V6,
-    SYMBOL_V7,
+    ParticleFluidV1, ParticleImageV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3,
+    ParticlePacketV4, SetParticleViewV1, VisitParticleFrameV1, VisitParticleFrameV2,
+    VisitParticleFrameV3, VisitParticleFrameV4, VisitParticleFrameV5, VisitParticleFrameV6,
+    VisitParticleFrameV7, VisitParticleFrameV8, SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2,
+    SYMBOL_V3, SYMBOL_V4, SYMBOL_V5, SYMBOL_V6, SYMBOL_V7, SYMBOL_V8,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_world::particles::RibbonQuad;
@@ -41,13 +41,16 @@ enum Reader {
     V5(VisitParticleFrameV5),
     V6(VisitParticleFrameV6),
     V7(VisitParticleFrameV7),
+    V8(VisitParticleFrameV8),
 }
 
 impl Source {
     pub(super) fn load(library: &libloading::Library) -> Result<Self> {
         // SAFETY: the ScriptCore DLL defines these versioned function signatures.
         unsafe {
-            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV7>(SYMBOL_V7) {
+            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV8>(SYMBOL_V8) {
+                Reader::V8(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV7>(SYMBOL_V7) {
                 Reader::V7(*visitor)
             } else if let Ok(visitor) = library.get::<VisitParticleFrameV6>(SYMBOL_V6) {
                 Reader::V6(*visitor)
@@ -120,7 +123,10 @@ impl SceneParticles {
             std::env::var_os("OPENHOOD_PARTICLE_TRACE").is_some_and(|v| v == "1")
         });
         let trace = *TRACE && !self.traced_lots.contains(&lot_id);
+        let toward_sun = glam::Vec3::from_array(light.toward_light).normalize_or_zero();
+        let sun = (toward_sun.to_array(), camera.sun_color());
         let light = projection::exterior_light(camera, light);
+        let glints = RefCell::new(BTreeMap::new());
         let rigs = RefCell::new(BTreeMap::new());
         let projection = Projection {
             camera_axes: ParticleVelocityBasis::camera_axes(camera)?,
@@ -137,6 +143,16 @@ impl SceneParticles {
                         projection::attached_light(lot, parent, actors.get(&parent).copied(), light)
                     })
                     .0
+            },
+            glint_at: &|position, parent| {
+                let glint = || {
+                    let actor = actors.get(&parent).copied();
+                    projection::glint(lot, (position, parent), actor, sun)
+                };
+                if parent == 0 {
+                    return glint();
+                }
+                *glints.borrow_mut().entry(parent).or_insert_with(glint)
             },
         };
         let mut frame = match Frame::read(
@@ -275,6 +291,12 @@ impl Frame {
                 Some(visit_mosaic),
                 context,
             ),
+            Reader::V8(read) => read(
+                Some(visit_v7),
+                Some(models::visit),
+                Some(visit_mosaic),
+                context,
+            ),
         };
         if let Some(error) = collector.error {
             return Err(error);
@@ -305,7 +327,7 @@ extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V1 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(packet, None, 0, None, None, -1)
+        state.push(packet, None, 0, None, (None, None), -1)
     });
 }
 
@@ -313,7 +335,7 @@ extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V2 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(&packet.base, Some(packet), 0, None, None, -1)
+        state.push(&packet.base, Some(packet), 0, None, (None, None), -1)
     });
 }
 
@@ -326,7 +348,7 @@ extern "C" fn visit_v3(context: *mut c_void, packet: *const ParticlePacketV3) {
             Some(&packet.base),
             packet.attached_to,
             None,
-            None,
+            (None, None),
             -1,
         )
     });
@@ -350,6 +372,16 @@ extern "C" fn visit_v6(
     image: *const ParticleImageV1,
     batch_id: i32,
 ) {
+    visit_v7(context, packet, image, batch_id, std::ptr::null())
+}
+
+extern "C" fn visit_v7(
+    context: *mut c_void,
+    packet: *const ParticlePacketV4,
+    image: *const ParticleImageV1,
+    batch_id: i32,
+    fluid: *const ParticleFluidV1,
+) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V4 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
@@ -360,8 +392,8 @@ extern "C" fn visit_v6(
             Some(&v3.base),
             v3.attached_to,
             (packet.ribbon == 1).then_some(&packet.quad),
-            // SAFETY: V6 and V7 borrow a descriptor for this call or pass null.
-            unsafe { image.as_ref() },
+            // SAFETY: V6 to V8 borrow each descriptor for this call or pass null.
+            unsafe { (image.as_ref(), fluid.as_ref()) },
             batch_id,
         )
     });
@@ -381,6 +413,26 @@ fn receive(context: *mut c_void, push: impl FnOnce(&mut Collector<'_>) -> Result
     };
 }
 
+/// Copies an RGBA image that the DLL lends for the current callback.
+fn native_image(size: [u32; 2], pixels: *const u8, len: usize) -> Result<PreparedTexture> {
+    let row_pitch = size[0]
+        .checked_mul(4)
+        .context("particle texture pitch overflow")?;
+    let bytes = usize::try_from(u64::from(row_pitch) * u64::from(size[1]))?;
+    ensure!(
+        bytes > 0 && bytes <= isize::MAX as usize && bytes == len && !pixels.is_null(),
+        "invalid native RGBA particle texture"
+    );
+    // SAFETY: the DLL guarantees a readable RGBA span for this callback only.
+    let data = unsafe { std::slice::from_raw_parts(pixels, bytes) }.to_vec();
+    Ok(PreparedTexture {
+        data,
+        size,
+        row_pitch,
+        layout: PixelLayout::Rgba8,
+    })
+}
+
 impl Collector<'_> {
     fn push(
         &mut self,
@@ -388,7 +440,7 @@ impl Collector<'_> {
         v2: Option<&ParticlePacketV2>,
         parent: u64,
         quad: Option<&RibbonQuad>,
-        image: Option<&ParticleImageV1>,
+        (image, fluid): (Option<&ParticleImageV1>, Option<&ParticleFluidV1>),
         batch_id: i32,
     ) -> Result<()> {
         if packet.lot_id != 0 && self.lot_id != packet.lot_id {
@@ -397,7 +449,9 @@ impl Collector<'_> {
         let Some(position) = (self.local_position)(packet.position, packet.lot_id == 0) else {
             return Ok(());
         };
-        let draw = self.projection.project(packet, v2, position, parent)?;
+        let draw = self
+            .projection
+            .project(packet, v2, fluid, position, parent)?;
         if self.trace {
             *self
                 .frame
@@ -430,26 +484,20 @@ impl Collector<'_> {
         if image.is_none() {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.frame.images.entry(key)
             {
-                let row_pitch = packet
-                    .width
-                    .checked_mul(4)
-                    .context("particle texture pitch overflow")?;
-                let bytes = usize::try_from(u64::from(row_pitch) * u64::from(packet.height))?;
-                ensure!(
-                    bytes > 0
-                        && bytes <= isize::MAX as usize
-                        && bytes == packet.pixel_bytes
-                        && !packet.pixels.is_null(),
-                    "invalid native RGBA particle texture"
-                );
-                // SAFETY: the DLL guarantees a readable RGBA span for this callback only.
-                let data = unsafe { std::slice::from_raw_parts(packet.pixels, bytes) }.to_vec();
-                entry.insert(PreparedTexture {
-                    data,
-                    size: [packet.width, packet.height],
-                    row_pitch,
-                    layout: PixelLayout::Rgba8,
-                });
+                let size = [packet.width, packet.height];
+                entry.insert(native_image(size, packet.pixels, packet.pixel_bytes)?);
+            }
+        }
+        if let (ParticleBlend::Fluid(shown), Some(material)) = (&draw.blend, fluid) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.frame.images.entry(shown.normal)
+            {
+                let size = [material.normal_width, material.normal_height];
+                entry.insert(native_image(
+                    size,
+                    material.normal_pixels,
+                    material.normal_pixel_bytes,
+                )?);
             }
         }
         let ribbon = if let Some(quad) = quad {
@@ -492,7 +540,6 @@ impl Collector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_render::preview::ParticleBlend;
     use oh_scriptcore::particle_frame::{ParticleVisitorV1, ParticleVisitorV2, ParticleVisitorV3};
 
     fn projection() -> Projection<'static> {
@@ -501,6 +548,7 @@ mod tests {
             forward: glam::Vec3::NEG_Z,
             local_vector: &|v| v,
             light_at: &|_, _| None,
+            glint_at: &|_, _| ([0., 1., 0.], [0.5; 3]),
         }
     }
 
@@ -678,6 +726,76 @@ mod tests {
         let blends: Vec<_> = frame.sprites.iter().map(|s| s.blend).collect();
         assert_eq!(blends, [ParticleBlend::Cutout, ParticleBlend::Alpha]);
         assert_eq!(frame.unsupported, 0);
+        Ok(())
+    }
+
+    /// The foam of a toothbrush: a material whose flags would ask for a light.
+    #[test]
+    fn a_refractive_sprite_brings_its_normal_map_and_the_light_of_its_place() -> Result<()> {
+        extern "C" fn foam(
+            visitor: Option<oh_scriptcore::particle_frame::ParticleVisitorV7>,
+            _: Option<oh_scriptcore::particle_frame::TimedModelVisitorV1>,
+            _: Option<oh_scriptcore::particle_frame::MosaicVisitorV1>,
+            context: *mut c_void,
+        ) -> isize {
+            let visit = visitor.unwrap();
+            let (pixels, normal) = ([11, 22, 33, 44], [128, 128, 255, 255]);
+            let mut base = sprite(&pixels);
+            (base.mode, base.flags, base.primary) = (0xd0, 0, 5);
+            let packet = ParticlePacketV4 {
+                base: ParticlePacketV3 {
+                    base: ParticlePacketV2 {
+                        base,
+                        velocity: [0.; 3],
+                        velocity_stretch: 0.,
+                        align_mode: 0,
+                        emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+                    },
+                    attached_to: 0,
+                },
+                ribbon: 0,
+                quad: Default::default(),
+            };
+            let material = ParticleFluidV1 {
+                normal_instance: 6,
+                normal_width: 1,
+                normal_height: 1,
+                normal_pixels: normal.as_ptr(),
+                normal_pixel_bytes: 4,
+                alpha_cutoff: 0.1,
+                clip_alpha_opacity: 0.2,
+                specular_scale: 0.3,
+                refraction_distortion_scale: 15.,
+                edge_darkening: -0.5,
+                multiply_value: 1.5,
+                additive_value: 0.05,
+            };
+            visit(context, &packet, std::ptr::null(), -1, &material);
+            // A material of another shader is still left out.
+            visit(context, &packet, std::ptr::null(), -1, std::ptr::null());
+            2
+        }
+        let frame = Frame::read(Reader::V8(foam), 1, false, projection(), &|p, _| Some(p))?
+            .context("expected foam")?;
+        let normal = (oh_formats::types::DDS, 0, 6);
+        let blends: Vec<_> = frame.sprites.iter().map(|s| s.blend).collect();
+        assert_eq!(
+            blends,
+            [ParticleBlend::Fluid(oh_render::preview::ParticleFluid {
+                normal,
+                alpha_cutoff: 0.1,
+                opacity: 0.2,
+                distortion: 15.,
+                highlight: 0.3,
+                edge_darkening: -0.5,
+                multiply: 1.5,
+                add: 0.05,
+                light: ([0., 1., 0.], [0.5; 3]),
+            })]
+        );
+        assert_eq!(frame.unsupported, 1);
+        assert_eq!(frame.images[&normal].data, [128, 128, 255, 255]);
+        assert_eq!(frame.images[&frame.sprites[0].key].data, [11, 22, 33, 44]);
         Ok(())
     }
 
@@ -1042,7 +1160,7 @@ mod tests {
         };
         packet.base.flags = 0;
         let project = |packet: &ParticlePacketV2, x| {
-            projection.project(&packet.base, Some(packet), [x, 0., 0.], 0)
+            projection.project(&packet.base, Some(packet), None, [x, 0., 0.], 0)
         };
         assert!(project(&packet, -1.)?.is_none());
         let lit = project(&packet, 1.)?.context("exterior light")?;
