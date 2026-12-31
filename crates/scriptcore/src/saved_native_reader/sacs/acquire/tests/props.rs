@@ -135,6 +135,7 @@ fn fixture() -> u32 {
             (
                 2,
                 Action::Animate {
+                    ik: Default::default(),
                     actor: Some(play_actor),
                     clip: Some(ClipSource::Key(CLIP)),
                     mask: None,

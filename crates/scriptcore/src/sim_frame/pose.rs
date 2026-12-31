@@ -14,7 +14,7 @@ use oh_dbpf::Tgi;
 use oh_formats::{
     clip,
     morphs::BoneDelta,
-    rig,
+    rig::{self, IkChain},
     species_definitions::{DynamicAvoidanceDefinitions, RESOURCE_KEY},
     types,
 };
@@ -87,7 +87,7 @@ pub fn sample_pose<'a>(
     adjustments: &[(BoneDelta, f32)],
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
 ) -> Result<Pose> {
-    let (pose, _) = evaluate::<false>(skeleton, samples, adjustments, read, None)?;
+    let (pose, _) = evaluate(skeleton, samples, adjustments, None, read, None)?;
     Ok(pose)
 }
 
@@ -115,10 +115,35 @@ impl Playing {
         adjustments: &[(BoneDelta, f32)],
         read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
     ) -> Result<Pose> {
-        let (pose, _) = evaluate::<false>(skeleton, samples, adjustments, read, Some(&mut *self))?;
+        let (pose, _) = evaluate(skeleton, samples, adjustments, None, read, Some(&mut *self))?;
+        self.drop_unused();
+        Ok(pose)
+    }
+
+    /// [`sample_pose_with_tracks`] in the same way.
+    pub fn sample_pose_with_tracks<'a>(
+        &mut self,
+        skeleton: &Skeleton,
+        samples: &[SimSampleV1],
+        adjustments: &[(BoneDelta, f32)],
+        chains: &[IkChain],
+        read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
+    ) -> Result<(Pose, Vec<SampledTrack>)> {
+        let sampled = evaluate(
+            skeleton,
+            samples,
+            adjustments,
+            Some(chains),
+            read,
+            Some(&mut *self),
+        )?;
+        self.drop_unused();
+        Ok(sampled)
+    }
+
+    fn drop_unused(&mut self) {
         self.clips.retain(|_, clip| std::mem::take(&mut clip.used));
         self.masks.retain(|_, mask| std::mem::take(&mut mask.used));
-        Ok(pose)
     }
 }
 
@@ -141,27 +166,35 @@ fn keep<T>(
 
 /// Evaluate the ordinary pose and retain every input CLIP for IK in sample
 /// order. Both paths read each CLIP and optional mask just once per sample.
+/// The `chains` of the rig name the bones that carry the weights of targets.
 pub fn sample_pose_with_tracks<'a>(
     skeleton: &Skeleton,
     samples: &[SimSampleV1],
     adjustments: &[(BoneDelta, f32)],
+    chains: &[IkChain],
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
 ) -> Result<(Pose, Vec<SampledTrack>)> {
-    evaluate::<true>(skeleton, samples, adjustments, read, None)
+    evaluate(skeleton, samples, adjustments, Some(chains), read, None)
 }
 
-fn evaluate<'a, const RETAIN: bool>(
+/// Retains the tracks if there are `chains` to solve with them.
+fn evaluate<'a>(
     skeleton: &Skeleton,
     samples: &[SimSampleV1],
     adjustments: &[(BoneDelta, f32)],
+    chains: Option<&[IkChain]>,
     read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
     mut playing: Option<&mut Playing>,
 ) -> Result<(Pose, Vec<SampledTrack>)> {
     let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
-    let mut tracks = Vec::with_capacity(if RETAIN { samples.len() } else { 0 });
+    // `local` as IK reads it: a weight that a clip has switched off stays so
+    // for the clips above. The pose to draw keeps the rest there.
+    let mut controls = chains.map(|chains| (chains, local.clone()));
+    let mut tracks = Vec::with_capacity(chains.map_or(0, |_| samples.len()));
     for group in samples.chunk_by(|a, b| a.priority == b.priority) {
         let first = tracks.len();
         let mut layer = Layer::new(&local);
+        let mut control_layer = (controls.as_ref()).map(|(_, controls)| Layer::new(controls));
         for sample in group {
             let key = Tgi {
                 type_id: types::CLIP,
@@ -181,16 +214,23 @@ fn evaluate<'a, const RETAIN: bool>(
                     &fresh
                 }
             };
-            let mut next = local.clone();
-            // Unkeyed channels keep the lower pose: it is mirrored twice.
             let mirrored = sample.mirror != 0;
-            if mirrored {
-                skeleton.mirror(&mut next)?;
-            }
-            clip.sample_onto(skeleton, sample.seconds, Playback::Clamp, &mut next)?;
-            if mirrored {
-                skeleton.mirror(&mut next)?;
-            }
+            let play = |lower: &[Transform], chains: &[IkChain]| {
+                let mut next = lower.to_vec();
+                // Unkeyed channels keep the lower pose: it is mirrored twice.
+                if mirrored {
+                    skeleton.mirror(&mut next)?;
+                }
+                clip.sample_onto(skeleton, sample.seconds, Playback::Clamp, &mut next)?;
+                clip.clear_unkeyed_weights(chains, &mut next);
+                if mirrored {
+                    skeleton.mirror(&mut next)?;
+                }
+                anyhow::Ok(next)
+            };
+            let next = play(&local, &[])?;
+            let leaf = controls.as_ref().map(|(chains, lower)| play(lower, chains));
+            let leaf = leaf.transpose()?;
             let mask = sample
                 .mask
                 .key()
@@ -220,24 +260,24 @@ fn evaluate<'a, const RETAIN: bool>(
             layer
                 .add(&next, sample.weight, mask.as_deref())
                 .with_context(|| format!("mix animation {key}"))?;
-            if RETAIN {
+            if let (Some(leaf), Some(layer)) = (leaf, &mut control_layer) {
+                layer.add(&leaf, sample.weight, mask.as_deref())?;
                 // A control bone that the mask lacks gives no IK target.
                 let mask = mask.map(|mask| {
                     let mut mask = mask.into_owned();
-                    mask.resize(next.len(), 0.);
+                    mask.resize(leaf.len(), 0.);
                     mask
                 });
-                tracks.push(SampledTrack::new(sample, next, mask));
+                tracks.push(SampledTrack::new(sample, leaf, mask));
             }
         }
         layer.apply(&mut local);
-        if RETAIN {
+        if let (Some((_, controls)), Some(controlled)) = (&mut controls, control_layer) {
+            controlled.apply(controls);
             tracks[first].set_coverage(layer.coverage);
         }
     }
-    if RETAIN {
-        tracks::distribute(&mut tracks);
-    }
+    tracks::distribute(&mut tracks);
     let pose = skeleton.apply_bone_morphs(
         local,
         adjustments.iter().map(|(delta, weight)| (delta, *weight)),

@@ -20,6 +20,7 @@ use super::{
     Known, SimSampleV1, Tgi, READERS,
 };
 
+pub(in crate::saved_native_reader) mod grips;
 pub(crate) mod procedural;
 pub(crate) mod random;
 mod restore;
@@ -503,6 +504,7 @@ struct Actor {
     procedural: Option<procedural::Motion>,
     root: Option<RootMotion>,
     events: Option<PendingEvents>,
+    grips: Option<Arc<grips::Grips>>,
 }
 
 impl Actor {
@@ -537,6 +539,9 @@ impl Actor {
             procedural: None,
             root: bytes.as_deref().and_then(RootMotion::read),
             events,
+            grips: bytes
+                .as_deref()
+                .and_then(|bytes| grips::Grips::read(key, bytes, driver.map(|(_, clip)| clip))),
         })
     }
 

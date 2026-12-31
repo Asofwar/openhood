@@ -293,6 +293,41 @@ pub type VisitSimFrameV6 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV6>, *mut c_void) -> i32;
 pub const SYMBOL_V6: &[u8] = b"oh_saved_visit_sim_pose_v6\0";
 
+/// One target of an IK chain of the clip with this priority, which is the
+/// only sample there.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SimIkTargetV1 {
+    pub priority: u32,
+    /// The ordinal of the chain in the rig and in the clip.
+    pub chain: u32,
+    /// The information bone of the chain that weights the target.
+    pub index: u32,
+    /// Name hash of the slot. The renderer finds it on the Sim itself unless
+    /// the target is `external`.
+    pub slot: u32,
+    /// Nonzero for a slot of another object, which the pose below places.
+    pub external: u32,
+    /// In the frame of the Sim, without its scale.
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+}
+
+/// V6 with what the hands, feet and root of the Sim hold on to. Only a Sim
+/// whose clips reach for another object has any targets.
+#[repr(C)]
+pub struct SimActorV7 {
+    pub base: SimActorV6,
+    pub ik_targets: SimArrayV1<SimIkTargetV1>,
+}
+
+/// Receives one borrowed V7 snapshot.
+pub type SimSinkV7 = extern "system" fn(*mut c_void, *const SimActorV7);
+/// Returns the placement count or a negative value on error.
+pub type VisitSimFrameV7 =
+    extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV7>, *mut c_void) -> i32;
+pub const SYMBOL_V7: &[u8] = b"oh_saved_visit_sim_pose_v7\0";
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn actor_records_extend_the_previous_abi_without_reordering_it() {
@@ -314,6 +349,11 @@ fn actor_records_extend_the_previous_abi_without_reordering_it() {
     assert_eq!(offset_of!(SimActorV6, ghost), 136);
     assert_eq!(offset_of!(SimActorV6, shader_seconds), 144);
     assert_eq!(size_of::<SimActorV6>(), 152);
+    assert_eq!(offset_of!(SimActorV7, base), 0);
+    assert_eq!(offset_of!(SimActorV7, ik_targets), 152);
+    assert_eq!(size_of::<SimActorV7>(), 168);
+    assert_eq!(offset_of!(SimIkTargetV1, translation), 20);
+    assert_eq!(size_of::<SimIkTargetV1>(), 48);
     assert_eq!(offset_of!(JointTranslationV1, translation), 4);
     assert_eq!(size_of::<JointTranslationV1>(), 16);
 }
