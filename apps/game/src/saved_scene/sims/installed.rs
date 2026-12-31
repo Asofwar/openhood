@@ -192,7 +192,15 @@ fn installed_saved_models() -> Result<()> {
         geometries += model.mesh.parts.len();
         vertices += model.mesh.vertices.len();
         if rigs.insert(sim.rig) {
+            let start = Instant::now();
             let maps = model.appearance.compose(vfs, gpu, &colors)?;
+            let together = start.elapsed();
+            let one_by_one = model
+                .appearance
+                .compose_each(vfs, gpu, &colors, &mut |outcome| outcome)?;
+            let alone = start.elapsed() - together;
+            eprintln!("maps composed in {together:.1?}, one after another in {alone:.1?}");
+            check_maps(gpu, &maps, &one_by_one)?;
             let (materials, parts) = maps.bind(gpu, &render.preview)?;
             assert!(parts.iter().any(Option::is_some));
             let (mut mesh, skin) = pipeline.upload(
@@ -237,6 +245,60 @@ fn installed_saved_models() -> Result<()> {
         assert_eq!(issues.values().sum::<usize>(), 14);
     }
     Ok(())
+}
+
+/// The order in which the maps are composed changes nothing in them.
+fn check_maps(gpu: Gpu<'_>, maps: &materials::Colors, others: &materials::Colors) -> Result<()> {
+    assert!(maps.slots == others.slots);
+    assert_eq!(maps.maps.len(), others.maps.len());
+    for (map, other) in maps.maps.iter().zip(&others.maps) {
+        assert!(map.slot() == other.slot());
+        assert!(texels(gpu, map.texture())? == texels(gpu, other.texture())?);
+        let garment = |map: &oh_render::character_material::ComposedMaterial| {
+            map.garment().map(|map| texels(gpu, map)).transpose()
+        };
+        assert!(garment(map)? == garment(other)?);
+    }
+    Ok(())
+}
+
+fn texels((device, queue): Gpu<'_>, texture: &wgpu::Texture) -> Result<Vec<u8>> {
+    let size = texture.size();
+    let bytes = texture
+        .format()
+        .block_copy_size(None)
+        .context("map format")?;
+    let row = (size.width * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * size.height),
+        mapped_at_creation: false,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let data = buffer.slice(..).get_mapped_range()?;
+    Ok(data.to_vec())
 }
 
 fn check_vertices((device, queue): Gpu<'_>, skin: &Skinning, rest: &[Vertex]) -> Result<()> {
