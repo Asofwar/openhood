@@ -446,7 +446,7 @@ fn a_save_keeps_who_may_cut_a_clip_short() -> anyhow::Result<()> {
         assert_eq!(shown(&loaded), shown(&t), "{yields} {pinned:?}");
         let blends = shown(&t).len() == 2;
         assert_eq!(blends, !yields && pinned.is_none());
-        let waits = |t: &AnimationTracks| t.playback.tracks[&4].next.is_some();
+        let waits = |t: &AnimationTracks| t.playback.tracks[&4].queue.len() == 1;
         assert_eq!(
             (waits(&loaded), waits(&t)),
             (pinned == Some(false), pinned == Some(false))

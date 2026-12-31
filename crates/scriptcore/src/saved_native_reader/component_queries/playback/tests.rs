@@ -146,23 +146,23 @@ fn protection_is_local_to_current_and_latest_nodes_and_keeps_the_pending_ticket(
     );
     t.play(4, actor(12, 1., true));
     t.mark_interruptible(4, false);
-    assert!(!t.playback.tracks[&4].next.as_ref().unwrap().interruptible);
+    assert!(!t.playback.tracks[&4].queue[0].actor.interruptible);
     let ticket = Arc::new(ActiveClip {
         mask: Some(key(42)),
         ..ActiveClip::default()
     });
     t.queue_sacs(4, actor(13, 1., false), 1, Arc::clone(&ticket));
-    assert_eq!(t.take_finished(), 1);
-    assert_eq!(
-        t.playback.tracks[&4].current.as_ref().unwrap().key.instance,
-        11
-    );
-    t.advance(0.6);
-    t.advance(0.1);
+    // It stands behind the clip that waits already and does not push it out.
+    for (playing, finished) in [(11, 0), (12, 0), (13, 1)] {
+        let track = &t.playback.tracks[&4];
+        assert_eq!(track.current.as_ref().unwrap().key.instance, playing);
+        assert_eq!(t.take_finished(), finished);
+        t.advance(0.6);
+        t.advance(0.1);
+    }
     let track = &t.playback.tracks[&4];
-    assert_eq!(track.current.as_ref().unwrap().key.instance, 13);
-    assert!(Arc::ptr_eq(track.sacs.as_ref().unwrap(), &ticket));
-    assert!(track.next_sacs.is_none());
+    assert!(track.queue.is_empty() && track.sacs.is_none());
+    assert_eq!(Arc::strong_count(&ticket), 1);
 }
 
 #[test]

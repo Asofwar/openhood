@@ -227,14 +227,15 @@ impl Track {
     /// The playing clip and the seconds left of it, once the queued one has to
     /// come in over them.
     pub(super) fn overlap(&self) -> Option<(Actor, f32)> {
-        let (current, next) = (self.current.as_ref()?, self.next.as_ref()?);
+        let (current, queued) = (self.current.as_ref()?, self.queue.front()?);
+        let next = &queued.actor;
         // The way of a pet jump belongs to the playing clip alone.
         if !self.fades.is_empty() || current.procedural.is_some() || !current.rounds.on_last() {
             return None;
         }
         next.duration?;
         let change = |ticket: &Option<Arc<ActiveClip>>| ticket.as_ref().map(|t| t.change);
-        let enter = change(&self.next_sacs).map_or(0., |change| change.enter);
+        let enter = change(&queued.ticket).map_or(0., |change| change.enter);
         let leave = change(&self.sacs).and_then(|change| change.leave);
         // A clip a script plays itself has no length of its own and takes
         // that of the clip before it.

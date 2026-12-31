@@ -351,7 +351,7 @@ impl AnimationTracks {
                 None => None,
             };
             let mut written = match (link, live) {
-                (Some(link), _) => Some(new_track(priority, None, Some(link), None)),
+                (Some(link), _) => Some(new_track(priority, None, Some(link), [])),
                 (None, Some(live)) => self.track(owner, priority, live, saved, lost),
                 (None, None) => None,
             };
@@ -375,7 +375,7 @@ impl AnimationTracks {
             let hands = Controller::new(next_serial(), ControllerBody::Time);
             let settings = owner.plain(CLOCK_PRIORITY, LinkSettings::INTERRUPTIBLE);
             let hands = Link::new(hands, settings);
-            tracks.push(new_track(CLOCK_PRIORITY, None, Some(hands), None));
+            tracks.push(new_track(CLOCK_PRIORITY, None, Some(hands), []));
         }
         let tracks = (before.is_some() || !tracks.is_empty()).then_some(tracks);
         if tracks == before {
@@ -412,7 +412,7 @@ impl AnimationTracks {
             let controller = Controller::random_clip(random.id, random.stopping, random.clips());
             let settings = owner.plain(priority, LinkSettings::INTERRUPTIBLE);
             let link = Link::new(controller, settings);
-            return Some(new_track(priority, None, Some(link), None));
+            return Some(new_track(priority, None, Some(link), []));
         }
         let part = |ticket: &Option<_>| {
             let ticket: Option<&std::sync::Arc<ActiveClip>> = ticket.as_ref();
@@ -420,10 +420,11 @@ impl AnimationTracks {
                 .map(|ticket| Part::from(&**ticket))
                 .unwrap_or_default()
         };
-        let next = live.next.as_ref().map(|actor| {
-            let part = part(&live.next_sacs);
-            link(owner, priority, actor, &part, false, saved, lost)
+        let queue = live.queue.iter().map(|queued| {
+            let part = part(&queued.ticket);
+            link(owner, priority, &queued.actor, &part, false, saved, lost)
         });
+        let queue: Vec<_> = queue.collect();
         if let Some(Ended { actor, part }) = live.ended.as_deref() {
             let mut link = link(owner, priority, actor, part, true, saved, lost);
             if let Some(controller) = &mut link.controller {
@@ -432,18 +433,18 @@ impl AnimationTracks {
                 }
             }
             let held = link.held(next_serial());
-            return Some(new_track(priority, Some(held), None, next));
+            return Some(new_track(priority, Some(held), None, queue));
         }
         if let Some(actor) = &live.current {
             // A clip no package has shows nothing, but its request lives on.
             let part = part(&live.sacs);
             let link = link(owner, priority, actor, &part, true, saved, lost);
-            if let Some(root) = saved.filter(|root| root.plays(&link, next.as_ref())) {
+            if let Some(root) = saved.filter(|root| root.plays(&link, &queue)) {
                 // Nothing moved, so a transition is where it was as well.
                 let root = Some(root.clone());
                 return Some(AnimationTrack { priority, root });
             }
-            let track = new_track(priority, None, Some(link), next);
+            let track = new_track(priority, None, Some(link), queue);
             let Some(fade) = live.fades.last() else {
                 return Some(track);
             };
@@ -453,13 +454,15 @@ impl AnimationTracks {
             let from = fade.link(owner, priority, saved, lost);
             return Some(track.fading(from, fade.seconds, fade.share));
         }
-        let next = next?;
+        if queue.is_empty() {
+            return None;
+        }
         let pose = saved.and_then(Controller::waiting_pose).cloned();
         let pose = pose.or_else(|| {
             let sample = self.sample(priority)?;
             Some(owner.pose(priority, sample))
         });
-        Some(new_track(priority, pose, None, Some(next)))
+        Some(new_track(priority, pose, None, queue))
     }
 
     /// The pose a track shows now, without any motion.
@@ -477,7 +480,7 @@ impl AnimationTracks {
             priority,
             None,
             Some(owner.pose(priority, sample)),
-            None,
+            [],
         ))
     }
 
@@ -492,7 +495,7 @@ fn new_track<'a>(
     priority: u32,
     held: Option<Link<'a>>,
     current: Option<Link<'a>>,
-    next: Option<Link<'a>>,
+    queue: impl IntoIterator<Item = Link<'a>>,
 ) -> AnimationTrack<'a> {
-    AnimationTrack::new(priority, next_serial(), held, current, next)
+    AnimationTrack::new(priority, next_serial(), held, current, queue)
 }

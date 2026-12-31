@@ -51,6 +51,36 @@ pub(super) fn load(record: &[u8]) -> AnimationTracks {
     std::mem::take(components.animation_mut().unwrap())
 }
 
+/// Three clips wait behind one another: a load plays them in the same order.
+#[test]
+fn a_save_keeps_every_clip_that_waits() -> anyhow::Result<()> {
+    let _world: World = clips()?;
+    let mut t = AnimationTracks::default();
+    let clip = |id, notify| Actor::load(key(id), 1., notify);
+    t.play(4, clip(1, false)?);
+    t.mark_interruptible(4, false);
+    for id in [2, 3, 5] {
+        let mut waiting = clip(id, false)?;
+        waiting.paced = false;
+        t.queue_sacs(4, waiting, 1, Arc::default());
+    }
+    t.advance(0.125);
+    let (record, mut loaded) = reloaded(&t);
+    assert_eq!(save(&load(&record), &record).0, record);
+    loaded.resume_clips();
+    let mut seen = Vec::new();
+    for _ in 0..16 {
+        for t in [&mut t, &mut loaded] {
+            t.advance(0.125);
+            seen.push(t.samples[0].clip_instance);
+        }
+    }
+    assert!(seen.chunks(2).all(|both| both[0] == both[1]), "{seen:?}");
+    seen.dedup();
+    assert_eq!(seen, [1, 2, 3, 5]);
+    Ok(())
+}
+
 /// Saves without losses and loads the result.
 fn reloaded(tracks: &AnimationTracks) -> (Vec<u8>, AnimationTracks) {
     let (record, lost) = save(tracks, EMPTY);

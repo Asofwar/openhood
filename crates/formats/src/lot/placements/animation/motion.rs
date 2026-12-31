@@ -19,11 +19,11 @@ pub struct SavedMotion {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackMotion {
-    /// The playing clip and the one that follows it. A track that holds a
-    /// pose has only a follower.
+    /// The playing clip and those that follow it in their order. A track that
+    /// holds a pose has only followers.
     Clips {
         current: Option<MovingClip>,
-        next: Option<MovingClip>,
+        queue: Vec<MovingClip>,
         /// What `current` still takes over from.
         fade: Option<Box<MovingFade>>,
     },
@@ -180,27 +180,23 @@ impl<'a> Controller<'a> {
         else {
             return None;
         };
-        let next = match &queue[..] {
-            [] => None,
-            [next] => Some(next.clip()?),
-            // OpenHood keeps one follower and must not lose the others.
-            _ => return None,
-        };
+        // One that is no clip would be lost, so the whole track stands still.
+        let queue: Vec<_> = queue.iter().map(Link::clip).collect::<Option<_>>()?;
         let Some(current) = links[1].controller.as_deref() else {
-            return next.map(|next| TrackMotion::Clips {
+            return (!queue.is_empty()).then_some(TrackMotion::Clips {
                 current: None,
-                next: Some(next),
+                queue,
                 fade: None,
             });
         };
         if let Some(clip) = links[1].clip() {
             return Some(TrackMotion::Clips {
                 current: Some(clip),
-                next,
+                queue,
                 fade: links[0].fade(timing, *blend).map(Box::new),
             });
         }
-        if next.is_some() {
+        if !queue.is_empty() {
             return None;
         }
         match &current.body {
@@ -273,10 +269,10 @@ impl<'a> Controller<'a> {
 
     /// Whether this track has exactly these links, besides a transition from
     /// an older one.
-    pub fn plays(&self, current: &Link<'a>, next: Option<&Link<'a>>) -> bool {
+    pub fn plays(&self, current: &Link<'a>, waiting: &[Link<'a>]) -> bool {
         match &self.body {
             ControllerBody::Sequence { links, queue, .. } => {
-                links[1] == *current && queue.iter().eq(next)
+                links[1] == *current && queue == waiting
             }
             _ => false,
         }
@@ -330,13 +326,14 @@ impl<'a> Controller<'a> {
 
 impl<'a> AnimationTrack<'a> {
     /// A track without a running transition. `held` is the pose an ended
-    /// controller leaves, `current` the controller that plays.
+    /// controller leaves, `current` the controller that plays, `queue` those
+    /// that follow it.
     pub fn new(
         priority: u32,
         serial: u32,
         held: Option<Link<'a>>,
         current: Option<Link<'a>>,
-        next: Option<Link<'a>>,
+        queue: impl IntoIterator<Item = Link<'a>>,
     ) -> Self {
         let empty = || Link {
             controller: None,
@@ -348,7 +345,7 @@ impl<'a> AnimationTrack<'a> {
             timing,
             blend: NO_TRANSITION,
             links: [held.unwrap_or_else(empty), current.unwrap_or_else(empty)],
-            queue: next.into_iter().collect(),
+            queue: queue.into_iter().collect(),
         };
         Self {
             priority,

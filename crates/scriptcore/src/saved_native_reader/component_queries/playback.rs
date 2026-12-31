@@ -613,8 +613,15 @@ impl Actor {
 /// The original takes a clip as ended for its driver this many seconds early.
 const CLIP_END: f32 = 16. / 30.;
 
+/// A clip that waits for its turn, with the ticket of the driver behind it.
+#[derive(Clone, Debug, PartialEq)]
+struct Queued {
+    actor: Actor,
+    ticket: Option<Arc<ActiveClip>>,
+}
+
 /// No current actor means the priority is holding its last pose. A yielding
-/// request replaces the one pending successor, leaving the current pose intact.
+/// request replaces the pending successors, leaving the current pose intact.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Track {
     // A route controller already sampled this priority for the current tick.
@@ -624,13 +631,13 @@ struct Track {
     walked: bool,
     random: Option<Box<random::Sequence>>,
     current: Option<Actor>,
-    next: Option<Actor>,
+    /// The clips that wait for the end of `current`, in their order.
+    queue: VecDeque<Queued>,
     /// The clips that still show while `current` takes over, oldest first.
     fades: Vec<fade::Fade>,
     // The SACS actor holds only a weak reference. Finishing or replacing
     // a clip releases its own waiter, including same-key replacements.
     sacs: Option<Arc<ActiveClip>>,
-    next_sacs: Option<Arc<ActiveClip>>,
     /// Of an ended clip whose effects stay with its held pose.
     held: Option<Arc<()>>,
     /// The clip that has ended, for the next save.
@@ -641,13 +648,23 @@ impl Track {
     fn cancellations(&self) -> usize {
         self.current
             .iter()
-            .chain(&self.next)
+            .chain(self.queue.iter().map(|queued| &queued.actor))
             .chain(self.fades.iter().map(|fade| &fade.clip))
             .filter(|actor| actor.notify)
             .count()
     }
 
-    /// Starts the queued clip in place of the current one, if there is any.
+    /// Puts a clip behind all others. A clip without end that plays now or
+    /// waits ends with its round.
+    fn enqueue(&mut self, actor: Actor, ticket: Option<Arc<ActiveClip>>) {
+        let waiting = self.queue.iter_mut().map(|queued| &mut queued.actor);
+        for before in self.current.iter_mut().chain(waiting) {
+            before.rounds.end_here();
+        }
+        self.queue.push_back(Queued { actor, ticket });
+    }
+
+    /// Starts the first queued clip in place of the current one, if any.
     fn promote(
         &mut self,
         samples: &mut Arc<[SimSampleV1]>,
@@ -655,7 +672,11 @@ impl Track {
         priority: u32,
         fired: &mut Vec<ClipAction>,
     ) {
-        let Some(mut next) = self.next.take() else {
+        let Some(Queued {
+            actor: mut next,
+            ticket,
+        }) = self.queue.pop_front()
+        else {
             return;
         };
         replace_sample(samples, occupied, priority, next.contributes());
@@ -664,7 +685,7 @@ impl Track {
         self.held = None;
         self.ended = None;
         self.current = Some(next);
-        self.sacs = self.next_sacs.take();
+        self.sacs = ticket;
         if let Some(ticket) = &self.sacs {
             ticket.begin();
             AnimationTracks::apply_ticket(samples, priority, ticket);
@@ -854,13 +875,10 @@ impl AnimationTracks {
         self.resume_clips();
         if actor.notify && (self.has(priority) || self.playback.tracks.contains_key(&priority)) {
             let track = self.playback.tracks.entry(priority).or_default();
-            if let Some(current) = &mut track.current {
-                current.rounds.end_here();
+            for mut previous in track.queue.drain(..) {
+                self.playback.finished += previous.actor.finish();
             }
-            track.next_sacs = None;
-            if let Some(previous) = track.next.replace(actor) {
-                self.playback.finished += usize::from(previous.notify);
-            }
+            track.enqueue(actor, None);
         } else {
             let clip = actor.contributes();
             self.replace(priority, Some(actor), clip);
@@ -901,17 +919,16 @@ impl AnimationTracks {
         let owns = |slot: &Option<Arc<ActiveClip>>| {
             slot.as_ref().is_some_and(|slot| Arc::ptr_eq(slot, ticket))
         };
-        if owns(&track.next_sacs) {
-            track.next_sacs = None;
-            let queued = track.next.take();
-            self.playback.finished += usize::from(queued.is_some_and(|clip| clip.notify));
+        if let Some(at) = track.queue.iter().position(|queued| owns(&queued.ticket)) {
+            let queued = track.queue.remove(at);
+            self.playback.finished += queued.map_or(0, |mut queued| queued.actor.finish());
         } else if let Some(at) = track.fades.iter().position(|fade| owns(&fade.ticket)) {
             for fade in track.fades.drain(..=at) {
                 self.playback.finished += fade.end(&mut self.playback.fired);
             }
             fade::publish(&track.fades, &mut self.samples, priority);
         } else if owns(&track.sacs) {
-            if track.next.is_none() {
+            if track.queue.is_empty() {
                 self.stop(priority);
                 self.flags |= 0x40;
                 return;
@@ -935,7 +952,8 @@ impl AnimationTracks {
     fn mark_interruptible(&mut self, priority: u32, enabled: bool) {
         self.resume_clips();
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
-            for node in track.current.iter_mut().chain(&mut track.next) {
+            let last = track.queue.back_mut().map(|queued| &mut queued.actor);
+            for node in track.current.iter_mut().chain(last) {
                 node.interruptible = enabled;
                 node.yields = enabled;
             }
@@ -946,13 +964,12 @@ impl AnimationTracks {
         self.resume_clips();
         actor.yields = ticket.change.yields;
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
-            let busy = track.current.as_mut().filter(|clip| !clip.interruptible);
-            if let Some(current) = busy.filter(|_| flags & 1 != 0) {
-                current.rounds.end_here();
-                if let Some(previous) = track.next.replace(actor) {
-                    self.playback.finished += usize::from(previous.notify);
-                }
-                track.next_sacs = Some(ticket);
+            let busy = track
+                .current
+                .as_ref()
+                .is_some_and(|clip| !clip.interruptible);
+            if busy && flags & 1 != 0 {
+                track.enqueue(actor, Some(ticket));
                 return;
             }
         }
@@ -1115,7 +1132,7 @@ impl AnimationTracks {
                     .ended
                     .as_ref()
                     .is_some_and(|ended| !ended.holds_pose())
-                    && track.next.is_none()
+                    && track.queue.is_empty()
                 {
                     over.push(priority);
                 }
