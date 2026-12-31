@@ -140,6 +140,36 @@ fn decodes_triangle_with_private_chunks_and_delayed_texture() {
     assert_eq!(mesh.parts[0].indices, 0..3);
 }
 
+#[test]
+fn a_vertex_without_weights_follows_the_joint_of_its_first_index() {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let lod = &mut chunks[0].1;
+    lod[12..16].copy_from_slice(&96u32.to_le_bytes());
+    lod[88..92].copy_from_slice(&0x1000_0005u32.to_le_bytes());
+    lod[92..96].copy_from_slice(&2u32.to_le_bytes());
+    lod.splice(96..96, [20u32, 30].into_iter().flat_map(u32::to_le_bytes));
+    chunks[1].1 = tagged(b"VRTF", &[2, 24, 2, 0, 0x0002_0000, 0x0c04_0003]);
+    for (vertex, first) in [0, 1, 0].into_iter().enumerate() {
+        let at = 16 + 24 * vertex + 12;
+        chunks[2].1[at..at + 4].copy_from_slice(&[first, 1, 1, 1]);
+    }
+    let mut skin = tagged(b"SKIN", &[1, 2, 20, 30]);
+    push(&mut skin, &[0; 24]);
+    chunks[5].1 = skin;
+    let input = container(1, &chunks, &[key(types::DDS, 100)]);
+    let skin = rcol::parse(&input).unwrap().decode_mesh_skin().unwrap();
+    let joints: Vec<_> = skin.palette.iter().map(|joint| joint.hash).collect();
+    assert_eq!(joints, [20, 30]);
+    let moved = |joint| ([joint, 0, 0, 0], [1., 0., 0., 0.]);
+    assert_eq!(skin.influences, [moved(0), moved(1), moved(0)]);
+}
+
 /// The triangle with a CASRoom material, a second UV set and three geometry
 /// states: hidden, turned round, and one with an index outside the group.
 fn lit_room() -> Vec<u8> {
