@@ -243,7 +243,7 @@ mod tests {
                 priority: 5,
                 clip: key(types::CLIP, clip),
                 speed: 1.,
-                flags: 0,
+                turn: crate::saved_sacs::Turn::AtOnce,
                 ticket: Arc::new(ticket),
             };
             item.apply_sacs(play, Listener::Live(1)).unwrap();

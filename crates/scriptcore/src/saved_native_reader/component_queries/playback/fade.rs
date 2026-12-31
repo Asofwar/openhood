@@ -7,7 +7,7 @@
 use super::root::Step;
 use super::save::Part;
 use super::{Actor, AnimationTracks, ClipAction, SimSampleV1, Track, CLIP_END};
-use crate::saved_sacs::{ActiveClip, Change};
+use crate::saved_sacs::{ActiveClip, Change, Turn};
 use oh_dbpf::Tgi;
 use oh_formats::lot::animation::MovingFade;
 use oh_world::native_objects::NativeTransform;
@@ -200,43 +200,29 @@ pub(super) fn publish(fades: &[Fade], samples: &mut Arc<[SimSampleV1]>, priority
 
 impl Track {
     /// How long a clip that takes this track now shares it with the present
-    /// one. `None` where the original does not blend or its choice is not
-    /// known.
-    fn change_seconds(&self, flags: u32, next: &Change) -> Option<f32> {
+    /// one. `None` where the original does not blend.
+    fn change_seconds(&self, turn: Turn, next: &Change) -> Option<f32> {
         if self.route.is_some() || self.walked || self.random.is_some() {
             return None;
         }
-        let waits = flags & 1 != 0;
-        if self.ended.is_some() {
-            // A clip that has waited for the end starts from the held pose at
-            // once.
-            return (!waits).then_some(next.enter);
-        }
-        let Some(clip) = self.current.as_ref().filter(|_| waits) else {
-            return Some(next.enter);
-        };
-        let change = self.sacs.as_ref().map(|ticket| ticket.change);
-        let left = (clip.duration? - clip.seconds) / clip.speed;
-        let leave = change.and_then(|change| change.leave);
-        let shared = next.enter.min(left).min(leave.unwrap_or(f32::MAX));
-        // The original lets a clip wait even for one that yields in some
-        // requests and not in others.
-        (!clip.yields || shared == next.enter).then_some(shared)
+        // A clip that has waited for the end starts from the held pose at once.
+        let waited = self.ended.is_some() && turn != Turn::AtOnce;
+        (!waited).then_some(next.enter)
     }
 
     /// The playing clip and the seconds left of it, once the queued one has to
     /// come in over them.
     pub(super) fn overlap(&self) -> Option<(Actor, f32)> {
         let (current, queued) = (self.current.as_ref()?, self.queue.front()?);
-        let next = &queued.actor;
+        let next = queued.actor()?;
         // The way of a pet jump belongs to the playing clip alone.
         if !self.fades.is_empty() || current.procedural.is_some() || !current.rounds.on_last() {
             return None;
         }
         next.duration?;
-        let change = |ticket: &Option<Arc<ActiveClip>>| ticket.as_ref().map(|t| t.change);
-        let enter = change(&queued.ticket).map_or(0., |change| change.enter);
-        let leave = change(&self.sacs).and_then(|change| change.leave);
+        let change = |ticket: Option<&Arc<ActiveClip>>| ticket.map(|ticket| ticket.change);
+        let enter = change(queued.ticket()).map_or(0., |change| change.enter);
+        let leave = change(self.sacs.as_ref()).and_then(|change| change.leave);
         // A clip a script plays itself has no length of its own and takes
         // that of the clip before it.
         let shared = if enter == 0. && next.paced {
@@ -251,14 +237,14 @@ impl Track {
 
 impl AnimationTracks {
     /// The clips that go on to show on `priority` below one that starts now.
-    pub(super) fn leave(&mut self, priority: u32, flags: u32, next: &Change) -> Vec<Fade> {
+    pub(super) fn leave(&mut self, priority: u32, turn: Turn, next: &Change) -> Vec<Fade> {
         let Some(sample) = self.samples.iter().find(|s| s.priority == priority) else {
             return Vec::new();
         };
         let Some(track) = self.playback.tracks.get_mut(&priority) else {
             return Vec::new();
         };
-        let seconds = track.change_seconds(flags, next);
+        let seconds = track.change_seconds(turn, next);
         let Some(seconds) = seconds.filter(|&s| s > 0. && s.is_finite()) else {
             return Vec::new();
         };

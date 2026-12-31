@@ -22,13 +22,13 @@ pub(super) use props::{PropOutcome, Scene};
 pub(super) use request::closing::RestoredClip;
 #[cfg(native_stubs)]
 pub(super) use request::Place;
-#[cfg(any(native_stubs, test))]
-pub(super) use request::TrackChange;
 #[cfg(native_stubs)]
 pub(super) use request::{BoneLink, EffectPlace, RoleAction};
 pub(super) use request::{
     Bridge, ClipAction, ClipEvent, EnterRelease, Frame, Listener, PreviousLink, Refusal,
 };
+#[cfg(any(native_stubs, test))]
+pub(super) use request::{TrackChange, Turn};
 
 pub(crate) const DRIVER_TAG: u8 = 0x20;
 
@@ -246,6 +246,10 @@ pub(crate) struct SavedDriver {
     random_history: BTreeMap<(u32, u32), request::RecentBranches>,
     /// An actor came to rest in a looping state during the last update.
     loop_settled: bool,
+    /// The present decision belongs to a further round of a loop.
+    standing: bool,
+    /// Roles whose next clip follows a request that interrupts.
+    interrupted: BTreeSet<u32>,
     /// Loaded from a save and not set in motion yet.
     restored: bool,
     /// The saved state of a driver whose graph no package has. The driver runs
@@ -320,6 +324,8 @@ impl SavedDriver {
             text_parameters,
             random_history: BTreeMap::new(),
             loop_settled: false,
+            standing: false,
+            interrupted: BTreeSet::new(),
             restored: true,
             kept: None,
             event_queue: None,
@@ -393,6 +399,8 @@ impl SavedDriver {
             text_parameters: BTreeMap::new(),
             random_history: BTreeMap::new(),
             loop_settled: false,
+            standing: false,
+            interrupted: BTreeSet::new(),
             restored: false,
             kept: None,
             event_queue: None,

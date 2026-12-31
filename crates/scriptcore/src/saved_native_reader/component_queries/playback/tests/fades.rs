@@ -5,7 +5,8 @@ use super::restored::{clips, load, World, EMPTY};
 use super::*;
 use crate::saved_sacs::Change;
 
-const WAITS: u32 = 1;
+const WAITS: Turn = Turn::UnlessYielding;
+const NOW: Turn = Turn::AtOnce;
 
 fn ticket(change: Change) -> Arc<ActiveClip> {
     Arc::new(ActiveClip {
@@ -22,12 +23,12 @@ fn enter(seconds: f32) -> Change {
 }
 
 /// Clip `id` of half a second.
-fn play(t: &mut AnimationTracks, id: u64, flags: u32, change: Change) {
+fn play(t: &mut AnimationTracks, id: u64, turn: Turn, change: Change) {
     let clip = Actor {
         paced: false,
         ..actor(id, 1., false)
     };
-    t.queue_sacs(4, clip, flags, ticket(change));
+    t.queue_sacs(4, clip, turn, ticket(change));
 }
 
 /// What shows: clip, time and weight.
@@ -41,9 +42,9 @@ fn shown(t: &AnimationTracks) -> Vec<(u64, f32, f32)> {
 #[test]
 fn a_clip_with_a_length_takes_over_in_equal_steps_while_the_old_one_plays_on() {
     let mut t = AnimationTracks::default();
-    play(&mut t, 11, 0, Change::default());
+    play(&mut t, 11, NOW, Change::default());
     t.advance(0.125);
-    play(&mut t, 12, 0, enter(0.25));
+    play(&mut t, 12, NOW, enter(0.25));
     assert_eq!(shown(&t), [(12, 0., 0.), (11, 0.125, 1.)]);
     t.advance(0.0625);
     assert_eq!(shown(&t), [(12, 0.0625, 0.25), (11, 0.1875, 0.75)]);
@@ -56,16 +57,20 @@ fn a_clip_with_a_length_takes_over_in_equal_steps_while_the_old_one_plays_on() {
 
 #[test]
 fn a_clip_without_a_length_shows_at_once() {
-    for flags in [0, WAITS] {
+    for flags in [NOW, WAITS] {
         let mut t = AnimationTracks::default();
-        play(&mut t, 11, 0, enter(0.25));
+        let yields = Change {
+            yields: true,
+            ..enter(0.25)
+        };
+        play(&mut t, 11, NOW, yields);
         // Nothing was there before the first clip.
         assert_eq!(shown(&t), [(11, 0., 1.)]);
         t.advance(0.125);
         play(&mut t, 12, flags, Change::default());
         assert_eq!(shown(&t), [(12, 0., 1.)]);
         // Nor does a script that plays a clip itself give one.
-        play(&mut t, 13, 0, enter(0.25));
+        play(&mut t, 13, NOW, enter(0.25));
         t.play(4, actor(14, 1., false));
         assert_eq!(shown(&t), [(14, 0., 1.)]);
     }
@@ -74,10 +79,10 @@ fn a_clip_without_a_length_shows_at_once() {
 #[test]
 fn a_change_during_a_change_goes_on_from_the_running_one() {
     let mut t = AnimationTracks::default();
-    play(&mut t, 11, 0, Change::default());
-    play(&mut t, 12, 0, enter(0.25));
+    play(&mut t, 11, NOW, Change::default());
+    play(&mut t, 12, NOW, enter(0.25));
     t.advance(0.125);
-    play(&mut t, 13, 0, enter(0.25));
+    play(&mut t, 13, NOW, enter(0.25));
     // The picture does not change with the request.
     assert_eq!(
         shown(&t),
@@ -100,36 +105,63 @@ fn a_change_during_a_change_goes_on_from_the_running_one() {
 
 #[test]
 fn a_clip_that_waits_uses_no_more_than_the_rest_and_the_way_out_of_the_old_one() {
-    let after = |old: Change, at: f32, flags| {
+    // Where the old clip stands when the new one comes in, and for how long.
+    let after = |old: Change, at: f32, turn| {
         let mut t = AnimationTracks::default();
-        play(&mut t, 11, 0, old);
+        play(&mut t, 11, NOW, old);
         t.advance(at);
-        play(&mut t, 12, flags, enter(0.25));
-        let fades = &t.playback.tracks[&4].fades;
-        fades.first().map(|fade| fade.seconds)
+        play(&mut t, 12, turn, enter(0.25));
+        for _ in 0..8 {
+            if let Some(fade) = t.playback.tracks[&4].fades.first() {
+                return Some((fade.clip.seconds, fade.seconds));
+            }
+            t.advance(0.);
+            if t.playback.tracks[&4].fades.is_empty() {
+                t.advance(0.125);
+            }
+        }
+        None
     };
     let plain = Change::default();
     let leave = Change {
         leave: Some(0.125),
         ..plain
     };
-    assert_eq!(after(plain, 0.125, WAITS), Some(0.25));
-    assert_eq!(after(plain, 0.375, WAITS), Some(0.125));
-    assert_eq!(after(leave, 0.125, WAITS), Some(0.125));
-    assert_eq!(after(leave, 0.125, 0), Some(0.25));
-    // Whether the original waits for a clip that yields is not known here.
+    assert_eq!(after(plain, 0.125, WAITS), Some((0.25, 0.25)));
+    assert_eq!(after(plain, 0.375, WAITS), Some((0.375, 0.125)));
+    assert_eq!(after(leave, 0.125, WAITS), Some((0.375, 0.125)));
+    assert_eq!(after(leave, 0.125, NOW), Some((0.125, 0.25)));
+    // Nothing waits for a clip that yields, except in a round of a loop.
     let yields = Change {
         yields: true,
         ..leave
     };
-    assert_eq!(after(yields, 0.125, WAITS), None);
-    assert_eq!(after(yields, 0.125, 0), Some(0.25));
+    assert_eq!(after(yields, 0.125, WAITS), Some((0.125, 0.25)));
+    assert_eq!(after(yields, 0.125, Turn::Last), Some((0.375, 0.125)));
+}
+
+#[test]
+fn a_clip_no_package_has_does_not_hold_the_queue() {
+    let mut t = AnimationTracks::default();
+    let absent = Actor {
+        duration: None,
+        ..actor(11, 1., true)
+    };
+    let waiter = ticket(Change::default());
+    let driver = Arc::downgrade(&waiter);
+    t.queue_sacs(4, absent, NOW, waiter);
+    t.advance(60.);
+    assert_eq!((shown(&t), t.take_finished()), (vec![], 0));
+    play(&mut t, 12, WAITS, Change::default());
+    t.advance(0.125);
+    assert_eq!((shown(&t), t.take_finished()), (vec![(12, 0.125, 1.)], 1));
+    assert_eq!(driver.strong_count(), 0);
 }
 
 #[test]
 fn a_held_pose_is_left_only_by_a_clip_that_does_not_wait() {
-    for (flags, expected) in [
-        (0, vec![(12, 0.125, 0.5), (11, 0.5, 0.5)]),
+    for (turn, expected) in [
+        (NOW, vec![(12, 0.125, 0.5), (11, 0.5, 0.5)]),
         (WAITS, vec![(12, 0.125, 1.)]),
     ] {
         let mut t = AnimationTracks::default();
@@ -137,11 +169,11 @@ fn a_held_pose_is_left_only_by_a_clip_that_does_not_wait() {
             holds_pose: true,
             ..ActiveClip::default()
         });
-        t.queue_sacs(4, actor(11, 1., false), 0, holds);
+        t.queue_sacs(4, actor(11, 1., false), NOW, holds);
         t.advance(0.5);
         t.advance(0.125);
         assert!(t.playback.tracks[&4].ended.is_some());
-        play(&mut t, 12, flags, enter(0.25));
+        play(&mut t, 12, turn, enter(0.25));
         t.advance(0.125);
         assert_eq!(shown(&t), expected);
     }
@@ -151,9 +183,9 @@ fn a_held_pose_is_left_only_by_a_clip_that_does_not_wait() {
 fn events_ends_and_counted_clips_do_not_know_of_a_change() {
     let run = |change: Change| {
         let mut t = AnimationTracks::default();
-        t.queue_sacs(4, scripted(1.), 0, ticket(Change::default()));
+        t.queue_sacs(4, scripted(1.), NOW, ticket(Change::default()));
         t.advance(0.125);
-        t.queue_sacs(4, scripted(1.), 0, ticket(change));
+        t.queue_sacs(4, scripted(1.), NOW, ticket(change));
         let mut seen = vec![(fired(&mut t), t.take_finished(), 1)];
         for _ in 0..12 {
             t.advance(0.0625);
@@ -225,7 +257,7 @@ fn a_load_in_the_middle_of_a_change_plays_it_to_its_end() -> anyhow::Result<()> 
         };
         let mut old = load(1);
         old.paced = false;
-        t.queue_sacs(4, old, 0, Arc::new(first));
+        t.queue_sacs(4, old, NOW, Arc::new(first));
         t.advance(0.125);
         if held {
             t.advance(0.5);
@@ -233,7 +265,7 @@ fn a_load_in_the_middle_of_a_change_plays_it_to_its_end() -> anyhow::Result<()> 
         }
         let mut new = load(2);
         new.paced = false;
-        t.queue_sacs(4, new, 0, ticket(enter(0.25)));
+        t.queue_sacs(4, new, NOW, ticket(enter(0.25)));
         t.advance(0.0625);
         let (mut loaded, lost) = reloaded(&t);
         assert_eq!(lost, Lost::default());
@@ -255,7 +287,7 @@ fn a_save_keeps_the_newest_of_two_changes_and_names_the_other() -> anyhow::Resul
     for id in 1..=3 {
         let mut clip = Actor::load(key(id), 1., false)?;
         clip.paced = false;
-        t.queue_sacs(4, clip, 0, ticket(enter(0.25)));
+        t.queue_sacs(4, clip, NOW, ticket(enter(0.25)));
         t.advance(0.0625);
     }
     let (loaded, lost) = reloaded(&t);
@@ -279,18 +311,18 @@ fn the_pose_a_route_has_left_behind_gives_way_at_once() {
     t.release_route(1);
     let clip = |id| (actor(id, 1., false), ticket(enter(0.25)));
     let (walked, next) = (clip(11), clip(12));
-    t.queue_sacs(ROUTE_PRIORITY, walked.0, 0, walked.1);
+    t.queue_sacs(ROUTE_PRIORITY, walked.0, NOW, walked.1);
     let shown = |t: &AnimationTracks| t.samples.iter().map(|s| s.weight).collect::<Vec<_>>();
     assert_eq!(shown(&t), [1.]);
     // The clip after it blends again.
-    t.queue_sacs(ROUTE_PRIORITY, next.0, 0, next.1);
+    t.queue_sacs(ROUTE_PRIORITY, next.0, NOW, next.1);
     assert_eq!(shown(&t), [0., 1.]);
 }
 
 /// Clip 11, which nothing may cut short, and `next` behind it.
 fn queued(old: Change, next: Change) -> AnimationTracks {
     let mut t = AnimationTracks::default();
-    play(&mut t, 11, 0, old);
+    play(&mut t, 11, NOW, old);
     t.mark_interruptible(4, false);
     play(&mut t, 12, WAITS, next);
     t
@@ -326,7 +358,7 @@ fn a_queued_clip_comes_in_over_the_last_moments_of_the_one_before() {
 
     // A clip a script plays itself takes the length of the one before.
     let mut t = AnimationTracks::default();
-    play(&mut t, 11, 0, leave);
+    play(&mut t, 11, NOW, leave);
     t.play(4, actor(12, 1., true));
     t.advance(0.375);
     t.advance(0.0625);
@@ -336,8 +368,8 @@ fn a_queued_clip_comes_in_over_the_last_moments_of_the_one_before() {
 #[test]
 fn a_running_change_ends_before_a_queued_clip_comes_in() {
     let mut t = AnimationTracks::default();
-    play(&mut t, 11, 0, Change::default());
-    play(&mut t, 12, 0, enter(0.5));
+    play(&mut t, 11, NOW, Change::default());
+    play(&mut t, 12, NOW, enter(0.5));
     t.mark_interruptible(4, false);
     play(&mut t, 13, WAITS, enter(0.25));
     t.advance(0.375);
@@ -359,7 +391,7 @@ fn a_clip_that_a_queued_one_overlaps_keeps_its_events_and_its_end() {
         let waiter = Arc::downgrade(&first);
         let mut old = scripted(1.);
         old.notify = true;
-        t.queue_sacs(4, old, 0, first);
+        t.queue_sacs(4, old, NOW, first);
         t.mark_interruptible(4, false);
         t.queue_sacs(4, actor(12, 1., false), WAITS, ticket(enter(0.375)));
         t.advance(0.1875);
@@ -419,7 +451,7 @@ fn a_save_keeps_who_may_cut_a_clip_short() -> anyhow::Result<()> {
             leave: Some(0.125),
             ..Change::default()
         };
-        t.queue_sacs(4, old, 0, ticket(change));
+        t.queue_sacs(4, old, NOW, ticket(change));
         if let Some(enabled) = pinned {
             t.mark_interruptible(4, enabled);
         }
@@ -444,13 +476,8 @@ fn a_save_keeps_who_may_cut_a_clip_short() -> anyhow::Result<()> {
             t.queue_sacs(4, new, WAITS, ticket(enter(0.25)));
         }
         assert_eq!(shown(&loaded), shown(&t), "{yields} {pinned:?}");
-        let blends = shown(&t).len() == 2;
-        assert_eq!(blends, !yields && pinned.is_none());
         let waits = |t: &AnimationTracks| t.playback.tracks[&4].queue.len() == 1;
-        assert_eq!(
-            (waits(&loaded), waits(&t)),
-            (pinned == Some(false), pinned == Some(false))
-        );
+        assert_eq!((waits(&loaded), waits(&t)), (!game, !game));
     }
     Ok(())
 }
@@ -493,7 +520,7 @@ fn a_load_gives_a_clip_that_was_cut_short_nothing_back() -> anyhow::Result<()> {
         t.playback.carried = None;
         let mut new = Actor::load(key(2), 1., false)?;
         new.paced = false;
-        t.queue_sacs(4, new, 0, ticket(enter(0.25)));
+        t.queue_sacs(4, new, NOW, ticket(enter(0.25)));
         for _ in 0..3 {
             t.advance(0.0625);
             let owner = Owner {
@@ -536,7 +563,7 @@ fn the_last_events_of_an_overlapped_clip_do_not_depend_on_rounding() {
                 let events = &mut old.events.as_mut().unwrap().queue;
                 events.retain(|event| !event.survives_stop);
                 events[0].time = seconds(frames);
-                t.queue_sacs(4, old, 0, ticket(Change::default()));
+                t.queue_sacs(4, old, NOW, ticket(Change::default()));
                 t.mark_interruptible(4, false);
                 let mut new = actor(12, 1., false);
                 new.duration = Some(10.);

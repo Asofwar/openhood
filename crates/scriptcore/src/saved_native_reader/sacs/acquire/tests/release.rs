@@ -692,7 +692,7 @@ fn play_foreign(handle: u32) {
             priority,
             clip: clip(3),
             speed: 1.,
-            flags: 1,
+            turn: crate::saved_sacs::Turn::UnlessYielding,
             ticket: Arc::default(),
         };
         let other = reader.components.get_mut(&(HOST + 1)).unwrap();

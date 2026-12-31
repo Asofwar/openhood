@@ -209,6 +209,16 @@ pub(crate) enum Bridge {
     Saved(usize, u32),
 }
 
+/// When a clip takes its turn on a track where another one plays.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Turn {
+    AtOnce,
+    /// After the clips there, unless the last of them yields.
+    UnlessYielding,
+    /// After the clips there.
+    Last,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TrackChange {
     StopAll {
@@ -217,6 +227,7 @@ pub(crate) enum TrackChange {
     Stop {
         object: u64,
         priority: u32,
+        turn: Turn,
     },
     /// Takes one clip off its track. Another one there stays.
     StopClip {
@@ -229,7 +240,7 @@ pub(crate) enum TrackChange {
         priority: u32,
         clip: Tgi,
         speed: f32,
-        flags: u32,
+        turn: Turn,
         ticket: Arc<ActiveClip>,
     },
 }
@@ -360,6 +371,8 @@ pub(super) struct Playback {
     /// whose end is still to be reported.
     watched: bool,
     tracks: BTreeMap<(u64, u32), std::sync::Weak<ActiveClip>>,
+    /// Clips that play on while a later one among `tracks` waits behind them.
+    older: Vec<closing::ClipRecord>,
     /// The clips among `tracks`, ended ones included, whose end also ends a
     /// bridge wait: the leading one and those on the role itself.
     holders: BTreeMap<(u64, u32), ClipEnd>,
@@ -428,6 +441,16 @@ fn older_order(
 }
 
 impl Playback {
+    /// Whether the pending `state` belongs to a further round of the loop the
+    /// actor stands in, with no other target.
+    fn stands_in_loop(&self, state: &State) -> bool {
+        self.loop_state != 0
+            && (self.pending == self.loop_state || state.flags & LOOP == 0)
+            && self
+                .destination
+                .map_or(true, |r| r.state == self.loop_state)
+    }
+
     fn waits_for_bridge(&self) -> bool {
         self.destination.is_some_and(|r| r.flags & WAIT_BRIDGE != 0)
     }
@@ -507,6 +530,7 @@ impl Playback {
 
     fn forget_ended_tracks(&mut self) {
         self.tracks.retain(|_, track| track.strong_count() != 0);
+        self.older.retain(|(_, clip)| clip.strong_count() != 0);
         self.loose.retain(|key| self.tracks.contains_key(key));
     }
 
@@ -643,6 +667,7 @@ impl SavedDriver {
             // an Animation.Stop: the controller still owns its current pose.
             p.last_played = 0;
             p.tracks.clear();
+            p.older.clear();
             p.holders.clear();
             p.loose.clear();
             p.playing = false;
@@ -1383,6 +1408,13 @@ impl SavedDriver {
         if !joins && state.flags & SYNC == 0 {
             self.selected_actor = 0;
         }
+        self.standing = p.stands_in_loop(state);
+        if flags & INTERRUPT != 0 {
+            let leads = self.selected_actor != 0;
+            let group = self.walkers.iter().copied().filter(|_| leads);
+            let group: Vec<_> = group.filter(|&role| self.stands(role)).collect();
+            self.interrupted.extend(group.into_iter().chain([actor]));
+        }
         let mut changes = Vec::new();
         let Decision {
             next,
@@ -1490,10 +1522,16 @@ impl SavedDriver {
                     } else {
                         p.loose.insert((object, priority));
                     }
-                    p.tracks.insert((object, priority), track);
+                    if let Some(before) = p.tracks.insert((object, priority), track) {
+                        p.older.push(((object, priority), before));
+                    }
                 }
-                TrackChange::Stop { object, priority } => {
-                    p.tracks.remove(&(object, priority));
+                TrackChange::Stop {
+                    object, priority, ..
+                } => {
+                    let key = (object, priority);
+                    let before = p.tracks.remove(&key);
+                    p.older.extend(before.map(|before| (key, before)));
                     p.holders.remove(&(object, priority));
                     p.playing &= p.has_held_track();
                     p.watched &= p.has_held_track();
@@ -1536,6 +1574,7 @@ impl SavedDriver {
         }
         p.dirty = (p.pending != 0 || p.playing) && !p.waits_for_bridge();
         if !p.dirty && p.destination.is_none() && p.loop_state == 0 {
+            self.interrupted.remove(&actor);
             self.emit(&mut out.events, 11, self.actor_id(actor));
             self.emit(&mut out.events, 11, p.current);
         }
@@ -1855,7 +1894,7 @@ impl SavedDriver {
                             priority,
                             clip: key,
                             speed,
-                            flags: *flags,
+                            turn: self.turn(actor, *flags),
                             ticket: Arc::new(ActiveClip {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
@@ -1870,7 +1909,16 @@ impl SavedDriver {
                             }),
                         }
                     } else {
-                        TrackChange::Stop { object, priority }
+                        // A stop lets even a clip end that yields.
+                        let turn = match self.turn(actor, *flags) {
+                            Turn::UnlessYielding => Turn::Last,
+                            turn => turn,
+                        };
+                        TrackChange::Stop {
+                            object,
+                            priority,
+                            turn,
+                        }
                     };
                     if matches!(change, TrackChange::Play { .. }) && props.lacks_animation(object) {
                         continue;
@@ -1920,6 +1968,19 @@ impl SavedDriver {
         }
         #[cfg(not(native_stubs))]
         let _ = (actor, node);
+    }
+
+    /// The first clip on a role after a request that interrupts waits for
+    /// nothing. In a round of its own loop an actor lets every clip end.
+    fn turn(&mut self, role: u32, flags: u32) -> Turn {
+        const WAITS: u32 = 1;
+        if !self.standing && self.interrupted.remove(&role) || flags & WAITS == 0 {
+            Turn::AtOnce
+        } else if self.standing {
+            Turn::Last
+        } else {
+            Turn::UnlessYielding
+        }
     }
 
     /// Whether an entry waits for its leading clip only. Elsewhere the actor

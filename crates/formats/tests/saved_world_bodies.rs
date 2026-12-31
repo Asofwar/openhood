@@ -4,7 +4,7 @@ use oh_dbpf::{Package, Tgi};
 use oh_formats::{
     lot::{
         self,
-        animation::{AnimationState, TrackMotion},
+        animation::{AnimationState, TrackMotion, Waiting},
     },
     save_native::{
         self,
@@ -45,16 +45,19 @@ fn plays_on(state: &AnimationState) -> bool {
         };
         let track = tracks.clone().find(|t| t.priority == saved.priority);
         let root = track.and_then(|track| track.root.as_ref());
-        current.iter().chain(queue).all(|clip| {
-            let link = root.and_then(|root| root.link(clip.serial, clip.clip));
-            link.is_some_and(|link| {
-                let mut same = link.clone();
-                if let Some(controller) = &mut same.controller {
-                    controller.set_playback(clip.playback, false);
-                }
-                same == *link
+        current
+            .iter()
+            .chain(queue.iter().filter_map(Waiting::clip))
+            .all(|clip| {
+                let link = root.and_then(|root| root.link(clip.serial, clip.clip));
+                link.is_some_and(|link| {
+                    let mut same = link.clone();
+                    if let Some(controller) = &mut same.controller {
+                        controller.set_playback(clip.playback, false);
+                    }
+                    same == *link
+                })
             })
-        })
     })
 }
 

@@ -462,23 +462,26 @@ fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
         motion_of(both),
         Some(TrackMotion::Clips {
             current: Some(moving(3, None, 0.5)),
-            queue: vec![moving(5, Some(2.), 0.75)],
+            queue: vec![Waiting::Clip(moving(5, Some(2.), 0.75))],
             fade: None,
         })
     );
-    // Several clips wait in their order.
-    let many = AnimationTrack::new(
-        10_000,
-        1,
-        None,
-        playing(),
-        playing().into_iter().chain(paced()),
-    );
+    // A stop may wait between the clips.
+    let stop = Link::new(Controller::new(7, ControllerBody::Null), settings);
+    let waiting = playing().into_iter().chain([stop]).chain(paced());
+    let many = AnimationTrack::new(10_000, 1, None, playing(), waiting);
     let Some(TrackMotion::Clips { queue, .. }) = motion_of(many) else {
         panic!("the queue is lost");
     };
-    let order: Vec<_> = queue.iter().map(|clip| clip.serial).collect();
-    assert_eq!(order, [3, 5]);
+    let expected = [
+        Waiting::Clip(moving(3, None, 0.5)),
+        Waiting::Stop {
+            serial: 7,
+            settings,
+        },
+        Waiting::Clip(moving(5, Some(2.), 0.75)),
+    ];
+    assert_eq!(queue, expected);
     // A transition from a clip, or from the last pose of one.
     for held in [false, true] {
         let old = Link::new(new_clip(8, 0.25), settings);
@@ -500,7 +503,7 @@ fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
         motion_of(waiting),
         Some(TrackMotion::Clips {
             current: None,
-            queue: vec![moving(5, Some(2.), 0.75)],
+            queue: vec![Waiting::Clip(moving(5, Some(2.), 0.75))],
             fade: None,
         })
     );

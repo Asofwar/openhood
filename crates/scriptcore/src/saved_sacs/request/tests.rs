@@ -573,6 +573,7 @@ fn play_stop_and_replacement_share_the_entry_but_next_waits_for_the_last_track()
     }, TrackChange::Stop {
         object: 801,
         priority: 71,
+        ..
     }, TrackChange::Play {
         object: 801,
         priority: 71,
@@ -1020,11 +1021,13 @@ fn request_priority_is_inherited_unless_the_node_overrides_it() {
         [
             TrackChange::Stop {
                 object: 801,
-                priority: 7
+                priority: 7,
+                turn: Turn::AtOnce,
             },
             TrackChange::Stop {
                 object: 801,
-                priority: 999
+                priority: 999,
+                turn: Turn::AtOnce,
             }
         ]
     );
@@ -1168,7 +1171,8 @@ fn installed_stop_node_and_restored_destinations_drive_real_transitions() -> Res
         out.changes.as_slice(),
         [TrackChange::Stop {
             object: 801,
-            priority: 17_500
+            priority: 17_500,
+            ..
         }]
     ));
     assert!(!runtime.needs_update());
@@ -2961,4 +2965,79 @@ fn a_restored_role_does_not_wait_for_a_clip_that_is_gone() {
     let actor = &driver.persisted(|_| None).unwrap().actors[0];
     assert!(actor.track.layers.is_empty());
     assert_eq!((actor.control, actor.track.counter), (0, 0));
+}
+
+#[test]
+fn a_clip_waits_its_turn_except_right_after_an_interrupt() {
+    use Turn::{AtOnce, Last, UnlessYielding};
+    let turns = |out: &mut Frame| -> Vec<Turn> {
+        let changes = out.changes.drain(..);
+        let turn = |change| match change {
+            TrackChange::Play { turn, .. } => Some(turn),
+            _ => None,
+        };
+        changes.filter_map(turn).collect()
+    };
+    let waiting = |clip| animate(None, 1, clip);
+    let (mut driver, mut out) = round(vec![
+        (
+            3,
+            state(1, &[4], vec![waiting(97), waiting(98), waiting(99)]),
+        ),
+        (
+            4,
+            state(9, &[4, 3], vec![waiting(11), animate(None, 0, 12)]),
+        ),
+    ]);
+    // On the way into the loop, then in each further round of it.
+    assert_eq!(turns(&mut out), [UnlessYielding, AtOnce]);
+    for _ in 0..2 {
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        assert_eq!(turns(&mut out), [Last, AtOnce]);
+    }
+    // Only the first clip after the interrupt takes the track at once.
+    for (flags, first) in [(NORMAL, UnlessYielding), (NORMAL | INTERRUPT, AtOnce)] {
+        assert_eq!(driver.request(22, 3, flags, &mut out), 0);
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        assert_eq!(turns(&mut out), [first, UnlessYielding, UnlessYielding]);
+        assert_eq!(driver.request(22, 4, NORMAL, &mut out), 0);
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        turns(&mut out);
+    }
+}
+
+/// A stop lets the clip before it end, and the save names that clip as well.
+#[test]
+fn a_save_names_the_clip_that_a_later_one_or_a_stop_waits_for() {
+    for last in [animate(None, 1, 98), animate(None, 1, 0)] {
+        let (mut driver, mut out) = round(vec![
+            (4, state(3, &[2], vec![animate(None, 1, 97)])),
+            (2, state(3, &[4], vec![last])),
+        ]);
+        let first = out.changes.pop().unwrap();
+        // The first clip lets go of the actor but still plays.
+        driver.actors.get_mut(&22).unwrap().playing = false;
+        driver.request(22, 2, NORMAL, &mut out);
+        step(&mut driver, &mut out);
+        let named = 1 + out.changes.len();
+        let plays = matches!(out.changes[0], TrackChange::Play { .. });
+        assert!(
+            plays
+                || matches!(
+                    out.changes[0],
+                    TrackChange::Stop {
+                        turn: Turn::Last,
+                        ..
+                    }
+                )
+        );
+        let mut actor = snapshot::empty_actor(22);
+        driver.actors[&22].persist_clips(&mut actor, |_| true);
+        assert_eq!(actor.track.layers.len(), if plays { named } else { 1 });
+        assert_eq!(actor.track.counter != 0, plays);
+        // Without it nothing is left to name.
+        drop(first);
+        driver.actors[&22].persist_clips(&mut actor, |_| true);
+        assert_eq!(actor.track.layers.len(), usize::from(plays));
+    }
 }

@@ -7,7 +7,7 @@ use crate::saved_native_reader::Reader;
 use crate::saved_sacs::{reserve_serial, ActiveClip, Change, RestoredClip};
 use oh_dbpf::Tgi;
 use oh_formats::lot::animation::{
-    BoneMove, LinkSettings, MovingClip, MovingFade, SavedMotion, TrackMotion,
+    BoneMove, LinkSettings, MovingClip, MovingFade, SavedMotion, TrackMotion, Waiting,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -30,7 +30,8 @@ pub(super) fn sleepers(motion: &TrackMotion) -> usize {
                 .iter()
                 .filter(|fade| fade.owes())
                 .map(|fade| &fade.from);
-            let clips = current.iter().chain(queue).chain(leaving);
+            let waiting = queue.iter().filter_map(Waiting::clip);
+            let clips = current.iter().chain(waiting).chain(leaving);
             clips.filter(|clip| wakes_script(clip)).count()
         }
         TrackMotion::RandomClip { .. } | TrackMotion::Transform { .. } => 0,
@@ -49,7 +50,6 @@ impl Actor {
         actor.seconds = at.seconds.clamp(0., duration.max(0.));
         let flags = saved.settings.flags;
         actor.yields = flags & LinkSettings::INTERRUPTIBLE != 0;
-        actor.interruptible = actor.yields || flags & LinkSettings::CUT_HERE != 0;
         actor.rounds = Rounds {
             asked: at.rounds,
             played: at.played,
@@ -190,18 +190,19 @@ impl AnimationTracks {
         &mut self,
         priority: u32,
         current: Option<&MovingClip>,
-        queue: &[MovingClip],
+        queue: &[Waiting],
         fade: Option<&MovingFade>,
     ) -> bool {
         let playing = current.map(Actor::restored);
         if matches!(playing, Some(None)) {
             return false;
         }
-        let queued = |saved| {
-            Some(Queued {
-                actor: Actor::restored(saved)?,
-                ticket: Some(ticket(saved)),
-            })
+        let queued = |saved: &Waiting| match saved {
+            Waiting::Clip(clip) => Some(Queued::Clip(Actor::restored(clip)?, Some(ticket(clip)))),
+            &Waiting::Stop { serial, settings } => {
+                reserve_serial(serial);
+                Some(Queued::Stop(serial, Some(settings)))
+            }
         };
         let Some(queue) = queue.iter().map(queued).collect() else {
             return false;
@@ -251,7 +252,10 @@ impl AnimationTracks {
         for (&priority, track) in &mut self.playback.tracks {
             let playing = (track.current.as_mut(), &mut track.sacs);
             let waiting = track.queue.iter_mut();
-            let waiting = waiting.map(|queued| (Some(&mut queued.actor), &mut queued.ticket));
+            let waiting = waiting.filter_map(|queued| match queued {
+                Queued::Clip(actor, ticket) => Some((Some(actor), ticket)),
+                Queued::Stop(..) => None,
+            });
             let leaving = track.fades.iter_mut();
             let leaving = leaving.map(|fade| (Some(&mut fade.clip), &mut fade.ticket));
             for (actor, slot) in std::iter::once(playing).chain(waiting).chain(leaving) {

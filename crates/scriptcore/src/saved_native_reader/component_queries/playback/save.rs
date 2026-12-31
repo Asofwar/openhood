@@ -6,7 +6,7 @@
 
 use super::super::transform;
 use super::fade::Fade;
-use super::{Actor, AnimationTracks, SimSampleV1, Track, ROUTE_PRIORITY};
+use super::{Actor, AnimationTracks, Queued, SimSampleV1, Track, ROUTE_PRIORITY};
 use crate::saved_sacs::{next_serial, ActiveClip, Change};
 use oh_dbpf::Tgi;
 use oh_formats::clip;
@@ -200,12 +200,8 @@ fn link<'a>(
     saved: Option<&Controller<'a>>,
     lost: &mut Lost,
 ) -> Link<'a> {
-    // The clip a script sleeps for is the one that nothing may cut short.
-    let interruptible = actor.yields && !actor.notify;
-    let mut allows = u32::from(interruptible);
-    if !interruptible && actor.interruptible && !actor.notify {
-        allows |= LinkSettings::CUT_HERE;
-    }
+    let interruptible = actor.gives_way();
+    let allows = u32::from(interruptible);
     let mut playback = Playback {
         seconds: actor.seconds,
         total: actor.rounds.before + actor.seconds,
@@ -275,7 +271,6 @@ impl Fade {
         lost: &mut Lost,
     ) -> Link<'a> {
         let mut link = link(owner, priority, &self.clip, &self.part, true, saved, lost);
-        link.settings.flags &= !LinkSettings::CUT_HERE;
         if !self.held && !self.owes {
             link.settings.flags |= LinkSettings::CUT_HERE;
         }
@@ -414,15 +409,20 @@ impl AnimationTracks {
             let link = Link::new(controller, settings);
             return Some(new_track(priority, None, Some(link), []));
         }
-        let part = |ticket: &Option<_>| {
-            let ticket: Option<&std::sync::Arc<ActiveClip>> = ticket.as_ref();
+        let part = |ticket: Option<&std::sync::Arc<ActiveClip>>| {
             ticket
                 .map(|ticket| Part::from(&**ticket))
                 .unwrap_or_default()
         };
-        let queue = live.queue.iter().map(|queued| {
-            let part = part(&queued.ticket);
-            link(owner, priority, &queued.actor, &part, false, saved, lost)
+        let queue = live.queue.iter().map(|queued| match queued {
+            Queued::Clip(actor, ticket) => {
+                let part = part(ticket.as_ref());
+                link(owner, priority, actor, &part, false, saved, lost)
+            }
+            Queued::Stop(serial, settings) => {
+                let nothing = Controller::new(*serial, ControllerBody::Null);
+                Link::new(nothing, settings.unwrap_or(owner.plain(priority, 0)))
+            }
         });
         let queue: Vec<_> = queue.collect();
         if let Some(Ended { actor, part }) = live.ended.as_deref() {
@@ -437,7 +437,7 @@ impl AnimationTracks {
         }
         if let Some(actor) = &live.current {
             // A clip no package has shows nothing, but its request lives on.
-            let part = part(&live.sacs);
+            let part = part(live.sacs.as_ref());
             let link = link(owner, priority, actor, &part, true, saved, lost);
             if let Some(root) = saved.filter(|root| root.plays(&link, &queue)) {
                 // Nothing moved, so a transition is where it was as well.

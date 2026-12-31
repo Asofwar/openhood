@@ -12,7 +12,7 @@ mod motion;
 #[cfg(test)]
 mod tests;
 
-pub use motion::{BoneMove, MovingClip, MovingFade, SavedMotion, TrackMotion};
+pub use motion::{BoneMove, MovingClip, MovingFade, SavedMotion, TrackMotion, Waiting};
 
 /// One active contribution to a saved pose. Future controllers are not samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,10 +168,9 @@ impl LinkSettings {
     /// Set on every track but the main one of a Sim: the transition into the
     /// controller runs on an empty track too.
     pub const BLENDS_FROM_NOTHING: u32 = 16;
-    /// Only OpenHood knows this one: the controller is not interruptible, but
-    /// no script asked for that, and here the next one cuts it short. The game
-    /// tests single bits of the word and keeps the others. On the clip a
-    /// transition leaves: it has been cut short and owes nothing any more.
+    /// Only OpenHood knows this one. The game tests single bits of the word
+    /// and keeps the others. On the clip a transition leaves: it has been cut
+    /// short and owes nothing any more. Older builds set it on others too.
     pub const CUT_HERE: u32 = 1 << 31;
 }
 

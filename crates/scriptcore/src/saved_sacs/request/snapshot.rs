@@ -128,7 +128,7 @@ impl Playback {
     /// OpenHood find them on their tracks by number. The control word says
     /// whether the actor waits for one of them: the game knows a wait for
     /// the start of a clip and one for its end, and only one clip can end it.
-    fn persist_clips(&self, actor: &mut Actor, own_priority: impl Fn(u32) -> bool) {
+    pub(super) fn persist_clips(&self, actor: &mut Actor, own_priority: impl Fn(u32) -> bool) {
         const REPORTED: u8 = 1;
         const LEADING: u8 = 2;
         /// The clip has not started.
@@ -142,7 +142,9 @@ impl Playback {
         // It is still owed, and a load reports it for an actor that waits for
         // a clip nobody plays.
         let mut wait = CONTROL_END;
-        for (&key, clip) in &self.tracks {
+        let older = self.older.iter().map(|(key, clip)| (key, clip, false));
+        let latest = self.tracks.iter().map(|(key, clip)| (key, clip, true));
+        for (&key, clip, latest) in older.chain(latest) {
             let Some(clip) = clip.upgrade() else {
                 continue;
             };
@@ -155,7 +157,7 @@ impl Playback {
             if !clip.started() {
                 flags |= QUEUED;
             }
-            let holds = !self.loose.contains(&key) && (self.playing || self.watched);
+            let holds = latest && !self.loose.contains(&key) && (self.playing || self.watched);
             // The numbers grow, so this is the clip that was started last.
             if holds && clip.serial() > track.counter {
                 track.counter = clip.serial();
@@ -182,7 +184,7 @@ impl Playback {
     }
 }
 
-fn empty_actor(name: u32) -> Actor {
+pub(super) fn empty_actor(name: u32) -> Actor {
     Actor {
         name,
         version: 0,

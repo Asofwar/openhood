@@ -23,7 +23,7 @@ pub enum TrackMotion {
     /// holds a pose has only followers.
     Clips {
         current: Option<MovingClip>,
-        queue: Vec<MovingClip>,
+        queue: Vec<Waiting>,
         /// What `current` still takes over from.
         fade: Option<Box<MovingFade>>,
     },
@@ -37,6 +37,26 @@ pub enum TrackMotion {
         serial: u32,
         bones: Vec<BoneMove>,
     },
+}
+
+/// What takes its turn on a track once everything before it has ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Waiting {
+    Clip(MovingClip),
+    /// Leaves the track empty.
+    Stop {
+        serial: u32,
+        settings: LinkSettings,
+    },
+}
+
+impl Waiting {
+    pub fn clip(&self) -> Option<&MovingClip> {
+        match self {
+            Self::Clip(clip) => Some(clip),
+            Self::Stop { .. } => None,
+        }
+    }
 }
 
 /// One clip of a track.
@@ -122,6 +142,17 @@ impl<'a> Link<'a> {
         self.clip_of(self.controller.as_deref()?)
     }
 
+    fn waiting(&self) -> Option<Waiting> {
+        let controller = self.controller.as_deref()?;
+        if controller.body == ControllerBody::Null {
+            return Some(Waiting::Stop {
+                serial: controller.serial,
+                settings: self.settings,
+            });
+        }
+        self.clip().map(Waiting::Clip)
+    }
+
     fn clip_of(&self, root: &Controller<'_>) -> Option<MovingClip> {
         let (controller, speed) = match &root.body {
             ControllerBody::TimeScale { nested, timing } => (&**nested, Some(timing[0])),
@@ -180,8 +211,8 @@ impl<'a> Controller<'a> {
         else {
             return None;
         };
-        // One that is no clip would be lost, so the whole track stands still.
-        let queue: Vec<_> = queue.iter().map(Link::clip).collect::<Option<_>>()?;
+        // Any other controller would be lost, so the whole track stands still.
+        let queue: Vec<_> = queue.iter().map(Link::waiting).collect::<Option<_>>()?;
         let Some(current) = links[1].controller.as_deref() else {
             return (!queue.is_empty()).then_some(TrackMotion::Clips {
                 current: None,
