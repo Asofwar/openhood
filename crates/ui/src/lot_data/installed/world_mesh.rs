@@ -1,6 +1,9 @@
 //! Authored exterior terrain geometry around an installed lot.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Vec2, Vec3};
@@ -14,6 +17,9 @@ const CHUNK_METRES: u32 = 256;
 const CHUNK_CENTRE: f32 = CHUNK_METRES as f32 / 2.;
 // The PC mesh format spans a 256 m chunk with signed horizontal bounds of +/-8192.
 const XZ_SCALE: f32 = CHUNK_CENTRE / 8192.;
+/// The authored skirt hangs 2 m from the border of a tile. The surfaces of a dense
+/// and a sparse neighbour differ by up to 5.5 m (Aurora Skies), so it is drawn longer by this.
+const LONGER_SKIRT: f32 = 6.;
 const SPARSE_INSTANCE_BIT: u64 = 1 << 48;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -269,6 +275,28 @@ fn validate_mesh_variant(chunk: &world_mesh::Chunk, sparse: bool) -> Result<()> 
     Ok(())
 }
 
+/// Lowers the vertices on the border of the tile that hang below its surface.
+fn lengthen_skirt(chunk: &world_mesh::Chunk, positions: &mut [Vec3]) {
+    let mut surface = BTreeMap::new();
+    let border = |&[x, _, z, _]: &[i16; 4]| {
+        (x.unsigned_abs() == 8192 || z.unsigned_abs() == 8192).then_some((x, z))
+    };
+    for (vertex, position) in chunk.vertices.iter().zip(&*positions) {
+        if let Some(place) = border(vertex) {
+            let top = surface.entry(place).or_insert(position.y);
+            *top = position.y.max(*top);
+        }
+    }
+    for (vertex, position) in chunk.vertices.iter().zip(positions) {
+        let top = border(vertex).and_then(|place| surface.get(&place));
+        // At the bottom of the height map the skirt has less than its 2 m.
+        let least = if vertex[1] == i16::MIN { 0.01 } else { 1. };
+        if top.is_some_and(|top| top - position.y > least) {
+            position.y -= LONGER_SKIRT;
+        }
+    }
+}
+
 fn prepare(
     chunk: &world_mesh::Chunk,
     origin: [u32; 2],
@@ -277,7 +305,7 @@ fn prepare(
 ) -> Result<PreparedMesh> {
     let centre_from_lot =
         Vec2::new(origin[0] as f32, origin[1] as f32) + Vec2::splat(CHUNK_CENTRE) - frame.origin;
-    let positions: Vec<Vec3> = chunk
+    let mut positions: Vec<Vec3> = chunk
         .vertices
         .iter()
         .map(|&[x, y, z, _morph]| {
@@ -300,6 +328,9 @@ fn prepare(
             normals[index] += normal;
         }
     }
+
+    // After the normals, which the skirt takes part in.
+    lengthen_skirt(chunk, &mut positions);
 
     // Base geometry is authored; the fourth lane is reserved for camera-dependent morphing.
     prepare_mesh(&Mesh {
@@ -330,6 +361,24 @@ mod tests {
     use super::*;
     use oh_formats::lot;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_the_skirt_on_the_border_is_drawn_longer() {
+        let chunk = world_mesh::Chunk {
+            bounds: [[-8192, 0, -8192], [8192, 0, 8192]],
+            // The surface, its skirt, a wall inside the tile and its foot.
+            vertices: vec![[8192, 0, 5, 0], [8192, 0, 5, 0], [9, 0, 9, 0], [9, 0, 9, 0]],
+            indices: Vec::new(),
+            expanded_index_count: 0,
+            ranges: Vec::new(),
+        };
+        let mut positions = [7., 5., 7., 5.].map(|y| Vec3::new(0., y, 0.));
+        lengthen_skirt(&chunk, &mut positions);
+        assert_eq!(
+            positions.map(|point| point.y),
+            [7., 5. - LONGER_SKIRT, 7., 5.]
+        );
+    }
 
     #[test]
     fn projects_source_vertices_into_the_lot_frame() -> Result<()> {

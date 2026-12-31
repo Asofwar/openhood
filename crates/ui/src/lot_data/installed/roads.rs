@@ -62,12 +62,13 @@ pub(in crate::lot_data) fn is_sidewalk(part: usize) -> bool {
 /// The streets on one tile of the land, for each level of detail the tile is
 /// drawn with. The levels differ by up to a metre, more than a street is lifted.
 pub(in crate::lot_data) struct RoadChunk {
+    pub tile: [u32; 2],
     pub sparse: Option<PreparedMesh>,
     pub dense: Option<PreparedMesh>,
 }
 
 pub(in crate::lot_data) struct PreparedRoads {
-    /// One chunk for each close tile, in their order, then one for all others.
+    /// One chunk for each close tile, in their order, then one for each other tile.
     pub chunks: Vec<RoadChunk>,
     /// Marked carriageway, plain asphalt and sidewalk per visible set, in draw order.
     pub textures: Vec<PreparedTexture>,
@@ -93,6 +94,32 @@ pub(in crate::lot_data) fn load(
     heading: f32,
     (levels, close): (Levels, &[[u32; 2]]),
 ) -> Result<Option<PreparedRoads>> {
+    let centre = Vec2::new(origin[0], origin[2]);
+    prepare(world, vfs, (origin, heading), (levels, close), centre, true)
+}
+
+/// Builds the streets on one tile of the land at both levels of detail, in the
+/// frame of the lot at `place`, or `None` if no street crosses the tile.
+pub(in crate::lot_data) fn load_tile(
+    world: &Path,
+    vfs: &Vfs,
+    place: ([f32; 3], f32),
+    tile: [u32; 2],
+) -> Result<Option<PreparedRoads>> {
+    let centre = Vec2::from_array(tile.map(|side| (side + TILE_METRES / 2) as f32));
+    prepare(world, vfs, place, (Levels::Both, &[tile]), centre, false)
+}
+
+/// Builds the streets around `centre` on the `close` tiles and, with `beyond`,
+/// on all others that they cross.
+fn prepare(
+    world: &Path,
+    vfs: &Vfs,
+    (origin, heading): ([f32; 3], f32),
+    (levels, close): (Levels, &[[u32; 2]]),
+    centre: Vec2,
+    beyond: bool,
+) -> Result<Option<PreparedRoads>> {
     let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
     let roads = Network::read(&super::resource(
         &package,
@@ -104,7 +131,7 @@ pub(in crate::lot_data) fn load(
     )?)?;
     let heights = Heights::read(&package)?;
     let frame = Frame::new(origin, heading);
-    let Some((mesh, sets)) = build(&roads, &|point| heights.at(point), frame)? else {
+    let Some((mesh, sets)) = build(&roads, &|point| heights.at(point), frame, centre)? else {
         return Ok(None);
     };
     let drape = Drape::new(&mesh);
@@ -119,9 +146,10 @@ pub(in crate::lot_data) fn load(
         }
         drape.over(&[land(*tile, sparse)?])
     };
-    let mut chunks = Vec::with_capacity(close.len() + 1);
+    let mut chunks = Vec::with_capacity(crossed.len());
     for tile in close {
         chunks.push(RoadChunk {
+            tile: *tile,
             sparse: (levels != Levels::Dense)
                 .then(|| lay(tile, true))
                 .transpose()?
@@ -132,14 +160,19 @@ pub(in crate::lot_data) fn load(
                 .flatten(),
         });
     }
-    let others = (crossed.iter())
-        .filter(|tile| !close.contains(tile))
-        .map(|&tile| land(tile, true))
-        .collect::<Result<Vec<_>>>()?;
-    chunks.push(RoadChunk {
-        sparse: drape.over(&others)?,
-        dense: None,
-    });
+    for tile in crossed
+        .iter()
+        .filter(|tile| beyond && !close.contains(tile))
+    {
+        let sparse = lay(tile, true)?;
+        if sparse.is_some() {
+            chunks.push(RoadChunk {
+                tile: *tile,
+                sparse,
+                dense: None,
+            });
+        }
+    }
     if (chunks.iter()).all(|chunk| chunk.sparse.is_none() && chunk.dense.is_none()) {
         return Ok(None);
     }
@@ -387,24 +420,25 @@ fn near(curve: &Curve, centre: Vec2, radius: f32) -> bool {
         .any(|&point| Vec2::from_array(point).distance(centre) <= radius)
 }
 
-/// Builds the carriageway, junction and sidewalk draw ranges near `frame.origin`.
+/// Builds the carriageway, junction and sidewalk draw ranges near `around`.
 fn build(
     roads: &Network,
     height: &dyn Fn(Vec2) -> f32,
     frame: Frame,
+    around: Vec2,
 ) -> Result<Option<(PreparedMesh, Vec<u16>)>> {
     let surface = Surface { height, frame };
     let mut builder = Builder::default();
     let mut curves = Vec::new();
     for (curve, set) in &roads.roads {
-        if near(curve, frame.origin, RADIUS) {
+        if near(curve, around, RADIUS) {
             builder.set = *set;
             span(&surface, &mut builder, curve);
             curves.push(curve);
         }
     }
     for &(centre, set) in &roads.nodes {
-        if centre.distance(frame.origin) <= RADIUS + JUNCTION_REACH {
+        if centre.distance(around) <= RADIUS + JUNCTION_REACH {
             builder.set = set;
             junction(&surface, &mut builder, centre, &curves);
         }
@@ -661,16 +695,12 @@ mod tests {
             .collect()
     }
 
-    /// The mesh of streets that were loaded without close tiles.
-    fn only_mesh(streets: &PreparedRoads) -> Result<&PreparedMesh> {
-        let [RoadChunk {
-            sparse: Some(mesh),
-            dense: None,
-        }] = streets.chunks.as_slice()
-        else {
-            anyhow::bail!("expected one sparse mesh");
-        };
-        Ok(mesh)
+    /// The meshes of streets that were loaded without close tiles.
+    fn sparse_meshes(streets: &PreparedRoads) -> Vec<&PreparedMesh> {
+        assert!(streets.chunks.iter().all(|chunk| chunk.dense.is_none()));
+        (streets.chunks.iter())
+            .filter_map(|chunk| chunk.sparse.as_ref())
+            .collect()
     }
 
     #[test]
@@ -679,7 +709,7 @@ mod tests {
         roads.roads.truncate(1);
         roads.nodes.clear();
         let frame = Frame::new([100., 8., 100.], 0.);
-        let (mesh, sets) = build(&roads, &flat, frame)?.context("no mesh")?;
+        let (mesh, sets) = build(&roads, &flat, frame, frame.origin)?.context("no mesh")?;
         assert_eq!(sets, [1]);
         let carriageway = part_points(&mesh, CARRIAGEWAY);
         let sidewalk = part_points(&mesh, SIDEWALK);
@@ -711,7 +741,7 @@ mod tests {
     #[test]
     fn crossings_fill_the_square_with_rounded_curb_returns() -> Result<()> {
         let frame = Frame::new([100., 10., 100.], 0.);
-        let (mesh, _) = build(&crossing(), &flat, frame)?.context("no mesh")?;
+        let (mesh, _) = build(&crossing(), &flat, frame, frame.origin)?.context("no mesh")?;
         let junction = part_points(&mesh, JUNCTION);
         assert!(!junction.is_empty());
         // Asphalt never leaves the 12 m square, and its corners stay sidewalk.
@@ -733,14 +763,19 @@ mod tests {
     fn dead_ends_square_off_and_far_roads_are_skipped() -> Result<()> {
         let mut roads = crossing();
         roads.roads.truncate(1);
-        let (mesh, _) =
-            build(&roads, &flat, Frame::new([100., 10., 100.], 0.))?.context("no mesh")?;
+        let (mesh, _) = build(
+            &roads,
+            &flat,
+            Frame::new([100., 10., 100.], 0.),
+            Vec2::splat(100.),
+        )?
+        .context("no mesh")?;
         let junction = part_points(&mesh, JUNCTION);
         assert!(junction
             .iter()
             .any(|p| (p.x + HALF_CARRIAGEWAY).abs() < 1e-3));
         let far = Frame::new([100. + 2. * RADIUS, 10., 100.], 0.);
-        assert!(build(&roads, &flat, far)?.is_none());
+        assert!(build(&roads, &flat, far, far.origin)?.is_none());
         Ok(())
     }
 
@@ -751,8 +786,8 @@ mod tests {
         roads.nodes[0].1 = 2;
         roads.roads.push((straight([500., 500.], [540., 500.]), 3));
         let frame = Frame::new([100., 10., 100.], 0.);
-        let (mesh, sets) = build(&roads, &flat, frame)?.context("no mesh")?;
-        let (uniform, _) = build(&crossing(), &flat, frame)?.context("no mesh")?;
+        let (mesh, sets) = build(&roads, &flat, frame, frame.origin)?.context("no mesh")?;
+        let (uniform, _) = build(&crossing(), &flat, frame, frame.origin)?.context("no mesh")?;
         assert_eq!(sets, [1, 2]);
         assert_eq!(mesh.parts.len(), 6);
         assert_eq!(mesh.triangles.len(), uniform.triangles.len());
@@ -802,18 +837,15 @@ mod tests {
         let far = (Levels::Sparse, &[][..]);
         let streets =
             load(world, &vfs, lot.origin, lot.heading, far)?.context("missing Aurora streets")?;
-        let mesh = only_mesh(&streets)?;
-        assert_eq!(mesh.parts.len(), 3);
+        let meshes = sparse_meshes(&streets);
+        assert!(!meshes.is_empty() && meshes.iter().all(|mesh| mesh.parts.len() == 3));
         assert_eq!(streets.textures.len(), 3);
         assert_eq!(streets.textures[CARRIAGEWAY].size, [CARRIAGEWAY_PIXELS; 2]);
         assert_eq!(streets.textures[SIDEWALK].size, [512; 2]);
-        assert!(!mesh.triangles.is_empty());
+        assert!(meshes.iter().all(|mesh| !mesh.triangles.is_empty()));
         eprintln!(
-            "Aurora street parts={} vertices={} triangles={} mesh bytes={} all bytes={}",
-            mesh.parts.len(),
-            mesh.vertices.len(),
-            mesh.triangles.len() / 3,
-            mesh.buffer_bytes(),
+            "Aurora street tiles={} bytes={}",
+            meshes.len(),
             streets.bytes()
         );
         // A second view looks at a transition between the two authored surfaces.
@@ -845,11 +877,12 @@ mod tests {
             .context("no visible texture transition")?;
         let both = load(world, &vfs, [centre.x, 0., centre.y], 0., far)?
             .context("no streets at the transition")?;
-        let mesh = only_mesh(&both)?;
-        assert_eq!(mesh.parts.len(), 6);
+        let meshes = sparse_meshes(&both);
+        assert!(meshes.iter().all(|mesh| mesh.parts.len() == 6));
         assert_eq!(both.textures.len(), 6);
-        assert!(!mesh.parts[CARRIAGEWAY].is_empty());
-        assert!(!mesh.parts[3 + CARRIAGEWAY].is_empty());
+        for part in [CARRIAGEWAY, 3 + CARRIAGEWAY] {
+            assert!(meshes.iter().any(|mesh| !mesh.parts[part].is_empty()));
+        }
         for part in [CARRIAGEWAY, JUNCTION, SIDEWALK] {
             assert!(both.textures[3 + part].data == streets.textures[part].data);
         }
@@ -902,8 +935,13 @@ mod tests {
         let lot = lot::parse_description(&descriptor)?;
         let heights = Heights::read(&package)?;
         let frame = Frame::new(lot.origin, lot.heading);
-        let (mesh, sets) = build(&Network::read(&bytes)?, &|point| heights.at(point), frame)?
-            .context("no streets")?;
+        let (mesh, sets) = build(
+            &Network::read(&bytes)?,
+            &|point| heights.at(point),
+            frame,
+            frame.origin,
+        )?
+        .context("no streets")?;
         assert_eq!(sets, [0]);
         // The street in front of the lot: its sidewalk ends on the lot's x = 0 edge.
         let sidewalk = part_points(&mesh, SIDEWALK);

@@ -255,7 +255,8 @@ mod tests {
             roads: vec![(line, 1)],
             sets: Vec::new(),
         };
-        let (street, _) = build(&roads, &|_| 0., Frame::new([0.; 3], 0.))?.context("no street")?;
+        let (street, _) =
+            build(&roads, &|_| 0., Frame::new([0.; 3], 0.), Vec2::ZERO)?.context("no street")?;
         assert!(above(&street, &land) < -2.9, "the ridge covers the street");
         let laid = Drape::new(&street)
             .over(std::slice::from_ref(&land))?
@@ -303,8 +304,8 @@ mod tests {
             let description = resource(types::LDES, id)?;
             let lot = lot::parse_description(&description)?;
             let frame = Frame::new(lot.origin, lot.heading);
-            let (streets, _) =
-                build(&roads, &|point| heights.at(point), frame)?.context("no streets")?;
+            let (streets, _) = build(&roads, &|point| heights.at(point), frame, frame.origin)?
+                .context("no streets")?;
             let drape = Drape::new(&streets);
             let crossed = tiles(&streets, frame, heights.size);
             for sparse in [false, true] {
