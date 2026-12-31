@@ -170,6 +170,7 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.media_parts.as_ref())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())
+                    + std::mem::size_of_val(lod.fullbright_states.as_slice())
                     + std::mem::size_of_val(lod.particle_jets.as_slice())
                     + lod
                         .particle_jets
@@ -388,7 +389,7 @@ impl BatchKey {
     }
 
     fn fullbright_part(&self, lod: &ColorLod, index: usize) -> Option<PartFullBright> {
-        let part = lod.fullbright_parts.get(index).copied().flatten()?;
+        let part = lod.fullbright(index, self.material)?;
         let image = self.colors.get(index).copied().flatten()?;
         let matches_placement = self.fullbright_placement == Some(image.key)
             && allows_fullbright_placement(lod, index, part.texture);
@@ -409,18 +410,17 @@ impl ObjectGroup {
 
     fn batch_key(&self, model: &ObjectModel) -> BatchKey {
         let lod = &model.lods[self.lod_index];
+        let material = self.surface.material.filter(|name| {
+            lod.blend_states.iter().any(|state| state.0 == *name)
+                || lod.fullbright_states.iter().any(|state| state.0 == *name)
+        });
         let fullbright_placement = self.surface.diffuse.filter(|&key| {
-            lod.fullbright_parts
-                .iter()
-                .zip(&self.colors)
-                .enumerate()
-                .any(|(index, (part, image))| {
-                    part.is_some_and(|part| {
-                        key != part.texture
-                            && allows_fullbright_placement(lod, index, part.texture)
-                            && image.is_some_and(|image| image.key == key)
+            self.colors.iter().enumerate().any(|(index, image)| {
+                image.is_some_and(|image| image.key == key)
+                    && lod.fullbright(index, material).is_some_and(|part| {
+                        key != part.texture && allows_fullbright_placement(lod, index, part.texture)
                     })
-                })
+            })
         });
         BatchKey {
             burned_glass: self.surface.burned_glass,
@@ -440,10 +440,7 @@ impl ObjectGroup {
                 .surface
                 .geometry
                 .filter(|name| lod.geometry_states.iter().any(|state| state.0 == *name)),
-            material: self
-                .surface
-                .material
-                .filter(|name| lod.blend_states.iter().any(|state| state.0 == *name)),
+            material,
         }
     }
 }

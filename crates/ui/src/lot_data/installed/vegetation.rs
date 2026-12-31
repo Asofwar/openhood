@@ -267,6 +267,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         blends: Vec::new(),
         blend_states: Vec::new(),
         fullbright_parts: Box::default(),
+        fullbright_states: Vec::new(),
         particle_jets: Vec::new(),
         vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {

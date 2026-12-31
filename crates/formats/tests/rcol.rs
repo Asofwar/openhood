@@ -314,9 +314,66 @@ fn blended(shader: u32, diffuse: [f32; 4]) -> Vec<(usize, rcol::Blend)> {
     mesh.blends
 }
 
+/// Name of a material state.
+const LIT: u32 = 0x5137_1ab8;
+
+/// The triangle with the materials of its default, `LIT` and the state named 2.
+fn states(materials: [Vec<u8>; 3]) -> rcol::Mesh {
+    let input = triangle();
+    let graph = rcol::parse(&input).unwrap();
+    let mut chunks: Vec<_> = graph
+        .chunks
+        .iter()
+        .map(|chunk| (chunk.tgi.type_id, chunk.data.to_vec()))
+        .collect();
+    let first = 0x1000_0000 + u32::try_from(chunks.len()).unwrap();
+    let mut set = tagged(b"MTST", &[0x200, 0, first, 3]);
+    push(&mut set, &[first, 1, first + 1, LIT, first + 2, 2]);
+    chunks[4] = (u32::from_le_bytes(*b"MTST"), set);
+    chunks.extend(materials.map(|matd| (types::MATD, matd)));
+    let rebuilt = container(1, &chunks, &[key(types::DDS, 100)]);
+    rcol::parse(&rebuilt).unwrap().decode_mesh().unwrap()
+}
+
+#[test]
+fn a_material_state_can_change_the_shader_of_a_part() {
+    use rcol::Blend;
+    let matd = |shader, bloom: f32| {
+        let mut matd = tagged(b"MATD", &[0x103, 0, shader, 0, 0, 0]);
+        matd.extend(tagged(b"MTNF", &[0, 0, 1, 0x4168_508b, 1, 1, 32]));
+        push(&mut matd, &[bloom.to_bits()]);
+        matd
+    };
+    let phong = || matd(0xb910_5a6d, 0.);
+    let bright = |bloom| matd(rcol::FULL_BRIGHT_SHADER, bloom);
+    // The head lamps of a car: bright by default, lit when they are off.
+    let car = states([bright(4.), phong(), bright(4.)]);
+    assert!(car.part_full_bright[0].is_some());
+    assert!(matches!(car.full_bright_states[..], [(LIT, 0, None)]));
+    // A lamp that is lit by default and has two bright states.
+    let lamp = states([phong(), bright(4.), bright(2.)]);
+    assert!(lamp.part_full_bright.is_empty());
+    let factors: Vec<_> = lamp
+        .full_bright_states
+        .iter()
+        .map(|(name, part, state)| (*name, *part, state.as_ref().unwrap().bloom_factor))
+        .collect();
+    assert_eq!(factors, [(LIT, 0, Some(4.)), (2, 0, Some(2.))]);
+    assert!(lamp.blend_states.is_empty());
+    // A burnt screen is solid. A shader that is not known keeps the default.
+    let glass = states([
+        matd(rcol::PHONG_ALPHA_SHADER, 0.),
+        phong(),
+        matd(0x1234_5678, 0.),
+    ]);
+    assert_eq!(glass.blend_states, [(LIT, 0, None)]);
+    let ghost = states([phong(), matd(rcol::PHONG_ALPHA_SHADER, 0.), phong()]);
+    assert!(ghost.blends.is_empty());
+    assert_eq!(ghost.blend_states, [(LIT, 0, Some(Blend::Alpha))]);
+}
+
 #[test]
 fn a_lamp_glow_has_its_factors_in_each_material_state() {
-    const LIT: u32 = 0x5137_1ab8;
     let input = triangle();
     let graph = rcol::parse(&input).unwrap();
     let mut chunks: Vec<_> = graph
@@ -343,7 +400,7 @@ fn a_lamp_glow_has_its_factors_in_each_material_state() {
     let mesh = rcol::parse(&rebuilt).unwrap().decode_mesh().unwrap();
     assert!(matches!(mesh.blends[..], [(0, off)] if off.is_empty()));
     // The first entry of a name counts. A state like the default has no row.
-    assert!(matches!(mesh.blend_states[..], [(LIT, 0, on)] if !on.is_empty()));
+    assert!(matches!(mesh.blend_states[..], [(LIT, 0, Some(on))] if !on.is_empty()));
 }
 
 #[test]

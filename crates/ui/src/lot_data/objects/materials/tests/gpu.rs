@@ -175,7 +175,7 @@ fn a_material_state_lights_the_glow_of_the_instance_that_selected_it() -> Result
     };
     let mut pair = Pair::with(move |lod| {
         lod.blends = vec![(0, glow(0.))];
-        lod.blend_states = vec![(STATE, 0, glow(0.5))];
+        lod.blend_states = vec![(STATE, 0, Some(glow(0.5)))];
     })?;
     let mut view = View::new()?;
     let mut draw = |rows: &[(u64, u32)]| {
@@ -193,6 +193,28 @@ fn a_material_state_lights_the_glow_of_the_instance_that_selected_it() -> Result
     let (lit, _) = on.as_chunks::<4>();
     for (index, (a, b)) in dark.iter().zip(lit).enumerate() {
         assert!(a.iter().zip(b).all(|(a, b)| a <= b), "a glow only adds");
+        sides[(index % 128) / 64] += u32::from(a != b);
+    }
+    assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_material_state_turns_off_the_bright_part_of_the_instance_that_selected_it() -> Result<()> {
+    let mut pair = car()?;
+    let mut view = View::new()?;
+    let mut draw = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw_scene(&frame, &pair.near)
+    };
+    let on = draw(&[])?;
+    let off = draw(&[(FIRST, STATE)])?;
+    assert!(on == draw(&[])?);
+    let mut sides = [0; 2];
+    let pixels = on.as_chunks::<4>().0.iter().zip(off.as_chunks::<4>().0);
+    for (index, (a, b)) in pixels.enumerate() {
         sides[(index % 128) / 64] += u32::from(a != b);
     }
     assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");
