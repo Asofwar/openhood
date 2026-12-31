@@ -6,6 +6,7 @@ use crate::saved_native_reader::{
     NativeObjectState, NativeObjects, SavedNativeReader, READERS, TEST_WORLD,
 };
 use crate::saved_sacs::ActiveClip;
+use crate::saved_sacs::Turn;
 use oh_world::native_objects::{NativeParent, NativeSpatialComponents};
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
@@ -104,7 +105,7 @@ fn the_way_follows_the_speed_the_side_and_the_rounds_of_the_clip() {
         mirrored: true,
         ..ActiveClip::default()
     };
-    t.queue_sacs(4, carrying(1.), 0, Arc::new(ticket));
+    t.queue_sacs(4, carrying(1.), Turn::AtOnce, Arc::new(ticket));
     t.advance(0.5);
     let [x, y, z, w] = TURN;
     assert_at(t.playback.take_way().unwrap(), [1., 0., 2.], [x, -y, z, w]);
@@ -258,7 +259,7 @@ fn the_owner_stands_where_the_clip_left_him() -> anyhow::Result<()> {
 fn two_clips_that_overlap_take_their_owner_as_far_as_one_after_the_other() {
     let way = |enter: f32| {
         let mut tracks = AnimationTracks::default();
-        tracks.queue_sacs(4, carrying(1.), 0, Arc::default());
+        tracks.queue_sacs(4, carrying(1.), Turn::AtOnce, Arc::default());
         tracks.mark_interruptible(4, false);
         let next = ActiveClip {
             change: crate::saved_sacs::Change {
@@ -267,7 +268,7 @@ fn two_clips_that_overlap_take_their_owner_as_far_as_one_after_the_other() {
             },
             ..ActiveClip::default()
         };
-        tracks.queue_sacs(4, carrying(1.), 1, Arc::new(next));
+        tracks.queue_sacs(4, carrying(1.), Turn::UnlessYielding, Arc::new(next));
         for _ in 0..20 {
             tracks.advance(0.0625);
         }

@@ -1,6 +1,6 @@
 //! Materialize the current actor walkers and the clips they started.
 use super::{Bridge, DriverSource, Playback, SavedDriver, CONTROL_BRIDGE, NORMAL, WAIT_BRIDGE};
-use crate::saved_sacs::repair;
+use crate::saved_sacs::{repair, GraphDefinitions};
 use oh_formats::save_native::sacs::{Actor, Driver, DriverOperation, Layer, Track};
 
 impl SavedDriver {
@@ -51,14 +51,15 @@ impl SavedDriver {
                 | u16::from(self.owned_props.contains(&name))
                 | (u16::from(self.mirrored.contains(&name)) << 1);
             if let Some(current) = self.actors.get(&name) {
-                current.persist(actor, &mut ordinal)?;
+                current.persist(actor, &self.graph, &mut ordinal)?;
                 // A driver that has not moved yet still has the clips of its save.
                 if !self.restored {
                     current
                         .persist_clips(actor, |priority| priority == self.animation_priority(0, 0));
                 }
             } else if matches!(self.source, DriverSource::Runtime { .. }) {
-                self.playback(name).persist(actor, &mut ordinal)?;
+                self.playback(name)
+                    .persist(actor, &self.graph, &mut ordinal)?;
             } else {
                 renumber(actor, &mut ordinal)?;
             }
@@ -89,6 +90,7 @@ impl Playback {
     fn persist(
         &self,
         actor: &mut Actor,
+        graph: &GraphDefinitions,
         ordinal: &mut impl FnMut(Bridge) -> Option<i32>,
     ) -> Option<()> {
         actor.states = [
@@ -101,8 +103,10 @@ impl Playback {
         ];
         actor.flags = self.destination.map_or(0, |v| v.flags);
         // The end of a clip has already answered instead of the bridge, only
-        // the next update of the driver comes after this save.
-        if self.watches() && !self.hears_live_clip() && self.end_frees() {
+        // the next update of the driver comes after this save. A watched clip
+        // in its last moments is saved as the awaited one and answers then.
+        let plays = self.hears_live_clip() && (self.watched || !self.is_let_go(graph));
+        if self.watches() && !plays && self.end_frees() {
             actor.flags &= !WAIT_BRIDGE;
         }
         let waits = actor.flags & WAIT_BRIDGE != 0;
@@ -128,7 +132,7 @@ impl Playback {
     /// OpenHood find them on their tracks by number. The control word says
     /// whether the actor waits for one of them: the game knows a wait for
     /// the start of a clip and one for its end, and only one clip can end it.
-    fn persist_clips(&self, actor: &mut Actor, own_priority: impl Fn(u32) -> bool) {
+    pub(super) fn persist_clips(&self, actor: &mut Actor, own_priority: impl Fn(u32) -> bool) {
         const REPORTED: u8 = 1;
         const LEADING: u8 = 2;
         /// The clip has not started.
@@ -142,7 +146,9 @@ impl Playback {
         // It is still owed, and a load reports it for an actor that waits for
         // a clip nobody plays.
         let mut wait = CONTROL_END;
-        for (&key, clip) in &self.tracks {
+        let older = self.older.iter().map(|(key, clip)| (key, clip, false));
+        let latest = self.tracks.iter().map(|(key, clip)| (key, clip, true));
+        for (&key, clip, latest) in older.chain(latest) {
             let Some(clip) = clip.upgrade() else {
                 continue;
             };
@@ -155,7 +161,7 @@ impl Playback {
             if !clip.started() {
                 flags |= QUEUED;
             }
-            let holds = !self.loose.contains(&key) && (self.playing || self.watched);
+            let holds = latest && !self.loose.contains(&key) && (self.playing || self.watched);
             // The numbers grow, so this is the clip that was started last.
             if holds && clip.serial() > track.counter {
                 track.counter = clip.serial();
@@ -182,7 +188,7 @@ impl Playback {
     }
 }
 
-fn empty_actor(name: u32) -> Actor {
+pub(super) fn empty_actor(name: u32) -> Actor {
     Actor {
         name,
         version: 0,

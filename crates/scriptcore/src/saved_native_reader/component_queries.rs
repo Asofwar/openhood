@@ -266,12 +266,7 @@ impl SavedComponents {
         };
         match change {
             TrackChange::StopAll { .. } => tracks.stop_all(),
-            TrackChange::Stop { priority, .. } => {
-                if tracks.occupied.contains(&priority) {
-                    tracks.stop(priority);
-                    tracks.flags |= 0x40;
-                }
-            }
+            TrackChange::Stop { priority, turn, .. } => tracks.stop_in_turn(priority, turn),
             TrackChange::StopClip {
                 priority, ticket, ..
             } => tracks.stop_clip(priority, &ticket),
@@ -280,10 +275,10 @@ impl SavedComponents {
                 priority,
                 speed,
                 ticket,
-                flags,
+                turn,
                 ..
             } => {
-                return tracks.start_sacs(clip, priority, speed, flags, ticket, listener);
+                return tracks.start_sacs(clip, priority, speed, turn, ticket, listener);
             }
         }
         Ok(())
@@ -1385,7 +1380,7 @@ mod tests {
                 instance: 1,
             },
             speed: 1.,
-            flags: 0,
+            turn: crate::saved_sacs::Turn::AtOnce,
             ticket: std::sync::Arc::new(ActiveClip {
                 ..ActiveClip::default()
             }),

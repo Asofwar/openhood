@@ -419,13 +419,13 @@ mod tests {
                 rounds: super::super::Rounds::default(),
                 paced: true,
                 notify: false,
-                interruptible: true,
                 yields: true,
                 sent: -1,
                 procedural: None,
                 root: None,
                 events: None,
                 grips: None,
+                moves_owner: false,
             }),
         }
     }

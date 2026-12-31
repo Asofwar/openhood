@@ -7,12 +7,12 @@ use std::sync::{Arc, OnceLock};
 
 use oh_formats::audio_layers::name_hash;
 use oh_formats::clip::{Event, EventKind};
-use oh_formats::lot::animation::TrackMotion;
+use oh_formats::lot::animation::{LinkSettings, TrackMotion};
 use oh_world::native_objects::{slot_rotation, NativeTransform};
 
 use crate::saved_native_reader::route_animation::RootMotion;
 use crate::saved_sacs::{
-    ActiveClip, BoneLink, ClipAction, ClipEvent, EffectPlace, Listener, RoleAction,
+    ActiveClip, BoneLink, ClipAction, ClipEvent, EffectPlace, Listener, RoleAction, Turn,
 };
 
 use super::{
@@ -499,10 +499,8 @@ struct Actor {
     /// A script plays the clip itself, at a speed of its choice.
     paced: bool,
     notify: bool,
-    /// No script forbids to cut the clip short.
-    interruptible: bool,
-    /// The original lets another clip take the place of this one before its
-    /// end. A script overrules the clip.
+    /// Another clip may take the place of this one before its end. A script
+    /// overrules the clip.
     yields: bool,
     /// The last event a save had sent, or -1.
     sent: i32,
@@ -510,6 +508,7 @@ struct Actor {
     root: Option<RootMotion>,
     events: Option<PendingEvents>,
     grips: Option<Arc<grips::Grips>>,
+    moves_owner: bool,
 }
 
 impl Actor {
@@ -539,7 +538,6 @@ impl Actor {
             rounds: Rounds::default(),
             paced: driver.is_none(),
             notify,
-            interruptible: true,
             yields: true,
             sent: -1,
             procedural: None,
@@ -548,6 +546,9 @@ impl Actor {
             grips: bytes
                 .as_deref()
                 .and_then(|bytes| grips::Grips::read(key, bytes, driver.map(|(_, clip)| clip))),
+            moves_owner: bytes
+                .as_deref()
+                .is_some_and(|bytes| oh_formats::clip::moves_owner(bytes).unwrap_or(false)),
         })
     }
 
@@ -583,6 +584,32 @@ impl Actor {
         remaining * self.speed <= 0.
     }
 
+    /// Tells the driver behind the clip how near its end is. A driver does not
+    /// wait for the end of a clip that has events left.
+    fn tell(&self, ticket: Option<&Arc<ActiveClip>>) {
+        let Some(ticket) = ticket.filter(|_| self.rounds.on_last()) else {
+            return;
+        };
+        let left = self.duration.map_or(0., |end| end - self.seconds);
+        if left < CLIP_END {
+            ticket.end.mark();
+        }
+        let due = self.events.as_ref().is_some_and(|e| !e.queue.is_empty());
+        if !due {
+            ticket.end.draws_near(left);
+        }
+    }
+
+    /// Tells the driver behind the clip what it has to know of it.
+    fn introduce(&self, ticket: &ActiveClip) {
+        if self.events.as_ref().is_some_and(PendingEvents::name_roles) {
+            ticket.names_roles.get_or_init(|| ());
+        }
+        if self.moves_owner {
+            ticket.moves_owner.get_or_init(|| ());
+        }
+    }
+
     /// Goes on to the next round once this one is over. Returns false when
     /// there is none.
     fn next_round(&mut self, end: f32, fired: &mut Vec<ClipAction>) -> bool {
@@ -605,16 +632,55 @@ impl Actor {
         true
     }
 
+    /// Whether a clip that waits may cut this one short. One that a script
+    /// sleeps for plays to its end.
+    fn gives_way(&self) -> bool {
+        self.yields && !self.notify
+    }
+
     fn finish(&mut self) -> usize {
         usize::from(std::mem::take(&mut self.notify))
     }
 }
 
-/// The original takes a clip as ended for its driver this many seconds early.
+/// A clip cut short this near its end counts as ended.
 const CLIP_END: f32 = 16. / 30.;
 
+/// What waits for its turn on a track.
+#[derive(Clone, Debug, PartialEq)]
+enum Queued {
+    /// A clip with the ticket of the driver behind it.
+    Clip(Actor, Option<Arc<ActiveClip>>),
+    /// A driver leaves the track empty. The number and the settings are those
+    /// of its record in the save.
+    Stop(u32, Option<LinkSettings>),
+}
+
+impl Queued {
+    fn actor(&self) -> Option<&Actor> {
+        match self {
+            Self::Clip(actor, _) => Some(actor),
+            Self::Stop(..) => None,
+        }
+    }
+
+    fn actor_mut(&mut self) -> Option<&mut Actor> {
+        match self {
+            Self::Clip(actor, _) => Some(actor),
+            Self::Stop(..) => None,
+        }
+    }
+
+    fn ticket(&self) -> Option<&Arc<ActiveClip>> {
+        match self {
+            Self::Clip(_, ticket) => ticket.as_ref(),
+            Self::Stop(..) => None,
+        }
+    }
+}
+
 /// No current actor means the priority is holding its last pose. A yielding
-/// request replaces the one pending successor, leaving the current pose intact.
+/// request replaces the pending successors, leaving the current pose intact.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Track {
     // A route controller already sampled this priority for the current tick.
@@ -624,13 +690,13 @@ struct Track {
     walked: bool,
     random: Option<Box<random::Sequence>>,
     current: Option<Actor>,
-    next: Option<Actor>,
+    /// What waits for the end of `current`, in their order.
+    queue: VecDeque<Queued>,
     /// The clips that still show while `current` takes over, oldest first.
     fades: Vec<fade::Fade>,
     // The SACS actor holds only a weak reference. Finishing or replacing
     // a clip releases its own waiter, including same-key replacements.
     sacs: Option<Arc<ActiveClip>>,
-    next_sacs: Option<Arc<ActiveClip>>,
     /// Of an ended clip whose effects stay with its held pose.
     held: Option<Arc<()>>,
     /// The clip that has ended, for the next save.
@@ -638,25 +704,56 @@ struct Track {
 }
 
 impl Track {
+    /// Seconds until everything here has played, less the transitions.
+    fn rest(&self) -> f32 {
+        let leave = |ticket: Option<&Arc<ActiveClip>>| {
+            ticket.and_then(|ticket| ticket.change.leave).unwrap_or(0.)
+        };
+        let current = self.current.as_ref().and_then(|actor| {
+            let left = actor.duration? - actor.seconds;
+            Some((left - leave(self.sacs.as_ref())).max(0.))
+        });
+        self.queue.iter().fold(current.unwrap_or(0.), |rest, next| {
+            let length = next.actor().and_then(|actor| actor.duration);
+            (rest + length.unwrap_or(0.) - leave(next.ticket())).max(0.)
+        })
+    }
+
     fn cancellations(&self) -> usize {
         self.current
             .iter()
-            .chain(&self.next)
+            .chain(self.queue.iter().filter_map(Queued::actor))
             .chain(self.fades.iter().map(|fade| &fade.clip))
             .filter(|actor| actor.notify)
             .count()
     }
 
-    /// Starts the queued clip in place of the current one, if there is any.
+    /// Puts something behind all others. A clip without end that plays now or
+    /// waits ends with its round.
+    fn enqueue(&mut self, queued: Queued) {
+        let waiting = self.queue.iter_mut().filter_map(Queued::actor_mut);
+        for before in self.current.iter_mut().chain(waiting) {
+            before.rounds.end_here();
+        }
+        self.queue.push_back(queued);
+    }
+
+    /// Starts the first queued clip in place of the current one. Returns true
+    /// if the track is to be left empty instead.
     fn promote(
         &mut self,
         samples: &mut Arc<[SimSampleV1]>,
         occupied: &mut BTreeSet<u32>,
         priority: u32,
         fired: &mut Vec<ClipAction>,
-    ) {
-        let Some(mut next) = self.next.take() else {
-            return;
+    ) -> bool {
+        let mut stopped = false;
+        let (mut next, ticket) = loop {
+            match self.queue.pop_front() {
+                Some(Queued::Clip(actor, ticket)) => break (actor, ticket),
+                Some(Queued::Stop(..)) => stopped = true,
+                None => return stopped,
+            }
         };
         replace_sample(samples, occupied, priority, next.contributes());
         next.fire(fired);
@@ -664,11 +761,12 @@ impl Track {
         self.held = None;
         self.ended = None;
         self.current = Some(next);
-        self.sacs = self.next_sacs.take();
+        self.sacs = ticket;
         if let Some(ticket) = &self.sacs {
             ticket.begin();
             AnimationTracks::apply_ticket(samples, priority, ticket);
         }
+        false
     }
 }
 
@@ -806,6 +904,13 @@ impl AnimationTracks {
         replace_sample(&mut self.samples, &mut self.occupied, priority, clip);
     }
 
+    /// Seconds of clips a priority still has to play.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(in crate::saved_native_reader) fn rest(&self, priority: u32) -> f32 {
+        let track = self.playback.tracks.get(&priority);
+        track.map_or(0., Track::rest)
+    }
+
     pub(in crate::saved_native_reader) fn owns_route(&self, run: u64) -> bool {
         self.playback
             .tracks
@@ -854,13 +959,10 @@ impl AnimationTracks {
         self.resume_clips();
         if actor.notify && (self.has(priority) || self.playback.tracks.contains_key(&priority)) {
             let track = self.playback.tracks.entry(priority).or_default();
-            if let Some(current) = &mut track.current {
-                current.rounds.end_here();
+            for mut previous in track.queue.drain(..) {
+                self.playback.finished += previous.actor_mut().map_or(0, Actor::finish);
             }
-            track.next_sacs = None;
-            if let Some(previous) = track.next.replace(actor) {
-                self.playback.finished += usize::from(previous.notify);
-            }
+            track.enqueue(Queued::Clip(actor, None));
         } else {
             let clip = actor.contributes();
             self.replace(priority, Some(actor), clip);
@@ -898,20 +1000,22 @@ impl AnimationTracks {
         let Some(track) = self.playback.tracks.get_mut(&priority) else {
             return;
         };
-        let owns = |slot: &Option<Arc<ActiveClip>>| {
-            slot.as_ref().is_some_and(|slot| Arc::ptr_eq(slot, ticket))
-        };
-        if owns(&track.next_sacs) {
-            track.next_sacs = None;
-            let queued = track.next.take();
-            self.playback.finished += usize::from(queued.is_some_and(|clip| clip.notify));
-        } else if let Some(at) = track.fades.iter().position(|fade| owns(&fade.ticket)) {
+        let owns = |slot: Option<&Arc<ActiveClip>>| slot.is_some_and(|s| Arc::ptr_eq(s, ticket));
+        if let Some(at) = track.queue.iter().position(|queued| owns(queued.ticket())) {
+            let mut queued = track.queue.remove(at);
+            let actor = queued.as_mut().and_then(Queued::actor_mut);
+            self.playback.finished += actor.map_or(0, Actor::finish);
+        } else if let Some(at) = track
+            .fades
+            .iter()
+            .position(|fade| owns(fade.ticket.as_ref()))
+        {
             for fade in track.fades.drain(..=at) {
                 self.playback.finished += fade.end(&mut self.playback.fired);
             }
             fade::publish(&track.fades, &mut self.samples, priority);
-        } else if owns(&track.sacs) {
-            if track.next.is_none() {
+        } else if owns(track.sacs.as_ref()) {
+            if track.queue.is_empty() {
                 self.stop(priority);
                 self.flags |= 0x40;
                 return;
@@ -923,42 +1027,65 @@ impl AnimationTracks {
                 self.playback.finished += current.finish();
                 current.stop(&mut self.playback.fired);
             }
-            track.promote(
+            if track.promote(
                 &mut self.samples,
                 &mut self.occupied,
                 priority,
                 &mut self.playback.fired,
-            );
+            ) {
+                self.stop(priority);
+                self.flags |= 0x40;
+            }
         }
     }
 
     fn mark_interruptible(&mut self, priority: u32, enabled: bool) {
         self.resume_clips();
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
-            for node in track.current.iter_mut().chain(&mut track.next) {
-                node.interruptible = enabled;
+            let last = track.queue.back_mut().and_then(Queued::actor_mut);
+            for node in track.current.iter_mut().chain(last) {
                 node.yields = enabled;
             }
         }
     }
 
-    fn queue_sacs(&mut self, priority: u32, mut actor: Actor, flags: u32, ticket: Arc<ActiveClip>) {
+    /// A driver leaves the track empty, now or after the clips there.
+    pub(super) fn stop_in_turn(&mut self, priority: u32, turn: Turn) {
+        self.resume_clips();
+        if turn != Turn::AtOnce {
+            if let Some(track) = self.playback.tracks.get_mut(&priority) {
+                if track.current.is_some() || !track.queue.is_empty() {
+                    let serial = crate::saved_sacs::next_serial();
+                    track.enqueue(Queued::Stop(serial, None));
+                    return;
+                }
+            }
+        }
+        if self.occupied.contains(&priority) {
+            self.stop(priority);
+            self.flags |= 0x40;
+        }
+    }
+
+    fn queue_sacs(&mut self, priority: u32, mut actor: Actor, turn: Turn, ticket: Arc<ActiveClip>) {
         self.resume_clips();
         actor.yields = ticket.change.yields;
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
-            let busy = track.current.as_mut().filter(|clip| !clip.interruptible);
-            if let Some(current) = busy.filter(|_| flags & 1 != 0) {
-                current.rounds.end_here();
-                if let Some(previous) = track.next.replace(actor) {
-                    self.playback.finished += usize::from(previous.notify);
-                }
-                track.next_sacs = Some(ticket);
+            let last = track.queue.back().map(Queued::actor);
+            let waits = match (last.unwrap_or(track.current.as_ref()), turn) {
+                (None, _) => turn != Turn::AtOnce && !track.queue.is_empty(),
+                (Some(_), Turn::AtOnce) => false,
+                (Some(clip), Turn::UnlessYielding) => !clip.gives_way(),
+                (Some(_), Turn::Last) => true,
+            };
+            if waits {
+                track.enqueue(Queued::Clip(actor, Some(ticket)));
                 return;
             }
         }
         let key = actor.contributes();
         let fades = match key {
-            Some(_) => self.leave(priority, flags, &ticket.change),
+            Some(_) => self.leave(priority, turn, &ticket.change),
             None => Vec::new(),
         };
         self.replace(priority, Some(actor), key);
@@ -989,7 +1116,7 @@ impl AnimationTracks {
         key: Tgi,
         priority: u32,
         speed: f32,
-        flags: u32,
+        turn: Turn,
         ticket: Arc<ActiveClip>,
         listener: Listener,
     ) -> Result<(), &'static str> {
@@ -1000,12 +1127,10 @@ impl AnimationTracks {
             return Err("clip_unreadable");
         };
         let resolved = actor.duration.is_some();
-        if actor.events.as_ref().is_some_and(PendingEvents::name_roles) {
-            ticket.names_roles.get_or_init(|| ());
-        }
+        actor.introduce(&ticket);
         // The numbers follow the order in which the clips were started.
         ticket.serial();
-        self.queue_sacs(priority, actor, flags, ticket);
+        self.queue_sacs(priority, actor, turn, ticket);
         if resolved {
             Ok(())
         } else {
@@ -1047,6 +1172,7 @@ impl AnimationTracks {
         let mut steps = Vec::new();
         let mut leaving = Vec::new();
         let mut over = Vec::new();
+        let mut stopped = Vec::new();
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
                 continue;
@@ -1079,7 +1205,9 @@ impl AnimationTracks {
                 }
             }
             if let Some(current) = &mut track.current {
-                if current.expired() {
+                // A clip no package has shows nothing and has no end.
+                let absent = current.duration.is_none() && !track.queue.is_empty();
+                if absent || current.expired() {
                     self.playback.finished += current.finish();
                     if let Some(ticket) = &track.sacs {
                         ticket.end.mark();
@@ -1096,13 +1224,17 @@ impl AnimationTracks {
                 }
             }
             // Like the original, a transition runs to its end first.
-            if track.current.is_none() && track.fades.is_empty() {
-                track.promote(
+            if track.current.is_none()
+                && track.fades.is_empty()
+                && track.promote(
                     &mut self.samples,
                     &mut self.occupied,
                     priority,
                     &mut self.playback.fired,
-                );
+                )
+            {
+                stopped.push(priority);
+                continue;
             }
             if !track.fades.is_empty() {
                 let (fired, finished) = (&mut self.playback.fired, &mut self.playback.finished);
@@ -1115,13 +1247,17 @@ impl AnimationTracks {
                     .ended
                     .as_ref()
                     .is_some_and(|ended| !ended.holds_pose())
-                    && track.next.is_none()
+                    && track.queue.is_empty()
                 {
                     over.push(priority);
                 }
                 continue;
             };
-            let Some(end) = actor.duration else { continue };
+            let Some(end) = actor.duration else {
+                // The game lets its driver go on at once.
+                actor.tell(track.sacs.as_ref());
+                continue;
+            };
             let mut way = None;
             let delta = seconds * actor.speed;
             if delta > 0. {
@@ -1134,13 +1270,7 @@ impl AnimationTracks {
                 way = actor.travel(delta, end, mirrored);
                 actor.seconds += delta;
                 actor.fire(&mut self.playback.fired);
-                if let Some(ticket) = track
-                    .sacs
-                    .as_ref()
-                    .filter(|_| actor.rounds.on_last() && end - actor.seconds < CLIP_END)
-                {
-                    ticket.end.mark();
-                }
+                actor.tell(track.sacs.as_ref());
                 // Crossing the endpoint sends completion during this update.
                 // Landing on it exactly leaves completion for the next one.
                 if !actor.next_round(end, &mut self.playback.fired) {
@@ -1159,6 +1289,10 @@ impl AnimationTracks {
             steps.extend(way.map(|way| (priority, 1., way)));
         }
         self.carry(&leaving, &steps);
+        for priority in stopped {
+            self.stop(priority);
+            self.flags |= 0x40;
+        }
         self.uncover(&over);
     }
 

@@ -25,6 +25,8 @@ pub(super) use request::Place;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
 #[cfg(native_stubs)]
+pub(super) use request::Turn;
+#[cfg(native_stubs)]
 pub(super) use request::{BoneLink, EffectPlace, RoleAction};
 pub(super) use request::{
     Bridge, ClipAction, ClipEvent, EnterRelease, Frame, Listener, PreviousLink, Refusal,
@@ -105,6 +107,8 @@ pub(crate) struct ActiveClip {
     pub end: ClipEnd,
     /// Set once if the clip has events that look for roles of its driver.
     pub names_roles: std::sync::OnceLock<()>,
+    /// Set once if the clip carries its owner.
+    pub moves_owner: std::sync::OnceLock<()>,
     /// The clip holds its pose: once it has ended it keeps its effects until
     /// its track takes another clip or stops.
     pub holds_pose: bool,
@@ -195,18 +199,43 @@ impl ActiveClip {
     }
 }
 
-/// Set once a clip has played to its end. It outlives the clip and tells an
-/// end from a clip that was stopped or replaced on the way.
+/// How near a clip is to its end. It outlives the clip and tells an end from a
+/// clip that was stopped or replaced on the way.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ClipEnd(Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct ClipEnd(Arc<EndState>);
+
+#[derive(Debug)]
+struct EndState {
+    reached: std::sync::atomic::AtomicBool,
+    /// Seconds left, as bits. Without end while events are still to come.
+    left: AtomicU32,
+}
+
+impl Default for EndState {
+    fn default() -> Self {
+        Self {
+            reached: false.into(),
+            left: f32::INFINITY.to_bits().into(),
+        }
+    }
+}
 
 impl ClipEnd {
     pub fn mark(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.reached.store(true, Ordering::Relaxed);
     }
 
     pub fn reached(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.reached.load(Ordering::Relaxed)
+    }
+
+    /// The clip has sent all its events and plays on for `seconds`.
+    pub fn draws_near(&self, seconds: f32) {
+        self.0.left.store(seconds.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn left(&self) -> f32 {
+        f32::from_bits(self.0.left.load(Ordering::Relaxed))
     }
 }
 
@@ -246,6 +275,10 @@ pub(crate) struct SavedDriver {
     random_history: BTreeMap<(u32, u32), request::RecentBranches>,
     /// An actor came to rest in a looping state during the last update.
     loop_settled: bool,
+    /// The present decision belongs to a further round of a loop.
+    standing: bool,
+    /// Roles whose next clip follows a request that interrupts.
+    interrupted: BTreeSet<u32>,
     /// Loaded from a save and not set in motion yet.
     restored: bool,
     /// The saved state of a driver whose graph no package has. The driver runs
@@ -320,6 +353,8 @@ impl SavedDriver {
             text_parameters,
             random_history: BTreeMap::new(),
             loop_settled: false,
+            standing: false,
+            interrupted: BTreeSet::new(),
             restored: true,
             kept: None,
             event_queue: None,
@@ -393,6 +428,8 @@ impl SavedDriver {
             text_parameters: BTreeMap::new(),
             random_history: BTreeMap::new(),
             loop_settled: false,
+            standing: false,
+            interrupted: BTreeSet::new(),
             restored: false,
             kept: None,
             event_queue: None,

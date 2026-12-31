@@ -462,15 +462,31 @@ fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
         motion_of(both),
         Some(TrackMotion::Clips {
             current: Some(moving(3, None, 0.5)),
-            next: Some(moving(5, Some(2.), 0.75)),
+            queue: vec![Waiting::Clip(moving(5, Some(2.), 0.75))],
             fade: None,
         })
     );
+    // A stop may wait between the clips.
+    let stop = Link::new(Controller::new(7, ControllerBody::Null), settings);
+    let waiting = playing().into_iter().chain([stop]).chain(paced());
+    let many = AnimationTrack::new(10_000, 1, None, playing(), waiting);
+    let Some(TrackMotion::Clips { queue, .. }) = motion_of(many) else {
+        panic!("the queue is lost");
+    };
+    let expected = [
+        Waiting::Clip(moving(3, None, 0.5)),
+        Waiting::Stop {
+            serial: 7,
+            settings,
+        },
+        Waiting::Clip(moving(5, Some(2.), 0.75)),
+    ];
+    assert_eq!(queue, expected);
     // A transition from a clip, or from the last pose of one.
     for held in [false, true] {
         let old = Link::new(new_clip(8, 0.25), settings);
         let old = if held { old.held(9) } else { old };
-        let track = AnimationTrack::new(10_000, 1, None, playing(), None).fading(old, 0.5, 0.25);
+        let track = AnimationTrack::new(10_000, 1, None, playing(), []).fading(old, 0.5, 0.25);
         let Some(TrackMotion::Clips {
             fade: Some(fade), ..
         }) = motion_of(track)
@@ -487,18 +503,18 @@ fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
         motion_of(waiting),
         Some(TrackMotion::Clips {
             current: None,
-            next: Some(moving(5, Some(2.), 0.75)),
+            queue: vec![Waiting::Clip(moving(5, Some(2.), 0.75))],
             fade: None,
         })
     );
     assert_eq!(
-        motion_of(AnimationTrack::new(10_000, 1, held(), None, None)),
+        motion_of(AnimationTrack::new(10_000, 1, held(), None, [])),
         None
     );
     // A pose of speed zero never ends and has nothing to play.
     let pose = link(new_clip(5, 0.).scaled(6, 0., 3.));
     assert_eq!(
-        motion_of(AnimationTrack::new(10_000, 1, None, pose, None)),
+        motion_of(AnimationTrack::new(10_000, 1, None, pose, [])),
         None
     );
 }
@@ -507,7 +523,7 @@ fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
 fn random_clips_and_moving_bones_read_back_with_their_state() {
     let track = |controller| {
         let link = Link::new(controller, LinkSettings::default());
-        AnimationTrack::new(10_000, 1, None, Some(link), None)
+        AnimationTrack::new(10_000, 1, None, Some(link), [])
     };
     let clips = vec![(clip_key(8), 0.5, 0.), (clip_key(9), 1., 0.25)];
     assert_eq!(
@@ -537,7 +553,7 @@ fn random_clips_and_moving_bones_read_back_with_their_state() {
 #[test]
 fn moving_a_saved_clip_on_changes_only_its_playback_fields() {
     let link = Link::new(new_clip(5, 0.75).scaled(6, 2., 3.), LinkSettings::default());
-    let track = AnimationTrack::new(10_000, 1, None, Some(link), None);
+    let track = AnimationTrack::new(10_000, 1, None, Some(link), []);
     let mut state = AnimationState {
         rig: 1,
         tracks: Some(vec![track]),
@@ -553,7 +569,7 @@ fn moving_a_saved_clip_on_changes_only_its_playback_fields() {
     assert_eq!(Some(&link), root.link(5, clip_key(4)));
     let controller = link.controller.as_mut().unwrap();
     controller.set_playback(playback(1.), false);
-    state.tracks = Some(vec![AnimationTrack::new(10_000, 1, None, Some(link), None)]);
+    state.tracks = Some(vec![AnimationTrack::new(10_000, 1, None, Some(link), [])]);
     let after = state.to_bytes();
     assert_eq!(before.len(), after.len());
     let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
@@ -570,7 +586,7 @@ fn new_moves_keep_the_bones_that_have_none() {
     };
     let transform = Controller::transform(4, &[moved(5, 1.), moved(6, 2.)]);
     let link = Link::new(transform, LinkSettings::default());
-    let mut root = AnimationTrack::new(10_000, 1, None, Some(link), None).root;
+    let mut root = AnimationTrack::new(10_000, 1, None, Some(link), []).root;
     let playing = root.as_mut().and_then(Controller::playing).unwrap();
     assert!(playing.set_moves(&[moved(6, 3.), moved(7, 4.)]));
     let expected = [moved(5, 1.), moved(6, 3.), moved(7, 4.)];
@@ -578,7 +594,7 @@ fn new_moves_keep_the_bones_that_have_none() {
     assert!(!new_clip(3, 0.).set_moves(&[]));
 
     let held = || Some(Link::new(new_clip(3, 0.), LinkSettings::default()).held(2));
-    let waiting = AnimationTrack::new(10_000, 1, held(), None, None)
+    let waiting = AnimationTrack::new(10_000, 1, held(), None, [])
         .root
         .unwrap();
     assert_eq!(waiting.waiting_pose(), held().as_ref());

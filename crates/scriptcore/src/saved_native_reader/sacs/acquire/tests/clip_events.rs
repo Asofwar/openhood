@@ -506,7 +506,7 @@ fn script_events_see_the_visibility_events_before_them() -> Result<()> {
                 ..clip(1)
             },
             speed: 1.,
-            flags: 1,
+            turn: crate::saved_sacs::Turn::UnlessYielding,
             ticket: Arc::default(),
         };
         assert!(object.apply_sacs(change, Listener::Live(handle)).is_ok());
