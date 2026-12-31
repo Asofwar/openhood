@@ -2,10 +2,7 @@
 
 mod cost;
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    hash::{BuildHasherDefault, Hasher},
-};
+use std::collections::BTreeSet;
 
 use super::connectivity::PortalGoal;
 use super::open_list::{OpenEntry, OpenList};
@@ -55,47 +52,19 @@ pub(crate) trait CellWorld {
     ) -> Result<Option<Cell>, Unsupported>;
 }
 
-type CellKey = (i32, u32, u32, u32);
+/// The squares of one search, numbered in the order in which it meets them.
+/// The same square has the same number all along, and its answer stays.
+pub(crate) trait SearchCells {
+    /// The square at a start or a goal, clipped to the floor bounds.
+    fn find(&mut self, point: NodePoint) -> Result<Option<u32>, Unsupported>;
 
-/// A search asks for the squares around each square, so most of its time would
-/// go to the default hash. Nothing depends on the order of the entries.
-pub(crate) type CellMap<V> = HashMap<CellKey, V, BuildHasherDefault<CellHasher>>;
+    fn cell(&self, number: u32) -> Cell;
 
-#[derive(Default)]
-pub(crate) struct CellHasher(u64);
-
-impl Hasher for CellHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u32(u32::from(byte));
-        }
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        let mixed = self.0.rotate_left(5) ^ u64::from(value);
-        self.0 = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-
-    fn write_i32(&mut self, value: i32) {
-        self.write_u32(value as u32);
-    }
-
-    /// Coordinates end in zero bits, and only the high half mixes them all.
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-}
-
-/// The identity of a square: its floor, centre and side.
-pub(crate) fn cell_key(level: i32, [x, z, size]: [f32; 3]) -> CellKey {
-    (level, x.to_bits(), z.to_bits(), size.to_bits())
+    /// The squares around one in the order of [`sides`].
+    fn neighbors(&mut self, number: u32, out: &mut Vec<u32>) -> Result<(), Unsupported>;
 }
 
 impl Cell {
-    fn key(self) -> CellKey {
-        cell_key(self.level, [self.x, self.z, self.size])
-    }
-
     fn min(self) -> [f32; 2] {
         [self.x - self.size * 0.5, self.z - self.size * 0.5]
     }
@@ -117,14 +86,12 @@ fn before(bound: f32) -> f32 {
 }
 
 /// Visit whole sides in tree order, far half before near half on a split.
-pub(crate) fn neighbors<W: CellWorld>(
-    world: &W,
-    cache: &PortalCheckCache,
+/// `visit` answers with the square at the point it gets.
+pub(crate) fn sides(
+    [x, z, size]: [f32; 3],
     cell: Cell,
-    out: &mut Vec<Cell>,
+    mut visit: impl FnMut(NodePoint) -> Result<Cell, Unsupported>,
 ) -> Result<(), Unsupported> {
-    out.clear();
-    let [x, z, size] = world.root(cell.level).ok_or(Unsupported)?;
     if !size.is_finite() || !(0.0..=size).contains(&cell.size) || cell.size == 0.0 {
         return Err(Unsupported);
     }
@@ -153,12 +120,10 @@ pub(crate) fn neighbors<W: CellWorld>(
                 z: probe[1],
                 level: cell.level,
             };
-            let other = world.tree_cell(point, cache)?.ok_or(Unsupported)?;
-            let next = other.min()[along];
+            let next = visit(point)?.min()[along];
             if !next.is_finite() || next >= edge {
                 return Err(Unsupported);
             }
-            out.push(other);
             edge = next;
         }
     }
@@ -169,15 +134,21 @@ pub(crate) fn neighbors<W: CellWorld>(
 enum Kind {
     Start,
     Cell,
-    Goal(usize),
+    Goal(u32),
 }
+
+/// No node, as a parent or as the node of a square.
+const NONE: u32 = u32::MAX;
+/// The way to the square is settled.
+const CLOSED: u32 = u32::MAX - 1;
 
 #[derive(Clone, Copy)]
 struct Node {
     kind: Kind,
-    cell: Cell,
+    /// The number of its square.
+    cell: u32,
     point: [f32; 2],
-    parent: Option<usize>,
+    parent: u32,
     travelled: f32,
     estimate: f32,
     bucket: i32,
@@ -201,7 +172,8 @@ struct Frontier {
     focus: Option<[f32; 2]>,
     open: OpenList,
     nodes: Vec<Node>,
-    cells: CellMap<usize>,
+    /// The node of each square by its number.
+    cells: Vec<u32>,
 }
 
 impl Frontier {
@@ -210,7 +182,7 @@ impl Frontier {
             focus,
             open: OpenList::new(),
             nodes: Vec::new(),
-            cells: CellMap::default(),
+            cells: Vec::new(),
         }
     }
 
@@ -218,24 +190,39 @@ impl Frontier {
         self.focus.map_or(0.0, |focus| cost::distance(point, focus))
     }
 
-    fn visit(&mut self, kind: Kind, cell: Cell, parent: Option<usize>, step: Step) {
+    fn closed(&self, cell: u32) -> bool {
+        self.cells.get(cell as usize) == Some(&CLOSED)
+    }
+
+    fn close(&mut self, handle: usize) {
+        let node = &mut self.nodes[handle];
+        node.bucket = -1;
+        if node.kind == Kind::Cell {
+            self.cells[node.cell as usize] = CLOSED;
+        }
+    }
+
+    fn visit(&mut self, kind: Kind, cell: u32, parent: Option<usize>, step: Step) {
         let blocked = f64::from(cost::BLOCKED);
         if step.cost >= blocked {
             return;
         }
+        let parent_handle = parent.map_or(NONE, |i| i as u32);
         let sum = step.cost + parent.map_or(0.0, |i| f64::from(self.nodes[i].travelled));
         if kind == Kind::Cell {
-            if let Some(&handle) = self.cells.get(&cell.key()) {
+            let handle = self.cells.get(cell as usize).copied().unwrap_or(NONE);
+            if handle == CLOSED {
+                return;
+            }
+            if handle != NONE {
+                let handle = handle as usize;
                 let old = self.nodes[handle];
-                if old.bucket < 0 {
-                    return;
-                }
                 // Repricing uses the previous entry point and an unrounded sum.
                 let estimate = sum + self.heuristic(old.point);
                 if f64::from(old.estimate) > estimate {
                     self.nodes[handle] = Node {
                         point: step.point,
-                        parent,
+                        parent: parent_handle,
                         travelled: sum as f32,
                         estimate: estimate as f32,
                         ..old
@@ -252,13 +239,17 @@ impl Frontier {
         }
         let handle = self.nodes.len();
         if kind == Kind::Cell {
-            self.cells.insert(cell.key(), handle);
+            let number = cell as usize;
+            if number >= self.cells.len() {
+                self.cells.resize(number + 1, NONE);
+            }
+            self.cells[number] = handle as u32;
         }
         self.nodes.push(Node {
             kind,
             cell,
             point: step.point,
-            parent,
+            parent: parent_handle,
             travelled,
             estimate: estimate as f32,
             bucket: -1,
@@ -266,20 +257,26 @@ impl Frontier {
         self.open.insert(&mut self.nodes, handle);
     }
 
-    fn path(&self, goal: usize, mut cells: Option<&mut Vec<Cell>>) -> Vec<PlanNode> {
+    fn path<W: SearchCells>(
+        &self,
+        world: &W,
+        goal: usize,
+        mut cells: Option<&mut Vec<Cell>>,
+    ) -> Vec<PlanNode> {
         let mut result = Vec::new();
-        let mut cursor = Some(goal);
-        while let Some(handle) = cursor {
-            let node = self.nodes[handle];
+        let mut cursor = goal as u32;
+        while cursor != NONE {
+            let node = self.nodes[cursor as usize];
+            let cell = world.cell(node.cell);
             result.push(PlanNode {
                 position: [node.point[0], -100.0, node.point[1]],
-                level: (node.cell.level.wrapping_add(4) & 15) as i16 - 4,
+                level: (cell.level.wrapping_add(4) & 15) as i16 - 4,
                 cost: node.travelled,
                 kind: match node.kind {
                     Kind::Start => 6,
                     Kind::Cell => {
                         if let Some(out) = cells.as_mut() {
-                            out.push(node.cell);
+                            out.push(cell);
                         }
                         0
                     }
@@ -302,8 +299,8 @@ struct Outcome {
     reached: BTreeSet<u32>,
 }
 
-fn run<W: CellWorld>(
-    world: &W,
+fn run<W: SearchCells>(
+    world: &mut W,
     cache: &PortalCheckCache,
     starts: &[CellStart],
     goals: &[PortalGoal],
@@ -312,8 +309,8 @@ fn run<W: CellWorld>(
 ) -> Result<Option<Outcome>, Unsupported> {
     let mut frontier = Frontier::new(aim.map(|(point, _)| [point.x, point.z]));
     for start in starts {
-        if let Some(cell) = world.cell(start.probe, cache)? {
-            if aim.is_some() || open_class(cell.class) {
+        if let Some(cell) = world.find(start.probe)? {
+            if aim.is_some() || open_class(world.cell(cell).class) {
                 let point = [start.point.x, start.point.z];
                 frontier.visit(Kind::Start, cell, None, Step { point, cost: 0.0 });
             }
@@ -322,20 +319,22 @@ fn run<W: CellWorld>(
     if !frontier.open.has_nodes() {
         return Ok(None);
     }
-    let mut attached: CellMap<Vec<usize>> = CellMap::default();
+    // The goals of each square, in their order.
+    let mut attached: Vec<(u32, u32)> = Vec::new();
     let mut has_open_goal = false;
     for (index, goal) in goals.iter().enumerate() {
-        if let Some(cell) = world.cell(goal.point, cache)? {
-            let open = open_class(cell.class);
+        if let Some(cell) = world.find(goal.point)? {
+            let open = open_class(world.cell(cell).class);
             has_open_goal |= open;
             if aim.is_none() || open {
-                attached.entry(cell.key()).or_default().push(index);
+                attached.push((cell, index as u32));
             }
         }
     }
     if !has_open_goal {
         return Ok(None);
     }
+    let last_attached = attached.iter().map(|&(cell, _)| cell).max();
     let limit = if cache.flags & 0x10_0000 != 0 {
         262_146
     } else {
@@ -346,9 +345,10 @@ fn run<W: CellWorld>(
     let mut adjacent = Vec::new();
     while let Some(handle) = frontier.open.peek() {
         frontier.open.pop_head();
-        frontier.nodes[handle].bucket = -1;
+        frontier.close(handle);
         let node = frontier.nodes[handle];
-        if let Kind::Goal(index) = node.kind {
+        if let Kind::Goal(goal) = node.kind {
+            let index = goal as usize;
             if let Some((_, requested)) = aim {
                 let weight = goals[index].size;
                 if best.map_or(true, |(other, _)| weight > goals[other].size) {
@@ -358,7 +358,7 @@ fn run<W: CellWorld>(
                     }
                 }
             } else {
-                reached.insert(index as u32);
+                reached.insert(goal);
                 if reached.len() == goals.len() {
                     break;
                 }
@@ -371,38 +371,44 @@ fn run<W: CellWorld>(
         match node.kind {
             Kind::Goal(_) => {}
             Kind::Start => {
-                let step = cost::enter(node.point, node.cell);
+                let step = cost::enter(node.point, world.cell(node.cell));
                 frontier.visit(Kind::Cell, node.cell, parent, step);
             }
             Kind::Cell => {
-                neighbors(world, cache, node.cell, &mut adjacent)?;
+                let source = world.cell(node.cell);
+                world.neighbors(node.cell, &mut adjacent)?;
                 let focus = frontier.focus.unwrap_or_default();
                 for &cell in &adjacent {
-                    if let Some(step) = cost::cross(node.point, node.cell, cell, focus, cache.flags)
+                    // No step changes a settled square.
+                    if frontier.closed(cell) {
+                        continue;
+                    }
+                    let target = world.cell(cell);
+                    if let Some(step) = cost::cross(node.point, source, target, focus, cache.flags)
                     {
                         frontier.visit(Kind::Cell, cell, parent, step);
                     }
                 }
-                if let Some(indices) = attached.remove(&node.cell.key()) {
-                    for index in indices {
-                        let end = goals[index].point;
-                        let step = cost::endpoint(node.point, [end.x, end.z], node.cell.cost);
-                        frontier.visit(Kind::Goal(index), node.cell, parent, step);
+                if last_attached >= Some(node.cell) {
+                    for &(_, goal) in attached.iter().filter(|&&(cell, _)| cell == node.cell) {
+                        let end = goals[goal as usize].point;
+                        let step = cost::endpoint(node.point, [end.x, end.z], source.cost);
+                        frontier.visit(Kind::Goal(goal), node.cell, parent, step);
                     }
                 }
             }
         }
     }
     Ok(Some(Outcome {
-        path: best.map(|(index, handle)| (index, frontier.path(handle, cells))),
+        path: best.map(|(index, handle)| (index, frontier.path(world, handle, cells))),
         reached,
     }))
 }
 
 /// Select a goal by its original ordinal and reconstruct the local plan.
 /// If requested, also return the traversed leaves for obstacle collection.
-pub(crate) fn search<W: CellWorld>(
-    world: &W,
+pub(crate) fn search<W: SearchCells>(
+    world: &mut W,
     cache: &PortalCheckCache,
     starts: &[CellStart],
     focus: NodePoint,
@@ -425,8 +431,8 @@ pub(crate) fn search<W: CellWorld>(
 }
 
 /// Collect every reachable record in a connectivity query without a heuristic.
-pub(crate) fn flood<W: CellWorld>(
-    world: &W,
+pub(crate) fn flood<W: SearchCells>(
+    world: &mut W,
     cache: &PortalCheckCache,
     starts: &[CellStart],
     goals: &[PortalGoal],
@@ -434,5 +440,8 @@ pub(crate) fn flood<W: CellWorld>(
     Ok(run(world, cache, starts, goals, None, None)?.map(|out| out.reached))
 }
 
+/// The search over any [`CellWorld`], asking it for every square anew.
+#[cfg(test)]
+pub(crate) mod plain;
 #[cfg(test)]
 mod tests;

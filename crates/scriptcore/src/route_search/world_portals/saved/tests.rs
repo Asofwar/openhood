@@ -707,7 +707,7 @@ fn a_repeated_cell_search_runs_once_until_its_question_or_the_lots_change() {
         let trace = traced.then_some(&mut plain);
         assert_eq!(
             answer,
-            quadtree::search(&geometry, cache, &start, focus, 1.0, goals, trace)
+            quadtree::plain::search(&geometry, cache, &start, focus, 1.0, goals, trace)
         );
         assert_eq!(kept, plain);
         let runs = world.searches.borrow().len();

@@ -10,7 +10,7 @@ use crate::route_search::{
         point_check,
         portal_search::NodePoint,
         portal_state::{PlanParams, PortalCheckCache},
-        quadtree::CellWorld,
+        quadtree::{CellWorld, SearchCells},
     },
     world_portals::LotPortals,
     world_space::{point_class, point_open},
@@ -323,7 +323,7 @@ fn one_flood_classifies_a_square_once_and_as_a_single_lookup_does() {
     let mut cache = PortalCheckCache::default();
     for flags in [0, 0x11_0000, 0x20, 0x20_002f] {
         cache.flags = flags;
-        let cells = flood::FloodCells::new(&g, &cache);
+        let mut cells = flood::FloodCells::new(&g, &cache);
         let mut squares = std::collections::HashSet::new();
         for step in 0..32 * 32 {
             let point = at(
@@ -331,13 +331,17 @@ fn one_flood_classifies_a_square_once_and_as_a_single_lookup_does() {
                 (step / 32) as f32 * 0.25 - 0.9,
             );
             let single = g.tree_cell(point, &cache).unwrap().unwrap();
-            assert_eq!(cells.tree_cell(point, &cache), Ok(Some(single)));
-            assert_eq!(cells.cell(point, &cache), g.cell(point, &cache));
+            for clip in [false, true] {
+                let number = cells.lookup(point, clip).unwrap();
+                let cell = number.map(|number| cells.cell(number));
+                let world = [CellWorld::tree_cell, CellWorld::cell][usize::from(clip)];
+                assert_eq!(Ok(cell), world(&g, point, &cache));
+            }
             squares.insert([single.x, single.z, single.size].map(f32::to_bits));
         }
         assert!(squares.len() > 1 && squares.len() < 32 * 32);
         assert_eq!(cells.classified(), squares.len());
-        assert_eq!(cells.cell(at(-9., 0.), &cache), Ok(None));
+        assert_eq!(cells.find(at(-9., 0.)), Ok(None));
     }
 }
 

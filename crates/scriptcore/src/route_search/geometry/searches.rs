@@ -87,7 +87,7 @@ impl Searches {
             }
         }
         let found = quadtree::search(
-            &FloodCells::new(geometry, cache),
+            &mut FloodCells::new(geometry, cache),
             cache,
             query.starts,
             query.focus,

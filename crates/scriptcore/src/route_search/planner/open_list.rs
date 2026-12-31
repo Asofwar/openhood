@@ -40,11 +40,27 @@ pub(crate) trait OpenEntry {
     fn set_bucket(&mut self, bucket: i32);
 }
 
+/// A node in its bucket, with its cost beside it for the search of a place.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    cost: f32,
+    handle: u32,
+}
+
+impl Entry {
+    fn new<N: OpenEntry>(nodes: &[N], handle: usize) -> Self {
+        Self {
+            cost: nodes[handle].cost(),
+            handle: u32::try_from(handle).expect("a search has fewer nodes"),
+        }
+    }
+}
+
 /// The open list object: bucket vector `+0x04`, lowest non-empty bucket
 /// `+0x14`, highest bucket `+0x18` (both `-1` when empty).
 #[derive(Debug, Default)]
 pub(crate) struct OpenList {
-    buckets: Vec<Vec<usize>>,
+    buckets: Vec<Vec<Entry>>,
     min: i32,
     max: i32,
 }
@@ -69,8 +85,9 @@ impl OpenList {
     }
 
     #[cfg(test)]
-    pub(crate) fn bucket(&self, index: usize) -> &[usize] {
-        &self.buckets[index]
+    pub(crate) fn bucket(&self, index: usize) -> Vec<usize> {
+        let list = self.buckets[index].iter();
+        list.map(|entry| entry.handle as usize).collect()
     }
 
     fn slot(index: i32) -> usize {
@@ -91,13 +108,13 @@ impl OpenList {
 
     /// Insert before the first node whose cost is greater, equal or unordered.
     fn insert_sorted<N: OpenEntry>(&mut self, nodes: &[N], bucket: i32, handle: usize) {
-        let cost = nodes[handle].cost();
+        let entry = Entry::new(nodes, handle);
         let list = &mut self.buckets[Self::slot(bucket)];
-        let position = list
-            .iter()
-            .position(|&other| cost.partial_cmp(&nodes[other].cost()) != Some(Ordering::Greater))
-            .unwrap_or(list.len());
-        list.insert(position, handle);
+        // The nodes of a bucket always stand in the order of their costs.
+        let position = list.partition_point(|other| {
+            entry.cost.partial_cmp(&other.cost) == Some(Ordering::Greater)
+        });
+        list.insert(position, entry);
     }
 
     /// Assign a bucket and update bounds for insertion or a cost change.
@@ -133,22 +150,24 @@ impl OpenList {
     /// The head stays in place.
     fn move_up<N: OpenEntry>(&mut self, nodes: &[N], bucket: i32, handle: usize) {
         let list = &mut self.buckets[Self::slot(bucket)];
-        let Some(position) = list.iter().position(|&other| other == handle) else {
+        let entry = Entry::new(nodes, handle);
+        let same = |other: &Entry| other.handle == entry.handle;
+        let Some(position) = list.iter().position(same) else {
             return;
         };
+        list[position] = entry;
         if position == 0 {
             return;
         }
-        let cost = nodes[handle].cost();
         let mut stop = position;
-        while stop > 0 && nodes[list[stop - 1]].cost() > cost {
+        while stop > 0 && list[stop - 1].cost > entry.cost {
             stop -= 1;
         }
         if stop == position {
             return;
         }
         list.remove(position);
-        list.insert(stop, handle);
+        list.insert(stop, entry);
     }
 
     /// Unlink the node from its bucket (`+0x14`) and adjust the bounds if that
@@ -163,7 +182,10 @@ impl OpenList {
         }
         let list = &mut self.buckets[Self::slot(index)];
         // An unlinked node leaves the list unchanged.
-        if let Some(position) = list.iter().position(|&other| other == handle) {
+        if let Some(position) = list
+            .iter()
+            .position(|other| other.handle as usize == handle)
+        {
             list.remove(position);
         }
         if !self.buckets[Self::slot(index)].is_empty() {
@@ -216,7 +238,9 @@ impl OpenList {
         if self.max < 0 || self.min < 0 {
             return None;
         }
-        self.buckets[Self::slot(self.min)].first().copied()
+        self.buckets[Self::slot(self.min)]
+            .first()
+            .map(|entry| entry.handle as usize)
     }
 
     /// Unlink the head of the lowest bucket and advance if empty. The caller
