@@ -9,7 +9,6 @@ mod network;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    f32::consts::PI,
     path::Path,
 };
 
@@ -34,10 +33,6 @@ const HALF_CARRIAGEWAY: f32 = 4.;
 const HALF_STREET: f32 = 6.;
 /// Road spans stop this far from the junction node they meet.
 const JUNCTION_REACH: f32 = 6.;
-const JUNCTION_TOLERANCE: f32 = 0.5;
-/// Every linked side of a junction has a pedestrian crossing this deep, from curb to
-/// curb, next to the street that ends there.
-const CROSSING_DEPTH: f32 = HALF_STREET - HALF_CARRIAGEWAY;
 /// Streets farther from the lot than this are left to the terrain paint.
 const RADIUS: f32 = 256.;
 const STEP: f32 = 2.;
@@ -57,11 +52,12 @@ const CARRIAGEWAY: usize = 0;
 const JUNCTION: usize = 1;
 const SIDEWALK: usize = 2;
 const CROSSING: usize = 3;
-const PARTS: usize = 4;
+const CORNER: usize = 4;
+const PARTS: usize = 5;
 
 /// Each visible texture set retains all ranges, including empty junctions.
 pub(in crate::lot_data) fn is_sidewalk(part: usize) -> bool {
-    part % PARTS == SIDEWALK
+    matches!(part % PARTS, SIDEWALK | CORNER)
 }
 
 /// The streets on one tile of the land, for each level of detail the tile is
@@ -202,9 +198,14 @@ fn prepare(
             rgba(&sidewalk, 0).context("decode sidewalk")?,
             // A set may do without crossings: its junctions are plain asphalt there.
             read(keys.crossing)
-                .and_then(|crossing| crossing_texture(&asphalt, &crossing))
+                .and_then(|crossing| over_asphalt(&asphalt, &crossing))
                 .or_else(|_| rgba(&asphalt, 0))
                 .context("decode asphalt")?,
+            read(keys.corner)
+                .and_then(|corner| over_asphalt(&asphalt, &corner))
+                .or_else(|_| rgba(&sidewalk, 0))
+                .map(|corner| mirrored(&corner))
+                .context("decode sidewalk")?,
         ]);
     }
     Ok(Some(PreparedRoads { chunks, textures }))
@@ -439,18 +440,16 @@ fn build(
 ) -> Result<Option<(PreparedMesh, Vec<u16>)>> {
     let surface = Surface { height, frame };
     let mut builder = Builder::default();
-    let mut curves = Vec::new();
     for (curve, set) in &roads.roads {
         if near(curve, around, RADIUS) {
             builder.set = *set;
             span(&surface, &mut builder, curve);
-            curves.push(curve);
         }
     }
     for node in &roads.nodes {
         if node.centre.distance(around) <= RADIUS + JUNCTION_REACH {
             builder.set = node.set;
-            junction(&surface, &mut builder, node, &curves);
+            junction(&surface, &mut builder, node);
         }
     }
     builder.finish()
@@ -507,169 +506,60 @@ fn span(surface: &Surface<'_>, builder: &mut Builder, curve: &Curve) {
     }
 }
 
-/// One road end at a junction: its centreline point and the direction away from the node.
-#[derive(Clone, Copy)]
-struct Mouth {
-    point: Vec2,
-    outward: Vec2,
-    crossing: bool,
-}
-
-impl Mouth {
-    fn angle(&self) -> f32 {
-        self.outward.y.atan2(self.outward.x)
-    }
-
-    /// Where the junction's plain asphalt begins, inside the crossing.
-    fn inner(self) -> Self {
-        let depth = if self.crossing { CROSSING_DEPTH } else { 0. };
-        Self {
-            point: self.point - self.outward * depth,
-            ..self
-        }
-    }
-}
-
-/// The linked sides of the junction, then the streets that end there without a link.
-fn mouths(node: &Node, curves: &[&Curve]) -> Vec<Mouth> {
-    let centre = node.centre;
-    let mut mouths: Vec<Mouth> = (node.arms())
-        .map(|outward| Mouth {
-            point: centre + outward * JUNCTION_REACH,
-            outward,
-            crossing: true,
-        })
-        .collect();
-    let unlinked: Vec<Mouth> = curves
-        .iter()
-        .flat_map(|curve| {
-            [(0., 1.), (1., -1.)].map(|(t, sign)| Mouth {
-                point: Vec2::from_array(curve.point(t)),
-                outward: direction(curve, t) * sign,
-                crossing: false,
-            })
-        })
-        .filter(|mouth| {
-            (mouth.point.distance(centre) - JUNCTION_REACH).abs() <= JUNCTION_TOLERANCE
-                && mouth.outward.dot(mouth.point - centre) > 0.
-                && (mouths.iter())
-                    .all(|linked| linked.point.distance(mouth.point) > HALF_CARRIAGEWAY)
-        })
-        .collect();
-    mouths.extend(unlinked);
-    mouths.sort_by(|a, b| a.angle().total_cmp(&b.angle()));
-    mouths
-}
-
-fn intersect(a: Vec2, a_direction: Vec2, b: Vec2, b_direction: Vec2) -> Option<Vec2> {
-    let denominator = a_direction.perp_dot(b_direction);
-    (denominator.abs() > 1e-3)
-        .then(|| a + a_direction * (b - a).perp_dot(b_direction) / denominator)
-}
-
-/// Boundary at `half` metres from each meeting centreline, in increasing angle order.
-fn outline(centre: Vec2, mouths: &[Mouth], half: f32) -> Vec<Vec2> {
-    let reach = 2. * HALF_STREET;
-    let within = |point: &Vec2| point.distance(centre) <= reach;
-    let mut outline = Vec::new();
-    for (index, a) in mouths.iter().enumerate() {
-        let b = &mouths[(index + 1) % mouths.len()];
-        let a_side = left(a.outward);
-        let b_side = left(b.outward);
-        let start = a.point + a_side * half;
-        let end = b.point - b_side * half;
-        outline.push(a.point - a_side * half);
-        outline.push(start);
-        if mouths.len() == 1 {
-            // Dead end: square off behind the node.
-            outline.push(centre + (a_side - a.outward) * half);
-            outline.push(centre - (a_side + a.outward) * half);
-        } else if let Some(corner) = intersect(start, a.outward, end, b.outward).filter(within) {
-            outline.push(corner);
-        }
-    }
-    outline
-}
-
-/// The asphalt between two neighbouring mouths under 180 degrees apart: the corner of
-/// their curbs, then the rounded curb return from one mouth to the other.
-fn curb_return(centre: Vec2, a: &Mouth, b: &Mouth) -> Option<Vec<Vec2>> {
-    let mut gap = b.angle() - a.angle();
-    if gap <= 1e-4 {
-        gap += 2. * PI;
-    }
-    if gap >= PI - 0.2 {
-        return None;
-    }
-    let within = |point: &Vec2| point.distance(centre) <= 2. * HALF_STREET;
-    let [a_side, b_side] = [left(a.outward), left(b.outward)];
-    let start = a.point + a_side * HALF_CARRIAGEWAY;
-    let end = b.point - b_side * HALF_CARRIAGEWAY;
-    let corner = intersect(start, a.outward, end, b.outward).filter(within)?;
-    let control = intersect(start, a_side, end, -b_side).filter(within)?;
-    let curve = (0..=4).map(|step| {
-        let t = step as f32 / 4.;
-        let u = 1. - t;
-        start * (u * u) + control * (2. * u * t) + end * (t * t)
+/// A junction is a square of tiles: the asphalt between the curbs, four sides and four
+/// corners. A side is a crossing if a road is linked to it, else sidewalk. A corner is
+/// rounded between two linked sides, else plain sidewalk. The rounded one lies level with
+/// the asphalt beside it, on plain sidewalk that closes the step to the street behind.
+fn junction(surface: &Surface<'_>, builder: &mut Builder, node: &Node) {
+    let sides = [0, 1, 2, 3].map(|side| node.side(side) * HALF_CARRIAGEWAY);
+    let square = [0, 1, 2, 3].map(|side| {
+        let point = node.centre + sides[side] + sides[(side + 1) % 4];
+        surface.vertex(builder, point, planar_uv(point))
     });
-    Some(std::iter::once(corner).chain(curve).collect())
-}
-
-/// Adds the triangles from the first point to the edges between the others.
-fn fan(surface: &Surface<'_>, builder: &mut Builder, part: usize, points: &[Vec2]) {
-    let vertices: Vec<u32> = (points.iter())
-        .map(|&point| surface.vertex(builder, point, planar_uv(point)))
-        .collect();
-    if let [hub, ring @ ..] = vertices.as_slice() {
-        for pair in ring.windows(2) {
-            builder.triangle(part, [*hub, pair[0], pair[1]]);
+    builder.quad(JUNCTION, square);
+    for side in 0..4 {
+        let part = if node.linked[side] {
+            CROSSING
+        } else {
+            SIDEWALK
+        };
+        let curbs = [HALF_CARRIAGEWAY, -HALF_CARRIAGEWAY];
+        edge_tile(surface, builder, part, node, side, curbs);
+        let corner = [HALF_STREET, HALF_CARRIAGEWAY];
+        edge_tile(surface, builder, SIDEWALK, node, side, corner);
+        if node.linked[side] && node.linked[(side + 1) % 4] {
+            edge_tile(surface, builder, CORNER, node, side, corner);
         }
     }
 }
 
-fn junction(surface: &Surface<'_>, builder: &mut Builder, node: &Node, curves: &[&Curve]) {
-    let centre = node.centre;
-    let mouths = mouths(node, curves);
-    if mouths.is_empty() {
-        return;
-    }
-    let inner: Vec<Mouth> = mouths.iter().map(|mouth| mouth.inner()).collect();
-    for (part, mouths, half) in [
-        (SIDEWALK, &mouths, HALF_STREET),
-        (JUNCTION, &inner, HALF_CARRIAGEWAY),
-    ] {
-        let mut points = vec![centre];
-        points.extend(outline(centre, mouths, half));
-        points.push(points[1]);
-        fan(surface, builder, part, &points);
-    }
-    if mouths.len() > 1 {
-        for (index, a) in mouths.iter().enumerate() {
-            let b = &mouths[(index + 1) % mouths.len()];
-            if let Some(points) = curb_return(centre, a, b) {
-                fan(surface, builder, JUNCTION, &points);
-            }
-        }
-    }
-    for mouth in mouths.iter().filter(|mouth| mouth.crossing) {
-        crossing(surface, builder, mouth);
-    }
-}
-
-/// The texture runs along the crossing from the left curb, seen from the centre, and
-/// across it from the inside to the street.
-fn crossing(surface: &Surface<'_>, builder: &mut Builder, mouth: &Mouth) {
-    let across = left(mouth.outward) * HALF_CARRIAGEWAY;
-    let inner = mouth.inner().point;
-    let far = [2. * HALF_CARRIAGEWAY / TILE, CROSSING_DEPTH / TILE];
+/// A tile at the edge of a junction, between two distances to the left of the direction
+/// of `side`. The texture starts at the first of them and runs from the centre outwards.
+fn edge_tile(
+    surface: &Surface<'_>,
+    builder: &mut Builder,
+    part: usize,
+    node: &Node,
+    side: usize,
+    [from, to]: [f32; 2],
+) {
+    let outward = node.side(side);
     let corners = [
-        (inner + across, [0., 0.]),
-        (inner - across, [far[0], 0.]),
-        (mouth.point - across, far),
-        (mouth.point + across, [0., far[1]]),
+        (from, HALF_CARRIAGEWAY),
+        (to, HALF_CARRIAGEWAY),
+        (to, HALF_STREET),
+        (from, HALF_STREET),
     ]
-    .map(|(point, uv)| surface.vertex(builder, point, uv));
-    builder.quad(CROSSING, corners);
+    .map(|(across, out)| {
+        let point = node.centre + left(outward) * across + outward * out;
+        let mut uv = [(from - across) / TILE, (out - HALF_CARRIAGEWAY) / TILE];
+        if part == CORNER {
+            // The first quarter of the `mirrored` texture.
+            uv = uv.map(|v| v / 2.);
+        }
+        surface.vertex(builder, point, uv)
+    });
+    builder.quad(part, corners);
 }
 
 fn parse_2d(bytes: &[u8]) -> Result<texture::Texture<'_>> {
@@ -732,10 +622,10 @@ fn carriageway_texture(asphalt: &[u8], markings: &[u8]) -> Result<PreparedTextur
     })
 }
 
-/// One tile of asphalt under the marks of a pedestrian crossing.
-fn crossing_texture(asphalt: &[u8], crossing: &[u8]) -> Result<PreparedTexture> {
+/// One tile of asphalt under a tile of a junction that is clear in places.
+fn over_asphalt(asphalt: &[u8], cover: &[u8]) -> Result<PreparedTexture> {
     let mut tile = rgba(asphalt, 0)?;
-    let marks = rgba(crossing, 0)?;
+    let marks = rgba(cover, 0)?;
     let [width, height] = tile.size;
     for y in 0..height {
         for x in 0..width {
@@ -753,16 +643,43 @@ fn crossing_texture(asphalt: &[u8], crossing: &[u8]) -> Result<PreparedTexture> 
     Ok(tile)
 }
 
+/// The image and its reflections in a square of two by two. The sampler repeats textures,
+/// and the arc of a corner ends at two edges: here each edge of the first quarter meets
+/// itself at every mip, not the opposite one.
+fn mirrored(tile: &PreparedTexture) -> PreparedTexture {
+    let [width, height] = tile.size;
+    let mut data = Vec::with_capacity(4 * tile.data.len());
+    for y in (0..height).chain((0..height).rev()) {
+        for x in (0..width).chain((0..width).rev()) {
+            let pixel = (y * tile.row_pitch + x * 4) as usize;
+            data.extend_from_slice(&tile.data[pixel..pixel + 4]);
+        }
+    }
+    PreparedTexture {
+        size: [2 * width, 2 * height],
+        row_pitch: 2 * width * 4,
+        layout: PixelLayout::Rgba8,
+        data,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oh_formats::lot::world_roads;
+    use std::f32::consts::PI;
 
     fn straight(from: [f32; 2], to: [f32; 2]) -> Curve {
         let [a, b] = [Vec2::from_array(from), Vec2::from_array(to)];
         Curve {
             points: [a, a.lerp(b, 1. / 3.), a.lerp(b, 2. / 3.), b].map(|point| point.to_array()),
         }
+    }
+
+    fn part_area(mesh: &PreparedMesh, part: usize) -> f32 {
+        (part_points(mesh, part).chunks(3))
+            .map(|face| (face[1] - face[0]).cross(face[2] - face[0]).y / 2.)
+            .sum()
     }
 
     /// A four-way junction at (100, 100) with 40 m arms.
@@ -845,35 +762,91 @@ mod tests {
         Ok(())
     }
 
+    /// A corner between two linked sides is the rounded tile, every other one sidewalk,
+    /// and so is a side without a road, even where a street ends at it.
     #[test]
-    fn crossings_fill_the_square_with_rounded_curb_returns() -> Result<()> {
+    fn corners_and_unlinked_sides_of_a_junction_are_sidewalk() -> Result<()> {
         let frame = Frame::new([100., 10., 100.], 0.);
-        let (mesh, _) = build(&crossing(), &flat, frame, frame.origin)?.context("no mesh")?;
-        let junction = part_points(&mesh, JUNCTION);
-        assert!(!junction.is_empty());
-        // Asphalt never leaves the 12 m square, and its corners stay sidewalk.
-        assert!(junction
-            .iter()
-            .all(|p| p.x.abs() <= HALF_STREET + 1e-3 && p.z.abs() <= HALF_STREET + 1e-3));
-        let corner = |p: &Vec3| p.x.abs() > 5.5 && p.z.abs() > 5.5;
-        assert!(!junction.iter().any(corner));
-        // The curb return bulges past the inner corner of the two curbs.
-        assert!(junction.iter().any(|p| p.x > 4.5 && p.z > 4.5));
-        let sidewalk = part_points(&mesh, SIDEWALK);
-        assert!(sidewalk
-            .iter()
-            .any(|p| (p.x - 6.).abs() < 1e-3 && (p.z - 6.).abs() < 1e-3));
+        for (linked, angle, corners) in [
+            ([true; 4], 0., 4),
+            ([true, true, false, true], 0.4, 2),
+            ([true, false, true, false], 0., 0),
+            ([true, false, false, false], 0., 0),
+            ([false; 4], 0., 0),
+        ] {
+            let mut roads = crossing();
+            roads.nodes[0].linked = linked;
+            roads.nodes[0].angle = angle;
+            let (mesh, _) = build(&roads, &flat, frame, frame.origin)?.context("no mesh")?;
+            let arms = linked.iter().filter(|linked| **linked).count() as f32;
+            let corners = corners as f32;
+            // The four streets have 34 m of sidewalk, 2 m wide on both sides.
+            let streets = 4. * 34. * 4.;
+            for (part, expected) in [
+                (JUNCTION, 64.),
+                (CROSSING, 16. * arms),
+                (CORNER, 4. * corners),
+                // Plain sidewalk lies under the rounded corners too.
+                (SIDEWALK, streets + 16. * (4. - arms) + 4. * 4.),
+            ] {
+                let area = part_area(&mesh, part);
+                assert!((area - expected).abs() < 0.05, "{linked:?} {part}: {area}");
+            }
+            // The clear corner of the image, U 1 and V 0, is where the curbs meet. The
+            // image is the first quarter of the mirrored texture.
+            for &index in
+                &mesh.triangles[mesh.parts[CORNER].start as usize..mesh.parts[CORNER].end as usize]
+            {
+                let vertex = &mesh.vertices[index as usize];
+                let point = Vec2::new(vertex.position[0], vertex.position[2]);
+                let point = Vec2::from_angle(angle).rotate(point);
+                let inside = |v: f32| (v.abs() - HALF_CARRIAGEWAY).abs() < 1e-3;
+                assert!(vertex.uv.iter().all(|v| (0. ..=0.5).contains(v)));
+                let clear = vertex.uv[0] > 0.49 && vertex.uv[1] < 0.01;
+                assert_eq!(inside(point.x) && inside(point.y), clear, "{point}");
+            }
+        }
         Ok(())
+    }
+
+    /// White at the edges U 1 and V 0 must not show at U 0 and V 1, at any mip.
+    #[test]
+    fn the_arc_of_a_corner_does_not_reach_the_opposite_edges() {
+        const SIDE: usize = 8;
+        let data = (0..SIDE * SIDE)
+            .flat_map(|pixel| {
+                let white = pixel % SIDE == SIDE - 1 || pixel / SIDE == 0;
+                [if white { 255 } else { 0 }; 4]
+            })
+            .collect();
+        let texture = mirrored(&PreparedTexture {
+            size: [SIDE as u32; 2],
+            row_pitch: SIDE as u32 * 4,
+            layout: PixelLayout::Rgba8,
+            data,
+        });
+        assert_eq!(texture.size, [2 * SIDE as u32; 2]);
+        let mut levels = vec![(texture.size, texture.data.clone())];
+        levels.extend(texture.srgb_mip_chain());
+        // Down to two texels for the image. The next level has only one.
+        for ([width, height], data) in &levels[..3] {
+            let [width, height] = [*width as usize, *height as usize];
+            let red = |x: usize, y: usize| data[(y * width + x) * 4];
+            for y in 0..height {
+                assert_eq!(red(0, y), red(width - 1, y), "{width}");
+                assert_eq!(red(width / 2 - 1, y), red(width / 2, y), "{width}");
+            }
+            for x in 0..width {
+                assert_eq!(red(x, 0), red(x, height - 1), "{width}");
+                assert_eq!(red(x, height / 2 - 1), red(x, height / 2), "{width}");
+            }
+            assert_eq!(red(0, height / 2 - 1), 0, "{width}");
+        }
     }
 
     #[test]
     fn linked_sides_of_a_junction_have_crossings() -> Result<()> {
         let frame = Frame::new([100., 10., 100.], 0.);
-        let area = |mesh: &PreparedMesh, part| -> f32 {
-            (part_points(mesh, part).chunks(3))
-                .map(|face| (face[1] - face[0]).cross(face[2] - face[0]).y / 2.)
-                .sum()
-        };
         for (linked, angle) in [
             ([true; 4], 0.),
             ([true, true, false, true], 0.),
@@ -886,7 +859,7 @@ mod tests {
             roads.nodes[0].angle = angle;
             let (mesh, _) = build(&roads, &flat, frame, frame.origin)?.context("no mesh")?;
             let count = linked.iter().filter(|linked| **linked).count() as f32;
-            assert!((area(&mesh, CROSSING) - 16. * count).abs() < 1e-2);
+            assert!((part_area(&mesh, CROSSING) - 16. * count).abs() < 1e-2);
             for &index in &mesh.triangles
                 [mesh.parts[CROSSING].start as usize..mesh.parts[CROSSING].end as usize]
             {
@@ -913,16 +886,6 @@ mod tests {
                 }
             }
         }
-        // The crossings take their place from the plain asphalt: the square between
-        // them and the four curb returns.
-        let (mesh, _) = build(&crossing(), &flat, frame, frame.origin)?.context("no mesh")?;
-        let junction = area(&mesh, JUNCTION);
-        assert!((76. ..78.).contains(&junction), "{junction}");
-        // A street that ends at the junction without a link has none.
-        let mut roads = crossing();
-        roads.nodes[0].linked = [false; 4];
-        let (mesh, _) = build(&roads, &flat, frame, frame.origin)?.context("no mesh")?;
-        assert!(mesh.parts[CROSSING].is_empty() && !mesh.parts[JUNCTION].is_empty());
         Ok(())
     }
 
@@ -1138,7 +1101,8 @@ mod tests {
         Ok(())
     }
 
-    /// Crossings of each installed world, and that every set in use has their texture.
+    /// Crossings of each installed world, and that every set in use has the textures of
+    /// crossings and corners.
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR"]
     fn installed_worlds_have_their_crossings() -> Result<()> {
@@ -1178,11 +1142,14 @@ mod tests {
                 let network = Network::read(&bytes)?;
                 let mut sides = BTreeMap::new();
                 for node in &network.nodes {
-                    *sides.entry(node.set).or_insert(0) += node.arms().count();
+                    *sides.entry(node.set).or_insert(0) +=
+                        node.linked.iter().filter(|linked| **linked).count();
                 }
                 for (&set, &count) in &sides {
                     let keys = network.textures(set)?;
-                    crossing_texture(&read(keys.asphalt)?, &read(keys.crossing)?)?;
+                    let asphalt = read(keys.asphalt)?;
+                    over_asphalt(&asphalt, &read(keys.crossing)?)?;
+                    over_asphalt(&asphalt, &read(keys.corner)?)?;
                     total += count;
                 }
                 println!("{:?} {sides:?}", path.file_stem());
