@@ -26,7 +26,7 @@ pub struct CharacterSpec {
     version: u32,
     /// Selected parts in serialized order.
     pub parts: Vec<PartSelection>,
-    /// Named signed weights in the range -1 through 1.
+    /// Named finite weights; a negative one does not move vertices.
     #[serde(default)]
     pub morphs: BTreeMap<String, f32>,
 }
