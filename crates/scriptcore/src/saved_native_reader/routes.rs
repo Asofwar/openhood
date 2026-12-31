@@ -914,6 +914,9 @@ pub(super) mod tests {
         let writes = super::super::READERS.writes();
         super::super::get_task(guid, 0);
         super::super::parent_id(guid);
+        // So does a worker of the renderer that asks for a model meanwhile.
+        super::super::sim_frame(6);
+        super::super::portrait_sims(&[guid]);
         assert_eq!(super::super::READERS.writes(), writes);
         const KEY: &str = "R20 batch test";
         let first = PortalQuery {

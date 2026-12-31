@@ -1,14 +1,12 @@
 //! Models of the Sims in the HUD that no open lot holds, for their portraits.
 use std::{cell::Cell, time::Instant};
 
-use oh_assets::AssetServer;
-use oh_scriptcore::sim_frame::{NeedSimModelV1, SimSinkV2};
-
 use super::*;
 use crate::saved_scene::sims::{
     crowd::{has_room, FULL_PAUSE},
-    dresser::{is_full, Dresser, Work},
+    dresser::{is_full, Done, Dresser, Work},
 };
+use oh_assets::AssetServer;
 
 struct Failure {
     guid: u64,
@@ -44,18 +42,20 @@ impl Elsewhere {
     }
 
     /// Reads which models the Sims have now and loads one that is neither held
-    /// here nor `open` on a lot. Its colors are composed on another thread.
+    /// here nor `open` on a lot. Another thread deforms it and composes its
+    /// colors, so `visit`, which takes the Sims to read, must run on any.
     /// An error leaves the other Sims to the next frames.
     pub(in crate::saved_scene) fn refresh(
         &mut self,
-        visit: impl FnOnce(NeedSimModelV1, SimSinkV2, *mut c_void) -> i32,
+        subjects: &[u64],
+        visit: impl Fn(&[u64], *mut c_void) -> i32 + Send + 'static,
         open: impl Fn(u32, u64) -> bool,
         assets: &AssetServer,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<()> {
         let asked = Cell::new(None);
-        let loaded = self.load_one(visit, open, &asked, assets, gpu, preview);
+        let loaded = self.load_one((subjects, visit), open, &asked, assets, gpu, preview);
         let Err(error) = loaded else {
             return Ok(());
         };
@@ -74,7 +74,7 @@ impl Elsewhere {
 
     fn load_one(
         &mut self,
-        visit: impl FnOnce(NeedSimModelV1, SimSinkV2, *mut c_void) -> i32,
+        (subjects, visit): (&[u64], impl Fn(&[u64], *mut c_void) -> i32 + Send + 'static),
         open: impl Fn(u32, u64) -> bool,
         asked: &Cell<Option<(u32, u64)>>,
         assets: &AssetServer,
@@ -90,38 +90,20 @@ impl Elsewhere {
                 failure.guid == guid && paused
             })
         };
-        let mut collector = Collector {
-            waits: &|_, _| false,
-            active: &|handle, guid| {
-                let held = open(handle, guid)
-                    || actors.get(&handle).is_some_and(|(a, _)| a.guid == guid)
-                    || failed(handle, guid)
-                    || !room
-                    || asked.get().is_some()
-                    || dresser.busy();
-                if !held {
-                    asked.set(Some((handle, guid)));
-                }
-                held
-            },
-            inputs: BTreeMap::new(),
-            heads: Vec::new(),
-            stats: Stats::default(),
-            error: None,
+        let note = |handle, guid| {
+            let held = open(handle, guid)
+                || actors.get(&handle).is_some_and(|(a, _)| a.guid == guid)
+                || failed(handle, guid)
+                || !room
+                || asked.get().is_some()
+                || dresser.busy();
+            if !held {
+                asked.set(Some((handle, guid)));
+            }
+            true
         };
-        let count = visit(
-            need_model,
-            accept,
-            std::ptr::from_mut(&mut collector).cast(),
-        );
-        if let Some(error) = collector.error {
-            return Err(error);
-        }
-        ensure!(
-            usize::try_from(count).ok() == Some(collector.stats.placed),
-            "incomplete portrait Sims"
-        );
-        let inputs = collector.inputs;
+        let (inputs, _) = collect(&note, &|_, _| false, |context| visit(subjects, context))
+            .context("read the portrait Sims")?;
         for input in inputs.values() {
             input.check()?;
         }
@@ -133,31 +115,37 @@ impl Elsewhere {
         self.dresser
             .retain(|handle, guid| wanted.get(&handle) == Some(&guid));
         let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-        for (handle, input) in inputs {
-            if let Some(model) = input.model {
-                let model = model.context(BadModel)?;
-                let ready = model.outfit().and_then(|(key, bytes, materials)| {
-                    tcc::lookup((key, bytes, &materials), [u32::MAX; 2])
-                });
-                self.dresser.start(
-                    (handle, input.guid),
-                    Work::New(Box::new(model), ready.map(|colors| (colors, true))),
-                    assets.shared_vfs(),
-                    gpu,
-                    &pipelines.colors,
-                )?;
-            }
+        let start = |dresser: &mut Dresser, id, work| {
+            dresser.start(id, work, assets.shared_vfs(), gpu, &pipelines.colors)
+        };
+        if let Some(id) = asked.get() {
+            let read = move |stop: &AtomicBool| fetch(id, stop, |context| visit(&[id.1], context));
+            start(&mut self.dresser, id, Work::Fetch(Box::new(read)))?;
         }
-        // A frame does not wait for the model, but a test does.
-        #[cfg(test)]
-        self.dresser.wait();
-        while let Some(((handle, guid), dressed)) = self.dresser.take() {
+        loop {
+            // A frame does not wait for the model, but a test does.
+            #[cfg(test)]
+            self.dresser.wait();
+            let Some(((handle, guid), done)) = self.dresser.take() else {
+                break;
+            };
             if wanted.get(&handle) != Some(&guid) {
                 continue;
             }
             // The Sim that failed may not be the one asked for in this frame.
             asked.set(Some((handle, guid)));
-            let dressed = dressed.context(BadModel)?;
+            let dressed = match done.context(BadModel)? {
+                Done::Dressed(dressed) => *dressed,
+                Done::Fetched(None) => continue,
+                Done::Fetched(Some(model)) => {
+                    let ready = model.outfit().and_then(|(key, bytes, materials)| {
+                        tcc::lookup((key, bytes, &materials), [u32::MAX; 2])
+                    });
+                    let work = Work::New(model, ready.map(|colors| (colors, true)));
+                    start(&mut self.dresser, (handle, guid), work)?;
+                    continue;
+                }
+            };
             let model = dressed.model.context("missing dressed model")?;
             let (actor, mesh, _) = pipelines
                 .bind(guid, model, &dressed.colors, gpu, preview)

@@ -457,7 +457,7 @@ fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraVi
 }
 
 fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
-    let readers = READERS.lock().ok()?;
+    let readers = READERS.read().ok()?;
     controller_pose(readers.active.as_ref()?).map(|(pose, centre)| read(pose, centre))
 }
 

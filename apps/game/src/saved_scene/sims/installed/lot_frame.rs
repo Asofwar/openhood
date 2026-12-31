@@ -1,5 +1,5 @@
 //! Offscreen check for a saved lot with globally placed Sims. No save loader is used.
-use std::cell::RefCell;
+use std::sync::Mutex;
 
 use glam::Quat;
 use oh_assets::{character_assembly::CharacterScene, game_character::GameCharacter};
@@ -58,9 +58,7 @@ struct Snapshot {
     uploads: usize,
 }
 
-thread_local! {
-    static SNAPSHOT: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
-}
+static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
 
 extern "system" fn visit(
     lot: u64,
@@ -69,42 +67,41 @@ extern "system" fn visit(
     context: *mut c_void,
 ) -> i32 {
     let Some(sink) = sink else { return -1 };
-    SNAPSHOT.with_borrow_mut(|snapshot| {
-        let Some(snapshot) = snapshot.as_mut().filter(|s| s.lot == lot) else {
-            return -1;
+    let mut snapshot = SNAPSHOT.lock().unwrap();
+    let Some(snapshot) = snapshot.as_mut().filter(|s| s.lot == lot) else {
+        return -1;
+    };
+    for (index, entry) in snapshot.actors.iter().enumerate() {
+        let mut actor = SimActorV2 {
+            guid: entry.sim.guid,
+            handle: index as u32 + 1,
+            level: entry.sim.location.map_or(i32::MAX, |l| l.level),
+            world: entry.world,
+            status: abi::READY,
+            samples: entry.sim.samples.as_slice().into(),
+            model: std::ptr::null(),
         };
-        for (index, entry) in snapshot.actors.iter().enumerate() {
-            let mut actor = SimActorV2 {
-                guid: entry.sim.guid,
-                handle: index as u32 + 1,
-                level: entry.sim.location.map_or(i32::MAX, |l| l.level),
-                world: entry.world,
-                status: abi::READY,
-                samples: entry.sim.samples.as_slice().into(),
-                model: std::ptr::null(),
-            };
-            if need.is_some_and(|n| n(context, actor.guid, actor.handle) == 0) {
-                sink(context, &actor);
-            } else {
-                snapshot.uploads += 1;
-                if let Err(error) = abi::with_model(
-                    &entry.character,
-                    &entry.outfit_bytes,
-                    &entry.scene,
-                    Some(entry.sim.rig),
-                    snapshot.server.vfs(),
-                    |model| {
-                        actor.model = model;
-                        sink(context, &actor);
-                    },
-                ) {
-                    eprintln!("static saved Sim: {error:#}");
-                    return -1;
-                }
+        if need.is_some_and(|n| n(context, actor.guid, actor.handle) == 0) {
+            sink(context, &actor);
+        } else {
+            snapshot.uploads += 1;
+            if let Err(error) = abi::with_model(
+                &entry.character,
+                &entry.outfit_bytes,
+                &entry.scene,
+                Some(entry.sim.rig),
+                snapshot.server.vfs(),
+                |model| {
+                    actor.model = model;
+                    sink(context, &actor);
+                },
+            ) {
+                eprintln!("static saved Sim: {error:#}");
+                return -1;
             }
         }
-        snapshot.actors.len() as i32
-    })
+    }
+    snapshot.actors.len() as i32
 }
 
 fn snapshot(package: &Package, server: AssetServer, lot: &OpenLot, id: u64) -> Result<Snapshot> {
@@ -189,7 +186,7 @@ fn repeated_lot_frames() -> Result<()> {
     let center = (first + second) * 0.5 + Vec3::Y * 0.87;
     let eye = center + side * 5.3 + line * 1.8 + Vec3::Y * 1.15;
     views.push(("actors".to_string(), eye.to_array(), center.to_array()));
-    SNAPSHOT.set(Some(snapshot));
+    *SNAPSHOT.lock().unwrap() = Some(snapshot);
     let level = lot.level_id(0).context("missing ground floor")?;
     let options = LotFrameOptions {
         view: BuildingView::WallsDown(level),
@@ -287,15 +284,16 @@ fn repeated_lot_frames() -> Result<()> {
             ensure!(changed > 0, "no actor pixels restored");
         }
     }
-    SNAPSHOT.with_borrow_mut(|snapshot| {
+    {
+        let mut snapshot = SNAPSHOT.lock().unwrap();
         let frame = snapshot.as_mut().unwrap();
         assert_eq!(frame.uploads, 2, "unchanged models must stay resident");
         frame.actors.clear();
-    });
+    }
     scene.prepare(Some(source), id, &mut lot, gpu, &render.preview, None)?;
     assert!(scene.actors.is_empty());
     assert!(lot.actor_mesh_mut(1).is_none() && lot.actor_mesh_mut(2).is_none());
-    SNAPSHOT.set(None);
+    *SNAPSHOT.lock().unwrap() = None;
     Ok(())
 }
 
