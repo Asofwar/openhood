@@ -7,6 +7,8 @@ use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{saved_outfits, types};
 
+#[cfg(native_stubs)]
+use crate::household_thumbnails::Asked;
 use crate::{sky_time::SkyTimes, world_name::WorldIdentity};
 
 #[cfg(native_stubs)]
@@ -255,6 +257,14 @@ pub(crate) fn thumbnail_revision(owner: &Arc<Package>, key: Tgi) -> Option<u64> 
         .map(|world| world.household_thumbnails.revision(key))
 }
 
+/// The place of one of several pictures that are asked for under one key.
+#[cfg(native_stubs)]
+pub(crate) fn ask_thumbnail(owner: &Arc<Package>, key: Tgi) -> Option<Asked> {
+    let mut mount = SAVED_WORLD.lock().ok()?;
+    let world = mount.as_mut().filter(|w| Arc::ptr_eq(owner, &w.package))?;
+    Some(world.household_thumbnails.ask(key))
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn publish_thumbnail(
     owner: &Arc<Package>,
@@ -262,11 +272,32 @@ pub(crate) fn publish_thumbnail(
     revision: u64,
     data: Vec<u8>,
 ) -> bool {
+    store_thumbnail(owner, key, data, |index| index.publish(key, revision))
+}
+
+/// Of the pictures asked for under one key the last one stays.
+#[cfg(native_stubs)]
+pub(crate) fn publish_asked_thumbnail(
+    owner: &Arc<Package>,
+    key: Tgi,
+    asked: Asked,
+    data: Vec<u8>,
+) -> bool {
+    store_thumbnail(owner, key, data, |index| index.publish_asked(key, asked))
+}
+
+#[cfg(native_stubs)]
+fn store_thumbnail(
+    owner: &Arc<Package>,
+    key: Tgi,
+    data: Vec<u8>,
+    accept: impl FnOnce(&mut crate::household_thumbnails::Index) -> bool,
+) -> bool {
     let mut mount = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(world) = mount.as_mut().filter(|w| Arc::ptr_eq(owner, &w.package)) else {
         return false;
     };
-    if data.is_empty() || !world.household_thumbnails.publish(key, revision) {
+    if data.is_empty() || !accept(&mut world.household_thumbnails) {
         return false;
     }
     world.entries.remove(&key);

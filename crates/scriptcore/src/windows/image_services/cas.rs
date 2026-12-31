@@ -9,6 +9,7 @@ use std::{
 
 use super::{lock, thumbnails, Arc, ImageObject, Mutex, OnceLock, PoisonError, Tgi, WINDOWS};
 use crate::{
+    household_thumbnails::Asked,
     resources, save_resource_scope as scope,
     thumbnail_frame::{blend_camera, cas_camera, PortraitV1},
     thumbnail_manager::{
@@ -533,13 +534,13 @@ fn start(targets: &[(u32, usize)]) -> Option<Step> {
     Some(Step::Done(state))
 }
 
-pub(super) type Destination = (Arc<oh_dbpf::Package>, u64);
+pub(super) type Destination = (Arc<oh_dbpf::Package>, Asked);
 
 /// The image slot of the save as it is before the picture is taken.
 pub(super) fn destination(key: Tgi) -> Option<Destination> {
     let package = scope::active_package().ok()??;
-    let version = scope::thumbnail_revision(&package, key)?;
-    Some((package, version))
+    let asked = scope::ask_thumbnail(&package, key)?;
+    Some((package, asked))
 }
 
 /// Stores a finished picture unless its world is gone.
@@ -558,8 +559,8 @@ pub(super) fn publish(
         return thumbnails::State::Failed;
     }
     let bytes = Arc::from(png.as_slice());
-    if let Some((package, version)) = destination {
-        scope::publish_thumbnail(&package, key, version, png);
+    if let Some((package, asked)) = destination {
+        scope::publish_asked_thumbnail(&package, key, asked, png);
     }
     thumbnails::State::Packed(bytes)
 }

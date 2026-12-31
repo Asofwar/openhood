@@ -5,7 +5,7 @@ use super::{cas, lock, thumbnails, ImageObject, WINDOWS};
 use crate::{
     resources,
     thumbnail_frame::PortraitV1,
-    thumbnail_manager::{portraits, preparation},
+    thumbnail_manager::{painter, portraits::Shot, preparation},
 };
 use oh_formats::{audio_tuning::name_hash, sim_presets, types};
 
@@ -38,8 +38,8 @@ fn plan(
     Some((scene, frame))
 }
 
-/// Queues the portrait for the next step of the simulation. The images keep
-/// their state until then. False if none of them asks for such a portrait.
+/// Queues the portrait for the next step of the simulation, which prepares it.
+/// It is painted while the game goes on. The images keep their state until then. False if none of them asks for such a portrait.
 pub(in crate::windows) fn request_outfit(targets: &[(u32, usize)]) -> bool {
     let Some((scene, mut frame, key, cache, owner, urgent)) = ({
         let registry = lock(&WINDOWS);
@@ -72,12 +72,16 @@ pub(in crate::windows) fn request_outfit(targets: &[(u32, usize)]) -> bool {
     }
     let destination = cache.then(|| cas::destination(key)).flatten();
     let targets = targets.to_vec();
+    let index = frame.index;
+    let subject = painter::Subject { key, index, cache };
     preparation::enqueue(vec![scene], urgent, move |scenes| {
-        let png = scenes
+        let shot = scenes
             .first()
-            .and_then(|scene| portraits::render(frame, &bytes, scene));
-        let state = cas::publish(owner, key, destination, png);
-        thumbnails::finish(targets, state);
+            .map(|scene| Shot::new(frame, bytes.into(), scene));
+        painter::portrait(subject, urgent, shot, move |png| {
+            let state = cas::publish(owner, key, destination, png);
+            thumbnails::finish(targets, state);
+        });
     });
     true
 }

@@ -1,5 +1,8 @@
 //! Takes pictures of the ghosts of installed cats and dogs.
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use oh_assets::{character_assembly, game_character, AssetServer};
 use oh_scriptcore::thumbnail_frame::PortraitV1;
@@ -59,7 +62,14 @@ fn the_ghosts_of_cats_and_dogs_have_a_lit_coat() -> Result<()> {
                 extent: [64; 2],
                 ..Default::default()
             };
-            scene.export_portrait(request, &bytes, None, &server, gpu, &render.preview)
+            let studio = scene.studio(request, &bytes, None, &server, gpu)?;
+            let start = Instant::now();
+            let painted = studio.paint(None)?;
+            let paint = start.elapsed();
+            let start = Instant::now();
+            let picture = scene.export_portrait(request, painted, vfs, gpu, &render.preview);
+            println!("painted in {paint:?}, drawn in {:?}", start.elapsed());
+            picture
         };
         let living = picture([0; 3])?;
         // The kind of death, then the mark of a ghost.

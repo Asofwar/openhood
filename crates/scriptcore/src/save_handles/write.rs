@@ -179,6 +179,8 @@ impl Active {
         save_metadata::set_game_guid(&mut header, self.guid)?;
         *stage = 11;
         let original = resource(NATIVE_PAYLOAD_KEY)?;
+        // A portrait of an outfit from before the save belongs to it.
+        crate::thumbnail_manager::painter::finish_all();
         let session = Session::begin(self.reader, original.as_deref())?;
         let mut groups = BTreeMap::new();
         *stage = 12;

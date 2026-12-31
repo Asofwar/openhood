@@ -3,19 +3,48 @@
 mod effects;
 pub(super) use effects::Filters;
 
-use super::{SceneRequest, REQUESTS};
+use super::{
+    sims::portrait::{Packed, Painted, Studio},
+    SceneRequest, REQUESTS,
+};
 use anyhow::{ensure, Context, Result};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use oh_scriptcore::thumbnail_frame::PortraitV1;
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::mpsc,
+    sync::{mpsc, Arc},
 };
 
 pub(super) struct Request {
     pub frame: PortraitV1,
     pub bytes: Vec<u8>,
-    pub model: Option<Box<super::sims::portrait::Packed>>,
+    pub model: Option<Packed>,
+}
+
+/// What belongs to one GPU device, by the number of devices before it.
+pub(super) struct Bound<T> {
+    pub devices: u32,
+    pub item: T,
+}
+
+/// Composing the maps takes most of the time of a portrait. The renderer lends
+/// its device for it, draws frames meanwhile and then only draws the model.
+/// After a loss of the device all of it begins again.
+fn paint<S, P>(
+    mut studio: impl FnMut() -> Result<Bound<S>>,
+    paint: impl Fn(S) -> Result<P>,
+    mut draw: impl FnMut(Bound<P>) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let mut lent = studio()?;
+    loop {
+        let devices = lent.devices;
+        let drawn = paint(lent.item).and_then(|item| draw(Bound { devices, item }));
+        let Err(error) = drawn else { return drawn };
+        lent = studio()?;
+        if lent.devices == devices {
+            return Err(error);
+        }
+    }
 }
 
 fn submit(request: Request) -> Result<Vec<u8>> {
@@ -29,11 +58,27 @@ fn submit(request: Request) -> Result<Vec<u8>> {
         .ok()
         .and_then(|active| active.as_ref().map(|r| r.sender.clone()))
         .context("saved renderer unavailable for a portrait")?;
-    let (reply, result) = mpsc::channel();
-    sender
-        .send(SceneRequest::ExportPortrait(request, reply).patient())
-        .context("submit outfit portrait")?;
-    let pixels = result.recv().context("receive outfit portrait")??;
+    let request = Arc::new(request);
+    let studio = || {
+        let (reply, result) = mpsc::channel();
+        sender
+            .send(SceneRequest::PortraitStudio(Arc::clone(&request), reply).patient())
+            .context("ask for a portrait studio")?;
+        result.recv().context("receive a portrait studio")?
+    };
+    let draw = |painted: Bound<Painted>| {
+        let (reply, result) = mpsc::channel();
+        let painted = Box::new(painted);
+        sender
+            .send(SceneRequest::ExportPortrait(Arc::clone(&request), painted, reply).patient())
+            .context("submit outfit portrait")?;
+        result.recv().context("receive outfit portrait")?
+    };
+    let pixels = paint(
+        studio,
+        |studio: Studio| studio.paint(request.model.as_ref()),
+        draw,
+    )?;
     ensure!(
         pixels.len() == (width * height * 4) as usize,
         "portrait size mismatch"
@@ -70,9 +115,7 @@ pub(super) unsafe extern "system" fn produce(
         let model = if model.is_null() {
             None
         } else {
-            Some(Box::new(unsafe {
-                super::sims::portrait::Packed::capture(&*model)?
-            }))
+            Some(unsafe { Packed::capture(&*model)? })
         };
         submit(Request {
             frame,
@@ -94,5 +137,49 @@ pub(super) unsafe extern "system" fn produce(
             0
         }
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Loses the device in each of the first `lost` drawings. The ninth is no good.
+    fn drawn(lost: u32) -> (Result<Vec<u8>>, u32) {
+        let (devices, painted) = (Cell::new(0), Cell::new(0));
+        let result = paint(
+            || {
+                Ok(Bound {
+                    devices: devices.get(),
+                    item: (),
+                })
+            },
+            |()| {
+                painted.set(painted.get() + 1);
+                Ok(())
+            },
+            |bound| {
+                assert_eq!(bound.devices, devices.get());
+                if devices.get() < lost {
+                    devices.set(devices.get() + 1);
+                }
+                ensure!(bound.devices == lost && lost < 9, "no picture");
+                Ok(vec![1])
+            },
+        );
+        (result, painted.get())
+    }
+
+    #[test]
+    fn a_portrait_is_painted_again_on_a_new_device_only() {
+        let (picture, painted) = drawn(0);
+        assert_eq!((picture.unwrap(), painted), (vec![1], 1));
+        let (picture, painted) = drawn(2);
+        assert_eq!((picture.unwrap(), painted), (vec![1], 3));
+        // A failure on a device that still works is final.
+        let (picture, painted) = drawn(9);
+        assert!(picture.is_err());
+        assert_eq!(painted, 10);
     }
 }

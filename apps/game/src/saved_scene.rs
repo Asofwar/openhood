@@ -818,7 +818,15 @@ enum SceneRequest {
     CasTextures(sims::tcc::Request),
     Portrait(sims::portrait::Request, Sender<Result<Vec<u8>>>),
     GroupPortrait(sims::portrait::group::Request, Sender<Result<Vec<u8>>>),
-    ExportPortrait(export_portrait::Request, Sender<Result<Vec<u8>>>),
+    PortraitStudio(
+        Arc<export_portrait::Request>,
+        Sender<Result<export_portrait::Bound<sims::portrait::Studio>>>,
+    ),
+    ExportPortrait(
+        Arc<export_portrait::Request>,
+        Box<export_portrait::Bound<sims::portrait::Painted>>,
+        Sender<Result<Vec<u8>>>,
+    ),
     Photo(photo_queue::Request, Sender<Result<Vec<u8>>>),
     Window(
         hud::Source,
@@ -1048,13 +1056,24 @@ impl SavedSceneWorker {
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("group portrait renderer panicked")));
                             let _ = reply.send(result);
                         }
-                        SceneRequest::ExportPortrait(request, reply) => {
+                        SceneRequest::PortraitStudio(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
                                 let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&shown)
                                     .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
+                                let item = sims.studio(request.frame, &request.bytes, request.model.as_ref(), assets, (&renderer.device, &renderer.queue))?;
+                                Ok(export_portrait::Bound { devices: renderer.devices, item })
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("portrait renderer panicked")));
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::ExportPortrait(request, painted, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let renderer = saved_renderer(&mut renderer)?;
+                                ensure!(painted.devices == renderer.devices, "the portrait was painted on a lost device");
+                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&shown)
+                                    .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
                                 let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                                let pixels = sims.export_portrait(request.frame, &request.bytes, request.model.as_deref(), assets, (&renderer.device, &renderer.queue), &renderer.preview);
+                                let pixels = sims.export_portrait(request.frame, painted.item, assets.vfs(), (&renderer.device, &renderer.queue), &renderer.preview);
                                 if let Some(error) = pollster::block_on(validation.pop()) {
                                     return Err(error).context("validate portrait GPU work");
                                 }

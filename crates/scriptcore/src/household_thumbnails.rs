@@ -75,6 +75,17 @@ pub(crate) struct Index {
     redrawn: HashSet<Tgi>,
     /// Lots whose picture could not be drawn since the last edit.
     undrawable: BTreeSet<u64>,
+    asked: u64,
+    /// The last picture asked for that was published, and the revision it made.
+    latest: std::collections::HashMap<Tgi, (Asked, u64)>,
+}
+
+/// What a picture that is to be painted was asked for with. The editor writes
+/// one look after another under the same key.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked {
+    revision: u64,
+    turn: u64,
 }
 
 impl Index {
@@ -237,6 +248,37 @@ impl Index {
         true
     }
 
+    /// After an earlier picture of the key it counts from the same revision as
+    /// that one, so others of its time can still come in between.
+    pub(crate) fn ask(&mut self, key: Tgi) -> Asked {
+        self.asked += 1;
+        let revision = self.revision(key);
+        let latest = self.latest.get(&key).filter(|(_, made)| *made == revision);
+        Asked {
+            revision: latest.map_or(revision, |(last, _)| last.revision),
+            turn: self.asked,
+        }
+    }
+
+    /// An earlier picture of the same key does not keep a later one out, only
+    /// an eviction does. A later one is never replaced by an earlier.
+    pub(crate) fn publish_asked(&mut self, key: Tgi, asked: Asked) -> bool {
+        let mut revision = asked.revision;
+        if let Some(&(last, made)) = self.latest.get(&key) {
+            if last.turn > asked.turn {
+                return false;
+            }
+            if last.revision == revision {
+                revision = made;
+            }
+        }
+        if !self.publish(key, revision) {
+            return false;
+        }
+        self.latest.insert(key, (asked, self.revision(key)));
+        true
+    }
+
     pub(crate) fn expire(&mut self, key: Tgi) {
         self.advance(key);
         self.evicted.insert(key);
@@ -304,6 +346,36 @@ mod tests {
         assert!(index.publish(key, new));
         assert!(!index.evicted(&key));
         assert!(!index.publish(key, new));
+    }
+
+    #[test]
+    fn the_last_look_asked_for_under_a_key_stays() {
+        let key = targets(true, 2, 3, 1)[0];
+        let mut index = Index::default();
+        let [first, second, third] = [(); 3].map(|()| index.ask(key));
+        assert!(index.publish_asked(key, first));
+        // It went ahead of the second, which must not come back over it.
+        assert!(index.publish_asked(key, third));
+        assert!(!index.publish_asked(key, second));
+        let before = index.ask(key);
+        index.expire(key);
+        assert!(!index.publish_asked(key, before));
+        let after = index.ask(key);
+        assert!(index.publish_asked(key, after));
+    }
+
+    #[test]
+    fn a_look_asked_for_between_two_pictures_stays() {
+        let key = targets(true, 2, 3, 1)[0];
+        let mut index = Index::default();
+        let [first, second] = [(); 2].map(|()| index.ask(key));
+        assert!(index.publish_asked(key, first));
+        let third = index.ask(key);
+        assert!(index.publish_asked(key, second));
+        let evicted = index.ask(key);
+        assert!(index.publish_asked(key, third));
+        index.expire(key);
+        assert!(!index.publish_asked(key, evicted));
     }
 
     #[test]

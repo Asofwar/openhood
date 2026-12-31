@@ -118,7 +118,7 @@ pub(crate) fn reset() {
 
 pub(crate) fn submit(requests: Vec<Request>, finish: impl FnOnce(Vec<Scene>) + Send + 'static) {
     enqueue(requests, false, finish);
-    advance()
+    drive(true)
 }
 
 /// A fire-and-forget request starts at a simulation boundary, after the
@@ -259,6 +259,12 @@ fn prepare(request: Request) -> bool {
 }
 
 pub(crate) fn advance() {
+    drive(false)
+}
+
+/// Scenes of a list wait while others are still to be painted, unless their
+/// caller waits for them.
+fn drive(awaited: bool) {
     let mut state = lock();
     if state.driving || state.active.is_some() || state.batches.is_empty() {
         return;
@@ -268,6 +274,10 @@ pub(crate) fn advance() {
         let Some(batch) = state.batches.front_mut() else {
             break;
         };
+        let fresh = !batch.urgent && batch.results.is_empty() && !batch.requests.is_empty();
+        if fresh && !awaited && super::painter::is_crowded() {
+            break;
+        }
         if let Some(request) = batch.requests.pop_front() {
             state.serial = state.serial.wrapping_add(1);
             let ticket = state.serial;

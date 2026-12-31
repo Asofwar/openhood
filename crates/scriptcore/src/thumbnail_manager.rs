@@ -16,6 +16,8 @@ pub(crate) mod group_portrait;
 #[allow(unsafe_code)]
 mod lot_producer;
 #[cfg(native_stubs)]
+pub(crate) mod painter;
+#[cfg(native_stubs)]
 pub(crate) mod pictures;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
@@ -80,6 +82,7 @@ pub(crate) fn shutdown() {
     #[cfg(native_stubs)]
     {
         preparation::reset();
+        painter::reset();
         pregeneration::reset();
         crate::household_thumbnails::reset();
     }
