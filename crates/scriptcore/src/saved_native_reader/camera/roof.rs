@@ -42,6 +42,25 @@ pub(super) fn hold(reader: &mut Reader, by: CameraRaise) {
     }
 }
 
+/// Moves the applied view, and its height for a roof goes along. `to` gets the
+/// points without that height.
+pub(in crate::saved_native_reader) fn carry(
+    reader: &mut Reader,
+    to: impl Fn([f32; 3]) -> [f32; 3],
+) {
+    let Some(view) = reader.applied_camera else {
+        return;
+    };
+    let raise = held(reader);
+    let moved = |[x, y, z]: [f32; 3]| {
+        let [x, y, z] = to([x, y - raise.height, z]);
+        [x, y + raise.height, z]
+    };
+    if apply_pose(reader, moved(view.eye), moved(view.target)) {
+        hold(reader, raise);
+    }
+}
+
 /// World height that an eye over the active lot keeps to for the roofs below
 /// the shown level. The other lots have none: the original takes their ground
 /// level.
