@@ -85,6 +85,19 @@ struct Orbit {
     yaw: f32,
 }
 
+/// The lowest and highest slope of a view at its distance, and the slope at
+/// which the eye stops and only the view goes up.
+pub(super) fn pitch_limits(tuning: &CameraTuning, view: &SavedCameraView) -> Option<[f32; 3]> {
+    let limits = Limits::read(tuning)?;
+    let Angles { down, up, horizon } = limits.at(separation(view.eye, view.target));
+    let up = if limits.look_at_sky {
+        up
+    } else {
+        up.min(horizon)
+    };
+    Some([down, up, horizon])
+}
+
 pub(super) fn separation(eye: [f32; 3], point: [f32; 3]) -> f32 {
     let [x, y, z]: [f32; 3] = std::array::from_fn(|i| point[i] - eye[i]);
     (z * z + y * y + x * x).sqrt()

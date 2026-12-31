@@ -121,27 +121,36 @@ pub const GET_OBJECT_POSITION_SYMBOL_V1: &[u8] = b"openhood_object_position_v1\0
 /// What holds the window's own camera, by the tuning of the main camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct CameraBoundsV1 {
+pub struct CameraBoundsV2 {
     /// Nearest and farthest distance to the target outside the map view.
     pub distances: [f32; 2],
+    /// Lowest and highest slope of the view at its distance, in radians, and
+    /// the one from which on only the view goes up and the eye stays.
+    pub pitch: [f32; 3],
+    /// How far one click of the wheel goes in and out at the nearest distance,
+    /// and how much farther for each metre beyond it.
+    pub wheel: [f32; 3],
     /// Least world height of the eye, or minus infinity where no ground is known.
     pub lowest: f32,
 }
 
-impl Default for CameraBoundsV1 {
-    /// The values of the scripts before any tuning.
+impl Default for CameraBoundsV2 {
+    /// The distances and the wheel of the scripts before any tuning. Their slopes depend on
+    /// the distance, so a view without tuning only stays off the vertical.
     fn default() -> Self {
         Self {
             distances: [2.5, 30.],
+            pitch: [-1.5, 1.5, 1.5],
+            wheel: [0.4915, 0.4915, 0.2849],
             lowest: f32::NEG_INFINITY,
         }
     }
 }
 
 /// Writes the bounds of a camera at this world pose. Returns 1, or 0 without a world.
-pub type GetCameraBoundsV1 =
-    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV1>) -> i32;
-pub const GET_CAMERA_BOUNDS_SYMBOL_V1: &[u8] = b"openhood_camera_bounds_v1\0";
+pub type GetCameraBoundsV2 =
+    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV2>) -> i32;
+pub const GET_CAMERA_BOUNDS_SYMBOL_V2: &[u8] = b"openhood_camera_bounds_v2\0";
 
 pub type GetWallCutawayFocusV1 = extern "C" fn() -> WallCutawayFocus;
 
