@@ -47,6 +47,67 @@ fn a_search_shows_its_first_rejections_and_counts_the_rest() {
     assert!((0..50).all(|_| shown("area_surface")));
 }
 
+/// Occupied tiles come first in many searches. They must not hide the others.
+#[cfg(native_stubs)]
+#[test]
+fn a_rule_that_rejects_late_still_has_a_line() {
+    Rejected::default().during(|| {
+        let first = (0..50).filter(|_| shown("tile_occupied")).count();
+        assert_eq!(first, Rejected::SHOWN as usize);
+        assert!(shown("subject_no_floor"));
+        assert!(!shown("subject_no_floor"));
+    });
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn a_place_that_waits_for_the_script_is_not_counted_yet() {
+    let mut search = Rejected::default();
+    search.during(|| {
+        allowance::scope(|| {
+            trace_rejected("area_wall", String::new);
+            assert_eq!(allowance::answer(1, 2, [[0.; 4]; 4]), None);
+            trace_rejected("area_object", String::new);
+        });
+    });
+    assert_eq!(search.line("x"), "PLACEMENT_SEARCH x area_wall=1");
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn rules_past_the_room_of_the_tally_are_counted_together() {
+    let names: Vec<&'static str> = (0..Rejected::RULES + 2)
+        .map(|rule| &*Box::leak(format!("r{rule:03}").into_boxed_str()))
+        .collect();
+    let mut inner = Rejected::default();
+    for name in &names {
+        inner.count(name);
+    }
+    let mut outer = Rejected::default();
+    outer.count("r000");
+    outer.absorb(&inner);
+    let line = outer.line("x");
+    assert!(line.starts_with("PLACEMENT_SEARCH x r000=2 r001=1 "));
+    assert!(line.ends_with(" r063=1 other=2"), "{line}");
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn an_object_and_its_flags_get_one_line_a_minute() {
+    use std::time::{Duration, Instant};
+    let mut written = Written::default();
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    assert!(written.due((1, 4), at(0)));
+    assert!(!written.due((1, 4), at(59)));
+    assert!(written.due((1, 5), at(59)));
+    assert!(written.due((2, 4), at(59)));
+    // The pause counts from the line, not from the last search.
+    assert!(written.due((1, 4), at(60)));
+    assert!(written.due((3, 4), at(200)));
+    assert_eq!(written.0.len(), 1, "old entries go");
+}
+
 #[cfg(native_stubs)]
 #[test]
 fn unordered_world_points_have_no_floor_or_routable_candidate() {

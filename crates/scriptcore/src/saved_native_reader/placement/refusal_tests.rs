@@ -341,7 +341,7 @@ fn the_objects_of_a_save_stand_in_places_that_they_could_be_given() {
                 }
                 Ok(Some(refusal)) => {
                     count[1] += 1;
-                    let stage = rejected.counts.keys().next().copied();
+                    let stage = rejected.first();
                     stage.map_or_else(|| format!("{refusal:?}"), str::to_owned)
                 }
                 Err(_) => {

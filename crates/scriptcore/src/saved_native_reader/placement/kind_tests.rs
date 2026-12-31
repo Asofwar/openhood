@@ -318,7 +318,7 @@ fn rule(package: &Package, object: u64, pose: (i32, [f32; 2], f32)) -> &'static 
         let mut rejected = Rejected::default();
         match rejected.during(|| subject.refusal(world, test)) {
             Ok(None) => "fits",
-            Ok(Some(_)) => rejected.counts.keys().next().unwrap(),
+            Ok(Some(_)) => rejected.first().unwrap(),
             Err(_) => "unknown",
         }
     })

@@ -252,6 +252,15 @@ pub(super) fn floor_cut(key: Tgi) -> Result<Option<objd::FloorCutout>, Unsupport
     cut.ok_or(Unsupported).map(Some)
 }
 
+/// Marks a failure whose diagnostic number in the original is not established.
+fn coded(code: Option<(u64, u64)>, detail: String) -> String {
+    if code.is_some() {
+        detail
+    } else {
+        format!("{detail} code=unknown")
+    }
+}
+
 /// Collects the outcome of every check in the original order.
 #[derive(Default)]
 struct Verdict {
@@ -269,7 +278,7 @@ impl Verdict {
         detail: impl FnOnce() -> String,
     ) {
         if self.fail.is_none() {
-            trace_rejected(stage, detail);
+            trace_rejected(stage, || coded(code, detail()));
             self.fail = Some((code, self.unknown.is_none()));
         }
     }
@@ -2558,6 +2567,12 @@ mod tests {
             SimQuery::new(lot, disc, 0).unwrap().height
         };
         assert_eq!([0.8, 1.8].map(height), [7.75, 5.]);
+    }
+
+    #[test]
+    fn a_failure_without_an_established_number_says_so() {
+        assert_eq!(coded(Some((2, 0)), "area=1".into()), "area=1");
+        assert_eq!(coded(None, "area=1".into()), "area=1 code=unknown");
     }
 
     #[test]

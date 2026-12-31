@@ -99,21 +99,33 @@ mod options {
     pub(super) const IN_SEA: u32 = 0x200_0000;
 }
 
+/// Reading the variable allocates, and a search asks for every rejection.
+#[cfg(native_stubs)]
+fn traced() -> bool {
+    static TRACED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("OPENHOOD_QUERY_TRACE").is_some());
+    *TRACED
+}
+
 /// Name an unanswered placement under `OPENHOOD_QUERY_TRACE`.
 #[cfg(native_stubs)]
 pub(crate) fn trace(stage: &str, detail: impl FnOnce() -> String) {
-    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+    if traced() {
         eprintln!("{}", trace_line(stage, &detail()));
     }
 }
 
 /// The rejected candidates of one lot search, counted by the rule that
 /// rejected them. A search may test every tile and turn of a lot, so the
-/// trace shows the first few and one line with the counts.
+/// trace shows the first few and one line with the counts. Counting never
+/// allocates.
 #[cfg(native_stubs)]
-#[derive(Default)]
 pub(super) struct Rejected {
-    counts: std::collections::BTreeMap<&'static str, u32>,
+    counts: [(&'static str, u32); Self::RULES],
+    /// The rules in use at the start of `counts`.
+    rules: usize,
+    /// Rejections by rules that found no room in `counts`.
+    other: u32,
     /// Rejections by a placement rule; only these have a line of their own.
     traced: u32,
 }
@@ -125,8 +137,22 @@ thread_local! {
 }
 
 #[cfg(native_stubs)]
+impl Default for Rejected {
+    fn default() -> Self {
+        Self {
+            counts: [("", 0); Self::RULES],
+            rules: 0,
+            other: 0,
+            traced: 0,
+        }
+    }
+}
+
+#[cfg(native_stubs)]
 impl Rejected {
     const SHOWN: u32 = 8;
+    /// More than the rules that one search can meet.
+    const RULES: usize = 64;
 
     /// Counts what `run` rejects. Managed code never runs inside.
     pub(super) fn during<T>(&mut self, run: impl FnOnce() -> T) -> T {
@@ -136,36 +162,191 @@ impl Rejected {
         result
     }
 
-    pub(super) fn count(&mut self, stage: &'static str) {
-        *self.counts.entry(stage).or_default() += 1;
+    /// Returns how often the rule has rejected so far.
+    pub(super) fn count(&mut self, stage: &'static str) -> u32 {
+        self.add(stage, 1)
+    }
+
+    fn add(&mut self, stage: &'static str, times: u32) -> u32 {
+        let used = &mut self.counts[..self.rules];
+        let count = if let Some((_, count)) = used.iter_mut().find(|(name, _)| *name == stage) {
+            count
+        } else if let Some(free) = self.counts.get_mut(self.rules) {
+            self.rules += 1;
+            free.0 = stage;
+            &mut free.1
+        } else {
+            &mut self.other
+        };
+        *count += times;
+        *count
+    }
+
+    /// Takes over what a search inside this one rejected.
+    fn absorb(&mut self, inner: &Self) {
+        for &(stage, times) in &inner.counts[..inner.rules] {
+            self.add(stage, times);
+        }
+        self.other += inner.other;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rules == 0
+    }
+
+    /// The first rule in the order of the names, for tests.
+    #[cfg(test)]
+    pub(super) fn first(&self) -> Option<&'static str> {
+        let names = self.counts[..self.rules].iter().map(|(name, _)| *name);
+        names.min()
     }
 
     pub(super) fn line(&self, about: &str) -> String {
-        let counts: String = self
-            .counts
+        let mut counts = self.counts[..self.rules].to_vec();
+        counts.sort_unstable();
+        if self.other != 0 {
+            counts.push(("other", self.other));
+        }
+        let counts: String = counts
             .iter()
             .map(|(stage, count)| format!(" {stage}={count}"))
             .collect();
         format!("PLACEMENT_SEARCH {about}{counts}")
     }
+}
 
-    /// Prints the counts of a search that rejected anything.
-    pub(super) fn report(&self, about: impl FnOnce() -> String) {
-        if !self.counts.is_empty() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-            eprintln!("{}", self.line(&about()));
+/// What one search has to say at its end.
+#[cfg(native_stubs)]
+#[derive(Default)]
+struct SearchLog {
+    lot: std::cell::Cell<Option<u64>>,
+    level: std::cell::Cell<Option<i32>>,
+    /// Tiles and world points taken from the search.
+    tried: std::cell::Cell<u32>,
+    rejected: std::cell::RefCell<Rejected>,
+}
+
+#[cfg(native_stubs)]
+impl SearchLog {
+    fn count(&self, stage: &'static str) {
+        self.rejected.borrow_mut().count(stage);
+    }
+
+    /// Counts what `run` rejects, as [`Rejected::during`].
+    fn during<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _counting = self.counting();
+        run()
+    }
+
+    /// Counts what is rejected until the guard goes.
+    fn counting(&self) -> Counting<'_> {
+        REJECTED.set(Some(self.rejected.take()));
+        Counting(self)
+    }
+
+    fn absorb(&self, tried: u32, rejected: &Rejected) {
+        self.tried.set(self.tried.get() + tried);
+        self.rejected.borrow_mut().absorb(rejected);
+    }
+
+    fn line<T>(
+        &self,
+        request: &mounted::Request,
+        result: &Result<Option<T>, Unsupported>,
+    ) -> String {
+        let lot = self
+            .lot
+            .get()
+            .map_or_else(|| "none".to_owned(), |lot| format!("{lot:016X}"));
+        let (end, refusal) = match result {
+            Ok(Some(_)) => ("found", String::new()),
+            Ok(None) => ("none", String::new()),
+            Err(_) => ("refused", format!(" refusal={}", REASON.get())),
+        };
+        self.rejected.borrow().line(&format!(
+            "object={:016X} flags={:#x} start={:?} lot={lot} level={} candidates={} result={end}{refusal}",
+            request.object,
+            request.flags,
+            request.start,
+            level_text(self.level.get()),
+            self.tried.get(),
+        ))
+    }
+
+    /// Under the trace a search that rejected anything leaves its line.
+    fn trace<T>(&self, request: &mounted::Request, result: &Result<Option<T>, Unsupported>) {
+        if traced() && !self.rejected.borrow().is_empty() {
+            eprintln!("{}", self.line(request, result));
+        }
+    }
+
+    /// Ends the search of a script. One without a place always leaves a line.
+    fn end<T>(&self, request: &mounted::Request, result: &Result<Option<T>, Unsupported>) {
+        if matches!(result, Ok(Some(_))) {
+            self.trace(request, result);
+        } else {
+            no_place(request.object, request.flags, || self.line(request, result));
         }
     }
 }
 
-/// Counts a rejected candidate and tells whether to print it. Outside a
-/// search every rejection is printed.
+#[cfg(native_stubs)]
+struct Counting<'a>(&'a SearchLog);
+
+#[cfg(native_stubs)]
+impl Drop for Counting<'_> {
+    fn drop(&mut self) {
+        self.0.rejected.replace(REJECTED.take().unwrap_or_default());
+    }
+}
+
+/// Writes the line of a search without a place. Without the trace the same
+/// object and flags get one line a minute.
+#[cfg(native_stubs)]
+fn no_place(object: u64, flags: u32, line: impl FnOnce() -> String) {
+    static WRITTEN: std::sync::LazyLock<std::sync::Mutex<Written>> =
+        std::sync::LazyLock::new(Default::default);
+    let due = || {
+        let mut written = WRITTEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        written.due((object, flags), std::time::Instant::now())
+    };
+    if traced() || due() {
+        eprintln!("{}", line());
+    }
+}
+
+/// When the line of an object and its flags was last written.
+#[cfg(native_stubs)]
+#[derive(Default)]
+struct Written(std::collections::HashMap<(u64, u32), std::time::Instant>);
+
+#[cfg(native_stubs)]
+impl Written {
+    const PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn due(&mut self, key: (u64, u32), now: std::time::Instant) -> bool {
+        let recent = |at: &std::time::Instant| now.duration_since(*at) < Self::PAUSE;
+        if self.0.get(&key).is_some_and(recent) {
+            return false;
+        }
+        self.0.retain(|_, at| recent(at));
+        self.0.insert(key, now);
+        true
+    }
+}
+
+/// Counts a rejected candidate and tells whether to print it: the first few
+/// of a search and the first of each rule. Outside a search every rejection
+/// is printed.
 #[cfg(native_stubs)]
 fn shown(stage: &'static str) -> bool {
     REJECTED.with_borrow_mut(|tally| {
         tally.as_mut().map_or(true, |tally| {
-            tally.count(stage);
+            let first = tally.count(stage) == 1;
             tally.traced += 1;
-            tally.traced <= Rejected::SHOWN
+            first || tally.traced <= Rejected::SHOWN
         })
     })
 }
@@ -180,10 +361,11 @@ fn count_rejected(stage: &'static str) {
     });
 }
 
-/// Name the rule that rejected one position.
+/// Name the rule that rejected one position. A position that waits for an
+/// answer of the script is tested again and named then.
 #[cfg(native_stubs)]
 pub(super) fn trace_rejected(stage: &'static str, detail: impl FnOnce() -> String) {
-    if shown(stage) {
+    if refused_for_good() && shown(stage) {
         trace(stage, detail);
     }
 }
@@ -203,7 +385,10 @@ fn refused_for_good() -> bool {
 
 /// Leave an unsupported placement rule diagnosable, then refuse it.
 #[cfg(native_stubs)]
-pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<T, Unsupported> {
+pub(super) fn refuse<T>(
+    stage: &'static str,
+    detail: impl FnOnce() -> String,
+) -> Result<T, Unsupported> {
     #[cfg(test)]
     let detail = {
         let text = detail();
@@ -212,6 +397,7 @@ pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<
         || text
     };
     NAMED.set(NAMED.get() + 1);
+    REASON.set(stage);
     if refused_for_good() {
         trace(stage, detail);
     }
@@ -221,7 +407,7 @@ pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<
 /// Passes on a value that a placement rule reads, naming a refusal by `stage`.
 #[cfg(native_stubs)]
 fn answered<T>(
-    stage: &str,
+    stage: &'static str,
     result: Result<T, Unsupported>,
     detail: impl FnOnce() -> String,
 ) -> Result<T, Unsupported> {
@@ -319,6 +505,8 @@ steps! {
 thread_local! {
     /// Refusals named on this thread so far.
     static NAMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The stage of the last of them.
+    static REASON: std::cell::Cell<&'static str> = const { std::cell::Cell::new("none") };
 }
 
 #[cfg(native_stubs)]
@@ -367,6 +555,7 @@ impl Step {
     /// Traces a refusal that has no result to pass on.
     pub(super) fn report(self, about: impl FnOnce() -> String) {
         NAMED.set(NAMED.get() + 1);
+        REASON.set(self.name());
         #[cfg(test)]
         STEPS.with(|steps| steps.borrow_mut().push(self));
         trace(self.name(), about);
