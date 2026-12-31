@@ -6,6 +6,7 @@ mod classify;
 mod edit;
 mod flood;
 mod overlap;
+pub(crate) mod searches;
 mod shape;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -20,6 +21,7 @@ use std::{
 
 use super::planner::{
     connectivity::PortalGoal,
+    path::PlanNode,
     point_check::open_class,
     portal_search::NodePoint,
     portal_state::{PortalCheckCache, PORTAL_SEARCH},

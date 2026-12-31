@@ -655,3 +655,80 @@ fn the_trace_lists_at_most_four_closed_filter_searches() {
     }
     assert_eq!(trace.matches(" filter_closed=").count(), 4);
 }
+
+/// A route repeats a search that found no way. Only the same question with the
+/// same filters over the same lots may take the known answer.
+#[test]
+fn a_repeated_cell_search_runs_once_until_its_question_or_the_lots_change() {
+    use crate::route_search::planner::quadtree;
+
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let wall = f.shape(3, 1, 8, 2.0, 0);
+    // Two closed columns part the squares, also over the edge of the floor.
+    f.leaf(0, &[(floor, u64::MAX), (wall, 0x8484_8484_8484_8484)]);
+    let mut lot = f.lot();
+    lot.connectivity_mut().lot_id = 0x77;
+    let geometry = lot.geometry.clone().unwrap();
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    world.portals = Arc::from([(0x77, lot)]);
+    let at = |x, z| NodePoint { x, z, level: -1 };
+    let start = [CellStart {
+        point: at(-0.5, -0.5),
+        probe: at(-0.5, -0.5),
+    }];
+    let goals = [at(2.5, 0.5), at(-0.5, 0.5)].map(|point| PortalGoal {
+        point,
+        size: 1.0,
+        ..PortalGoal::default()
+    });
+    let mut closed = PortalCheckCache::new(None);
+    let mut open = closed.clone();
+    let owner = geometry.raw_info(geometry.entries(-1).unwrap()[1], &closed);
+    open.ignored.push(owner.unwrap().owner);
+    closed.flags = 0x1_0000;
+    open.flags = closed.flags;
+
+    let ask = |cache: &PortalCheckCache, goals: &[PortalGoal], traced: bool| {
+        let map = world.lot_portals(0x77, None).unwrap();
+        let focus = goals[0].point;
+        let (mut kept, mut plain) = (Vec::new(), Vec::new());
+        let answer = map.search_cells(
+            cache,
+            &start,
+            focus,
+            1.0,
+            goals,
+            traced.then_some(&mut kept),
+        );
+        let trace = traced.then_some(&mut plain);
+        assert_eq!(
+            answer,
+            quadtree::search(&geometry, cache, &start, focus, 1.0, goals, trace)
+        );
+        assert_eq!(kept, plain);
+        let runs = world.searches.borrow().len();
+        (answer.unwrap().is_some(), runs)
+    };
+    let across = &goals[..1];
+    let first = ask(&closed, across, false);
+    assert_eq!(first.1, 1);
+    assert_eq!(ask(&closed, across, false), first);
+    // Another filter, goal or wish for the cells asks anew, once each.
+    for count in [2, 2] {
+        assert_eq!(ask(&open, across, false).1, count);
+    }
+    assert_ne!(ask(&open, across, false).0, first.0);
+    for count in [3, 3] {
+        assert_eq!(ask(&closed, &goals[1..], false), (true, count));
+    }
+    for count in [4, 4] {
+        assert_eq!(ask(&open, across, true), (true, count));
+    }
+    // A search of the next pass has its own view and no answers.
+    let next = SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    assert_eq!(next.searches.borrow().len(), 0);
+}

@@ -6,6 +6,7 @@ use super::{LotPortalWorld, LotPortals, PortalObject};
 use crate::{
     route_plan::{SearchRequest, Unsupported},
     route_search::{
+        geometry::searches::{CellQuery, Searches},
         geometry::LotGeometry,
         options::RouteOptions,
         planner::{
@@ -20,7 +21,7 @@ use crate::{
             portal_search::NodePoint,
             portal_state::{self, PlanParams, PortalCheckCache, PortalStateWorld, PORTAL_SEARCH},
             portal_walk::{Bounds, WalkWorld},
-            quadtree::{self, Cell, CellStart, CellWorld},
+            quadtree::{Cell, CellStart, CellWorld},
             tunnels,
         },
         world_candidate::{request_cache, Probe},
@@ -472,7 +473,13 @@ impl ComponentWorld for LotPortalWorld<'_> {
         goals: &[PortalGoal],
         cells: Option<&mut Vec<Cell>>,
     ) -> Result<Option<(usize, Vec<PlanNode>)>, Unsupported> {
-        quadtree::search(self.geometry()?, cache, starts, focus, weight, goals, cells)
+        let query = CellQuery {
+            starts,
+            focus,
+            weight,
+            goals,
+        };
+        Searches::search(&self.world.searches, self.geometry()?, cache, query, cells)
     }
 }
 
@@ -663,5 +670,7 @@ fn write_filter_closed(
     }
 }
 
+#[cfg(all(test, native_stubs))]
+mod installed;
 #[cfg(test)]
 mod tests;

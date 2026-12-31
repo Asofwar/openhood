@@ -474,6 +474,8 @@ pub(crate) struct SavedSearchWorld<'a> {
     /// World water `+0x60`, field `+0x14`.
     pub(super) sea_level: Option<f32>,
     pub(super) ground: GroundHeight<'a>,
+    /// Cell searches of this view, whose lot geometry never changes.
+    pub(super) searches: RefCell<super::geometry::searches::Searches>,
     failed: Cell<bool>,
     stage: Cell<&'static str>,
     #[cfg(native_stubs)]
@@ -672,6 +674,7 @@ impl<'a> SavedSearchWorld<'a> {
             portals: Arc::clone(&data.portals),
             sea_level,
             ground,
+            searches: RefCell::default(),
             failed: Cell::new(false),
             stage: Cell::new("start.follower"),
             #[cfg(native_stubs)]
