@@ -9,6 +9,11 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// Before every other module: they all print through its macro.
+#[cfg(any(test, native_stubs))]
+#[macro_use]
+mod log_line;
+
 pub mod clock_frame;
 pub mod codegen;
 pub mod debug_frame;

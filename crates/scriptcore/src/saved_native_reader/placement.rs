@@ -183,6 +183,14 @@ fn trace_line(stage: &str, detail: &str) -> String {
     format!("PLACEMENT_FAIL stage={stage} {detail}")
 }
 
+/// Whether a refusal is final. While a question to the script waits for its
+/// answer the caller asks it and tests the place again, which one search does
+/// a thousand times; that is nothing to name.
+#[cfg(native_stubs)]
+fn refused_for_good() -> bool {
+    !allowance::waiting()
+}
+
 /// Leave an unsupported placement rule diagnosable, then refuse it.
 #[cfg(native_stubs)]
 pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<T, Unsupported> {
@@ -194,7 +202,9 @@ pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<
         || text
     };
     NAMED.set(NAMED.get() + 1);
-    trace(stage, detail);
+    if refused_for_good() {
+        trace(stage, detail);
+    }
     Err(Unsupported)
 }
 

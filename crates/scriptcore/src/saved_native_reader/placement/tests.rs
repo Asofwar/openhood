@@ -1,5 +1,22 @@
 use super::*;
 
+/// One search asked the script about 1260 places and printed a line for each
+/// question, before any answer.
+#[cfg(native_stubs)]
+#[test]
+fn a_question_that_waits_for_the_script_is_not_a_refusal() {
+    let place = [[0.; 4]; 4];
+    allowance::scope(|| {
+        assert!(refused_for_good());
+        assert_eq!(allowance::answer(1, 2, place), None);
+        assert!(!refused_for_good());
+        assert!(allowance::ask());
+        // Nobody can say more now, so a refusal is final again.
+        let _ = allowance::answer(1, 2, place);
+        assert!(refused_for_good());
+    });
+}
+
 /// A lot search of `scout-q` printed 28,000 lines for one object.
 #[cfg(native_stubs)]
 #[test]
