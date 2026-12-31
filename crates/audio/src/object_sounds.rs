@@ -1012,6 +1012,28 @@ impl ObjectSounds {
         true
     }
 
+    /// Let a sounding object sound play `clip` from its beginning instead,
+    /// as when a silent voice kept the place of a clip that was still being
+    /// read. False when the sound was stopped meanwhile.
+    pub fn replace_clip(&mut self, owner: u64, handle: u32, clip: ResidentPcm) -> bool {
+        let Some(index) = self.sounds.iter().position(|s| {
+            s.owner == Some(owner)
+                && s.handle == handle
+                && !s.stopping
+                && matches!(s.state, State::Playing(_))
+        }) else {
+            return false;
+        };
+        let sound = &mut self.sounds[index];
+        sound.age = 0;
+        // The channels can differ, so the first gains apply without the ramp.
+        sound.gains = RampedGains::default();
+        sound.filters = Default::default();
+        let gain = sound.gain;
+        self.start(index, clip, gain);
+        true
+    }
+
     /// End a playlist sound that cannot continue, as a sample that ended.
     pub fn end_restart(&mut self, handle: u32) -> bool {
         let Some(sound) = self
@@ -2109,6 +2131,40 @@ mod tests {
             right: [1., 0., 0.],
             forward: [0., 0., 1.],
         }
+    }
+
+    #[test]
+    fn a_replaced_clip_keeps_what_was_set_for_its_sound() {
+        let clip = |level, looping: Option<usize>| {
+            ResidentPcm::new(vec![level; 100].into(), 48_000, looping).unwrap()
+        };
+        let heard = |s: &mut ObjectSounds| {
+            let mut out = [[0f32; 2]; 60];
+            s.render(&mut out);
+            out.iter().any(|frame| frame[0] != 0.)
+        };
+        let mut s = ObjectSounds::default();
+        let id = s.reserve_event(7, "video", true);
+        assert!(s.play_resident(7, id, clip(0., Some(0)), 1.));
+        assert!(!heard(&mut s));
+        s.set_property(id, property::PAUSE, 1.);
+        // A pause fades before it holds the voice.
+        heard(&mut s);
+        s.advance_frames(MIX_FADE);
+        assert!(s.replace_clip(7, id, clip(0.5, None)));
+        s.advance_frames(1_000);
+        assert!(!heard(&mut s) && s.is_active(id));
+        s.set_property(id, property::PAUSE, 0.);
+        assert!(heard(&mut s));
+        // It played from its beginning, which only now comes to its end.
+        assert!(s.is_active(id));
+        assert!(!heard(&mut s) || !s.is_active(id));
+
+        assert!(!s.replace_clip(8, id, clip(0.5, None)));
+        let stopped = s.reserve_event(7, "video", true);
+        assert!(s.play_resident(7, stopped, clip(0., Some(0)), 1.));
+        s.stop(7, stopped);
+        assert!(!s.replace_clip(7, stopped, clip(0.5, None)));
     }
 
     #[test]

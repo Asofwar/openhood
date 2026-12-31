@@ -93,7 +93,8 @@ struct Target {
 
 #[derive(Default)]
 pub(super) struct Media {
-    starting: BTreeMap<u64, u64>,
+    /// Videos that a worker still opens, by their object.
+    opening: BTreeMap<u64, video::Opening>,
     owners: BTreeMap<u64, Target>,
     pinned: BTreeMap<Tgi, Arc<Frame>>,
     models: BTreeMap<Tgi, Row>,
@@ -102,7 +103,7 @@ pub(super) struct Media {
 
 impl Media {
     pub(super) fn forget(&mut self, guid: u64) {
-        self.starting.remove(&guid);
+        self.opening.remove(&guid);
         self.owners.remove(&guid);
     }
 
