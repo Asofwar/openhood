@@ -96,7 +96,8 @@ struct Vertex {
 }
 
 impl ParticleSprite {
-    fn vertices(&self, matrix: Mat4, camera: &ParticleVelocityBasis) -> [Vertex; 6] {
+    /// Corners in clip space, or in lot space without a matrix.
+    fn vertices(&self, matrix: Option<Mat4>, camera: &ParticleVelocityBasis) -> [Vertex; 6] {
         let [u0, v0, u1, v1] = self.uv;
         let light = self.light.map_or([0.; 4], |[r, g, b]| [r, g, b, 1.]);
         let points = match self.ribbon {
@@ -113,7 +114,9 @@ impl ParticleSprite {
         let uv = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]];
         // A sprite that faces the camera has one depth. Rounded at each corner
         // instead, two sprites at one place would cut through each other.
-        let facing = self.ribbon.is_none() && self.velocity_basis.is_none();
+        // Lot space has no such depth: its Z is a direction of the world.
+        let facing = matrix.is_some() && self.ribbon.is_none() && self.velocity_basis.is_none();
+        let matrix = matrix.unwrap_or(Mat4::IDENTITY);
         let center = matrix * Vec3::from_array(self.position).extend(1.);
         [0, 2, 1, 1, 2, 3].map(|i| {
             let (position, color) = points[i];
@@ -348,11 +351,7 @@ impl ParticlePass {
             }
             let first = u32::try_from(vertices.len())?;
             // The pick shader needs the lot-space position for ray intersection.
-            let transform = if owner.is_some() {
-                Mat4::IDENTITY
-            } else {
-                matrix
-            };
+            let transform = owner.is_none().then_some(matrix);
             vertices.extend(sprite.vertices(transform, &camera_basis));
             let end = u32::try_from(vertices.len())?;
             if let Some(owner) = owner {
@@ -491,13 +490,53 @@ mod tests {
             blend: ParticleBlend::Alpha,
             ribbon: Some(ribbon),
         };
-        let vertices = sprite.vertices(Mat4::IDENTITY, &camera);
+        let vertices = sprite.vertices(None, &camera);
         for (v, index) in vertices.iter().zip([0, 1, 2, 2, 1, 3]) {
             assert_eq!(v.clip[..3], ribbon[index].0);
             assert_eq!(v.color, ribbon[index].1);
             assert_eq!(v.uv[0], if index < 2 { 0.125 } else { 0.25 });
             assert_eq!(v.uv[1], (index % 2) as f32);
         }
+    }
+
+    #[test]
+    fn a_pick_mask_seen_along_x_keeps_the_depth_of_its_corners() -> Result<()> {
+        let view = CameraView::look_at([5., 0., 0.], [0.; 3], 1., [0.1, 10.])?;
+        let camera = ParticleVelocityBasis {
+            axes: ParticleVelocityBasis::camera_axes(&view)?,
+            velocity: [0.; 3],
+            stretch: 0.,
+        };
+        let sprite = ParticleSprite {
+            key: (0, 0, 1),
+            batch_id: -1,
+            position: [1., 2., 3.],
+            size: [2., 2.],
+            rotation: 0.,
+            color: [1.; 4],
+            uv: [0., 0., 1., 1.],
+            velocity_basis: None,
+            light: None,
+            blend: ParticleBlend::Alpha,
+            ribbon: None,
+        };
+        let mut corners = sprite
+            .vertices(None, &camera)
+            .map(|v| v.clip.map(|n| n.round() as i32))
+            .to_vec();
+        corners.sort_unstable();
+        corners.dedup();
+        assert_eq!(
+            corners,
+            [[1, 1, 2, 1], [1, 1, 4, 1], [1, 3, 2, 1], [1, 3, 4, 1]]
+        );
+        // The drawn sprite has the one depth of its centre.
+        let matrix = Mat4::from_cols_array_2d(&view.matrix);
+        let center = matrix * Vec3::from_array(sprite.position).extend(1.);
+        for v in sprite.vertices(Some(matrix), &camera) {
+            assert_eq!(v.clip[2..], [center.z, center.w]);
+        }
+        Ok(())
     }
 
     #[test]
