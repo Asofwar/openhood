@@ -72,11 +72,13 @@ pub(in crate::windows) fn request_outfit(targets: &[(u32, usize)]) -> bool {
     }
     let destination = cache.then(|| cas::destination(key)).flatten();
     let targets = targets.to_vec();
+    let index = frame.index;
+    let subject = painter::Subject { key, index, cache };
     preparation::enqueue(vec![scene], urgent, move |scenes| {
         let shot = scenes
             .first()
             .map(|scene| Shot::new(frame, bytes.into(), scene));
-        painter::portrait(urgent, shot, move |png| {
+        painter::portrait(subject, urgent, shot, move |png| {
             let state = cas::publish(owner, key, destination, png);
             thumbnails::finish(targets, state);
         });

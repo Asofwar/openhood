@@ -248,10 +248,14 @@ impl Index {
         true
     }
 
+    /// After an earlier picture of the key it counts from the same revision as
+    /// that one, so others of its time can still come in between.
     pub(crate) fn ask(&mut self, key: Tgi) -> Asked {
         self.asked += 1;
+        let revision = self.revision(key);
+        let latest = self.latest.get(&key).filter(|(_, made)| *made == revision);
         Asked {
-            revision: self.revision(key),
+            revision: latest.map_or(revision, |(last, _)| last.revision),
             turn: self.asked,
         }
     }
@@ -358,6 +362,20 @@ mod tests {
         assert!(!index.publish_asked(key, before));
         let after = index.ask(key);
         assert!(index.publish_asked(key, after));
+    }
+
+    #[test]
+    fn a_look_asked_for_between_two_pictures_stays() {
+        let key = targets(true, 2, 3, 1)[0];
+        let mut index = Index::default();
+        let [first, second] = [(); 2].map(|()| index.ask(key));
+        assert!(index.publish_asked(key, first));
+        let third = index.ask(key);
+        assert!(index.publish_asked(key, second));
+        let evicted = index.ask(key);
+        assert!(index.publish_asked(key, third));
+        index.expire(key);
+        assert!(!index.publish_asked(key, evicted));
     }
 
     #[test]

@@ -1,11 +1,13 @@
 //! Paints portraits beside the simulation. The scripts have prepared the scene
 //! and go on. The next step of the simulation takes the pictures over.
 use super::portraits::Shot;
+use oh_dbpf::Tgi;
 use std::{
     collections::VecDeque,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     thread,
+    time::{Duration, Instant},
 };
 
 pub(crate) type Picture = Option<Vec<u8>>;
@@ -15,16 +17,31 @@ type Finish = Box<dyn FnOnce(Vec<Picture>) + Send>;
 /// Jobs that may wait before the scripts prepare no more scenes for lists.
 const CROWD: usize = 2;
 
+/// How long a save waits. A lost GPU device can take minutes to come back.
+const SAVE_WAIT: Duration = Duration::from_secs(5);
+
+/// Requests that differ only in the look of the outfit. The key of an image
+/// leaves out some poses and whether the picture is stored.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Subject {
+    pub key: Tgi,
+    pub index: i32,
+    pub cache: bool,
+}
+
 struct Job {
+    /// A newer job of the same subject takes the place of one that waits.
+    subject: Option<Subject>,
     /// The picture takes the place of one that the player already sees.
     urgent: bool,
     paint: Paint,
-    finish: Finish,
+    /// Also those of the jobs that this one replaced, the oldest first.
+    finish: Vec<Finish>,
 }
 
 struct State {
     waiting: VecDeque<Job>,
-    painted: VecDeque<(Vec<Picture>, Finish)>,
+    painted: VecDeque<(Vec<Picture>, Vec<Finish>)>,
     /// A thread paints until nothing waits.
     painting: bool,
     delivering: bool,
@@ -56,10 +73,23 @@ impl Painter {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Urgent jobs go before the others, each kind in its order.
-    fn push(&'static self, job: Job) {
+    /// Urgent jobs go before the others, each kind in its order. A job that
+    /// replaces another keeps its place, unless it is more urgent.
+    fn push(&'static self, mut job: Job) {
         let mut state = self.lock();
-        let place = if job.urgent {
+        let same = |old: &Job| old.subject.is_some() && old.subject == job.subject;
+        let replaced = state.waiting.iter().position(same);
+        let old = replaced.and_then(|place| Some((place, state.waiting.remove(place)?)));
+        let mut kept = None;
+        if let Some((place, mut old)) = old {
+            kept = (old.urgent || !job.urgent).then_some(place);
+            job.urgent |= old.urgent;
+            old.finish.append(&mut job.finish);
+            job.finish = old.finish;
+        }
+        let place = if let Some(place) = kept {
+            place
+        } else if job.urgent {
             state
                 .waiting
                 .iter()
@@ -120,21 +150,32 @@ impl Painter {
             state.delivering = true;
             drop(state);
             let _delivery = Delivery(self);
-            finish(pictures);
+            for finish in finish {
+                finish(pictures.clone());
+            }
         }
     }
 
-    fn finish_all(&self) {
+    /// Returns how many jobs are not handed over when the time is up.
+    fn finish_all(&self, limit: Duration) -> usize {
+        let end = Instant::now() + limit;
         loop {
             self.deliver();
-            let state = self
+            let left = end.saturating_duration_since(Instant::now());
+            let (state, wait) = self
                 .changed
-                .wait_while(self.lock(), |state| {
+                .wait_timeout_while(self.lock(), left, |state| {
                     state.delivering || (state.painting && state.painted.is_empty())
                 })
                 .unwrap_or_else(PoisonError::into_inner);
+            if wait.timed_out() {
+                return state.waiting.len()
+                    + state.painted.len()
+                    + usize::from(state.painting)
+                    + usize::from(state.delivering);
+            }
             if state.painted.is_empty() {
-                return;
+                return 0;
             }
         }
     }
@@ -158,22 +199,39 @@ pub(super) fn submit(
     shots: Vec<Shot>,
     finish: impl FnOnce(Vec<Picture>) + Send + 'static,
 ) {
+    push(None, urgent, shots, finish)
+}
+
+fn push(
+    subject: Option<Subject>,
+    urgent: bool,
+    shots: Vec<Shot>,
+    finish: impl FnOnce(Vec<Picture>) + Send + 'static,
+) {
     PAINTER.push(Job {
+        subject,
         urgent,
         paint: Box::new(move || shots.iter().map(Shot::paint).collect()),
-        finish: Box::new(finish),
+        finish: vec![Box::new(finish)],
     });
 }
 
-/// Paints one picture of a prepared outfit.
+/// Paints one picture of a prepared outfit. A newer look of the subject also
+/// goes to those who asked for one that still waits.
 pub(crate) fn portrait(
+    subject: Subject,
     urgent: bool,
     shot: Option<Shot>,
     finish: impl FnOnce(Picture) + Send + 'static,
 ) {
-    submit(urgent, shot.into_iter().collect(), move |pictures| {
-        finish(pictures.into_iter().next().flatten())
-    });
+    // Without a scene there is no newer look.
+    let subject = shot.is_some().then_some(subject);
+    push(
+        subject,
+        urgent,
+        shot.into_iter().collect(),
+        move |pictures| finish(pictures.into_iter().next().flatten()),
+    );
 }
 
 /// Whether the scenes of a list should wait: each holds the models of a Sim.
@@ -185,9 +243,13 @@ pub(crate) fn deliver() {
     PAINTER.deliver()
 }
 
-/// A save holds every picture whose scene was prepared before it began.
+/// A save holds every picture whose scene was prepared before it began. After
+/// the limit it goes on with the previous ones, the new ones come later.
 pub(crate) fn finish_all() {
-    PAINTER.finish_all()
+    let left = PAINTER.finish_all(SAVE_WAIT);
+    if left != 0 {
+        eprintln!("The save keeps the previous pictures of {left} portraits, they are not painted after {SAVE_WAIT:?}");
+    }
 }
 
 pub(super) fn reset() {
@@ -197,10 +259,7 @@ pub(super) fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        sync::{mpsc, Arc},
-        time::Duration,
-    };
+    use std::sync::{mpsc, Arc};
 
     type Log = Arc<Mutex<Vec<u8>>>;
 
@@ -212,12 +271,13 @@ mod tests {
     fn job(id: u8, urgent: bool, log: &Log) -> Job {
         let log = Arc::clone(log);
         Job {
+            subject: None,
             urgent,
             paint: Box::new(move || vec![Some(vec![id])]),
-            finish: Box::new(move |pictures| {
+            finish: vec![Box::new(move |pictures| {
                 let id = pictures.into_iter().next().flatten().map_or(0, |p| p[0]);
                 log.lock().unwrap().push(id)
-            }),
+            })],
         }
     }
 
@@ -243,7 +303,7 @@ mod tests {
         painter.deliver();
         assert!(log.lock().unwrap().is_empty());
         go.send(()).unwrap();
-        painter.finish_all();
+        painter.finish_all(SAVE_WAIT);
         assert_eq!(*log.lock().unwrap(), [1]);
     }
 
@@ -255,8 +315,51 @@ mod tests {
             painter.push(job(id, urgent, &log));
         }
         drop(go);
-        painter.finish_all();
+        painter.finish_all(SAVE_WAIT);
         assert_eq!(*log.lock().unwrap(), [1, 10, 11, 2, 3]);
+    }
+
+    #[test]
+    fn a_newer_look_takes_the_place_of_one_that_waits() {
+        let (painter, log) = (painter(), Log::default());
+        let look = |id: u8, urgent: bool, index: i32| {
+            let key = Tgi {
+                type_id: 0x0580_a2ce,
+                group: 0,
+                instance: 0xCA5,
+            };
+            let cache = true;
+            let mut job = job(id, urgent, &log);
+            job.subject = Some(Subject { key, index, cache });
+            job
+        };
+        let go = slow(painter, 1, &log);
+        painter.push(look(10, true, 0));
+        painter.push(look(20, true, 1));
+        painter.push(look(30, false, 2));
+        for id in 11..=13 {
+            painter.push(look(id, true, 0));
+        }
+        painter.push(look(31, true, 2));
+        assert_eq!(painter.lock().waiting.len(), 3);
+        drop(go);
+        assert_eq!(painter.finish_all(SAVE_WAIT), 0);
+        // Whoever asked for an older look gets the newest too.
+        let shown = [1, 13, 13, 13, 13, 20, 31, 31];
+        assert_eq!(*log.lock().unwrap(), shown);
+    }
+
+    #[test]
+    fn a_save_goes_on_without_a_portrait_that_does_not_come() {
+        let (painter, log) = (painter(), Log::default());
+        let go = slow(painter, 1, &log);
+        painter.push(job(2, false, &log));
+        assert_eq!(painter.finish_all(Duration::from_millis(20)), 2);
+        assert!(log.lock().unwrap().is_empty());
+        drop(go);
+        // They still come, for the next save.
+        assert_eq!(painter.finish_all(SAVE_WAIT), 0);
+        assert_eq!(*log.lock().unwrap(), [1, 2]);
     }
 
     #[test]
@@ -265,17 +368,18 @@ mod tests {
         let (begin, begun) = mpsc::channel();
         let noted = Arc::clone(&log);
         painter.push(Job {
+            subject: None,
             urgent: false,
             paint: Box::new(|| vec![Some(vec![1])]),
-            finish: Box::new(move |_| {
+            finish: vec![Box::new(move |_| {
                 begin.send(()).unwrap();
                 thread::sleep(Duration::from_millis(50));
                 noted.lock().unwrap().push(1);
-            }),
+            })],
         });
-        let step = thread::spawn(|| painter.finish_all());
+        let step = thread::spawn(|| painter.finish_all(SAVE_WAIT));
         begun.recv().unwrap();
-        painter.finish_all();
+        painter.finish_all(SAVE_WAIT);
         assert_eq!(*log.lock().unwrap(), [1]);
         step.join().unwrap();
     }
@@ -288,7 +392,7 @@ mod tests {
         painter.reset();
         painter.push(job(3, false, &log));
         drop(go);
-        painter.finish_all();
+        painter.finish_all(SAVE_WAIT);
         assert_eq!(*log.lock().unwrap(), [3]);
     }
 
@@ -311,10 +415,10 @@ mod tests {
         let look = |id: u8| {
             let (world, asked) = (Arc::clone(&world), scope::ask_thumbnail(&world, key));
             let mut job = job(id, false, &Log::default());
-            job.finish = Box::new(move |mut pictures| {
+            job.finish = vec![Box::new(move |mut pictures| {
                 let png = pictures.pop().flatten().unwrap();
                 scope::publish_asked_thumbnail(&world, key, asked.unwrap(), png);
-            });
+            })];
             job
         };
         let go = slow(painter, 9, &Log::default());
@@ -326,7 +430,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
             drop(go)
         });
-        painter.finish_all();
+        painter.finish_all(SAVE_WAIT);
         assert_eq!(saved(), Some(vec![2]));
         paint.join().unwrap();
     }
@@ -338,7 +442,7 @@ mod tests {
         bad.paint = Box::new(|| panic!("no picture"));
         painter.push(bad);
         painter.push(job(2, false, &log));
-        painter.finish_all();
+        painter.finish_all(SAVE_WAIT);
         assert_eq!(*log.lock().unwrap(), [0, 2]);
     }
 }
