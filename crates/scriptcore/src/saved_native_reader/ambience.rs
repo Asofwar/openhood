@@ -299,26 +299,29 @@ pub extern "system" fn openhood_ground_in_view_v1(
     }
 }
 
-/// The bounds of the window's own camera: the zoom limits and the clearance of
-/// the main camera's tuning, and the ground under the eye.
+/// The bounds of the window's own camera: the limits of distance and slope and
+/// the clearance of the main camera's tuning, and the ground under the eye.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn openhood_camera_bounds_v1(
+pub extern "system" fn openhood_camera_bounds_v2(
     view: Option<&crate::saved_camera::SavedCameraView>,
-    out: Option<&mut crate::saved_camera::CameraBoundsV1>,
+    out: Option<&mut crate::saved_camera::CameraBoundsV2>,
 ) -> i32 {
     let (Some(view), Some(out)) = (view, out) else {
         return 0;
     };
     let bounds = READERS.lock().ok().and_then(|mut readers| {
         let reader = readers.active.as_mut()?;
-        let mut bounds = crate::saved_camera::CameraBoundsV1::default();
+        let mut bounds = crate::saved_camera::CameraBoundsV2::default();
         let mut clearance = MIN_EYE_HEIGHT;
         if let Some(tuning) = reader.camera_tuning.get(&0) {
             if let Some(&[near, _, far]) = tuning.values.get(49..=51) {
                 if near > 0. && near < far && far.is_finite() {
                     bounds.distances = [near, far];
                 }
+            }
+            if let Some(pitch) = super::camera::pitch_limits(tuning, view) {
+                bounds.pitch = pitch;
             }
             if let Some(&height) = tuning.values.get(46).filter(|v| v.is_finite()) {
                 clearance = height;

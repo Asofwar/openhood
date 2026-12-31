@@ -22,14 +22,14 @@ use oh_render::preview::{CameraView, RenderTarget};
 use oh_scriptcore::{
     lot_focus::{LiveViewV1, ShownLevel, WallMode},
     saved_camera::{
-        CameraBoundsV1, GetCameraBoundsV1, ManualCameraView, ScreenCameraPlanes, SetManualCameraV2,
-        GET_CAMERA_BOUNDS_SYMBOL_V1, SET_MANUAL_CAMERA_SYMBOL_V2,
+        CameraBoundsV2, GetCameraBoundsV2, ManualCameraView, ScreenCameraPlanes, SetManualCameraV2,
+        GET_CAMERA_BOUNDS_SYMBOL_V2, SET_MANUAL_CAMERA_SYMBOL_V2,
     },
 };
 use oh_ui::{
     lot_data::{
         structures::BuildingView,
-        viewer::{LotCamera, OpenLot},
+        viewer::{LotCamera, OpenLot, OrbitLimits},
     },
     native::{ensure_viewport, lot_camera_input, paint_viewport},
 };
@@ -128,7 +128,7 @@ struct Follow {
 /// Only the interactive window may replace the current controller view.
 pub(super) struct ManualCamera {
     setter: SetManualCameraV2,
-    bounds: GetCameraBoundsV1,
+    bounds: GetCameraBoundsV2,
     last: Option<ManualCameraView>,
     // Keep the setter mapped until the window has released its last view.
     _library: Option<Arc<libloading::Library>>,
@@ -140,7 +140,7 @@ impl ManualCamera {
         let setter = *unsafe { library.get::<SetManualCameraV2>(SET_MANUAL_CAMERA_SYMBOL_V2) }
             .context("find the live screen camera setter")?;
         // SAFETY: as above.
-        let bounds = *unsafe { library.get::<GetCameraBoundsV1>(GET_CAMERA_BOUNDS_SYMBOL_V1) }
+        let bounds = *unsafe { library.get::<GetCameraBoundsV2>(GET_CAMERA_BOUNDS_SYMBOL_V2) }
             .context("find the bounds of the camera")?;
         Ok(Self {
             setter,
@@ -187,7 +187,7 @@ pub(super) struct Viewport {
     camera_requests: Option<u32>,
     pub(super) free_camera: bool,
     /// The bounds of the camera at the last frame of the simulation.
-    bounds: CameraBoundsV1,
+    bounds: CameraBoundsV2,
     /// How far the ground raised the last view above `camera`.
     lift: f32,
     manual: Option<ManualCamera>,
@@ -298,17 +298,18 @@ impl Viewport {
     pub(super) fn change_lot(&mut self, old: Option<&OpenLot>, new: &OpenLot) -> Result<()> {
         let camera = self.camera.take().zip(old).filter(|_| self.free_camera);
         if let Some((camera, old)) = camera {
+            let turned = LotCamera::facing(camera.eye, camera.target()).view([16, 9])?;
             let (eye, target) = old
-                .camera_world_pose(&camera.view([16, 9])?)
+                .camera_world_pose(&turned)
                 .context("cannot place the window camera in the saved world")?;
             let local = |point| {
                 new.particle_position(point, false)
                     .map(Vec3::from_array)
                     .context("cannot place the window camera on the next lot")
             };
-            let mut camera = new.start;
-            camera.aim_at(local(eye)?, local(target)?);
-            self.camera = Some(camera);
+            let mut next = new.start;
+            next.continue_from(&camera, local(eye)?, local(target)?);
+            self.camera = Some(next);
         }
         self.floors_below_roof = 0;
         self.keyboard_floors = false;
@@ -363,17 +364,31 @@ impl Viewport {
             .sim_place
             .filter(|_| focus.is_none() && self.selected_actor().is_some());
         let held = self.follow.as_ref().is_some_and(|follow| follow.held);
+        let local = |point| {
+            lot.particle_position(point, false)
+                .map(Vec3::from_array)
+                .context("cannot transform the saved camera into the active lot")
+        };
+        // The game's camera goes along with the object it follows, and the
+        // player's turn and distance stay.
+        if let Some((camera, (old, new))) = self
+            .camera
+            .as_mut()
+            .filter(|_| self.free_camera && !held && self.camera_requests == requests)
+            .zip(self.pose.zip(pose))
+            .filter(|(_, (old, new))| old != new && shifted(old, new))
+        {
+            camera.eye += local(new.target)? - local(old.target)?;
+            self.pose = pose;
+        }
+        // The window's camera is on the followed Sim already.
+        let turned = held && self.camera.is_some();
         // A click on the portrait of a Sim that has not moved asks for the
         // pose the scripts' camera has. The player still expects to see it.
         let asked = self.pose != pose || self.camera_requests != requests;
         if self.camera.is_none() || away.is_none() && (!held && asked || held && focus.is_none()) {
             let mut camera = lot.start;
             if let Some(pose) = pose {
-                let local = |point| {
-                    lot.particle_position(point, false)
-                        .map(Vec3::from_array)
-                        .context("cannot transform the saved camera into the active lot")
-                };
                 camera.aim_at(local(pose.eye)?, local(pose.target)?);
             }
             self.camera = Some(camera);
@@ -391,7 +406,7 @@ impl Viewport {
         }
         let view = if let Some((guid, focus)) = self.selected_actor().zip(focus) {
             let camera = self.camera.as_mut().context("active lot has no camera")?;
-            focus_camera(camera, focus.center)?;
+            focus_camera(camera, focus.center, turned)?;
             self.free_camera = true;
             self.floors_below_roof = 1 + lot
                 .levels
@@ -414,7 +429,8 @@ impl Viewport {
             let feet = lot
                 .particle_position(away, false)
                 .context("cannot place the followed Sim on the shown lot")?;
-            focus_camera(camera, Vec3::from_array(feet) + Vec3::Y * BODY_MIDDLE)?;
+            let middle = Vec3::from_array(feet) + Vec3::Y * BODY_MIDDLE;
+            focus_camera(camera, middle, turned)?;
             self.free_camera = true;
             self.floors_below_roof = 0;
             if let Some(follow) = &mut self.follow {
@@ -459,7 +475,7 @@ impl Viewport {
         };
         let world = lot.camera_world_pose(&camera);
         if let Some((manual, (eye, target))) = self.manual.as_ref().filter(|_| publish).zip(world) {
-            let mut bounds = CameraBoundsV1::default();
+            let mut bounds = CameraBoundsV2::default();
             let pose = SavedCameraView { eye, target };
             if (manual.bounds)(Some(&pose), Some(&mut bounds)) == 1 {
                 self.bounds = bounds;
@@ -478,7 +494,12 @@ impl Viewport {
             None => camera,
         };
         if let Some(camera) = &mut self.camera {
-            camera.keep_target(self.bounds.distances);
+            let [down, up, horizon] = self.bounds.pitch;
+            camera.keep_target(OrbitLimits {
+                distances: self.bounds.distances,
+                pitch: [down, up],
+                horizon,
+            });
         }
         let camera =
             camera.with_projection_offset(frame.map_or([0.; 2], |f| f.projection_offset))?;
@@ -560,14 +581,14 @@ impl Viewport {
             response.request_focus();
         }
         if let Some(camera) = self.camera.as_mut().filter(|_| !hud_drag) {
-            let (eye, distance) = (camera.eye, camera.distance());
-            lot_camera_input(ui, response, camera);
-            if camera.eye != eye && camera.distance() == distance {
-                // A walk goes on from where the player sees the camera.
+            let eye = camera.eye;
+            if lot_camera_input(ui, response, camera) {
+                // A walk goes on from where the player sees the camera, and
+                // away from a followed Sim.
                 camera.eye.y += std::mem::take(&mut self.lift);
+                self.follow = None;
             }
             if response.dragged() || camera.eye != eye {
-                self.follow = None;
                 self.free_camera = true;
                 self.view_revision += 1;
             }
@@ -642,8 +663,22 @@ fn game_view(
 /// Height of the point the camera looks at above the feet of a Sim without a model.
 pub(super) const BODY_MIDDLE: f32 = 0.9;
 
-fn focus_camera(camera: &mut LotCamera, center: Vec3) -> Result<()> {
+/// Whether the camera of the scripts only moved, without a turn or a zoom.
+fn shifted(old: &SavedCameraView, new: &SavedCameraView) -> bool {
+    let shift = |a: [f32; 3], b: [f32; 3]| Vec3::from_array(b) - Vec3::from_array(a);
+    let turn = shift(old.eye, new.eye) - shift(old.target, new.target);
+    // Rounding of world coordinates.
+    turn.length() < 2e-3
+}
+
+/// Looks at a Sim, or goes after it with the player's turn and distance if the
+/// camera is on it already.
+fn focus_camera(camera: &mut LotCamera, center: Vec3, turned: bool) -> Result<()> {
     ensure!(center.is_finite(), "invalid selected Sim model center");
+    if turned {
+        camera.eye += center - camera.target();
+        return Ok(());
+    }
     // Keep the user's heading without changing the simulation camera.
     let back = camera.right().cross(Vec3::Y);
     camera.aim_at(center + back * 4.5 + Vec3::Y * 2.75, center);
@@ -2180,7 +2215,7 @@ pub(super) mod tests {
         static PUBLISHED: Mutex<Vec<Option<ManualCameraView>>> = Mutex::new(Vec::new());
         extern "system" fn no_bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV1>,
+            _: Option<&mut CameraBoundsV2>,
         ) -> i32 {
             0
         }
@@ -3166,17 +3201,17 @@ pub(super) mod tests {
         let mut camera = LotCamera::facing(Vec3::new(1., 10., 7.), Vec3::new(5., 3., 2.));
         let heading = camera.right();
         let start = Vec3::new(8., 0.8, 4.);
-        focus_camera(&mut camera, start)?;
+        focus_camera(&mut camera, start, false)?;
         let eye = camera.eye;
         for delta in [Vec3::ZERO, Vec3::new(-1., 3., 2.), Vec3::new(8., -1., -5.)] {
             let center = start + delta;
-            focus_camera(&mut camera, center)?;
+            focus_camera(&mut camera, center, false)?;
             let view = camera.view([1280, 720])?;
             assert!(Vec3::from_array(view.target()).distance(center) < 0.0001);
             assert!(camera.right().distance(heading) < 0.0001);
             assert!(camera.eye.distance(eye + delta) < 0.0001);
         }
-        assert!(focus_camera(&mut camera, Vec3::NAN).is_err());
+        assert!(focus_camera(&mut camera, Vec3::NAN, false).is_err());
         Ok(())
     }
 
@@ -3318,6 +3353,107 @@ pub(super) mod tests {
         let back = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
         assert_eq!((back.eye(), back.target()), (sim.eye(), sim.target()));
         assert!(!viewport.free_camera);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_camera_that_moves_as_a_whole_is_a_followed_one() {
+        let pose = |eye, target| SavedCameraView { eye, target };
+        let old = pose([1008., 60., 1012.], [1000., 50., 1000.]);
+        assert!(shifted(
+            &old,
+            &pose([1008.4, 60.1, 1011.8], [1000.4, 50.1, 999.8])
+        ));
+        assert!(!shifted(&old, &pose([1008.4, 60., 1012.], old.target)));
+        assert!(!shifted(&old, &pose(old.eye, [1000., 50., 1000.1])));
+    }
+
+    #[test]
+    fn a_followed_sim_keeps_the_turn_of_the_player() -> Result<()> {
+        let mut camera = LotCamera::facing(Vec3::Z, Vec3::ZERO);
+        focus_camera(&mut camera, Vec3::ZERO, false)?;
+        camera.keep_target(OrbitLimits {
+            distances: [2.5, 30.],
+            pitch: [-1.4, 0.],
+            horizon: 0.,
+        });
+        camera.look(200., 30.);
+        let offset = camera.eye;
+        let sim = Vec3::new(3., 0.5, -7.);
+        focus_camera(&mut camera, sim, true)?;
+        assert!(camera.target().distance(sim) < 1e-4);
+        assert!((camera.eye - sim).distance(offset) < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot"]
+    fn a_turn_goes_on_while_the_game_follows_a_sim_and_beside_a_slope() -> Result<()> {
+        /// Ground that rises by half a metre a metre along X, and 0.5 m of air.
+        extern "system" fn slope(
+            view: Option<&SavedCameraView>,
+            out: Option<&mut CameraBoundsV2>,
+        ) -> i32 {
+            *out.unwrap() = CameraBoundsV2 {
+                pitch: [-1.4, 0., -0.1],
+                lowest: view.unwrap().eye[0] / 2. + 0.5,
+                ..Default::default()
+            };
+            1
+        }
+        unsafe extern "C" fn accept(_: *const ManualCameraView) -> i32 {
+            1
+        }
+        let renderer = SavedSceneRenderer::open()?;
+        let mut lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        lot.place_in_world([0.; 3]);
+        let mut viewport = Viewport {
+            image: Some((
+                RenderTarget::new(&renderer.device, [320, 180]),
+                egui::TextureId::default(),
+            )),
+            manual: Some(ManualCamera {
+                setter: accept,
+                bounds: slope,
+                last: None,
+                _library: None,
+            }),
+            ..Default::default()
+        };
+        let mut scene = SavedCameraScene::default();
+        scene.view.optics.pose = SavedCameraView {
+            eye: [0., 3., 12.],
+            target: [0., 1., 0.],
+        };
+        viewport.prepare(&lot, Some(scene), None, None, true)?;
+        viewport.free_camera = true;
+        let distance = Vec3::new(0., 2., 12.).length();
+        let mut raised = 0;
+        for step in 0..80 {
+            // The Sim walks, and the player turns the camera all the time.
+            let pose = &mut scene.view.optics.pose;
+            pose.eye[2] += 0.1;
+            pose.target[2] += 0.1;
+            let sim = Vec3::from_array(pose.target);
+            viewport.camera.as_mut().unwrap().look(-10., 0.);
+            let view = viewport.prepare(&lot, Some(scene), None, None, true)?.1;
+            assert!(viewport.free_camera, "step {step}");
+            let (eye, target) = (Vec3::from_array(view.eye()), view.target());
+            assert!(eye.y >= eye.x / 2. + 0.499, "step {step}: {eye}");
+            assert!((eye.distance(target.into()) - distance).abs() < 1e-3);
+            // Over the slope the target goes up with the eye.
+            let lift = Vec3::from_array(target) - sim;
+            assert!(lift.y > -1e-3 && lift.with_y(0.).length() < 1e-3, "{lift}");
+            raised += i32::from(lift.y > 0.1);
+        }
+        assert!((5..75).contains(&raised), "{raised}");
+        let camera = viewport.camera.unwrap();
+        let sim = Vec3::from_array(scene.view.optics.pose.target);
+        assert!(camera.target().distance(sim) < 1e-3, "{}", camera.target());
         Ok(())
     }
 

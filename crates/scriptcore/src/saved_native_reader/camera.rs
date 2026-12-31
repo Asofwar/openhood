@@ -480,6 +480,10 @@ fn controller_pose(reader: &Reader) -> Option<(SavedCameraView, [f32; 3])> {
     Some((pose, reader.camera_transition.centre(pose)))
 }
 
+pub(super) fn pitch_limits(tuning: &CameraTuning, view: &SavedCameraView) -> Option<[f32; 3]> {
+    transition::pitch_limits(tuning, view)
+}
+
 pub(crate) fn orientation() -> [f32; 2] {
     with_controller(transition::orientation)
         .flatten()

@@ -45,8 +45,9 @@ pub fn paint_viewport(ui: &egui::Ui, rect: egui::Rect, id: egui::TextureId) {
     );
 }
 
-/// Handles free-camera input only while the viewport is hovered or focused.
-pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut LotCamera) {
+/// Handles camera input only while the viewport is hovered or focused. Returns
+/// whether the camera walked, which takes its target along.
+pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut LotCamera) -> bool {
     if response.clicked() || response.drag_started() {
         response.request_focus();
     }
@@ -75,6 +76,8 @@ pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut L
         if right != 0. || up != 0. || forward != 0. {
             camera.walk(right, up, forward, distance);
             ui.ctx().request_repaint();
+            return true;
         }
     }
+    false
 }
