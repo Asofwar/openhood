@@ -5,6 +5,7 @@ mod built;
 mod classify;
 mod edit;
 mod flood;
+mod layout;
 mod overlap;
 pub(crate) mod searches;
 mod shape;
@@ -134,7 +135,7 @@ impl Level {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Square {
     x: f32,
     z: f32,
@@ -260,7 +261,7 @@ impl LotGeometry {
     ) -> Result<Option<BTreeSet<u32>>, Unsupported> {
         let point = start.point;
         quadtree::flood(
-            &flood::FloodCells::new(self, cache),
+            &mut flood::FloodCells::new(self, cache),
             cache,
             &[CellStart {
                 point,
@@ -289,7 +290,11 @@ impl LotGeometry {
             return Ok(None);
         };
         self.sample(&level, point, clip)
-            .map(|sample| self.classify(sample, cache, flags))
+            .map(|sample| {
+                self.classify(sample, cache, flags, |index| {
+                    self.group(&level, index, cache, flags)
+                })
+            })
             .transpose()
     }
 
@@ -302,6 +307,13 @@ impl LotGeometry {
     }
 
     fn sample<'a>(&self, level: &'a Level, point: NodePoint, clip: bool) -> Option<Sample<'a>> {
+        let leaf = self.leaf(level, point, clip)?;
+        let (square, bit) = leaf.square.sample(point, leaf.header);
+        Some(leaf.sample(level, point, square, bit))
+    }
+
+    /// The end of the tree around a point.
+    fn leaf(&self, level: &Level, point: NodePoint, clip: bool) -> Option<Leaf> {
         let [x, z] = self.min;
         let max = if clip {
             self.max
@@ -311,29 +323,65 @@ impl LotGeometry {
         if !(x <= point.x && point.x < max[0] && z <= point.z && point.z < max[1]) {
             return None;
         }
-        let mut leaf = self.root_square();
-        let mut node = level.nodes.first();
-        let mut parent = false;
-        let mut clearance = leaf;
-        while let Some(Node::Branch(children)) = node {
-            let q = leaf.quadrant(point);
-            parent = true;
-            leaf = leaf.child(q);
-            if leaf.size >= 0.5 {
-                clearance = leaf;
-            }
-            node = if children[q] == 0 {
-                None
-            } else {
-                level.nodes.get(children[q] as usize)
-            };
-        }
-        let (header, masks) = match node {
-            Some(Node::Leaf { header, range }) => (*header, &level.masks[range.clone()]),
-            _ => (8, &[][..]),
+        let mut leaf = Leaf {
+            node: 0,
+            quarter: None,
+            square: self.root_square(),
+            header: 8,
+            clearance: self.root_square(),
         };
-        let (square, bit) = leaf.sample(point, header);
-        let clearance = if parent && bit.is_some() && square.size < 0.5 {
+        loop {
+            match level.nodes.get(leaf.node as usize) {
+                Some(Node::Branch(children)) => {
+                    let q = leaf.square.quadrant(point);
+                    leaf.square = leaf.square.child(q);
+                    if leaf.square.size >= 0.5 {
+                        leaf.clearance = leaf.square;
+                    }
+                    if children[q] == 0 {
+                        leaf.quarter = Some(q as u8);
+                        break;
+                    }
+                    leaf.node = children[q];
+                }
+                Some(Node::Leaf { header, .. }) => {
+                    leaf.header = *header;
+                    break;
+                }
+                None => break,
+            }
+        }
+        Some(leaf)
+    }
+}
+
+/// A leaf of the tree or an empty quarter of a branch.
+#[derive(Clone, Copy)]
+struct Leaf {
+    /// The leaf itself, or the branch.
+    node: u32,
+    quarter: Option<u8>,
+    square: Square,
+    header: u32,
+    /// The smallest square on the way down that a clearance test may use.
+    clearance: Square,
+}
+
+impl Leaf {
+    /// The square of the leaf at the point, as [`Square::sample`] gives it.
+    fn sample<'a>(
+        &self,
+        level: &'a Level,
+        point: NodePoint,
+        square: Square,
+        bit: Option<u64>,
+    ) -> Sample<'a> {
+        let masks = match level.nodes.get(self.node as usize) {
+            Some(Node::Leaf { range, .. }) => &level.masks[range.clone()],
+            _ => &[][..],
+        };
+        let clearance = if self.node != 0 && bit.is_some() && square.size < 0.5 {
+            let mut clearance = self.clearance;
             while clearance.size > 0.5 {
                 clearance = clearance.child(clearance.quadrant(point));
             }
@@ -341,13 +389,13 @@ impl LotGeometry {
         } else {
             None
         };
-        Some(Sample {
+        Sample {
             level,
             masks,
             square,
             bit,
             clearance,
-        })
+        }
     }
 }
 

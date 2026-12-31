@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    plain::{flood, neighbors, search},
+    *,
+};
 
 struct Floor {
     bounds: [f32; 3],
@@ -430,7 +433,7 @@ fn incomplete_geometry_propagates_out_of_the_search_and_the_flood() {
 #[test]
 fn repricing_uses_the_old_location_then_moves_the_waypoint_without_reopening() {
     let mut frontier = Frontier::new(Some([10.0, 1.0]));
-    let cell = square(2.0, 2.0, 4.0);
+    let cell = 3;
     let entry = |x, cost| Step {
         point: [x, 1.0],
         cost,
@@ -441,7 +444,7 @@ fn repricing_uses_the_old_location_then_moves_the_waypoint_without_reopening() {
     assert_eq!(frontier.nodes[handle].point, [1.0, 1.0]);
     assert_eq!(frontier.nodes[handle].estimate, 11.0);
     frontier.open.pop_head();
-    frontier.nodes[handle].bucket = -1;
+    frontier.close(handle);
     frontier.visit(Kind::Cell, cell, None, entry(2.0, 1.0));
     assert!(!frontier.open.has_nodes());
     assert_eq!(frontier.nodes[handle].travelled, 4.0);

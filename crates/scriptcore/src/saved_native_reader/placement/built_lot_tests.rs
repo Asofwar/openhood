@@ -877,7 +877,7 @@ impl ConnectivityWorld for SingleLookups<'_> {
             point: start.point,
             probe: start.point,
         };
-        quadtree::flood(geometry, cache, &[start], goals)
+        quadtree::plain::flood(geometry, cache, &[start], goals)
     }
 }
 

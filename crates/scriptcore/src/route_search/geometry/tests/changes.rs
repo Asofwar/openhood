@@ -1,6 +1,11 @@
-use super::{at, CellWorld, Fixture, PlanParams, PortalCheckCache};
+use super::{at, CellWorld, Fixture, PlanParams, PortalCheckCache, PortalGoal};
 use crate::route_plan::Unsupported;
-use crate::route_search::geometry::{Level, Node, Square};
+use crate::route_search::geometry::{
+    flood::FloodCells,
+    layout,
+    quadtree::{self, CellStart},
+    Level, LotGeometry, Node, Square,
+};
 use crate::route_search::planner::tunnels::{TunnelFootprint, EDGE, LOCK, TUNNEL};
 
 fn tunnel() -> TunnelFootprint {
@@ -861,4 +866,94 @@ fn the_ground_of_a_lot_costs_what_its_materials_do() {
     assert_eq!((shape.selector(), shape.options), (22, 13));
     assert_eq!((shape.lot, shape.owner), (lot.placement.id(), 0x1605));
     assert_eq!(lot.register.record(id).unwrap().kind, 9);
+}
+
+/// The goals that a search with the kept shape of the floor reaches one by
+/// one, which must be those of a search that asks the tree for each square.
+fn reached(g: &LotGeometry, cache: &PortalCheckCache) -> Vec<usize> {
+    let goals: Vec<_> = (0..32 * 32)
+        .map(|index| PortalGoal {
+            point: at(
+                (index % 32) as f32 * 0.25 - 0.9,
+                (index / 32) as f32 * 0.25 - 0.9,
+            ),
+            size: 1.0,
+            ..PortalGoal::default()
+        })
+        .collect();
+    let point = goals[0].point;
+    let start = [CellStart {
+        point,
+        probe: point,
+    }];
+    assert_eq!(
+        g.connected(cache, &goals[0], &goals),
+        quadtree::plain::flood(g, cache, &start, &goals)
+    );
+    let search = |index: &usize| {
+        let goal = &goals[*index..=*index];
+        let focus = goal[0].point;
+        let (mut kept, mut plain) = (Vec::new(), Vec::new());
+        let mut cells = FloodCells::new(g, cache);
+        let answer = quadtree::search(&mut cells, cache, &start, focus, 1.0, goal, Some(&mut kept));
+        assert_eq!(
+            answer,
+            quadtree::plain::search(g, cache, &start, focus, 1.0, goal, Some(&mut plain))
+        );
+        assert_eq!(kept, plain);
+        answer.unwrap().is_some()
+    };
+    (0..goals.len()).step_by(37).filter(search).collect()
+}
+
+#[test]
+fn searches_share_the_shape_of_a_floor_until_the_lot_changes() {
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let wall = f.shape(3, 5, 9, 1.0, 0);
+    // The third column of eight is a wall over the whole depth.
+    let column = 0x0404_0404_0404_0404;
+    f.leaf(0, &[(floor, u64::MAX), (wall, column)]);
+    let g = f.geometry();
+    let known = |g: &LotGeometry| {
+        let level = g.levels.first().unwrap();
+        let layout = layout::take(level, g.root_square());
+        let squares = layout.known();
+        layout::keep(layout);
+        squares
+    };
+    let cache = PortalCheckCache::default();
+    assert_eq!(known(&g), 0);
+    let before = reached(&g, &cache);
+    let squares = known(&g);
+    assert!(squares > 0);
+    // Other rights share the shape, not the classes.
+    let mut passing = PortalCheckCache::new(Some(PlanParams::default()));
+    passing.ignored.push(102);
+    let through = reached(&g, &passing);
+    assert!(through.len() > before.len());
+    // A changed lot has another shape, and the first keeps its own.
+    let mut edited = g.clone();
+    let none = Default::default();
+    edited.update(&[102].into(), &none, &none, &Default::default());
+    assert_eq!(known(&edited), 0);
+    assert_eq!(reached(&edited, &cache), through);
+    assert_eq!(reached(&g, &cache), before);
+    assert!(known(&g) >= squares);
+    // The last copy of a floor changes in place only without a kept shape.
+    drop(g);
+    edited.mark_unknown(&[(7, None, None)]);
+    assert_eq!(known(&edited), 0);
+    assert_eq!(
+        edited.connected(&cache, &goal(), &[goal()]),
+        Err(Unsupported)
+    );
+}
+
+fn goal() -> PortalGoal {
+    PortalGoal {
+        point: at(0.0, 0.0),
+        size: 1.0,
+        ..PortalGoal::default()
+    }
 }

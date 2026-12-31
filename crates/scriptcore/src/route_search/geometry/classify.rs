@@ -1,6 +1,6 @@
 //! Combine the active footprint groups, then apply the query's traversal flags.
 
-use super::{open_class, Cell, LotGeometry, PortalCheckCache, Sample, Unsupported};
+use super::{open_class, Cell, Level, LotGeometry, PortalCheckCache, Sample, Unsupported};
 
 const BLOCK_TUNNELS: u32 = 1 << 19;
 const CLEARANCE: u32 = 1 << 21;
@@ -149,14 +149,58 @@ impl Query<'_> {
     }
 }
 
+/// What a footprint group is to a query, wherever the square lies.
+#[derive(Clone, Copy)]
+pub(super) struct Group {
+    category: i8,
+    value: Value,
+    /// Its class for the surcharge.
+    counted: i8,
+    metadata: u32,
+    own: bool,
+    ignored: bool,
+    /// The query passes the group.
+    passed: bool,
+}
+
 impl LotGeometry {
+    pub(super) fn group(
+        &self,
+        level: &Level,
+        index: u32,
+        cache: &PortalCheckCache,
+        flags: u32,
+    ) -> Result<Option<Group>, Unsupported> {
+        let Some((entry, info)) = self.group_info(level, index, cache, false)? else {
+            return Ok(None);
+        };
+        let query = Query {
+            cache,
+            flags,
+            bit: None,
+        };
+        let category = info.selector;
+        let value = (info.class, info.cost);
+        let ignored = cache.ignored.contains(&info.owner);
+        Ok(Some(Group {
+            category,
+            value,
+            counted: query.adjusted(category, value).0,
+            metadata: entry.metadata,
+            own: cache.params.is_some_and(|p| p.router == info.owner),
+            ignored,
+            passed: ignored || (category == 30 && flags & IGNORE_CATEGORY_30 != 0),
+        }))
+    }
+
     fn clearance_blocked(
         &self,
         sample: &Sample<'_>,
         cache: &PortalCheckCache,
         flags: u32,
+        groups: &mut impl FnMut(u32) -> Result<Option<Group>, Unsupported>,
     ) -> Result<bool, Unsupported> {
-        let (Some(area), Some(params)) = (sample.clearance, cache.params) else {
+        let (Some(area), true) = (sample.clearance, cache.params.is_some()) else {
             return Ok(false);
         };
         let mut blocked = false;
@@ -164,25 +208,26 @@ impl LotGeometry {
             if self.beyond_unknown(mask.level_index, area) {
                 continue;
             }
-            let Some((mut entry, info)) =
-                self.group_info(sample.level, mask.level_index, cache, false)?
-            else {
+            let Some(group) = groups(mask.level_index)? else {
                 continue;
             };
-            let category = info.selector;
+            let category = group.category;
             if category == 31 || (category == 30 && flags & IGNORE_CATEGORY_30 != 0) {
                 continue;
             }
-            if info.owner == params.router || matches!(category, 9 | 18 | 19 | 24) {
+            if group.own || matches!(category, 9 | 18 | 19 | 24) {
                 return Ok(false);
             }
             if blocked
                 || !matches!(category, 1 | 12 | 13 | 16 | 17 | 21 | 23 | 29)
-                || (category == 1 && cache.ignored.contains(&info.owner))
-                || !area.overlaps(info)
+                || (category == 1 && group.ignored)
             {
                 continue;
             }
+            let info = self.group_info(sample.level, mask.level_index, cache, false)?;
+            let Some((mut entry, info)) = info.filter(|&(_, info)| area.overlaps(info)) else {
+                continue;
+            };
             let kind = self
                 .register
                 .record(info.shape.index)
@@ -205,6 +250,7 @@ impl LotGeometry {
         sample: Sample<'_>,
         cache: &PortalCheckCache,
         flags: u32,
+        mut groups: impl FnMut(u32) -> Result<Option<Group>, Unsupported>,
     ) -> Result<Cell, Unsupported> {
         let Sample {
             level,
@@ -221,34 +267,33 @@ impl LotGeometry {
             if self.beyond_unknown(mask.level_index, square) {
                 continue;
             }
-            let Some((entry, info)) = self.group_info(level, mask.level_index, cache, false)?
-            else {
+            let Some(group) = groups(mask.level_index)? else {
                 continue;
             };
-            let category = info.selector;
-            if cache.ignored.contains(&info.owner)
-                || (category == 30 && flags & IGNORE_CATEGORY_30 != 0)
-            {
+            if group.passed {
                 continue;
             }
-            let own = cache.params.is_some_and(|p| p.router == info.owner);
-            let value = (info.class, info.cost);
-            if category == 19 {
-                tunnel |= square.overlaps(info);
-            } else if category == 24 {
-                lock |= square.overlaps(info);
+            let category = group.category;
+            if matches!(category, 19 | 24) {
+                let info = self.group_info(level, mask.level_index, cache, false)?;
+                let over = info.is_some_and(|(_, info)| square.overlaps(info));
+                if category == 19 {
+                    tunnel |= over;
+                } else {
+                    lock |= over;
+                }
             }
             if bit.map_or(true, |b| mask.mask & b != 0) {
-                result.visit(category, value, entry.metadata, &query, own);
+                result.visit(category, group.value, group.metadata, &query, group.own);
             }
-            if flags & 0x20 != 0 && !own && mask.mask & bit.unwrap_or(1) != 0 {
-                result.count(category, query.adjusted(category, value).0);
+            if flags & 0x20 != 0 && !group.own && mask.mask & bit.unwrap_or(1) != 0 {
+                result.count(category, group.counted);
             }
         }
         let (mut class, mut cost) = result.finish(level.fallback, masks.is_empty(), flags);
         if flags & CLEARANCE != 0
             && open_class(class)
-            && self.clearance_blocked(&sample, cache, flags)?
+            && self.clearance_blocked(&sample, cache, flags, &mut groups)?
         {
             class = 10;
             cost = f32::MAX;
