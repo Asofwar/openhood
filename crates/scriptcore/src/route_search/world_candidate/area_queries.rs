@@ -48,21 +48,13 @@ impl SavedSearchWorld<'_> {
         }
         let walls = self.lot_walls(lot)?;
         let limits = bounds(polygon).ok_or(Unsupported)?;
-        let mut crossed = Vec::new();
-        for edge in &walls.graph.edges {
-            let [a, b] = edge.vertices.map(|v| walls.graph.vertices.get(&v));
-            let (Some(a), Some(b)) = (a, b) else {
-                return Err(Unsupported);
-            };
-            if a.floor == level
-                && b.floor == level
-                && crosses(polygon, limits, [a.position, b.position])
-            {
-                crossed.push(edge.id);
-            }
-        }
+        let floors = walls.floors.as_ref().ok_or(Unsupported)?;
+        let lines = floors.get(&level).map_or(&[][..], Vec::as_slice);
+        let crossed = lines
+            .iter()
+            .filter(|&&(_, line)| crosses(polygon, limits, line));
         let (mut blocked, mut unread) = (None, None);
-        for edge in crossed {
+        for &(edge, _) in crossed {
             match walls.segment(self.package, lot, edge) {
                 // The code belongs to the segment the original meets first.
                 // Its order is not known, so the codes have to agree.
@@ -194,8 +186,15 @@ impl SavedSearchWorld<'_> {
 /// `None` is a graph that cannot be read.
 pub(in crate::route_search) type WallCache = RefCell<HashMap<u64, Option<Rc<LotWalls>>>>;
 
+/// The segments with both ends on one floor, by floor and in the order of the
+/// graph: the number and the ends of each.
+type Floors = HashMap<i32, Vec<(u32, [Point; 2])>>;
+
 pub(in crate::route_search) struct LotWalls {
     graph: lot::Walls,
+    /// A search asks for the walls around thousands of places, so the ends are
+    /// looked up once. `None` if a segment has an end that the graph lacks.
+    floors: Option<Floors>,
     /// Products of the segments, empty while their tables are unread.
     products: OnceCell<HashMap<u32, Tgi>>,
     /// Answers of [`segment`] by product.
@@ -210,8 +209,10 @@ impl LotWalls {
             instance: lot,
         };
         let bytes = resource(package, key).ok()??;
+        let graph = lot::parse_walls(&bytes).ok()?;
         Some(Self {
-            graph: lot::parse_walls(&bytes).ok()?,
+            floors: floors(&graph),
+            graph,
             products: OnceCell::new(),
             known: Default::default(),
         })
@@ -250,6 +251,19 @@ impl LotWalls {
             .entry(key)
             .or_insert_with(|| segment(package, key))
     }
+}
+
+fn floors(graph: &lot::Walls) -> Option<Floors> {
+    let mut floors = Floors::new();
+    for edge in &graph.edges {
+        let [a, b] = edge.vertices.map(|v| graph.vertices.get(&v));
+        let (a, b) = (a?, b?);
+        if a.floor == b.floor {
+            let lines = floors.entry(a.floor).or_default();
+            lines.push((edge.id, [a.position, b.position]));
+        }
+    }
+    Some(floors)
 }
 
 fn products(package: &Package, lot: u64) -> Option<HashMap<u32, Tgi>> {
@@ -385,6 +399,55 @@ fn crosses(polygon: &[Point], [left, top, right, bottom]: [f32; 4], segment: [Po
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walls between the corners of a grid on two storeys, with a segment
+    /// from one storey to the other among them.
+    fn graph() -> lot::Walls {
+        let mut vertices = std::collections::BTreeMap::new();
+        for number in 0..18_u32 {
+            let corner = number % 9;
+            let vertex = lot::WallVertex {
+                position: [(corner % 3) as f32, (corner / 3) as f32],
+                floor: (number / 9) as i32,
+            };
+            vertices.insert(number, vertex);
+        }
+        let ends = [[9, 10], [0, 1], [4, 13], [1, 4], [13, 14], [3, 4], [8, 0]];
+        let edge = |(id, vertices)| lot::WallEdge {
+            id,
+            vertices,
+            labels: [0; 2],
+        };
+        lot::Walls {
+            grid_size: [2; 2],
+            kind: 0,
+            vertices,
+            labels: vec![],
+            edges: (50..).zip(ends).map(edge).collect(),
+        }
+    }
+
+    #[test]
+    fn a_floor_lists_the_segments_that_stand_on_it_in_the_order_of_the_graph() {
+        let mut graph = graph();
+        let floors = floors(&graph).unwrap();
+        for level in -1..3 {
+            let lines = floors.get(&level).cloned().unwrap_or_default();
+            let ends = |edge: &lot::WallEdge| edge.vertices.map(|v| &graph.vertices[&v]);
+            let expected: Vec<_> = graph
+                .edges
+                .iter()
+                .filter(|edge| ends(edge).iter().all(|end| end.floor == level))
+                .map(|edge| (edge.id, ends(edge).map(|end| end.position)))
+                .collect();
+            assert_eq!(lines, expected, "level {level}");
+        }
+        assert_eq!(floors[&0].len(), 4);
+        assert_eq!(floors[&1].len(), 2);
+        // One end that is missing leaves every floor of the lot unknown.
+        graph.vertices.remove(&14);
+        assert!(super::floors(&graph).is_none());
+    }
 
     #[test]
     fn wall_segments_cross_an_outline_or_end_inside_it() {
