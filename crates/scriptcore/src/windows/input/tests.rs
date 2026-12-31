@@ -671,6 +671,109 @@ fn a_scene_click_is_not_an_hud_drag_but_capture_owns_the_next_press() {
     assert_eq!(router.slot(MOUSE).capture, None);
 }
 
+/// `MapviewHoverButton` puts its bottom edge at the pointer. The mask of its
+/// drawable ends before that edge, so the wheel and a click stay on the scene.
+#[test]
+fn a_button_that_appears_above_the_pointer_leaves_the_wheel_to_the_scene() {
+    for (x, y) in [(0.5, 0.5), (0.3337, 0.6171), (0.7213, 0.9049)] {
+        let mut r = WindowRegistry::new();
+        let size = [1366., 768.];
+        r.windows.get_mut(&MAIN_WINDOW).unwrap().actual = Some([0., 0., size[0], size[1]]);
+        let scene = child(
+            &mut r,
+            MAIN_WINDOW,
+            WINDOW_CLASS,
+            [0., 0., size[0], size[1]],
+        );
+        r.windows.get_mut(&scene).unwrap().custom = SCENE_CUSTOM_CONTROL;
+        let [l, t] = [x * size[0] - 25., y * size[1] - 50.];
+        let button = child(&mut r, MAIN_WINDOW, BUTTON_CLASS, [l, t, l + 50., t + 50.]);
+        r.move_draw_order(button, true);
+        let windows = Mutex::new(r);
+        let wheel = |y| {
+            queue_with(
+                &windows,
+                UiMouseV1 {
+                    position: [x, y],
+                    key: 120,
+                    ..mouse(UiMouseV1::WHEEL, x)
+                },
+            )
+        };
+        let hit = |y: f32| {
+            let router = Router {
+                windows: &windows,
+                callback: &|_| 0,
+            };
+            router.hit([x * size[0], y * size[1]])
+        };
+        // Without a mask the edge belongs to the button.
+        assert_eq!((wheel(y), hit(y)), (2, Some(button)));
+        let mut drawable = DrawableObject::new(image_frame::STANDARD);
+        let mask = Tgi {
+            type_id: 0x2f7d_0004,
+            group: 0,
+            instance: 1,
+        };
+        drawable
+            .images
+            .insert(images::HIT_MASK, vec![ImageSlot::Key(mask)]);
+        lock(&windows)
+            .windows
+            .get_mut(&button)
+            .unwrap()
+            .properties
+            .insert(
+                DRAWABLE_PROPERTY,
+                PropertyValue::Drawable(Box::new(drawable)),
+            );
+        assert_eq!((wheel(y), hit(y)), (1, Some(scene)));
+        let inside = y - 20. / size[1];
+        assert_eq!((wheel(inside), hit(inside)), (2, Some(button)));
+    }
+}
+
+#[test]
+fn the_wheel_passes_only_windows_that_let_it_through_and_cannot_use_it() {
+    let (windows, parent, b) = panel();
+    let wheel = || {
+        queue_with(
+            &windows,
+            UiMouseV1 {
+                key: 120,
+                ..mouse(UiMouseV1::WHEEL, 0.25)
+            },
+        )
+    };
+    let edit = |handle, change: &dyn Fn(&mut Window)| {
+        change(lock(&windows).windows.get_mut(&handle).unwrap());
+    };
+    assert_eq!(wheel(), 2);
+    edit(b, &|w| w.flags |= PROPAGATE);
+    assert_eq!(wheel(), 2, "the panel keeps it");
+    edit(parent, &|w| w.flags |= PROPAGATE);
+    assert_eq!(wheel(), 1);
+    // A press stays with the HUD.
+    assert!(lock(&windows).hud_press([0.25, 0.5]));
+    edit(parent, &|w| {
+        w.events.insert(UiMouseV1::WHEEL);
+    });
+    assert_eq!(wheel(), 2, "a list listens, also at its end");
+    edit(parent, &|w| {
+        w.events.remove(&UiMouseV1::WHEEL);
+    });
+    for class in [GRID_CLASS, TEXT_EDIT_CLASS, COMBO_BOX_CLASS] {
+        edit(parent, &|w| w.class = class);
+        assert_eq!(wheel(), 2);
+    }
+    edit(parent, &|w| w.class = WINDOW_CLASS);
+    lock(&windows).modals.push(parent);
+    assert_eq!(wheel(), 2, "a modal dialog");
+    lock(&windows).modals.clear();
+    lock(&windows).input.slots[MOUSE].capture = Some(b);
+    assert_eq!(wheel(), 2, "a drag");
+}
+
 #[test]
 fn detaching_a_pressed_button_releases_it_and_returns_focus_to_the_parent() {
     let (windows, parent, b) = panel();
