@@ -5,14 +5,12 @@ use std::{borrow::Cow, ffi::c_void, ptr};
 use oh_world::native_objects::{rotate_vector, NativeTransform};
 
 use super::{extents::with_geometry, FootprintState, Lookup, PlantFrame};
-#[cfg(test)]
-use crate::saved_native_reader::line_of_sight::IndexItem;
 use crate::{
     estimates::reciprocal,
     route_search::world_candidate::contours,
     saved_native_reader::{
-        index_node, sight, sim_shape, IndexNode, QueryCandidates, RangeMatch, Reader, INDEX_SIZE,
-        QUERY_LOOKUP,
+        index_node, line_of_sight::IndexItem, sight, sim_shape, IndexNode, QueryCandidates,
+        RangeMatch, Reader, INDEX_SIZE, QUERY_LOOKUP,
     },
 };
 
@@ -77,6 +75,53 @@ fn level(value: i32) -> i32 {
         0
     } else {
         value
+    }
+}
+
+/// Whether range queries look for this object's Sim body.
+fn queried(reader: &Reader, guid: u64) -> Option<bool> {
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    Some(
+        object.spatial.query_visible
+            && (object.spatial.sim || reader.spatial_shapes.contains_key(&guid)),
+    )
+}
+
+/// The body of a Sim with a known shape, independent of the query.
+pub(super) struct SimBody {
+    guid: u64,
+    item: IndexItem,
+    exact: bool,
+}
+
+impl SimBody {
+    fn of(reader: &Reader, guid: u64) -> Option<Self> {
+        let shape = sim_shape(reader, guid)?;
+        let (item, exact) = sight::sim_record(reader, guid, shape)?;
+        Some(Self { guid, item, exact })
+    }
+
+    /// The bodies with their levels, in the order of the spatial list. A Sim
+    /// without a known shape is left out: it is never a confirmed match.
+    pub(super) fn all(reader: &Reader) -> Vec<(i32, Self)> {
+        let body = |&guid: &u64| {
+            if !queried(reader, guid)? {
+                return None;
+            }
+            let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+            let floor = reader.location_fields(object, object.location?)?.level;
+            Some((level(floor), Self::of(reader, guid)?))
+        };
+        reader.spatial_guids.iter().filter_map(body).collect()
+    }
+
+    pub(super) fn at(&self, center: [f32; 3], radius: f32) -> Option<RangeMatch> {
+        let near = self.item.touches_range(self.exact, center, radius);
+        if near == Some(false) {
+            return None;
+        }
+        let node = index_node(self.item.center, self.item.bound_squared.sqrt())?;
+        visits(&node, center, radius).then_some((self.guid, near, true, Some(node)))
     }
 }
 
@@ -149,37 +194,18 @@ impl<'a> Area<'a> {
     }
 
     fn body(&self, reader: &Reader, guid: u64) -> Option<RangeMatch> {
-        Self::body_at(reader, guid, self.center, self.radius)
-    }
-
-    pub(super) fn body_at(
-        reader: &Reader,
-        guid: u64,
-        center: [f32; 3],
-        radius: f32,
-    ) -> Option<RangeMatch> {
-        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        if !object.spatial.query_visible
-            || !(object.spatial.sim || reader.spatial_shapes.contains_key(&guid))
-        {
+        if !queried(reader, guid)? {
             return None;
         }
-        let Some((body, exact)) =
-            sim_shape(reader, guid).and_then(|shape| sight::sim_record(reader, guid, shape))
-        else {
+        let Some(body) = SimBody::of(reader, guid) else {
             return Some((
                 guid,
-                sight::unshaped_in_range(reader, guid, center, radius),
+                sight::unshaped_in_range(reader, guid, self.center, self.radius),
                 true,
                 None,
             ));
         };
-        let near = body.touches_range(exact, center, radius);
-        if near == Some(false) {
-            return None;
-        }
-        let node = index_node(body.center, body.bound_squared.sqrt())?;
-        visits(&node, center, radius).then_some((guid, near, true, Some(node)))
+        body.at(self.center, self.radius)
     }
 
     #[cfg(test)]
@@ -216,7 +242,7 @@ impl<'a> Area<'a> {
 
 /// The loose quadtree visits a child for an interior centre or a strict
 /// intersection with its square. A mere external tangency is pruned.
-fn visits(node: &IndexNode, [x, _, z]: [f32; 3], radius: f32) -> bool {
+pub(super) fn visits(node: &IndexNode, [x, _, z]: [f32; 3], radius: f32) -> bool {
     let mut span = INDEX_SIZE;
     let (mut cx, mut cz) = (span * 0.5, span * 0.5);
     for &child in &node.0 {
