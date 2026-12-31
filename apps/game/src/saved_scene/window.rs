@@ -121,6 +121,9 @@ impl Surface {
     }
 }
 
+/// How far from the followed Sim a move of the scripts still means this Sim.
+const SIM_REACH: f32 = 0.5;
+
 #[derive(Default)]
 struct Follow {
     selected: Option<u64>,
@@ -358,6 +361,14 @@ impl Viewport {
             .filter(|_| self.follow.as_ref().is_some_and(|follow| follow.held))
     }
 
+    /// Whether a move of the scripts' camera ends at the followed Sim. A walking
+    /// Sim has gone a little further since the scripts asked for it.
+    fn goes_to_sim(&self, aim: [f32; 3]) -> bool {
+        self.sim_place.is_some_and(|place| {
+            Vec3::from_array(place).distance(Vec3::from_array(aim)) < SIM_REACH
+        })
+    }
+
     /// Shows another lot from the same place. Each lot is drawn in its own
     /// coordinates, so the window's camera is carried over through the world.
     /// The floor keys counted the floors of the old lot.
@@ -430,8 +441,18 @@ impl Viewport {
         // The map opens for the scripts' camera. A window that stayed at the Sim
         // would close it again.
         let map = scene.is_some_and(|scene| scene.map != 0);
-        let opened = !std::mem::replace(&mut self.map, map) && map;
-        if opened && self.follow.take().is_some_and(|follow| follow.held) {
+        let was = std::mem::replace(&mut self.map, map);
+        let opened = !was && map;
+        // Any other order ends it too, as it ends the follow of the scripts. The
+        // map closes for the window at the Sim, and the scripts move to a Sim
+        // that they do not follow after every staircase and lift.
+        let ordered = !(was && !map)
+            && self
+                .camera_requests
+                .is_some_and(|old| requests.is_some_and(|new| new != old))
+            && self.follow.as_ref().is_some_and(|follow| follow.held)
+            && !scene.is_some_and(|scene| self.goes_to_sim(scene.aim));
+        if (opened || ordered) && self.follow.take().is_some_and(|follow| follow.held) {
             self.floors_below_roof = 0;
         }
         // The Sim is on another lot, on its way there or still loading.
@@ -3707,6 +3728,62 @@ pub(super) mod tests {
         let camera = viewport.camera.unwrap();
         let sim = Vec3::from_array(scene.view.optics.pose.target);
         assert!(camera.target().distance(sim) < 1e-3, "{}", camera.target());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot and selection"]
+    fn an_order_of_the_scripts_takes_the_window_from_a_followed_sim() -> Result<()> {
+        let renderer = SavedSceneRenderer::open()?;
+        let mut lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        lot.place_in_world([0.; 3]);
+        let mut viewport = Viewport {
+            image: Some((
+                RenderTarget::new(&renderer.device, [320, 180]),
+                egui::TextureId::default(),
+            )),
+            ..Default::default()
+        };
+        let mut scene = SavedCameraScene::default();
+        scene.view.optics.pose = SavedCameraView {
+            eye: [8., 10., 12.],
+            target: [0.; 3],
+        };
+        let point = Focus {
+            center: Vec3::new(3., 1., 4.),
+            level: lot.levels[0].id,
+        };
+        viewport.sim_place = Some([3., 0., 4.]);
+        let at_sim = |viewport: &mut Viewport, scene| -> Result<bool> {
+            let view = viewport
+                .prepare(&lot, Some(scene), Some(point), None, true)?
+                .1;
+            Ok(Vec3::from_array(view.target()).distance(point.center) < 1e-3)
+        };
+        assert!(!at_sim(&mut viewport, scene)?);
+        for aim in [[9., 0., 9.], [0.; 3]] {
+            command(&mut viewport, egui::Key::F);
+            viewport.follow.as_mut().unwrap().selected = Some(42);
+            assert!(at_sim(&mut viewport, scene)?);
+            // The frames of a move and of the scripts' own follow ask nothing.
+            scene.view.optics.pose.eye[0] += 1.;
+            scene.view.optics.pose.target[0] += 1.;
+            assert!(at_sim(&mut viewport, scene)?);
+            // The end of a staircase.
+            scene.requests += 1;
+            scene.aim = [3.2, 0., 4.];
+            assert!(at_sim(&mut viewport, scene)?);
+            // Another place, or another distance.
+            scene.requests += 1;
+            scene.aim = aim;
+            assert!(!at_sim(&mut viewport, scene)?);
+            assert!(!viewport.free_camera && viewport.follow.is_none());
+            assert_eq!(viewport.floors_below_roof, 0);
+        }
         Ok(())
     }
 

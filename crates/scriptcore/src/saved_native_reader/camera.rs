@@ -292,6 +292,7 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
 /// request does not move the camera. What the player chose before is over.
 fn count_request(reader: &mut Reader) {
     reader.camera_requests = reader.camera_requests.wrapping_add(1);
+    reader.camera_aim = None;
     reader.camera_visibility.forget_player();
 }
 
@@ -738,6 +739,7 @@ fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
         view,
         requests: r.camera_requests,
         map: u32::from(r.camera_map),
+        aim: r.camera_aim.unwrap_or_default(),
     })
 }
 
@@ -758,13 +760,13 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
     1
 }
 
-/// Reads the view, the count of the scripts' requests and the map in one lock.
+/// Reads the view, the scripts' requests and the map in one lock.
 ///
 /// # Safety
 /// A non-null output is writable for one SavedCameraScene.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_get_saved_camera_v6(
+pub unsafe extern "C" fn openhood_get_saved_camera_v7(
     out: *mut crate::saved_camera::SavedCameraScene,
 ) -> i32 {
     if out.is_null() {

@@ -334,6 +334,9 @@ pub(crate) struct Reader {
     /// How often the scripts have asked the camera for a view or a follow.
     #[cfg(native_stubs)]
     camera_requests: u32,
+    /// Where the last of these requests moves the camera, if it only does that.
+    #[cfg(native_stubs)]
+    camera_aim: Option<[f32; 3]>,
     #[cfg(native_stubs)]
     camera_shake: camera::shake::Shake,
     /// Camera mode tuning the scripts loaded, by `Camera_LoadTuning` type.
@@ -1011,6 +1014,8 @@ impl SavedNativeReader {
             camera_travel: None,
             #[cfg(native_stubs)]
             camera_requests: 0,
+            #[cfg(native_stubs)]
+            camera_aim: None,
             #[cfg(native_stubs)]
             camera_shake: camera::shake::Shake::default(),
             #[cfg(native_stubs)]

@@ -252,6 +252,7 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             return;
         };
         super::count_request(reader);
+        reader.camera_aim = (!places_eye && !following).then_some(target);
         let centre = reader.camera_transition.centre(current);
         let prior = reader.camera_travel.map_or(
             SavedCameraView {
