@@ -668,6 +668,7 @@ pub(crate) use routes::{
     portal_fill::PortalFills,
     route_start_argument,
     slot_portals::refresh as refresh_slot_portals,
+    GuessedPlan,
 };
 #[cfg(any(native_stubs, test))]
 mod sight;
