@@ -3,7 +3,13 @@ use std::{path::Path, sync::Arc};
 use anyhow::Context;
 
 use super::*;
-use crate::save_handles::new_game;
+use crate::{
+    route_search::world_lot::tests::lot_package,
+    save_handles::new_game,
+    save_resource_scope::mount_saved_world,
+    saved_native_reader::{rooms, SavedLotBinding, SavedNativeReader},
+};
+use oh_world::native_objects::NativeObjects;
 
 const LEVEL: Stand = (
     0,
@@ -50,12 +56,54 @@ fn a_later_rug_lies_on_those_it_overlaps_and_sinks_when_one_goes() {
 #[test]
 fn only_rugs_are_followed_and_the_last_move_counts() {
     let mut touched = Touched::default();
-    touched.learn(1);
-    touched.learn(2);
+    touched.learn(&[1, 2]);
     for guid in [1, 7, 2, 1, 1] {
         touched.touch(guid);
     }
     assert_eq!(touched.moved, [2, 1]);
+}
+
+#[test]
+fn a_cleared_lot_does_not_keep_the_mark_of_an_unreadable_list() -> Result<()> {
+    const LOT: u64 = 0x77;
+    let _guard = crate::saved_native_reader::TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let binding = SavedLotBinding {
+        id: LOT,
+        editable: 1,
+        reserved: 0,
+    };
+    let _mounted = SavedNativeReader::mount(
+        NativeObjects::from_saved(Vec::new())?,
+        [],
+        Vec::new(),
+        57,
+        vec![binding],
+        HashMap::new(),
+        None,
+    )?;
+    let package = lot_package(0., [0; 2]).with_overlay([(key(LOT), Some(vec![9]))])?;
+    let _world = mount_saved_world(Arc::new(package), None, None)?;
+    let saved = || {
+        let mut saved = BTreeMap::new();
+        save_resources(&mut saved);
+        saved.remove(&key(LOT))
+    };
+    let lay = |id| {
+        let mut readers = READERS.lock().unwrap();
+        let order = &mut readers.active.as_mut().unwrap().rug_order;
+        let rugs = order.lots.get_mut(&LOT).unwrap();
+        rugs.lay(id, [0, 0, 1, 1], LEVEL, &meets);
+    };
+    assert_eq!(saved(), None);
+    lay(1);
+    assert_eq!(saved(), None, "the unreadable list stays");
+    rooms::demolition::bulldoze(LOT, false, false);
+    lay(2);
+    let rows = managers::rugs(&saved().context("the list is not saved")?)?;
+    assert_eq!(rows.last().map(|rug| rug.id), Some(2));
+    Ok(())
 }
 
 /// The lists that the original wrote into its worlds, against the outlines and
@@ -99,6 +147,8 @@ fn look_at_world(path: &Path, name: &str) -> Result<bool> {
     {
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
+        // The load has looked for the rugs before.
+        footsteps::update_rugs(reader);
         let clock = std::time::Instant::now();
         settle(reader, &package);
         eprintln!("RUGS settled in {:?}", clock.elapsed());

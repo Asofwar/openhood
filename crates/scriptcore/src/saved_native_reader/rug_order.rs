@@ -31,6 +31,9 @@ fn next_revision() -> u64 {
 #[derive(Default)]
 pub(super) struct Touched {
     known: HashSet<u64>,
+    /// How many of the rugs found among the objects are known. A step or the
+    /// load may find a rug before the lists are settled.
+    learned: usize,
     moved: Vec<u64>,
 }
 
@@ -42,9 +45,13 @@ impl Touched {
         }
     }
 
-    fn learn(&mut self, guid: u64) {
-        self.known.insert(guid);
-        self.touch(guid);
+    /// Takes the rugs that were found since the last call as moved.
+    fn learn(&mut self, found: &[u64]) {
+        for &guid in found.get(self.learned..).unwrap_or_default() {
+            self.known.insert(guid);
+            self.touch(guid);
+        }
+        self.learned = found.len();
     }
 }
 
@@ -145,6 +152,14 @@ impl RugOrder {
         self.revision = next_revision();
     }
 
+    /// The package holds an empty list for this lot now, so one that could
+    /// not be read no longer has to stay.
+    pub(super) fn emptied(&mut self, lot: u64) {
+        if let Some(rugs) = self.lots.get_mut(&lot) {
+            rugs.unread = false;
+        }
+    }
+
     /// Reads the list of a lot. The rows wait for their objects.
     fn read(&mut self, package: &Package, lot: u64) -> Result<()> {
         self.forget_lot(lot);
@@ -205,14 +220,21 @@ fn report(guid: u64, check: &str) {
     eprintln!("RUG_ORDER_UNRESOLVED rug={guid:016X} check={check}");
 }
 
+/// Whether [`settle`] has nothing to do.
+fn is_settled(reader: &Reader) -> bool {
+    let rugs = &reader.locations.rugs;
+    reader.rug_order.loaded
+        && reader.rug_order.stale.is_empty()
+        && rugs.moved.is_empty()
+        && rugs.learned == reader.rugs.guids().len()
+        && reader.rugs.saw_all(&reader.world)
+}
+
 /// Brings the lists up to the rugs that came, moved or went since the last
 /// call. Without such a rug it costs nothing.
 pub(super) fn settle(reader: &mut Reader, package: &Package) {
-    let seen = reader.rugs.guids().len();
     footsteps::update_rugs(reader);
-    for &guid in &reader.rugs.guids()[seen..] {
-        reader.locations.rugs.learn(guid);
-    }
+    reader.locations.rugs.learn(reader.rugs.guids());
     let mut order = std::mem::take(&mut reader.rug_order);
     if !order.loaded {
         order.loaded = true;
@@ -309,8 +331,17 @@ pub(crate) fn reload(lot: u64) {
     }
 }
 
-/// Runs a query over the settled lists of the active world.
+/// Runs a query over the settled lists of the active world. The frame asks
+/// each time, so only a look that has work to do counts as a write, which
+/// would stop a route search.
 fn settled<T>(query: impl FnOnce(&RugOrder) -> T) -> Option<T> {
+    {
+        let readers = READERS.read().ok()?;
+        let reader = readers.active.as_ref()?;
+        if is_settled(reader) {
+            return Some(query(&reader.rug_order));
+        }
+    }
     let package = active_package().ok()??;
     let mut readers = READERS.lock().ok()?;
     let reader = readers.active.as_mut()?;

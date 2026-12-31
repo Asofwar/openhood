@@ -144,6 +144,11 @@ impl Rugs {
         &self.guids
     }
 
+    /// Whether there is no object that [`Self::update`] has not looked at.
+    pub(super) fn saw_all(&self, world: &NativeObjects) -> bool {
+        world.iter_from(self.next).next().is_none()
+    }
+
     /// Looks at the new objects. A product that cannot be read is no rug;
     /// the last such error is returned.
     fn update(&mut self, world: &NativeObjects) -> Result<()> {
