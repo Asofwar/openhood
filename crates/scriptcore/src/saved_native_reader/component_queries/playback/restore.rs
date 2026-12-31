@@ -1,11 +1,14 @@
 //! Tracks as a save left them. Their clips play on from the saved instant.
 
+use super::fade::Fade;
 use super::{Actor, Rounds, Track};
 use super::{AnimationTracks, Listener, SimSampleV1};
 use crate::saved_native_reader::Reader;
-use crate::saved_sacs::{reserve_serial, ActiveClip, RestoredClip};
+use crate::saved_sacs::{reserve_serial, ActiveClip, Change, RestoredClip};
 use oh_dbpf::Tgi;
-use oh_formats::lot::animation::{BoneMove, LinkSettings, MovingClip, SavedMotion, TrackMotion};
+use oh_formats::lot::animation::{
+    BoneMove, LinkSettings, MovingClip, MovingFade, SavedMotion, TrackMotion,
+};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -18,7 +21,7 @@ fn wakes_script(clip: &MovingClip) -> bool {
 /// How many scripts sleep until clips of this track end.
 pub(super) fn sleepers(motion: &TrackMotion) -> usize {
     match motion {
-        TrackMotion::Clips { current, next } => {
+        TrackMotion::Clips { current, next, .. } => {
             let clips = current.iter().chain(next);
             clips.filter(|clip| wakes_script(clip)).count()
         }
@@ -28,7 +31,7 @@ pub(super) fn sleepers(motion: &TrackMotion) -> usize {
 
 impl Actor {
     /// The clip at its saved instant, `None` if no package has it.
-    fn restored(saved: &MovingClip) -> Option<Self> {
+    pub(super) fn restored(saved: &MovingClip) -> Option<Self> {
         let at = saved.playback;
         let mut actor =
             Self::load(saved.clip, saved.speed.unwrap_or(1.), wakes_script(saved)).ok()?;
@@ -60,10 +63,18 @@ impl Actor {
     }
 }
 
-fn ticket(saved: &MovingClip) -> Arc<ActiveClip> {
+pub(super) fn ticket(saved: &MovingClip) -> Arc<ActiveClip> {
     let holds_pose = saved.settings.flags & LinkSettings::HOLDS_POSE != 0;
     let playback = saved.playback;
-    let ticket = ActiveClip::restored(saved.serial, saved.mask, playback.mirrored, holds_pose);
+    let settings = saved.settings;
+    let ticket = ActiveClip {
+        change: Change {
+            enter: settings.blend_in.max(0.),
+            leave: Some(settings.blend_out).filter(|&seconds| seconds >= 0.),
+            yields: settings.flags & LinkSettings::INTERRUPTIBLE != 0,
+        },
+        ..ActiveClip::restored(saved.serial, saved.mask, playback.mirrored, holds_pose)
+    };
     if playback.started {
         ticket.begin();
     }
@@ -111,8 +122,13 @@ impl AnimationTracks {
             .collect();
         for (priority, motion) in motions {
             match &motion {
-                TrackMotion::Clips { current, next } => {
-                    if !self.resume_track(priority, current.as_ref(), next.as_ref()) {
+                TrackMotion::Clips {
+                    current,
+                    next,
+                    fade,
+                } => {
+                    let (current, next) = (current.as_ref(), next.as_ref());
+                    if !self.resume_track(priority, current, next, fade.as_deref()) {
                         // The record stays as it is, and so does the pose.
                         self.playback.finished += sleepers(&motion);
                         if super::super::super::sacs::query_trace() {
@@ -159,20 +175,21 @@ impl AnimationTracks {
         }
     }
 
-    /// A transition the save caught is not played to its end: the clip that
-    /// takes over shows at once.
+    /// A transition the save caught goes on. Without the clip it leaves, the
+    /// one that takes over shows at once.
     fn resume_track(
         &mut self,
         priority: u32,
         current: Option<&MovingClip>,
         next: Option<&MovingClip>,
+        fade: Option<&MovingFade>,
     ) -> bool {
         let actor = |saved: Option<&MovingClip>| saved.map(Actor::restored);
         let (playing, queued) = (actor(current), actor(next));
         if matches!(playing, Some(None)) || matches!(queued, Some(None)) {
             return false;
         }
-        let track = Track {
+        let mut track = Track {
             current: playing.flatten(),
             next: queued.flatten(),
             sacs: current.map(ticket),
@@ -187,6 +204,12 @@ impl AnimationTracks {
             if let Some(sample) = samples.iter_mut().find(|s| s.priority == priority) {
                 sample.seconds = actor.seconds;
             }
+            if actor.duration.is_some() {
+                track.fades.extend(fade.and_then(Fade::restored));
+            }
+        }
+        if !track.fades.is_empty() {
+            super::fade::publish(&track.fades, &mut self.samples, priority);
         }
         self.playback.tracks.insert(priority, track);
         true

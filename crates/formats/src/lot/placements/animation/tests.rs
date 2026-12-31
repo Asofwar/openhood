@@ -463,8 +463,23 @@ fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
         Some(TrackMotion::Clips {
             current: Some(moving(3, None, 0.5)),
             next: Some(moving(5, Some(2.), 0.75)),
+            fade: None,
         })
     );
+    // A transition from a clip, or from the last pose of one.
+    for held in [false, true] {
+        let old = Link::new(new_clip(8, 0.25), settings);
+        let old = if held { old.held(9) } else { old };
+        let track = AnimationTrack::new(10_000, 1, None, playing(), None).fading(old, 0.5, 0.25);
+        let Some(TrackMotion::Clips {
+            fade: Some(fade), ..
+        }) = motion_of(track)
+        else {
+            panic!("the transition is lost");
+        };
+        assert_eq!((fade.seconds, fade.share), (0.5, 0.25));
+        assert_eq!((fade.held, fade.from.serial), (held, 8));
+    }
     // A held pose does not move, but what waits behind it starts.
     let held = || playing().map(|link| link.held(2));
     let waiting = AnimationTrack::new(10_000, 1, held(), None, paced());
@@ -473,6 +488,7 @@ fn a_new_track_reads_back_with_its_playing_and_its_queued_clip() {
         Some(TrackMotion::Clips {
             current: None,
             next: Some(moving(5, Some(2.), 0.75)),
+            fade: None,
         })
     );
     assert_eq!(

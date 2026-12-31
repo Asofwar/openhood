@@ -70,6 +70,33 @@ struct Entry {
     state: u32,
 }
 
+/// How a clip takes over its track and gives it up again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Change {
+    /// Seconds in which the clip takes over from the one before it. None at 0.
+    pub enter: f32,
+    /// Seconds that a clip which waits for this one may use of its end.
+    pub leave: Option<f32>,
+    /// Another clip need not wait for the end of this one.
+    pub yields: bool,
+}
+
+impl Change {
+    /// The flag of a `Play` node that puts its second length in force.
+    const LEAVES: u32 = 0x100;
+    const YIELDS: u32 = 0x80;
+
+    /// The lengths of a `Play` node, where 0 stands for none.
+    pub fn authored(flags: u32, blend: [u32; 2]) -> Self {
+        let [enter, leave] = blend.map(|bits| Some(f32::from_bits(bits)).filter(|&s| s > 0.));
+        Self {
+            enter: enter.filter(|s| s.is_finite()).unwrap_or(0.),
+            leave: leave.filter(|_| flags & Self::LEAVES != 0),
+            yields: flags & Self::YIELDS != 0,
+        }
+    }
+}
+
 /// Per-instance state shared with the animation controller until completion.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct ActiveClip {
@@ -81,6 +108,7 @@ pub(crate) struct ActiveClip {
     /// The clip holds its pose: once it has ended it keeps its effects until
     /// its track takes another clip or stops.
     pub holds_pose: bool,
+    pub change: Change,
     pub names: EventNames,
     /// Why the IK targets of the clip are not known.
     pub unknown_ik: Option<&'static str>,
@@ -129,6 +157,7 @@ impl ActiveClip {
     pub fn adopted(&self, names: EventNames) -> Self {
         Self {
             names,
+            change: self.change,
             begun: self.begun.clone(),
             // What the Play node changed about them is not read from it.
             unknown_ik: Some("it started before the save"),

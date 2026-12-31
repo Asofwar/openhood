@@ -1813,6 +1813,7 @@ impl SavedDriver {
                     mask,
                     flags,
                     priority,
+                    blend,
                     speed,
                     ..
                 } => {
@@ -1858,6 +1859,7 @@ impl SavedDriver {
                             ticket: Arc::new(ActiveClip {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
+                                change: Change::authored(*flags, *blend),
                                 names,
                                 unknown_ik,
                                 ik_slots: ik.slots.clone(),

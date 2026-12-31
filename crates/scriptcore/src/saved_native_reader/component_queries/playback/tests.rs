@@ -1,6 +1,7 @@
 use super::super::{key_bytes, SavedComponents};
 use super::*;
 
+mod fades;
 #[cfg(native_stubs)]
 mod poses;
 mod restored;
@@ -740,6 +741,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
                 mask: Some(mask),
                 flags: 5,
                 priority: 11,
+                blend: [0; 2],
                 speed: 2f32.to_bits(),
                 links: vec![],
             },

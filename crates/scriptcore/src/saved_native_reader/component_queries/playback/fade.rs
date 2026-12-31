@@ -1,0 +1,206 @@
+//! The change from one clip to the next on a track. The old clip plays on
+//! while the new one takes over in equal steps. Only the pose changes softly:
+//! events, ends and root motion follow the new clip from its start.
+
+use super::save::Part;
+use super::{Actor, AnimationTracks, SimSampleV1, Track};
+use crate::saved_sacs::Change;
+use oh_dbpf::Tgi;
+use oh_formats::lot::animation::MovingFade;
+use std::sync::Arc;
+
+/// A clip on its way out.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Fade {
+    pub(super) clip: Actor,
+    pub(super) part: Part,
+    /// The clip has ended, and its last pose is left.
+    pub(super) held: bool,
+    sample: SimSampleV1,
+    /// How long the clip after this one takes over.
+    pub(super) seconds: f32,
+    /// The share of the clip after this one.
+    pub(super) share: f32,
+}
+
+impl Fade {
+    fn new(clip: &Actor, part: Part, held: bool, mut sample: SimSampleV1, seconds: f32) -> Self {
+        if let Some(end) = clip.duration {
+            sample.seconds = sample.seconds.min(end.max(0.));
+        }
+        let clip = Actor {
+            events: None,
+            grips: None,
+            notify: false,
+            ..clip.clone()
+        };
+        Self {
+            clip,
+            part,
+            held,
+            sample,
+            seconds,
+            share: 0.,
+        }
+    }
+
+    /// The transition a save caught, `None` if no package has its clip.
+    pub(super) fn restored(saved: &MovingFade) -> Option<Self> {
+        let clip = Actor::restored(&saved.from)?;
+        let ticket = super::restore::ticket(&saved.from);
+        let sample = SimSampleV1 {
+            clip_group: clip.key.group,
+            clip_instance: clip.key.instance,
+            seconds: clip.seconds,
+            mask: ticket.mask.map(Into::into).unwrap_or_default(),
+            mirror: ticket.mirrored.into(),
+            ..SimSampleV1::default()
+        };
+        let part = Part::from(&*ticket);
+        let fade = Self::new(&clip, part, saved.held, sample, saved.seconds);
+        Some(Self {
+            share: saved.share,
+            ..fade
+        })
+    }
+
+    fn advance(&mut self, seconds: f32) {
+        self.share = (self.share + seconds / self.seconds).clamp(0., 1.);
+        let Some(end) = self.clip.duration.filter(|_| !self.held) else {
+            return;
+        };
+        self.clip.seconds += (seconds * self.clip.speed).max(0.);
+        // Nobody hears of its rounds. Past the last one its end shows.
+        self.clip.next_round(end, &mut Vec::new());
+        self.clip.seconds = self.clip.seconds.min(end);
+        self.sample.seconds = self.clip.seconds;
+    }
+}
+
+/// Moves the transitions of one track on. Behind one that is over nothing
+/// older shows.
+pub(super) fn advance(fades: &mut Vec<Fade>, seconds: f32) {
+    for fade in fades.iter_mut() {
+        fade.advance(seconds.max(0.));
+    }
+    if let Some(over) = fades.iter().rposition(|fade| fade.share >= 1.) {
+        fades.drain(..=over);
+    }
+}
+
+/// Puts the clips on their way out behind the present one, which is the first
+/// sample of its priority: IK targets go to that one.
+pub(super) fn publish(fades: &[Fade], samples: &mut Arc<[SimSampleV1]>, priority: u32) {
+    let Some(at) = samples.iter().position(|s| s.priority == priority) else {
+        return;
+    };
+    let others = |s: &&SimSampleV1| s.priority != priority;
+    let mut updated = Vec::with_capacity(samples.len() + fades.len());
+    updated.extend_from_slice(&samples[..=at]);
+    let mut free = 1.;
+    let mut share = fades.last().map_or(1., |fade| fade.share);
+    updated[at].weight = share;
+    for (index, fade) in fades.iter().enumerate().rev() {
+        free *= 1. - share;
+        share = index.checked_sub(1).map_or(1., |older| fades[older].share);
+        updated.push(SimSampleV1 {
+            priority,
+            weight: free * share,
+            ..fade.sample
+        });
+    }
+    updated.extend(samples[at..].iter().filter(others));
+    *samples = updated.into();
+}
+
+impl Track {
+    /// How long a clip that takes this track now shares it with the present
+    /// one. `None` where the original does not blend or its choice is not
+    /// known.
+    fn change_seconds(&self, flags: u32, next: &Change) -> Option<f32> {
+        if self.route.is_some() || self.random.is_some() {
+            return None;
+        }
+        let waits = flags & 1 != 0;
+        if self.ended.is_some() {
+            // A clip that has waited for the end starts from the held pose at
+            // once.
+            return (!waits).then_some(next.enter);
+        }
+        let Some(clip) = self.current.as_ref().filter(|_| waits) else {
+            return Some(next.enter);
+        };
+        let change = self.sacs.as_ref().map(|ticket| ticket.change);
+        let left = (clip.duration? - clip.seconds) / clip.speed;
+        let leave = change.and_then(|change| change.leave);
+        let shared = next.enter.min(left).min(leave.unwrap_or(f32::MAX));
+        // The original lets a clip wait even for one that yields in some
+        // requests and not in others.
+        let yields = change.map_or(clip.interruptible, |change| change.yields);
+        (!yields || shared == next.enter).then_some(shared)
+    }
+}
+
+impl AnimationTracks {
+    /// The clips that go on to show on `priority` below one that starts now.
+    pub(super) fn leave(&mut self, priority: u32, flags: u32, next: &Change) -> Vec<Fade> {
+        let Some(sample) = self.samples.iter().find(|s| s.priority == priority) else {
+            return Vec::new();
+        };
+        let Some(track) = self.playback.tracks.get_mut(&priority) else {
+            return Vec::new();
+        };
+        let seconds = track.change_seconds(flags, next);
+        let Some(seconds) = seconds.filter(|&s| s > 0. && s.is_finite()) else {
+            return Vec::new();
+        };
+        let fade = match (&track.ended, &track.current) {
+            (Some(ended), _) if ended.holds_pose() => {
+                let part = ended.part().clone();
+                Fade::new(ended.actor(), part, true, *sample, seconds)
+            }
+            (None, Some(clip)) => {
+                let part = track.sacs.as_deref().map(Part::from);
+                Fade::new(clip, part.unwrap_or_default(), false, *sample, seconds)
+            }
+            // A pose that a script has set.
+            (None, None) => {
+                let key = Tgi {
+                    type_id: oh_formats::types::CLIP,
+                    group: sample.clip_group,
+                    instance: sample.clip_instance,
+                };
+                let Ok(clip) = Actor::load(key, 1., false) else {
+                    return Vec::new();
+                };
+                Fade::new(&clip, Part::default(), true, *sample, seconds)
+            }
+            _ => return Vec::new(),
+        };
+        let mut fades = std::mem::take(&mut track.fades);
+        fades.push(fade);
+        fades
+    }
+
+    pub(super) fn fades(&self) -> bool {
+        let mut tracks = self.playback.tracks.values();
+        tracks.any(|track| !track.fades.is_empty())
+    }
+
+    /// Leaves in `samples` what the tracks show once their changes are over.
+    pub(super) fn settle(&self, samples: &mut Vec<SimSampleV1>) {
+        for (&priority, track) in &self.playback.tracks {
+            if track.fades.is_empty() {
+                continue;
+            }
+            let mut first = true;
+            samples.retain_mut(|sample| {
+                if sample.priority != priority {
+                    return true;
+                }
+                sample.weight = 1.;
+                std::mem::take(&mut first)
+            });
+        }
+    }
+}

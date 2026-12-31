@@ -40,7 +40,7 @@ fn reads_every_placement_and_native_body_of_a_save() -> Result<(), Box<dyn std::
 fn plays_on(state: &AnimationState) -> bool {
     let tracks = state.tracks.iter().flatten();
     state.motions().iter().all(|saved| {
-        let TrackMotion::Clips { current, next } = &saved.motion else {
+        let TrackMotion::Clips { current, next, .. } = &saved.motion else {
             return true;
         };
         let track = tracks.clone().find(|t| t.priority == saved.priority);

@@ -12,7 +12,7 @@ mod motion;
 #[cfg(test)]
 mod tests;
 
-pub use motion::{BoneMove, MovingClip, SavedMotion, TrackMotion};
+pub use motion::{BoneMove, MovingClip, MovingFade, SavedMotion, TrackMotion};
 
 /// One active contribution to a saved pose. Future controllers are not samples.
 #[derive(Clone, Copy, Debug, PartialEq)]

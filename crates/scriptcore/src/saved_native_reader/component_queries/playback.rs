@@ -20,6 +20,7 @@ use super::{
     Known, SimSampleV1, Tgi, READERS,
 };
 
+mod fade;
 pub(in crate::saved_native_reader) mod grips;
 pub(crate) mod procedural;
 pub(crate) mod random;
@@ -616,6 +617,8 @@ struct Track {
     random: Option<Box<random::Sequence>>,
     current: Option<Actor>,
     next: Option<Actor>,
+    /// The clips that still show while `current` takes over, oldest first.
+    fades: Vec<fade::Fade>,
     // The SACS actor holds only a weak reference. Finishing or replacing
     // a clip releases its own waiter, including same-key replacements.
     sacs: Option<Arc<ActiveClip>>,
@@ -648,6 +651,7 @@ impl Track {
         };
         replace_sample(samples, occupied, priority, next.contributes());
         next.fire(fired);
+        self.fades.clear();
         self.held = None;
         self.ended = None;
         self.current = Some(next);
@@ -738,6 +742,7 @@ impl super::SavedComponents {
             })
             .copied()
             .collect::<Vec<_>>();
+        t.settle(&mut samples);
         samples.sort_by_key(|s| s.priority);
         Some(samples)
     }
@@ -929,11 +934,19 @@ impl AnimationTracks {
             }
         }
         let key = actor.contributes();
+        let fades = match key {
+            Some(_) => self.leave(priority, flags, &ticket.change),
+            None => Vec::new(),
+        };
         self.replace(priority, Some(actor), key);
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
             Self::apply_ticket(&mut self.samples, priority, &ticket);
             ticket.begin();
             track.sacs = Some(ticket);
+            if !fades.is_empty() {
+                fade::publish(&fades, &mut self.samples, priority);
+                track.fades = fades;
+            }
         }
     }
 
@@ -1051,6 +1064,10 @@ impl AnimationTracks {
                     priority,
                     &mut self.playback.fired,
                 );
+            }
+            if !track.fades.is_empty() {
+                fade::advance(&mut track.fades, seconds);
+                fade::publish(&track.fades, &mut self.samples, priority);
             }
             let Some(actor) = &mut track.current else {
                 if track

@@ -140,7 +140,17 @@ impl AnimationTracks {
             return;
         }
         let share = |sample: &SimSampleV1| sample.mask.key().map_or(1., mask_share);
-        if let Some(step) = mix(&self.samples, steps, share) {
+        // A clip carries its owner in full from its start, also while the one
+        // before it still shows.
+        let mut settled = Vec::new();
+        let samples = if self.fades() {
+            settled.extend_from_slice(&self.samples);
+            self.settle(&mut settled);
+            &settled[..]
+        } else {
+            &self.samples[..]
+        };
+        if let Some(step) = mix(samples, steps, share) {
             let before = self.playback.carried.unwrap_or(STILL);
             self.playback.carried = Some(before.compose_child(step));
         }
