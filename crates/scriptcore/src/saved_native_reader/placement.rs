@@ -170,6 +170,16 @@ fn shown(stage: &'static str) -> bool {
     })
 }
 
+/// Counts a rejection that has no line of its own.
+#[cfg(native_stubs)]
+fn count_rejected(stage: &'static str) {
+    REJECTED.with_borrow_mut(|tally| {
+        if let Some(tally) = tally {
+            tally.count(stage);
+        }
+    });
+}
+
 /// Name the rule that rejected one position.
 #[cfg(native_stubs)]
 pub(super) fn trace_rejected(stage: &'static str, detail: impl FnOnce() -> String) {

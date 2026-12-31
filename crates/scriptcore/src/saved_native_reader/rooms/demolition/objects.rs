@@ -123,7 +123,7 @@ impl Removal {
         }
         reader.room_markers.clear_building(id, &self.owners);
         reader.portal_edits.clear_building(id);
-        reader.floor_features.remove(&id);
+        reader.floor_features.get_mut().remove(&id);
         reader.map_tag_lots.remove(&id);
         reader.routes.cache = Default::default();
         reader.terrain_surfaces = Default::default();

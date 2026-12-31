@@ -425,7 +425,7 @@ fn saved_world_drops_and_decays_leaves_on_every_lot() -> Result<()> {
     reader.set_components(&saved.objects)?;
     let covered = || {
         let readers = crate::saved_native_reader::READERS.lock().unwrap();
-        let grids = &readers.active.as_ref().unwrap().floor_features;
+        let grids = readers.active.as_ref().unwrap().floor_features.borrow();
         lots.iter()
             .filter(|id| {
                 grids
