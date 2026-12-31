@@ -234,6 +234,8 @@ pub(crate) struct CandidateData<'a> {
     pub(super) placements: std::rc::Rc<placement::PlacementCache>,
     #[cfg(native_stubs)]
     pub(super) walls: std::rc::Rc<area_queries::WallCache>,
+    #[cfg(native_stubs)]
+    pub(super) sectors: std::rc::Rc<area_queries::SectorCache>,
     /// Answers of `placement::idle_in_slot` by object.
     #[cfg(native_stubs)]
     pub(super) idle: std::rc::Rc<placement::IdleCache>,
@@ -260,6 +262,8 @@ impl<'a> SavedSearchWorld<'a> {
             placements: Default::default(),
             #[cfg(native_stubs)]
             walls: Default::default(),
+            #[cfg(native_stubs)]
+            sectors: Default::default(),
             #[cfg(native_stubs)]
             idle: Default::default(),
             #[cfg(native_stubs)]

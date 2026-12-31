@@ -72,6 +72,11 @@ pub(crate) fn overlap(first: &[Point], a: [f32; 4], second: &[Point], b: [f32; 4
     {
         return false;
     }
+    // The corner tests are cheap and settle most pairs of which one outline
+    // lies within the other.
+    if inside(second, first[0]) || inside(first, second[0]) {
+        return true;
+    }
     let tolerance = ((a[2] - a[0]).min(b[2] - b[0]) * 0.001).max(f32::EPSILON);
     for (&p, &q) in first.iter().zip(first.iter().cycle().skip(1)) {
         for (&r, &s) in second.iter().zip(second.iter().cycle().skip(1)) {
@@ -80,5 +85,5 @@ pub(crate) fn overlap(first: &[Point], a: [f32; 4], second: &[Point], b: [f32; 4
             }
         }
     }
-    inside(second, first[0]) || inside(first, second[0]) || cyclic_match(first, second)
+    cyclic_match(first, second)
 }
