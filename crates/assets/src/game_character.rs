@@ -12,7 +12,7 @@ use oh_formats::{
     },
     sim_presets, types,
 };
-use oh_vfs::Vfs;
+use oh_vfs::{Absent, Vfs};
 
 use crate::{
     animation::name_instance,
@@ -51,6 +51,23 @@ pub struct ClothingFabric {
     pub tiling: [f32; 2],
 }
 
+fn is_image(vfs: &Vfs, key: Tgi) -> bool {
+    key.type_id == types::DDS && vfs.find(&key).is_some()
+}
+
+/// The picture of an overlay or a stencil of clothing. The original passes over
+/// a `DrawImage` step without its picture and draws the other steps, so the log
+/// names the layer once and the clothing goes without it.
+pub fn drawn_layer(vfs: &Vfs, key: Tgi) -> Option<Tgi> {
+    let installed = is_image(vfs, key);
+    if !installed {
+        oh_vfs::log_once(format!(
+            "clothing layer skipped: {key} is not an installed picture"
+        ));
+    }
+    installed.then_some(key)
+}
+
 /// Resolves available color operations and image keys from installed clothing templates.
 pub fn clothing(vfs: &Vfs, material: &Complate) -> Result<Option<Clothing>> {
     let Some(slots) = material.clothing_patterns() else {
@@ -61,7 +78,10 @@ pub fn clothing(vfs: &Vfs, material: &Complate) -> Result<Option<Clothing>> {
         return Ok(None);
     };
     let is_hat = material.name == "HairUniversal";
-    let overlay = (!is_hat).then(|| material.texture("Overlay")).flatten();
+    let overlay = (!is_hat)
+        .then(|| material.texture("Overlay"))
+        .flatten()
+        .and_then(|key| drawn_layer(vfs, key));
     let Some(stencils) = material.clothing_stencils() else {
         return Ok(None);
     };
@@ -69,13 +89,12 @@ pub fn clothing(vfs: &Vfs, material: &Complate) -> Result<Option<Clothing>> {
     if is_hat && !stencils.is_empty() {
         return Ok(None);
     }
-    let image_available = |key: Tgi| key.type_id == types::DDS && vfs.find(&key).is_some();
-    if ![Some(mask), Some(multiplier), overlay]
+    let stencils = stencils
         .into_iter()
-        .flatten()
-        .chain(stencils.iter().copied())
-        .all(image_available)
-    {
+        .filter_map(|key| drawn_layer(vfs, key))
+        .collect();
+    let image_available = |key: Tgi| is_image(vfs, key);
+    if ![mask, multiplier].into_iter().all(image_available) {
         return Ok(None);
     }
     let rotation = material
@@ -170,12 +189,9 @@ impl GameCharacter {
             .iter()
             .find(|part| part.category == casp::Category(3))
         {
-            for (i, blend) in self.outfit.face_blends.iter().enumerate() {
-                let Some(source) = blend.key.filter(|_| blend.weight != 0.) else {
-                    continue;
-                };
+            for (i, source, weight) in morphs::face_weights(&self.outfit) {
                 let name = format!("face_{i}");
-                spec.morphs.insert(name.clone(), blend.weight);
+                spec.morphs.insert(name.clone(), weight);
                 bindings.insert(
                     name,
                     Binding::Resource {
@@ -374,7 +390,7 @@ fn resolve_geometry_part(vfs: &Vfs, key: Tgi) -> Tgi {
 }
 
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
-    let entry = vfs.find(&key).with_context(|| format!("missing {key}"))?;
+    let entry = vfs.find(&key).ok_or(Absent(key))?;
     vfs.read(&entry).with_context(|| format!("read {key}"))
 }
 
@@ -404,5 +420,104 @@ mod tests {
         );
         assert_eq!(outfit_rig_key(0, 0x20), None);
         assert_eq!(outfit_rig_key(0x200, 0x01), None);
+    }
+
+    #[test]
+    fn clothing_goes_without_an_overlay_or_a_stencil_that_no_package_has() -> Result<()> {
+        let image = |instance| Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance,
+        };
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("clothes.package");
+        let mut writer = oh_dbpf::PackageWriter::new();
+        for present in 1..=4 {
+            writer.add(image(present), b"image", false)?;
+        }
+        std::fs::write(&path, writer.finish()?)?;
+        let sources = vec![oh_vfs::Source::new(path, 0)];
+        let vfs = Vfs::with_cache(sources, &folder.path().join("index"))?;
+        let resolve = |mask, overlay, stencil| {
+            let mut values = BTreeMap::from([
+                ("Mask".to_owned(), format!("key:{}", image(mask))),
+                ("Multiplier".to_owned(), format!("key:{}", image(2))),
+                ("Overlay".to_owned(), format!("key:{}", image(overlay))),
+                ("Stencil B".to_owned(), format!("key:{}", image(4))),
+                ("Stencil A".to_owned(), format!("key:{}", image(stencil))),
+            ]);
+            for name in ["Stencil A Enabled", "Stencil B Enabled"] {
+                values.insert(name.to_owned(), "true".to_owned());
+            }
+            let material = Complate {
+                name: "CasRgbMask".into(),
+                template: None,
+                values,
+                patterns: BTreeMap::new(),
+            };
+            clothing(&vfs, &material)
+        };
+        let whole = resolve(1, 3, 4)?.context("complete clothing")?;
+        assert_eq!(whole.overlay, Some(image(3)));
+        assert_eq!(whole.stencils, [image(4), image(4)]);
+        let part = resolve(1, 8, 9)?.context("clothing without two layers")?;
+        assert_eq!((part.mask, part.multiplier), (image(1), image(2)));
+        assert_eq!(part.overlay, None);
+        assert_eq!(part.stencils, [image(4)]);
+        assert!(resolve(9, 3, 4)?.is_none());
+        Ok(())
+    }
+
+    fn words(bytes: &mut Vec<u8>, values: &[u32]) {
+        bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    }
+
+    fn key(type_id: u32, instance: u64) -> Tgi {
+        Tgi {
+            type_id,
+            group: 0,
+            instance,
+        }
+    }
+
+    #[test]
+    fn bones_take_the_last_weight_of_a_key_with_its_sign() {
+        let (face, bond) = (key(types::FACE, 1), key(types::BONE_DELTA, 2));
+        // One region without a name and geometry, whose bones name the BOND.
+        let mut blend = Vec::new();
+        words(&mut blend, &[6]);
+        blend.push(0);
+        words(&mut blend, &[2, 1, 1, 0, 1, 0, 1f32.to_bits()]);
+        words(&mut blend, &[bond.type_id, 0, 2, 0]);
+        let mut delta = Vec::new();
+        words(&mut delta, &[3, 1, 0, 0, 1]);
+        words(&mut delta, &[2, 0, bond.type_id, 0, 44, 52]);
+        words(&mut delta, &[1, 1, 42]);
+        words(&mut delta, &[0; 10]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("face.package");
+        let mut package = oh_dbpf::PackageWriter::new();
+        package.add(face, &blend, false).unwrap();
+        package.add(bond, &delta, false).unwrap();
+        std::fs::write(&path, package.finish().unwrap()).unwrap();
+        let vfs = Vfs::with_cache(
+            vec![oh_vfs::Source::new(path, 0)],
+            &dir.path().join("index"),
+        )
+        .unwrap();
+
+        let mut sim = stand_in::tests::outfit(0x1020, &[]);
+        sim.face_blends = [0.5, -0.25]
+            .map(|weight| sim_presets::FaceBlend {
+                key: Some(face),
+                weight,
+            })
+            .into();
+        let bones = morphs::outfit_bone_morphs(&vfs, &sim);
+        assert!(bones.issues.is_empty(), "{:?}", bones.issues);
+        let weights: Vec<_> = bones.adjustments.iter().map(|row| row.weight).collect();
+        assert_eq!(weights, [-0.25]);
+        assert_eq!(morphs::face_weights(&sim), [(0, face, -0.25)]);
     }
 }

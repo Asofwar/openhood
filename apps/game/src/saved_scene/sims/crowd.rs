@@ -180,7 +180,8 @@ impl Look {
 struct Failure {
     guid: u64,
     tries: u32,
-    again: Instant,
+    /// When to try again; never for a resource that no package has.
+    again: Option<Instant>,
 }
 
 /// The colors of the Sims of one lot, and those in the making.
@@ -220,7 +221,14 @@ impl Crowd {
     fn pauses(&self, handle: u32, guid: u64) -> bool {
         self.failures
             .get(&handle)
-            .is_some_and(|f| f.guid == guid && Instant::now() < f.again)
+            .is_some_and(|f| f.guid == guid && f.again.map_or(true, |at| Instant::now() < at))
+    }
+
+    /// Whether another attempt cannot give this Sim more than it has.
+    fn is_final(&self, handle: u32) -> bool {
+        self.failures
+            .get(&handle)
+            .is_some_and(|f| f.again.is_none())
     }
 
     pub fn failed(&self, handle: u32) -> bool {
@@ -235,8 +243,10 @@ impl Crowd {
     pub fn fail(&mut self, (handle, guid): (u32, u64), error: &anyhow::Error) {
         let old = self.failures.remove(&handle).filter(|f| f.guid == guid);
         let tries = old.map_or(0, |failure| failure.tries);
+        let absent = is_absent(error);
         if self.reported.insert(handle) {
-            eprintln!("Sim {guid:016X} cannot be dressed, trying again later: {error:#}");
+            let next = if absent { "" } else { ", trying again later" };
+            eprintln!("Sim {guid:016X} cannot be dressed{next}: {error:#}");
         }
         let full = is_full(error);
         let pause = if full {
@@ -249,7 +259,7 @@ impl Crowd {
             Failure {
                 guid,
                 tries: tries + u32::from(!full),
-                again: Instant::now() + pause,
+                again: (!absent).then(|| Instant::now() + pause),
             },
         );
     }
@@ -445,10 +455,12 @@ impl Crowd {
             .zip(needs.iter().zip(&highest))
             .filter(|(handle, (need, &level))| {
                 let raise = self.looks[handle].level > level && need.seen;
-                let mend = self.failed(**handle);
+                // The detail can return even if a map stays away for good.
+                let last = self.is_final(**handle);
+                let mend = self.failed(**handle) && !last;
                 guid(**handle).is_some_and(|guid| {
                     (raise || mend)
-                        && !self.pauses(**handle, guid)
+                        && (last || !self.pauses(**handle, guid))
                         && !self.works_on(**handle, guid)
                 })
             })
@@ -518,7 +530,7 @@ impl Crowd {
     #[cfg(test)]
     pub fn retry_now(&mut self) {
         for failure in self.failures.values_mut() {
-            failure.again = Instant::now();
+            failure.again = Some(Instant::now());
         }
     }
 
@@ -699,5 +711,63 @@ mod tests {
             ..at(500.)
         };
         assert_eq!(plan(&[foreign, at(1.)], 0), [0, 3]);
+    }
+
+    #[test]
+    fn a_resource_that_no_package_has_is_not_looked_for_again() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("empty.package");
+        std::fs::write(&path, oh_dbpf::PackageWriter::new().finish()?)?;
+        let vfs = Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        let key = Tgi {
+            type_id: oh_formats::types::DDS,
+            group: 0,
+            instance: 1,
+        };
+        let absent = read(&vfs, key).unwrap_err().context("a map of the Sim");
+        let mut crowd = Crowd::default();
+        crowd.fail((1, 5), &absent);
+        crowd.fail((2, 6), &anyhow::anyhow!("the card was busy"));
+        assert!(crowd.is_final(1) && !crowd.is_final(2));
+        assert!(!crowd.lacks(1, 5));
+        // Another Sim under the same handle gets its own attempt.
+        assert!(crowd.lacks(1, 7));
+        Ok(())
+    }
+
+    #[test]
+    fn an_outfit_that_names_absent_resources_is_not_composed_again() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("empty.package");
+        std::fs::write(&path, oh_dbpf::PackageWriter::new().finish()?)?;
+        let vfs = Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        let key = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: 1,
+        };
+        let mut sim = crate::saved_scene::sims::parts_test::appearance()?.character;
+        sim.outfit.appearance.skin_tone = Some(key(oh_formats::types::TONE));
+        let image = key(oh_formats::types::DDS);
+        let hair = oh_assets::game_character::Hair {
+            diffuse: image,
+            control: image,
+            colors: [[0.5; 3]; 4],
+        };
+        let paint = oh_ui::character_material::CharacterPaint(&vfs);
+        let errors = [
+            ("tone", sim.skin_tone(&vfs).err()),
+            (
+                "part",
+                sim.animal_body(&vfs, key(oh_formats::types::CASP)).err(),
+            ),
+            ("image", paint.prepare_hair(&hair).err()),
+        ];
+        for (name, error) in errors {
+            let mut crowd = Crowd::default();
+            crowd.fail((1, 5), &error.context(name)?);
+            assert!(crowd.is_final(1), "{name}");
+        }
+        Ok(())
     }
 }

@@ -902,6 +902,8 @@ pub(super) fn portal_endpoint_on_lot(
     Ok(oh_formats::lot_routing::PortalEndpoint { x, z, level })
 }
 
+pub(crate) mod streams;
+use streams::LotStreams;
 pub(super) mod terrain;
 pub(super) use terrain::lot_surface;
 
@@ -1045,25 +1047,25 @@ fn lot_description_bytes(
     package: &oh_dbpf::Package,
     lot_id: u64,
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
-    read_lot_resource(
-        package,
-        Tgi {
-            type_id: types::LDES,
-            group: 0,
-            instance: lot_id,
-        },
-    )
+    read_lot_resource(package, lot_description_key(lot_id))
+}
+
+fn lot_description_key(lot_id: u64) -> Tgi {
+    Tgi {
+        type_id: types::LDES,
+        group: 0,
+        instance: lot_id,
+    }
 }
 
 fn lot_ground_with(
-    package: &oh_dbpf::Package,
+    package: &impl LotStreams,
     lot_id: u64,
     desc: &lot::Description<'_>,
     [x, z]: [f32; 2],
 ) -> Result<f32> {
     use lot::floors;
 
-    let read = |key| read_lot_resource(package, key);
     let [lowest, highest] = desc.level_range;
     ensure!(lowest <= 0 && 0 <= highest, "lot has no level 0");
     let footprint = SavedLotFootprint {
@@ -1091,7 +1093,7 @@ fn lot_ground_with(
     if !(0.0..=width).contains(&local[0]) || !(0.0..=depth).contains(&local[1]) {
         return Ok(OUTSIDE_LOT_FLOOR);
     }
-    let heights_bytes = read(floors::height_grid_key(lot_id))?;
+    let heights_bytes = package.resource(floors::height_grid_key(lot_id))?;
     let heights = floors::HeightGrid::parse(&heights_bytes)?;
     let floor = heights
         .height(local, u32::try_from(-lowest)?)
@@ -1106,18 +1108,19 @@ const OUTSIDE_LOT_FLOOR: f32 = -100.0;
 /// raised by `0.1875` at fountains. `kind` returns the catalog foundation
 /// kind for a product or `None` if the product is missing.
 pub(super) fn lot_terrain_height(
-    package: &oh_dbpf::Package,
+    package: &impl LotStreams,
     lot_id: u64,
     [x, z]: [f32; 2],
     kind: &mut dyn FnMut(i32) -> Result<Option<u32>>,
 ) -> Result<f32> {
-    let ldes = lot_description_bytes(package, lot_id)?;
+    let ldes = package.resource(lot_description_key(lot_id))?;
     let desc = lot::parse_description(&ldes)?;
     let height = lot_ground_with(package, lot_id, &desc, [x, z])?;
     // A lot without the layer keeps the empty one TS3W builds at load.
-    let Ok(bytes) = read_lot_resource(package, lot::floors::deck_foundation_key(lot_id)) else {
+    let Ok(bytes) = package.resource(lot::floors::deck_foundation_key(lot_id)) else {
         return Ok(height);
     };
+    let bytes = std::borrow::Cow::Borrowed(&**bytes);
     let bytes = deck_bytes(bytes, desc.dimensions, desc.level_range, desc.version)?;
     let layer = lot::floors::DeckFoundationLayer::parse(&bytes)?;
     let footprint = SavedLotFootprint {
