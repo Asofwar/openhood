@@ -198,6 +198,15 @@ struct Attempt {
     plan_trace: String,
     /// The owner of the shape that a refused search could not read.
     unreadable: Option<u64>,
+    /// The moved goal that a finished call publishes.
+    goal: Option<(usize, GoalLocation)>,
+}
+
+/// A plan of a pass that guessed answers of the scripts.
+pub(crate) struct GuessedPlan {
+    route: crate::saved_routes::PlanSnapshot,
+    random: NativeRandom,
+    attempt: Attempt,
 }
 
 impl Attempt {
@@ -207,6 +216,7 @@ impl Attempt {
             stage,
             plan_trace: String::new(),
             unreadable: None,
+            goal: None,
         }
     }
 
@@ -284,15 +294,10 @@ fn search_world(
     });
     let stage = world.last_stage();
     let unreadable = outcome.err().and_then(|_| unreadable::owner());
+    let mut moved = goal.zip(world.adjustment.into_inner());
     // Probes and interrupted callback passes only observe committed edits.
     if calls.is_some_and(PortalCalls::finished) {
-        if let (Some(ordinal), Some(value)) = (goal, world.adjustment.into_inner()) {
-            reader
-                .routes
-                .goal_locations
-                .borrow_mut()
-                .insert(ordinal, value);
-        }
+        publish_goal(reader, moved.take());
     }
     let mut plan_trace = world
         .plan_trace
@@ -306,6 +311,14 @@ fn search_world(
         stage,
         plan_trace,
         unreadable,
+        goal: moved,
+    }
+}
+
+fn publish_goal(reader: &Reader, moved: Option<(usize, GoalLocation)>) {
+    if let Some((ordinal, value)) = moved {
+        let mut goals = reader.routes.goal_locations.borrow_mut();
+        goals.insert(ordinal, value);
     }
 }
 
@@ -377,16 +390,24 @@ fn run_plan(
             }
         }
     };
-    let mut attempt = search(
-        reader,
-        package,
-        route.filter_copy(),
-        route.goal_ordinal(),
-        &mut random,
-        Some(calls),
-        reader.routes.trace.is_some(),
-        |search| run(&mut route, search),
-    );
+    let mut attempt = if let Some(plan) = calls.confirmed(super::READERS.writes()) {
+        route.restore(plan.route);
+        random = plan.random;
+        let mut attempt = plan.attempt;
+        publish_goal(reader, attempt.goal.take());
+        attempt
+    } else {
+        search(
+            reader,
+            package,
+            route.filter_copy(),
+            route.goal_ordinal(),
+            &mut random,
+            Some(calls),
+            reader.routes.trace.is_some(),
+            |search| run(&mut route, search),
+        )
+    };
     let refused = attempt.outcome.is_err() && calls.pending().is_none();
     let refused_stage = if calls.finished() {
         attempt.stage
@@ -429,8 +450,18 @@ fn run_plan(
     if calls.finished() {
         *reader.routes.random.borrow_mut() = random;
     } else {
+        let guessed = route.snapshot();
         route.restore(previous);
         if calls.pending().is_some() {
+            // A refused plan runs again, which names its cause.
+            if attempt.outcome.is_ok() {
+                let plan = GuessedPlan {
+                    route: guessed,
+                    random,
+                    attempt,
+                };
+                calls.keep(plan, super::READERS.writes());
+            }
             return Err(Unsupported);
         }
         attempt.outcome = Err(Unsupported);
@@ -825,9 +856,87 @@ pub(super) mod tests {
         check(Some(&calls), &original);
         check(None, &moved);
         reader.routes.goal_locations.get_mut().remove(&17);
+        check_guessed_plans(reader, handle);
         super::direct_test::check(reader, handle, target);
         reader.routing = None;
         reader.payloads[slot] = previous;
+    }
+
+    /// A plan made with guesses is the answer once every guess proved right
+    /// and nobody took the reader meanwhile. Else the pass runs again, which
+    /// is refused here without a package.
+    fn check_guessed_plans(reader: &Reader, handle: u32) {
+        let door = PortalQuery {
+            lot: 6,
+            router: 2,
+            owner: 17,
+            from: 11,
+            to: 9,
+            initially_locked: true,
+        };
+        let moved = GoalLocation::from_goal(&oh_formats::save_native::route::RouteGoal {
+            destination_version: 4,
+            destinations: Vec::new(),
+            trailing_word: 0,
+            trailing_objects: [99, 0],
+            trailing_values: Vec::new(),
+        });
+        let planned = crate::route_plan::result_with_status(16);
+        // The answers of the scripts, the reader acquisitions after the pass
+        // with that of the next one, and whether the plan is kept.
+        for (first, second, acquired, kept) in [
+            (1, 1, 1, true),
+            (1, 1, 2, false),
+            (1, 2, 1, false),
+            (2, 1, 1, false),
+        ] {
+            let mut calls = PortalCalls::new(1);
+            let disabled = |calls: &mut PortalCalls| calls.disabled().collect::<Vec<_>>();
+            assert_eq!(calls.query(door), Ok(1));
+            assert_eq!(calls.query(door), Ok(1));
+            let plan = || {
+                let Some(Some(SavedPayload::Route(route))) =
+                    reader.payloads.get(reader.object_handles[&handle])
+                else {
+                    unreachable!("a route");
+                };
+                GuessedPlan {
+                    route: route.borrow().snapshot(),
+                    random: NativeRandom::new(77),
+                    attempt: Attempt {
+                        outcome: Ok(planned),
+                        goal: Some((17, moved.clone())),
+                        ..Attempt::unavailable("kept")
+                    },
+                }
+            };
+            let random = reader.routes.random.borrow().clone();
+            let writes = super::super::READERS.writes();
+            calls.keep(plan(), writes.wrapping_sub(acquired));
+            let mut answers = [first, second].into_iter();
+            calls.answer(|_| Ok(answers.next().unwrap()), || true);
+            let outcome = run_plan(reader, None, handle, Request::Plan, &calls);
+            assert_eq!(outcome.ok(), kept.then_some(planned));
+            assert_eq!(calls.finished(), kept);
+            assert!(disabled(&mut calls).is_empty());
+            let goal = reader.routes.goal_locations.borrow_mut().remove(&17);
+            assert_eq!(goal, kept.then(|| moved.clone()));
+            let used = reader.routes.random.replace(random);
+            assert_eq!(
+                format!("{used:?}") == format!("{:?}", NativeRandom::new(77)),
+                kept
+            );
+
+            // A guess outside the states stops its pass, which is no plan.
+            let mut calls = PortalCalls::new(1);
+            assert_eq!(calls.query(door), Ok(1));
+            calls.answer(|_| Ok(0), || true);
+            assert_eq!(calls.query(door), Ok(0));
+            assert!(calls.query(door).is_err());
+            calls.keep(plan(), writes.wrapping_sub(1));
+            calls.answer(|_| Ok(0), || true);
+            assert!(calls.confirmed(writes).is_none());
+        }
     }
 
     /// Uses the active reader from the exclusive mount test.
@@ -1045,6 +1154,7 @@ pub(super) mod tests {
                     stage: "start.level",
                     plan_trace: String::new(),
                     unreadable: None,
+                    goal: None,
                 },
             );
         }
