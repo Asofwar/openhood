@@ -420,7 +420,7 @@ pub(in crate::saved_native_reader) fn clear_at(
             height: 0.,
             ignored: &[],
         };
-        let mut hits = Vec::new();
+        let (mut hits, bodies) = (Vec::new(), std::cell::OnceCell::new());
         for delta in areas.placement_levels(5) {
             let level = base.checked_add(i32::from(delta)).ok_or(Unsupported)?;
             for (points, mask, _) in areas.placement_outlines(i32::from(delta), 5) {
@@ -443,7 +443,7 @@ pub(in crate::saved_native_reader) fn clear_at(
                         continue;
                     }
                     if let Some(limits) = bounds(&polygon) {
-                        super::neighbours::tile_sims(r, lot, level, limits, &mut hits)?;
+                        super::neighbours::tile_sims(r, &bodies, lot, level, limits, &mut hits)?;
                         hits.extend(world.lot_placement_ids(id, &polygon, level)?);
                     }
                 }
