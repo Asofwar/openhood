@@ -4,7 +4,6 @@
 //! The original chooses the texture size of a Sim by distance. Its best quality
 //! uses the full size up to 50 m, 512 up to 100 m and 128 beyond.
 use std::{
-    cell::{Cell, RefCell},
     collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
@@ -13,7 +12,7 @@ use std::{
 use oh_render::{character_material::ComposedMaterial, preview::CameraView};
 
 use super::{
-    dresser::{is_full, Dresser, Work, WORKERS},
+    dresser::{is_full, Done, Dresser, Fetch, Work, WORKERS},
     materials::{Appearance, Colors, Outfit},
     portrait::Packed,
     *,
@@ -203,42 +202,16 @@ pub(super) struct Crowd {
     foreign: usize,
 }
 
-/// Which models a frame asks for: one, so that copying it stays short, and
-/// only when a worker is free.
-pub(super) struct Asking<'a> {
-    crowd: &'a Crowd,
-    left: Cell<usize>,
-    pub asked: RefCell<BTreeSet<u32>>,
-}
-
-impl Asking<'_> {
-    /// Whether the model of this Sim is not needed now.
-    pub fn declines(&self, handle: u32, guid: u64) -> bool {
-        if self.crowd.dresser.works_on(handle, guid)
-            || self.crowd.pauses(handle, guid)
-            || self.left.get() == 0
-        {
-            return true;
-        }
-        self.left.set(self.left.get() - 1);
-        self.asked.borrow_mut().insert(handle);
-        false
-    }
-}
-
 impl Crowd {
-    pub fn asking(&self, colors: Option<&Compositor>) -> Asking<'_> {
-        let room = colors.map_or(true, |colors| self.has_room(colors));
-        Asking {
-            crowd: self,
-            left: Cell::new(usize::from(room)),
-            asked: RefCell::default(),
-        }
+    /// Whether the model of this Sim, which is not resident, can be asked for
+    /// now.
+    pub fn lacks(&self, handle: u32, guid: u64) -> bool {
+        !self.works_on(handle, guid) && !self.pauses(handle, guid)
     }
 
     /// Whether another Sim can be composed next to those in the making.
     /// Without room it waits until the others are reduced.
-    fn has_room(&self, colors: &Compositor) -> bool {
+    pub fn has_room(&self, colors: &Compositor) -> bool {
         let busy = WORKERS - self.dresser.free();
         busy < WORKERS && (has_room(colors, busy + 1) || (busy == 0 && self.crammed))
     }
@@ -288,10 +261,23 @@ impl Crowd {
         }
     }
 
+    /// Reads a new model on a worker, which then keeps its place for the
+    /// colors.
+    pub fn fetch(
+        &mut self,
+        id: (u32, u64),
+        fetch: Fetch,
+        lot: &OpenLot,
+        gpu: Gpu<'_>,
+        colors: &Arc<Compositor>,
+    ) {
+        self.run(id, Work::Fetch(fetch), lot, gpu, colors);
+    }
+
     pub fn start(
         &mut self,
         id: (u32, u64),
-        packed: Packed,
+        packed: Box<Packed>,
         lot: &OpenLot,
         gpu: Gpu<'_>,
         colors: &Arc<Compositor>,
@@ -301,7 +287,7 @@ impl Crowd {
             let cached = tcc::lookup(outfit, [u32::MAX; 2]).map(|colors| (colors, true));
             cached.or_else(|| Some((self.worn(outfit)?, false)))
         });
-        let work = Work::New(Box::new(packed), ready);
+        let work = Work::New(packed, ready);
         self.run(id, work, lot, gpu, colors);
     }
 
@@ -328,11 +314,11 @@ impl Crowd {
             .map(|(_, look)| look.colors.clone())
     }
 
-    /// Takes the next finished Sim that is still wanted.
+    /// Takes the next finished work for a Sim that is still wanted.
     pub fn take(
         &mut self,
         wanted: impl Fn(u32, u64) -> bool,
-    ) -> Option<((u32, u64), Result<super::dresser::Dressed>)> {
+    ) -> Option<((u32, u64), Result<Done>)> {
         while let Some((id, result)) = self.dresser.take() {
             if wanted(id.0, id.1) {
                 return Some((id, result));

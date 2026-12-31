@@ -1936,13 +1936,14 @@ impl SavedSceneRenderer {
         sims.publish_models(models);
         let lots = &self.lots;
         let loaded = self.portraits.refresh(
-            // SAFETY: the worker keeps the DLL loaded and the list alive.
-            |need, sink, context| unsafe {
+            subjects,
+            // SAFETY: Mono keeps the DLL loaded, the call borrows the list.
+            move |sims, context| unsafe {
                 (sources.portrait_sims)(
-                    subjects.as_ptr(),
-                    subjects.len(),
-                    Some(need),
-                    Some(sink),
+                    sims.as_ptr(),
+                    sims.len(),
+                    Some(sims::need_model),
+                    Some(sims::accept),
                     context,
                 )
             },
@@ -2104,6 +2105,10 @@ impl SavedSceneRenderer {
         };
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         sims.pool_surface = live.map(|(sources, _)| sources.pool_surface);
+        sims.urgent.clear();
+        if let Some(viewport) = &viewport {
+            sims.urgent.extend(&viewport.portrait_subjects);
+        }
         let focus = sims.prepare(
             live.map(|(sources, _)| sources.sims),
             lot_id,

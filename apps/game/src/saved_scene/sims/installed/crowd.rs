@@ -1,4 +1,6 @@
 //! What the composed colors of a crowd cost, measured on the Sims of a save.
+use std::sync::{Mutex, RwLock};
+
 use super::*;
 
 /// Sims of the save, assembled once. The world has fewer than the largest
@@ -128,12 +130,10 @@ struct Extra {
     place: [f32; 3],
 }
 
-thread_local! {
-    static CAST: std::cell::RefCell<Option<Cast>> = const { std::cell::RefCell::new(None) };
-    /// The longest time in which one model was sent.
-    static MODELS: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
-    static CROWD: std::cell::RefCell<Vec<Extra>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+static CAST: RwLock<Option<Cast>> = RwLock::new(None);
+/// The longest time in which one model was sent.
+static MODELS: Mutex<Duration> = Mutex::new(Duration::ZERO);
+static CROWD: RwLock<Vec<Extra>> = RwLock::new(Vec::new());
 
 extern "system" fn visit(
     _: u64,
@@ -144,38 +144,39 @@ extern "system" fn visit(
     let (Some(need), Some(sink)) = (need, sink) else {
         return -1;
     };
-    CAST.with_borrow(|cast| {
-        let Some(cast) = cast else { return -1 };
-        CROWD.with_borrow(|crowd| {
-            for extra in crowd {
-                let actor = |model| SimActorV2 {
-                    guid: extra.guid,
-                    handle: extra.handle,
-                    level: 0,
-                    world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], extra.place],
-                    status: abi::READY,
-                    samples: [].as_slice().into(),
-                    model,
-                };
-                if need(context, extra.guid, extra.handle) == 0 {
-                    sink(context, &actor(std::ptr::null()));
-                    continue;
-                }
-                let (character, bytes, scene, rig) = &cast.sims[extra.look % cast.sims.len()];
-                let vfs = cast.server.vfs();
-                let start = Instant::now();
-                let sent = abi::with_model(character, bytes, scene, Some(*rig), vfs, |model| {
-                    sink(context, &actor(model));
-                });
-                MODELS.set(MODELS.get().max(start.elapsed()));
-                if let Err(error) = sent {
-                    eprintln!("crowd: {error:#}");
-                    return -1;
-                }
-            }
-            crowd.len() as i32
-        })
-    })
+    // The frames and the workers read at the same time.
+    let cast = CAST.read().unwrap();
+    let Some(cast) = &*cast else { return -1 };
+    let crowd = CROWD.read().unwrap().clone();
+    for extra in &crowd {
+        let actor = |model| SimActorV2 {
+            guid: extra.guid,
+            handle: extra.handle,
+            level: 0,
+            world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], extra.place],
+            status: abi::READY,
+            samples: [].as_slice().into(),
+            model,
+        };
+        if need(context, extra.guid, extra.handle) == 0 {
+            sink(context, &actor(std::ptr::null()));
+            continue;
+        }
+        let (character, bytes, scene, rig) = &cast.sims[extra.look % cast.sims.len()];
+        let vfs = cast.server.vfs();
+        let start = Instant::now();
+        let sent = abi::with_model(character, bytes, scene, Some(*rig), vfs, |model| {
+            sink(context, &actor(model));
+        });
+        let took = start.elapsed();
+        let mut longest = MODELS.lock().unwrap();
+        *longest = took.max(*longest);
+        if let Err(error) = sent {
+            eprintln!("crowd: {error:#}");
+            return -1;
+        }
+    }
+    crowd.len() as i32
 }
 
 /// Time of the frames as the crowd grows, changes clothes and leaves.
@@ -189,7 +190,7 @@ fn frames_with_a_crowd() -> Result<()> {
         group: 0,
         instance: u64::from_str_radix(&env::var("OPENHOOD_TEST_LOT")?, 16)?,
     };
-    CAST.set(Some(Cast::open()?));
+    *CAST.write().unwrap() = Some(Cast::open()?);
     let render = super::super::super::SavedSceneRenderer::open()?;
     let gpu = (&render.device, &render.queue);
     for budget in [
@@ -211,7 +212,7 @@ fn frames_with_a_crowd() -> Result<()> {
         scene.impatient = true;
         let mut peak = 0;
         let mut run = |lot: &mut OpenLot, name: &str, crowd: &[Extra]| -> Result<()> {
-            CROWD.set(crowd.to_vec());
+            *CROWD.write().unwrap() = crowd.to_vec();
             let start = Instant::now();
             let (mut frames, mut calm, mut ready) = (Vec::new(), 0, None);
             while calm < 5 {
@@ -249,7 +250,7 @@ fn frames_with_a_crowd() -> Result<()> {
                 frames[frames.len() * 99 / 100],
                 frames[frames.len() - 1],
                 frames.len(),
-                MODELS.take(),
+                std::mem::take(&mut *MODELS.lock().unwrap()),
                 colors.resident_bytes() >> 20,
                 peak >> 20,
                 [count(0), count(1), count(2), count(3)]
