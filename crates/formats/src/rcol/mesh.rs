@@ -58,6 +58,8 @@ impl Blend {
         Some(match shader {
             super::PHONG_ALPHA_SHADER => Self::Alpha,
             super::GLASS_FOR_OBJECTS_SHADER => Self::Glass { diffuse },
+            // Its reflection is not drawn, so the pane is clear.
+            super::GLASS_FOR_RABBIT_HOLES_SHADER => Self::Glass { diffuse: [0.; 4] },
             super::ADDITIVE_SHADER => Self::Glow {
                 diffuse,
                 contour: 1.,

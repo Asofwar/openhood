@@ -397,7 +397,7 @@ impl Material {
             } else if kind == 1 {
                 match (&mut surface.blend, parameter) {
                     (Some(Blend::Glass { diffuse } | Blend::Glow { diffuse, .. }), DIFFUSE)
-                        if words >= 3 =>
+                        if words >= 3 && shader != super::GLASS_FOR_RABBIT_HOLES_SHADER =>
                     {
                         read_components(&mut value, &mut diffuse[..words.min(4)])?
                     }
