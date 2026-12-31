@@ -18,6 +18,10 @@ pub enum Playback {
 #[serde(deny_unknown_fields)]
 struct Key<T> {
     time: f32,
+    /// When the way from the key before starts: until then that key holds.
+    /// Authored clips leave it out and use the whole gap.
+    #[serde(skip)]
+    start: f32,
     value: T,
 }
 
@@ -161,6 +165,7 @@ impl Clip {
     }
 
     /// Samples linear translation and scale and shortest-arc quaternion rotation.
+    /// A resource key holds until the last frame before the next one.
     pub fn sample(&self, skeleton: &Skeleton, time: f32, playback: Playback) -> Result<Pose> {
         let mut local: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
         self.sample_onto(skeleton, time, playback, &mut local)?;
@@ -237,9 +242,20 @@ fn time_keys<T, U>(
     convert: impl Fn(T) -> U,
 ) -> Vec<Key<U>> {
     keys.into_iter()
-        .map(|key| Key {
-            time: f32::from(key.frame) * frame_step,
-            value: convert(key.value),
+        .map(|key| {
+            let time = f32::from(key.frame) * frame_step;
+            // The rule of root motion: only the frame before a key leads to
+            // it, and bit 7 suppresses that too.
+            let start = if key.flags & 0x80 == 0 {
+                f32::from(key.frame.saturating_sub(1)) * frame_step
+            } else {
+                time
+            };
+            Key {
+                time,
+                start,
+                value: convert(key.value),
+            }
         })
         .collect()
 }
@@ -267,9 +283,13 @@ fn sample<T: Copy>(
     }
     let next = keys.partition_point(|key| key.time <= time);
     let left = &keys[next.saturating_sub(1)];
-    let right = keys.get(next).unwrap_or(left);
-    let amount = if right.time > left.time {
-        (time - left.time) / (right.time - left.time)
+    let right = keys
+        .get(next)
+        .filter(|key| key.start <= time)
+        .unwrap_or(left);
+    let start = right.start.max(left.time);
+    let amount = if right.time > start {
+        (time - start) / (right.time - start)
     } else {
         0.
     };

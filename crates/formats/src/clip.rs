@@ -29,7 +29,7 @@ pub enum Error {
 pub struct Key<T> {
     pub frame: u16,
     /// Original sign and interpolation flags. Bit 7 suppresses the transition
-    /// to this key when sampling root motion.
+    /// to this key when sampling.
     pub flags: u16,
     pub value: T,
 }

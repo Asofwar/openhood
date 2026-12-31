@@ -85,6 +85,19 @@ struct Orbit {
     yaw: f32,
 }
 
+/// The lowest and highest slope of a view at its distance, and the slope at
+/// which the eye stops and only the view goes up.
+pub(super) fn pitch_limits(tuning: &CameraTuning, view: &SavedCameraView) -> Option<[f32; 3]> {
+    let limits = Limits::read(tuning)?;
+    let Angles { down, up, horizon } = limits.at(separation(view.eye, view.target));
+    let up = if limits.look_at_sky {
+        up
+    } else {
+        up.min(horizon)
+    };
+    Some([down, up, horizon])
+}
+
 pub(super) fn separation(eye: [f32; 3], point: [f32; 3]) -> f32 {
     let [x, y, z]: [f32; 3] = std::array::from_fn(|i| point[i] - eye[i]);
     (z * z + y * y + x * x).sqrt()
@@ -239,6 +252,26 @@ impl Transition {
     pub(super) fn clear_sky(&mut self) {
         self.sky = None;
     }
+
+    /// Goes on from a view that the player chose. It has the distance to the
+    /// orbit centre, but above the horizon its target is not that centre.
+    pub(super) fn see(&mut self, view: SavedCameraView, tuning: Option<&CameraTuning>) {
+        let orbit = Orbit::from_view(view, view.target);
+        self.sky = orbit
+            .zip(tuning.and_then(Limits::read))
+            .and_then(|(orbit, limits)| {
+                let horizon = limits.at(orbit.distance).horizon;
+                if !limits.look_at_sky || orbit.pitch - horizon <= 0.001 {
+                    return None;
+                }
+                let offset = orbit.offset(horizon);
+                Some(SkyView {
+                    centre: std::array::from_fn(|i| view.eye[i] + offset[i]),
+                    target: view.target,
+                })
+            });
+    }
+
     pub(super) fn finish(&mut self) {
         if let Some(curve) = self.curve.as_mut() {
             if curve.duration > 0. {
@@ -359,8 +392,9 @@ impl Transition {
         let [near, _, regular, map] = limits.zoom;
         let (end_distance, pitch) = match exit {
             None => {
-                if start.distance <= regular {
-                    self.return_distance = Some(start.distance);
+                // World coordinates round the distance of a view at the limit.
+                if start.distance <= regular + super::map::AT_LIMIT {
+                    self.return_distance = Some(start.distance.min(regular));
                 }
                 self.return_pitch = Some(start.pitch);
                 (map, limits.angles[3].constrain(start.pitch))
