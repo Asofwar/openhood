@@ -178,6 +178,21 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
     super::history::structure(change, paid)
 }
 
+/// Edits one stream of a lot as a tool does.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn build(lot: u64, key: Tgi, after: Vec<u8>) -> Result<bool> {
+    let package = save_resource_scope::active_package()?.context("missing lot package")?;
+    let before = bytes(&package, key)?;
+    let change = Change {
+        lot,
+        roof_tool: false,
+        stair: None,
+        streams: vec![Stream { key, before, after }],
+        rooms: BTreeSet::new(),
+    };
+    Ok(super::history::structure(change, 0.))
+}
+
 /// Brings the objects that the engine keeps for parts of the lot up to an
 /// edit. `movable` asks the script whether an owner is out of use.
 pub(super) fn settle_owners(lot: u64, movable: impl Fn(u64) -> bool) {

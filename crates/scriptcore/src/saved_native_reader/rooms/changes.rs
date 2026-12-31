@@ -85,6 +85,15 @@ impl State {
             lot.changed();
         }
     }
+
+    /// The scene reads the streams of the lot again. They hold what stands
+    /// there since the demolition, so nothing is left to clear.
+    pub(in crate::saved_native_reader) fn read_again(&mut self, id: u64) {
+        if let Some(lot) = self.0.get_mut(&id).filter(|lot| lot.cleared) {
+            lot.cleared = false;
+            lot.changed();
+        }
+    }
 }
 
 pub(crate) fn frame(id: u64, previous: u64) -> Option<Snapshot> {
