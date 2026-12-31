@@ -1,6 +1,6 @@
 //! Platforms and pools that are built, changed and taken away in play.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oh_formats::{
     catalog_foundation::FOUNTAIN,
@@ -10,12 +10,15 @@ use oh_formats::{
 use super::*;
 use crate::user_tools::PlayMode;
 use crate::{
+    catalog_products::lists,
+    display_levels,
     object_factory::test_proxies,
     route_search::{world::FULL_READS, world_candidate::OtherAreas},
     save_resource_scope::active_package,
     saved_native_reader::{
-        finish_editor_routing,
+        display_level, finish_editor_routing,
         footprints::{self, ObjectFootprint, ENABLE_CHANGED, ENABLE_UNCHANGED},
+        rooms::features,
         routes::{deck_owners, edited_lots},
         tool_edit::structure::{self, pools::POOL},
     },
@@ -828,27 +831,160 @@ fn a_pool_in_the_place_of_a_saved_fountain_keeps_its_own_owner() {
     std::fs::remove_dir_all(&slot).unwrap();
 }
 
+/// The streams of a lot, but for the lists of owners, which follow an edit.
+fn streams(lot: u64) -> BTreeMap<Tgi, Vec<u8>> {
+    let package = active_package().unwrap().unwrap();
+    let entries = package.entries().iter().filter(|entry| {
+        let key = entry.tgi;
+        let list = matches!(key.type_id, managers::POOLS_TYPE | managers::PLATFORMS_TYPE);
+        key.instance == lot && entry.has_stream() && !list
+    });
+    let streams = entries.map(|e| (e.tgi, package.read(e).unwrap().into_owned()));
+    streams.collect()
+}
+
+fn shown_levels(lot: u64) -> [i32; 2] {
+    let levels = |levels: &mut display_levels::DisplayLevels| [levels.min, levels.current];
+    display_levels::with_lot(lot, || None, levels).unwrap()
+}
+
+fn description(lot: u64) -> Vec<u8> {
+    listed(lot, types::LDES).unwrap()
+}
+
 #[test]
-#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
-fn a_pool_needs_a_level_below_the_ground() {
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn a_lot_without_a_level_below_the_ground_gets_it_with_its_pool() {
+    use crate::design::swap::{floor_product, lay_floor};
+    let _proxies = test_proxies::bind(made, removed);
+    let slot = scratch_slot("pool-on-a-flat-lot");
+    let levels = |lot| {
+        let raw = description(lot);
+        lot::parse_description(&raw).unwrap().level_range
+    };
+    let mut saved = None;
     options::with_p01(|_| {
-        let place = |depth| place_over(depth).0;
-        assert!(structure::can_dig(place(1)));
-        assert_eq!(refusals(), []);
-        let flat = |&lot: &u64| {
-            let key = Tgi {
-                type_id: types::LDES,
-                group: 0,
-                instance: lot,
-            };
-            let raw = resource(key).unwrap();
-            let description = lot::parse_description(&raw).unwrap();
-            description.level_range[0] == 0 && description.build_buy_enabled
+        // A lot that has the level only gets the pool.
+        let (dug, [x, z]) = place_over(1);
+        mode(true, dug);
+        let before = description(dug);
+        let pool = structure::pool_in(dug, &block([x, z], 3, 3));
+        assert_eq!(description(dug), before);
+        pool(false);
+        mode(false, dug);
+
+        let mut flat = lots();
+        flat.retain(|&lot| levels(lot)[0] == 0 && levels(lot)[1] > 0);
+        let (lot, [x, z]) = place_on(&flat, 0).unwrap();
+        mode(true, lot);
+        let top = levels(lot)[1];
+        let (known, walls) = (pools(lot), walls_below(lot));
+        let new = || pools(lot).into_iter().find(|owner| !known.contains(owner));
+        let before = streams(lot);
+        let height = |streams: &BTreeMap<Tgi, Vec<u8>>, layer| {
+            let raw = &streams[&floors::height_grid_key(lot)];
+            let grid = floors::HeightGrid::parse(raw).unwrap();
+            grid.vertex([x, z], layer).unwrap()
         };
-        let lot = lots().into_iter().find(flat).unwrap();
-        assert!(!structure::can_dig(lot));
+        // A floor of this session is known by its layer.
+        let product = lists::tool_default(0).unwrap();
+        let tile = [x as i32 + 5, z as i32];
+        lay_floor(lot, 0, tile, 0, Some((product, None)));
+        let floor = || [0, 1].map(|layer| floor_product(lot, layer, tile, 0));
+
+        // So are its puddles, by the level. Some lie in the rooms of the house.
+        const PUDDLE: i32 = 1;
+        let at = |[x, z]: [u32; 2], level: i32| {
+            let mut location = [0; 12];
+            for (to, n) in location.chunks_mut(4).zip([x as i32, z as i32, level]) {
+                to.copy_from_slice(&n.to_le_bytes());
+            }
+            location
+        };
+        let [width, depth] = lot::parse_description(&description(lot))
+            .unwrap()
+            .dimensions;
+        for tile in block([0, 0], width, depth) {
+            features::set(lot, at(tile, 0), PUDDLE, true, u16::MAX);
+        }
+        let puddles = features::listed(lot, PUDDLE);
+        assert_eq!(puddles.len() as u32, 2 * width * depth);
+        assert!(puddles.chunks(2).any(|tile| tile[1] >> 16 != 0));
+        let deep = || features::has(lot, at([x, z], -1), PUDDLE, u16::MAX);
+        // The lowest and the shown level.
+        let show = |level| {
+            display_level::set_display_level(lot, level);
+            shown_levels(lot)
+        };
+        assert_eq!(show(-1), [0, 0]);
+
+        let build = structure::pool_in(lot, &block([x, z], 3, 3));
+        assert_eq!(show(-1), [-1, -1]);
+        assert_eq!(features::listed(lot, PUDDLE), puddles);
+        features::set(lot, at([x, z], -1), PUDDLE, true, u16::MAX);
+        assert_eq!(deep(), 1);
+        settle(lot, true);
+        assert_eq!(levels(lot), [-1, top]);
+        assert_eq!(floor(), [None, Some(product)]);
+        let after = streams(lot);
+        assert_eq!(height(&after, 1), height(&before, 0));
+        assert_eq!(height(&after, 0), height(&before, 0) - 3.);
+        assert_eq!(walls_below(lot), walls + 12);
+        let owner = new().unwrap();
+        assert_eq!(passages(lot, owner), 12);
+        switch_lanes_of("Pool", owner, 12);
+
+        build(false);
+        assert_eq!(shown_levels(lot), [0, 0]);
+        assert_eq!(features::listed(lot, PUDDLE), puddles);
+        assert_eq!(deep(), 0);
+        settle(lot, true);
+        assert!(streams(lot) == before);
+        assert_eq!(floor(), [Some(product), None]);
+        assert_eq!(new(), None);
+        build(true);
+        assert_eq!(show(-1), [-1, -1]);
+        assert_eq!(deep(), 1);
+        features::set(lot, at([x, z], -1), PUDDLE, false, u16::MAX);
+        assert_eq!(features::listed(lot, PUDDLE), puddles);
+        settle(lot, true);
+        assert!(streams(lot) == after);
+        assert_eq!(floor(), [None, Some(product)]);
+        lay_floor(lot, 1, tile, 0, None);
+        let owner = new().unwrap();
+        assert_eq!(refusals(), []);
+
+        finish_editor_routing();
+        mode(false, lot);
+        free_a_record(owner);
+        write_to(&slot);
+        let mut edited = after;
+        edited.retain(|key, stream| before.get(key) != Some(stream));
+        // The description, six graphs, twelve grids and more.
+        assert!(edited.len() > 18, "{}", edited.len());
+        saved = Some((lot, owner, top, edited));
+    });
+    let (lot, owner, top, edited) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        assert_eq!(levels(lot), [-1, top]);
+        let read = streams(lot);
+        for (key, stream) in &edited {
+            assert!(read.get(key) == Some(stream), "{key} is another");
+        }
+        let found = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let moved = footprints::outdated::register(reader);
+            edited_lots::rebuild(reader, &moved)
+        };
+        assert!(found.rebuilt.contains(&lot));
+        assert!(found.refused.is_empty());
+        assert!(pools(lot).contains(&owner));
+        assert_eq!(passages(lot, owner), 12);
+        switch_lanes_of("Pool", owner, 12);
         assert_eq!(refusals(), []);
     });
+    std::fs::remove_dir_all(&slot).unwrap();
 }
 
 #[test]
@@ -863,6 +999,18 @@ fn a_curved_pool_is_crossed_along_its_curve() {
             let raw = resource(lot::pools::resource_key(lot));
             raw.map_or(0, |raw| lot::pools::parse(&raw).unwrap().len())
         };
+        // The floor around a curve is drawn from the tiles over it.
+        let open = || {
+            let raw = resource(floors::floor_mask_key(lot)).unwrap();
+            let mask = floors::FloorMask::parse(&raw).unwrap();
+            let tiles = block(at, 3, 3)
+                .into_iter()
+                .map(|tile| tile.map(|n| n as i32));
+            tiles
+                .filter(|&tile| mask.sectors(tile, 1) == Some(0))
+                .count()
+        };
+        assert_eq!(open(), 0);
         let before = curves();
         let build = structure::curved_pool_in(lot, at, 3, -1);
         settle(lot, true);
@@ -871,15 +1019,15 @@ fn a_curved_pool_is_crossed_along_its_curve() {
         // them. The ground beside the curve has four obstacles.
         assert_eq!((passages(lot, owner), rims(owner)), (10, 4));
         switch_lanes_of("Pool", owner, 10);
-        assert_eq!(curves(), before + 1);
+        assert_eq!((curves(), open()), (before + 1, 0));
 
         // Without one of its tiles the corner is no longer curved.
         let [x, z] = at;
         let cut = dig(lot, &[[x + 2, z + 2]], false);
-        assert_eq!(curves(), before);
+        assert_eq!((curves(), open()), (before, 8));
         assert_eq!(rims(owner), 0);
         cut(false);
-        assert_eq!((curves(), rims(owner)), (before + 1, 4));
+        assert_eq!((curves(), rims(owner), open()), (before + 1, 4, 0));
         build(false);
         settle(lot, true);
         assert_eq!((pools(lot), curves()), (known, before));

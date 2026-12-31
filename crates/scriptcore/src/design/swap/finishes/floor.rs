@@ -3,8 +3,8 @@ use oh_dbpf::Tgi;
 use oh_formats::character_materials::{encode_recipe, Recipe, Step, StepParameter};
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{paint_material, Map, Paint, Piece, Target};
-use crate::design::{DIFFUSE, SPECULAR};
+use super::{paint_material, Finish, Map, Paint, Piece, Target};
+use crate::design::{DIFFUSE, EMPTY, SPECULAR};
 
 /// Rotate the composed surface once. Rotating every input separately would
 /// leave masks in place and rotate shared fabric channels more than once.
@@ -38,6 +38,35 @@ fn turn(recipe: &mut Recipe, quarter: u8) {
         set_target(0x021e_9cd2),
         step(0xa152_00b1, vec![parameter(0x8a70_06db, 7, 0x021e_9cd5)]),
     ]);
+}
+
+/// The layer, the sectors by tile and the product of a covering.
+type Laid<'a> = (u32, &'a BTreeMap<[u32; 2], u8>, Tgi);
+
+/// The first designs of the coverings on these floors and on both sides of
+/// these walls. A floor of no product is bare.
+pub(crate) fn first_designs(lot: u64, floors: &[Laid], edges: &[(u32, Tgi)]) -> Option<Paint> {
+    let mut finishes = Map::new();
+    for &(layer, cells, product) in floors {
+        let keys = [product, EMPTY, EMPTY];
+        finishes.extend(floor_paint(lot, layer, cells, keys, None, 0)?.finishes);
+    }
+    let mut sides = BTreeMap::<Tgi, Finish>::new();
+    for &(edge, product) in edges {
+        let finish = match sides.get(&product) {
+            Some(finish) => finish.clone(),
+            None => {
+                let finish = paint_material(3, [product, EMPTY, EMPTY], None)?;
+                sides.entry(product).or_insert(finish).clone()
+            }
+        };
+        for side in 0..2 {
+            let piece = Piece::Edge { edge, side };
+            let kind = 3;
+            finishes.insert(Target { lot, kind, piece }, finish.clone());
+        }
+    }
+    Some(Paint { lot, finishes })
 }
 
 /// Prepare the brush over the sectors of a floor, installed or not.
