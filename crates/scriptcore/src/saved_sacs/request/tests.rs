@@ -385,6 +385,7 @@ fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions(
         mask: None,
         flags: 0,
         priority: 0,
+        blend: [0; 2],
         speed: 1f32.to_bits(),
     };
     let mut branch = state(
@@ -476,6 +477,7 @@ fn implicit_play_and_stop_follow_each_entering_actor() {
         mask: None,
         flags: 0,
         priority: 0,
+        blend: [0; 2],
         speed: 1f32.to_bits(),
         links: vec![],
     };
@@ -536,6 +538,7 @@ fn playback(instance: Option<u64>, links: &[u32]) -> Action {
         mask: None,
         flags: 4,
         priority: 71,
+        blend: [0; 2],
         speed: 1f32.to_bits(),
         links: links.to_vec(),
     }
@@ -956,6 +959,7 @@ fn mirror_is_per_actor_and_saved_before_linked_play_nodes() {
                 mask: None,
                 flags: 0,
                 priority: 0,
+                blend: [0; 2],
                 speed: 1f32.to_bits(),
                 links: vec![],
             },
@@ -997,6 +1001,7 @@ fn request_priority_is_inherited_unless_the_node_overrides_it() {
         mask: None,
         flags,
         priority: 999,
+        blend: [0; 2],
         speed: 1_f32.to_bits(),
         links: vec![],
     };
@@ -1481,6 +1486,7 @@ fn a_play_whose_name_parameter_has_no_text_looks_up_the_rest_of_the_name() {
         mask: None,
         flags: 0,
         priority: 0,
+        blend: [0; 2],
         speed: 1f32.to_bits(),
         links: vec![],
     };
@@ -1733,6 +1739,7 @@ fn a_refused_decision_names_its_node_and_check() {
         mask: None,
         flags: 0,
         priority: 0,
+        blend: [0; 2],
         speed: speed.to_bits(),
         links: vec![],
     };
@@ -1876,6 +1883,7 @@ fn playing_in_the_first_state(flags: u32) -> (SavedDriver, Frame) {
         mask: None,
         flags: 0,
         priority: 0,
+        blend: [0; 2],
         speed: 1f32.to_bits(),
         links: vec![],
     };
@@ -2095,6 +2103,7 @@ fn animate(actor: Option<u32>, flags: u32, clip: u64) -> Action {
         mask: None,
         flags,
         priority: 0,
+        blend: [0; 2],
         speed: 1f32.to_bits(),
         links: vec![],
     }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 /// Half a second in which the root goes 1 m to its left and 2 m ahead and
 /// makes a quarter turn to the right: the way onto a bed.
-fn onto_the_bed() -> Vec<u8> {
+pub(in super::super) fn onto_the_bed() -> Vec<u8> {
     let mut body = Vec::from(*b"_pilC3S_");
     for word in [2, 0, 0.125f32.to_bits(), 5, 2, 0, 56, 96, 48, 53] {
         body.extend(u32::to_le_bytes(word));
@@ -166,7 +166,7 @@ fn a_clip_above_keeps_the_owner_in_place() {
     };
     let samples = [sample(4, 1.), sample(5, 1.)];
     let z = |top: f32| {
-        let way = mix(&samples, &[(4, 1., step)], share(top));
+        let way = mix(&samples, &[], &[(4, 1., step)], share(top));
         way.unwrap().position[2]
     };
     assert_eq!([z(0.), z(0.25), z(1.)], [4., 3., 0.]);
@@ -251,4 +251,56 @@ fn the_owner_stands_where_the_clip_left_him() -> anyhow::Result<()> {
     let parent = world.get(handle).unwrap().transform.unwrap().parent;
     assert_eq!(parent.map(|link| link.guid), Some(2));
     Ok(())
+}
+
+/// Both clips carry their owner in full, however they share the pose.
+#[test]
+fn two_clips_that_overlap_take_their_owner_as_far_as_one_after_the_other() {
+    let way = |enter: f32| {
+        let mut tracks = AnimationTracks::default();
+        tracks.queue_sacs(4, carrying(1.), 0, Arc::default());
+        tracks.mark_interruptible(4, false);
+        let next = ActiveClip {
+            change: crate::saved_sacs::Change {
+                enter,
+                ..Default::default()
+            },
+            ..ActiveClip::default()
+        };
+        tracks.queue_sacs(4, carrying(1.), 1, Arc::new(next));
+        for _ in 0..20 {
+            tracks.advance(0.0625);
+        }
+        tracks.playback.carried.unwrap().position
+    };
+    let (hard, soft) = (way(0.), way(0.25));
+    let far = |way: [f32; 3]| way[0].hypot(way[2]);
+    assert!(far(hard) > 3.);
+    assert!((far(hard) - far(soft)).abs() < 0.5, "{hard:?} {soft:?}");
+}
+
+/// The old clip goes its whole way although the mask of the new one leaves
+/// the root out, and the other way round it does not move its owner.
+#[test]
+fn a_clip_on_its_way_out_carries_its_owner_by_its_own_mask() {
+    let samples = [3, 4].map(|priority| SimSampleV1 {
+        priority,
+        weight: 1.,
+        ..SimSampleV1::default()
+    });
+    let step = |z| NativeTransform {
+        position: [0., 0., z],
+        ..STILL
+    };
+    let z = |old: f32, new: f32| {
+        let steps = [(3, 1., step(8.)), (4, 1., step(1.))];
+        let share = |sample: &SimSampleV1| if sample.priority == 4 { new } else { 1. };
+        let way = mix(&samples, &[(4, old, step(4.))], &steps, share);
+        way.unwrap().position[2]
+    };
+    assert_eq!(
+        [z(1., 1.), z(1., 0.), z(0., 1.), z(0., 0.)],
+        [5., 4., 1., 8.]
+    );
+    assert_eq!([z(0.5, 0.5), z(1., 0.5)], [6.5, 4.5]);
 }

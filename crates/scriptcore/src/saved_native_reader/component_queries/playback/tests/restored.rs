@@ -16,13 +16,13 @@ const OWNER: Owner = Owner {
     clock: false,
 };
 /// A component without a rig and without tracks.
-const EMPTY: &[u8] = &[1, 0, 0];
+pub(super) const EMPTY: &[u8] = &[1, 0, 0];
 
-type World = (SavedWorldMount, MutexGuard<'static, ()>);
+pub(super) type World = (SavedWorldMount, MutexGuard<'static, ()>);
 
 /// Clips 1 to 8 of half a second with events 10, 11 and 12. Clip 9 has no
 /// frames.
-fn clips() -> anyhow::Result<World> {
+pub(super) fn clips() -> anyhow::Result<World> {
     use oh_dbpf::{Package, PackageWriter};
     let guard = TEST_WORLD
         .lock()
@@ -33,6 +33,8 @@ fn clips() -> anyhow::Result<World> {
         writer.add(clip_key(key(instance)), &bytes, true)?;
     }
     writer.add(clip_key(key(9)), &resource(0, 0.125), true)?;
+    let moving = root::tests::onto_the_bed();
+    writer.add(clip_key(key(10)), &moving, true)?;
     let package = Arc::new(Package::from_bytes(writer.finish()?)?);
     Ok((mount_saved_world(package, None, None)?, guard))
 }
@@ -43,7 +45,7 @@ fn save(tracks: &AnimationTracks, record: &[u8]) -> (Vec<u8>, Lost) {
     (written.unwrap_or_else(|| record.to_vec()), lost)
 }
 
-fn load(record: &[u8]) -> AnimationTracks {
+pub(super) fn load(record: &[u8]) -> AnimationTracks {
     let saved = crate::saved_world_objects::tests::recorded(&[(ANIMATION_COMPONENT, 7, record)]);
     let mut components = SavedComponents::from_saved(&saved.unwrap());
     std::mem::take(components.animation_mut().unwrap())

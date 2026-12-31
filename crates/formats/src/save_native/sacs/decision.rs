@@ -105,6 +105,9 @@ pub enum Action {
         flags: u32,
         /// Requested animation priority.
         priority: u32,
+        /// Lengths of the changes into and out of the clip in seconds, as raw
+        /// float bits. The second one counts only with flag `0x100`.
+        blend: [u32; 2],
         /// Speed as raw float bits.
         speed: u32,
         /// Additional decisions to select during the same state entry.
@@ -271,7 +274,9 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
             };
             let flags = data.word()?;
             let priority = data.word()?;
-            data.skip(16)?;
+            data.skip(4)?;
+            let blend = [data.word()?, data.word()?];
+            data.skip(4)?;
             let speed = data.word()?;
             let actor = match data.word()? {
                 0 => None,
@@ -286,6 +291,7 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
                 mask,
                 flags,
                 priority,
+                blend,
                 speed,
                 links: references(&mut data)?,
             }
