@@ -86,6 +86,35 @@ impl Motion {
     }
 }
 
+/// Whether the player's input keeps a view at this distance at the one of the
+/// map. The window may look at a Sim from nearby while the map mode is on, and
+/// lots are placed in the town from any distance.
+fn held_at_map(reader: &Reader, distance: f32, map: f32) -> bool {
+    reader.camera_map
+        && !reader.camera_controls.plop
+        && (reader.camera_transition.active() || distance + 2. > map)
+}
+
+/// The nearest and farthest distance the player's input reaches from a view at
+/// `distance`. No zoom leaves the map.
+pub(in crate::saved_native_reader) fn distances(
+    reader: &Reader,
+    t: &[f32],
+    distance: f32,
+) -> Option<[f32; 2]> {
+    let &[near, _, far, map] = t.get(49..=52)? else {
+        return None;
+    };
+    let bounds = if held_at_map(reader, distance, map) {
+        [map, map]
+    } else if reader.camera_controls.plop {
+        [near, map]
+    } else {
+        [near, far]
+    };
+    (near > 0. && near < bounds[1] && bounds[1].is_finite()).then_some(bounds)
+}
+
 /// What one click of the wheel does to the distance: the way in and out at the
 /// nearest distance, and the growth of both for each metre beyond it.
 ///
@@ -117,8 +146,6 @@ pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> (bool, O
 }
 
 fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
-    let state = &mut reader.camera_controls;
-    let motion = &mut state.motion;
     let tuning = reader.camera_tuning.get(&0)?;
     let t = tuning.values.as_slice();
     if t.len() != 95
@@ -129,21 +156,22 @@ fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
         return None;
     }
     let view = reader.applied_camera?;
+    let current = reader.camera_transition.zoom(view);
+    let held = held_at_map(reader, current, t[52]);
+    let state = &mut reader.camera_controls;
+    let motion = &mut state.motion;
     let flips = [
         inverted("InvertVerticalRotation") != 0,
         inverted("InvertHorizontalRotation") != 0,
     ];
     let [pitch, yaw, speed] = motion.input(t, dt, delta, flips);
-    let current = reader.camera_transition.zoom(view);
     let limit = if reader.camera_map || state.plop {
         t[52]
     } else {
         t[51]
     };
     let speed = motion.zoom(t, current, limit, speed);
-    // With the wheel the player can come nearer without leaving the map mode.
-    let on_map = reader.camera_transition.active() || current + 2. > limit;
-    let zoom = if reader.camera_map && !state.plop && on_map {
+    let zoom = if held {
         limit
     } else {
         (current + speed * dt).clamp(t[49], limit)

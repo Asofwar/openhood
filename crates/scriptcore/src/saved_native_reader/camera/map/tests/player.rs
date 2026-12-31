@@ -99,20 +99,105 @@ fn a_key_goes_on_from_a_view_of_the_sky() {
 }
 
 #[test]
+fn the_keys_turn_the_map_and_do_not_bring_it_nearer() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        let far = || transition::separation(game().eye, game().target);
+        assert!((far() - 80.).abs() < 1e-3);
+        camera::motion::set(ZOOM_IN, 1);
+        for _ in 0..10 {
+            frame(0.1);
+        }
+        assert!((far() - 80.).abs() < 1e-3);
+        camera::motion::set(ZOOM_IN, 0);
+        let before = game().eye;
+        camera::motion::set(YAW_RIGHT, 1);
+        frame(0.1);
+        assert_ne!(game().eye, before);
+        assert!((far() - 80.).abs() < 1e-3);
+        assert!(reader(|r| r.camera_map));
+    });
+}
+
+#[test]
 fn a_key_does_not_throw_a_view_near_the_ground_back_to_the_map() {
     mounted(|| {
         start();
-        camera::set_position_and_target([0., 0., 80.], [0.; 3]);
-        reader(|r| r.camera_map = true);
+        enable(1.);
+        tick();
+        // The window went to the selected Sim, and the player walked on.
         show([0., 0., 30.], [0.; 3]);
         camera::motion::set(YAW_RIGHT, 1);
         frame(0.01);
         frame(0.01);
+        assert!(reader(|r| r.camera_map));
         assert_near(game().eye, [0., 0., 30.], 2.);
         camera::motion::set(YAW_RIGHT, 0);
         camera::motion::set(ZOOM_IN, 1);
         frame(0.1);
         assert!(transition::separation(game().eye, [0.; 3]) < 29.);
+    });
+}
+
+/// The distances between which the wheel moves the window's camera.
+fn reach() -> [f32; 2] {
+    reach_from(game())
+}
+
+fn reach_from(view: SavedCameraView) -> [f32; 2] {
+    let mut bounds = crate::saved_camera::CameraBoundsV2::default();
+    let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v2(
+        Some(&view),
+        Some(&mut bounds),
+    );
+    assert_eq!(status, 1);
+    bounds.distances
+}
+
+#[test]
+fn the_wheel_works_at_a_sim_the_window_shows_while_the_map_is_open() {
+    mounted(|| {
+        start();
+        enable(1.);
+        tick();
+        // The place from which the window looks at the selected Sim.
+        let sim = SavedCameraView {
+            eye: [0., 2.75, 4.5],
+            target: [0.; 3],
+        };
+        assert_eq!(reach_from(sim), [2., 16.]);
+        assert_eq!(reach(), [80., 80.]);
+    });
+}
+
+#[test]
+fn the_wheel_stays_at_the_distance_of_the_map_until_the_scripts_close_it() {
+    mounted(|| {
+        start();
+        assert_eq!(reach(), [2., 16.]);
+        // The key and the button of the map close it with a view of their own.
+        enable(1.);
+        assert_eq!(reach(), [80., 80.]);
+        tick();
+        assert_eq!(reach(), [80., 80.]);
+        disable(3., -40., 1.);
+        assert_eq!(reach(), [2., 16.]);
+        tick();
+        assert_eq!(reach(), [2., 16.]);
+        // A click on a place asks for a view near it.
+        enable(1.);
+        tick();
+        lerp(5., -30., 60., 1.);
+        assert_eq!(reach(), [2., 16.]);
+        let told = events().into_iter().filter(|event| event.0 == 3);
+        assert_eq!(told.map(|event| event.1).collect::<Vec<_>>(), [1, 0, 1, 0]);
+        // While lots are placed in the town the wheel has the whole way.
+        camera::controller::plop(true);
+        assert_eq!(reach(), [2., 80.]);
+        enable(1.);
+        assert_eq!(reach(), [2., 80.]);
     });
 }
 
