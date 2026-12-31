@@ -331,12 +331,21 @@ struct WorldProbe {
     crossing: Option<(u64, [f32; 3])>,
 }
 
+/// Where a search asks for the material of the ground.
+pub(super) enum Ground {
+    World([f32; 3]),
+    Tile {
+        lot: u64,
+        tile: [i32; 2],
+        level: i32,
+    },
+}
+
 pub(super) fn material(
     handle: u32,
     package: &oh_dbpf::Package,
     flags: u32,
-    position: [f32; 3],
-    lot: bool,
+    ground: Ground,
 ) -> Result<bool, Unsupported> {
     let Some(filter) = Filter::from_options(flags) else {
         return Ok(true);
@@ -347,9 +356,11 @@ pub(super) fn material(
         .as_mut()
         .filter(|r| r.handle == handle)
         .ok_or(Unsupported)?;
-    filter
-        .allows(reader, package, position, lot)
-        .map_err(|_| Unsupported)
+    match ground {
+        Ground::World(position) => filter.allows(reader, package, position, false),
+        Ground::Tile { lot, tile, level } => filter.allows_tile(reader, package, lot, tile, level),
+    }
+    .map_err(|_| Unsupported)
 }
 
 /// Reacquire the current subject and lot after any rejected managed probe.
@@ -526,7 +537,7 @@ pub(super) fn find(
             }) = probe.pose
             {
                 if Step::WorldMaterial.named(
-                    material(handle, package, request.flags, position, false),
+                    material(handle, package, request.flags, Ground::World(position)),
                     about,
                 )? && Step::WorldValidator.named(validate(position, angle), about)?
                 {
