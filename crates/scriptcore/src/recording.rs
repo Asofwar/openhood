@@ -44,6 +44,13 @@ pub(crate) fn decode_video(bytes: &[u8], time_ms: u64) -> Option<(Frame, u64)> {
 
 /// The scene player opens one continuous host decoder for VP6. Each item is
 /// (demuxer, visible width, visible height, frames per second, duration in ms).
+/// A recorded clip of one colour, 40 ms per frame, that needs no decoder
+/// program.
+#[cfg(test)]
+pub(crate) fn sample_clip(frames: u32) -> anyhow::Result<Vec<u8>> {
+    codec::sample_clip(frames)
+}
+
 pub(crate) type StreamInfo = (&'static str, u32, u32, f64, u64);
 
 pub(crate) fn stream_info(bytes: &[u8]) -> Option<StreamInfo> {

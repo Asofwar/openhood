@@ -2,10 +2,10 @@ use super::*;
 use crate::object_audio::Source;
 use crate::saved_camera::SavedCameraView;
 
-const OWNER: u64 = 42;
+pub(super) const OWNER: u64 = 42;
 const START: &str = "Audio_StartObjectSoundImpl";
 
-fn mount() -> Result<SavedNativeReader> {
+pub(super) fn mount() -> Result<SavedNativeReader> {
     let mounted = mount_uninitialized()?;
     assert!(begin_initialization(mounted.handle()));
     // The silent samples last a third of a millisecond. The clock stands
@@ -44,7 +44,7 @@ fn mount_uninitialized() -> Result<SavedNativeReader> {
     SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)
 }
 
-fn update(f: impl FnOnce(&mut Reader)) {
+pub(super) fn update(f: impl FnOnce(&mut Reader)) {
     let mut readers = READERS.lock().unwrap_or_else(PoisonError::into_inner);
     f(readers.active.as_mut().unwrap());
 }
@@ -568,7 +568,7 @@ fn a_refused_request_names_the_check_and_its_arguments() {
     );
 }
 
-fn finished() -> Vec<(u32, Option<u64>)> {
+pub(super) fn finished() -> Vec<(u32, Option<u64>)> {
     let mut ended = Vec::new();
     update(|reader| {
         reader.sounds.process_completions();
