@@ -1285,6 +1285,8 @@ fn why_not(package: &Package, query: &mounted::Request) -> String {
 /// hidden because these rules said nothing.
 #[test]
 fn a_search_without_a_place_names_what_rejected_each_candidate() {
+    crate::route_search::height::foundation::TEST_KINDS
+        .with(|kinds| kinds.borrow_mut().insert(41, 5));
     with_lot(|package| {
         let mut query = request();
         query.radius = f32::MAX;
