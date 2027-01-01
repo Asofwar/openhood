@@ -183,14 +183,16 @@ impl NativeObjects {
             draw.color = ModelColor::sample(rgba);
         }
         draw.revision = draw.revision.wrapping_add(1);
+        let color = draw.color;
+        self.redrawn_entity(entity);
         if instant && active.is_none() {
             return;
         }
-        let blend = active.get_or_insert_with(|| ColorBlend::at(draw.color));
+        let blend = active.get_or_insert_with(|| ColorBlend::at(color));
         if message.force && !instant {
-            blend.start = draw.color.0;
-            blend.target = draw.color.0;
-            blend.current = draw.color.0;
+            blend.start = color.0;
+            blend.target = color.0;
+            blend.current = color.0;
         }
         for i in channels {
             blend.target[i] = target[i];
@@ -207,6 +209,7 @@ impl NativeObjects {
 
     pub(super) fn advance_colors(&mut self, seconds: f32) {
         let mut completed = Vec::new();
+        let mut changed = Vec::new();
         for (entity, mut blend, mut draw) in self
             .world
             .query::<(Entity, &mut ColorBlend, &mut ModelDrawState)>()
@@ -217,10 +220,14 @@ impl NativeObjects {
             if draw.color != color {
                 draw.color = color;
                 draw.revision = draw.revision.wrapping_add(1);
+                changed.push(entity);
             }
             if done {
                 completed.push(entity);
             }
+        }
+        for entity in changed {
+            self.redrawn_entity(entity);
         }
         for entity in completed {
             self.world.entity_mut(entity).remove::<ColorBlend>();

@@ -90,7 +90,11 @@ fn is_debug_model(reader: &Reader, guid: u64) -> bool {
         .components
         .get(&guid)
         .and_then(|c| c.transfer.as_ref())
-        .is_some_and(|model| model.model_flags != u32::MAX && model.model_flags >> 31 != 0)
+        .is_some_and(|model| is_debug(model.model_flags))
+}
+
+pub(in crate::saved_native_reader) fn is_debug(model_flags: u32) -> bool {
+    model_flags != u32::MAX && model_flags >> 31 != 0
 }
 
 /// Debug models participate in normal scene visibility once their lot is

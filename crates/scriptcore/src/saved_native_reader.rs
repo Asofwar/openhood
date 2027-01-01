@@ -520,6 +520,8 @@ pub(crate) struct Reader {
     /// besides its first one.
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     plant_nodes: HashMap<u64, (u32, u32)>,
+    #[cfg(native_stubs)]
+    saved_rows: scene_entry::SavedRows,
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
@@ -1176,6 +1178,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             tree_bounds: HashMap::new(),
             plant_nodes: HashMap::new(),
+            #[cfg(native_stubs)]
+            saved_rows: scene_entry::SavedRows::default(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
             #[cfg(native_stubs)]

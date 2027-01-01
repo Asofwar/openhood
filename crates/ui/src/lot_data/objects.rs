@@ -361,6 +361,61 @@ pub enum ObjectStatus {
     Ready,
 }
 
+/// The states of a frame by placement. A town has thousands of placements, and
+/// each pass sets the state of every one.
+#[derive(Debug, Default)]
+pub struct ObjectStates(Vec<(u32, ObjectStatus)>);
+
+impl ObjectStates {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &ObjectStatus> {
+        self.0.iter().map(|(_, state)| state)
+    }
+
+    /// The states in the order of the instance IDs.
+    pub(super) fn in_order(mut self) -> Vec<(u32, ObjectStatus)> {
+        self.0.sort_by_key(|&(id, _)| id);
+        self.0
+    }
+
+    /// The state of the next placement.
+    fn push(&mut self, id: u32, state: ObjectStatus) {
+        self.0.push((id, state));
+    }
+
+    fn set(&mut self, placement: usize, state: ObjectStatus) {
+        self.0[placement].1 = state;
+    }
+
+    fn is_hidden(&self, placement: usize) -> bool {
+        self.0[placement].1 == ObjectStatus::Hidden
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<(u32, ObjectStatus)> for ObjectStates {
+    fn from_iter<T: IntoIterator<Item = (u32, ObjectStatus)>>(states: T) -> Self {
+        Self(states.into_iter().collect())
+    }
+}
+
+/// By instance ID, for tests. It walks the list, so frames go by placement.
+impl std::ops::Index<&u32> for ObjectStates {
+    type Output = ObjectStatus;
+
+    fn index(&self, id: &u32) -> &ObjectStatus {
+        let found = self.0.iter().find(|(own, _)| own == id);
+        &found.expect("the object has a state").1
+    }
+}
+
 /// One authored object with the transform passed to the vertex shader.
 pub struct ObjectInstance {
     pub id: u32,
@@ -516,7 +571,7 @@ pub struct ObjectFrame {
     pub(super) waits_for_memory: bool,
     plants: plants::PlantFrame,
     pub groups: Vec<ObjectGroup>,
-    pub objects: BTreeMap<u32, ObjectStatus>,
+    pub objects: ObjectStates,
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
     models: BTreeMap<Tgi, media::FrameModel>,
     live_images: BTreeMap<TextureFrame, Arc<PreparedTexture>>,
@@ -535,6 +590,12 @@ struct SceneImage {
 struct ImageRequest {
     handle: Handle<ObjectImage>,
     started: Option<Instant>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many crowns the rain of this thread has built.
+    static CROWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ObjectFrame {
@@ -1325,6 +1386,14 @@ impl LotObjects {
                 _ => None,
             };
             if let Some(crown) = crown {
+                // Most trees of a town are far from the rain the camera sees.
+                let around =
+                    crown.culling_bounds(placement.position, placement.yaw, placement.scale);
+                if !PrecipitationDraw::covers(eye, around) {
+                    continue;
+                }
+                #[cfg(test)]
+                CROWNS.with(|crowns| crowns.set(crowns.get() + 1));
                 // The box of the tree itself: one round the turned tree is wider.
                 let [low, high] = crown.culling_bounds(Vec3::ZERO, 0., placement.scale);
                 let [x, z] = [0, 2].map(|axis| [low[axis], high[axis]]);
@@ -1715,8 +1784,16 @@ impl LotObjects {
         let server = assets.server;
         self.media.prepare(server, &mut frame);
         let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
+        // The plants of a group are neighbours and have one model.
+        let mut known = None;
         for placement in self.placements.iter().filter(|placement| {
-            !self.models.contains_key(&placement.key) && !frame.models.contains_key(&placement.key)
+            if known == Some(placement.key) {
+                return false;
+            }
+            let missing = !self.models.contains_key(&placement.key)
+                && !frame.models.contains_key(&placement.key);
+            known = (!missing).then_some(placement.key);
+            missing
         }) {
             distances
                 .entry(placement.key)
@@ -1752,6 +1829,7 @@ impl LotObjects {
                 }
             }
         }
+        frame.objects.0.reserve(self.placements.len());
         let mut grouped = BTreeMap::new();
         let mut tree_opacity = std::mem::take(&mut self.tree_opacity);
         // The plants of a group are neighbours and have one model.
@@ -1791,7 +1869,7 @@ impl LotObjects {
                 ObjectStatus::Hidden
             } else if let Some(model) = model {
                 let distance = eye.distance(placement.position);
-                let volume = CullVolume::of(placement, model);
+                let volume = || CullVolume::of(placement, model);
                 let (mut opacity, mut clickable) = (1., true);
                 let mut far_away = 1.;
                 let mut picture = 1.;
@@ -1802,13 +1880,17 @@ impl LotObjects {
                 let kind = model.lods[0].key;
                 if let Some(atlas) = atlas {
                     // Trees out of view fade too, so none appears half-faded.
-                    let by_distance = self.tree_fading.by_distance(
-                        atlas.plant_type,
-                        eye,
-                        placement.position,
-                        atlas.width(placement.yaw + self.world_heading, placement.scale),
-                    );
-                    if let Some((elapsed, by_distance)) = assets.fade.zip(by_distance) {
+                    let by_distance = || {
+                        let heading = placement.yaw + self.world_heading;
+                        self.tree_fading.by_distance(
+                            atlas.plant_type,
+                            eye,
+                            placement.position,
+                            || atlas.width(heading, placement.scale),
+                        )
+                    };
+                    let fade = (assets.fade).and_then(|elapsed| Some((elapsed, by_distance()?)));
+                    if let Some((elapsed, by_distance)) = fade {
                         let current = tree_opacity.remove(&placement.id).unwrap_or(1.);
                         let step = self.tree_fading.step(current, by_distance, elapsed);
                         opacity = step.opacity;
@@ -1840,7 +1922,7 @@ impl LotObjects {
                         && atlas.is_none()
                         && !meteor
                         && distance > draw_distance(&model.lods[0].mesh, placement.scale);
-                if (meteor && world_direction.is_some()) || (!meteor && !far && visible(volume)) {
+                if (meteor && world_direction.is_some()) || (!meteor && !far && visible(volume())) {
                     // Shadow and probe frames keep the pictures.
                     let grown = atlas
                         .filter(|_| assets.fade.is_some())
@@ -1899,7 +1981,7 @@ impl LotObjects {
                                 },
                             );
                         }
-                        frame.objects.insert(placement.id, plant_status);
+                        frame.objects.push(placement.id, plant_status);
                         continue;
                     }
                     let lod = if self.exterior_lod {
@@ -1946,7 +2028,7 @@ impl LotObjects {
                         Err(error) => {
                             frame
                                 .objects
-                                .insert(placement.id, ObjectStatus::Missing(error));
+                                .push(placement.id, ObjectStatus::Missing(error));
                             continue;
                         }
                     };
@@ -2004,7 +2086,7 @@ impl LotObjects {
                     );
                 }
             }
-            frame.objects.insert(placement.id, status);
+            frame.objects.push(placement.id, status);
             if let Some(model) = model.filter(|_| self.rains && assets.fade.is_some()) {
                 self.cover_with_plant(&mut frame.plants, placement_index, model, eye, assets.gpu);
             }
@@ -2041,7 +2123,7 @@ impl LotObjects {
                     self.switching_lods.insert(instance.id, group.lod_index);
                     frame.pending_levels.insert(placement.level);
                 }
-                if frame.objects[&instance.id] == ObjectStatus::Hidden {
+                if frame.objects.is_hidden(instance.placement_index) {
                     if resolved {
                         placement.lod = Some(group.lod_index);
                     }
@@ -2072,7 +2154,7 @@ impl LotObjects {
                             Err(error) => {
                                 frame
                                     .objects
-                                    .insert(placement.id, ObjectStatus::Missing(error));
+                                    .set(instance.placement_index, ObjectStatus::Missing(error));
                                 continue;
                             }
                         };
@@ -2116,7 +2198,9 @@ impl LotObjects {
     ) {
         for instance in &group.instances {
             self.placements[instance.placement_index].lod = Some(group.lod_index);
-            frame.objects.insert(instance.id, ObjectStatus::Ready);
+            frame
+                .objects
+                .set(instance.placement_index, ObjectStatus::Ready);
         }
         let key = group.batch_key(&frame.models[&group.key]);
         if let Some(existing) = ready.get_mut(&key) {
@@ -3308,6 +3392,7 @@ mod tests {
         };
         let mut crown = Vec::new();
         objects.rain_sheets(&frame, eye, &mut crown);
+        assert_eq!(CROWNS.with(|crowns| crowns.replace(0)), 1);
         let top = objects.placements[1].position.y + 5.;
         // The view does not hold the tree, and it covers all the same.
         assert_eq!(crown.len(), CROWN_CORNERS - 2);
@@ -3332,8 +3417,14 @@ mod tests {
         let same: f32 = turned.into_iter().map(area).sum();
         assert!((same - covered).abs() < 1e-3, "{same} {covered}");
         let mut far = Vec::new();
+        CROWNS.with(|crowns| crowns.set(0));
         objects.rain_sheets(&frame, [120., 2., 7.], &mut far);
         assert!(far.is_empty());
+        assert_eq!(
+            CROWNS.with(|crowns| crowns.get()),
+            0,
+            "a crown out of reach"
+        );
         // A tree with leaves of its own needs no disc, seen or not.
         for (portions, disc) in [(1, false), (0, true)] {
             let leaves = Portion {
