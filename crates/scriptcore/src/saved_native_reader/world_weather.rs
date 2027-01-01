@@ -56,12 +56,11 @@ pub(super) struct Lot {
     grid: grid::Cache,
 }
 
-/// What falls round the camera of the last frame.
+/// What falls round the shown camera.
 fn precipitation(reader: &Reader, values: &[f32]) -> Precipitation {
-    let ground = reader
-        .applied_camera
+    let ground = super::camera::eye(reader)
         .zip(reader.routing.as_ref())
-        .and_then(|(view, routing)| routing.heightmap.sample_height(view.eye[0], view.eye[2]));
+        .and_then(|([x, _, z], routing)| routing.heightmap.sample_height(x, z));
     Precipitation {
         kind: values[index::PRECIPITATION_TYPE] as u32,
         strength: values[index::PRECIPITATION_INTENSITY],

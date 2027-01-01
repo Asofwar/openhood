@@ -1594,16 +1594,12 @@ fn saved_renderer(
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-/// Whether the user's graphics profile draws the active lot's objects with
-/// their most detailed LOD. Without a profile the game's distance ranges apply.
+/// Whether the saved graphics options draw the active lot's objects with
+/// their most detailed LOD. Without options the game's distance ranges apply.
 fn active_lot_high_lod(game: &Path) -> Result<bool> {
-    let Some(user) = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty()) else {
-        return Ok(false);
-    };
-    Ok(
-        oh_assets::camera_profile::active_lot_objects_high_lod(game, Path::new(&user))?
-            .unwrap_or(false),
-    )
+    use oh_assets::camera_profile::{active_lot_objects_high_lod, device_defaults, saved_options};
+    let options = saved_options().unwrap_or_default();
+    Ok(active_lot_objects_high_lod(game, &options, &device_defaults())?.unwrap_or(false))
 }
 
 /// The light of a frame. `shadows` is the option of the running game.
@@ -1930,6 +1926,8 @@ impl SavedSceneRenderer {
         let lot = surface_setup::rest(|| job(&AtomicBool::new(false)))?;
         let sims = sims::Scene::sharing(&self.device, &self.sim_colors)?;
         self.lots.insert(lot_id, (state, lot, sims));
+        // The options may have been saved since the last lot opened.
+        self.active_lot_high_lod = None;
         Ok(())
     }
 
@@ -1958,6 +1956,7 @@ impl SavedSceneRenderer {
             if let Some((_, old, sims)) = self.lots.insert(lot_id, (state, lot, sims)) {
                 lot_loader::discard((old, sims));
             }
+            self.active_lot_high_lod = None;
         }
         self.follow_land();
     }
@@ -2585,6 +2584,58 @@ static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_texture_quality_selects_the_detail_of_the_active_lot() -> Result<()> {
+        use std::{env, fs, process::Command};
+
+        const EXPECTED: &str = "OPENHOOD_TEST_ACTIVE_LOT_DETAIL";
+        if let Ok(expected) = env::var(EXPECTED) {
+            let game = env::var_os("OPENHOOD_GAME_DIR").context("a game folder")?;
+            assert_eq!(active_lot_high_lod(Path::new(&game))?.to_string(), expected);
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let [bin, user, device] =
+            ["Game/Bin", "user", "scratch/device"].map(|name| root.path().join(name));
+        for folder in [&bin, &user, &device] {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(
+            bin.join("GraphicsRules.sgr"),
+            "option TextureQuality
+    setting 1
+        prop $ConfigGroup ForceActiveLotObjectsToHighLOD false
+    setting 3
+        prop $ConfigGroup ForceActiveLotObjectsToHighLOD true
+end
+",
+        )?;
+        fs::write(user.join("Options.ini"), "[options]\ntexturequality = 3\n")?;
+        let start = |expected: &str| -> Result<()> {
+            let run = Command::new(env::current_exe()?)
+                .args(["--exact", "--nocapture"])
+                .arg("saved_scene::tests::the_saved_texture_quality_selects_the_detail_of_the_active_lot")
+                .env(EXPECTED, expected)
+                .env("OPENHOOD_GAME_DIR", root.path())
+                .env("OPENHOOD_USER_DIR", &user)
+                .env("OPENHOOD_BOOT_SCRATCH", root.path().join("scratch"))
+                .output()?;
+            let text = String::from_utf8_lossy(&run.stdout);
+            anyhow::ensure!(
+                run.status.success() && text.contains("1 passed"),
+                "expected {expected}: {text}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            Ok(())
+        };
+        start("true")?;
+        fs::write(
+            device.join("Options.ini"),
+            "[options]\ntexturequality = 1\n",
+        )?;
+        start("false")
+    }
 
     #[test]
     fn a_panic_while_drawing_a_photo_lot_costs_that_lot_only() {

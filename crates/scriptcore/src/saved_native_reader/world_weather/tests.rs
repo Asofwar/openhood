@@ -134,6 +134,36 @@ fn strobe_rooms_do_not_inherit_fog_or_black_light_delays() -> Result<()> {
 }
 
 #[test]
+fn rain_takes_the_ground_below_the_view_of_the_player() -> Result<()> {
+    use crate::{saved_camera::SavedCameraView, saved_native_reader::camera};
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([])?;
+    let _mount = SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    update(|reader| {
+        reader.routing = Some(crate::saved_world_routing::routing_fixture(0, false));
+    });
+    let values = weather::with(|settings| settings.values());
+    let ground = || {
+        let readers = READERS.lock().unwrap();
+        precipitation(readers.active.as_ref().unwrap(), &values).ground
+    };
+    // The scripts left their camera off the map.
+    camera::set_position_and_target([-50., 9., 2.], [-50., 0., 0.]);
+    assert_eq!(ground(), f32::MIN);
+    let (eye, target) = ([3., 9., 2.], [3., 0., 0.]);
+    camera::tests::publish(Some(SavedCameraView { eye, target }));
+    let below = crate::saved_world_routing::routing_fixture(0, false)
+        .heightmap
+        .sample_height(eye[0], eye[2]);
+    assert_eq!(Some(ground()), below);
+    camera::tests::publish(None);
+    assert_eq!(ground(), f32::MIN);
+    Ok(())
+}
+
+#[test]
 fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
     let _serial = TEST_WORLD
         .lock()
