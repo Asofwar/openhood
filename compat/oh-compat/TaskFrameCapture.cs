@@ -248,7 +248,7 @@ namespace OpenHood.Compat
                     var target = op.Operand as MethodReference;
                     if (target == null)
                         continue;
-                    if (Calls(op) && self.Length != 0 && !StartsOnly(op))
+                    if (Calls(op) && self.Length != 0 && !StartsOnly(method, op))
                         foreach (string name in Names(target, op.OpCode == OpCodes.Callvirt))
                             Reach(name, self);
                     else if (op.OpCode == OpCodes.Newobj && op.Previous != null
@@ -268,20 +268,42 @@ namespace OpenHood.Compat
             found.UnionWith(to);
         }
 
-        // A gesture of the overlay, whose third argument says whether the caller waits for its end. The
-        // other methods with this name queue an action and never wait.
+        // A reaction that its caller can wait for: a gesture of the overlay, whose third argument says so, or a
+        // reaction of a Sim, whose speed says so. No other method with this name waits.
         private static bool Gesture(MethodReference method)
         {
-            return method.Name == "PlayReaction" && method.Parameters.Count > 2
-                && method.Parameters[2].ParameterType.MetadataType == MetadataType.Boolean;
+            return method.Name == "PlayReaction" && (method.Parameters.Any(Speed)
+                || method.Parameters.Count > 2
+                    && method.Parameters[2].ParameterType.MetadataType == MetadataType.Boolean);
+        }
+
+        private static bool Speed(ParameterDefinition parameter)
+        {
+            return parameter.ParameterType.FullName == "Sims3.Gameplay.ActorSystems.ReactionSpeed";
         }
 
         // Most callers do not wait. Following them by name would reach ToString, and with it the writer
-        // of a save, which would then take three times as long.
-        private static bool StartsOnly(Instruction op)
+        // of a save, which would then take three times as long. Only an argument written at the call counts.
+        private static bool StartsOnly(MethodDefinition owner, Instruction op)
         {
             var target = (MethodReference)op.Operand;
-            return Gesture(target) && target.Parameters.Count == 3 && op.Previous.OpCode == OpCodes.Ldc_I4_0;
+            if (!Gesture(target))
+                return false;
+            if (!target.Parameters.Any(Speed))
+                return target.Parameters.Count == 3 && op.Previous.OpCode == OpCodes.Ldc_I4_0;
+            int? speed = Speed(target.Parameters.Last()) ? Constant(op.Previous) : null;
+            // ImmediateWithoutOverlay runs the reaction inside the caller. The other speeds queue it or only
+            // start a gesture. After a choice between two speeds the one before the call is not the only one.
+            return speed.HasValue && (speed.Value & 2) == 0 && !owner.Body.Instructions.Any(from => from.Operand == op
+                || from.Operand is Instruction[] && ((Instruction[])from.Operand).Contains(op));
+        }
+
+        private static int? Constant(Instruction op)
+        {
+            if (op.OpCode.Code >= Code.Ldc_I4_M1 && op.OpCode.Code <= Code.Ldc_I4_8)
+                return op.OpCode.Code - Code.Ldc_I4_0;
+            return op.OpCode == OpCodes.Ldc_I4_S ? (sbyte)op.Operand
+                : op.OpCode == OpCodes.Ldc_I4 ? (int)op.Operand : (int?)null;
         }
 
         // Walk back from every sleep to the calls that can reach it. An implementation may come in
@@ -444,7 +466,7 @@ namespace OpenHood.Compat
             {
                 var calls = new HashSet<Instruction>(method.Body.Instructions.Where(op =>
                 {
-                    if (!Calls(op) || StartsOnly(op))
+                    if (!Calls(op) || StartsOnly(method, op))
                         return false;
                     var names = Names((MethodReference)op.Operand, op.OpCode == OpCodes.Callvirt);
                     return !method.IsConstructor && names.Any(waiting.Contains)

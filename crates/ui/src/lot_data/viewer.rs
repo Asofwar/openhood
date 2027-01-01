@@ -65,6 +65,8 @@ struct ExteriorProbe {
     requested_at: Option<Instant>,
     /// Views, light and next face of a capture that takes one face a frame.
     capture: Option<([CameraView; 6], SceneLight, usize)>,
+    /// How long the capture has waited for objects without memory.
+    wait: Option<PictureWait>,
     /// Which hours the captures are for, once the sky of the world is known.
     clock: Option<sky::ReflectionClock>,
 }
@@ -254,6 +256,7 @@ impl ExteriorProbe {
     /// The reflection no longer shows the scene: it is taken again at once.
     fn scene_changed(&mut self) {
         self.requested_at = None;
+        self.wait = None;
         if let Some(clock) = &mut self.clock {
             clock.restart();
         }
@@ -586,7 +589,8 @@ pub struct LotFrameStatus {
     pub object_nodes_pending: bool,
     /// Failed model or texture loads for detail objects submitted by this lot.
     pub detail_load_failures: usize,
-    /// Objects left out of this frame because the memory had no room for their model.
+    /// Objects left out of this frame because the memory had no room for their model,
+    /// and kinds of plants that are flat or absent for want of it.
     pub waiting_for_memory: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
     pub next_animation_frame: Option<std::time::Duration>,
@@ -660,6 +664,8 @@ pub struct OpenLot {
     /// The lot is on screen, not one beside it.
     watched: bool,
     profile_bloom: Option<bool>,
+    /// Whether the running game lets the scene bloom at all.
+    post_process: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
@@ -1421,6 +1427,7 @@ fn prepare_open_lot(
     ensure_wanted(stop)?;
     let mut exterior_terrain = Vec::new();
     let mut distant_terrain = Vec::new();
+    let mut lamp_map = None;
     let mut sea = None;
     let mut lot_water = None;
     let mut pond = None;
@@ -1490,6 +1497,10 @@ fn prepare_open_lot(
                 mesh_budget,
             ) {
                 Ok(context) => {
+                    match preview.lamp_map(device, &context.atlas) {
+                        Ok(map) => lamp_map = map,
+                        Err(error) => structure_issues.push(format!("Lamp maps: {error:#}")),
+                    }
                     distant_terrain = context.terrain;
                     neighborhood_lods = context.neighbors;
                     structure_issues.extend(context.issues);
@@ -1620,6 +1631,7 @@ fn prepare_open_lot(
     let mut object_gpu =
         LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?
             .with_mirror_mode(mirror_mode);
+    object_gpu.set_lamp_map(lamp_map);
     let mut exterior_probe = None;
     if world_heading.is_some() {
         let result = (|| -> Result<()> {
@@ -1639,6 +1651,7 @@ fn prepare_open_lot(
                 objects,
                 requested_at: None,
                 capture: None,
+                wait: None,
                 clock: None,
             })
         })();
@@ -1721,6 +1734,7 @@ fn prepare_open_lot(
         sky_material_tried: false,
         watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
+        post_process: true,
         neighborhood_lods,
         saved_exterior,
         world_terrain_selection,
@@ -2346,6 +2360,7 @@ mod pond;
 mod pools;
 mod precipitation;
 mod room_light;
+mod scene_detail;
 mod sky;
 mod terrain_update;
 #[cfg(test)]
@@ -2357,7 +2372,7 @@ pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
 pub use near_land::{LandJob, LandPiece};
-pub use photo::{PhotoView, PictureWait};
+pub use photo::{PhotoLeases, PhotoView, PictureWait};
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
 
@@ -3491,6 +3506,7 @@ impl OpenLot {
                 }
             } else {
                 probe.objects.release_probe_resources();
+                probe.wait = None;
                 if probe.capture.take().is_some() {
                     probe.requested_at = None;
                 }
@@ -3548,13 +3564,10 @@ impl OpenLot {
                 let mut frame = probe
                     .objects
                     .update_probe(&self.assets, &views, &self.object_gpu);
-                if frame
-                    .objects
-                    .values()
-                    .any(|state| matches!(state, ObjectStatus::Loading))
-                {
+                if photo::probe_waits(&mut probe.wait, &frame.objects, Instant::now())? {
                     probe.capture = (face > 0).then_some((views, light, face));
-                    if frame.waits_for_memory {
+                    let refused = |state: &_| matches!(state, ObjectStatus::Waiting(_));
+                    if frame.waits_for_memory || frame.objects.values().any(refused) {
                         // The probe draws once it has everything. Until then its
                         // images go to the card, or they would fill the memory.
                         let held = self.object_gpu.prepare(gpu, preview, &frame)?;
@@ -3644,6 +3657,7 @@ impl OpenLot {
                     probe.capture = Some((views, light, face + 1));
                 } else {
                     probe.objects.release_probe_resources();
+                    probe.wait = None;
                 }
                 Ok(())
             })();
@@ -3655,6 +3669,7 @@ impl OpenLot {
                     clock.failed();
                 }
                 probe.objects.release_probe_resources();
+                probe.wait = None;
             }
         }
         let exterior_probe = self.exterior_probe.as_ref().filter(|_| exterior);
@@ -3735,6 +3750,10 @@ impl OpenLot {
                 if let Some(outdoors) = outdoors {
                     (self.objects).apply_outdoor_lamps(frame, source, outdoors, &mut lamps);
                 }
+            }
+            // The pictures of the minimum shaders read no light map either.
+            if let Some(map) = (self.object_gpu.lamp_map()).filter(|_| !self.minspec_shaders) {
+                self.objects.apply_lamp_tiles(frame, map.tiles());
             }
             self.objects.apply_weather(frame, &self.weather.state);
             if let Some(read) = jet_rate {
@@ -4142,6 +4161,7 @@ impl OpenLot {
             resource_loads: metrics.loads,
             over_budget: prepared.stats.omitted_by_budget,
             pending_resources: metrics.pending,
+            waiting_for_memory: frame.plants_without_memory(),
             object_nodes_pending: detail_roots(&self.levels, self.lot_lighting_lowest_level)
                 .any(|id| frame.pending_levels.contains(&id) || self.indicators.pending(id)),
             next_animation_frame: frame

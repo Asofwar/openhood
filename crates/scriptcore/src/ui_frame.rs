@@ -56,6 +56,21 @@ pub const SCENE_SHADOWS_SYMBOL_V1: &[u8] = b"oh_scene_shadows_v1\0";
 pub type SceneSamplesV1 = extern "system" fn() -> u32;
 pub const SCENE_SAMPLES_SYMBOL_V1: &[u8] = b"oh_scene_samples_v1\0";
 
+/// What an open lot takes over from the graphics options applied last.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneDetailV1 {
+    /// `ShadowMapSize` in texels, 0 if the rules do not name one.
+    pub shadow_map: u32,
+    /// The `TreeQuality` option from 1 to 4, 0 if the rules do not have it.
+    pub tree_quality: u32,
+    /// Nonzero if the scene may bloom: `RenderPostProcessEnabled`.
+    pub post_process: u32,
+}
+
+pub type GetSceneDetailV1 = extern "system" fn() -> SceneDetailV1;
+pub const SCENE_DETAIL_SYMBOL_V1: &[u8] = b"oh_scene_detail_v1\0";
+
 pub const TAKE_UI_CONTROL_SYMBOL_V1: &[u8] = b"oh_take_ui_control_v1\0";
 
 /// Whether a request to quit waits. It takes nothing, so a window that draws

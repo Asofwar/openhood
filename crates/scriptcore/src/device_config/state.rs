@@ -6,6 +6,7 @@ use crate::graphics_rules::{
     options::{self, Definitions},
     Value, Variables,
 };
+use crate::ui_frame::SceneDetailV1;
 use std::{
     collections::BTreeMap,
     ffi::{c_void, OsString},
@@ -79,6 +80,8 @@ pub(super) struct State {
     shadows: bool,
     /// The step of edge smoothing in samples per pixel, applied the same way.
     samples: u32,
+    /// What the open lot takes over, applied the same way.
+    detail: SceneDetailV1,
     error: u32,
     line: i32,
 }
@@ -121,6 +124,7 @@ impl State {
             reflections: true,
             shadows: true,
             samples: 0,
+            detail: SceneDetailV1::default(),
             error,
             line,
         };
@@ -151,6 +155,12 @@ impl State {
         self.shadows = self.flag("RenderShadowsEnabled", true);
         let samples = self.lookup("Config", "FSAALevel").map_or(0, decimal);
         self.samples = samples.try_into().unwrap_or(0);
+        let shadow_map = self.lookup("Config", "ShadowMapSize").map_or(0, decimal);
+        self.detail = SceneDetailV1 {
+            shadow_map: shadow_map.try_into().unwrap_or(0),
+            tree_quality: self.current.get("TreeQuality").copied().unwrap_or(0),
+            post_process: self.flag("RenderPostProcessEnabled", true).into(),
+        };
     }
 
     fn flag(&self, name: &str, default: bool) -> bool {
@@ -249,6 +259,12 @@ pub extern "system" fn oh_scene_samples_v1() -> u32 {
     state().samples
 }
 
+/// Asked for each frame like [`oh_mirror_reflections_v1`].
+#[no_mangle]
+pub extern "system" fn oh_scene_detail_v1() -> SceneDetailV1 {
+    state().detail
+}
+
 pub(crate) fn config(name: &str, default: i32) -> i32 {
     state().lookup("Config", name).map_or(default, decimal)
 }
@@ -325,6 +341,7 @@ mod tests {
             reflections: true,
             shadows: true,
             samples: 0,
+            detail: SceneDetailV1::default(),
             error: 0,
             line: -1,
         };
