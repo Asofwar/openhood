@@ -75,6 +75,9 @@ pub(in crate::saved_native_reader) struct Travel {
     carries_eye: bool,
     /// What `from` and `to` contain for a roof below them.
     raised: [CameraRaise; 2],
+    /// How far the player's view of the sky has its target from the orbit
+    /// centre. `from` and `to` contain it.
+    sky: [f32; 3],
 }
 
 impl Travel {
@@ -85,6 +88,28 @@ impl Travel {
 
     pub(super) fn carries_eye(&self) -> bool {
         self.carries_eye
+    }
+
+    /// The player has turned or zoomed the view to `pose`. The target goes on to
+    /// its end, and the eye stays beside it as it is now.
+    pub(super) fn keep_orbit(&mut self, pose: SavedCameraView, centre: [f32; 3]) {
+        let shown = self.sample(0.).target;
+        let shift: [f32; 3] = std::array::from_fn(|i| pose.target[i] - shown[i]);
+        for view in [&mut self.from, &mut self.to] {
+            view.target = std::array::from_fn(|i| view.target[i] + shift[i]);
+            view.eye = std::array::from_fn(|i| view.target[i] + (pose.eye[i] - pose.target[i]));
+        }
+        self.sky = std::array::from_fn(|i| pose.target[i] - centre[i]);
+        self.lift = None;
+        self.carries_eye = false;
+    }
+
+    /// The end with the orbit centre as its target.
+    fn end_orbit(&self) -> SavedCameraView {
+        SavedCameraView {
+            eye: self.to.eye,
+            target: std::array::from_fn(|i| self.to.target[i] - self.sky[i]),
+        }
     }
 
     fn amount(&self) -> f32 {
@@ -231,13 +256,15 @@ pub(super) fn redirect_to(reader: &mut Reader, target: [f32; 3], seconds: f32) -
     let Some(mut travel) = reader.camera_travel else {
         return false;
     };
-    let end = &mut travel.to;
+    let mut end = travel.end_orbit();
     let sight = std::array::from_fn(|i| end.eye[i] - end.target[i]);
     end.target = follow_centre(reader, target, sight);
     end.eye = std::array::from_fn(|i| end.target[i] + sight[i]);
-    let raise = roof::go_on(reader, travel.raised[1], end, seconds);
+    let raise = roof::go_on(reader, travel.raised[1], &end, seconds);
     end.eye[1] += raise.height;
     end.target[1] += raise.height;
+    end.target = std::array::from_fn(|i| end.target[i] + travel.sky[i]);
+    travel.to = end;
     travel.raised[1] = raise;
     reader.camera_travel = Some(travel);
     true
@@ -269,6 +296,7 @@ pub(super) fn step_follow(
         lift: None,
         carries_eye: false,
         raised,
+        sky: [0.; 3],
     });
     true
 }
@@ -355,7 +383,7 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
                 eye: current.eye,
                 target: centre,
             },
-            |travel| travel.to,
+            |travel| travel.end_orbit(),
         );
         if reader.camera_travel.is_some()
             && [0, 2]
@@ -422,6 +450,7 @@ fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool,
             lift,
             carries_eye,
             raised: [roof::held(reader), raise],
+            sky: [0.; 3],
         });
         reader.camera_transition.clear_sky();
         // A follow leaves the mode to the orbit, which can be on its way down.
@@ -487,6 +516,7 @@ mod tests {
             lift: None,
             carries_eye: true,
             raised: Default::default(),
+            sky: [0.; 3],
         };
         let sample = path.sample(1.);
         assert_eq!(sample.eye, [7., 2., 0.]);
@@ -518,6 +548,7 @@ mod tests {
             lift: Some(lift),
             carries_eye: true,
             raised: Default::default(),
+            sky: [0.; 3],
         };
         assert_eq!(travel.sample(0.5).eye[1], 8.);
         assert_eq!(travel.sample(1.5).target, [70., 0., 0.]);

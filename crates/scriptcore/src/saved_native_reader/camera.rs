@@ -344,6 +344,30 @@ fn take_player_view(reader: &mut Reader) -> bool {
     left
 }
 
+/// During a travel the player's input goes on from the turn and the distance
+/// the player sees, and the target stays where the travel has brought it.
+fn take_player_orbit(reader: &mut Reader) {
+    let Some((player, view)) = reader.camera_visibility.player().zip(reader.applied_camera) else {
+        return;
+    };
+    let tuning = reader.camera_tuning.get(&0);
+    let centre = reader.camera_transition.centre(view);
+    let mut transition = reader.camera_transition;
+    transition.see(player.pose, tuning);
+    let seen = transition.centre(player.pose);
+    let moved = |point: [f32; 3]| std::array::from_fn(|i| centre[i] + (point[i] - seen[i]));
+    let (eye, target) = (moved(player.pose.eye), moved(player.pose.target));
+    transition.see(SavedCameraView { eye, target }, tuning);
+    // The player has changed this view, so a curve of the scripts would throw
+    // it back.
+    transition.cancel();
+    if apply_pose(reader, eye, target) {
+        reader.camera_transition = transition;
+        reader.camera_controls.limit.by_player = true;
+        count_request(reader);
+    }
+}
+
 pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -> bool {
     let forward = std::array::from_fn(|axis| target[axis] - eye[axis]);
     if !reader.particle_scene.set_view(eye, forward) {

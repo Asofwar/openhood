@@ -494,12 +494,15 @@ impl Transition {
         Some(result)
     }
 
+    /// `taken` tells during a travel whether the player turns and zooms now. The
+    /// scripts then finish the other part. Without it any input ends the curve.
     pub(super) fn input(
         &mut self,
         view: SavedCameraView,
         tuning: &CameraTuning,
         distance: f32,
         [pitch, yaw]: [f32; 2],
+        taken: Option<[bool; 2]>,
     ) -> Option<SavedCameraView> {
         let centre = self.centre(view);
         let mut orbit = Orbit::from_view(view, centre)?;
@@ -507,7 +510,12 @@ impl Transition {
         orbit.pitch += pitch;
         orbit.yaw = (orbit.yaw + yaw).rem_euclid(std::f32::consts::TAU);
         let pose = self.project(centre, orbit, Limits::read(tuning)?)?;
-        self.curve = None;
+        self.curve = self.curve.zip(taken).and_then(|(mut curve, taken)| {
+            let [turned, zoomed] = taken;
+            curve.rotate &= !turned;
+            curve.zoom &= !zoomed;
+            (curve.rotate || curve.zoom).then_some(curve)
+        });
         Some(pose)
     }
 
