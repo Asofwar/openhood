@@ -55,10 +55,24 @@ pub struct ParticleSprite {
     pub blend: ParticleBlend,
     /// Two explicit edges in lot space. Sprites instead use the camera basis.
     pub ribbon: Option<[StripVertex; 4]>,
+    /// Whether mirrors show it. The effects leave some of their groups out.
+    pub reflected: bool,
+}
+
+/// What the axes of a sprite follow when another camera draws it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParticleAlign {
+    /// Nothing: the emitter sets them.
+    Fixed,
+    /// The axes of the camera.
+    Camera,
+    /// The second axis is fixed and the first one turns toward the camera.
+    Upright,
 }
 
 pub struct ParticleVelocityBasis {
     pub axes: [[f32; 3]; 2],
+    pub align: ParticleAlign,
     pub velocity: [f32; 3],
     pub stretch: f32,
 }
@@ -75,6 +89,25 @@ impl ParticleVelocityBasis {
             .try_normalize()
             .context("invalid particle camera Y axis")?;
         Ok([(-right).to_array(), up.to_array()])
+    }
+
+    /// Axes of a sprite that turns around `up` for a camera that looks `forward`.
+    pub fn upright_axes(up: Vec3, forward: Vec3) -> [[f32; 3]; 2] {
+        let side = up.cross(forward);
+        let side = side / (side.length() + 0.1);
+        [side.to_array(), up.to_array()]
+    }
+
+    /// The same basis as `camera` sees it.
+    fn seen_by(&self, camera: &CameraView) -> Result<Self> {
+        let axes = match self.align {
+            ParticleAlign::Fixed => self.axes,
+            ParticleAlign::Camera => Self::camera_axes(camera)?,
+            ParticleAlign::Upright => {
+                Self::upright_axes(self.axes[1].into(), camera.direction().into())
+            }
+        };
+        Ok(Self { axes, ..*self })
     }
 
     fn quad_axes(&self, size: [f32; 2], rotation: f32) -> (Vec3, Vec3) {
@@ -111,10 +144,25 @@ struct Vertex {
 }
 
 impl ParticleSprite {
+    /// Whether the view of a mirror shows it. Objects are left out the same way.
+    fn shows_in(&self, view: &CameraView) -> bool {
+        let point = Vec3::from_array(self.position);
+        let [min, max] = self.ribbon.map_or([point; 2], |corners| {
+            let corners = corners.map(|(corner, _)| Vec3::from_array(corner));
+            corners[1..]
+                .iter()
+                .fold([corners[0]; 2], |[min, max], &corner| {
+                    [min.min(corner), max.max(corner)]
+                })
+        });
+        view.aabb_visible([min.to_array(), max.to_array()])
+    }
+
     /// Corners in clip space, or in lot space without a matrix.
     fn vertices(
         &self,
         matrix: Option<Mat4>,
+        basis: Option<&ParticleVelocityBasis>,
         camera: &ParticleVelocityBasis,
         eye: Vec3,
     ) -> [Vertex; 6] {
@@ -132,7 +180,7 @@ impl ParticleSprite {
             // The source stores the two ends of each cross section together.
             Some([a, b, c, d]) => [a, c, b, d],
             None => {
-                let basis = self.velocity_basis.as_ref().unwrap_or(camera);
+                let basis = basis.unwrap_or(camera);
                 let (x, y) = basis.quad_axes(self.size, self.rotation);
                 let center = Vec3::from_array(self.position);
                 [-x + y, x + y, -x - y, x - y]
@@ -282,6 +330,26 @@ pub struct ParticlePass {
     vertices: Option<Buffer>,
     batches: Vec<Batch<ParticleBlend>>,
     masks: Vec<Batch<u64>>,
+    /// The sprites of this frame that a mirror shows.
+    mirrored: Vec<ParticleSprite>,
+}
+
+/// The sprites of a [`ParticlePass`] as the view of a mirror sees them.
+pub struct ReflectedParticles<'a> {
+    particles: &'a ParticlePass,
+    vertices: Buffer,
+    batches: Vec<Batch<ParticleBlend>>,
+}
+
+impl ReflectedParticles<'_> {
+    pub(super) fn draw(
+        &self,
+        pass: &mut RenderPass<'_>,
+        pipelines: Option<&Pipelines>,
+    ) -> Result<()> {
+        let sprites = (&self.vertices, self.batches.as_slice());
+        (self.particles).draw_sprites(pass, pipelines, None, sprites)
+    }
 }
 
 fn append_batch<T: PartialEq>(
@@ -356,6 +424,7 @@ impl ParticlePass {
             vertices: None,
             batches: Vec::new(),
             masks: Vec::new(),
+            mirrored: Vec::new(),
         }
     }
 
@@ -383,6 +452,7 @@ impl ParticlePass {
     ) -> Result<()> {
         self.batches.clear();
         self.masks.clear();
+        self.mirrored.clear();
         self.fluids.begin(images);
         self.images.retain(|key, _| images.contains_key(key));
         // The game decodes sprite images from sRGB and applies the presentation
@@ -399,6 +469,7 @@ impl ParticlePass {
         let matrix = Mat4::from_cols_array_2d(&camera.matrix);
         let camera_basis = ParticleVelocityBasis {
             axes: ParticleVelocityBasis::camera_axes(camera)?,
+            align: ParticleAlign::Camera,
             velocity: [0.; 3],
             stretch: 0.,
         };
@@ -421,7 +492,12 @@ impl ParticlePass {
             );
             // The pick shader needs the lot-space position for ray intersection.
             let transform = owner.is_none().then_some(matrix);
-            let corners = sprite.vertices(transform, &camera_basis, eye);
+            let corners = sprite.vertices(
+                transform,
+                sprite.velocity_basis.as_ref(),
+                &camera_basis,
+                eye,
+            );
             if let (ParticleBlend::Fluid(fluid), None) = (&sprite.blend, owner) {
                 // A sprite nobody sees must not cost a copy of the scene.
                 if fluid::out_of_view(&corners) {
@@ -503,6 +579,57 @@ impl ParticlePass {
         Ok(())
     }
 
+    /// Keeps the sprites of the prepared frame for [`Self::reflected`].
+    /// Refractive ones are left out: a mirror has no copy of the scene for them.
+    pub fn keep_for_mirrors(&mut self, mut sprites: Vec<ParticleSprite>) {
+        sprites
+            .retain(|sprite| sprite.reflected && !matches!(sprite.blend, ParticleBlend::Fluid(_)));
+        self.mirrored = sprites;
+    }
+
+    /// The kept sprites for the `view` of a mirror, if it shows any.
+    pub fn reflected(
+        &self,
+        device: &Device,
+        view: &CameraView,
+    ) -> Result<Option<ReflectedParticles<'_>>> {
+        let shown: Vec<_> = (self.mirrored.iter())
+            .filter(|sprite| sprite.shows_in(view))
+            .collect();
+        if shown.is_empty() {
+            return Ok(None);
+        }
+        let matrix = Mat4::from_cols_array_2d(&view.matrix);
+        let eye = Vec3::from(view.eye());
+        let facing = ParticleVelocityBasis {
+            axes: ParticleVelocityBasis::camera_axes(view)?,
+            align: ParticleAlign::Camera,
+            velocity: [0.; 3],
+            stretch: 0.,
+        };
+        let mut vertices = Vec::with_capacity(shown.len() * 6);
+        let mut batches = Vec::new();
+        for sprite in shown {
+            let basis = (sprite.velocity_basis.as_ref())
+                .map(|basis| basis.seen_by(view))
+                .transpose()?;
+            let first = u32::try_from(vertices.len())?;
+            vertices.extend(sprite.vertices(Some(matrix), basis.as_ref(), &facing, eye));
+            let end = u32::try_from(vertices.len())?;
+            let state = (sprite.blend, sprite.batch_id);
+            append_batch(&mut batches, sprite.key, state, first..end);
+        }
+        Ok(Some(ReflectedParticles {
+            particles: self,
+            vertices: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Reflected particle vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: BufferUsages::VERTEX,
+            }),
+            batches,
+        }))
+    }
+
     pub(in crate::preview::gpu) fn draw_masks(
         &self,
         pass: &mut RenderPass<'_>,
@@ -542,14 +669,22 @@ impl ParticlePass {
         if self.batches.is_empty() {
             return Ok(());
         }
+        let vertices = self.vertices.as_ref().expect("prepared vertices");
+        self.draw_sprites(pass, pipelines, fluid, (vertices, &self.batches))
+    }
+
+    fn draw_sprites(
+        &self,
+        pass: &mut RenderPass<'_>,
+        pipelines: Option<&Pipelines>,
+        fluid: Option<&fluid::View<'_>>,
+        (vertices, batches): (&Buffer, &[Batch<ParticleBlend>]),
+    ) -> Result<()> {
         let pipelines = pipelines.unwrap_or(&self.pipelines);
         pass.push_debug_group("Swarm particles");
-        pass.set_vertex_buffer(
-            0,
-            self.vertices.as_ref().expect("prepared vertices").slice(..),
-        );
+        pass.set_vertex_buffer(0, vertices.slice(..));
         let mut row = 0;
-        for (key, (blend, _), range) in &self.batches {
+        for (key, (blend, _), range) in batches {
             pass.set_pipeline(match blend {
                 ParticleBlend::Alpha => &pipelines.alpha.visible,
                 ParticleBlend::AlphaBehind => &pipelines.alpha.behind,
@@ -608,8 +743,40 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_turns_the_axes_that_follow_the_camera() -> Result<()> {
+        let camera = CameraView::look_at([3., 2., 4.], [0.; 3], 1., [0.1, 50.])?;
+        let glass = super::super::MirrorGlass {
+            center: Vec3::ZERO,
+            normal: Vec3::Z,
+            radius: 2.,
+        };
+        let view = super::super::mirror_view(&camera, &[glass], 15.).context("no view")?;
+        let basis = |align, axes| ParticleVelocityBasis {
+            axes,
+            align,
+            velocity: [1., 2., 3.],
+            stretch: 0.5,
+        };
+        let axes = ParticleVelocityBasis::camera_axes(&camera)?;
+        let fixed = basis(ParticleAlign::Fixed, axes).seen_by(&view)?;
+        assert_eq!((fixed.axes, fixed.velocity), (axes, [1., 2., 3.]));
+        let turned = basis(ParticleAlign::Camera, axes).seen_by(&view)?;
+        assert_eq!(turned.axes, ParticleVelocityBasis::camera_axes(&view)?);
+        assert_ne!(turned.axes, axes);
+        // The post stays upright and faces the reflected eye.
+        let forward = Vec3::from(camera.direction());
+        let post = ParticleVelocityBasis::upright_axes(Vec3::Y, forward);
+        let [side, up] = basis(ParticleAlign::Upright, post).seen_by(&view)?.axes;
+        assert_eq!(up, [0., 1., 0.]);
+        assert!(Vec3::from(side).dot(view.direction().into()).abs() < 1e-5);
+        assert!(Vec3::from(side).dot(forward).abs() > 0.1);
+        Ok(())
+    }
+
+    #[test]
     fn ribbon_uv_runs_along_the_path_and_preserves_both_edge_colors() {
         let camera = ParticleVelocityBasis {
+            align: ParticleAlign::Fixed,
             axes: [[0.; 3]; 2],
             velocity: [0.; 3],
             stretch: 0.,
@@ -621,6 +788,7 @@ mod tests {
             ([2., 0.5, 0.], [0.25; 4]),
         ];
         let sprite = ParticleSprite {
+            reflected: true,
             key: (0, 0, 1),
             batch_id: -1,
             position: [0.; 3],
@@ -633,7 +801,7 @@ mod tests {
             blend: ParticleBlend::Alpha,
             ribbon: Some(ribbon),
         };
-        let vertices = sprite.vertices(None, &camera, Vec3::ZERO);
+        let vertices = sprite.vertices(None, None, &camera, Vec3::ZERO);
         for (v, index) in vertices.iter().zip([0, 1, 2, 2, 1, 3]) {
             assert_eq!(v.clip[..3], ribbon[index].0);
             assert_eq!(v.color, ribbon[index].1);
@@ -646,11 +814,13 @@ mod tests {
     fn a_pick_mask_seen_along_x_keeps_the_depth_of_its_corners() -> Result<()> {
         let view = CameraView::look_at([5., 0., 0.], [0.; 3], 1., [0.1, 10.])?;
         let camera = ParticleVelocityBasis {
+            align: ParticleAlign::Fixed,
             axes: ParticleVelocityBasis::camera_axes(&view)?,
             velocity: [0.; 3],
             stretch: 0.,
         };
         let sprite = ParticleSprite {
+            reflected: true,
             key: (0, 0, 1),
             batch_id: -1,
             position: [1., 2., 3.],
@@ -664,7 +834,7 @@ mod tests {
             ribbon: None,
         };
         let mut corners = sprite
-            .vertices(None, &camera, Vec3::ZERO)
+            .vertices(None, None, &camera, Vec3::ZERO)
             .map(|v| v.clip.map(|n| n.round() as i32))
             .to_vec();
         corners.sort_unstable();
@@ -676,7 +846,7 @@ mod tests {
         // The drawn sprite has the one depth of its centre.
         let matrix = Mat4::from_cols_array_2d(&view.matrix);
         let center = matrix * Vec3::from_array(sprite.position).extend(1.);
-        for v in sprite.vertices(Some(matrix), &camera, Vec3::ZERO) {
+        for v in sprite.vertices(Some(matrix), None, &camera, Vec3::ZERO) {
             assert_eq!(v.clip[2..], [center.z, center.w]);
         }
         Ok(())
@@ -685,6 +855,7 @@ mod tests {
     #[test]
     fn waterfall_velocity_sets_longitudinal_v_and_preserves_atlas_orientation() {
         let mut basis = ParticleVelocityBasis {
+            align: ParticleAlign::Fixed,
             axes: [Vec3::X.to_array(), Vec3::Y.to_array()],
             velocity: [3., 4., 50.],
             stretch: 2.5,
@@ -702,6 +873,7 @@ mod tests {
     fn spin_follows_stretch_and_precedes_the_atlas_aspect() -> Result<()> {
         let camera = CameraView::look_at([0., 0., 2.], [0.; 3], 1., [0.1, 10.])?;
         let basis = ParticleVelocityBasis {
+            align: ParticleAlign::Fixed,
             axes: ParticleVelocityBasis::camera_axes(&camera)?,
             velocity: [0., 6., 100.],
             stretch: 2.,

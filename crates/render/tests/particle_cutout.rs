@@ -61,6 +61,7 @@ fn a_picture_covers_the_bubble_at_its_place_and_faint_parts_of_the_bubble_are_ab
         let sprites: Vec<_> = sprites
             .iter()
             .map(|&(key, size, blend, nearer)| ParticleSprite {
+                reflected: true,
                 key: (0, 0, key),
                 batch_id: -1,
                 position: [
