@@ -136,6 +136,15 @@ mod tests {
         let [first, next] = [first, next].map(|n| n.parse::<u8>().expect("a setting"));
         let shown = || {
             use super::super::state;
+            let steps = [0, 2, 4, 8];
+            let smoothing = steps
+                .iter()
+                .position(|&n| n == state::oh_scene_samples_v1());
+            let smoothing = smoothing.expect("a step of the edge smoothing") as u8;
+            if option == "EdgeSmoothing" {
+                return smoothing;
+            }
+            assert_eq!(smoothing, 0, "no edge smoothing without its option");
             let [asked, other] = match option {
                 "GeneralReflections" => [
                     state::oh_mirror_reflections_v1(),
@@ -168,12 +177,22 @@ mod tests {
 
     #[test]
     fn mirrors_follow_the_applied_option_now_and_after_a_restart() -> anyhow::Result<()> {
-        follows_the_applied_option("GeneralReflections", "RenderReflectionsEnabled")
+        let property = "RenderReflectionsEnabled";
+        follows_the_applied_option("GeneralReflections", property, FLAG, ["0 1", "1 0", "0 0"])
     }
 
     #[test]
     fn shadows_follow_the_applied_option_now_and_after_a_restart() -> anyhow::Result<()> {
-        follows_the_applied_option("LightingQuality", "RenderShadowsEnabled")
+        let property = "RenderShadowsEnabled";
+        follows_the_applied_option("LightingQuality", property, FLAG, ["0 1", "1 0", "0 0"])
+    }
+
+    /// Off, low, medium and high with the samples that the original gives them.
+    #[test]
+    fn edge_smoothing_has_the_samples_of_its_applied_step() -> anyhow::Result<()> {
+        let samples = &["0", "2", "4", "8"];
+        let sessions = ["0 1", "1 2", "2 3", "3 0", "0 0"];
+        follows_the_applied_option("EdgeSmoothing", "FSAALevel", samples, sessions)
     }
 
     const DISPLAY_SESSION: &str = "OPENHOOD_TEST_DISPLAY_SESSION";
@@ -239,27 +258,30 @@ mod tests {
         Ok(())
     }
 
-    fn follows_the_applied_option(option: &str, property: &str) -> anyhow::Result<()> {
+    const FLAG: &[&str] = &["false", "true"];
+
+    /// `values` are those of the property for the settings of the option.
+    fn follows_the_applied_option<const N: usize>(
+        option: &str,
+        property: &str,
+        values: &[&str],
+        sessions: [&str; N],
+    ) -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let bin = root.path().join("Game/Bin");
         fs::create_dir_all(&bin)?;
+        let settings = (values.iter().enumerate())
+            .map(|(n, value)| format!("setting {n}\nprop $ConfigGroup {property} {value}\n"));
+        let settings: String = settings.collect();
         fs::write(
             bin.join("GraphicsRules.sgr"),
             format!(
-                "set ConfigGroup Config
-option {option}
-    setting 0
-        prop $ConfigGroup {property} false
-    setting 1
-        prop $ConfigGroup {property} true
-end
-setOption {option} 1
-"
+                "set ConfigGroup Config\noption {option}\n{settings}end\nsetOption {option} 1\n"
             ),
         )?;
         let options = format!("[options]\n{} = 0\n", option.to_ascii_lowercase());
         fs::write(root.path().join("Options.ini"), &options)?;
-        for session in ["0 1", "1 0", "0 0"] {
+        for session in sessions {
             let run = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "--nocapture"])
                 .arg("device_config::profile::tests::a_session_changes_an_option_of_the_scene")

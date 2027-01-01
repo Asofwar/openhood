@@ -9,6 +9,7 @@ use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::*;
 
+use super::super::samples::SampledDevice;
 use super::super::{cube_texture_view, upload_cube_texture};
 use super::sky::SkyReflectionPass;
 use super::{
@@ -561,7 +562,7 @@ impl SceneRenderer {
             .context("a reflection probe has six faces")?;
         if let Some(sky) = &mut probe.sky {
             if let Some(reference) = sky.reference.as_ref() {
-                let dome = self.resources.sky(device);
+                let dome = self.resources.sky(&SampledDevice::single(device));
                 sky.pass = Some(SkyReflectionPass::new((device, queue), dome, reference)?);
                 sky.reference = None;
             }
@@ -570,7 +571,7 @@ impl SceneRenderer {
             .sky
             .as_ref()
             .and_then(|sky| sky.pass.as_ref().map(|pass| (pass, sky.gradient)));
-        let dome = self.resources.sky(device);
+        let dome = self.resources.sky(&SampledDevice::single(device));
         let light_direction = Vec3::from_array(light.toward_light)
             .try_normalize()
             .context("invalid light direction")?;
@@ -650,7 +651,12 @@ impl SceneRenderer {
                 scene,
                 BatchPass::Material(&self.resources.probe_color, None, None),
             );
-            draw_batches(preview, &mut pass, scene, BatchPass::DropShadow);
+            draw_batches(
+                preview,
+                &mut pass,
+                scene,
+                BatchPass::DropShadow(&preview.surfaces),
+            );
         }
         if index + 1 < FACE_COUNT {
             queue.submit([encoder.finish()]);

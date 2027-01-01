@@ -5,6 +5,7 @@ use anyhow::{ensure, Result};
 use glam::Vec3;
 use wgpu::{util::DeviceExt, *};
 
+use super::super::samples::SampledDevice;
 use super::resources::{scene_pipeline, set_opacity, Mixing, DEPTH_ONLY, FADED};
 use crate::preview::gpu::{vertex_layouts, GpuImage, Instance, InstanceBuffer};
 
@@ -216,7 +217,7 @@ pub(super) struct PlantPipelines {
 
 impl PlantPipelines {
     pub fn new(
-        device: &Device,
+        device: &SampledDevice<'_>,
         shader: &ShaderModule,
         color: &PipelineLayout,
         (depth, bias): (&PipelineLayout, DepthBiasState),

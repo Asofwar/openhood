@@ -8,7 +8,10 @@ use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
 use wgpu::*;
 
-use super::{particle_jet, CameraView, GpuMesh, Instance, PlantInstances, PreviewRenderer};
+use super::{
+    particle_jet, samples::SampledDevice, CameraView, GpuMesh, Instance, PlantInstances,
+    PreviewRenderer,
+};
 
 /// Edge of the square cover map in texels.
 const COVER_TEXELS: u32 = 1024;
@@ -85,7 +88,7 @@ fn cover_projection(eye: Vec3) -> Mat4 {
 
 impl Pipelines {
     pub(super) fn new(
-        device: &Device,
+        device: &SampledDevice<'_>,
         shader: &ShaderModule,
         preview: &PreviewRenderer,
         [lighting, view]: [&BindGroupLayout; 2],

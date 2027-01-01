@@ -3,6 +3,7 @@
 //! its pixels from the same place of that picture, and the environment probe
 //! lies over them where the view is flat to the glass or far from it.
 use super::super::pipeline;
+use super::super::samples::SampledDevice;
 use super::resources::uniform;
 use super::{CameraView, GpuCube, GpuMesh, InstanceDraw, PreviewRenderer, RenderTarget};
 use crate::preview::MirrorMode;
@@ -151,7 +152,7 @@ pub(super) struct MirrorPass {
 const GLASS_BYTES: u64 = std::mem::size_of::<[[f32; 4]; 3]>() as u64;
 
 impl MirrorPass {
-    pub fn new(device: &Device, preview: &PreviewRenderer) -> Self {
+    pub fn new(device: &SampledDevice<'_>, preview: &PreviewRenderer) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Mirror shader"),
             source: ShaderSource::Wgsl(
@@ -193,7 +194,7 @@ impl MirrorPass {
                 glass_entry,
             ],
         });
-        let probe = &preview.mirrors.sharp;
+        let probe = &preview.surfaces.sharp;
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Mirror scene pipeline layout"),
             bind_group_layouts: &[

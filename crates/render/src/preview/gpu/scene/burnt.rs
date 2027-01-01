@@ -2,6 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use wgpu::{util::DeviceExt, *};
 
+use super::super::samples::SampledDevice;
 use super::{SceneRenderer, COLOR, DEPTH};
 use crate::preview::gpu::{
     world_terrain::{array_texture, write_slice},
@@ -193,7 +194,7 @@ impl SceneRenderer {
 }
 
 pub(super) fn pipeline(
-    device: &Device,
+    device: &SampledDevice<'_>,
     shader: &ShaderModule,
     view: &BindGroupLayout,
     lighting: &BindGroupLayout,

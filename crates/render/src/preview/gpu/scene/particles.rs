@@ -1,3 +1,4 @@
+use super::super::samples::SampledDevice;
 use super::{CameraView, COLOR, DEPTH};
 use crate::preview::PreparedTexture;
 use anyhow::{ensure, Context, Result};
@@ -173,16 +174,106 @@ struct DepthVariants {
     on_top: RenderPipeline,
 }
 
-/// Prepared GPU draws for the particle layer of the main color pass.
-pub struct ParticlePass {
-    mosaic: mosaic::Pass,
-    fluids: fluid::Materials,
-    models: models::Models,
+/// The programs of all blends, for one count of samples.
+pub(super) struct Pipelines {
     alpha: DepthVariants,
     additive: DepthVariants,
     subtractive: RenderPipeline,
     clipped: RenderPipeline,
     cutout: RenderPipeline,
+}
+
+impl Pipelines {
+    /// `layout` is [`ParticlePass::atlas_layout`].
+    pub fn new(device: &SampledDevice<'_>, layout: &BindGroupLayout) -> Self {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Swarm particle sprite"),
+            source: ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
+        });
+        let shared = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Swarm particle layout"),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        // Without a blend the sprite is cut out and writes its depth.
+        let pipeline = |label, entry_point, blend: Option<BlendComponent>, depth_compare| {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&shared),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(ParticlePass::vertex_layout())],
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: Some(DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(blend.is_none()),
+                    depth_compare: Some(depth_compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: COLOR,
+                        blend: blend.map(|blend| BlendState {
+                            color: blend,
+                            alpha: blend,
+                        }),
+                        write_mask: if blend.is_some() {
+                            ColorWrites::ALL
+                        } else {
+                            ColorWrites::COLOR
+                        },
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let blend = |dst_factor, operation| {
+            Some(BlendComponent {
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor,
+                operation,
+            })
+        };
+        let over = blend(BlendFactor::OneMinusSrcAlpha, BlendOperation::Add);
+        let visible = CompareFunction::LessEqual;
+        let depth_variants = |label, blend| DepthVariants {
+            visible: pipeline(label, "fragment", blend, visible),
+            behind: pipeline(label, "fragment", blend, CompareFunction::GreaterEqual),
+            on_top: pipeline(label, "fragment", blend, CompareFunction::Always),
+        };
+        Self {
+            alpha: depth_variants("Swarm alpha particles", over),
+            additive: depth_variants(
+                "Swarm additive particles",
+                blend(BlendFactor::One, BlendOperation::Add),
+            ),
+            subtractive: pipeline(
+                "Swarm subtractive particles",
+                "fragment",
+                blend(BlendFactor::One, BlendOperation::ReverseSubtract),
+                visible,
+            ),
+            clipped: pipeline("Swarm clipped particles", "clipped", over, visible),
+            cutout: pipeline("Swarm cutout particles", "cutout", None, visible),
+        }
+    }
+}
+
+/// Prepared GPU draws for the particle layer of the main color pass.
+pub struct ParticlePass {
+    mosaic: mosaic::Pass,
+    fluids: fluid::Materials,
+    models: models::Models,
+    pipelines: Pipelines,
     layout: BindGroupLayout,
     sampler: Sampler,
     images: BTreeMap<TextureKey, BindGroup>,
@@ -244,70 +335,6 @@ impl ParticlePass {
     /// All blends use the same textures and light.
     pub fn new(device: &Device) -> Self {
         let layout = Self::atlas_layout(device);
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Swarm particle sprite"),
-            source: ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
-        });
-        let shared = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Swarm particle layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        // Without a blend the sprite is cut out and writes its depth.
-        let pipeline = |label, entry_point, blend: Option<BlendComponent>, depth_compare| {
-            device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&shared),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(Self::vertex_layout())],
-                },
-                primitive: PrimitiveState::default(),
-                depth_stencil: Some(DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: Some(blend.is_none()),
-                    depth_compare: Some(depth_compare),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry_point),
-                    compilation_options: Default::default(),
-                    targets: &[Some(ColorTargetState {
-                        format: COLOR,
-                        blend: blend.map(|blend| BlendState {
-                            color: blend,
-                            alpha: blend,
-                        }),
-                        write_mask: if blend.is_some() {
-                            ColorWrites::ALL
-                        } else {
-                            ColorWrites::COLOR
-                        },
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let blend = |dst_factor, operation| {
-            Some(BlendComponent {
-                src_factor: BlendFactor::SrcAlpha,
-                dst_factor,
-                operation,
-            })
-        };
-        let over = blend(BlendFactor::OneMinusSrcAlpha, BlendOperation::Add);
-        let visible = CompareFunction::LessEqual;
-        let depth_variants = |label, blend| DepthVariants {
-            visible: pipeline(label, "fragment", blend, visible),
-            behind: pipeline(label, "fragment", blend, CompareFunction::GreaterEqual),
-            on_top: pipeline(label, "fragment", blend, CompareFunction::Always),
-        };
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("Swarm particle texture sampler"),
             // The strip of a ribbon repeats its image along the way.
@@ -321,19 +348,7 @@ impl ParticlePass {
             mosaic: mosaic::Pass::default(),
             fluids: fluid::Materials::default(),
             models: models::Models::default(),
-            alpha: depth_variants("Swarm alpha particles", over),
-            additive: depth_variants(
-                "Swarm additive particles",
-                blend(BlendFactor::One, BlendOperation::Add),
-            ),
-            subtractive: pipeline(
-                "Swarm subtractive particles",
-                "fragment",
-                blend(BlendFactor::One, BlendOperation::ReverseSubtract),
-                visible,
-            ),
-            clipped: pipeline("Swarm clipped particles", "clipped", over, visible),
-            cutout: pipeline("Swarm cutout particles", "cutout", None, visible),
+            pipelines: Pipelines::new(&SampledDevice::single(device), &layout),
             layout,
             sampler,
             images: BTreeMap::new(),
@@ -517,14 +532,17 @@ impl ParticlePass {
         !self.fluids.is_empty()
     }
 
+    /// `pipelines` replace its own in a pass with several samples.
     pub(super) fn draw(
         &self,
         pass: &mut RenderPass<'_>,
+        pipelines: Option<&Pipelines>,
         fluid: Option<&fluid::View<'_>>,
     ) -> Result<()> {
         if self.batches.is_empty() {
             return Ok(());
         }
+        let pipelines = pipelines.unwrap_or(&self.pipelines);
         pass.push_debug_group("Swarm particles");
         pass.set_vertex_buffer(
             0,
@@ -533,15 +551,15 @@ impl ParticlePass {
         let mut row = 0;
         for (key, (blend, _), range) in &self.batches {
             pass.set_pipeline(match blend {
-                ParticleBlend::Alpha => &self.alpha.visible,
-                ParticleBlend::AlphaBehind => &self.alpha.behind,
-                ParticleBlend::AlphaOnTop => &self.alpha.on_top,
-                ParticleBlend::Additive => &self.additive.visible,
-                ParticleBlend::AdditiveBehind => &self.additive.behind,
-                ParticleBlend::AdditiveOnTop => &self.additive.on_top,
-                ParticleBlend::Subtractive => &self.subtractive,
-                ParticleBlend::Clipped(_) => &self.clipped,
-                ParticleBlend::Cutout => &self.cutout,
+                ParticleBlend::Alpha => &pipelines.alpha.visible,
+                ParticleBlend::AlphaBehind => &pipelines.alpha.behind,
+                ParticleBlend::AlphaOnTop => &pipelines.alpha.on_top,
+                ParticleBlend::Additive => &pipelines.additive.visible,
+                ParticleBlend::AdditiveBehind => &pipelines.additive.behind,
+                ParticleBlend::AdditiveOnTop => &pipelines.additive.on_top,
+                ParticleBlend::Subtractive => &pipelines.subtractive,
+                ParticleBlend::Clipped(_) => &pipelines.clipped,
+                ParticleBlend::Cutout => &pipelines.cutout,
                 ParticleBlend::Fluid(material) => {
                     let view = fluid.context("missing scene behind a sprite")?;
                     view.bind(pass, &self.fluids, (*key, material.normal))?;

@@ -2,6 +2,7 @@ use anyhow::Result;
 use glam::{Mat4, Vec3};
 use wgpu::*;
 
+use super::super::samples::SampledDevice;
 use super::super::world_terrain::{plan_colors, upload_rgba_texture};
 use super::super::{cube_texture_view, upload_cube_texture, upload_srgb_cube_texture};
 use super::{resources::uniform, CameraView, SceneRenderer, COLOR, DEPTH};
@@ -311,14 +312,18 @@ impl SceneRenderer {
         gpu: (&Device, &Queue),
         source: &SkyMaterialSource<'_>,
     ) -> Result<()> {
-        let material = SkyMaterial::new(gpu, self.resources.sky(gpu.0), source)?;
+        let material = SkyMaterial::new(
+            gpu,
+            self.resources.sky(&SampledDevice::single(gpu.0)),
+            source,
+        )?;
         self.resources.sky_material.get_or_init(|| material);
         Ok(())
     }
 }
 
 impl SkyPass {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(device: &SampledDevice<'_>) -> Self {
         let layouts = Layouts::new(device);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Lot sky"),
@@ -497,7 +502,7 @@ impl SkyReflectionPass {
 }
 
 fn sky_pipeline(
-    device: &Device,
+    device: &SampledDevice<'_>,
     layouts: &Layouts,
     shader: &ShaderModule,
     (vertex, fragment): (&str, &str),

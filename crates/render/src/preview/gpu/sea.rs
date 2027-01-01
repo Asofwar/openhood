@@ -3,7 +3,10 @@ use glam::Vec3;
 use wgpu::{util::DeviceExt, *};
 
 use super::world_terrain::{plan_colors, upload_rgba_texture, ColorArrayPlan};
-use super::{cube_texture_view, upload_srgb_cube_texture, vertex_layouts, GpuMesh, COLOR, DEPTH};
+use super::{
+    cube_texture_view, samples::SampledDevice, upload_srgb_cube_texture, vertex_layouts, GpuMesh,
+    COLOR, DEPTH,
+};
 use crate::preview::{CameraView, PreparedCube, PreparedTexture};
 
 const PARAMETER_BYTES: usize = std::mem::size_of::<Parameters>();
@@ -224,7 +227,7 @@ pub(super) fn upload(
 }
 
 pub(super) fn pipeline(
-    device: &Device,
+    device: &SampledDevice<'_>,
     shader: &ShaderModule,
     view: &BindGroupLayout,
     material: &BindGroupLayout,

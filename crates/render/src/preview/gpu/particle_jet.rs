@@ -5,7 +5,9 @@ use anyhow::{ensure, Context, Result};
 use oh_formats::rcol::{JetMaterial, JetVertex, ParticleJet};
 use wgpu::{util::DeviceExt, *};
 
-use super::{CameraView, GpuMesh, PreviewRenderer, SceneInstances, COLOR, DEPTH};
+use super::{
+    samples::SampledDevice, CameraView, GpuMesh, PreviewRenderer, SceneInstances, COLOR, DEPTH,
+};
 
 type Vertex = [[f32; 4]; 11];
 type Parameters = [[f32; 4]; 12];
@@ -114,7 +116,7 @@ pub(super) fn projection_scale(camera: &CameraView) -> [f32; 4] {
 }
 
 pub(super) fn pipelines(
-    device: &Device,
+    device: &SampledDevice<'_>,
     shader: &ShaderModule,
     preview: &PreviewRenderer,
     lighting: &BindGroupLayout,
@@ -131,7 +133,7 @@ pub(super) fn pipelines(
 
 /// Blended and additive pipelines over the jet vertex stream.
 pub(super) fn stream_pipelines(
-    device: &Device,
+    device: &SampledDevice<'_>,
     shader: &ShaderModule,
     preview: &PreviewRenderer,
     (lighting, material): (&BindGroupLayout, &BindGroupLayout),
