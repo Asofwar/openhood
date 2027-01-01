@@ -2,7 +2,7 @@
 //! trajectory for the minimum eye elevation. Orbit changes have their
 //! own timer and keep following the moving centre.
 use super::{
-    super::{ground_height, Reader},
+    super::{ground_height, lot_queries, Reader},
     apply_pose, disable_object_follow, map, roof, transition, SavedCameraView, READERS,
 };
 use crate::saved_camera::CameraRaise;
@@ -158,19 +158,26 @@ impl Travel {
     }
 }
 
-fn elevation(
-    reader: &Reader,
-    package: Option<&oh_dbpf::Package>,
-    p: [f32; 3],
-) -> Option<(f32, bool)> {
+fn elevation(reader: &Reader, package: Option<&oh_dbpf::Package>, p: [f32; 3]) -> Option<f32> {
     let ground = package
         .and_then(|data| ground_height(reader, data, p[0], p[2]))
         .or_else(|| reader.routing.as_ref()?.heightmap.sample_height(p[0], p[2]))?;
     let sea = reader.routing.as_ref()?.sea_level;
-    Some(
-        sea.filter(|&s| s > ground)
-            .map_or((ground, false), |s| (s, true)),
-    )
+    Some(sea.map_or(ground, |sea| sea.max(ground)))
+}
+
+fn over_lot(reader: &Reader, package: Option<&oh_dbpf::Package>, eye: [f32; 3]) -> bool {
+    lot_queries::with_world(reader, package, |world| {
+        Ok(world.lot_containing(eye[0], eye[2])?.is_some())
+    })
+    .unwrap_or(false)
+}
+
+/// How far a view goes up to keep `floor` under it. `ratio` is the part that
+/// the target has in the height that is compared.
+fn rise(floor: f32, ratio: f32, view: &SavedCameraView) -> f32 {
+    let y = (view.target[1] * ratio + view.eye[1] * (1. - ratio)).min(view.eye[1]);
+    (floor - y).max(0.)
 }
 
 fn clamp_view(
@@ -197,20 +204,25 @@ fn clamp_view(
     }
     let floor = elevation(reader, package, view.eye);
     if align_target {
-        if let Some((height, _)) = elevation(reader, package, view.target) {
+        if let Some(height) = elevation(reader, package, view.target) {
             let delta = height + t[45] - view.target[1];
             view.target[1] += delta;
             view.eye[1] += delta;
         }
     }
-    if let Some((height, water)) = floor {
-        let weight = t[if water { 89 } else { 88 }];
-        let y = if map {
-            view.eye[1]
+    if let Some(height) = floor {
+        // `kMainTargetToPositionHeightRatioLot` and `…Terrain`. Water does not
+        // count as a lot.
+        let ratio = if map {
+            0.
         } else {
-            (view.target[1] * weight + view.eye[1] * (1. - weight)).min(view.eye[1])
+            t[if over_lot(reader, package, view.eye) {
+                89
+            } else {
+                88
+            }]
         };
-        let correction = (height + t[46] - y).max(0.);
+        let correction = rise(height + t[46], ratio, view);
         view.eye[1] += correction;
         view.target[1] += correction;
     }
@@ -221,8 +233,14 @@ fn clamp_view(
 /// centre to the eye. As in the original, a camera that is not locked looks
 /// above the origin of the object, and the ground raises eye and centre together.
 /// It starts from the object each time, so a hill leaves no trace. The height
-/// for a roof comes on top.
-pub(super) fn follow_centre(reader: &Reader, object: [f32; 3], sight: [f32; 3]) -> [f32; 3] {
+/// for a roof comes on top. What a lot under the eye adds goes on by `seconds`,
+/// so the view does not jump at the edge of the lot.
+pub(super) fn follow_centre(
+    reader: &mut Reader,
+    object: [f32; 3],
+    sight: [f32; 3],
+    seconds: f32,
+) -> [f32; 3] {
     let Some(t) = reader
         .camera_tuning
         .get(&0)
@@ -239,13 +257,30 @@ pub(super) fn follow_centre(reader: &Reader, object: [f32; 3], sight: [f32; 3]) 
     let eye = std::array::from_fn(|i| target[i] + sight[i]);
     // The floors that are shown count, so that a Sim in a basement stays in view.
     let view = SavedCameraView { eye, target };
-    if let Some(ground) = super::super::ambience::eye_ground(reader, &view) {
-        let y = if free && !reader.camera_map {
-            (target[1] * t[88] + eye[1] * (1. - t[88])).min(eye[1])
-        } else {
-            eye[1]
+    let ground = super::super::ambience::eye_ground(reader, &view);
+    let floor = ground.map_or(f32::NEG_INFINITY, |ground| ground + t[46]);
+    // The map and a locked camera do not ask for a lot. What the lot has added
+    // goes away by the same spring there, and comes back by it.
+    let lots = free && !reader.camera_map;
+    let terrain = rise(floor, if lots { t[88] } else { 0. }, &view);
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let more = if lots && over_lot(reader, package.as_deref(), eye) {
+        rise(floor, t[89], &view) - terrain
+    } else {
+        0.
+    };
+    let spring = [t[71], t[72], t[90]];
+    target[1] += terrain;
+    if let Some(follow) = reader.camera_follow.as_mut() {
+        let lot = match follow.lot {
+            Some(lot) => lot.toward(more, spring, seconds),
+            None => CameraRaise {
+                height: more,
+                speed: 0.,
+            },
         };
-        target[1] += (ground + t[46] - y).max(0.);
+        follow.lot = Some(lot);
+        target[1] += lot.height;
     }
     target
 }
@@ -258,7 +293,7 @@ pub(super) fn redirect_to(reader: &mut Reader, target: [f32; 3], seconds: f32) -
     };
     let mut end = travel.end_orbit();
     let sight = std::array::from_fn(|i| end.eye[i] - end.target[i]);
-    end.target = follow_centre(reader, target, sight);
+    end.target = follow_centre(reader, target, sight, seconds);
     end.eye = std::array::from_fn(|i| end.target[i] + sight[i]);
     let raise = roof::go_on(reader, travel.raised[1], &end, seconds);
     end.eye[1] += raise.height;
