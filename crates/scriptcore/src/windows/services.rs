@@ -54,6 +54,8 @@ struct Pending {
 struct Request {
     /// Width, height and fullscreen flag the window should reach.
     target: [u32; 3],
+    /// The mode the scripts knew. The client of a window can be smaller.
+    before: Option<[u32; 4]>,
     /// The mode before the first observed change and the latest mode.
     change: Option<([u32; 4], [u32; 4])>,
     /// The window has taken the request from `oh_take_ui_control_v1`.
@@ -162,12 +164,20 @@ pub(crate) fn set_resolution(width: u32, height: u32, refresh: u32, fullscreen: 
         return;
     }
     #[cfg(native_stubs)]
+    let before = crate::device_config::reported_mode();
+    #[cfg(not(native_stubs))]
+    let before = None;
+    #[cfg(native_stubs)]
     crate::device_config::choose_mode(width, height, refresh, fullscreen);
     #[cfg(native_stubs)]
     let shown = crate::device_config::current_mode();
     #[cfg(not(native_stubs))]
     let shown = None;
-    services().request_resolution(width, height, refresh, fullscreen, shown);
+    let mut services = services();
+    services.request_resolution(width, height, refresh, fullscreen, shown);
+    if let Some(request) = &mut services.request {
+        request.before = before;
+    }
 }
 
 pub(crate) fn display_changed(old: [u32; 4], new: [u32; 4]) {
@@ -220,6 +230,7 @@ impl Services {
         // The window does not change, so no change would ever answer it.
         self.request = (shown.map(|[w, h, _, f]| [w, h, f]) != Some(target)).then_some(Request {
             target,
+            before: None,
             change: None,
             applied: false,
             quiet: 0,
@@ -234,7 +245,7 @@ impl Services {
         let Some(request) = &mut self.request else {
             return;
         };
-        let from = request.change.map_or(old, |(from, _)| from);
+        let from = (request.change).map_or(request.before.unwrap_or(old), |(from, _)| from);
         request.change = Some((from, new));
         request.quiet = 0;
         if [new[0], new[1], new[3]] == request.target {
@@ -387,8 +398,24 @@ mod tests {
     }
 
     #[test]
+    fn a_rollback_returns_to_the_size_that_was_asked_for() {
+        let mut state = Services::default();
+        let client = [1904, 1001, 60, 0];
+        state.request_resolution(1280, 800, 60, false, Some(client));
+        state.request.as_mut().unwrap().before = Some([1920, 1080, 60, 0]);
+        state.take_control();
+        state.display_changed(client, [1280, 800, 60, 0]);
+        let change = ([1920, 1080, 60, 0], [1280, 800, 60, 0]);
+        assert_eq!(state.pending.display, Some(change));
+    }
+
+    #[test]
     fn a_request_outlives_the_time_the_window_only_asks_for_the_exit() {
         // The real exports and the state they share.
+        #[cfg(native_stubs)]
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         set_resolution(1920, 1080, 60, false);
         for _ in 0..SETTLE_FRAMES * 4 {
             assert_eq!(oh_ui_quit_requested_v1(), 0);
