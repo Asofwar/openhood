@@ -281,6 +281,15 @@ namespace OpenHood.Compat
             return workload.readSpeed();
         }
 
+        // What keeps the game from being played, see LiveState.
+        internal static long PlayObstacle()
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.state == null)
+                throw new InvalidOperationException("Waiting for the game requires a live interactive window.");
+            return workload.state.PlayObstacle();
+        }
+
         internal static void RequestWeather(Assembly simInterface, int season, int weather, Action<string> log)
         {
             var workload = installed;

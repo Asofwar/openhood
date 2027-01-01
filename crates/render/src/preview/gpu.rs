@@ -35,12 +35,12 @@ pub use samples::supported_samples;
 use samples::SampledDevice;
 pub use scene::{
     mirror_view, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial,
-    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ObjectLamp, OccultSurface, ParticleBlend,
-    ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ObjectLamp, OccultSurface, ParticleAlign,
+    ParticleBlend, ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
     ParticleVelocityBasis, PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart,
-    PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow, SceneBatches,
-    SceneEffects, SceneInstances, SceneLight, SceneMirror, SceneProbe, SceneRenderer, SceneTimes,
-    SkyMaterialSource, StaticBatch, TerrainShadowFrame, MAX_OBJECT_LAMPS,
+    PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow, ReflectedParticles,
+    SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
+    SceneTimes, SkyMaterialSource, StaticBatch, TerrainShadowFrame, MAX_OBJECT_LAMPS,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
@@ -137,7 +137,7 @@ pub struct GpuMesh {
     sim: Option<SimParts>,
     ghost: Option<scene::Ghost>,
     occult: Option<scene::Occult>,
-    portrait: Vec<Option<BindGroup>>,
+    portrait: Vec<Option<portrait::Effect>>,
     /// Lighting and waterline for a character already skinned into lot space.
     room_instance: Option<(InstanceTransform, Buffer)>,
     vertex_count: usize,
@@ -263,6 +263,7 @@ struct Overlay {
 struct OverlayPipelines {
     alpha: RenderPipeline,
     glass: RenderPipeline,
+    pane: RenderPipeline,
     glow: RenderPipeline,
 }
 
@@ -724,7 +725,7 @@ impl GpuMesh {
 #[derive(Clone)]
 pub struct GpuMaterials {
     bindings: Arc<[GpuImage]>,
-    _composed: Arc<[Arc<ComposedMaterial>]>,
+    composed: Arc<[Arc<ComposedMaterial>]>,
     /// What covers the skin on the map of the same index, if it has skin.
     garments: Arc<[Option<BindGroup>]>,
     _terrain: Option<Arc<ComposedTexture>>,
@@ -1307,7 +1308,7 @@ impl PreviewRenderer {
                 .iter()
                 .map(|image| self.upload_image(device, queue, image))
                 .collect(),
-            _composed: Arc::from([]),
+            composed: Arc::from([]),
             garments: Arc::from([]),
             _terrain: None,
         }
@@ -1344,7 +1345,7 @@ impl PreviewRenderer {
     pub fn bind_images<'a>(&self, images: impl IntoIterator<Item = &'a GpuImage>) -> GpuMaterials {
         GpuMaterials {
             bindings: images.into_iter().cloned().collect(),
-            _composed: Arc::from([]),
+            composed: Arc::from([]),
             garments: Arc::from([]),
             _terrain: None,
         }
@@ -1444,7 +1445,7 @@ impl PreviewRenderer {
             .collect();
         GpuMaterials {
             bindings,
-            _composed: Arc::from([]),
+            composed: Arc::from([]),
             garments: Arc::from([]),
             _terrain: None,
         }
@@ -1489,7 +1490,7 @@ impl PreviewRenderer {
         Ok((
             GpuMaterials {
                 bindings: bindings.into(),
-                _composed: retained.into(),
+                composed: retained.into(),
                 garments: garments.into(),
                 _terrain: None,
             },
@@ -1501,7 +1502,7 @@ impl PreviewRenderer {
     pub fn bind_terrain_color(&self, device: &Device, color: ComposedTexture) -> GpuMaterials {
         GpuMaterials {
             bindings: Arc::from([self.bind_material_texture(device, color.texture())]),
-            _composed: Arc::from([]),
+            composed: Arc::from([]),
             garments: Arc::from([]),
             _terrain: Some(Arc::new(color)),
         }
@@ -1890,7 +1891,7 @@ impl PreviewRenderer {
             .iter()
             .map(|&(part, blend)| {
                 let factors = match blend {
-                    Blend::Alpha => None,
+                    Blend::Alpha | Blend::Pane => None,
                     Blend::Glass { diffuse } => Some([diffuse, [0.; 4], [0.; 4], [0.; 4], [0.; 4]]),
                     Blend::Glow {
                         diffuse,
@@ -1939,6 +1940,7 @@ impl PreviewRenderer {
             pass.set_pipeline(match overlay.blend {
                 Blend::Alpha => &pipelines.alpha,
                 Blend::Glass { .. } => &pipelines.glass,
+                Blend::Pane => &pipelines.pane,
                 Blend::Glow { .. } => &pipelines.glow,
             });
             let binding = overlay
@@ -2554,17 +2556,19 @@ impl PreviewRenderer {
                     for &(mesh, pose) in models {
                         let vertices = pose.map_or(&mesh.vertex, Skinning::vertices);
                         pass.set_vertex_buffer(0, vertices.slice(..));
+                        let rest = pose.map_or(&mesh.vertex, Skinning::source);
+                        pass.set_vertex_buffer(2, rest.slice(..));
                         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
                         for (part, range) in mesh.draws.iter().enumerate() {
                             if mesh.has_solid_part(part) {
-                                if let Some((binding, pipeline)) = mesh
+                                if let Some((effect, pipeline)) = mesh
                                     .portrait
                                     .get(part)
                                     .and_then(Option::as_ref)
                                     .zip(self.portrait.get())
                                 {
-                                    pass.set_pipeline(&pipeline.render);
-                                    pass.set_bind_group(2, binding, &[]);
+                                    pass.set_pipeline(pipeline.of(effect));
+                                    pass.set_bind_group(2, &effect.binding, &[]);
                                 } else {
                                     pass.set_pipeline(&self.filled);
                                 }
@@ -3036,14 +3040,30 @@ fn pipeline(
     billboards: bool,
     write_mask: ColorWrites,
 ) -> RenderPipeline {
+    let vertices = vertex_layouts(billboards);
+    let vertex = (vertex_entry(billboards), &vertices[..]);
+    vertex_pipeline(
+        device, layout, shader, topology, vertex, fragment, write_mask,
+    )
+}
+
+fn vertex_pipeline(
+    device: &SampledDevice<'_>,
+    layout: &PipelineLayout,
+    shader: &ShaderModule,
+    topology: PrimitiveTopology,
+    (vertex, buffers): (&str, &[Option<VertexBufferLayout<'_>>]),
+    fragment: &str,
+    write_mask: ColorWrites,
+) -> RenderPipeline {
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(fragment),
         layout: Some(layout),
         vertex: VertexState {
             module: shader,
-            entry_point: Some(vertex_entry(billboards)),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
-            buffers: &vertex_layouts(billboards),
+            buffers,
         },
         primitive: PrimitiveState {
             topology,

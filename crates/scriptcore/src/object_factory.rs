@@ -575,13 +575,15 @@ fn prepare_from_objk(
     }
     // An import restores component properties from its own stream. Lighting has
     // none there: it starts as the catalog makes it.
-    let (mut model, receivers, mut components) = catalog_parts(
+    let (mut model, mut receivers, mut components) = catalog_parts(
         object_key,
         overrides.realtime,
         overrides.sim_pose,
         overrides.rig,
     )
     .map_err(at("components"))?;
+    receivers.stays_afar = crate::catalog_products::object_entry(key)
+        .is_some_and(|object| crate::catalog_products::stays_with_distance_model(&object));
     // Transform implies Slot, and so does the property itself.
     if let Some(table) = overrides.slots {
         model.slots = Some(table);
@@ -776,6 +778,7 @@ pub(super) fn catalog_parts(
             _ => 0,
         },
         lite: None,
+        stays_afar: false,
     };
     // The visual state descriptor tests Effect, Model and Script.
     let has_visual = has_model
@@ -1441,6 +1444,67 @@ pub(crate) mod tests {
             }
         }
         Ok(false)
+    }
+
+    /// The catalog decides whether views of other lots show a new object.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn installed_plants_stay_in_the_views_of_other_lots_and_furniture_does_not() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        extern "system" fn no_parser(
+            _: *const u8,
+            _: usize,
+            _: *const u16,
+        ) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        // The catalog is mounted with the resources of the scripts.
+        crate::resources::oh_xml_enable(Some(no_parser));
+        let world = mount()?;
+        // Furniture and the like, plants, and what a flag of the catalog keeps.
+        let mut made = [0; 3];
+        for entry in player_vfs()?.iter_type(types::OBJD) {
+            let key = entry.tgi();
+            let Some(record) = crate::catalog_products::object_entry(key) else {
+                continue;
+            };
+            let stays = crate::catalog_products::stays_with_distance_model(&record);
+            let kind = match (stays, record.build_categories & 0xE00 != 0) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+            };
+            if made[kind] == 10 {
+                continue;
+            }
+            let Some(data) = catalog_resource(key)? else {
+                continue;
+            };
+            let Some(objk) = objd::model_link(&data)?.map_or(Ok(None), catalog_resource)? else {
+                continue;
+            };
+            // An import of an empty class needs no managed factory.
+            let overrides = CatalogOverrides {
+                script_class: Some(""),
+                ..Default::default()
+            };
+            let Ok(Some(guid)) = create_from_objk(key, &objk, overrides, Some(0x5000)) else {
+                continue;
+            };
+            assert_eq!(reader::scene_entry::stays_afar(guid), stays, "{key}");
+            assert!(reader::destroy_dynamic(guid).is_some(), "{key}");
+            assert!(!reader::scene_entry::stays_afar(guid), "{key}");
+            made[kind] += 1;
+            if made == [10; 3] {
+                break;
+            }
+        }
+        assert_eq!(made, [10; 3]);
+        drop(world);
+        Ok(())
     }
 
     /// A bunk bed makes its two footprint helpers from its own catalog entry

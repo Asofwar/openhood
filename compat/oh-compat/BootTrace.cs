@@ -312,6 +312,15 @@ namespace OpenHood.Compat
         }
 
         /// <summary>
+        /// Reads what keeps the game from being played, for a script that waits for it:
+        /// 1 is a loading screen, 2 a missing active household, 0 nothing.
+        /// </summary>
+        public static long PlayObstacle()
+        {
+            return SavedProfileWorkload.PlayObstacle();
+        }
+
+        /// <summary>
         /// Asks the game's season scripts for one season or one weather with the next frame.
         /// The other number is zero.
         /// </summary>

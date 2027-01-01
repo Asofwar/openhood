@@ -294,6 +294,9 @@ pub(crate) struct Reader {
     created_sounds: HashMap<u32, Option<(String, crate::object_audio::Resident)>>,
     #[cfg(native_stubs)]
     music: HashMap<u32, music::Pending>,
+    /// Started sounds whose samples are still being read, in order.
+    #[cfg(native_stubs)]
+    unread_sounds: Vec<sound_starts::Start>,
     /// Script sound arrays by ID.
     #[cfg(native_stubs)]
     sound_arrays: sound_arrays::SoundArrays,
@@ -453,8 +456,8 @@ pub(crate) struct Reader {
     /// `Prop` definitions already reported as absent from the install.
     #[cfg(native_stubs)]
     absent_props: BTreeSet<Tgi>,
-    /// The saved objects that views of other lots show too: the buildings of
-    /// the town and the plants.
+    /// The objects that views of other lots show too: the buildings of the town
+    /// and the plants, saved or created in play.
     #[cfg(native_stubs)]
     kept_afar: BTreeSet<u64>,
     /// Dynamic objects added to an object manager so far.
@@ -729,6 +732,8 @@ pub(crate) mod sound_arrays;
 #[cfg(native_stubs)]
 mod sound_objects;
 #[cfg(native_stubs)]
+mod sound_starts;
+#[cfg(native_stubs)]
 pub(crate) mod special_lot;
 #[cfg(native_stubs)]
 pub(crate) mod swarm;
@@ -992,6 +997,8 @@ impl SavedNativeReader {
             clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
+            #[cfg(native_stubs)]
+            unread_sounds: Vec::new(),
             #[cfg(native_stubs)]
             music: HashMap::new(),
             #[cfg(native_stubs)]
@@ -4443,6 +4450,7 @@ fn advance_sound_clock(reader: &mut Reader) {
     reader.sound_frame = frame;
     refuse_failed_samples(reader);
     music::poll(reader);
+    sound_starts::start_read(reader);
     continue_playlists(reader);
 }
 
@@ -4481,7 +4489,7 @@ fn continue_playlists(reader: &mut Reader) {
                 let source = ambience::source(&mut reader.ambient_sources, number);
                 (source, String::new())
             }
-            None => script_sound_source(reader, &event),
+            None => sound_starts::read_source(reader, &event),
         };
         // Ambient voices share the IDs of object sounds.
         let clip = reader.clip_sounds.get(&handle).copied();
@@ -5120,26 +5128,11 @@ fn submit_object_sound(
     if vocal {
         reader.sounds.mark_vocal(owner, handle);
     }
-    let mut error = None;
-    let source = if name.is_empty() {
+    let (source, detail) = if name.is_empty() {
         // No event has the hash of an empty name.
-        crate::object_audio::Source::Unplayable
-    } else if let Some(source) = reader.sound_sources.get(name) {
-        source.clone()
+        (crate::object_audio::Source::Unplayable, String::new())
     } else {
-        let resolved = crate::resources::player_vfs().and_then(|vfs| {
-            crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
-        });
-        match resolved {
-            Ok(source) => {
-                reader.sound_sources.insert(name.to_owned(), source.clone());
-                source
-            }
-            Err(e) => {
-                error = Some(e);
-                crate::object_audio::Source::Unsupported("resolve_error")
-            }
-        }
+        sound_starts::source(reader, name)
     };
     advance_sound_clock(reader);
     let unknown = matches!(source, crate::object_audio::Source::Unplayable);
@@ -5160,43 +5153,22 @@ fn submit_object_sound(
             if let Some(sim) = sim_voice {
                 voice.declare_sim(&mut reader.sounds, owner, handle, sim);
             }
-            match voice.next_voice_for(request.clip) {
-                // A play its probability refuses, or whose sample is absent,
-                // completes without a voice.
-                None => {
-                    if !reader.sounds.submit_unavailable(owner, handle) {
-                        request.refuse(reader, "unavailable_completion", event);
-                    }
-                }
-                Some((clip, gain)) => {
-                    let started = match voice.spatial.clone() {
-                        Some(spatial) => {
-                            let position = reader
-                                .world
-                                .world_pose(owner)
-                                .map(|pose| crate::object_audio::audio_position(pose.position));
-                            position.is_some()
-                                && reader.sounds.play_spatial(
-                                    Some(owner),
-                                    handle,
-                                    clip,
-                                    gain,
-                                    spatial,
-                                    position,
-                                )
-                        }
-                        None => reader.sounds.play_resident(owner, handle, clip, gain),
-                    };
-                    if !started {
-                        request.refuse(reader, "voice", event);
-                    }
-                }
-            }
+            let place = sound_starts::object_place(reader, owner);
+            let by = sound_starts::Starter::Object {
+                entry,
+                owner,
+                target: pair.target,
+                requested: requested.to_owned(),
+                flags,
+                clip,
+                event: name.to_owned(),
+                place,
+            };
+            sound_starts::begin(reader, sound_starts::Start { handle, voice, by });
         }
-        crate::object_audio::Source::Unsupported(check) => match error {
-            Some(error) => request.refuse(reader, check, || event() + &error_detail(&error)),
-            None => request.refuse(reader, check, event),
-        },
+        crate::object_audio::Source::Unsupported(check) => {
+            request.refuse(reader, check, || event() + &detail);
+        }
     }
     // The new voice is submitted first, whatever becomes of it.
     if vocal && VOICE_REPLACING_SPEEDS.contains(&speed) {
@@ -5229,29 +5201,6 @@ fn script_sound_refusal_line(entry: &str, check: &str, name: &str, detail: &str)
     format!("AUDIO_FAIL entry={entry} check={check} name={name:?}{detail}")
 }
 
-/// The event of a script sound, from the reader's cache or the player's
-/// packages, with the detail of a failed resolution for the trace line.
-#[cfg(native_stubs)]
-fn script_sound_source(reader: &mut Reader, name: &str) -> (crate::object_audio::Source, String) {
-    if let Some(source) = reader.sound_sources.get(name) {
-        return (source.clone(), String::new());
-    }
-    let resolved = crate::resources::player_vfs().and_then(|vfs| {
-        crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
-    });
-    match resolved {
-        Ok(source) => {
-            reader.sound_sources.insert(name.to_owned(), source.clone());
-            (source, String::new())
-        }
-        // Not cached, so that every refusal carries the error.
-        Err(error) => (
-            crate::object_audio::Source::Unsupported("resolve_error"),
-            error_detail(&error),
-        ),
-    }
-}
-
 /// The part of a trace line that carries an error.
 pub(crate) fn error_detail(error: &anyhow::Error) -> String {
     format!(" error={:?}", format!("{error:#}"))
@@ -5271,7 +5220,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let place = || format!(" position={position:?}");
+    let place = || sound_starts::place_detail(Some(position));
     if name.is_empty() || !name.is_ascii() {
         refuse_script_sound(reader, ENTRY, "name", name, &place());
         return 0;
@@ -5283,7 +5232,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
     if handle == 0 {
         return 0;
     }
-    let (source, detail) = script_sound_source(reader, name);
+    let (source, detail) = sound_starts::source(reader, name);
     match source {
         crate::object_audio::Source::Deleted
         | crate::object_audio::Source::QualityRejected
@@ -5292,21 +5241,12 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
         }
         crate::object_audio::Source::Resident(voice) => {
             voice.declare(&mut reader.sounds, None, handle);
-            let Some((clip, gain)) = voice.next_voice() else {
-                reader.sounds.submit_positioned_unavailable(handle);
-                return handle;
+            let by = sound_starts::Starter::Script {
+                entry: ENTRY,
+                event: name.to_owned(),
+                position: Some(position),
             };
-            let started = match voice.spatial.clone() {
-                Some(spatial) => reader
-                    .sounds
-                    .play_spatial(None, handle, clip, gain, spatial, None),
-                // TS3W posts the point for any event, but only a positional
-                // one reads it. The rest play as from `start_sound`.
-                None => reader.sounds.play_global(handle, clip, gain),
-            };
-            if !started {
-                refuse_script_sound(reader, ENTRY, "voice", name, &place());
-            }
+            sound_starts::begin(reader, sound_starts::Start { handle, voice, by });
         }
         crate::object_audio::Source::Unsupported(check) => {
             refuse_script_sound(reader, ENTRY, check, name, &(place() + &detail));
@@ -5368,16 +5308,12 @@ pub(crate) fn start_sound_by_id(handle: u32) -> i8 {
         reader.sounds.submit_positioned_unavailable(handle);
         return 1;
     };
-    match voice.next_voice() {
-        Some((clip, gain)) => {
-            if !reader.sounds.play_global(handle, clip, gain) {
-                refuse_script_sound(reader, "Audio_StartSoundByIdImpl", "voice", &name, "");
-            }
-        }
-        None => {
-            reader.sounds.submit_positioned_unavailable(handle);
-        }
-    }
+    let by = sound_starts::Starter::Script {
+        entry: "Audio_StartSoundByIdImpl",
+        event: name,
+        position: None,
+    };
+    sound_starts::begin(reader, sound_starts::Start { handle, voice, by });
     1
 }
 
@@ -5398,7 +5334,7 @@ fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
     if handle == 0 {
         return 0;
     }
-    let (source, detail) = script_sound_source(reader, name);
+    let (source, detail) = sound_starts::source(reader, name);
     // A positional event needs a position to play; a script sound made
     // here has none, so it fails like an event that cannot play.
     let source = match source {
@@ -5427,13 +5363,12 @@ fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
                     .insert(handle, Some((name.to_owned(), voice)));
                 return handle;
             }
-            let Some((clip, gain)) = voice.next_voice() else {
-                reader.sounds.submit_positioned_unavailable(handle);
-                return handle;
+            let by = sound_starts::Starter::Script {
+                entry,
+                event: name.to_owned(),
+                position: None,
             };
-            if !reader.sounds.play_global(handle, clip, gain) {
-                refuse_script_sound(reader, entry, "voice", name, "");
-            }
+            sound_starts::begin(reader, sound_starts::Start { handle, voice, by });
         }
         crate::object_audio::Source::Unsupported(check) => {
             refuse_script_sound(reader, entry, check, name, &detail);

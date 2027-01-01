@@ -29,6 +29,8 @@ namespace OpenHood.Compat
         private readonly Func<object> subState;
         private readonly Func<bool> isFollowed;
         private readonly Func<long> speed;
+        private Func<object> worldLoading;
+        private Func<bool> householdLoading;
         private object home;
         private object actor;
         private object household;
@@ -103,6 +105,23 @@ namespace OpenHood.Compat
             };
         }
 
+        // 1 while one of the two loading screens stands, 2 without an active
+        // household, 0 when the game can be played. A world loads behind the
+        // first screen, a household chosen in the town behind the second.
+        internal long PlayObstacle()
+        {
+            if (householdLoading == null)
+            {
+                worldLoading = Getter(UiType("Sims3.UI.LoadingScreenController"), "get_Instance");
+                var type = UiType("Sims3.UI.GameEntry.MiniLoad");
+                var loading = type.GetMethod("get_Loading", Static, null, Type.EmptyTypes, null);
+                if (loading == null)
+                    throw new MissingMethodException(type.FullName, "get_Loading");
+                householdLoading = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), loading);
+            }
+            return worldLoading() != null || householdLoading() ? 1 : activeHousehold() == null ? 2 : 0;
+        }
+
         // Called between frames on the driver thread. Never throws: a trace
         // must not end the session it explains.
         internal void Observe(long ticks)
@@ -159,11 +178,7 @@ namespace OpenHood.Compat
         // the trigger event of its window, so its handler leads to it.
         private static string OpenDialogs()
         {
-            Type manager = null;
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-                manager = manager ?? assembly.GetType("Sims3.UI.UIManager", false);
-            if (manager == null)
-                throw new TypeLoadException("Sims3.UI.UIManager");
+            Type manager = UiType("Sims3.UI.UIManager");
             var dialogs = new List<string>();
             var windows = (IDictionary)Field(manager, "mEventRegistry", Static).GetValue(null);
             foreach (object window in windows.Values)
@@ -176,6 +191,16 @@ namespace OpenHood.Compat
                         dialogs.Add(handler.Target.GetType().Name);
             }
             return dialogs.Count == 0 ? NoDialog : "open dialogs: " + string.Join(", ", dialogs.ToArray());
+        }
+
+        private static Type UiType(string name)
+        {
+            Type type = null;
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                type = type ?? assembly.GetType(name, false);
+            if (type == null)
+                throw new TypeLoadException(name);
+            return type;
         }
 
         private static bool IsDialog(Type type)

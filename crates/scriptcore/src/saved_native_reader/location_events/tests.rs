@@ -1021,6 +1021,7 @@ fn a_bought_lamp_lights_its_lot_and_a_stowed_one_does_not() -> anyhow::Result<()
         allow_hiding: true,
         model_flags: 0,
         lite: Some(LITE),
+        stays_afar: false,
     };
     scene_entry::configure(bought, receivers)?;
     let at = [1.5, 0., 0.25];

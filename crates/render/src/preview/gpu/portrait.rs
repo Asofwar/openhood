@@ -14,6 +14,8 @@ pub enum PortraitSurface {
     GhostEyes,
     GhostHorse,
     GhostFur,
+    /// Living skin under the light of a studio. It needs no installed program.
+    WarmSkin,
 }
 
 const MAX_OPS: usize = 64;
@@ -47,6 +49,12 @@ fn operand(token: u32, samplers: usize) -> bool {
 }
 
 impl PortraitProgram {
+    pub fn warm_skin() -> Self {
+        let mut program: Self = bytemuck::Zeroable::zeroed();
+        program.header[1] = PortraitSurface::WarmSkin as u32;
+        program
+    }
+
     pub fn uses_probe(&self) -> bool {
         self.header[3] == 3
     }
@@ -145,14 +153,33 @@ impl PortraitProgram {
     }
 }
 
+/// The inputs of one part with a surface of its own.
+pub(super) struct Effect {
+    pub(super) binding: BindGroup,
+    surface: u32,
+}
+
 pub(super) struct Pipeline {
-    pub(super) render: RenderPipeline,
+    render: RenderPipeline,
+    /// Eyes also take the vertices before the pose, which tell where they look.
+    eyes: RenderPipeline,
+    warm: RenderPipeline,
     parameters: BindGroupLayout,
     probe: std::sync::OnceLock<TextureView>,
     unused_cube: TextureView,
 }
 
 impl Pipeline {
+    pub(super) fn of(&self, effect: &Effect) -> &RenderPipeline {
+        if effect.surface == PortraitSurface::Eyes as u32 {
+            &self.eyes
+        } else if effect.surface == PortraitSurface::WarmSkin as u32 {
+            &self.warm
+        } else {
+            &self.render
+        }
+    }
+
     fn new(device: &Device, renderer: &PreviewRenderer) -> Self {
         let parameters = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Portrait surface inputs"),
@@ -204,20 +231,29 @@ impl Pipeline {
                 concat!(
                     include_str!("../preview.wgsl"),
                     "\n",
+                    include_str!("eyes.wgsl"),
+                    "\n",
                     include_str!("portrait.wgsl")
                 )
                 .into(),
             ),
         });
-        let render = pipeline(
-            &SampledDevice::single(device),
-            &layout,
-            &shader,
-            PrimitiveTopology::TriangleList,
-            "portrait_surface",
-            false,
-            ColorWrites::ALL,
-        );
+        let with_vertices = |entry, layouts: &[_], fragment| {
+            vertex_pipeline(
+                &SampledDevice::single(device),
+                &layout,
+                &shader,
+                PrimitiveTopology::TriangleList,
+                (entry, layouts),
+                fragment,
+                ColorWrites::ALL,
+            )
+        };
+        let plain = |fragment| with_vertices(vertex_entry(false), &vertex_layouts(false), fragment);
+        let render = plain("portrait_surface");
+        let warm = plain("warm_skin");
+        let eyes = OccultSurface::BrightEyes;
+        let eyes = with_vertices(eyes.entries().1, &eyes.vertex_layouts(), "portrait_surface");
         // Non-probe materials share the layout without triggering a VFS read.
         let unused_cube = cube_texture_view(&device.create_texture(&TextureDescriptor {
             label: Some("Unused portrait cube"),
@@ -235,6 +271,8 @@ impl Pipeline {
         }));
         Self {
             render,
+            eyes,
+            warm,
             parameters,
             probe: Default::default(),
             unused_cube,
@@ -279,9 +317,22 @@ impl PreviewRenderer {
         } else {
             &pipeline.unused_cube
         };
+        let mut program = *program;
+        let surface = program.header[1];
+        let skin = [PortraitSurface::Skin, PortraitSurface::WarmSkin]
+            .iter()
+            .any(|&kind| kind as u32 == surface);
+        let garment = mesh.part_images[part]
+            .filter(|_| skin)
+            .and_then(|index| mesh.materials.composed.get(index)?.garment())
+            .map(|garment| garment.create_view(&Default::default()));
+        if skin {
+            // Tells the shader whether the pattern is what covers the skin.
+            program.noise = [f32::from(garment.is_some()), 0., 0., 0.];
+        }
         let buffer = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Portrait registers"),
-            contents: bytemuck::bytes_of(program),
+            contents: bytemuck::bytes_of(&program),
             usage: BufferUsages::UNIFORM,
         });
         let binding = device.create_bind_group(&BindGroupDescriptor {
@@ -295,7 +346,9 @@ impl PreviewRenderer {
                 BindGroupEntry {
                     binding: 1,
                     resource: BindingResource::TextureView(
-                        noise.map_or(&self.neutral_view, |image| &image.view),
+                        (garment.as_ref())
+                            .or(noise.map(|image| &image.view))
+                            .unwrap_or(&self.neutral_view),
                     ),
                 },
                 BindGroupEntry {
@@ -305,7 +358,7 @@ impl PreviewRenderer {
             ],
         });
         mesh.portrait.resize_with(mesh.draws.len(), || None);
-        mesh.portrait[part] = Some(binding);
+        mesh.portrait[part] = Some(Effect { binding, surface });
         Ok(())
     }
 }

@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Result};
 use glam::Vec3;
 use oh_render::preview::{
-    CameraView, ParticleBlend, ParticleFluid, ParticleVelocityBasis, SceneLight,
+    CameraView, ParticleAlign, ParticleBlend, ParticleFluid, ParticleVelocityBasis, SceneLight,
 };
 use oh_scriptcore::particle_frame::{ParticleFluidV1, ParticlePacketV1, ParticlePacketV2};
 use oh_ui::lot_data::viewer::OpenLot;
@@ -159,7 +159,7 @@ impl Projection<'_> {
         }
         ensure!(v.velocity_stretch.is_finite(), "invalid particle stretch");
         let vector = |value| (self.local_vector)(Vec3::from_array(value));
-        let axes = match v.align_mode {
+        let (align, axes) = match v.align_mode {
             0 if v.velocity_stretch == 0. => {
                 return Ok(Some(Draw {
                     blend,
@@ -167,14 +167,15 @@ impl Projection<'_> {
                     light,
                 }))
             }
-            0 => self.camera_axes,
-            1 | 5 => v.emitter_axes.map(|axis| vector(axis).to_array()),
-            6 => {
-                let up = vector(v.emitter_axes[1]);
-                let side = up.cross(self.forward);
-                let side = side / (side.length() + 0.1);
-                [side.to_array(), up.to_array()]
-            }
+            0 => (ParticleAlign::Camera, self.camera_axes),
+            1 | 5 => (
+                ParticleAlign::Fixed,
+                v.emitter_axes.map(|axis| vector(axis).to_array()),
+            ),
+            6 => (
+                ParticleAlign::Upright,
+                ParticleVelocityBasis::upright_axes(vector(v.emitter_axes[1]), self.forward),
+            ),
             _ => return Ok(None),
         };
         let velocity = vector(v.velocity);
@@ -187,6 +188,7 @@ impl Projection<'_> {
             light,
             basis: Some(ParticleVelocityBasis {
                 axes,
+                align,
                 velocity: velocity.to_array(),
                 stretch: v.velocity_stretch,
             }),
