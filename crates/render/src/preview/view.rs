@@ -1,7 +1,13 @@
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
+use super::LampTile;
+
 pub(super) const FOV_Y: f32 = 45. * std::f32::consts::PI / 180.;
+
+/// How many chunks [`Instance::with_lamp_tile`] counts in a row of the world.
+/// `lamp_tile_columns` of the scene shader is the same.
+pub(super) const LAMP_TILE_COLUMNS: u32 = 1024;
 
 /// How far beside the window of a mirror objects still throw shadows into it.
 const SHADOW_REACH: f32 = 2.;
@@ -1028,6 +1034,18 @@ impl Instance {
     pub fn with_lamps(mut self, [first, count]: [u32; 2]) -> Self {
         if self.transform.interior_light[3] == 0. {
             self.transform.interior_direction = [first as f32, count as f32, 0.];
+        }
+        self
+    }
+
+    /// Lights a billboard outdoors at night by the light map of a chunk, which the
+    /// instance buffer needs: see
+    /// [`InstanceBuffer::set_lamp_map`](super::InstanceBuffer::set_lamp_map).
+    pub fn with_lamp_tile(mut self, tile: LampTile) -> Self {
+        if self.transform.interior_light[3] == 0. {
+            // A negative count of lamps marks the chunk.
+            let chunk = 1 + tile.chunk[0] + tile.chunk[1] * LAMP_TILE_COLUMNS;
+            self.transform.interior_direction = [tile.layer as f32, -(chunk as f32), 0.];
         }
         self
     }

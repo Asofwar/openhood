@@ -1147,9 +1147,9 @@ impl SceneRenderer {
             match faded {
                 Faded::Object(objects, batch) if objects.is_billboard(batch) => {
                     pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
-                    objects
-                        .buffer
-                        .bind_billboards(pass, &self.resources.faded_billboards);
+                    let [plain, lit] = &self.resources.faded_billboards;
+                    let pipeline = objects.buffer.lit_billboards(pass, plain, Some(lit));
+                    objects.buffer.bind_billboards(pass, pipeline);
                     set_opacity(pass, batch.opacity);
                     let instances = InstanceDraw::Batched(batch.instances.clone());
                     preview.draw_solid(pass, batch.mesh, None, instances, bloom, None);
@@ -1537,10 +1537,12 @@ fn draw_batches_with_casters(
     if let Some(objects) = &scene.objects {
         pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
         let regular = if let BatchPass::Material(pipelines, _, _) = batch_pass {
-            objects.buffer.bind_billboards(pass, &pipelines.billboards);
+            let lit = pipelines.lit_billboards.as_ref();
+            let pipeline = (objects.buffer).lit_billboards(pass, &pipelines.billboards, lit);
+            objects.buffer.bind_billboards(pass, pipeline);
             let [regular, billboards] = &pipelines.rugs;
             Some(if objects.buffer.billboards.is_some() {
-                (&pipelines.billboards, billboards.as_ref())
+                (pipeline, billboards.as_ref())
             } else {
                 (&pipelines.regular, regular.as_ref())
             })

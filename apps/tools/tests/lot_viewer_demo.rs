@@ -115,7 +115,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     let world = std::path::PathBuf::from(root)
         .join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
     let larger = installed::read_lot(&world, "D063545B:00000000:6C11001B1FD9D1B0".parse()?)?.spec;
-    for (id, height, count) in [(1, 0.75, 168), (2, 3.75, 0)] {
+    for (id, height, count) in [(1, 0.75, 172), (2, 3.75, 0)] {
         assert!(larger
             .levels
             .iter()

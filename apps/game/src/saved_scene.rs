@@ -963,6 +963,7 @@ impl SavedSceneWorker {
                 let mut portrait_filters=export_portrait::Filters::default();
                 let mut gallery = startup_thumbnails::Assets::default();
                 let mut waiting_photos = photo_queue::Waiting::default();
+                let mut begun_photos = photo_queue::Begun::default();
                 let mut kept_lot = photo_queue::Kept::default();
                 // The lot of the window. The driver asks for the frames of `home`
                 // all session long and gets those of the lot the camera looks at.
@@ -1049,8 +1050,14 @@ impl SavedSceneWorker {
                                     && request.lot == shown
                                     && has_photo_subject(&renderer, request.lot, &request.subjects));
                             let (lot, subjects) = (request.lot, request.subjects.clone());
-                            if let Some((request, reply)) = waiting_photos.offer(request, reply, ready) {
-                                let _ = reply.send(capture_photo(&mut renderer, &request, live));
+                            if let Some(photo) = waiting_photos.offer(request, reply, ready) {
+                                let frames = live.is_some()
+                                    && device == Next::Now
+                                    && lot == shown
+                                    && !waiting_photos.is_closed();
+                                begun_photos.begin(photo, frames, |request, begun, this| {
+                                    capture_photo(&mut renderer, request, live, (begun, this))
+                                });
                             } else {
                                 let _ = writeln!(io::stderr().lock(), "Photo capture on lot {lot:016X} waits for a model of subjects {subjects:X?}");
                             }
@@ -1058,6 +1065,9 @@ impl SavedSceneWorker {
                         SceneRequest::AbandonWaits => {
                             patient.close();
                             ready.extend(patient.release(device));
+                            begun_photos.finish(|request, begun, this| {
+                                capture_photo(&mut renderer, request, live, (begun, this))
+                            });
                             end_photo_waits(&renderer, waiting_photos.close(), photo_queue::WaitEnded::Aborted);
                         }
                         SceneRequest::GroupPortrait(request, reply) => {
@@ -1119,7 +1129,14 @@ impl SavedSceneWorker {
                                 renderer.advance_loading(&game, &selections, live);
                                 if let Some(sources) = live {
                                     let view = view.get_or_insert_with(|| view_lot::View::open(&game, &selections, sources, home));
-                                    match view.seen(renderer, sources) {
+                                    // A begun photo keeps its lot in the window. Each has
+                                    // only a few tries, so the switch is not long in coming.
+                                    let seen = if begun_photos.is_empty() {
+                                        view.seen(renderer, sources)
+                                    } else {
+                                        Ok(None)
+                                    };
+                                    match seen {
                                         Ok(Some(seen)) => shown = view.follow(
                                             renderer,
                                             (seen, shown),
@@ -1132,12 +1149,16 @@ impl SavedSceneWorker {
                                 }
                             }
                             let lot_id = if window_frame { shown } else { request.lot_id };
-                            if let Some(sources) = live.filter(|_| window_frame) {
+                            if live.is_some() && window_frame {
                                 // Before the window's frame, which then leaves its own
                                 // particle view, mosaic and screen coverage as the last.
                                 if let Some(Ok(renderer)) = &mut renderer {
                                     renderer.photo_subjects = waiting_photos.subjects();
+                                    renderer.photo_subjects.extend(begun_photos.subjects());
                                 }
+                            }
+                            // A begun photo draws its own frame after this one.
+                            if let Some(sources) = live.filter(|_| window_frame && begun_photos.is_empty()) {
                                 photo_queue::serve_other_lot(
                                     &mut waiting_photos,
                                     &mut kept_lot,
@@ -1203,13 +1224,24 @@ impl SavedSceneWorker {
                             }
                             if !drawn || device == Next::Never {
                                 // No later frame is promised, and a waiting photo blocks detach.
+                                begun_photos.finish(|request, begun, this| {
+                                    capture_photo(&mut renderer, request, live, (begun, this))
+                                });
                                 end_photo_waits(&renderer, waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
                             } else if live.is_some() && window_frame {
                                 let released = waiting_photos.after_frame_at(Instant::now(), shown, photo_queue::Models::Unknown, |subjects| {
                                     photo_subject(&renderer, shown, subjects)
                                 });
-                                for (request, reply) in released.capture {
-                                    let _ = reply.send(capture_photo(&mut renderer, &request, live));
+                                let mut shoot = |request: &_, begun: Option<&_>, this| {
+                                    capture_photo(&mut renderer, request, live, (begun, this))
+                                };
+                                if released.capture.is_empty() {
+                                    begun_photos.after_frame(shoot);
+                                } else {
+                                    // At once, as ever: a subject may leave before the next frame.
+                                    for photo in released.capture {
+                                        begun_photos.begin(photo, true, &mut shoot);
+                                    }
                                 }
                                 end_photo_waits(&renderer, released.expired, photo_queue::WaitEnded::Expired);
                             }
@@ -1516,7 +1548,7 @@ fn end_photo_waits(
     }
 }
 
-/// What the last frame of a lot outside the window lacks for a photo.
+/// What the last frame of a lot lacks for a photo.
 fn photo_models(unlit: bool, pending_nodes: u32, status: &LotFrameStatus) -> photo_queue::Models {
     if unlit {
         photo_queue::Models::Unlit
@@ -1567,7 +1599,8 @@ impl photo_queue::OtherLot for PhotoLots<'_> {
     }
 
     fn capture(&mut self, request: &photo_queue::Request) -> Result<Vec<u8>> {
-        capture_photo(self.renderer, request, Some(self.sources))
+        let last = (None, photo_queue::Try::Last);
+        capture_photo(self.renderer, request, Some(self.sources), last)?.taken()
     }
 
     fn absent(&self, request: &photo_queue::Request) -> String {
@@ -1590,13 +1623,15 @@ fn capture_photo(
     renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
     request: &photo_queue::Request,
     live: Option<LiveSceneSources>,
-) -> Result<Vec<u8>> {
+    tried: (Option<&photo::Unfinished>, photo_queue::Try),
+) -> Result<photo_queue::Shot<photo::Unfinished>> {
     catch_unwind(AssertUnwindSafe(|| {
         saved_renderer(renderer)?.capture_photo(
             request.lot,
             request.style,
             &request.subjects,
             live.map(|source| source.photo_trace),
+            tried,
         )
     }))
     .unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")))

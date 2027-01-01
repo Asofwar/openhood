@@ -61,6 +61,8 @@ pub(super) struct MaterialPipelines {
     pub baked_terrain_fog: Option<RenderPipeline>,
     /// `regular` with the light map of the world, for the streets.
     pub street: Option<RenderPipeline>,
+    /// `billboards` with the light maps of the world.
+    pub lit_billboards: Option<RenderPipeline>,
     pub baked_lot: Option<RenderPipeline>,
     pub depth_only: bool,
 }
@@ -228,7 +230,8 @@ pub(super) struct Resources {
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
     pub emission: RenderPipeline,
-    pub faded_billboards: RenderPipeline,
+    /// Fading billboards, then those with the light maps of the world.
+    pub faded_billboards: [RenderPipeline; 2],
     pub faded_model: FadedModel,
     pub plants: PlantPipelines,
     pub faded_sim: FadedSim,
@@ -400,7 +403,23 @@ impl Resources {
             glass: overlay("shaded_glass", COVERED),
             glow: overlay("shaded_glow", ADDED),
         };
+        let billboards = |lit, mixing| {
+            let (layout, entry) = match lit {
+                true => (&terrain_layout, "shaded_billboard"),
+                false => (&color_layout, "shaded_scene"),
+            };
+            scene_pipeline(
+                device,
+                layout,
+                &shader,
+                (entry, vertex_entry(true)),
+                None,
+                &vertex_layouts(true),
+                mixing,
+            )
+        };
         let color = MaterialPipelines {
+            lit_billboards: Some(billboards(true, None)),
             sims: Some(sims(None, no_stencil())),
             rugs: [false, true].map(|billboards| {
                 Some(scene_pipeline(
@@ -471,15 +490,7 @@ impl Resources {
             &lightmap_vertex_layouts(),
             None,
         );
-        let faded_billboards = scene_pipeline(
-            device,
-            &color_layout,
-            &shader,
-            ("shaded_scene", vertex_entry(true)),
-            None,
-            &vertex_layouts(true),
-            Some(FADED.into()),
-        );
+        let faded_billboards = [false, true].map(|lit| billboards(lit, Some(FADED.into())));
         // One program in both draws keeps the depths and the alpha test equal.
         let faded_model = |mixing| {
             scene_pipeline(
@@ -1050,6 +1061,7 @@ fn scene_pipelines(
         }),
         baked_terrain_fog: None,
         street: None,
+        lit_billboards: None,
         baked_lot: None,
         depth_only: shadow_bias.is_some(),
     }

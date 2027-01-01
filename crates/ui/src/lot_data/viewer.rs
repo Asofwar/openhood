@@ -1427,6 +1427,7 @@ fn prepare_open_lot(
     ensure_wanted(stop)?;
     let mut exterior_terrain = Vec::new();
     let mut distant_terrain = Vec::new();
+    let mut lamp_map = None;
     let mut sea = None;
     let mut lot_water = None;
     let mut pond = None;
@@ -1496,6 +1497,10 @@ fn prepare_open_lot(
                 mesh_budget,
             ) {
                 Ok(context) => {
+                    match preview.lamp_map(device, &context.atlas) {
+                        Ok(map) => lamp_map = map,
+                        Err(error) => structure_issues.push(format!("Lamp maps: {error:#}")),
+                    }
                     distant_terrain = context.terrain;
                     neighborhood_lods = context.neighbors;
                     structure_issues.extend(context.issues);
@@ -1626,6 +1631,7 @@ fn prepare_open_lot(
     let mut object_gpu =
         LotObjectGpu::new(device, u32::try_from(lot.objects.len())?, budget as u64)?
             .with_mirror_mode(mirror_mode);
+    object_gpu.set_lamp_map(lamp_map);
     let mut exterior_probe = None;
     if world_heading.is_some() {
         let result = (|| -> Result<()> {
@@ -2366,7 +2372,7 @@ pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
 pub use near_land::{LandJob, LandPiece};
-pub use photo::{PhotoView, PictureWait};
+pub use photo::{PhotoLeases, PhotoView, PictureWait};
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
 
@@ -3744,6 +3750,10 @@ impl OpenLot {
                 if let Some(outdoors) = outdoors {
                     (self.objects).apply_outdoor_lamps(frame, source, outdoors, &mut lamps);
                 }
+            }
+            // The pictures of the minimum shaders read no light map either.
+            if let Some(map) = (self.object_gpu.lamp_map()).filter(|_| !self.minspec_shaders) {
+                self.objects.apply_lamp_tiles(frame, map.tiles());
             }
             self.objects.apply_weather(frame, &self.weather.state);
             if let Some(read) = jet_rate {

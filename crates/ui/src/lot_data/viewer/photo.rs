@@ -2,12 +2,17 @@
 use super::*;
 use oh_render::preview::Instance;
 
+#[derive(Clone)]
 pub struct PhotoView {
     pub eye: Vec3,
     pub target: Vec3,
     pub horizontal_fov: f32,
     pub level: Option<u32>,
 }
+
+/// Everything one try of a photo asked for. A request nobody holds leaves the
+/// queue unread, so whoever draws the photo again keeps this until then.
+pub struct PhotoLeases(#[allow(dead_code)] LotObjects);
 
 impl OpenLot {
     /// Fit a saved-lot thumbnail without moving the interactive camera. The
@@ -93,6 +98,8 @@ impl OpenLot {
     }
 
     /// Keep the camera's four-to-three projection when writing square storage.
+    /// The status tells what the picture still lacks. Another try gets it only
+    /// if the leases of this one live until then.
     pub fn draw_photo(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -100,7 +107,7 @@ impl OpenLot {
         renderer: &SceneRenderer,
         target: &RenderTarget,
         view: &PhotoView,
-    ) -> Result<()> {
+    ) -> Result<(LotFrameStatus, PhotoLeases)> {
         let camera = self.weather_camera(self.photo_camera(view)?)?;
         let mut light = SceneLight::default();
         if let Some(toward) = self.toward_light() {
@@ -128,8 +135,8 @@ impl OpenLot {
         );
         self.wall_cutaway_focus = wall;
         self.picking = picking;
-        self.objects = objects;
-        result.map(|_| ())
+        let leases = PhotoLeases(std::mem::replace(&mut self.objects, objects));
+        result.map(|(status, _)| (status, leases))
     }
 
     /// Draws the lot as one opened only for its picture would show it: no
@@ -409,6 +416,120 @@ mod tests {
         Ok(())
     }
 
+    fn read_back(
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        target: &RenderTarget,
+        size: [u32; 2],
+    ) -> Result<Vec<u8>> {
+        let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lot picture readback"),
+            size: (4 * size[0] * size[1]).into(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.color.texture().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixels,
+                layout: wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(4 * size[0]),
+                    ..Default::default()
+                },
+            },
+            target.color.texture().size(),
+        );
+        encoder.map_buffer_on_submit(&pixels, wgpu::MapMode::Read, .., |read| read.unwrap());
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(pixels.slice(..).get_mapped_range()?.to_vec())
+    }
+
+    /// Keeps a worker busy.
+    struct Busy;
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_photo_gets_what_only_its_camera_needs_while_its_leases_live() -> Result<()> {
+        const SIZE: [u32; 2] = [256; 2];
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        if cfg!(windows) {
+            descriptor.backends = wgpu::Backends::DX12;
+        }
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
+        let mut lot = open_lot(demo::PRESET, &[], 0, 256 << 20, gpu, &preview)?;
+        let target = RenderTarget::new(&device, SIZE);
+
+        // The player looks away from the house until every model is there.
+        let away = CameraView::look_at([12., 2., 60.], [12., 2., 90.], 1., [0.1, 200.])?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::ExteriorOnly,
+            light: SceneLight::default(),
+        };
+        let start = Instant::now();
+        while !lot
+            .draw(gpu, &preview, &renderer, &target, &away, &options)?
+            .0
+            .settled()
+        {
+            ensure!(start.elapsed().as_secs() < 30, "the lot does not settle");
+        }
+
+        // Now every worker is busy, so what the photo asks for stays queued.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let decoder = Arc::clone(&gate);
+        lot.assets.register(move |_, _| {
+            drop(decoder.lock().unwrap());
+            Ok(LoadedAsset::new(Busy, 1))
+        })?;
+        let busy: Vec<_> = (0..256)
+            .map(|instance| {
+                lot.assets.load::<Busy>(Tgi {
+                    type_id: 0,
+                    group: 0,
+                    instance,
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let before = lot.assets.metrics().pending;
+        let view = PhotoView {
+            eye: Vec3::new(12., 7., 27.),
+            target: Vec3::new(12., 1., 11.),
+            horizontal_fov: 1.,
+            level: None,
+        };
+        let (status, leases) = lot.draw_photo(gpu, &preview, &renderer, &target, &view)?;
+        assert!(!status.settled());
+        let first = read_back(gpu, &target, SIZE)?;
+        assert!(lot.assets.metrics().pending > before);
+        drop(leases);
+        assert_eq!(lot.assets.metrics().pending, before, "nobody asks any more");
+
+        let (_, mut leases) = lot.draw_photo(gpu, &preview, &renderer, &target, &view)?;
+        drop((held, busy));
+        let start = Instant::now();
+        loop {
+            let (status, next) = lot.draw_photo(gpu, &preview, &renderer, &target, &view)?;
+            drop(std::mem::replace(&mut leases, next));
+            if status.settled() {
+                break;
+            }
+            ensure!(start.elapsed().as_secs() < 30, "the photo does not settle");
+        }
+        drop(leases);
+        let last = read_back(gpu, &target, SIZE)?;
+        assert!(first != last, "the first try lacked nothing");
+        Ok(())
+    }
+
     /// Takes nearly the whole memory of a lot.
     struct Filler;
 
@@ -453,28 +574,7 @@ mod tests {
             lot.draw_snapshot(gpu, &preview, &renderer, &target, &camera, &options)?;
             let elapsed = start.elapsed();
 
-            let pixels = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("lot picture readback"),
-                size: (4 * SIZE[0] * SIZE[1]).into(),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_buffer(
-                target.color.texture().as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &pixels,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        bytes_per_row: Some(4 * SIZE[0]),
-                        ..Default::default()
-                    },
-                },
-                target.color.texture().size(),
-            );
-            encoder.map_buffer_on_submit(&pixels, wgpu::MapMode::Read, .., |read| read.unwrap());
-            queue.submit([encoder.finish()]);
-            device.poll(wgpu::PollType::wait_indefinitely())?;
-            let pixels = pixels.slice(..).get_mapped_range()?.to_vec();
+            let pixels = read_back(gpu, &target, SIZE)?;
             Ok((pixels, elapsed))
         };
 
