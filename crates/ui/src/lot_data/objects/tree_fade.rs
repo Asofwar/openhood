@@ -1,18 +1,21 @@
-//! Hides trees that stand close to the camera, as the original does.
+//! Hides trees and buildings close to the camera, as the original does.
 
 use std::{io::ErrorKind, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use glam::Vec3;
-use oh_formats::speedtree::{closeness, PlantType};
+use oh_formats::{
+    rcol::modl::{CameraFade, FadeRange},
+    speedtree::{closeness, PlantType},
+};
 use oh_render::preview::SOLID;
 
 /// Opacity below this counts as hidden.
 const HIDDEN: f32 = 0.005;
 /// A tree on its way to this opacity or below lets clicks through.
-const UNCLICKABLE: f32 = 0.3;
+pub(super) const UNCLICKABLE: f32 = 0.3;
 
-/// The `[TreeFading]` settings of `CameraFade.ini`.
+/// The `[TreeFading]` and `[ObjectFading]` settings of `CameraFade.ini`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::lot_data) struct TreeFading {
     /// Cushion in tree widths and opacity per metre beyond it.
@@ -24,6 +27,9 @@ pub(in crate::lot_data) struct TreeFading {
     time: f32,
     /// Where each category starts to lose detail and where it is a flat picture.
     ranges: [[f32; 2]; 4],
+    /// Metres from a model where it starts to fade and where it is gone.
+    objects: [f32; 2],
+    rabbit_holes: [f32; 2],
 }
 
 impl Default for TreeFading {
@@ -35,6 +41,8 @@ impl Default for TreeFading {
             threshold: 0.8,
             time: 0.75,
             ranges: detail_ranges(None),
+            objects: [0.5, 0.],
+            rabbit_holes: [2., 0.],
         }
     }
 }
@@ -80,30 +88,33 @@ impl TreeFading {
     /// A missing or unreadable setting keeps its default.
     fn parse(source: &str) -> Self {
         let mut result = Self::default();
-        let mut in_section = false;
+        let mut section = String::new();
         for line in source.trim_start_matches('\u{feff}').lines() {
             let line = line.split_once(';').map_or(line, |(value, _)| value).trim();
-            if let Some(section) = line.strip_prefix('[') {
-                in_section = section
-                    .trim_end_matches(']')
-                    .trim()
-                    .eq_ignore_ascii_case("TreeFading");
+            if let Some(name) = line.strip_prefix('[') {
+                section = name.trim_end_matches(']').trim().to_ascii_lowercase();
                 continue;
             }
-            let Some((key, value)) = line.split_once('=').filter(|_| in_section) else {
+            let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
             let Some(value) = value.trim().parse().ok().filter(|v: &f32| v.is_finite()) else {
                 continue;
             };
             let positive = value > 0.;
-            match key.trim().to_ascii_lowercase().as_str() {
-                "largetreefadedistance" => result.large[0] = value,
-                "largetreefaderate" => result.large[1] = value,
-                "smalltreefadedistance" => result.small[0] = value,
-                "smalltreefaderate" => result.small[1] = value,
-                "treefadeoutthreshold" if positive => result.threshold = value.max(0.001),
-                "treefadeouttime" if positive => result.time = value.max(0.001),
+            match (section.as_str(), key.trim().to_ascii_lowercase().as_str()) {
+                ("objectfading", "defaultobjectfadestart") => result.objects[0] = value,
+                ("objectfading", "defaultobjectfadefinish") => result.objects[1] = value,
+                ("objectfading", "defaultrabbitholefadestart") => result.rabbit_holes[0] = value,
+                ("objectfading", "defaultrabbitholefadefinish") => result.rabbit_holes[1] = value,
+                ("treefading", "largetreefadedistance") => result.large[0] = value,
+                ("treefading", "largetreefaderate") => result.large[1] = value,
+                ("treefading", "smalltreefadedistance") => result.small[0] = value,
+                ("treefading", "smalltreefaderate") => result.small[1] = value,
+                ("treefading", "treefadeoutthreshold") if positive => {
+                    result.threshold = value.max(0.001)
+                }
+                ("treefading", "treefadeouttime") if positive => result.time = value.max(0.001),
                 _ => {}
             }
         }
@@ -157,6 +168,26 @@ impl TreeFading {
         Some(((distance - width * cushion) * rate).clamp(0., 1.))
     }
 
+    /// Opacity of a model for an eye in the space of that model. The distance to
+    /// a box is the longest of its three parts along the axes.
+    pub(super) fn by_boxes(&self, fade: &CameraFade, eye: Vec3) -> f32 {
+        let [start, finish] = match fade.range {
+            FadeRange::From(start) => [start, 0.],
+            FadeRange::RabbitHole => self.rabbit_holes,
+            FadeRange::Object => self.objects,
+        };
+        let distance = |&[low, high]: &[[f32; 3]; 2]| {
+            (Vec3::from(low) - eye)
+                .max(eye - Vec3::from(high))
+                .max_element()
+        };
+        if start <= finish || distance(&fade.bounds) >= start {
+            return 1.;
+        }
+        let nearest = fade.boxes.iter().map(distance).fold(f32::MAX, f32::min);
+        ((nearest - finish) / (start - finish)).clamp(0., 1.)
+    }
+
     /// Moves the drawn opacity towards the one for the current distance.
     pub(super) fn step(&self, opacity: f32, by_distance: f32, elapsed: Duration) -> Step {
         let target = if by_distance >= SOLID {
@@ -191,6 +222,8 @@ mod tests {
         threshold: 0.8,
         time: 0.5,
         ranges: [[30., 300.], [30., 250.], [30., 200.], [15., 60.]],
+        objects: [12., 6.],
+        rabbit_holes: [3., 0.],
     };
 
     #[test]
@@ -207,8 +240,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_the_tree_section_and_ignores_comments() {
-        let source = "[ObjectFading]\nLargeTreeFadeRate=9\n[TreeFading]\n; SmallTreeFadeRate=8\n\
+    fn reads_each_setting_in_its_section_and_ignores_comments() {
+        let source = "[ObjectFading]\nLargeTreeFadeRate=9\nDefaultObjectFadeStart = 12\n\
+            DefaultObjectFadeFinish=6\nDefaultRabbitHoleFadeStart = 3.0\n\
+            DefaultRabbitHoleFadeFinish = 0.0\n[TreeFading]\nDefaultObjectFadeStart=1\n; SmallTreeFadeRate=8\n\
             LargeTreeFadeDistance = .6 ; note\r\nsmalltreefadedistance=0.5\n\
             TreeFadeOutTime=0.5\nTreeFadeOutThreshold=-1\nLargeTreeFadeRate=x\n\
             [SimFading]\nTreeFadeOutTime=7\n";
@@ -226,6 +261,35 @@ mod tests {
         assert_eq!(at(PlantType::Large, Vec3::new(0., 0., 16.)), Some(1.));
         assert_eq!(at(PlantType::Shrub, Vec3::ZERO), None);
         assert_eq!(at(PlantType::Cover, Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn a_model_fades_by_the_distance_to_its_nearest_box() {
+        let mut fade = CameraFade {
+            range: FadeRange::RabbitHole,
+            bounds: [[-10., 0., -10.], [10., 8., 10.]],
+            boxes: vec![
+                [[-10., 0., -10.], [-6., 8., 10.]],
+                [[6., 0., -10.], [10., 8., 10.]],
+            ],
+        };
+        let at = |fade: &CameraFade, x, y, z| INSTALLED.by_boxes(fade, Vec3::new(x, y, z));
+        assert_eq!(at(&fade, 13., 2., 0.), 1.);
+        assert_eq!(at(&fade, 11.5, 2., 0.), 0.5);
+        // The longest part counts, not the way across the corner.
+        assert_eq!(at(&fade, 11.5, 9.5, 11.5), 0.5);
+        assert_eq!(at(&fade, 8., 2., 0.), 0.);
+        // A yard between two boxes.
+        assert_eq!(at(&fade, 0., 2., 0.), 1.);
+        assert_eq!(at(&fade, 4.5, 2., 0.), 0.5);
+        fade.range = FadeRange::Object;
+        assert_eq!(at(&fade, 22., 2., 0.), 1.);
+        assert_eq!(at(&fade, 19., 2., 0.), 0.5);
+        assert_eq!(at(&fade, 16., 2., 0.), 0.);
+        fade.range = FadeRange::From(1.);
+        assert_eq!(at(&fade, 10.5, 2., 0.), 0.5);
+        fade.range = FadeRange::From(0.);
+        assert_eq!(at(&fade, 8., 2., 0.), 1.);
     }
 
     #[test]

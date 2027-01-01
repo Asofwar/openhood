@@ -65,7 +65,14 @@ fn a_model_without_memory_is_asked_for_again() -> Result<()> {
         };
         jet.material.texture = Some(tgi(1));
         lods[0].particle_jets.push(jet);
-        Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, PART))
+        Ok(LoadedAsset::new(
+            ObjectModel {
+                lods,
+                radius: 2.,
+                fade: None,
+            },
+            PART,
+        ))
     })?;
     assets.register(|_, _| {
         let image = PreparedTexture {

@@ -6,7 +6,10 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_assets::catalog::{visit_model_lods, Catalog};
 use oh_dbpf::Tgi;
-use oh_formats::{rcol, texture, types};
+use oh_formats::{
+    rcol::{self, modl::CameraFade},
+    texture, types,
+};
 use oh_render::preview::{
     prepare_mesh, prepare_texture, PixelLayout, PreparedCube, PreparedMesh, PreparedTexture,
 };
@@ -378,7 +381,7 @@ pub(crate) fn load_geometry(
     catalog: &Catalog<'_>,
     key: Tgi,
 ) -> Result<(Tgi, String, Vec<ColorLod>)> {
-    let (model, name, mut lods) = load_placed_geometry(vfs, catalog, key)?;
+    let (model, name, mut lods, _) = load_placed_geometry(vfs, catalog, key)?;
     lods.retain(|lod| {
         let plant = lod.vertical_billboard.as_ref();
         plant.is_none_or(|plant| !plant.frames.is_empty())
@@ -390,12 +393,13 @@ pub(crate) fn load_geometry(
     Ok((model, name, lods))
 }
 
-/// [`load_geometry`] that also returns plants without a picture.
+/// [`load_geometry`] that also returns plants without a picture and how the model
+/// fades in front of the camera.
 pub(crate) fn load_placed_geometry(
     vfs: &Vfs,
     catalog: &Catalog<'_>,
     key: Tgi,
-) -> Result<(Tgi, String, Vec<ColorLod>)> {
+) -> Result<(Tgi, String, Vec<ColorLod>, Option<CameraFade>)> {
     let (name, models, presets) = if key.type_id == types::OBJD {
         let (name, object) = catalog.describe(key)?;
         let mut models = match object.model_link {
@@ -420,6 +424,7 @@ pub(crate) fn load_placed_geometry(
     let mut lods = Vec::new();
     let mut seen_lods = BTreeSet::new();
     let mut last_error = None;
+    let mut fade = None;
     for model in models {
         if matches!(model.type_id, types::SPT2 | oh_formats::speedtree::SPT) {
             // Direct catalog _SPT links use the same authored billboard bounds as SPT2 links.
@@ -439,7 +444,7 @@ pub(crate) fn load_placed_geometry(
             }
             continue;
         }
-        if let Err(error) = visit_model_lods(vfs, model, |lod| {
+        let visited = visit_model_lods(vfs, model, |lod| {
             if lod.is_shadow() || lod.mesh.indices.is_empty() || !seen_lods.insert(lod.key) {
                 return;
             }
@@ -580,8 +585,10 @@ pub(crate) fn load_placed_geometry(
                 blend_states: lod.mesh.blend_states,
                 vertical_billboard: None,
             });
-        }) {
-            last_error = Some(error);
+        });
+        match visited {
+            Ok(found) => fade = fade.or(found),
+            Err(error) => last_error = Some(error),
         }
     }
     if lods.is_empty() {
@@ -589,7 +596,7 @@ pub(crate) fn load_placed_geometry(
             .with_context(|| format!("cannot open {key}"));
     }
     lods.sort_by_key(|lod| lod.id);
-    Ok((selected_model, name, lods))
+    Ok((selected_model, name, lods, fade))
 }
 
 fn part_textures(

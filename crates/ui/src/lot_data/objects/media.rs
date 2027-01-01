@@ -301,7 +301,11 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
         !lods.is_empty(),
         "sculpture has no local renderable geometry"
     );
-    Ok(ObjectModel { lods, radius })
+    Ok(ObjectModel {
+        lods,
+        radius,
+        fade: None,
+    })
 }
 
 #[derive(Default, Clone)]
