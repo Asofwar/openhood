@@ -41,6 +41,7 @@ public static class MintLayoutTests
                     CheckConstrainedCalls();
                     CheckGenericBinding();
                     CheckForeignBox(reloaded.MainModule);
+                    CheckKept(stream.ToArray());
                 }
             }
         }
@@ -297,6 +298,33 @@ public static class MintLayoutTests
         Require(second.Item1.WasReturn(second.Item2, word - 2), "the word of an earlier save is known");
         Require(!second.Item1.WasReturn(second.Item2, word - 1) && !second.Item1.WasReturn(second.Item2, word - 4),
             "other words are not");
+    }
+
+    private static void CheckKept(byte[] image)
+    {
+        foreach (var method in host.Methods.Where(method => method.HasBody))
+        {
+            var kept = MintLayout.Of(method);
+            Require(ReferenceEquals(MintLayout.Of(method), kept), "the layout of " + method.Name + " is built once");
+            var fresh = MintLayout.Build(method);
+            Equal(kept.Length, fresh.Length, "the kept length of " + method.Name);
+            foreach (var instruction in method.Body.Instructions)
+            {
+                int word, expected;
+                bool returns = fresh.TryGetReturn(instruction, out expected);
+                Require(kept.TryGetReturn(instruction, out word) == returns && word == expected,
+                    "the kept return word in " + method.Name);
+                bool reached = fresh.TryGetDepth(instruction, out expected);
+                Require(kept.TryGetDepth(instruction, out word) == reached && word == expected,
+                    "the kept depth in " + method.Name);
+            }
+        }
+        // A new image can resolve a method that an earlier layout had to guess.
+        var first = MintLayout.Of(Find("AddTwo"));
+        typeof(MintLayout).Assembly.GetType("OpenHood.Compat.SavedTaskLayout", true)
+            .GetMethod("Register", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+            .Invoke(null, new object[] { image });
+        Require(!ReferenceEquals(MintLayout.Of(Find("AddTwo")), first), "a registered image drops the kept layouts");
     }
 
     private struct Built
