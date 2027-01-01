@@ -81,7 +81,8 @@ pub struct LotLightV1 {
 pub type LotLightSinkV1 = extern "system" fn(*mut c_void, *const LotLightV1);
 pub type VisitLotLightsV1 = extern "system" fn(u64, Option<LotLightSinkV1>, *mut c_void) -> i32;
 
-/// Every call is a complete snapshot for the lot, in an order that stays.
+/// Every call is a complete snapshot for the lot, in an order that stays. Lot 0
+/// stands for the lamps outside every lot.
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
@@ -90,7 +91,7 @@ pub extern "system" fn oh_saved_visit_lot_lights_v1(
     sink: Option<LotLightSinkV1>,
     context: *mut c_void,
 ) -> i32 {
-    let Some(sink) = sink.filter(|_| lot != 0) else {
+    let Some(sink) = sink else {
         return -1;
     };
     let Some(lights) = crate::saved_native_reader::scene_entry::lights(lot) else {

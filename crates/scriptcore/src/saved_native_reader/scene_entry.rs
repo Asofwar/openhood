@@ -397,7 +397,8 @@ pub(super) fn find_rows_elsewhere(reader: &mut Reader) {
 }
 
 /// Everything on the lot that lights its rooms or stands in their light, as it
-/// is now. The files of the lot only have the state of the save.
+/// is now. The files of the lot only have the state of the save. Lot 0 has the
+/// lamps outside every lot, which light no room, so occluders are left out.
 pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
     // The transform of an object in the hand is still the one it was taken from.
     let held = crate::user_tools::input::preview_target();
@@ -411,6 +412,9 @@ pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
         .filter_map(|(&guid, object)| {
             let lite = object.lite?;
             if placed_elsewhere(reader, guid, lot) && !held.is_some_and(|(_, id, _)| id == guid) {
+                return None;
+            }
+            if lot == 0 && !shines(reader, lite) {
                 return None;
             }
             Some((reader.world.handle_for_guid(guid)?, guid, lite))
@@ -508,8 +512,28 @@ fn keep_lot_lites(reader: &mut Reader, lot: u64) {
         };
         on == Some(lot)
     };
-    let lites = reader.lites.iter().filter(there).copied().collect();
+    let there = reader.lites.iter().filter(there);
+    let lites = there.filter(|(_, lite)| lot != 0 || shines(reader, *lite));
+    let lites = lites.copied().collect();
     reader.lot_lites.1.insert(lot, lites);
+}
+
+/// Most objects of a town only have occluders. What cannot be read stays listed.
+fn shines(reader: &Reader, lite: Tgi) -> bool {
+    *(reader.shining.borrow_mut().entry(lite)).or_insert_with(|| {
+        let read = |key| crate::resources::installed_bytes(key).ok().flatten();
+        // The window looks under the same two groups.
+        let group = lite.group ^ 0x0800_0000;
+        let other = (lite.group >> 28 == 0).then_some(Tgi { group, ..lite });
+        let bytes = read(lite).or_else(|| read(other?));
+        bytes.map_or(true, |bytes| has_lights(&bytes))
+    })
+}
+
+fn has_lights(bytes: &[u8]) -> bool {
+    let graph = oh_formats::rcol::parse(bytes).ok();
+    let lite = graph.and_then(|graph| oh_formats::lights::parse_lights(&graph).ok());
+    lite.map_or(true, |lite| !lite.lights.is_empty())
 }
 
 fn axes(pose: &NativeTransform) -> [[f32; 3]; 4] {

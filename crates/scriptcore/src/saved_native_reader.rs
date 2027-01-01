@@ -422,6 +422,9 @@ pub(crate) struct Reader {
     /// Those of `lites` on each lot asked for, at a revision of `locations`.
     #[cfg(native_stubs)]
     lot_lites: (u64, HashMap<u64, Vec<(u64, Tgi)>>),
+    /// Whether a light resource has lights and not only occluders.
+    #[cfg(native_stubs)]
+    shining: std::cell::RefCell<HashMap<Tgi, bool>>,
     /// Native objects that remain alive after losing their script binding.
     #[cfg(native_stubs)]
     disabled_scripts: HashSet<u64>,
@@ -1096,6 +1099,8 @@ impl SavedNativeReader {
             lites: Vec::new(),
             #[cfg(native_stubs)]
             lot_lites: Default::default(),
+            #[cfg(native_stubs)]
+            shining: Default::default(),
             #[cfg(native_stubs)]
             disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]

@@ -796,6 +796,39 @@ fn the_rooms_get_every_lamp_of_the_lot_as_it_is_now() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A street lamp belongs to a group of the world that is no lot.
+#[test]
+fn a_lamp_outside_the_lots_is_listed_for_lot_0_alone() -> anyhow::Result<()> {
+    use crate::model_frame::{oh_saved_visit_lot_lights_v1 as visit, LotLightV1};
+    extern "system" fn collect(context: *mut std::ffi::c_void, light: *const LotLightV1) {
+        // SAFETY: both pointers are valid during the call of `seen`.
+        #[allow(unsafe_code)]
+        let (guids, light) = unsafe { (&mut *context.cast::<Vec<u64>>(), &*light) };
+        guids.push(light.guid);
+    }
+    let seen = |lot| {
+        let mut guids = Vec::<u64>::new();
+        let count = visit(lot, Some(collect), (&mut guids as *mut Vec<u64>).cast());
+        (count, guids)
+    };
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([lamp(1), lamp(2)])?;
+    with(|reader| {
+        reader.lites = vec![(1, LITE), (2, LITE)];
+        reader.locations.insert(1, SavedPlacedLocation::outside(0));
+    });
+    assert_eq!(seen(0), (1, vec![1]));
+    assert_eq!(seen(LOT), (1, vec![2]));
+    // An object that only has occluders lights nothing outdoors.
+    with(|reader| {
+        reader.shining.get_mut().insert(LITE, false);
+        reader.lot_lites = Default::default();
+    });
+    assert_eq!(seen(0), (0, vec![]));
+    assert_eq!(seen(LOT), (1, vec![2]), "it still shades its room");
+    Ok(())
+}
+
 /// Without it the rooms of a loaded save would stay dark.
 #[test]
 fn the_light_resource_of_a_saved_lamp_comes_from_its_placement() -> anyhow::Result<()> {
