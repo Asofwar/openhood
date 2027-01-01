@@ -14,6 +14,8 @@ pub enum PortraitSurface {
     GhostEyes,
     GhostHorse,
     GhostFur,
+    /// Living skin under the light of a studio. It needs no installed program.
+    WarmSkin,
 }
 
 const MAX_OPS: usize = 64;
@@ -47,6 +49,12 @@ fn operand(token: u32, samplers: usize) -> bool {
 }
 
 impl PortraitProgram {
+    pub fn warm_skin() -> Self {
+        let mut program: Self = bytemuck::Zeroable::zeroed();
+        program.header[1] = PortraitSurface::WarmSkin as u32;
+        program
+    }
+
     pub fn uses_probe(&self) -> bool {
         self.header[3] == 3
     }
@@ -155,6 +163,7 @@ pub(super) struct Pipeline {
     render: RenderPipeline,
     /// Eyes also take the vertices before the pose, which tell where they look.
     eyes: RenderPipeline,
+    warm: RenderPipeline,
     parameters: BindGroupLayout,
     probe: std::sync::OnceLock<TextureView>,
     unused_cube: TextureView,
@@ -164,6 +173,8 @@ impl Pipeline {
     pub(super) fn of(&self, effect: &Effect) -> &RenderPipeline {
         if effect.surface == PortraitSurface::Eyes as u32 {
             &self.eyes
+        } else if effect.surface == PortraitSurface::WarmSkin as u32 {
+            &self.warm
         } else {
             &self.render
         }
@@ -227,20 +238,22 @@ impl Pipeline {
                 .into(),
             ),
         });
-        let with_vertices = |entry, layouts: &[_]| {
+        let with_vertices = |entry, layouts: &[_], fragment| {
             vertex_pipeline(
                 &SampledDevice::single(device),
                 &layout,
                 &shader,
                 PrimitiveTopology::TriangleList,
                 (entry, layouts),
-                "portrait_surface",
+                fragment,
                 ColorWrites::ALL,
             )
         };
-        let render = with_vertices(vertex_entry(false), &vertex_layouts(false));
+        let plain = |fragment| with_vertices(vertex_entry(false), &vertex_layouts(false), fragment);
+        let render = plain("portrait_surface");
+        let warm = plain("warm_skin");
         let eyes = OccultSurface::BrightEyes;
-        let eyes = with_vertices(eyes.entries().1, &eyes.vertex_layouts());
+        let eyes = with_vertices(eyes.entries().1, &eyes.vertex_layouts(), "portrait_surface");
         // Non-probe materials share the layout without triggering a VFS read.
         let unused_cube = cube_texture_view(&device.create_texture(&TextureDescriptor {
             label: Some("Unused portrait cube"),
@@ -259,6 +272,7 @@ impl Pipeline {
         Self {
             render,
             eyes,
+            warm,
             parameters,
             probe: Default::default(),
             unused_cube,
@@ -305,11 +319,14 @@ impl PreviewRenderer {
         };
         let mut program = *program;
         let surface = program.header[1];
+        let skin = [PortraitSurface::Skin, PortraitSurface::WarmSkin]
+            .iter()
+            .any(|&kind| kind as u32 == surface);
         let garment = mesh.part_images[part]
-            .filter(|_| surface == PortraitSurface::Skin as u32)
+            .filter(|_| skin)
             .and_then(|index| mesh.materials.composed.get(index)?.garment())
             .map(|garment| garment.create_view(&Default::default()));
-        if surface == PortraitSurface::Skin as u32 {
+        if skin {
             // Tells the shader whether the pattern is what covers the skin.
             program.noise = [f32::from(garment.is_some()), 0., 0., 0.];
         }

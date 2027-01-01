@@ -170,7 +170,7 @@ impl TreeFading {
         plant: PlantType,
         eye: Vec3,
         position: Vec3,
-        width: f32,
+        width: impl FnOnce() -> f32,
     ) -> Option<f32> {
         let [cushion, rate] = match plant {
             PlantType::Large => self.large,
@@ -182,7 +182,7 @@ impl TreeFading {
             return None;
         }
         let distance = eye.with_y(0.).distance(position.with_y(0.));
-        Some(((distance - width * cushion) * rate).clamp(0., 1.))
+        Some(((distance - width() * cushion) * rate).clamp(0., 1.))
     }
 
     /// Opacity of a model for an eye in the space of that model. The distance to
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn distance_is_horizontal_and_uses_the_width() {
-        let at = |plant, eye| INSTALLED.by_distance(plant, eye, Vec3::ZERO, 10.);
+        let at = |plant, eye| INSTALLED.by_distance(plant, eye, Vec3::ZERO, || 10.);
         // The large cushion is 6 m and the small one 5 m.
         assert_eq!(at(PlantType::Large, Vec3::new(0., 90., 6.)), Some(0.));
         assert_eq!(at(PlantType::Large, Vec3::new(11., 0., 0.)), Some(0.5));
@@ -330,8 +330,9 @@ mod tests {
         ] {
             let fading = INSTALLED.with_quality(quality);
             for (plant, picture) in [(PlantType::Large, large), (PlantType::Small, small)] {
-                let above =
-                    |height| fading.by_distance(plant, Vec3::new(0., height, 0.), Vec3::ZERO, 10.);
+                let above = |height| {
+                    fading.by_distance(plant, Vec3::new(0., height, 0.), Vec3::ZERO, || 10.)
+                };
                 assert_eq!(above(picture - 1.), Some(0.));
                 assert_eq!(above(picture), None);
             }

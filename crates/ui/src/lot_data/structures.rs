@@ -662,7 +662,8 @@ pub(super) struct RoofDetails {
     pub walls: Vec<RoofWalls>,
     /// Near gable ends drawn as finished walls with a sloped cap.
     pub near: Vec<GableWall>,
-    pub atlas_gable: Option<u32>,
+    /// Roofs laid out with the regions of their product's atlas.
+    pub atlas_gables: BTreeSet<u32>,
     /// Stored distance-model atlas of the saved roof surfaces.
     pub atlas: Option<(Tgi, Vec<u8>)>,
     /// The same atlas with its background padded around the gable triangles; it takes
@@ -1123,7 +1124,7 @@ pub(super) fn prepare_with_openings(
     for roof in &lot.roofs {
         let elevation = elevations[&roof.level] + roof.offset;
         let first = mesh.indices.len();
-        if roofs.atlas_gable == Some(roof.id) {
+        if roofs.atlas_gables.contains(&roof.id) {
             atlas_gable_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
         } else {
             horizontal_faces(&mut mesh, roof.bounds, lot.cell_size, elevation, roof.shape);
@@ -1630,6 +1631,59 @@ mod tests {
             assert_eq!(mesh.uvs[index], expected.map(|texel| texel / 512.));
             assert!(mesh.normals[index][1] > 0.);
         }
+    }
+
+    #[test]
+    fn each_of_two_gables_is_laid_out_with_the_atlas() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let mut first = lot.roofs[0].clone();
+        first.shape = RoofShape::GableSurface {
+            axis: Axis::X,
+            rise: 1.25,
+            overhang: 0.5,
+        };
+        let mut second = first.clone();
+        second.id = 2;
+        second.bounds = GridRect {
+            min: [8, 8],
+            max: [12, 14],
+        };
+        second.shape = RoofShape::GableSurface {
+            axis: Axis::Z,
+            rise: 1.,
+            overhang: 0.5,
+        };
+        lot.roofs = vec![first, second];
+        let details = RoofDetails {
+            atlas_gables: BTreeSet::from([1, 2]),
+            ..RoofDetails::default()
+        };
+        let structures = prepare_structures_with_details(
+            &lot,
+            &details,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &RoomSurfaces::default(),
+            &BTreeMap::new(),
+        )?
+        .unwrap();
+        let mesh = &structures.mesh;
+        for id in [1, 2] {
+            let (index, _) = (structures.parts.iter().enumerate())
+                .find(|(_, part)| part.kind == StructureKind::Roof && part.id == id)
+                .unwrap();
+            let range = &mesh.parts[index];
+            let uvs: Vec<_> = mesh.triangles[range.start as usize..range.end as usize]
+                .iter()
+                .map(|&vertex| mesh.vertices[vertex as usize].uv.map(|part| part * 512.))
+                .collect();
+            // A corner of the plain, the ridge and the edge tile.
+            for texel in [[100.5, 406.5], [304.5, 100.5], [408.5, 408.5]] {
+                assert!(uvs.contains(&texel), "roof {id}: {texel:?}");
+            }
+            assert!(!uvs.contains(&[0., 0.]), "roof {id} is stretched");
+        }
+        Ok(())
     }
 
     #[test]

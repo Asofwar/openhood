@@ -50,6 +50,8 @@ pub(super) struct Completed {
     pub(super) finished: Instant,
     /// The game's own speed after the step, when the window asked for it.
     pub(super) speed: Option<i32>,
+    /// What keeps the game from being played, when the script waits for it.
+    pub(super) obstacle: Option<i64>,
     /// The game has left the live scene. This step may have no frame, and the
     /// window closes in order.
     pub(super) ended: bool,
@@ -71,6 +73,8 @@ struct Shared {
     limit: AtomicI64,
     /// The player closes the window and the game has not heard of it yet.
     closes: AtomicBool,
+    /// The script of the window waits until the game runs.
+    watches_play: AtomicBool,
 }
 
 impl Shared {
@@ -109,6 +113,7 @@ pub(super) fn pair() -> (Link, Server) {
         unseen: AtomicBool::new(false),
         limit: AtomicI64::new(i64::MAX),
         closes: AtomicBool::new(false),
+        watches_play: AtomicBool::new(false),
     });
     let (requests, incoming) = mpsc::channel();
     let (finished, completed) = mpsc::channel();
@@ -144,6 +149,11 @@ impl Link {
 
     pub(super) fn set_limit(&self, limit: i64) {
         self.shared.limit.store(limit, Ordering::Release);
+    }
+
+    /// Whether the steps ask what keeps the game from being played.
+    pub(super) fn watch_play(&self, watch: bool) {
+        self.shared.watches_play.store(watch, Ordering::Release);
     }
 
     /// Has the next step tell the game that the player closes the window.
@@ -230,9 +240,10 @@ impl Server {
                     } else {
                         Ok(())
                     };
-                    let mut done = match told
-                        .and_then(|()| step(driver, surface, speed, find_sim, read_speed, profile))
-                    {
+                    let watch = self.shared.watches_play.load(Ordering::Acquire);
+                    let mut done = match told.and_then(|()| {
+                        step(driver, surface, speed, find_sim, read_speed, watch, profile)
+                    }) {
                         Ok(done) => done,
                         Err(error) => {
                             let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
@@ -278,7 +289,7 @@ pub(super) fn finish_without_window(
 ) -> Result<i64> {
     while ticks < limit {
         surface.lock().completed_seconds = None;
-        ticks = step(driver, surface, -1, false, false, profile)?.ticks;
+        ticks = step(driver, surface, -1, false, false, false, profile)?.ticks;
         let seconds = surface
             .lock()
             .completed_seconds
@@ -294,6 +305,7 @@ fn step(
     speed: i32,
     find_sim: bool,
     read_speed: bool,
+    watch_play: bool,
     profile: Option<NativeProfile>,
 ) -> Result<Completed> {
     surface.doors.ask();
@@ -309,12 +321,16 @@ fn step(
     }
     let current = read_speed.then(|| driver.current_speed()).transpose()?;
     let ended = driver.ended()?;
+    let obstacle = (watch_play && !ended)
+        .then(|| driver.play_obstacle())
+        .transpose()?;
     let viewport = surface.lock();
     Ok(Completed {
         ticks,
         started,
         finished,
         speed: current,
+        obstacle,
         ended,
         seconds: viewport.completed_seconds,
         scene_hidden: viewport.scene_hidden,
@@ -443,7 +459,7 @@ mod tests {
         surface.doors.connect((rule, stays));
         surface.doors.wait(7, 1, vec![9]);
         for _ in 0..2 {
-            step(&mut Driver, &surface, -1, false, false, None)?;
+            step(&mut Driver, &surface, -1, false, false, false, None)?;
         }
         assert_eq!(surface.doors.take_answers(7, 1), [(9, true)]);
         Ok(())
@@ -710,6 +726,41 @@ mod tests {
             server.serve(&mut game, &surface, None).unwrap();
         });
         assert_eq!(game.0, ["advance", "quit?", "advance", "advance"]);
+    }
+
+    #[test]
+    fn only_a_waiting_script_has_the_steps_ask_what_keeps_the_game() {
+        struct Loading(u32);
+        impl WindowDriver for Loading {
+            fn advance(&mut self, _: i32) -> Result<i64> {
+                Ok(1)
+            }
+            fn current_speed(&mut self) -> Result<i32> {
+                Ok(0)
+            }
+            fn show_played_sim(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn play_obstacle(&mut self) -> Result<i64> {
+                self.0 += 1;
+                Ok(2)
+            }
+        }
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let mut game = Loading(0);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for watch in [false, true, false] {
+                    link.watch_play(watch);
+                    link.launch(-1, false, false).unwrap();
+                    let done = settle(&mut link);
+                    assert_eq!(done[0].obstacle, watch.then_some(2));
+                }
+            });
+            server.serve(&mut game, &surface, None).unwrap();
+        });
+        assert_eq!(game.0, 1);
     }
 
     /// Reads results until the server waits for the window again.

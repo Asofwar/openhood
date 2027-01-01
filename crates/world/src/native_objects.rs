@@ -472,6 +472,10 @@ pub struct NativeObjects {
     links: slot_links::Links,
     /// Saved objects that no longer look as their row in the save says.
     displaced: BTreeSet<u64>,
+    /// The objects whose scene nodes took a delivered message or a step of a
+    /// fade. No query depends on them, so they are not in `changes`.
+    redraws: ChangeLog,
+    redraw: u64,
     /// Children that a call attached after the load, by handle.
     attached: HashSet<u32>,
     dynamic: BTreeMap<u32, DynamicObject>,
@@ -550,6 +554,31 @@ impl NativeObjects {
     /// `None` when some step since did not name one.
     pub fn changed_since(&self, revision: u64) -> Option<HashSet<u64>> {
         self.changes.objects(revision, self.revision)
+    }
+
+    /// A key for [`Self::drawn_since`]. It grows with every change of an
+    /// object and of its scene node.
+    pub fn drawn(&self) -> (u64, u64) {
+        (self.revision, self.redraw)
+    }
+
+    /// The objects that can look different since `key`: those of
+    /// [`Self::changed_since`] and those whose scene node changed.
+    pub fn drawn_since(&self, (revision, redraw): (u64, u64)) -> Option<HashSet<u64>> {
+        let mut changed = self.changed_since(revision)?;
+        changed.extend(self.redraws.objects(redraw, self.redraw)?);
+        Some(changed)
+    }
+
+    fn redrawn(&mut self, guid: u64) {
+        self.redraw = self.redraw.wrapping_add(1);
+        self.redraws.note(self.redraw, Some(guid));
+    }
+
+    fn redrawn_entity(&mut self, entity: Entity) {
+        if let Some(guid) = self.world.get::<NativeObjectState>(entity).map(|o| o.guid) {
+            self.redrawn(guid);
+        }
     }
 
     fn step(&mut self, object: Option<u64>) {
@@ -649,6 +678,8 @@ impl NativeObjects {
             saved,
             links,
             displaced: BTreeSet::new(),
+            redraws: ChangeLog::default(),
+            redraw: 0,
             attached: HashSet::new(),
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),

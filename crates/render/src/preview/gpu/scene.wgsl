@@ -187,6 +187,17 @@ fn highlight(cosine: f32, power: f32) -> f32 {
     return pow(clamp(cosine, 1e-30, 1.0), power);
 }
 
+// The captured surroundings in a direction, no sharper than the level `sharpest`.
+fn surroundings(mirrored: vec3<f32>, sharpest: f32) -> vec3<f32> {
+    let ray = rotate_y(mirrored, sunlight.diffuse_probe.yz);
+    // A face of the cube spans two units at the distance one.
+    let texels = 0.5 * f32(textureDimensions(exterior_specular_cube).x)
+        / max(abs(ray.x), max(abs(ray.y), abs(ray.z)));
+    let step = texels * max(length(dpdx(ray)), length(dpdy(ray)));
+    let level = max(log2(max(step, 1.0)), sharpest);
+    return textureSampleLevel(exterior_specular_cube, diffuse_sampler, ray, level).rgb;
+}
+
 // What a Phong surface outdoors reflects: a highlight of the sun and of each lamp,
 // and the captured surroundings, more of them at a low angle. Sun and lamps
 // count on their side only, the sun also by its shadow.
@@ -209,13 +220,7 @@ fn shine(input: VertexOutput, front: bool, visibility: f32) -> vec3<f32> {
         light += lamp.color.rgb * clamp(100.0 * dot(normal, lamp.direction.xyz), 0.0, 1.0)
             * highlight(dot(mirrored, lamp.direction.xyz), power);
     }
-    let ray = rotate_y(mirrored, sunlight.diffuse_probe.yz);
-    // A face of the cube spans two units at the distance one.
-    let texels = 0.5 * f32(textureDimensions(exterior_specular_cube).x)
-        / max(abs(ray.x), max(abs(ray.y), abs(ray.z)));
-    let step = texels * max(length(dpdx(ray)), length(dpdy(ray)));
-    let level = max(log2(max(step, 1.0)), authored_material.shine_probe.y);
-    let around = textureSampleLevel(exterior_specular_cube, diffuse_sampler, ray, level).rgb;
+    let around = surroundings(mirrored, authored_material.shine_probe.y);
     let away = 1.0 - facing;
     light += around * clamp(away * away * away + authored_material.shine_probe.x, 0.0, 1.0);
     return light * textureSample(noise_or_shine, diffuse_sampler, input.uv).rgb * gloss.rgb;
@@ -407,6 +412,24 @@ fn shaded_glass(input: VertexOutput) -> @location(0) vec4<f32> {
     let coverage = color.a * input.opacity;
     if coverage < 0.002 || input.world.y < input.waterline { discard; }
     return vec4(encode_scene_lighting(color.rgb, 0.0).rgb, coverage);
+}
+
+// GlassForRabbitHoles adds the surroundings, half without their colour, and a highlight
+// of the sun that no shadow hides. It is clear where it faces the camera.
+@fragment
+fn shaded_pane(input: VertexOutput) -> @location(0) vec4<f32> {
+    if sunlight.diffuse_probe.x <= 0.0 || input.world.y < input.waterline { discard; }
+    let face_normal = cross(dpdy(input.world), dpdx(input.world));
+    let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
+    let to_eye = normalize(sunlight.camera_eye.xyz - input.world);
+    let facing = dot(normal, to_eye);
+    let mirrored = 2.0 * facing * normal - to_eye;
+    let around = surroundings(mirrored, 1.0);
+    let sky = mix(around, vec3(dot(around, vec3(0.21, 0.67, 0.12))), 0.5);
+    let sun = sunlight.sun_color.rgb * highlight(dot(mirrored, sunlight.toward_light.xyz), 90.0);
+    let away = 1.0 - facing;
+    let share = clamp(1.5 * away * away * away, 0.0, 1.0) * input.opacity;
+    return vec4(encode_scene_lighting((sky + sun) * share, 0.0).rgb, 0.0);
 }
 
 // Additive: strongest where the surface faces the camera, weaker beyond a distance.

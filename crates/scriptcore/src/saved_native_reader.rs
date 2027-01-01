@@ -456,8 +456,8 @@ pub(crate) struct Reader {
     /// `Prop` definitions already reported as absent from the install.
     #[cfg(native_stubs)]
     absent_props: BTreeSet<Tgi>,
-    /// The saved objects that views of other lots show too: the buildings of
-    /// the town and the plants.
+    /// The objects that views of other lots show too: the buildings of the town
+    /// and the plants, saved or created in play.
     #[cfg(native_stubs)]
     kept_afar: BTreeSet<u64>,
     /// Dynamic objects added to an object manager so far.
@@ -520,6 +520,8 @@ pub(crate) struct Reader {
     /// besides its first one.
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     plant_nodes: HashMap<u64, (u32, u32)>,
+    #[cfg(native_stubs)]
+    saved_rows: scene_entry::SavedRows,
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
@@ -1176,6 +1178,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             tree_bounds: HashMap::new(),
             plant_nodes: HashMap::new(),
+            #[cfg(native_stubs)]
+            saved_rows: scene_entry::SavedRows::default(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
             #[cfg(native_stubs)]

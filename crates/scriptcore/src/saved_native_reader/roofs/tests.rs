@@ -726,3 +726,144 @@ fn a_save_does_not_keep_the_height_for_a_roof() -> Result<()> {
 fn target_over(eye: [f32; 3], target: [f32; 3]) -> [f32; 3] {
     [eye[0], target[1], eye[2]]
 }
+
+/// The ratio of the height comes from the lot under the eye, not from water.
+#[test]
+fn a_moved_camera_takes_its_height_from_the_lot_under_the_eye() -> Result<()> {
+    use crate::saved_native_reader::camera;
+    with_world(5, |_| {
+        tune_camera();
+        display_level::set_display_level(ID, 0);
+        let (lot, street) = ([1., 1.], [14., 14.]);
+        for (at, sea, ground, ratio) in [
+            (lot, None, 5., 1.),
+            (street, None, 3.5, 0.6),
+            (street, Some(8.), 8., 0.6),
+            (lot, Some(8.), 8., 1.),
+        ] {
+            {
+                let mut readers = READERS.lock().unwrap();
+                let routing = readers.active.as_mut().unwrap().routing.as_mut();
+                routing.unwrap().sea_level = sea;
+            }
+            // The eye comes to rest over `at`, 0.7 m above the target.
+            let [x, z] = at;
+            camera::set_position_and_target([x + 0.5, 5.7, z], [x + 3.5, 5., z]);
+            camera::travel::request(None, [x + 3., 0., z], 0.2, true);
+            for _ in 0..50 {
+                camera_step(0.02);
+            }
+            let (eye, target) = (camera::position(), camera::target());
+            assert!((eye[0] - x).abs() < 0.01, "{eye:?}");
+            let above = eye[1] - target[1];
+            let expected = ground + 0.5 - above * (1. - ratio);
+            assert!(above > 0.5, "{above}");
+            assert!(
+                (target[1] - expected).abs() < 0.01,
+                "{at:?} {sea:?}: {target:?}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_followed_object_takes_the_camera_over_the_edge_of_a_lot_without_a_jump() -> Result<()> {
+    use crate::saved_native_reader::camera;
+    with_world(5, |_| {
+        tune_camera();
+        display_level::set_display_level(ID, 0);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.world = NativeObjects::from_saved([camera::tests::object(11, Some([0.; 3]))])?;
+        }
+        // The eye is 3 m above the target and 3 m beside it.
+        camera::set_position_and_target([14., 3., 1.], [11., 0., 1.]);
+        camera::enable_object_follow(11, [11., 0., 1.]);
+        let go = |x: f32, steps: usize| {
+            let mut seen = vec![];
+            for _ in 0..steps {
+                let over = {
+                    let mut readers = READERS.lock().unwrap();
+                    let reader = readers.active.as_mut().unwrap();
+                    let offset = &mut reader.camera_follow.as_mut().unwrap().offset;
+                    offset[0] += (x - offset[0]).clamp(-0.04, 0.04);
+                    let eye = [offset[0] + 3., 0., 1.];
+                    let heights = &reader.routing.as_ref().unwrap().heightmap;
+                    heights.sample_height(eye[0], eye[2]).unwrap()
+                };
+                camera_step(0.02);
+                seen.push(camera::target()[1] - over - 0.5);
+            }
+            seen
+        };
+        // Over the street the target has a part of 0.6 in the height, on the lot all.
+        let street = go(11., 100);
+        assert!((street[99] + 1.2).abs() < 0.01, "{}", street[99]);
+        let inside = go(-2., 800);
+        assert!(inside[799].abs() < 0.01, "{}", inside[799]);
+        let back = go(11., 800);
+        assert!((back[799] + 1.2).abs() < 0.01, "{}", back[799]);
+        for way in [inside, back] {
+            for pair in way.windows(2) {
+                assert!((pair[1] - pair[0]).abs() < 0.1, "{pair:?}");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// What the lot adds goes away on the map and comes back after it, both by the
+/// spring. The object is so high that the ratio of the terrain adds nothing.
+#[test]
+fn the_map_takes_the_height_of_a_lot_from_a_follow_without_a_jump() -> Result<()> {
+    use crate::saved_native_reader::camera;
+    with_world(5, |_| {
+        for begins_on_map in [false, true] {
+            tune_camera();
+            display_level::set_display_level(ID, 0);
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.world =
+                    NativeObjects::from_saved([camera::tests::object(11, Some([0.; 3]))])?;
+                reader.camera_follow = None;
+            }
+            // Over the lot the target belongs at 0.75 and the object is at -0.25.
+            camera::set_position_and_target([1., 2.75, 1.], [-2., -0.25, 1.]);
+            let set_map = |map| {
+                let mut readers = READERS.lock().unwrap();
+                readers.active.as_mut().unwrap().camera_map = map;
+            };
+            // A view that is set so near the ground has closed the map.
+            set_map(begins_on_map);
+            camera::enable_object_follow(11, [-2., -0.25, 1.]);
+            let go = |steps: usize| {
+                let mut seen = vec![camera::target()[1]];
+                for _ in 0..steps {
+                    camera_step(0.02);
+                    seen.push(camera::target()[1]);
+                }
+                seen
+            };
+            let first = go(200);
+            let start = if begins_on_map { -0.25 } else { 0.75 };
+            assert!((first[200] - start).abs() < 0.01, "{}", first[200]);
+            let mut ways = vec![];
+            for (map, end) in [(true, -0.25), (false, 0.75)] {
+                // The mode changes at once, before the flight has moved the eye.
+                set_map(map);
+                let way = go(200);
+                assert!((way[200] - end).abs() < 0.01, "{map}: {}", way[200]);
+                ways.push(way);
+            }
+            for way in ways {
+                for pair in way.windows(2) {
+                    assert!((pair[1] - pair[0]).abs() < 0.1, "{pair:?}");
+                }
+            }
+        }
+        Ok(())
+    })
+}
