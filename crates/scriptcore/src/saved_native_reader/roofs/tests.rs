@@ -867,3 +867,46 @@ fn the_map_takes_the_height_of_a_lot_from_a_follow_without_a_jump() -> Result<()
         Ok(())
     })
 }
+
+/// The room under the only roof of the lot, which has no floor above it.
+#[test]
+fn a_room_is_outdoors_without_a_roof_or_a_style_of_the_automatic_one() -> Result<()> {
+    use lot::rooms::{classification_key, resource_key, ExteriorRooms};
+    const ROOM: i16 = 5;
+    let source = package(5)?;
+    let mut grid = saved_resource(&source, resource_key(ID))?
+        .context("no rooms")?
+        .into_owned();
+    // The four sectors of tile (1, 0) upstairs.
+    for sector in grid[16 + 2 * 24..][..8].chunks_exact_mut(2) {
+        sector.copy_from_slice(&ROOM.to_le_bytes());
+    }
+    let mut list = 13_u16.to_le_bytes().to_vec();
+    list.extend(words(&[1]));
+    list.extend([0; 2]);
+    list.extend(words(&[0]));
+    let source = source.with_overlay([
+        (resource_key(ID), Some(grid)),
+        (classification_key(ID), Some(list.clone())),
+    ])?;
+    let style = managed_key_bytes(Some(key(u64::MAX, types::ROOF_STYLE)));
+    with_package(source, |_| {
+        let outdoors = || -> Result<bool> {
+            let package = active_package()?.context("no package")?;
+            let raw = saved_resource(&package, classification_key(ID))?.context("no list")?;
+            Ok(ExteriorRooms::parse(&raw)?.contains(ROOM))
+        };
+        edit::set_style(ID, style);
+        assert!(!outdoors()?);
+        edit::remove_all(ID);
+        assert!(!outdoors()?, "a style stands for a roof");
+        edit::set_style(ID, [0; 16]);
+        assert!(outdoors()?);
+        edit::set_style(ID, style);
+        assert!(!outdoors()?);
+        let package = active_package()?.context("no package")?;
+        let raw = saved_resource(&package, classification_key(ID))?.context("no list")?;
+        assert_eq!(*raw, *list);
+        Ok(())
+    })
+}

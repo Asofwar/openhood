@@ -298,7 +298,11 @@ impl Scene {
             if let Some((state, shaders)) = look {
                 let style = occult::Style {
                     state: *state,
-                    warm: warm(request.kind, request.camera),
+                    light: if warm(request.kind, request.camera) {
+                        occult::Light::Warm
+                    } else {
+                        occult::Light::Plain
+                    },
                     shaders,
                 };
                 style.apply(mesh, profile, &view, vfs, gpu, preview)?;

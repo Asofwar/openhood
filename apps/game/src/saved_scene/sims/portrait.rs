@@ -588,7 +588,10 @@ impl Scene {
             state: u32::from_le_bytes([low, high, flags, 0]),
             // The original leaves some parts of Create a Sim without the tint
             // by a rule that is not known yet, so none of them has it here.
-            warm: cas_view(request.camera).is_none(),
+            light: match cas_view(request.camera) {
+                Some(_) => occult::Light::Plain,
+                None => light(request.age_gender),
+            },
             shaders: &shaders,
         };
         let (actor, mut mesh, _) = pipelines.bind(key.instance, model, &colors, gpu, preview)?;
@@ -653,7 +656,15 @@ fn profile(age_gender: u32) -> &'static str {
     }
 }
 
-/// Draws the model of a Sim on a lot with the warm skin of a portrait, or for
+/// The lights of animals are gray, so their pictures keep the light they had.
+fn light(age_gender: u32) -> occult::Light {
+    match profile(age_gender) {
+        "ThumbnailSim" => occult::Light::Studio,
+        _ => occult::Light::Warm,
+    }
+}
+
+/// Draws the model of a Sim on a lot in the light of a portrait, or for
 /// a dead one with the look of its ghost. The model has its own look back afterwards.
 fn draw(
     request: &Request,
@@ -669,7 +680,7 @@ fn draw(
         Some(kind) => occult::Style::ghost(kind, &actor.shaders),
         None => occult::Style {
             state: 0,
-            warm: true,
+            light: light(request.age_gender),
             shaders: &actor.shaders,
         },
     };

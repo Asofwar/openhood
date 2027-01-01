@@ -48,6 +48,8 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
     let normal = vec4(select(-n, n, front), 0.);
     let view = vec4(normalize(portrait.eye.xyz - input.world), 0.);
     let uv = vec4(input.uv, 0., 1.);
+    let uv_dx = dpdx(input.uv);
+    let uv_dy = dpdy(input.uv);
     let style = portrait.header.y;
     var t: array<vec4<f32>, 8>;
     t[0] = normal;
@@ -113,13 +115,16 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
                     v = textureSampleLevel(portrait_pattern, diffuse_sampler, a.xy, 0.);
                 } else if style == 1u {
                     // The picture here is that of the face alone.
-                    v = textureSampleLevel(diffuse, diffuse_sampler, input.uv, 0.);
-                } else {
-                    v = textureSampleLevel(diffuse, diffuse_sampler, a.xy, 0.);
-                    if style == 0u && portrait.noise.x != 0. {
+                    v = base;
+                } else if style == 0u {
+                    // A small picture takes the smaller levels of the map.
+                    v = textureSampleGrad(diffuse, diffuse_sampler, a.xy, uv_dx, uv_dy);
+                    if portrait.noise.x != 0. {
                         // What covers the skin has a map of its own.
                         v.w = textureSampleLevel(portrait_pattern, diffuse_sampler, a.xy, 0.).r;
                     }
+                } else {
+                    v = textureSampleLevel(diffuse, diffuse_sampler, a.xy, 0.);
                 }
             }
             case 88u: { v = select(c, b, a >= vec4(0.)); }

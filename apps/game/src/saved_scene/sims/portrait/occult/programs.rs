@@ -6,8 +6,8 @@ use std::{io::Read, path::PathBuf, sync::OnceLock};
 type Programs = BTreeMap<(PortraitSurface, Change), PortraitProgram>;
 
 pub(super) fn get(surface: PortraitSurface, change: Change) -> Result<PortraitProgram> {
-    static TABLE: OnceLock<Programs> = OnceLock::new();
-    if TABLE.get().is_none() {
+    static TABLE: OnceLock<Option<Programs>> = OnceLock::new();
+    let table = table(&TABLE, || {
         let root = std::env::var_os("OPENHOOD_GAME_DIR")
             .filter(|p| !p.is_empty())
             .context("missing game installation")?;
@@ -16,14 +16,28 @@ pub(super) fn get(surface: PortraitSurface, change: Change) -> Result<PortraitPr
         let mut data = Vec::new();
         file.take(LIMIT + 1).read_to_end(&mut data)?;
         ensure!(data.len() as u64 <= LIMIT, "oversized shader database");
-        let programs = parse(&data).context("invalid installed shader database")?;
-        TABLE.get_or_init(|| programs);
-    }
-    TABLE
-        .get()
-        .and_then(|table| table.get(&(surface, change)))
+        Ok(data)
+    })?;
+    table
+        .get(&(surface, change))
         .copied()
         .with_context(|| format!("missing portrait shader {surface:?} {change:?}"))
+}
+
+/// Keeps the answer for a database that cannot be understood too, because every
+/// portrait asks and the file is large. A file that cannot be read is tried again.
+fn table(
+    known: &OnceLock<Option<Programs>>,
+    read: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<&Programs> {
+    if known.get().is_none() {
+        let programs = parse(&read()?);
+        known.get_or_init(|| programs);
+    }
+    known
+        .get()
+        .and_then(Option::as_ref)
+        .context("invalid installed shader database")
 }
 
 fn word(src: &[u8], offset: usize) -> Option<u32> {
@@ -58,7 +72,7 @@ fn selector(options: &[u8], change: Change) -> Option<u32> {
         Change::Genie => "OPT_GENIE",
         Change::Werewolf => "OPT_WEREWOLF",
         Change::Alien => "OPT_ALIEN",
-        Change::Ghost => return Some(value),
+        Change::Ghost | Change::Living => return Some(value),
     };
     value = value.checked_add(weight(options, option)?)?;
     Some(value)
@@ -112,6 +126,7 @@ fn parse(data: &[u8]) -> Option<Programs> {
             Change::Genie,
             Change::Werewolf,
             Change::Alien,
+            Change::Living,
         ] {
             let ghost = !matches!(kind, PortraitSurface::Skin | PortraitSurface::Eyes);
             if ghost != (change == Change::Ghost) {
@@ -175,6 +190,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_broken_database_is_read_once_and_a_missing_one_again() {
+        let known = OnceLock::new();
+        assert!(table(&known, || anyhow::bail!("missing")).is_err());
+        let mut reads = 0;
+        for _ in 0..2 {
+            let broken = table(&known, || {
+                reads += 1;
+                Ok(vec![0; 64])
+            });
+            assert!(broken.is_err());
+        }
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
     fn a_coat_takes_the_program_of_its_layers_and_no_mask() {
         let pass = |kind: u32, words: &[u32]| {
             let mut bytes = b"TECH".to_vec();
@@ -211,5 +241,6 @@ mod tests {
         assert_eq!(selector(&bytes, Change::Vampire), Some(112));
         assert_eq!(selector(&bytes, Change::Alien), None);
         assert_eq!(selector(&bytes, Change::Ghost), Some(77));
+        assert_eq!(selector(&bytes, Change::Living), Some(77));
     }
 }
