@@ -453,10 +453,10 @@ pub(crate) struct Reader {
     /// `Prop` definitions already reported as absent from the install.
     #[cfg(native_stubs)]
     absent_props: BTreeSet<Tgi>,
-    /// The saved objects that are a building of the town. Views of other lots
-    /// show them too.
+    /// The saved objects that views of other lots show too: the buildings of
+    /// the town and the plants.
     #[cfg(native_stubs)]
-    buildings: BTreeSet<u64>,
+    kept_afar: BTreeSet<u64>,
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
@@ -1128,7 +1128,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             absent_props: BTreeSet::new(),
             #[cfg(native_stubs)]
-            buildings: BTreeSet::new(),
+            kept_afar: BTreeSet::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
             #[cfg(native_stubs)]
@@ -1339,6 +1339,9 @@ impl SavedNativeReader {
             })
             .collect();
         let tree_bounds = plant_bounds::from_saved(objects, &components);
+        // Reads the catalog, so before the lock.
+        #[cfg(native_stubs)]
+        let kept_afar = scene_entry::kept_afar(objects, crate::catalog_products::object_entry);
         let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("native reader lock was poisoned"))?;
@@ -1356,8 +1359,7 @@ impl SavedNativeReader {
             reader.lot_lites = Default::default();
             reader.near_lites = None;
             reader.ground_lites = None;
-            let buildings = objects.iter().filter(|o| scene_entry::is_building(o));
-            reader.buildings = buildings.map(|o| o.guid).collect();
+            reader.kept_afar = kept_afar;
         }
         reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())
