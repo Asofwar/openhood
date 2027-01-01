@@ -414,7 +414,7 @@ impl Viewport {
                 manual.publish(None)?;
             }
             // The edge of the screen must not move the hidden view of the lot.
-            self.bounds.edge = 0;
+            self.bounds.edge = [0.; 2];
             self.walking = Vec3::ZERO;
             return Ok((
                 target,
@@ -623,25 +623,23 @@ impl Viewport {
         }
         if let Some(camera) = self.camera.as_mut() {
             let eye = camera.eye;
-            let mut axes = [0.; 3];
+            let (mut keys, mut edge) = ([0.; 3], [0.; 2]);
             if !hud_drag {
                 turn_and_zoom(ui, response, camera);
-                axes = walk_keys(ui, response);
+                keys = walk_keys(ui, response);
             }
             // As in the original, the interface at the edge does not stop it.
             // A mouse that rests there must not move a view that nobody sees.
-            if !self.scene_hidden && self.bounds.edge != 0 {
-                let [right, forward] = screen_edge(ui, response.rect);
-                axes[0] += right;
-                axes[2] += forward;
+            if !self.scene_hidden {
+                edge = screen_edge(ui, response.rect);
             }
             let rolls_on = !self.scene_hidden && ui.input(|input| input.focused);
             if walk(
                 ui,
                 camera,
                 &mut self.walking,
-                axes,
-                self.bounds.walk,
+                (keys, edge),
+                &self.bounds,
                 rolls_on,
             ) {
                 // A walk goes on from where the player sees the camera, and
@@ -721,26 +719,28 @@ impl Viewport {
 
 /// Walks the camera for one frame by the rule of the bounds and returns whether
 /// the player asked for it. As in the original, an input has its whole speed at
-/// once, each axis adds its own, and the speed fades after the last one.
+/// once, each axis of the keys and of the edge of the screen adds its own, and
+/// the speed fades after the last one.
 /// Without the rule of the main camera a diagonal stays as fast as one axis.
 fn walk(
     ui: &egui::Ui,
     camera: &mut LotCamera,
     speed: &mut Vec3,
-    axes: [f32; 3],
-    [alone, shift, growth, left]: [f32; 4],
+    (keys, [right, forward]): ([f32; 3], [f32; 2]),
+    bounds: &CameraBoundsV5,
     rolls_on: bool,
 ) -> bool {
     let (seconds, fast) = ui.input(|input| (walk_seconds(input), input.modifiers.shift));
-    let asked = axes != [0.; 3];
+    let [alone, shift, growth, left] = bounds.walk;
+    let mut way = camera.way(keys);
+    if bounds.main == 0 {
+        way = way.normalize_or_zero();
+    }
+    let input = way * if fast { shift } else { alone }
+        + camera.way([right, 0., forward]) * bounds.edge[usize::from(fast)];
+    let asked = input != Vec3::ZERO;
     *speed = if asked {
-        let way = camera.way(axes);
-        let way = if left > 0. {
-            way
-        } else {
-            way.normalize_or_zero()
-        };
-        way * if fast { shift } else { alone }
+        input
     } else if rolls_on && left > 0. && speed.length() > 0.1 {
         *speed * left.powf(seconds)
     } else {
@@ -3679,7 +3679,7 @@ pub(super) mod tests {
             hud_drag: bool,
             hidden: bool,
             shift: bool,
-            edge: u32,
+            edge: [f32; 2],
         }
         // The way right and ahead after one frame with the mouse at a pixel.
         let way = |screen: Screen, mouse: Option<[f32; 2]>| {
@@ -3695,7 +3695,8 @@ pub(super) mod tests {
                 }),
                 ..Default::default()
             };
-            viewport.bounds.walk = [6., 18., 1., 0.015];
+            viewport.bounds.walk = [1., 2., 1., 0.015];
+            viewport.bounds.main = 1;
             viewport.bounds.edge = screen.edge;
             viewport.scene_hidden = screen.hidden;
             let mut hud = hud::Layer::new(hud::Source::empty_fixture());
@@ -3740,7 +3741,7 @@ pub(super) mod tests {
             hud_drag: false,
             hidden: false,
             shift: false,
-            edge: 1,
+            edge: [6., 18.],
         };
         let [step, _] = way(full(), Some([639., 180.]));
         assert!(step > 0.);
@@ -3802,7 +3803,13 @@ pub(super) mod tests {
                 },
                 left,
             ),
-            (Screen { edge: 0, ..full() }, left),
+            (
+                Screen {
+                    edge: [0.; 2],
+                    ..full()
+                },
+                left,
+            ),
             (full(), None),
         ] {
             assert_eq!(way(screen, mouse), [0.; 2]);
@@ -3810,7 +3817,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_keys_walk_as_fast_as_the_edge_of_the_screen() {
+    fn the_keys_and_the_edge_of_the_screen_walk_by_one_rule() {
         use egui::Key;
         thread_local!(static WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
         unsafe extern "C" fn accept(_: *const ManualCameraView) -> i32 {
@@ -3826,13 +3833,18 @@ pub(super) mod tests {
             WALKS.set(WALKS.get() + 1);
         }
         const DT: f32 = 1. / 60.;
-        const MAIN: [f32; 4] = [3.5, 10., 2., 0.015];
+        let main = CameraBoundsV5 {
+            walk: [3.5, 10., 2., 0.015],
+            main: 1,
+            edge: [2.5, 5.],
+            ..Default::default()
+        };
         struct Rig {
             ctx: egui::Context,
             viewport: Viewport,
         }
         impl Rig {
-            fn new(walking: [f32; 4]) -> Self {
+            fn new(rule: CameraBoundsV5) -> Self {
                 let mut viewport = Viewport {
                     camera: Some(LotCamera::facing(Vec3::Z, Vec3::ZERO)),
                     manual: Some(ManualCamera {
@@ -3844,7 +3856,7 @@ pub(super) mod tests {
                     }),
                     ..Default::default()
                 };
-                (viewport.bounds.walk, viewport.bounds.edge) = (walking, 1);
+                viewport.bounds = rule;
                 WALKS.set(0);
                 Self {
                     ctx: egui::Context::default(),
@@ -3896,20 +3908,27 @@ pub(super) mod tests {
             assert!(same, "{way:?} is not {right} {ahead}");
         };
         let step = 3.5 * 2. * DT;
-        near(Rig::new(MAIN).frame(&[], false, true), step, 0.);
+        let edge = 2.5 * 2. * DT;
+        near(Rig::new(main).frame(&[], false, true), edge, 0.);
+        near(Rig::new(main).frame(&[], true, true), 2. * edge, 0.);
+        // The keys and the edge add up, each with the speed of its own.
+        let right = [(Key::D, true)];
+        near(Rig::new(main).frame(&right, false, true), step + edge, 0.);
+        let ahead = [(Key::W, true)];
+        near(Rig::new(main).frame(&ahead, false, true), edge, step);
         near(
-            Rig::new(MAIN).frame(&[(Key::D, true)], false, false),
+            Rig::new(main).frame(&[(Key::D, true)], false, false),
             step,
             0.,
         );
-        let fast = Rig::new(MAIN).frame(&[(Key::W, true)], true, false);
+        let fast = Rig::new(main).frame(&[(Key::W, true)], true, false);
         near(fast, 0., 10. * 2. * DT);
         let corner = [(Key::W, true), (Key::D, true)];
-        near(Rig::new(MAIN).frame(&corner, false, false), step, step);
+        near(Rig::new(main).frame(&corner, false, false), step, step);
 
         // The speed fades after the key and then stops. Only the key is a walk
         // that ends the follow.
-        let mut rig = Rig::new(MAIN);
+        let mut rig = Rig::new(main);
         near(rig.frame(&[(Key::W, true)], false, false), 0., step);
         let mut left = step * 0.015_f32.powf(DT);
         near(rig.frame(&[(Key::W, false)], false, false), 0., left);
@@ -3929,18 +3948,29 @@ pub(super) mod tests {
         assert_eq!(WALKS.get(), 1);
 
         for key in [Key::F, Key::Home] {
-            let mut rig = Rig::new(MAIN);
+            let mut rig = Rig::new(main);
             rig.frame(&[(Key::W, true)], false, false);
             rig.frame(&[(Key::W, false), (key, true)], false, false);
             assert_eq!(rig.viewport.walking, Vec3::ZERO, "{key:?}");
         }
-        let mut rig = Rig::new(MAIN);
+        let mut rig = Rig::new(main);
         rig.frame(&[(Key::W, true)], false, false);
         rig.viewport.scene_hidden = true;
         near(rig.frame(&[(Key::W, false)], false, false), 0., 0.);
 
+        // A speed that does not roll on is still the one of the main camera.
+        let mut stops = main;
+        stops.walk[3] = 0.;
+        let mut rig = Rig::new(stops);
+        near(rig.frame(&corner, false, false), step, step);
+        near(
+            rig.frame(&[(Key::W, false), (Key::D, false)], false, false),
+            0.,
+            0.,
+        );
+
         // Without the rule of the main camera the keys stay as they were.
-        let ours = CameraBoundsV5::default().walk;
+        let ours = CameraBoundsV5::default();
         let mut rig = Rig::new(ours);
         near(rig.frame(&[(Key::W, true)], false, false), 0., 6. * DT);
         near(rig.frame(&[(Key::W, false)], false, false), 0., 0.);
@@ -4065,7 +4095,7 @@ pub(super) mod tests {
             )),
             ..Default::default()
         };
-        viewport.bounds.edge = 1;
+        viewport.bounds.edge = [1.; 2];
         viewport.walking = Vec3::X;
         let mut scene = SavedCameraScene::default();
         scene.view.optics.pose = SavedCameraView {
@@ -4073,11 +4103,11 @@ pub(super) mod tests {
             target: [0.; 3],
         };
         viewport.prepare(&lot, Some(scene), None, true)?;
-        assert_eq!(viewport.bounds.edge, 1);
+        assert_eq!(viewport.bounds.edge, [1.; 2]);
         viewport.walking = Vec3::X;
         scene.view.cas = 1;
         viewport.prepare(&lot, Some(scene), None, true)?;
-        assert_eq!(viewport.bounds.edge, 0);
+        assert_eq!(viewport.bounds.edge, [0.; 2]);
         assert_eq!(viewport.walking, Vec3::ZERO);
         Ok(())
     }

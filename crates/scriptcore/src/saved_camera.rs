@@ -203,12 +203,16 @@ pub struct CameraBoundsV5 {
     pub roof: f32,
     /// The spring that moves it there, see [`CameraRaise::toward`].
     pub spring: [f32; 3],
-    /// How the player walks this view: metres a second alone and with Shift,
-    /// by how much they grow at the distance of this view, and what is left of
-    /// the speed a second after the last input. Zero stops the view at once.
+    /// How the keys walk this view: metres a second alone and with Shift, by
+    /// how much they grow at the distance of this view, and what is left of the
+    /// speed a second after the last input. Zero stops the view at once.
     pub walk: [f32; 4],
-    /// Whether the mouse at the edge of the screen walks it too.
-    pub edge: u32,
+    /// Whether this is the rule of the main camera, where each axis adds its
+    /// own speed. Otherwise a diagonal is as fast as one axis.
+    pub main: u32,
+    /// The speeds of the mouse at the edge of the screen, alone and with Shift.
+    /// The growth and the rest are those of `walk`. Zeros when it is off.
+    pub edge: [f32; 2],
 }
 
 impl Default for CameraBoundsV5 {
@@ -224,7 +228,8 @@ impl Default for CameraBoundsV5 {
             roof: 0.,
             spring: [30., 10., 0.3],
             walk: [6., 16., 1., 0.],
-            edge: 0,
+            main: 0,
+            edge: [0.; 2],
         }
     }
 }

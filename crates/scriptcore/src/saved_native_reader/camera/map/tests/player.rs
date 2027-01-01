@@ -239,6 +239,7 @@ fn only_the_edge_of_the_screen_follows_its_option() {
     mounted(|| {
         let mut tuning = profile();
         (tuning[0], tuning[1]) = (3.5, 10.);
+        (tuning[6], tuning[7]) = (2.5, 5.);
         (tuning[40], tuning[43]) = (0.015, 50.);
         camera::load_tuning(0, Some(Some(tuning)), 1);
         let near = SavedCameraView {
@@ -247,12 +248,12 @@ fn only_the_edge_of_the_screen_follows_its_option() {
         };
         let walk = || {
             let bounds = bounds_from(near);
-            (bounds.walk, bounds.edge)
+            (bounds.walk, bounds.main, bounds.edge)
         };
         let main = [3.5, 10., 1., 0.015];
-        for option in [0, 1, 0] {
+        for (option, edge) in [(0, [0.; 2]), (1, [2.5, 5.]), (0, [0.; 2])] {
             set_property(Some("EdgeScrolling".into()), option);
-            assert_eq!(walk(), (main, option as u32));
+            assert_eq!(walk(), (main, 1, edge));
         }
         // The rule is one of the main camera. The ones of a photo and a flight
         // are unknown: the keys keep our speeds there, and the edge has none.
@@ -262,8 +263,8 @@ fn only_the_edge_of_the_screen_follows_its_option() {
             walk()
         });
         set_property(Some("EdgeScrolling".into()), 0);
-        let ours = ([6., 16., 1., 0.], 0);
-        assert_eq!(walks, [ours, ours, (main, 1)]);
+        let ours = ([6., 16., 1., 0.], 0, [0.; 2]);
+        assert_eq!(walks, [ours, ours, (main, 1, [2.5, 5.])]);
     });
 }
 

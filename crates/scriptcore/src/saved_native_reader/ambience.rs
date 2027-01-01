@@ -322,11 +322,14 @@ pub extern "system" fn openhood_camera_bounds_v5(
             if let Some(wheel) = super::camera::motion::wheel(&tuning.values) {
                 bounds.wheel = wheel;
             }
-            if let Some(walk) = super::camera::motion::walk(&tuning.values, distance)
+            if let Some((walk, edge)) = super::camera::motion::walk(&tuning.values, distance)
                 .filter(|_| reader.camera_controller_type == super::camera::MAIN_CONTROLLER)
             {
                 bounds.walk = walk;
-                bounds.edge = u32::from(super::camera::inverted("EdgeScrolling") != 0);
+                bounds.main = 1;
+                if super::camera::inverted("EdgeScrolling") != 0 {
+                    bounds.edge = edge;
+                }
             }
             if let Some(&height) = tuning.values.get(46).filter(|v| v.is_finite()) {
                 clearance = height;
