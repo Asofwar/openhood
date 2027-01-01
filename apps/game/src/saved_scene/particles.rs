@@ -217,6 +217,7 @@ impl SceneParticles {
             &frame.masks,
             &frame.images,
         )?;
+        gpu.keep_for_mirrors(frame.sprites);
         Ok((submitted != 0).then_some(gpu))
     }
 
@@ -433,6 +434,10 @@ fn native_image(size: [u32; 2], pixels: *const u8, len: usize) -> Result<Prepare
     })
 }
 
+/// Set for the groups with `noReflection` in their effect, such as the glints
+/// of the crystal over a Sim.
+const NO_REFLECTION: u16 = 0x20;
+
 impl Collector<'_> {
     fn push(
         &mut self,
@@ -527,6 +532,7 @@ impl Collector<'_> {
             light: draw.light,
             uv: packet.uv,
             color: packet.color,
+            reflected: packet.flags & NO_REFLECTION == 0,
         };
         if packet.flags & 0x80 != 0 {
             self.frame.masks.push((packet.owner, sprite));
@@ -695,7 +701,33 @@ mod tests {
         let blends: Vec<_> = frame.sprites.iter().map(|s| s.blend).collect();
         use ParticleBlend::{Additive, Alpha};
         assert_eq!(blends, [Additive, Additive, Alpha]);
+        assert!(frame.sprites.iter().all(|s| s.reflected));
         assert_eq!((frame.masks.len(), frame.unsupported), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn mirrors_leave_out_the_groups_that_ask_for_it() -> Result<()> {
+        extern "C" fn crystal(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [11, 22, 33, 44];
+            let mut packet = ParticlePacketV2 {
+                base: sprite(&pixels),
+                velocity: [0.; 3],
+                velocity_stretch: 0.,
+                align_mode: 0,
+                emitter_axes: [[1., 0., 0.], [0., 1., 0.]],
+            };
+            for flags in [1, 0x21] {
+                packet.base.flags = flags;
+                visit(context, &packet);
+            }
+            2
+        }
+        let frame = Frame::read(Reader::V2(crystal), 1, false, projection(), &|p, _| Some(p))?
+            .context("expected the glints")?;
+        let reflected: Vec<_> = frame.sprites.iter().map(|s| s.reflected).collect();
+        assert_eq!(reflected, [true, false]);
         Ok(())
     }
 

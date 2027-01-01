@@ -1834,6 +1834,152 @@ fn a_building_that_is_an_object_is_in_the_view_of_every_other_lot() -> anyhow::R
     Ok(())
 }
 
+/// The plants of a lot stay with its distance model too. Each plant of a group
+/// is a node of its own, and the furniture is left out.
+#[test]
+fn the_plants_of_a_lot_are_in_the_view_of_every_other_lot() -> anyhow::Result<()> {
+    use oh_formats::{objd, types};
+    const CHAIR: u64 = 1;
+    const TREES: u64 = 2;
+    const TREE_CATEGORY: u32 = 0x800;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let product = |instance| Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance,
+    };
+    let states = [CHAIR, TREES].map(|guid| {
+        let mut state = object(guid, None);
+        state.catalog = Some(product(guid));
+        state.spatial.model = guid == CHAIR;
+        state.spatial.tree = guid == TREES;
+        state.visual = (guid == TREES).then_some(Tgi {
+            type_id: types::SPT2,
+            group: 0,
+            instance: 9,
+        });
+        state
+    });
+    let mounted = mount(states)?;
+    let mut saved = Vec::new();
+    for guid in [CHAIR, TREES] {
+        let mut object = crate::saved_world_objects::tests::recorded(&[])?;
+        object.guid = guid;
+        object.catalog = Some(product(guid));
+        if guid == TREES {
+            let plant = |x| {
+                let [right, up, forward] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+                ([right, up, forward, [x, 0., 0.25, 1.]], 1.)
+            };
+            object.transfer.get_or_insert_with(Default::default).plants =
+                vec![plant(0.5), plant(3.5)];
+        }
+        saved.push(object);
+    }
+    mounted.set_components(&saved)?;
+    let record = |key: Tgi| {
+        Some(Arc::new(objd::Object {
+            build_categories: match key.instance {
+                TREES => TREE_CATEGORY,
+                _ => 0,
+            },
+            ..Default::default()
+        }))
+    };
+    let look = Appearance {
+        model_source: Some(LITE),
+        ..Appearance::from_catalog(true, true)
+    };
+    with(|reader| {
+        reader.kept_afar = scene_entry::kept_afar(&saved, record);
+        for guid in [CHAIR, TREES] {
+            reader.world.restore_appearance(guid, look);
+        }
+    });
+    let nodes = scene_entry::frame(OTHER).unwrap();
+    let seen = nodes.iter().map(|n| (n.model.guid, n.model.world[3][0]));
+    assert_eq!(seen.collect::<Vec<_>>(), [(TREES, 0.5), (TREES, 3.5)]);
+    let [first, second] = [0, 1].map(|i: usize| nodes[i].model.handle);
+    assert!(first != 0 && second != 0 && first != second);
+    assert_eq!(
+        scene_entry::frame(OTHER).unwrap(),
+        nodes,
+        "the same handles"
+    );
+    assert!(
+        scene_entry::frame(LOT).unwrap().is_empty(),
+        "its row is there"
+    );
+    Ok(())
+}
+
+/// The trees of a town have an empty Location and a group that is neither a lot
+/// nor the one of the world.
+#[test]
+fn the_plants_of_the_town_are_in_the_view_of_every_lot() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    const TOWN: u64 = 1;
+    const ON_A_LOT: u64 = 2;
+    const TOWN_GROUP: u64 = 0x5555;
+    let mut states = [TOWN, ON_A_LOT].map(|guid| {
+        let mut tree = object(guid, None);
+        tree.spatial.tree = true;
+        tree.catalog = Some(Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 4,
+        });
+        tree.visual = Some(Tgi {
+            type_id: types::SPT2,
+            group: 0,
+            instance: 5,
+        });
+        tree.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.,
+            z: 0.,
+            level: i32::MAX,
+        });
+        tree
+    });
+    states[0].group = TOWN_GROUP;
+    states[1].group = LOT;
+    let mounted = SavedNativeReader::mount(
+        NativeObjects::from_saved(states)?,
+        [],
+        Vec::new(),
+        GLOBAL,
+        [LOT, OTHER]
+            .map(|id| SavedLotBinding {
+                id,
+                editable: 1,
+                reserved: 0,
+            })
+            .to_vec(),
+        HashMap::new(),
+        None,
+    )?;
+    let mut saved = crate::saved_world_objects::tests::recorded(&[])?;
+    saved.guid = TOWN;
+    let plant = |x: f32| {
+        let mut columns = glam::Mat4::IDENTITY.to_cols_array_2d();
+        columns[3][0] = x;
+        (columns, 1.)
+    };
+    saved.transfer.get_or_insert_with(Default::default).plants = vec![plant(0.5), plant(3.5)];
+    mounted.set_components(&[saved])?;
+    for lot in [LOT, OTHER] {
+        let nodes = scene_entry::frame(lot).unwrap();
+        let owners: Vec<_> = nodes.iter().map(|node| node.model.guid).collect();
+        assert_eq!(owners, [TOWN, TOWN]);
+        let [first, second] = [0, 1].map(|i| nodes[i].model.handle);
+        assert!(first != 0 && second != 0 && first != second);
+        let apart = nodes[1].model.world[3][0] - nodes[0].model.world[3][0];
+        assert_eq!(apart, 3.);
+    }
+    Ok(())
+}
+
 /// The view of a lot has the Sims that are outdoors on the others near the
 /// camera, with what they hold. Those in the houses and far away are left out.
 #[test]

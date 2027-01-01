@@ -24,7 +24,7 @@ pub(super) const SURFACES: [OccultSurface; 3] = [
 
 impl OccultSurface {
     /// The fragment and vertex programs.
-    pub(super) fn entries(self) -> (&'static str, &'static str) {
+    pub(in crate::preview::gpu) fn entries(self) -> (&'static str, &'static str) {
         match self {
             Self::Skin => ("shaded_occult_skin", "vertex"),
             Self::BrightEyes => ("shaded_bright_eyes", "posed_eye_vertex"),
@@ -33,7 +33,9 @@ impl OccultSurface {
     }
 
     /// The vertices, the instance and for bright eyes the unposed vertices.
-    pub(super) fn vertex_layouts(self) -> [Option<VertexBufferLayout<'static>>; 3] {
+    pub(in crate::preview::gpu) fn vertex_layouts(
+        self,
+    ) -> [Option<VertexBufferLayout<'static>>; 3] {
         const REST: [VertexAttribute; 1] = [VertexAttribute {
             format: VertexFormat::Float32x3,
             offset: std::mem::offset_of!(Vertex, position) as u64,
