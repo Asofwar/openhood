@@ -601,10 +601,7 @@ impl Scene {
             return Ok(());
         }
         match command {
-            EffectCommand::Start {
-                transition: 0,
-                notify,
-            } => {
+            EffectCommand::Start { transition, notify } => {
                 let mut host = SceneHost {
                     sources: &mut self.sources,
                     buildings: &mut self.buildings,
@@ -644,7 +641,9 @@ impl Scene {
                     let mut random = PARTICLE_RANDOM
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    instance.runtime.start(mixer, pose, &mut random)?;
+                    instance
+                        .runtime
+                        .start_with(transition != 0, mixer, pose, &mut random)?;
                     instance.notify = notify;
                     instance.stalled = 0.;
                 }
@@ -668,7 +667,6 @@ impl Scene {
                     .runtime
                     .stop(transition == 1, mixer);
             }
-            _ => bail!("unhandled particle transition {command:?}"),
         }
         Ok(())
     }
@@ -1993,6 +1991,49 @@ mod tests {
         burst.hide();
         burst.send(SOFT);
         ensure!(burst.run(45).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hard_start_is_accepted_and_ends_an_effect_of_limited_cycles() -> Result<()> {
+        let hard = EffectCommand::Start {
+            transition: 1,
+            notify: true,
+        };
+        let burst = Burst::new(0)?;
+        burst.send(hard);
+        ensure!(has_started(burst.guid) == 1);
+        assert_eq!(burst.run(2), [burst.guid], "its cycles are over");
+        ensure!(burst.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the installed Swarm libraries and textures"]
+    fn installed_robot_faces_are_drawn_after_a_hard_start() -> Result<()> {
+        #[allow(unsafe_code)]
+        extern "C" fn visit(
+            _: *mut std::ffi::c_void,
+            _: *const crate::particle_frame::ParticlePacketV1,
+        ) {
+        }
+        for name in [
+            "ep11RobotTimScreenNeutral_main",
+            "ep11RobotTimScreenHappy_main",
+            "ep11RobotPeteRomantic_main",
+        ] {
+            let face = Burst::named(name, |_| ())?;
+            face.send(EffectCommand::Start {
+                transition: 1,
+                notify: false,
+            });
+            ensure!(face.reader.unsupported_calls()?.is_empty(), "{name}");
+            for steps in [1, 50] {
+                ensure!(face.run(steps).is_empty(), "{name}");
+                let drawn = openhood_visit_particle_frame_v1(Some(visit), std::ptr::null_mut());
+                ensure!(drawn > 0, "{name}: nothing drawn");
+            }
+        }
         Ok(())
     }
 

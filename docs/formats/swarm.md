@@ -213,7 +213,9 @@ particle owns a running child visual.
 
 - **Start.** The component resets the cycle clock and emission credit.
   It draws the start delay, or the retrigger interval when there is no
-  delay. The first update after a start adds the preroll once. If the
+  delay. The first update after a hard start adds the preroll once. A hard
+  start does nothing with a limited number of cycles and neither flag bit 2
+  nor bit 31. If the
   child visual is missing, start does nothing and the component stays
   inactive.
 - **Emission.** There are three modes:
@@ -413,8 +415,10 @@ the same frame, but metaparticle births are not spread along the way. The
 particles of an effect that belongs to a houseboat live in the basis of the
 boat. OpenHood does not have that basis yet.
 
-- **Start.** Script starts pass a zero argument, so an emitter
-  never prerolls. Start clears the cycle phase, the emission credit and the
+- **Start.** A soft start (argument zero) never prerolls. A hard start adds
+  the preroll to the first update, or puts the clock at the end of the cycle
+  with flag bit 28. With a limited number of cycles and neither bit 2 nor
+  bit 28 a hard start does nothing. Start clears the cycle phase, the emission credit and the
   wiggle clock. It draws the start delay, or the retrigger gap when no delay
   is authored. With flag bit 19 it also starts the emitter random walk, which
   bends the directional force until its timer runs out and is redrawn.

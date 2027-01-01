@@ -195,6 +195,17 @@ impl Beam {
         };
     }
 
+    /// A hard start shows the full beam at once, unless its cycles would be
+    /// over by then.
+    pub(super) fn start_hard(&mut self) {
+        let row = &self.effect.beams[self.index];
+        if row.short != 0 && row.flags & 1 == 0 {
+            return;
+        }
+        self.start();
+        self.fade = 1.;
+    }
+
     pub(super) fn stop(&mut self, hard: bool) {
         self.fading = self.active && !hard && self.effect.beams[self.index].scalars[3] > 0.;
         self.active = self.fading;
