@@ -856,6 +856,11 @@ pub(crate) trait WindowDriver {
     fn ended(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// What keeps the game from being played: 1 is a loading screen, 2 a
+    /// missing active household, 0 nothing.
+    fn play_obstacle(&mut self) -> Result<i64> {
+        Ok(0)
+    }
 }
 
 impl<D: WindowDriver + ?Sized> WindowDriver for &mut D {
@@ -877,6 +882,10 @@ impl<D: WindowDriver + ?Sized> WindowDriver for &mut D {
 
     fn ended(&mut self) -> Result<bool> {
         (**self).ended()
+    }
+
+    fn play_obstacle(&mut self) -> Result<i64> {
+        (**self).play_obstacle()
     }
 }
 
@@ -1161,6 +1170,8 @@ struct Session {
     recording: Option<super::recording::Viewport>,
     /// Plays instead of the user from the first shown step on.
     input: Option<input::Player>,
+    /// What the script knows of the last completed step.
+    progress: input::Progress,
     steps: Steps,
     worker: Option<Sender<SceneRequest>>,
     target: Option<i64>,
@@ -1198,6 +1209,7 @@ impl Session {
             surface,
             recording: None,
             input: None,
+            progress: Default::default(),
             steps: Steps { link },
             worker: None,
             target,
@@ -1348,6 +1360,10 @@ impl Session {
             .context("the active lot did not deliver a timed live frame")?;
         ensure!(seconds.is_finite(), "invalid saved game clock");
         self.result = Ok(done.ticks);
+        self.progress = input::Progress {
+            ticks: done.ticks,
+            obstacle: done.obstacle,
+        };
         self.shown = Some((seconds, done.scene_hidden));
         self.step_times = (self.micros(done.started), self.micros(done.finished));
         Ok(seconds)
@@ -1862,7 +1878,9 @@ impl LiveApp<'_> {
             return;
         }
         let now = self.session.clock.elapsed();
-        for order in player.feed(now, ctx.pixels_per_point(), raw) {
+        let orders = player.feed(now, self.session.progress, ctx.pixels_per_point(), raw);
+        self.session.steps.link.watch_play(player.waits());
+        for order in orders {
             match order {
                 input::Order::Picture(path) => input::save_picture(ctx, path),
                 input::Order::CloseButton => {
@@ -1872,6 +1890,11 @@ impl LiveApp<'_> {
                     window.events.push(egui::ViewportEvent::Close);
                 }
                 input::Order::Close => {
+                    self.session.closing = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                input::Order::Fail(reason) => {
+                    self.session.result = Err(anyhow::anyhow!(reason));
                     self.session.closing = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -3425,6 +3448,35 @@ pub(super) mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, draws no scene"]
+    fn a_script_that_waits_in_vain_for_the_game_ends_the_session_with_an_error() -> Result<()> {
+        let (window, served) = unseen_session(hud::Source::empty_fixture(), None, [0, 0], |rig| {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("input.txt");
+            std::fs::write(&path, "0 play").unwrap();
+            let (input, _) = input::requested(Some(path.as_os_str()), false).unwrap();
+            rig.app.session.input = input.map(input::Player::new);
+            while rig.app.session.shown.is_none() {
+                rig.drawn();
+            }
+            let ctx = rig.ctx.clone();
+            rig.app.play_input(&ctx, &mut Default::default());
+            assert!(!rig.app.ends());
+            let limit = std::time::Duration::from_secs(300);
+            rig.app.session.clock = rig.app.session.clock.checked_sub(limit).unwrap();
+            rig.app.play_input(&ctx, &mut Default::default());
+            // A step that still runs must not replace the error.
+            for _ in 0..3 {
+                assert!(rig.drawn().contains(&egui::ViewportCommand::Close));
+            }
+        })?;
+        let error = window.unwrap_err().to_string();
+        assert!(error.contains("play waited 300 s in vain"), "{error}");
+        served?;
         Ok(())
     }
 

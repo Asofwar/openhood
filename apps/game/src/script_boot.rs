@@ -338,6 +338,11 @@ impl WindowDriver for Menu<'_> {
     fn ask_to_quit(&mut self) -> Result<()> {
         self.host.ask_to_quit()
     }
+
+    /// The menu has no household.
+    fn play_obstacle(&mut self) -> Result<i64> {
+        Ok(2)
+    }
 }
 
 impl Scripts for Menu<'_> {
@@ -549,6 +554,10 @@ impl WindowDriver for ScriptHost {
 
     fn ended(&mut self) -> Result<bool> {
         Ok(driver_count(self, "LiveSessionEnded", &[])? != 0)
+    }
+
+    fn play_obstacle(&mut self) -> Result<i64> {
+        driver_count(self, "PlayObstacle", &[])
     }
 }
 

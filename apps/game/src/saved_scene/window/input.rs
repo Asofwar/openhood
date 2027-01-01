@@ -17,6 +17,8 @@ pub(super) const VARIABLE: &str = "OPENHOOD_LIVE_INPUT";
 
 /// Ten minutes between two actions: longer waits are mistakes.
 const MAX_DELAY_MS: u64 = 600_000;
+/// How long a `play` line waits for the game.
+const PLAY_LIMIT: Duration = Duration::from_secs(300);
 
 /// A checked input script.
 #[derive(Debug, Default, PartialEq)]
@@ -47,6 +49,8 @@ enum Action {
     /// Characters as the keyboard gives them, one after the other.
     Text(String),
     Picture(String),
+    /// Waits until the game can be played.
+    Play,
     /// What the close button of the window and Alt+F4 do for a player.
     CloseButton,
     /// Ends the session at once.
@@ -137,6 +141,7 @@ fn parse_step(line: &str) -> Result<Step> {
             );
             Action::Picture(name.to_owned())
         }
+        ["play"] => Action::Play,
         ["close-button"] => Action::CloseButton,
         ["close"] => Action::Close,
         _ => bail!("unknown action {:?}", words.join(" ")),
@@ -185,6 +190,31 @@ pub(super) enum Order {
     Picture(PathBuf),
     CloseButton,
     Close,
+    /// The session ends with this error.
+    Fail(String),
+}
+
+/// What the last finished step says about the game.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Progress {
+    pub(super) ticks: i64,
+    /// See [`super::WindowDriver::play_obstacle`]. `None` when nobody asked.
+    pub(super) obstacle: Option<i64>,
+}
+
+impl Progress {
+    fn plays_since(self, ticks: i64) -> bool {
+        self.obstacle == Some(0) && self.ticks > ticks
+    }
+
+    fn reason(self) -> &'static str {
+        match self.obstacle {
+            Some(0) => "the game clock stands still (paused?)",
+            Some(1) => "a loading screen is shown",
+            Some(2) => "no household is active",
+            _ => "the game did not say whether it runs",
+        }
+    }
 }
 
 /// Plays a script into the raw events of the window's frames.
@@ -193,6 +223,8 @@ pub(super) struct Player {
     steps: std::iter::Peekable<std::vec::IntoIter<Step>>,
     /// When the previous action was given, on the caller's clock.
     last: Option<Duration>,
+    /// When a `play` line was reached, and the game's ticks at that moment.
+    waits: Option<(Duration, i64)>,
     position: [f32; 2],
     modifiers: Modifiers,
 }
@@ -203,9 +235,15 @@ impl Player {
             folder: input.folder,
             steps: input.steps.into_iter().peekable(),
             last: None,
+            waits: None,
             position: [0.; 2],
             modifiers: Modifiers::NONE,
         }
+    }
+
+    /// Whether the script stands at a `play` line.
+    pub(super) fn waits(&self) -> bool {
+        self.waits.is_some()
     }
 
     /// Replaces the user's events by those due at `now`. The delays start with
@@ -213,17 +251,33 @@ impl Player {
     pub(super) fn feed(
         &mut self,
         now: Duration,
+        game: Progress,
         pixels_per_point: f32,
         raw: &mut egui::RawInput,
     ) -> Vec<Order> {
         let mut orders = Vec::new();
-        if self.steps.peek().is_none() {
+        if self.steps.peek().is_none() && self.waits.is_none() {
             return orders;
         }
         raw.events.clear();
         // Another window may have the keyboard of the user meanwhile.
         raw.focused = true;
         let mut last = *self.last.get_or_insert(now);
+        if let Some((since, ticks)) = self.waits {
+            if game.plays_since(ticks) {
+                last = now;
+            } else if now.saturating_sub(since) < PLAY_LIMIT {
+                return orders;
+            } else {
+                self.steps = Vec::new().into_iter().peekable();
+                orders.push(Order::Fail(format!(
+                    "{VARIABLE}: play waited {} s in vain: {}",
+                    PLAY_LIMIT.as_secs(),
+                    game.reason()
+                )));
+            }
+            self.waits = None;
+        }
         while let Some(step) = self
             .steps
             .next_if(|step| now.saturating_sub(last) >= step.delay)
@@ -270,6 +324,10 @@ impl Player {
                 ),
                 Action::Picture(name) => {
                     orders.push(Order::Picture(self.folder.join(name + ".png")));
+                }
+                Action::Play => {
+                    self.waits = Some((now, game.ticks));
+                    break;
                 }
                 Action::CloseButton => orders.push(Order::CloseButton),
                 Action::Close => orders.push(Order::Close),
@@ -332,13 +390,22 @@ mod tests {
     }
 
     fn feed(player: &mut Player, ms: u64, events: Vec<Event>) -> (Vec<Event>, Vec<Order>) {
-        let plays = player.steps.peek().is_some();
+        feed_in(player, ms, Progress::default(), events)
+    }
+
+    fn feed_in(
+        player: &mut Player,
+        ms: u64,
+        game: Progress,
+        events: Vec<Event>,
+    ) -> (Vec<Event>, Vec<Order>) {
+        let plays = player.steps.peek().is_some() || player.waits();
         let mut raw = egui::RawInput {
             events,
             focused: false,
             ..Default::default()
         };
-        let orders = player.feed(Duration::from_millis(ms), 2., &mut raw);
+        let orders = player.feed(Duration::from_millis(ms), game, 2., &mut raw);
         assert_eq!(raw.focused, plays);
         (raw.events, orders)
     }
@@ -389,6 +456,70 @@ mod tests {
         assert_eq!(feed(&mut player, 10, vec![]).1, [Order::Close]);
         let mut player = Player::new(script("0 close-button"));
         assert_eq!(feed(&mut player, 0, vec![]).1, [Order::CloseButton]);
+    }
+
+    fn game(ticks: i64, obstacle: impl Into<Option<i64>>) -> Progress {
+        Progress {
+            ticks,
+            obstacle: obstacle.into(),
+        }
+    }
+
+    #[test]
+    fn play_waits_until_the_game_runs_and_the_next_pause_starts_there() {
+        let mut player = Player::new(script("10 play\n100 close"));
+        let foreign = || vec![Event::PointerGone];
+        let mut wait = |ms, game, waits| {
+            let (events, orders) = feed_in(&mut player, ms, game, foreign());
+            assert_eq!(events, [], "the user is not heard at {ms}");
+            assert_eq!(player.waits(), waits, "at {ms}");
+            orders
+        };
+        assert_eq!(wait(0, game(40, 0), false), []);
+        assert_eq!(wait(10, game(40, 0), true), []);
+        for late in [game(41, None), game(42, 1), game(43, 2), game(40, 0)] {
+            assert_eq!(wait(5000, late, true), []);
+        }
+        // The game may stand paused again when the script looks.
+        assert_eq!(wait(9000, game(44, 0), false), []);
+        assert_eq!(wait(9099, game(44, None), false), []);
+        assert_eq!(wait(9100, game(44, None), false), [Order::Close]);
+    }
+
+    #[test]
+    fn play_gives_up_after_its_limit_with_the_reason() {
+        for (game, reason) in [
+            (game(7, 0), "the game clock stands still"),
+            (game(9, 1), "a loading screen is shown"),
+            (game(9, 2), "no household is active"),
+            (game(9, None), "the game did not say"),
+        ] {
+            // Also as the last line.
+            for text in ["0 play", "0 play\n0 close"] {
+                let mut player = Player::new(script(text));
+                let start = Progress { ticks: 7, ..game };
+                assert_eq!(feed_in(&mut player, 50, start, vec![]).1, []);
+                assert_eq!(feed_in(&mut player, 300_049, game, vec![]).1, []);
+                let orders = feed_in(&mut player, 300_050, game, vec![]).1;
+                let [Order::Fail(error)] = &orders[..] else {
+                    panic!("{orders:?}");
+                };
+                assert!(error.contains(reason), "{error}");
+                assert_eq!(feed_in(&mut player, 300_060, game, vec![]).1, []);
+            }
+        }
+        // A game that runs at the last moment still counts.
+        let mut player = Player::new(script("0 play"));
+        feed(&mut player, 0, vec![]);
+        assert_eq!(feed_in(&mut player, 300_000, game(1, 0), vec![]).1, []);
+        assert!(!player.waits());
+    }
+
+    #[test]
+    fn play_takes_no_word() {
+        assert_eq!(script("0 play").steps[0].action, Action::Play);
+        let error = parse("0 close\n0 play now").unwrap_err();
+        assert!(format!("{error:#}").starts_with("line 2: unknown action"));
     }
 
     #[test]
