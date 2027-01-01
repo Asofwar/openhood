@@ -1,13 +1,21 @@
 //! Memory photos use a separate view of the resident saved world.
-use super::photo_queue::Arrival;
-use super::{finish_gpu_work, sims, wgpu, OpenLot, RenderTarget, SavedSceneRenderer};
+use super::photo_queue::{Arrival, Shot, Try};
+use super::{finish_gpu_work, photo_models, sims, wgpu, OpenLot, RenderTarget, SavedSceneRenderer};
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
 use oh_render::preview::{ParticlePass, Vertex};
 use oh_scriptcore::photo_frame::{PhotoRaysV1, TracePhotoV1, PHOTO_BYTES};
+use oh_ui::lot_data::viewer::{PhotoLeases, PhotoView};
 
 mod camera;
 mod table;
+
+/// What a try that lacked something leaves to the next one. The camera is
+/// chosen once, as in the original game.
+pub(super) struct Unfinished {
+    view: PhotoView,
+    _leases: PhotoLeases,
+}
 
 #[derive(Clone, Copy)]
 struct Subject {
@@ -213,11 +221,13 @@ impl SavedSceneRenderer {
         style: u32,
         subjects: &[u64],
         trace: Option<TracePhotoV1>,
-    ) -> Result<Vec<u8>> {
+        tried: (Option<&Unfinished>, Try),
+    ) -> Result<Shot<Unfinished>> {
         ensure!(style == 0, "unsupported camera effect {style}");
         ensure!(!subjects.is_empty(), "a memory photo requires a subject");
         let trace = trace.context("photo camera requires the active world")?;
-        self.capture_with_table(lot_id, subjects, table::installed()?, |rays| {
+        let table = table::installed()?;
+        self.capture_with_table(lot_id, subjects, table, tried, |rays| {
             // SAFETY: the worker holds the library for the whole request.
             // IDs and the ray batch are disjoint and live through the return.
             let status = unsafe { trace(lot_id, subjects.as_ptr(), subjects.len(), rays) };
@@ -234,15 +244,16 @@ impl SavedSceneRenderer {
         lot_id: u64,
         subjects: &[u64],
         table: &table::Table,
+        (begun, this): (Option<&Unfinished>, Try),
         trace: impl FnOnce(&mut PhotoRaysV1) -> Result<()>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Shot<Unfinished>> {
         let (_, lot, sims) = self
             .lots
             .get_mut(&lot_id)
             .context("photo lot is not resident")?;
         let gpu = (&self.device, &self.queue);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = (|| {
+        let frame = |lot: &OpenLot| {
             let (mut actors, mut absent) = (Vec::new(), Vec::new());
             for &guid in subjects {
                 match subject(gpu, lot, sims, guid)? {
@@ -264,16 +275,31 @@ impl SavedSceneRenderer {
                     subjects.len()
                 );
             }
-            let view = camera::frame(lot, &actors, table, trace)?;
+            camera::frame(lot, &actors, table, trace)
+        };
+        let result = (|| {
+            let view = match begun {
+                Some(begun) => begun.view.clone(),
+                None => frame(lot)?,
+            };
             let target = RenderTarget::new(&self.device, [512; 2]);
-            lot.draw_photo(gpu, &self.preview, &self.renderer, &target, &view)?;
+            let (status, leases) =
+                lot.draw_photo(gpu, &self.preview, &self.renderer, &target, &view)?;
+            // The light is that of the window, which the photo does not wait for.
+            let models = photo_models(false, u32::from(status.object_nodes_pending), &status);
+            if !this.takes(models) {
+                return Ok(Shot::Again(Unfinished {
+                    view,
+                    _leases: leases,
+                }));
+            }
             let mosaics = self.particles.photo_mosaics(sims);
             if !mosaics.is_empty() {
                 ParticlePass::cover_photo(gpu, &target.color, &lot.photo_camera(&view)?, mosaics);
             }
             let pixels = sims::portrait::readback(gpu, &target)?;
             ensure!(pixels.len() == PHOTO_BYTES, "invalid photo dimensions");
-            Ok(pixels)
+            Ok(Shot::Taken(pixels))
         })();
         finish_gpu_work(&self.device, scope)?;
         result
