@@ -904,7 +904,7 @@ pub fn open_lot_until(
     )?;
     match fading {
         Ok(fading) => {
-            let quality = TerrainLod::from_user_dir().tree_quality();
+            let quality = TerrainLod::installed().tree_quality();
             lot.objects.set_tree_fading(fading.with_quality(quality));
         }
         Err(error) => issues.push(format!("Tree fading near the camera: {error:#}")),
@@ -1020,9 +1020,7 @@ fn prepare_open_lot(
     let mut water_mesh = None;
     let mut pools = pools::PoolWater::default();
     let mut installed_lot_instance = None;
-    let installed_settings = installed_parts
-        .as_ref()
-        .map(|_| TerrainLod::from_user_dir());
+    let installed_settings = installed_parts.as_ref().map(|_| TerrainLod::installed());
     let installed_camera = installed_settings
         .and_then(TerrainLod::draw_distance)
         .zip(std::env::var_os("OPENHOOD_GAME_DIR").filter(|path| !path.is_empty()))
@@ -2821,7 +2819,7 @@ impl OpenLot {
             let gradient = SkyGradient::new(sky.colors, sky.toward_sun)?
                 .with_world_dome(origin, self.probe_yaw)?
                 .with_minimum_y(sea_surface_y - 0.5)?;
-            let Some(high_resolution) = TerrainLod::from_user_dir().bloom_high_resolution() else {
+            let Some(high_resolution) = TerrainLod::installed().bloom_high_resolution() else {
                 return Ok(gradient);
             };
             match sky.bloom_weight {

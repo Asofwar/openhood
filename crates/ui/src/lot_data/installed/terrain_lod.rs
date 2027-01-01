@@ -1,6 +1,4 @@
-use std::{env, fs, path::PathBuf};
-
-use oh_assets::camera_profile::{graphics_options, DrawDistance};
+use oh_assets::camera_profile::{device_defaults, graphics_options, saved_options, DrawDistance};
 
 const CHUNK_METRES: f32 = 256.0;
 const NEAR_RADIUS_METRES: f32 = 181.119_34;
@@ -21,16 +19,9 @@ pub(in crate::lot_data) struct TerrainLod {
 }
 
 impl TerrainLod {
-    pub(in crate::lot_data) fn from_user_dir() -> Self {
-        let Some(root) = env::var_os("OPENHOOD_USER_DIR")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-        else {
-            return Self::default();
-        };
-        let options = fs::read_to_string(root.join("Options.ini")).unwrap_or_default();
-        let device_config = fs::read_to_string(root.join("DeviceConfig.log")).unwrap_or_default();
-        Self::from_settings(&options, &device_config)
+    /// Reads the options that this start of the game uses.
+    pub(in crate::lot_data) fn installed() -> Self {
+        Self::from_settings(&saved_options().unwrap_or_default(), &device_defaults())
     }
 
     fn from_settings(options: &str, device_config: &str) -> Self {
@@ -336,6 +327,69 @@ mod tests {
             TerrainLod::from_settings("DrawDistance=0", "").draw_distance(),
             None
         );
+    }
+
+    const EXPECTED: &str = "OPENHOOD_TEST_LOT_OPTIONS";
+
+    /// One start of the game. Does nothing in an ordinary run.
+    #[test]
+    fn a_start_reads_the_options_of_the_lot() {
+        let Ok(expected) = std::env::var(EXPECTED) else {
+            return;
+        };
+        let lod = TerrainLod::installed();
+        let high = expected == "high";
+        assert_eq!(lod.force_minspec_shaders(), !high);
+        assert_eq!(lod.shadow_map_resolution(), if high { 2048 } else { 1024 });
+        assert_eq!(lod.bloom_high_resolution(), high.then_some(true));
+        let (distance, trees) = match high {
+            true => (DrawDistance::High, 3),
+            false => (DrawDistance::Low, 1),
+        };
+        assert_eq!(lod.draw_distance(), Some(distance));
+        assert_eq!(lod.tree_quality(), Some(trees));
+    }
+
+    #[test]
+    fn a_lot_uses_the_saved_options_before_the_profile_of_the_player() {
+        use std::{env, fs, process::Command};
+
+        let options = |quality: u8, advanced: u8| {
+            format!(
+                "[options]\nlightingquality = {quality}\nvisualeffects = {quality}\n\
+                 treequality = {quality}\ndrawdistance = {quality}\n\
+                 advancedrendering = {advanced}\n"
+            )
+        };
+        let root = env::temp_dir().join(format!("oh-ui-lot-options-{}", std::process::id()));
+        let [user, device] = ["user", "scratch/device"].map(|name| root.join(name));
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&device).unwrap();
+        fs::write(user.join("Options.ini"), options(3, 1)).unwrap();
+        let start = |expected: &str, user: &std::path::Path| {
+            let run = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg(
+                    "lot_data::installed::terrain_lod::tests::a_start_reads_the_options_of_the_lot",
+                )
+                .env(EXPECTED, expected)
+                .env("OPENHOOD_USER_DIR", user)
+                .env("OPENHOOD_BOOT_SCRATCH", root.join("scratch"))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&run.stdout).into_owned();
+            (run.status.success() && text.contains("1 passed"), text)
+        };
+        let untouched = start("high", &user);
+        fs::write(device.join("Options.ini"), options(1, 0)).unwrap();
+        let chosen = start("low", &user);
+        let without_profile = start("low", std::path::Path::new(""));
+        let profile = fs::read_to_string(user.join("Options.ini")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        for (ok, text) in [untouched, chosen, without_profile] {
+            assert!(ok, "{text}");
+        }
+        assert_eq!(profile, options(3, 1));
     }
 
     #[test]
