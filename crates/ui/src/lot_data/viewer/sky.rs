@@ -229,7 +229,7 @@ impl OpenLot {
             .with_sun_color(now.light)
             .with_night_glow(self.weather.glow.level)
             .with_gamma_curve(GammaCurve::new(installed::daylight::DEFAULT_GAMMA)?);
-        if let Some(high) = self.profile_bloom.filter(|_| above) {
+        if let Some(high) = self.bloom().filter(|_| above) {
             camera = camera.with_bloom(high);
         }
         Ok(camera)

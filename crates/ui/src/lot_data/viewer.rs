@@ -660,6 +660,8 @@ pub struct OpenLot {
     /// The lot is on screen, not one beside it.
     watched: bool,
     profile_bloom: Option<bool>,
+    /// Whether the running game lets the scene bloom at all.
+    post_process: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
@@ -1721,6 +1723,7 @@ fn prepare_open_lot(
         sky_material_tried: false,
         watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
+        post_process: true,
         neighborhood_lods,
         saved_exterior,
         world_terrain_selection,
@@ -2346,6 +2349,7 @@ mod pond;
 mod pools;
 mod precipitation;
 mod room_light;
+mod scene_detail;
 mod sky;
 mod terrain_update;
 #[cfg(test)]
