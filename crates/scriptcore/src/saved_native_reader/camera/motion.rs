@@ -7,6 +7,8 @@ pub(super) struct Motion {
     pub(super) flags: u32,
     rate: [f32; 3],
     braking: Option<f32>,
+    /// A travel left the view outside the regular distances.
+    outside: bool,
 }
 
 pub(crate) fn set(mask: u32, enabled: i8) {
@@ -76,13 +78,13 @@ impl Motion {
         self.rate
     }
 
-    fn zoom(&mut self, t: &[f32], current: f32, limit: f32, speed: f32) -> f32 {
+    fn zoom(&mut self, t: &[f32], current: f32, [near, far]: [f32; 2], speed: f32) -> f32 {
         let normalized = (current - t[49]) / (t[52] - t[49]);
         let velocity = ((t[44] - 1.) * normalized + 1.) * speed;
         let (distance, band, minimum) = if speed < 0. {
-            (current - t[49], t[75], -0.1)
+            (current - near, t[75], -0.1)
         } else {
-            (limit - current, t[76], 0.1)
+            (far - current, t[76], 0.1)
         };
         if speed != 0. && band > 0. && distance < band {
             let start = *self.braking.get_or_insert(velocity);
@@ -186,11 +188,19 @@ fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2], taken: Option<[bool; 2]>)
     } else {
         t[51]
     };
-    let speed = motion.zoom(t, current, limit, speed);
+    // A travel can have the eye far outside the regular distances. As with the
+    // wheel, that view does not jump into them, also after the travel.
+    motion.outside = (taken.is_some() || motion.outside) && !(t[49]..=limit).contains(&current);
+    let [near, far] = if motion.outside {
+        [t[49].min(current), limit.max(current)]
+    } else {
+        [t[49], limit]
+    };
+    let speed = motion.zoom(t, current, [near, far], speed);
     let zoom = if held {
         limit
     } else {
-        (current + speed * dt).clamp(t[49], limit)
+        (current + speed * dt).clamp(near, far)
     };
     let at_limit = |d: f32| (d - t[51]).abs() <= 0.01;
     let changed = (at_limit(zoom) != at_limit(current)).then_some(at_limit(zoom));
@@ -244,10 +254,10 @@ mod tests {
                 let mut distance = from;
                 let mut motion = Motion::default();
                 motion.rate[2] = sign * 0.125 * speed / DT;
-                distance += motion.zoom(&t, distance, t[51], motion.rate[2]) * DT;
+                distance += motion.zoom(&t, distance, [t[49], t[51]], motion.rate[2]) * DT;
                 while motion.rate[2].abs() > 0.1 {
                     let [_, _, speed] = motion.input(&t, DT, [0.; 2], [false; 2]);
-                    distance += motion.zoom(&t, distance, t[51], speed) * DT;
+                    distance += motion.zoom(&t, distance, [t[49], t[51]], speed) * DT;
                 }
                 let base = from - t[49] + 1. / growth;
                 let expected = from + base * ((sign * growth * way).exp() - 1.);

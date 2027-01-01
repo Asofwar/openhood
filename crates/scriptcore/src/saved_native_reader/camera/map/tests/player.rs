@@ -5,6 +5,7 @@ use camera::tests::object;
 
 const YAW_RIGHT: u32 = 8;
 const ZOOM_IN: u32 = 1;
+const ZOOM_OUT: u32 = 2;
 
 /// The window shows the view of the player and publishes it.
 #[allow(unsafe_code)]
@@ -513,6 +514,59 @@ fn a_key_during_a_travel_takes_its_part_and_the_target_goes_on() {
         camera::motion::set(YAW_RIGHT, 0);
         reader(|r| r.camera_controls.locked = false);
         assert_near(game().eye, [30., 4., 9.], 1e-3);
+    });
+}
+
+/// A long travel lifts the eye far beyond the regular distance.
+#[test]
+fn a_key_high_above_a_long_travel_does_not_jump_to_the_regular_distance() {
+    let target = [100., 0., 0.];
+    let far = tuned()[51];
+    let distance = || reader(|r| r.camera_transition.zoom(r.applied_camera.unwrap()));
+    let high = || {
+        let mut values = tuned();
+        // The second key leads outward.
+        values[22] = -20.;
+        values[78] = 50.;
+        values[79] = 1.;
+        (values[81], values[83]) = (40., 40.);
+        (values[84], values[85]) = (200., 200.);
+        (values[86], values[87]) = (1., 1.);
+        camera::load_tuning(0, Some(Some(values)), 1);
+        camera::set_position_and_target([0., 0., 8.], [0.; 3]);
+        camera::travel::request(None, target, 1., true);
+        frame(0.5);
+        let before = distance();
+        assert!(before > 2. * far, "{before}");
+        EVENTS.take();
+        before
+    };
+    mounted(|| {
+        let before = high();
+        camera::motion::set(YAW_RIGHT, 1);
+        // The key is held beyond the end of the travel.
+        for _ in 0..10 {
+            frame(0.1);
+            assert!((distance() - before).abs() < 1e-2, "{}", distance());
+        }
+        camera::motion::set(YAW_RIGHT, 0);
+        tick();
+        assert!((distance() - before).abs() < 1e-2, "{}", distance());
+        assert_near(game().target, target, 1e-3);
+        assert!(EVENTS.take().is_empty(), "the limit is not reached");
+
+        for (key, sign) in [(ZOOM_IN, -1.), (ZOOM_OUT, 0.)] {
+            let mut last = high();
+            camera::motion::set(key, 1);
+            for _ in 0..3 {
+                frame(0.1);
+                let step = distance() - last;
+                // The key goes 20 m in a second.
+                assert!((step - sign * 2.).abs() < 0.1, "{key}: {step}");
+                last = distance();
+            }
+            camera::motion::set(key, 0);
+        }
     });
 }
 
