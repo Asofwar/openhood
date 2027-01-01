@@ -890,7 +890,7 @@ fn a_point_beside_a_turned_lot_is_brought_to_ground_of_that_lot() -> Result<()> 
     Ok(())
 }
 
-/// What the frame holds: the owner, the image, the corners and the limits of
+/// What the application draws of the frame: the owner, the image, the corners and the limits of
 /// the image of each strip on the ground.
 type Marks = Vec<(u64, u64, [[f32; 3]; 4], [f32; 4])>;
 
@@ -901,7 +901,8 @@ fn marks() -> Marks {
         // SAFETY: the list below and the packet live through the visit.
         let (out, packet) = unsafe { (&mut *context.cast::<Marks>(), &*packet) };
         let base = &packet.base.base.base;
-        if packet.ribbon == 1 {
+        // It leaves out a strip with a second picture and one that needs light.
+        if packet.ribbon == 1 && (base.secondary, base.flags) == (u64::MAX, 1) {
             out.push((base.owner, base.primary, packet.quad.corners, base.uv));
         }
     }

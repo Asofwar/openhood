@@ -68,12 +68,14 @@ impl Decal {
         );
         let draw = ParticleDraw {
             primary: row.texture,
-            secondary: 0,
+            // No second picture.
+            secondary: u64::MAX,
             format: 0,
             mode: CUTOUT,
             mode_word: None,
             mode_byte: None,
-            flags: 0,
+            // Without the light of the scene.
+            flags: 1,
             buffer: 0,
             layer: 0,
             sort_offset: 0.,
@@ -310,7 +312,7 @@ fn lay_on(
                 owner: *guid,
                 lot_id: lot.id,
                 primary: draw.primary,
-                secondary: 0,
+                secondary: draw.secondary,
                 texture_type: texture.key.type_id,
                 texture_group: texture.key.group,
                 position: particle.position,
@@ -441,6 +443,8 @@ mod tests {
             let mut seen = Vec::new();
             graph.visit([1.; 4], &mut |_, p| {
                 assert!(p.decal);
+                // The application draws no other picture on the ground.
+                assert_eq!((p.draw.secondary, p.draw.flags), (u64::MAX, 1));
                 seen.push((p.position[0], p.size[0], p.rgba[3]));
             });
             Ok(seen)
