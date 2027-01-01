@@ -1,4 +1,4 @@
-//! One completed pointer stroke is installed as one lot edit. Height samples
+//! One step or one stroke of the pointer becomes one lot edit. Height samples
 //! and material layers have different resolutions and publication rules.
 
 mod elevation;
@@ -19,7 +19,33 @@ pub(crate) struct Stroke<'a> {
     pub(crate) trail: &'a [[f32; 3]],
     pub(crate) width: Option<f32>,
     pub(crate) softness: Option<f32>,
-    pub(crate) elapsed_ms: f32,
+}
+
+/// The ground that a stroke of paint has covered so far. The next step adds
+/// only the rest of its trail.
+#[derive(Default)]
+pub(crate) struct Painted {
+    coverage: Coverage,
+    /// How many points of the trail on the lot are in it.
+    points: usize,
+    trail: usize,
+    brush: (Option<f32>, Option<f32>),
+    alternate: bool,
+}
+
+impl Painted {
+    /// Whether the stroke paints what the last step did.
+    pub(crate) fn covers(&self, stroke: &Stroke<'_>) -> bool {
+        self.trail == stroke.trail.len()
+            && self.brush == (stroke.width, stroke.softness)
+            && self.alternate == stroke.alternate()
+    }
+}
+
+impl Stroke<'_> {
+    fn alternate(&self) -> bool {
+        (self.modifiers & 1 != 0) ^ (self.tool == 18 && self.mode != 0)
+    }
 }
 
 pub(in crate::saved_native_reader) struct TerrainChange {
@@ -88,11 +114,12 @@ pub(crate) fn on_ground(lot: u64, [x, _, z]: [f32; 3]) -> Option<[f32; 3]> {
 impl TerrainChange {
     pub(in crate::saved_native_reader) fn prepare(
         reader: &mut Reader,
+        package: &Arc<Package>,
         id: u64,
         stroke: Stroke<'_>,
+        painted: &mut Painted,
     ) -> Result<Option<Self>> {
-        let package = save_resource_scope::active_package()?.context("no active lot package")?;
-        let raw = bytes(&package, key(id, types::LDES))?.context("missing lot")?;
+        let raw = bytes(package, key(id, types::LDES))?.context("missing lot")?;
         let desc = lot::parse_description(&raw)?;
         let [lowest, highest] = desc.level_range;
         ensure!((lowest..=highest).contains(&0), "lot has no ground");
@@ -126,41 +153,80 @@ impl TerrainChange {
                     [start, end].map(|p| p.map(|v| v.round().max(0.) as u32))
                 };
                 let target = stroke.start[1] - ground.base;
-                let Some(edit) = elevation::level(reader, &package, &ground, rect, target)? else {
+                let Some(edit) = elevation::level(reader, package, &ground, rect, target)? else {
                     return Ok(None);
                 };
                 Edit::Height(edit)
             }
-            15 | 18 | 23 => {
-                let brush = product(stroke.tool, stroke.key)?;
-                let scale = if stroke.tool == 18 { 4 } else { 1 };
-                let ticks: Vec<_> = stroke.trail.iter().copied().filter_map(local).collect();
-                let points = if ticks.is_empty() {
-                    std::slice::from_ref(&start)
-                } else {
-                    &ticks[..]
+            15 | 23 => {
+                // One step, where the pointer is.
+                let Some(at) = local(stroke.end) else {
+                    return Ok(None);
                 };
-                let coverage = rasterize(&brush, &stroke, ground.size, scale, points)?;
-                let alternate =
-                    (stroke.modifiers & 1 != 0) ^ (stroke.tool == 18 && stroke.mode != 0);
+                let brush = product(stroke.tool, stroke.key)?;
+                let alternate = stroke.alternate();
                 let operation = brush.operations[usize::from(alternate)];
-                if let Some(texture) = brush.texture {
-                    let Some(edit) =
-                        paint::prepare(&package, &ground, texture, operation, coverage)?
-                    else {
-                        return Ok(None);
-                    };
-                    Edit::Paint(edit)
-                } else {
-                    let amount = brush.strength * stroke.elapsed_ms.max(1.) / points.len() as f32;
-                    let Some(edit) = elevation::sculpt(
-                        reader, &package, &ground, operation, coverage, amount, alternate,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    Edit::Height(edit)
+                let gain = gain(stroke.softness.unwrap_or(0.));
+                let mut coverage = Coverage::new();
+                let weight = |value, _| value * gain;
+                rasterize(
+                    &brush,
+                    stroke.width,
+                    (ground.size, 1),
+                    &[at],
+                    &mut coverage,
+                    weight,
+                )?;
+                let Some(edit) = elevation::sculpt(
+                    reader,
+                    package,
+                    &ground,
+                    operation,
+                    coverage,
+                    brush.strength,
+                    alternate,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Edit::Height(edit)
+            }
+            18 => {
+                let brush = product(stroke.tool, stroke.key)?;
+                let texture = brush.texture.context("the brush has no texture")?;
+                let mut ticks: Vec<_> = stroke.trail.iter().copied().filter_map(local).collect();
+                if ticks.is_empty() {
+                    ticks.push(start);
                 }
+                let tip = (stroke.width, stroke.softness);
+                if painted.brush != tip || painted.points > ticks.len() {
+                    *painted = Painted::default();
+                }
+                let softness = (stroke.softness.unwrap_or(0.) / 10.).clamp(0., 1.);
+                let weight = |value, edge: f32| {
+                    let fade = if softness == 0. {
+                        1.
+                    } else {
+                        ((1. - edge) / softness).clamp(0., 1.)
+                    };
+                    value * fade
+                };
+                // The line goes on from the last point that is covered.
+                let rest = &ticks[painted.points.saturating_sub(1)..];
+                let grid = (ground.size, 4);
+                let coverage = &mut painted.coverage;
+                rasterize(&brush, stroke.width, grid, rest, coverage, weight)?;
+                painted.points = ticks.len();
+                painted.trail = stroke.trail.len();
+                painted.brush = tip;
+                painted.alternate = stroke.alternate();
+                let operation = brush.operations[usize::from(painted.alternate)];
+                let coverage = &painted.coverage;
+                let Some(edit) = paint::prepare(package, &ground, texture, operation, coverage)?
+                else {
+                    return Ok(None);
+                };
+                Edit::Paint(edit)
             }
             _ => return Ok(None),
         };
@@ -187,27 +253,79 @@ impl TerrainChange {
         reader.query_revision = reader.query_revision.wrapping_add(1);
         Ok(())
     }
+
+    /// The lot after the edit, which only the caller sees.
+    pub(in crate::saved_native_reader) fn staged(&self, package: &Package) -> Result<Package> {
+        let edits = match &self.change {
+            Edit::Height(change) => change.edits(package, self.lot, true)?,
+            Edit::Paint(change) => change.edits(package, true)?,
+        };
+        Ok(package.with_overlay(edits)?)
+    }
+
+    /// Lets the scene see the ground of `package` where the edit moves it.
+    pub(in crate::saved_native_reader) fn show(
+        &self,
+        reader: &mut Reader,
+        package: &Package,
+    ) -> Result<()> {
+        match &self.change {
+            Edit::Height(change) => change.show(reader, package, self.lot),
+            Edit::Paint(_) => Ok(()),
+        }
+    }
+
+    /// Whether the edit moves the shore or the bottom of a pond, which only a
+    /// lot that is read again shows.
+    pub(in crate::saved_native_reader) fn at_water(
+        &self,
+        before: &Package,
+        after: &Package,
+    ) -> Result<bool> {
+        match &self.change {
+            Edit::Height(change) => {
+                Ok(change.at_water(before, self.lot)? || change.at_water(after, self.lot)?)
+            }
+            Edit::Paint(_) => Ok(false),
+        }
+    }
+
+    /// This edit and a later one of the same lot as one.
+    pub(in crate::saved_native_reader) fn then(self, next: Self) -> Self {
+        let change = match (self.change, next.change) {
+            (Edit::Height(first), Edit::Height(next)) => Edit::Height(first.then(next)),
+            (_, next) => next,
+        };
+        Self { change, ..next }
+    }
 }
 
+/// How much the tools for the height strengthen their tip. The softest brush
+/// has the tip as it is.
+fn gain(softness: f32) -> f32 {
+    1. + 12. * (1. - (softness / 10.).clamp(0., 1.))
+}
+
+/// Adds the tip at each point and between them to `map`. `weight` takes a
+/// value of the tip and how far from its middle it lies, both up to 1.
 fn rasterize(
     brush: &TerrainBrush,
-    stroke: &Stroke<'_>,
-    size: [u32; 2],
-    scale: u32,
+    width: Option<f32>,
+    (size, scale): ([u32; 2], u32),
     points: &[[f32; 2]],
-) -> Result<Coverage> {
+    map: &mut Coverage,
+    weight: impl Fn(f32, f32) -> f32,
+) -> Result<()> {
     let tip = crate::resources::read_installed_resource(brush.tip)?;
     let image = image::load_from_memory_with_format(&tip, image::ImageFormat::Png)?.into_luma8();
-    let [width, height] = [image.width(), image.height()];
-    ensure!(width != 0 && height != 0, "empty brush tip");
+    let [columns, rows] = [image.width(), image.height()];
+    ensure!(columns != 0 && rows != 0, "empty brush tip");
     let factor = scale as f32;
     // The width goes across the whole tip.
-    let radius = brush.width * stroke.width.unwrap_or(1.) * factor / 2.;
+    let radius = brush.width * width.unwrap_or(1.) * factor / 2.;
     ensure!(radius.is_finite() && radius > 0., "invalid brush radius");
-    let softness = (stroke.softness.unwrap_or(0.) / 10.).clamp(0., 1.);
     let [max_x, max_z] = size.map(|n| n.saturating_mul(scale));
     let (sin, cos) = brush.rotation.sin_cos();
-    let mut map = Coverage::new();
     let mut stamp = |cx: f32, cz: f32| {
         let bound = radius * (cos.abs() + sin.abs());
         let min_x = (cx - bound).ceil().max(0.) as u32;
@@ -223,15 +341,10 @@ fn rasterize(
                 if u.abs() > 1. || v.abs() > 1. {
                     continue;
                 }
-                let col = ((1. + u) * 0.5 * (width - 1) as f32).round() as u32;
-                let row = ((1. + v) * 0.5 * (height - 1) as f32).round() as u32;
+                let col = ((1. + u) * 0.5 * (columns - 1) as f32).round() as u32;
+                let row = ((1. + v) * 0.5 * (rows - 1) as f32).round() as u32;
                 let value = f32::from(image.get_pixel(col, row)[0]) / 255.;
-                let fade = if softness == 0. {
-                    1.
-                } else {
-                    ((1. - u.abs().max(v.abs())) / softness).clamp(0., 1.)
-                };
-                let weight = value * fade;
+                let weight = weight(value, u.abs().max(v.abs()));
                 if weight > 0. {
                     let entry = map.entry([x, z]).or_default();
                     *entry = entry.max(weight);
@@ -255,5 +368,5 @@ fn rasterize(
         stamp(x, z);
         prev = Some([x, z]);
     }
-    Ok(map)
+    Ok(())
 }

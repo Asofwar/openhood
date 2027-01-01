@@ -3,10 +3,12 @@
 
 use super::{apply_pose, events, manager_of_object, user_tools, NativeTransform, Reader, READERS};
 use crate::design::swap::FinishChange;
-use crate::saved_native_reader::lot_terrain::tools::{Stroke, TerrainChange};
+use crate::save_resource_scope;
+use crate::saved_native_reader::lot_terrain::tools::{Painted, Stroke, TerrainChange};
 use crate::saved_native_reader::{
     footprints, lot_state, resume_object_sounds, rooms, slot_links, wall_placement,
 };
+use anyhow::Context;
 use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeParent;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -443,8 +445,7 @@ impl Command {
                 if change.apply(reader, redo).is_err() {
                     return false;
                 }
-                effects.dirty.push(change.lot);
-                effects.rebuild.insert(change.lot);
+                effects.terrain(change.lot);
                 true
             }
         }
@@ -458,7 +459,11 @@ impl History {
                 || self.redo.iter().any(|entry| !entry.blueprint()))
     }
 
-    fn visible_counts(&self, mode: user_tools::PlayMode, busy: bool) -> (u64, u64) {
+    pub(in crate::saved_native_reader) fn visible_counts(
+        &self,
+        mode: user_tools::PlayMode,
+        busy: bool,
+    ) -> (u64, u64) {
         let (undo, redo) = self.counts();
         (
             undo,
@@ -514,7 +519,7 @@ enum Step {
 }
 
 #[derive(Default)]
-struct Effects {
+pub(super) struct Effects {
     steps: Vec<Step>,
     /// Objects that the hand took before the command, with their slot pose.
     lifted: Lifted,
@@ -620,6 +625,11 @@ impl Effects {
         }
     }
 
+    fn terrain(&mut self, lot: u64) {
+        self.dirty.push(lot);
+        self.rebuild.insert(lot);
+    }
+
     fn structure(&mut self, change: &super::structure::Change) {
         use oh_formats::types;
         self.dirty.push(change.lot);
@@ -695,7 +705,7 @@ impl Effects {
     }
 }
 
-fn update(f: impl FnOnce(&mut Reader, &mut Effects) -> bool) -> bool {
+pub(super) fn update(f: impl FnOnce(&mut Reader, &mut Effects) -> bool) -> bool {
     let mut effects = Effects::default();
     let busy = user_tools::input::busy();
     let (world, before, result) = {
@@ -773,7 +783,12 @@ pub(crate) fn submit_finish(change: FinishChange, paid: f32) -> bool {
 
 pub(crate) fn terrain(lot: u64, stroke: Stroke<'_>) -> bool {
     update(|reader, effects| {
-        let change = match TerrainChange::prepare(reader, lot, stroke) {
+        let change = save_resource_scope::active_package()
+            .and_then(|package| package.context("no active lot package"))
+            .and_then(|package| {
+                TerrainChange::prepare(reader, &package, lot, stroke, &mut Painted::default())
+            });
+        let change = match change {
             Ok(Some(change)) => change,
             Ok(None) => return false,
             Err(error) => {
@@ -783,13 +798,23 @@ pub(crate) fn terrain(lot: u64, stroke: Stroke<'_>) -> bool {
                 return false;
             }
         };
-        let mut command = Command::Terrain(Box::new(change));
-        if !command.apply(reader, true, effects) {
-            return false;
-        }
-        reader.tool_history.push(command, effects);
-        true
+        push_terrain(reader, effects, change).is_ok()
     })
+}
+
+/// Makes the edit and records it. Gives it back when the lot refuses it.
+pub(super) fn push_terrain(
+    reader: &mut Reader,
+    effects: &mut Effects,
+    change: TerrainChange,
+) -> Result<(), TerrainChange> {
+    if change.apply(reader, true).is_err() {
+        return Err(change);
+    }
+    effects.terrain(change.lot);
+    let command = Command::Terrain(Box::new(change));
+    reader.tool_history.push(command, effects);
+    Ok(())
 }
 
 pub(super) fn structure(change: super::structure::Change, paid: f32) -> bool {

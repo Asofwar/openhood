@@ -4,11 +4,17 @@
 use super::super::{
     built_lots, constraints, floors,
     objects::{self, Objects},
-    HeightGrid, Surface, TerrainGrid,
+    touches_water, HeightGrid, Surface, TerrainGrid,
 };
 use super::{
     bytes, ensure, save_resource_scope, Arc, Context, Coverage, Ground, Package, Reader, Result,
+    Tgi,
 };
+use std::collections::{btree_map, hash_map::Entry, BTreeMap};
+
+/// The heights and, where the lot has them, the water levels.
+type Written = (Vec<u8>, Option<Vec<u8>>);
+type Edits = Vec<(Tgi, Option<Vec<u8>>)>;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Sample {
@@ -104,21 +110,27 @@ pub(super) fn level(
     })
 }
 
+/// How far one step brings a vertex to the average around it. Neither the tip
+/// nor the strength of the brush changes that.
+const SOFTEN: f32 = 0.2;
+
 pub(super) fn sculpt(
     reader: &mut Reader,
     package: &Package,
     lot: &Ground,
     operation: u32,
     coverage: Coverage,
-    amount: f32,
+    strength: f32,
     alternate: bool,
 ) -> Result<Option<Change>> {
     collect(reader, package, lot, coverage, |grids, at, weight, old| {
-        let delta = weight * amount;
+        // The tip counts in steps of a byte. A pond has no upper limit.
+        let tip = weight * 255.;
+        let delta = strength * if operation == 7 { tip } else { tip.min(255.) };
         let height = match operation {
             1 => old.height + delta,
             2 => old.height - delta,
-            3 => old.height + (grids.average(at)? - old.height) * weight,
+            3 => old.height + (grids.average(at)? - old.height) * SOFTEN,
             7 if old.water.is_some() => old.height + if alternate { delta } else { -delta },
             _ => return Ok(old),
         };
@@ -153,7 +165,11 @@ fn collect(
     let Some(range) = range(points.iter().map(|&(at, _)| at)) else {
         return Ok(None);
     };
-    let objects = Objects::read(reader, package, lot.lot, range);
+    // The objects stand on the saved ground. A search of the routes, which may
+    // keep what it reads here, must not get the ground of a stroke.
+    let saved = save_resource_scope::active_package()?;
+    let objects = Objects::read(reader, saved.as_deref().unwrap_or(package), lot.lot, range);
+    let built = constraints::Built::new(package, lot.lot);
     let mut vertices = Vec::new();
     for (at, weight) in points {
         let before = grids.sample(at)?;
@@ -161,8 +177,7 @@ fn collect(
         if before != after
             && after.height.is_finite()
             && constraints::allowed(
-                package,
-                lot.lot,
+                &built,
                 &grids.ground,
                 at,
                 lot.layer,
@@ -197,18 +212,7 @@ impl Change {
         id: u64,
         redo: bool,
     ) -> Result<()> {
-        let ground_key = floors::height_grid_key(id);
-        let water_key = floors::terrain_grid_key(id);
-        let mut ground = bytes(package, ground_key)?.context("missing heights")?;
-        let mut water = bytes(package, water_key)?;
-        let grids = Grids::read(&ground, water.as_deref(), self.size, self.layer)?;
-        for edit in &self.vertices {
-            let expected = if redo { edit.before } else { edit.after };
-            ensure!(grids.sample(edit.at)? == expected, "stale elevation edit");
-        }
-        let initial = (!reader.terrain_edits.contains_key(&id))
-            .then(|| Surface::read(&grids.ground, self.layer, self.size))
-            .transpose()?;
+        let (ground, water) = self.written(package, id, redo)?;
         let edited = self.vertices.iter();
         let edited = edited.map(|edit| (edit.at, edit.before.height != edit.after.height));
         let followers = match range(edited.clone().map(|(at, _)| at)) {
@@ -217,6 +221,34 @@ impl Change {
             }
             None => Vec::new(),
         };
+        let edits = std::iter::once((floors::height_grid_key(id), ground.clone())).chain(
+            water
+                .as_ref()
+                .map(|bytes| (floors::terrain_grid_key(id), bytes.clone())),
+        );
+        save_resource_scope::replace_grids(package, edits)?;
+        if let Some(routing) = &mut reader.routing {
+            routing.dirty_lots.insert(id);
+        }
+        reader
+            .routes
+            .cache
+            .update_elevations(id, &ground, water.as_deref());
+        built_lots::mark(reader, id);
+        self.show_grid(reader, &ground, id)?;
+        objects::settle(reader, &followers)
+    }
+
+    /// The grids of the lot with the edit made or taken back.
+    fn written(&self, package: &Package, id: u64, redo: bool) -> Result<Written> {
+        let ground = bytes(package, floors::height_grid_key(id))?;
+        let mut ground = ground.context("missing heights")?;
+        let mut water = bytes(package, floors::terrain_grid_key(id))?;
+        let grids = Grids::read(&ground, water.as_deref(), self.size, self.layer)?;
+        for edit in &self.vertices {
+            let expected = if redo { edit.before } else { edit.after };
+            ensure!(grids.sample(edit.at)? == expected, "stale elevation edit");
+        }
         let [nx, nz] = self.size.map(|n| n as usize + 1);
         for edit in &self.vertices {
             let row = edit.at[0] as usize * nz + edit.at[1] as usize;
@@ -228,26 +260,95 @@ impl Change {
                 bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             }
         }
-        let edits = std::iter::once((ground_key, ground.clone()))
-            .chain(water.as_ref().map(|bytes| (water_key, bytes.clone())));
-        save_resource_scope::replace_grids(package, edits)?;
-        if let Some(routing) = &mut reader.routing {
-            routing.dirty_lots.insert(id);
+        Ok((ground, water))
+    }
+
+    pub(super) fn edits(&self, package: &Package, id: u64, redo: bool) -> Result<Edits> {
+        let (ground, water) = self.written(package, id, redo)?;
+        let ground = (floors::height_grid_key(id), Some(ground));
+        let water = water.map(|water| (floors::terrain_grid_key(id), Some(water)));
+        Ok(std::iter::once(ground).chain(water).collect())
+    }
+
+    /// Gives the scene the heights of `package` at the vertices of the edit.
+    pub(super) fn show(&self, reader: &mut Reader, package: &Package, id: u64) -> Result<()> {
+        let ground = bytes(package, floors::height_grid_key(id))?;
+        self.show_grid(reader, &ground.context("missing heights")?, id)
+    }
+
+    fn show_grid(&self, reader: &mut Reader, ground: &[u8], id: u64) -> Result<()> {
+        let grids = Grids::read(ground, None, self.size, self.layer)?;
+        let surface = match reader.terrain_edits.entry(id) {
+            Entry::Occupied(surface) => surface.into_mut(),
+            Entry::Vacant(slot) => {
+                slot.insert(Surface::read(&grids.ground, self.layer, self.size)?)
+            }
+        };
+        for edit in &self.vertices {
+            surface.update(edit.at, grids.sample(edit.at)?.height);
         }
-        reader
-            .routes
-            .cache
-            .update_elevations(id, &ground, water.as_deref());
-        built_lots::mark(reader, id);
-        if let Some(initial) = initial {
-            reader.terrain_edits.insert(id, initial);
-        }
-        if let Some(surface) = reader.terrain_edits.get_mut(&id) {
-            for edit in &self.vertices {
-                let target = if redo { edit.after } else { edit.before };
-                surface.update(edit.at, target.height);
+        Ok(())
+    }
+
+    /// Whether a pond of `package` has a corner at a vertex of the edit.
+    pub(super) fn at_water(&self, package: &Package, id: u64) -> Result<bool> {
+        let ground = bytes(package, floors::height_grid_key(id))?.context("missing heights")?;
+        let water = bytes(package, floors::terrain_grid_key(id))?;
+        let grids = Grids::read(&ground, water.as_deref(), self.size, self.layer)?;
+        let mut vertices = self.vertices.iter();
+        Ok(grids.water.as_ref().is_some_and(|water| {
+            vertices.any(|edit| touches_water(water, &grids.ground, self.layer, edit.at))
+        }))
+    }
+
+    /// Both edits as one, which goes back to the state before the first.
+    pub(super) fn then(self, next: Self) -> Self {
+        let vertices = self.vertices.into_iter().map(|edit| (edit.at, edit));
+        let mut vertices: BTreeMap<_, _> = vertices.collect();
+        for edit in next.vertices {
+            match vertices.entry(edit.at) {
+                btree_map::Entry::Occupied(mut first) => first.get_mut().after = edit.after,
+                btree_map::Entry::Vacant(slot) => {
+                    slot.insert(edit);
+                }
             }
         }
-        objects::settle(reader, &followers)
+        Self {
+            vertices: vertices.into_values().collect(),
+            ..next
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_steps_go_back_to_the_ground_before_the_first() {
+        let sample = |height| Sample {
+            height,
+            water: Some(height - 1.),
+        };
+        let step = |vertices: &[([u32; 2], f32, f32)]| Change {
+            size: [4, 4],
+            layer: 0,
+            vertices: vertices
+                .iter()
+                .map(|&(at, before, after)| Vertex {
+                    at,
+                    before: sample(before),
+                    after: sample(after),
+                })
+                .collect(),
+        };
+        let first = step(&[([1, 1], 0., 1.), ([2, 1], 5., 6.)]);
+        let both = first.then(step(&[([1, 1], 1., 2.), ([3, 1], 7., 8.)]));
+        let heights = both.vertices.iter();
+        let heights: Vec<_> = heights
+            .map(|edit| (edit.at, edit.before.height, edit.after.height))
+            .collect();
+        let expected = [([1, 1], 0., 2.), ([2, 1], 5., 6.), ([3, 1], 7., 8.)];
+        assert_eq!(heights, expected);
     }
 }

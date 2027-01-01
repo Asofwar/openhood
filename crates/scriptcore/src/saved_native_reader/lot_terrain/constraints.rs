@@ -10,21 +10,86 @@ use oh_formats::{
     },
     types,
 };
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 use super::{bytes, objects::Objects};
 use crate::{route_search::world_lot::LotView, save_handles::WALL_QUERY_GRAPH_GROUP};
+
+/// An edge of the walls that starts and ends at the height of the ground or of
+/// the foundation: its number, that floor and both ends.
+type Edge = (u32, i32, [[f32; 2]; 2]);
+
+/// What stands on a lot, read once for all the vertices of an edit and not
+/// before a vertex asks for it: a wide brush asks for a hundred at each step.
+pub(super) struct Built<'a> {
+    package: &'a Package,
+    id: u64,
+    read: RefCell<HashMap<Tgi, Option<Rc<[u8]>>>>,
+    view: OnceCell<Option<LotView>>,
+    walls: OnceCell<Vec<Edge>>,
+    attributes: OnceCell<BTreeMap<u32, lot::WallEdgeAttributes>>,
+    keys: OnceCell<BTreeMap<u16, Tgi>>,
+}
+
+/// The value of the cell, which a failed read leaves empty.
+fn once<T>(cell: &OnceCell<T>, read: impl FnOnce() -> Result<T>) -> Result<&T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = read()?;
+    Ok(cell.get_or_init(|| value))
+}
+
+impl<'a> Built<'a> {
+    pub(super) fn new(package: &'a Package, id: u64) -> Self {
+        Self {
+            package,
+            id,
+            read: Default::default(),
+            view: OnceCell::new(),
+            walls: OnceCell::new(),
+            attributes: OnceCell::new(),
+            keys: OnceCell::new(),
+        }
+    }
+
+    fn bytes(&self, key: Tgi) -> Result<Option<Rc<[u8]>>> {
+        if let Some(data) = self.read.borrow().get(&key) {
+            return Ok(data.clone());
+        }
+        let data = bytes(self.package, key)?.map(Rc::from);
+        self.read.borrow_mut().insert(key, data.clone());
+        Ok(data)
+    }
+
+    /// The product of a wall, which the lot or the game has.
+    fn product(&self, key: Tgi) -> Result<Rc<[u8]>> {
+        if let Some(data) = self.bytes(key)? {
+            return Ok(data);
+        }
+        let vfs = crate::resources::player_vfs()?;
+        let entry = vfs.get(&key).context("missing wall product")?;
+        let data: Rc<[u8]> = vfs.read(&entry)?.into_owned().into();
+        self.read.borrow_mut().insert(key, Some(data.clone()));
+        Ok(data)
+    }
+}
 
 fn cells([x, z]: [u32; 2]) -> [[i32; 2]; 4] {
     let [x, z] = [x as i32, z as i32];
     [[x - 1, z - 1], [x, z - 1], [x, z], [x - 1, z]]
 }
 
-fn covered(package: &Package, id: u64, layer: u32, point: [u32; 2]) -> Result<bool> {
-    let Some(patterns) = bytes(package, floors::floor_pattern_key(id))? else {
+fn covered(built: &Built<'_>, layer: u32, point: [u32; 2]) -> Result<bool> {
+    let Some(patterns) = built.bytes(floors::floor_pattern_key(built.id))? else {
         return Ok(false);
     };
     let patterns = FloorPatterns::parse(&patterns)?;
-    let masks = bytes(package, floors::floor_mask_key(id))?;
+    let masks = built.bytes(floors::floor_mask_key(built.id))?;
     let masks = masks.as_deref().map(FloorMask::parse).transpose()?;
     for tile in cells(point) {
         let mut patterned = false;
@@ -48,14 +113,13 @@ fn covered(package: &Package, id: u64, layer: u32, point: [u32; 2]) -> Result<bo
 }
 
 fn basement(
-    package: &Package,
-    id: u64,
+    built: &Built<'_>,
     grid: &HeightGrid<'_>,
     point: [u32; 2],
     layer: u32,
     height: f32,
 ) -> Result<bool> {
-    let Some(mask) = bytes(package, floors::basement_mask_key(id))? else {
+    let Some(mask) = built.bytes(floors::basement_mask_key(built.id))? else {
         return Ok(false);
     };
     let mask = FloorMask::parse_basement(&mask)?;
@@ -79,8 +143,7 @@ fn basement(
 }
 
 fn wall(
-    package: &Package,
-    id: u64,
+    built: &Built<'_>,
     grid: &HeightGrid<'_>,
     point: [u32; 2],
     layer: u32,
@@ -89,66 +152,62 @@ fn wall(
     let key = |type_id, group| Tgi {
         type_id,
         group,
-        instance: id,
+        instance: built.id,
     };
-    let Some(data) = bytes(package, key(types::LOT_WALL, WALL_QUERY_GRAPH_GROUP))? else {
-        return Ok(false);
-    };
-    let graph = lot::parse_walls(&data)?;
-    let at = point.map(|n| n as f32);
-    let mut touching = graph
-        .edges
-        .iter()
-        .filter_map(|edge| {
+    let walls = once(&built.walls, || {
+        let data = built.bytes(key(types::LOT_WALL, WALL_QUERY_GRAPH_GROUP))?;
+        let Some(data) = data else {
+            return Ok(Vec::new());
+        };
+        let graph = lot::parse_walls(&data)?;
+        let edges = graph.edges.iter().filter_map(|edge| {
             let [a, b] = edge.vertices.map(|index| &graph.vertices[&index]);
-            if a.floor != b.floor || !(-1..=0).contains(&a.floor) {
-                return None;
-            }
-            let other = if a.position == at {
-                b
-            } else if b.position == at {
-                a
+            let low = a.floor == b.floor && (-1..=0).contains(&a.floor);
+            low.then_some((edge.id, a.floor, [a.position, b.position]))
+        });
+        Ok(edges.collect())
+    })?;
+    let at = point.map(|n| n as f32);
+    let mut touching = walls
+        .iter()
+        .filter_map(|&(edge, floor, [a, b])| {
+            if a == at {
+                Some((edge, floor, b))
+            } else if b == at {
+                Some((edge, floor, a))
             } else {
-                return None;
-            };
-            Some((edge.id, other))
+                None
+            }
         })
         .peekable();
     if touching.peek().is_none() {
         return Ok(false);
     }
-    let attributes = bytes(package, key(types::LOT_WALL_ATTRIBUTES, 0x002f_dacf))?
-        .context("missing wall attributes")?;
-    let attributes = lot::parse_wall_edge_attributes(&attributes)?;
-    let keys = bytes(package, key(types::LOT_KEYS, 0))?.context("missing wall keys")?;
-    let keys = lot::parse_key_table(&keys)?;
-    for (edge, other) in touching {
-        let Some(&key) = attributes
-            .get(&edge)
-            .and_then(|a| keys.keys.get(&a.metadata))
-        else {
+    let attributes = once(&built.attributes, || {
+        let data = built.bytes(key(types::LOT_WALL_ATTRIBUTES, 0x002f_dacf))?;
+        let data = data.context("missing wall attributes")?;
+        Ok(lot::parse_wall_edge_attributes(&data)?)
+    })?;
+    let keys = once(&built.keys, || {
+        let data = built.bytes(key(types::LOT_KEYS, 0))?;
+        Ok(lot::parse_key_table(&data.context("missing wall keys")?)?.keys)
+    })?;
+    for (edge, floor, other) in touching {
+        let Some(&key) = attributes.get(&edge).and_then(|a| keys.get(&a.metadata)) else {
             continue;
         };
         if key.type_id != catalog_wall::TYPE {
             continue;
         }
-        let product = match bytes(package, key)? {
-            Some(data) => data,
-            None => {
-                let vfs = crate::resources::player_vfs()?;
-                let entry = vfs.get(&key).context("missing wall product")?;
-                vfs.read(&entry)?.into_owned()
-            }
-        };
-        let product = catalog_wall::parse(&product)?;
-        if other.floor == 0 {
+        let product = catalog_wall::parse(&built.product(key)?)?;
+        if floor == 0 {
             if product.flags & 8 != 0 {
                 return Ok(true);
             }
             if product.field_8c == 1 {
-                let distance = (at[0] - other.position[0]).hypot(at[1] - other.position[1]);
+                let distance = (at[0] - other[0]).hypot(at[1] - other[1]);
                 let other_y = grid
-                    .height(other.position, layer)
+                    .height(other, layer)
                     .context("missing wall endpoint height")? as f32;
                 if (height - other_y).abs() > distance * 3_f32.sqrt() {
                     return Ok(true);
@@ -170,8 +229,7 @@ fn unchanged(old: f32, height: f32) -> bool {
 }
 
 pub(super) fn allowed(
-    package: &Package,
-    id: u64,
+    built: &Built<'_>,
     grid: &HeightGrid<'_>,
     point: [u32; 2],
     layer: u32,
@@ -182,11 +240,12 @@ pub(super) fn allowed(
     if unchanged(old, height) {
         return Ok(true);
     }
-    if !(-30. ..=30.).contains(&height) || covered(package, id, layer, point)? {
+    if !(-30. ..=30.).contains(&height) || covered(built, layer, point)? {
         return Ok(false);
     }
     if layer != 0 {
-        let lot = LotView::read(package, id).context("missing lot foundation data")?;
+        let lot = once(&built.view, || Ok(LotView::read(built.package, built.id)))?;
+        let lot = lot.as_ref().context("missing lot foundation data")?;
         for tile in cells(point) {
             if matches!(
                 lot.foundation_kind(tile, -1)
@@ -197,7 +256,7 @@ pub(super) fn allowed(
                 return Ok(false);
             }
         }
-        if height < old && basement(package, id, grid, point, layer, height)? {
+        if height < old && basement(built, grid, point, layer, height)? {
             return Ok(false);
         }
     }
@@ -211,9 +270,9 @@ pub(super) fn allowed(
         if target - 0.046875 < next || (target - next).abs() <= 1. / 65536. {
             break;
         }
-        if covered(package, id, above, point)? {
+        if covered(built, above, point)? {
             return Ok(false);
         }
     }
-    Ok(!wall(package, id, grid, point, layer, height)? && !objects.refuse(point))
+    Ok(!wall(built, grid, point, layer, height)? && !objects.refuse(point))
 }
