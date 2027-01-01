@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::saved_native_reader::{object_is_valid, queried_pose, record_unimplemented};
-use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Target {
@@ -331,15 +330,23 @@ pub(super) fn refresh_with(
     supported
 }
 
-fn refresh(simulation: bool, only: Option<u32>, operation: &'static str) {
-    let found = refresh_with(&WINDOWS, simulation, only, camera::view, |guid| {
+/// Place the bound windows for the view on the screen.
+pub(super) fn refresh_of(
+    windows: &Mutex<WindowRegistry>,
+    simulation: bool,
+    only: Option<u32>,
+) -> bool {
+    refresh_with(windows, simulation, only, camera::seen, |guid| {
         Ok(match queried_pose(guid)? {
             Some(pose) => ObjectPose::At(pose.position),
             None if object_is_valid(guid) != 0 => ObjectPose::NoTransform,
             None => ObjectPose::Missing,
         })
-    });
-    if !found {
+    })
+}
+
+fn refresh(simulation: bool, only: Option<u32>, operation: &'static str) {
+    if !refresh_of(&WINDOWS, simulation, only) {
         record_unimplemented(operation);
     }
 }

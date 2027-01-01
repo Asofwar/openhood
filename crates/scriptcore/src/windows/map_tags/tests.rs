@@ -607,3 +607,70 @@ fn window_release_removes_both_bindings_and_the_collision_entry() {
     assert!(windows.anchors.is_empty());
     assert!(windows.map_tags.unwrap().tags.is_empty());
 }
+
+/// The keys move the view in the window only. The scripts keep their pose.
+#[test]
+#[allow(unsafe_code)]
+fn tags_follow_the_view_that_the_player_moves() {
+    use crate::saved_camera::{ManualCameraView, ScreenCameraPlanes};
+    use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
+    use bindings::refresh_of;
+
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    let world = oh_world::native_objects::NativeObjects::from_saved([]).unwrap();
+    let _mounted =
+        SavedNativeReader::mount(world, [], vec![], 13, vec![], Default::default(), None).unwrap();
+    let script = view(0.);
+    camera::set_position_and_target(script.eye, script.target);
+    let show = |pose: Option<SavedCameraView>| {
+        let shown = pose.map(|pose| ManualCameraView {
+            frustum: ScreenCameraPlanes {
+                planes: [[0., 0., -1., 0.]; 6],
+            },
+            pose,
+            raised: Default::default(),
+        });
+        let shown = shown.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: the setter borrows the view for this call only.
+        let status = unsafe { camera::openhood_set_manual_camera_v3(shown) };
+        assert_eq!(status, 1);
+    };
+
+    let (mut registry, handle) = with_window();
+    let place = [1., 4., 0.];
+    registry.bind(handle, true, Some(world_point(place)));
+    let windows = Mutex::new(registry);
+    // The simulated place. The window is drawn anew only when it changes.
+    let tick = || {
+        update_camera_of(&windows);
+        assert!(refresh_of(&windows, true, None));
+        let registry = lock(&windows);
+        registry.window_to_screen(handle, [0.; 2]).unwrap()
+    };
+    let expected = |pose| {
+        let screen = lock(&windows).screen().unwrap();
+        let aspect = crate::device_config::render_size().map(|[w, h]| w as f32 / h as f32);
+        let point = Frame::from_view(pose)
+            .unwrap()
+            .project(place, screen, aspect);
+        [point[0] + 1., point[1] - 2.]
+    };
+    let near = |a: Point, b: Point| (0..2).all(|i| (a[i] - b[i]).abs() < 1e-3);
+
+    let start = tick();
+    assert!(near(start, expected(script)), "{start:?}");
+    for x in [2., 40.] {
+        show(Some(view(x)));
+        let moved = tick();
+        assert!(near(moved, expected(view(x))), "{moved:?} at {x}");
+        assert!(!near(moved, start));
+        assert_eq!(tick(), moved, "a standing view moves nothing");
+        assert_eq!(camera::view(), Some(script), "the scripts keep their pose");
+    }
+    // The camera of the tags has moved too: it decides which of them show.
+    let clip = Some([1., 30.]);
+    assert_eq!(lock(&windows).tag_visible([40., 4., 0.], clip), Some(true));
+    assert_eq!(lock(&windows).tag_visible(place, clip), Some(false));
+    show(None);
+    assert_eq!(tick(), start);
+}

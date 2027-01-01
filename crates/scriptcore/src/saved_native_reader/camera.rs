@@ -731,6 +731,12 @@ pub(crate) fn view() -> Option<SavedCameraView> {
     READERS.lock().ok()?.active.as_ref()?.applied_camera
 }
 
+/// The view on the screen: the one the player moved in the window, otherwise
+/// the script pose. What is drawn over the scene follows this one.
+pub(crate) fn seen() -> Option<SavedCameraView> {
+    with_controller(|view, _| view)
+}
+
 /// # Safety
 ///
 /// A non-null `out` must be writable for one `SavedCameraView`.
