@@ -552,6 +552,27 @@ fn a_portrait_without_memory_comes_when_there_is_some() -> Result<()> {
 
 #[test]
 #[ignore = "requires a local wgpu adapter, no game data"]
+fn maps_that_do_not_fit_together_are_composed_one_after_another() -> Result<()> {
+    let _alone = alone();
+    // Each of the four maps keeps FULL and needs 12 MiB more until it is done:
+    // that much for the last one after the others, more for any two at once.
+    let stage = Stage::open(4 * FULL + (12 << 20))?;
+    let mut look = model(1)?.appearance;
+    let first = look.materials[0];
+    look.materials = (0..4)
+        .map(|index| super::materials::Material {
+            category: 100 + index,
+            ..first
+        })
+        .collect();
+    let gpu = (&stage.render.device, &stage.render.queue);
+    let colors = look.compose(stage.lot.asset_vfs(), gpu, &stage.colors)?;
+    assert_eq!(colors.maps.len(), 4);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
 fn a_portrait_without_a_texture_is_drawn_and_named_once() -> Result<()> {
     let _alone = alone();
     let stage = Stage::open(ASSET_BUDGET)?;
