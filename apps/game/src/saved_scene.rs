@@ -1615,6 +1615,18 @@ fn frame_light(shadows: Option<bool>) -> SceneLight {
     }
 }
 
+/// The step of edge smoothing after a frame that asks for `live`, and whether
+/// the frame is drawn with it. Only a timed frame is shown to the player; one
+/// without the running game does not know the option and keeps `chosen`.
+fn frame_smoothing<S>(
+    live: Option<(S, Option<f32>)>,
+    chosen: u32,
+    option: impl FnOnce(S) -> u32,
+) -> (u32, bool) {
+    let shown = matches!(live, Some((_, Some(_))));
+    (live.map_or(chosen, |(sources, _)| option(sources)), shown)
+}
+
 /// The live state that a lot is opened from. Finishes and object recipes
 /// share the asset server of their lot, so a change rebinds them together,
 /// leaving other lots and their caches untouched.
@@ -2096,7 +2108,9 @@ impl SavedSceneRenderer {
             }
         }
         // The player can change the option during the game.
-        self.choose_smoothing(live.map_or(0, |(sources, _)| (sources.scene_samples)()));
+        let (smoothing, smoothed) =
+            frame_smoothing(live, self.smoothing[0], |sources| (sources.scene_samples)());
+        self.choose_smoothing(smoothing);
         let (opened, lot, sims) = self
             .lots
             .get_mut(&lot_id)
@@ -2339,7 +2353,9 @@ impl SavedSceneRenderer {
             .map(Submission::begin);
         self.renderer
             .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
-        self.renderer.set_samples(self.smoothing[1]);
+        // A frame that nobody sees must not take the textures of the window.
+        self.renderer
+            .set_samples(if smoothed { self.smoothing[1] } else { 1 });
         let options = LotFrameOptions {
             view,
             roofs: if live.is_some_and(|(sources, _)| (sources.draw_roof)(lot_id) == 0) {
@@ -2867,6 +2883,16 @@ mod tests {
             assert_eq!(live.toward_light, default.toward_light);
             assert_eq!(live.timestamps, default.timestamps);
         }
+    }
+
+    #[test]
+    fn a_frame_that_nobody_sees_leaves_the_edge_smoothing_of_the_window() {
+        let (shown, scan) = (Some(((), Some(1.))), Some(((), None)));
+        assert_eq!(frame_smoothing(shown, 0, |()| 8), (8, true));
+        // A redraw of the window after this one still takes eight samples.
+        assert_eq!(frame_smoothing(None, 8, |()| 0), (8, false));
+        assert_eq!(frame_smoothing(scan, 8, |()| 8), (8, false));
+        assert_eq!(frame_smoothing(shown, 8, |()| 0), (0, true));
     }
 
     #[test]
