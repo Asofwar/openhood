@@ -74,7 +74,8 @@ pub(super) struct Ended {
 }
 
 impl Ended {
-    pub(super) fn new(actor: &Actor, ticket: Option<&ActiveClip>) -> Box<Self> {
+    /// A clip that has `faded` leaves no pose, whatever its driver asked for.
+    pub(super) fn new(actor: &Actor, ticket: Option<&ActiveClip>, faded: bool) -> Box<Self> {
         let mut actor = Actor {
             events: None,
             ..actor.clone()
@@ -82,7 +83,8 @@ impl Ended {
         actor.seconds = actor
             .duration
             .map_or(actor.seconds, |end| actor.seconds.min(end));
-        let part = ticket.map(Part::from).unwrap_or_default();
+        let mut part = ticket.map(Part::from).unwrap_or_default();
+        part.holds_pose &= !faded;
         Box::new(Self { actor, part })
     }
 
@@ -454,7 +456,9 @@ impl AnimationTracks {
                 return Some(AnimationTrack { priority, root });
             }
             let track = new_track(priority, None, Some(link), queue);
-            let Some(fade) = live.fades.last() else {
+            // A clip that comes in from nothing is written as if it showed in
+            // full: what the original writes there is not established.
+            let Some(fade) = live.fades.last().filter(|fade| !fade.is_nothing()) else {
                 return Some(track);
             };
             if live.fades.len() > 1 {

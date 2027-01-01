@@ -654,3 +654,179 @@ fn the_last_events_of_an_overlapped_clip_do_not_depend_on_rounding() {
     }
     assert_eq!(lost, []);
 }
+
+/// The track of the face and the lengths of its graph, 0xF145720134D0738E.
+const FACE: u32 = 17_500;
+const FACIAL: f32 = 4. / 15.;
+const FACIAL_CHANGE: Change = Change {
+    enter: FACIAL,
+    leave: Some(FACIAL),
+    yields: false,
+};
+
+/// Of a clip that shows in full from its start.
+const FACIAL_LEAVE: Change = Change {
+    enter: 0.,
+    ..FACIAL_CHANGE
+};
+
+fn holding(change: Change) -> Arc<ActiveClip> {
+    Arc::new(ActiveClip {
+        change,
+        holds_pose: true,
+        ..ActiveClip::default()
+    })
+}
+
+/// A Sim whose body holds a pose of clip 1.
+fn standing() -> AnimationTracks {
+    let mut t = AnimationTracks::default();
+    t.hold(ROUTE_PRIORITY, clip_key(key(1)));
+    t
+}
+
+/// Clip `id` of half a second on the track of `priority`.
+fn start(t: &mut AnimationTracks, priority: u32, id: u64, turn: Turn, ticket: Arc<ActiveClip>) {
+    let clip = Actor {
+        paced: false,
+        ..actor(id, 1., false)
+    };
+    t.queue_sacs(priority, clip, turn, ticket);
+}
+
+/// The clips on a track with their weights.
+#[track_caller]
+fn weighs(t: &AnimationTracks, priority: u32, expected: &[(u64, f32)]) {
+    let samples = t.samples.iter().filter(|s| s.priority == priority);
+    let found = Vec::from_iter(samples.map(|s| (s.clip_instance, s.weight)));
+    let same = |(a, b): (&(u64, f32), &(u64, f32))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4;
+    let all = found.len() == expected.len() && found.iter().zip(expected).all(same);
+    assert!(all, "{found:?} instead of {expected:?}");
+}
+
+#[test]
+fn a_clip_on_an_empty_track_comes_in_over_the_tracks_below() {
+    for turn in [NOW, WAITS] {
+        let mut t = standing();
+        start(&mut t, FACE, 11, turn, ticket(FACIAL_CHANGE));
+        weighs(&t, FACE, &[(11, 0.)]);
+        t.advance(FACIAL / 2.);
+        weighs(&t, FACE, &[(11, 0.5)]);
+        weighs(&t, ROUTE_PRIORITY, &[(1, 1.)]);
+        t.advance(FACIAL / 2.);
+        weighs(&t, FACE, &[(11, 1.)]);
+    }
+}
+
+#[test]
+fn a_clip_that_nothing_follows_dies_away_before_its_end() {
+    for ticket in [ticket, holding] {
+        let mut t = standing();
+        start(&mut t, FACE, 11, NOW, ticket(FACIAL_LEAVE));
+        t.advance(0.5 - FACIAL);
+        weighs(&t, FACE, &[(11, 1.)]);
+        t.advance(FACIAL / 2.);
+        weighs(&t, FACE, &[(11, 0.5)]);
+        t.advance(FACIAL / 4.);
+        weighs(&t, FACE, &[(11, 0.25)]);
+        weighs(&t, ROUTE_PRIORITY, &[(1, 1.)]);
+        t.advance(FACIAL / 2.);
+        t.advance(0.01);
+        weighs(&t, FACE, &[]);
+        weighs(&t, ROUTE_PRIORITY, &[(1, 1.)]);
+    }
+}
+
+#[test]
+fn events_and_ends_do_not_know_of_a_change_to_or_from_nothing() {
+    let run = |change: Change| {
+        let mut t = standing();
+        t.queue_sacs(FACE, scripted(1.), NOW, ticket(change));
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            t.advance(0.0625);
+            seen.push((fired(&mut t), t.take_finished(), t.has(FACE)));
+        }
+        seen
+    };
+    assert_eq!(run(FACIAL_CHANGE), run(Change::default()));
+}
+
+#[test]
+fn only_a_length_and_a_track_below_let_a_clip_change_with_nothing() {
+    let whole = |mut t: AnimationTracks, priority, ticket| {
+        start(&mut t, priority, 11, NOW, ticket);
+        for _ in 0..8 {
+            weighs(&t, priority, &[(11, 1.)]);
+            t.advance(0.0625);
+        }
+    };
+    whole(standing(), FACE, ticket(Change::default()));
+    whole(AnimationTracks::default(), FACE, holding(FACIAL_CHANGE));
+    // The body of an object with a state machine.
+    let mut object = AnimationTracks::default();
+    object.hold(4, clip_key(key(1)));
+    whole(object, ROUTE_PRIORITY, holding(FACIAL_CHANGE));
+}
+
+#[test]
+fn a_clip_that_comes_while_another_dies_away_does_not_bring_it_back() {
+    let dying = || {
+        let mut t = standing();
+        start(&mut t, FACE, 11, NOW, ticket(FACIAL_LEAVE));
+        t.advance(0.5 - FACIAL);
+        t.advance(FACIAL / 2.);
+        weighs(&t, FACE, &[(11, 0.5)]);
+        t
+    };
+    // At once it takes over from the whole way out.
+    let mut t = dying();
+    start(&mut t, FACE, 12, NOW, ticket(FACIAL_CHANGE));
+    weighs(&t, FACE, &[(12, 0.), (11, 0.5)]);
+    t.advance(FACIAL / 4.);
+    weighs(&t, FACE, &[(12, 0.25), (11, 0.1875)]);
+    t.advance(FACIAL);
+    weighs(&t, FACE, &[(12, 1.)]);
+
+    // In its turn it waits for the end and comes in from nothing.
+    let mut t = dying();
+    start(&mut t, FACE, 12, WAITS, ticket(FACIAL_CHANGE));
+    t.advance(FACIAL / 4.);
+    weighs(&t, FACE, &[(11, 0.25)]);
+    t.advance(FACIAL / 4. + 1e-5);
+    weighs(&t, FACE, &[(11, 0.)]);
+    t.advance(FACIAL / 4.);
+    weighs(&t, FACE, &[(12, 0.25)]);
+    weighs(&t, ROUTE_PRIORITY, &[(1, 1.)]);
+}
+
+#[test]
+fn a_clip_is_left_alone_with_its_pose_once_the_tracks_below_are_gone() {
+    let mut t = standing();
+    start(&mut t, FACE, 11, NOW, ticket(FACIAL_LEAVE));
+    t.advance(0.5 - FACIAL);
+    t.advance(FACIAL + 1e-5);
+    weighs(&t, FACE, &[(11, 0.)]);
+    t.stop(ROUTE_PRIORITY);
+    t.advance(0.125);
+    weighs(&t, FACE, &[(11, 1.)]);
+}
+
+#[test]
+fn a_clip_that_comes_in_from_nothing_is_saved_whole() -> anyhow::Result<()> {
+    let _world: World = clips()?;
+    let mut t = AnimationTracks::default();
+    for (priority, id, change) in [(4, 1, Change::default()), (FACE, 2, FACIAL_CHANGE)] {
+        let mut clip = Actor::load(key(id), 1., false)?;
+        clip.paced = false;
+        t.queue_sacs(priority, clip, NOW, ticket(change));
+    }
+    t.advance(0.125);
+    weighs(&t, FACE, &[(clip_key(key(2)).instance, 0.46875)]);
+    let (loaded, lost) = reloaded(&t);
+    assert!(lost.is_empty(), "{lost:?}");
+    weighs(&loaded, FACE, &[(clip_key(key(2)).instance, 1.)]);
+    let sample = loaded.samples.iter().find(|s| s.priority == FACE);
+    assert_eq!(sample.map(|s| s.seconds), Some(0.125));
+    Ok(())
+}

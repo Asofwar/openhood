@@ -46,8 +46,8 @@ pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
 pub use terrain_paint::{TerrainPaintGpu, TerrainPaintLayer};
 pub use world_terrain::{
-    GpuFarTerrainAtlas, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
-    WorldTerrainNormalMaps, WorldTerrainPaint,
+    GpuFarTerrainAtlas, LampTile, LampTiles, WorldFarTerrainSource, WorldTerrainChunk,
+    WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
 };
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
@@ -774,10 +774,52 @@ pub struct GpuCube(BindGroup, TextureView);
 pub struct InstanceBuffer {
     buffer: Buffer,
     billboards: Option<Buffer>,
+    /// The light maps of the world that light the billboards at night.
+    lamp_map: Option<LampMap>,
     capacity: usize,
 }
 
+/// The light maps of a distant atlas, for the billboards on all its chunks.
+#[derive(Clone)]
+pub struct LampMap {
+    binding: BindGroup,
+    tiles: LampTiles,
+}
+
+impl LampMap {
+    /// Returns the chunks for [`Instance::with_lamp_tile`].
+    pub fn tiles(&self) -> &LampTiles {
+        &self.tiles
+    }
+}
+
 impl InstanceBuffer {
+    /// Sets the light maps that [`Instance::with_lamp_tile`] points into.
+    pub fn set_lamp_map(&mut self, map: Option<LampMap>) {
+        self.lamp_map = map;
+    }
+
+    /// Returns the light maps of [`Self::set_lamp_map`].
+    pub fn lamp_map(&self) -> Option<&LampMap> {
+        self.lamp_map.as_ref()
+    }
+
+    /// Chooses the program of billboards that reads the light maps, if there are any.
+    fn lit_billboards<'a>(
+        &self,
+        pass: &mut RenderPass<'_>,
+        plain: &'a RenderPipeline,
+        lit: Option<&'a RenderPipeline>,
+    ) -> &'a RenderPipeline {
+        match (&self.billboards, &self.lamp_map, lit) {
+            (Some(_), Some(map), Some(lit)) => {
+                pass.set_bind_group(3, &map.binding, &[]);
+                lit
+            }
+            _ => plain,
+        }
+    }
+
     /// Allocates only instance transforms for the given capacity.
     pub fn new(device: &Device, capacity: usize) -> Result<Self> {
         let size = Self::allocation_bytes(capacity, false)?;
@@ -785,6 +827,7 @@ impl InstanceBuffer {
         Ok(Self {
             buffer,
             billboards: None,
+            lamp_map: None,
             capacity,
         })
     }
@@ -2071,6 +2114,26 @@ impl PreviewRenderer {
             })
             .transpose()?;
         Ok(mesh.street_light.is_some())
+    }
+
+    /// Prepares the light maps of the distant atlas for billboards.
+    /// Returns nothing if the atlas has none.
+    pub fn lamp_map(&self, device: &Device, atlas: &GpuFarTerrainAtlas) -> Result<Option<LampMap>> {
+        // The tiles share the textures and the place of the lot, so any of them will do.
+        let Some((&origin, _)) = atlas.tiles.iter().find(|(_, tile)| tile.light_map) else {
+            return Ok(None);
+        };
+        let paint = terrain_paint::bind_far_tile(
+            device,
+            &self.terrain_paint_layout,
+            &self.far_tile_parameters,
+            atlas,
+            origin,
+        )?;
+        Ok(Some(LampMap {
+            binding: paint.binding,
+            tiles: atlas.lamp_tiles.clone(),
+        }))
     }
 
     /// Attaches installed reflective water to a static mesh with world XZ UVs and depth in normal X.

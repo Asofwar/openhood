@@ -8,7 +8,7 @@ use anyhow::{ensure, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::{
     wgpu, BakedLightPart, CameraView, EmissionPart, FullBrightPart, GpuCube, GpuImage, GpuMesh,
-    Instance, InstanceBatch, InstanceBuffer, MirrorMode, PlantDraw, PlantInstances,
+    Instance, InstanceBatch, InstanceBuffer, LampMap, MirrorMode, PlantDraw, PlantInstances,
     PreviewRenderer, RenderTarget, SceneInstances,
 };
 
@@ -501,9 +501,20 @@ impl LotObjectGpu {
             fixed.saturating_add(bytes) <= self.budget,
             "created instances exceed the lot object budget"
         );
-        self.buffer = InstanceBuffer::new(device, count)?;
+        let mut buffer = InstanceBuffer::new(device, count)?;
+        buffer.set_lamp_map(self.buffer.lamp_map().cloned());
+        self.buffer = buffer;
         self.capacity = count;
         Ok(())
+    }
+
+    /// Lights the pictures of trees at night by the light maps of the world.
+    pub(in crate::lot_data) fn set_lamp_map(&mut self, map: Option<LampMap>) {
+        self.buffer.set_lamp_map(map);
+    }
+
+    pub(in crate::lot_data) fn lamp_map(&self) -> Option<&LampMap> {
+        self.buffer.lamp_map()
     }
 
     /// The minimum shader tier has no reflections on objects.

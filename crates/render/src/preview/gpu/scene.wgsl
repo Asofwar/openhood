@@ -733,6 +733,9 @@ fn terrain_vertex(
     return output;
 }
 
+// LAMP_TILE_COLUMNS of the instances.
+const lamp_tile_columns = 1024u;
+
 struct WorldPaintSample {
     color: vec3<f32>,
     visibility_subtraction: f32,
@@ -996,6 +999,28 @@ fn street_glow(input: VertexOutput) -> vec3<f32> {
 @fragment
 fn shaded_street(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return scene_color_with_glow(input, front, street_glow(input));
+}
+
+// The same light on the picture of a tree. All chunks share the array of maps, so the
+// instance names its layer and the chunk under its root.
+fn billboard_glow(input: VertexOutput) -> vec3<f32> {
+    let lot = input.world.xz;
+    let world = (world_paint.transform.xy
+        + lot.x * world_paint.transform.zw + lot.y * world_paint.shape.xy) / 256.0;
+    let dx = dpdx(world);
+    let dy = dpdy(world);
+    if input.lamps.y >= 0.0 || sunlight.diffuse_probe.w <= 0.0 { return vec3(0.0); }
+    let chunk = u32(-input.lamps.y) - 1u;
+    let origin = vec2(f32(chunk % lamp_tile_columns), f32(chunk / lamp_tile_columns));
+    return lamp_glow(textureSampleGrad(
+        world_far_lights, world_composite_sampler,
+        clamp(world - origin, vec2(0.0), vec2(1.0)), u32(input.lamps.x), dx, dy,
+    ).rgb);
+}
+
+@fragment
+fn shaded_billboard(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return scene_color_with_glow(input, front, billboard_glow(input));
 }
 
 @fragment
