@@ -8,7 +8,7 @@ use super::{
     *,
 };
 use crate::save_handles::position_is_outside_on_lot;
-use oh_formats::catalog_wall;
+use oh_formats::{catalog_foundation, catalog_wall};
 
 const LEVEL: i32 = -1;
 
@@ -146,6 +146,142 @@ fn a_basement_is_a_room_with_walls_and_a_floor() -> Result<()> {
             2,
         )?;
         eprintln!("The basement lies at {at:?}, its middle at {point:?}");
+        Ok(())
+    })
+}
+
+/// The package with a pool put on the box or taken from it.
+fn pool(package: &Arc<Package>, at: [i32; 2], product: Option<Tgi>) -> Result<Arc<Package>> {
+    let mut work = work(package)?;
+    let level = work.water_level(LEVEL + 1)?;
+    for tile in box_at(at) {
+        work.deck(tile, level, 15, product)?;
+    }
+    work.finish()?
+        .context("no change of the pool")?
+        .staged(package)
+}
+
+fn dug(package: &Arc<Package>, at: [i32; 2], enabled: bool) -> Result<Arc<Package>> {
+    let change = dig(package, at, enabled)?.finish()?;
+    change.context("no change of the basement")?.staged(package)
+}
+
+/// The products of the walls on the side of the box with the lower x.
+fn side(package: &Arc<Package>, [x, z]: [i32; 2]) -> Result<Vec<Option<Tgi>>> {
+    let standing = work(package)?.standing(LEVEL)?;
+    let ends = (z..z + SIDE).map(|z| [[2 * x, 2 * z], [2 * x, 2 * z + 2]]);
+    let walls = ends.map(|[a, b]| standing.get(&rooms::ordered(a, b)).copied().flatten());
+    Ok(walls.collect())
+}
+
+/// A basement and the place of a pool that touches it.
+struct Neighbours {
+    water: Tgi,
+    at: [i32; 2],
+    next: [i32; 2],
+    /// The lot with only the basement, and with only the pool.
+    pit: Arc<Package>,
+    alone: Arc<Package>,
+    /// The walls between both that belong to the basement and to the pool.
+    own: Vec<Option<Tgi>>,
+    rim: Vec<Option<Tgi>>,
+}
+
+fn with_neighbours(test: impl FnOnce(Neighbours) -> Result<()>) -> Result<()> {
+    in_town(|package| {
+        let vfs = crate::resources::player_vfs()?;
+        let water = vfs.iter_type(catalog_foundation::TYPE).find(|entry| {
+            let data = vfs.read(entry);
+            data.is_ok_and(|data| catalog_foundation::kind(&data) == Ok(pools::POOL))
+        });
+        let water = water.context("no pool")?.tgi();
+        let size = work(package)?.size.map(|n| n as i32);
+        let mut corners =
+            (8..size[0] - 2 * SIDE - 1).flat_map(|x| (8..size[1] - SIDE - 1).map(move |z| [x, z]));
+        let old = if work(package)?.levels[0] <= LEVEL {
+            walls(package)?
+        } else {
+            0
+        };
+        // Two boxes in solid ground, each of which gets a whole wall.
+        let (at, next, pit) = corners
+            .find_map(|at| {
+                let next = [at[0] + SIDE, at[1]];
+                let pit = dug(package, at, true).ok()?;
+                let both = dug(&pit, next, true).ok()?;
+                let counts = [walls(&pit).ok()?, walls(&both).ok()?];
+                (counts == [old + 16, old + 24]).then_some((at, next, pit))
+            })
+            .context("no place")?;
+        let own = vec![
+            Some(Tgi {
+                type_id: catalog_wall::TYPE,
+                group: 0,
+                instance: catalog_wall::BASEMENT,
+            });
+            SIDE as usize
+        ];
+        let alone = pool(package, next, Some(water))?;
+        let rim = side(&alone, next)?;
+        assert!(rim.iter().all(|wall| wall.is_some()) && rim != own);
+        test(Neighbours {
+            water,
+            at,
+            next,
+            pit,
+            alone,
+            own,
+            rim,
+        })
+    })
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+fn a_pool_built_against_a_basement_stays_closed_without_it() -> Result<()> {
+    with_neighbours(|lot| {
+        let (at, next) = (lot.at, lot.next);
+        let both = pool(&lot.pit, next, Some(lot.water))?;
+        assert_eq!(side(&both, next)?, lot.own);
+        let layer = work(&both)?.layer(LEVEL)? as i32;
+        let filled = dug(&both, at, false)?;
+        assert_eq!(side(&filled, next)?, lot.rim);
+        assert!(room(&filled, next, layer)?.is_some_and(|id| id != 0));
+        assert_eq!(room(&filled, at, layer)?, Some(0));
+        // The same when its own ground is dug too.
+        assert_eq!(side(&dug(&both, next, true)?, next)?, lot.rim);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+fn a_basement_dug_against_a_pool_stays_closed_without_it() -> Result<()> {
+    with_neighbours(|lot| {
+        let (at, next) = (lot.at, lot.next);
+        let both = dug(&lot.alone, at, true)?;
+        assert_eq!(side(&both, next)?, lot.rim);
+        let layer = work(&both)?.layer(LEVEL)? as i32;
+        let dry = pool(&both, next, None)?;
+        assert_eq!(side(&dry, next)?, lot.own);
+        assert!(room(&dry, at, layer)?.is_some_and(|id| id != 0));
+        assert_eq!(room(&dry, next, layer)?, Some(0));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+fn a_basement_below_the_deepest_level_is_free() -> Result<()> {
+    in_town(|package| {
+        let mut work = work(package)?;
+        assert!(work.dig_to(-5).is_err());
+        for tile in box_at([8, 8]) {
+            work.basement(tile, -5, true)?;
+        }
+        let change = work.finish()?.context("no mark")?;
+        assert_eq!(price(&change, package)?, 0.);
         Ok(())
     })
 }

@@ -1,12 +1,17 @@
 //! A basement is a room under the ground. The engine puts a wall of its own
 //! product between dug and solid ground and a floor on the bottom.
 
-use super::{bytes, lot, rooms, types, walls, BTreeMap, BTreeSet, Context, Result, Tgi, Workspace};
+use super::{
+    bytes, lot,
+    platforms::{decks as decks_of, edges, Kinds},
+    pools::{wall_around, POOL},
+    rooms, types, walls, BTreeMap, BTreeSet, Context, Result, Tgi, Workspace,
+};
 use crate::{design::swap, save_handles::WALL_QUERY_GRAPH_GROUP};
 use lot::floors::{basement_mask_key, deck_foundation_key, DeckFoundationLayer, FloorMask};
 use oh_formats::catalog_wall;
 
-const WALL: Tgi = Tgi {
+pub(super) const WALL: Tgi = Tgi {
     type_id: catalog_wall::TYPE,
     group: 0,
     instance: catalog_wall::BASEMENT,
@@ -49,6 +54,33 @@ impl Workspace {
         Ok(standing)
     }
 
+    /// A stream with the changes of the edit so far.
+    fn current(&self, key: Tgi) -> Result<Option<Vec<u8>>> {
+        match self.streams.get(&key) {
+            Some(raw) => Ok(Some(raw.clone())),
+            None => self.saved(key),
+        }
+    }
+
+    /// The edges between dug and solid ground on a level.
+    pub(super) fn ground_edges(&self, level: i32) -> Result<BTreeSet<rooms::Edge>> {
+        let raw = self.current(basement_mask_key(self.lot))?;
+        let (Some(raw), Ok(below)) = (raw, u32::try_from(-1 - level)) else {
+            return Ok(BTreeSet::new());
+        };
+        let mask = FloorMask::parse_basement(&raw)?;
+        let [width, depth, _] = mask.dimensions();
+        let mut dug = BTreeMap::new();
+        for x in 0..i32::try_from(width)? {
+            for z in 0..i32::try_from(depth)? {
+                let sectors = mask.sectors([x, z], below).unwrap_or(0);
+                let sectors = (0..4).filter(|sector| sectors & (1 << sector) != 0);
+                dug.extend(sectors.map(|sector| ((x, z, sector), 0)));
+            }
+        }
+        Ok(edges(&dug).into_keys().collect())
+    }
+
     /// Brings the walls and the floor up to the tiles that the edit dug or
     /// filled. A level that the lot could not get has only its mask.
     pub(super) fn finish_basement(&mut self) -> Result<()> {
@@ -65,8 +97,12 @@ impl Workspace {
         // `BasementFloor` and the finish of the walls have no designs to paint.
         let painted = |floor| swap::preset(2, floor, u32::MAX).is_some();
         let floor = floor.map(|floor| (floor, painted(floor)));
-        let decks = self.saved(deck_foundation_key(self.lot))?;
-        let decks = decks.as_deref().map(DeckFoundationLayer::parse);
+        let raw_decks = self.current(deck_foundation_key(self.lot))?;
+        let pools = match &raw_decks {
+            Some(raw) => decks_of(raw, POOL, &mut Kinds::default())?,
+            None => BTreeMap::new(),
+        };
+        let decks = raw_decks.as_deref().map(DeckFoundationLayer::parse);
         let decks = decks.transpose()?;
         let levels: BTreeSet<i32> = tiles.iter().map(|&(level, _)| level).collect();
         for level in levels {
@@ -82,6 +118,7 @@ impl Workspace {
                 sectors & (1 << sector) != 0
             };
             let standing = self.standing(level)?;
+            let pools = pools.get(&layer).map(edges).unwrap_or_default();
             let mut edits = BTreeMap::new();
             for &(_, at) in tiles.iter().filter(|(of, _)| *of == level) {
                 let [x, z] = at.map(|n| n as i32);
@@ -94,11 +131,19 @@ impl Workspace {
                 let across = DIAGONALS.map(|ends| (ends, false));
                 for (ends, wanted) in sides.into_iter().chain(across) {
                     let [a, b] = ends.map(|[dx, dz]| [x + dx, z + dz]);
-                    let stands = standing.get(&rooms::ordered(a.map(|n| 2 * n), b.map(|n| 2 * n)));
+                    let edge = rooms::ordered(a.map(|n| 2 * n), b.map(|n| 2 * n));
+                    let stands = standing.get(&edge);
                     if wanted && stands.is_none() {
                         edits.insert([a, b], Some(WALL));
                     } else if !wanted && stands == Some(&Some(WALL)) {
-                        edits.insert([a, b], None);
+                        // A pool built against the basement has no wall of its own there.
+                        match pools.get(&edge).map(|&product| wall_around(product)) {
+                            None => _ = edits.insert([a, b], None),
+                            Some(Ok(wall)) => _ = edits.insert([a, b], Some(wall)),
+                            Some(Err(error)) => {
+                                eprintln!("A pool keeps the wall of its basement: {error:#}");
+                            }
+                        }
                     }
                 }
                 let decks = decks
@@ -107,12 +152,21 @@ impl Workspace {
                 self.basement_floor(at, level, dug, floor, decks)?;
             }
             for ([a, b], product) in edits {
-                self.walls.push(walls::Segment {
-                    a,
-                    b,
-                    floor: level,
-                    product,
-                });
+                let floor = level;
+                let mut put = |product| {
+                    self.walls.push(walls::Segment {
+                        a,
+                        b,
+                        floor,
+                        product,
+                    });
+                };
+                // A new edge gets the finish of its own product.
+                if let Some(wall) = product.filter(|&wall| wall != WALL) {
+                    put(None);
+                    self.basin.walls.insert(wall);
+                }
+                put(product);
             }
         }
         Ok(())

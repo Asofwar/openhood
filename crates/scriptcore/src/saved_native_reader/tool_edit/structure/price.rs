@@ -190,17 +190,27 @@ impl Change {
         Ok(parts(roofs, RETURNED, price, |_, _| 0.))
     }
 
-    /// Digging has a rate of its own, and the floor comes on top of it.
+    /// Digging has a rate of its own, and the floor comes on top of it. The
+    /// mask also marks tiles that no level could be put under: they are free.
     fn basements(&self) -> Result<f32> {
         let key = floors::basement_mask_key(self.lot);
         if !self.streams.iter().any(|stream| stream.key == key) {
             return Ok(0.);
         }
         let [old, new] = self.versions(key)?;
+        let Some(raw) = &new else {
+            return Ok(0.);
+        };
+        let [width, depth, _] = floors::FloorMask::parse_basement(raw)?.dimensions();
+        let [before, after] = self.pair(types::LDES, 0)?;
+        let description = after.or(before).context("missing lot descriptor")?;
+        let lowest = lot::parse_description(&description)?.level_range[0];
+        let levels = usize::try_from(-lowest).unwrap_or(0);
+        let there = levels * width as usize * depth as usize;
         // The mask of a new level has no older layer to compare with.
         let old = grid(&old).iter().copied().chain(std::iter::repeat(0));
         let (mut dug, mut filled) = (0, 0);
-        for (old, &new) in old.zip(grid(&new)) {
+        for (old, &new) in old.zip(grid(&new)).take(there) {
             dug += (new & !old & 15).count_ones();
             filled += (old & !new & 15).count_ones();
         }

@@ -4,7 +4,7 @@
 use anyhow::ensure;
 
 use super::{
-    bytes, lot,
+    basement, bytes, lot,
     platforms::{decks, edges, Decks, Kinds, Sector},
     rooms, types, walls, BTreeMap, BTreeSet, Context, Result, Tgi, Workspace,
 };
@@ -24,7 +24,7 @@ const CURVE_ROW: usize = 27;
 
 /// The catalog wall around a foundation, which has the same instance. The
 /// deck grid holds only the low half of that.
-fn wall_around(product: i32) -> Result<Tgi> {
+pub(super) fn wall_around(product: i32) -> Result<Tgi> {
     let vfs = crate::resources::player_vfs()?;
     let instance = vfs
         .iter_type(catalog_foundation::TYPE)
@@ -61,7 +61,7 @@ pub(super) struct Basin {
     /// Every sector that lost its bottom.
     bare: BTreeMap<u32, Cells>,
     /// The products of the walls that it put up.
-    walls: BTreeSet<Tgi>,
+    pub(super) walls: BTreeSet<Tgi>,
     /// The covering on the bottom of a new basement, which is paid for.
     lined: BTreeMap<(Tgi, u32), Cells>,
 }
@@ -244,11 +244,16 @@ impl Workspace {
                 continue;
             }
             let standing = self.standing(level)?;
+            let ground = self.ground_edges(level)?;
             let [old, new] = [old, new].map(|area| edges(&area));
             for (&ends, &product) in &old {
                 let wall = wall_around(product)?;
                 if !new.contains_key(&ends) && standing.get(&ends) == Some(&Some(wall)) {
                     self.pool_side(ends, level, None)?;
+                    // A basement dug against the pool shared its wall.
+                    if ground.contains(&ends) {
+                        self.pool_side(ends, level, Some(basement::WALL))?;
+                    }
                 }
             }
             for (&ends, &product) in &new {
