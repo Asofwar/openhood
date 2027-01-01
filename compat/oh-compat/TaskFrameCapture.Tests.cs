@@ -11,6 +11,12 @@ using Mono.Cecil;
 using Mono.Cecil.Cil;
 using OpenHood.Compat;
 
+namespace Sims3.Gameplay.ActorSystems
+{
+    [Flags]
+    public enum ReactionSpeed { ImmediateWithoutOverlay = 2, NowOrLater = 5 }
+}
+
 namespace ScriptCore
 {
     public struct TaskFieldReference { public int mFrameIndex, mFieldIndex; }
@@ -224,6 +230,32 @@ public sealed class GestureAct : Act
         bool played = Cheer();
         Log += "g";
         return played;
+    }
+}
+
+// A reaction of a Sim, whose speed decides whether the interaction that asks for it waits.
+[Serializable]
+public sealed class ReactionAct : Act
+{
+    private bool PlayReaction(int kind, Sims3.Gameplay.ActorSystems.ReactionSpeed speed)
+    {
+        if ((speed & Sims3.Gameplay.ActorSystems.ReactionSpeed.ImmediateWithoutOverlay) != 0)
+            Sims3.SimIFace.Simulator.Sleep(20);
+        return true;
+    }
+    public bool Queue() { return PlayReaction(1, Sims3.Gameplay.ActorSystems.ReactionSpeed.NowOrLater); }
+    private bool Choose(bool now)
+    {
+        return PlayReaction(1, now ? Sims3.Gameplay.ActorSystems.ReactionSpeed.ImmediateWithoutOverlay
+            : Sims3.Gameplay.ActorSystems.ReactionSpeed.NowOrLater);
+    }
+    public override bool Run()
+    {
+        PlayReaction(1, Sims3.Gameplay.ActorSystems.ReactionSpeed.ImmediateWithoutOverlay);
+        Log += "r";
+        Choose(true);
+        Log += "c";
+        return Queue();
     }
 }
 
@@ -868,12 +900,16 @@ public static class TaskFrameCaptureTests
         using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
         {
             var methods = assembly.MainModule.GetType("ScriptCore.TaskControl").Methods;
-            Func<string, bool> captured = name => assembly.MainModule.GetType("GestureAct").Methods
+            Func<string, string, bool> capturedIn = (type, name) => assembly.MainModule.GetType(type).Methods
                 .Single(m => m.Name == name).Body.Instructions.Any(i => i.OpCode == OpCodes.Call
                     && ((MethodReference)i.Operand).DeclaringType.Name == "TaskFrameCapture");
+            Func<string, bool> captured = name => capturedIn("GestureAct", name);
             Require(captured("Cheer"), "a gesture that can wait");
             Require(!captured("Greet"), "the short form that most of the game calls stays as it was");
             Require(captured("Run"), "and its caller, which waits with it");
+            Require(capturedIn("ReactionAct", "Run"), "a reaction that runs inside its caller");
+            Require(capturedIn("ReactionAct", "Choose"), "a reaction whose speed is chosen before the call");
+            Require(!capturedIn("ReactionAct", "Queue"), "a reaction that is queued stays as it was");
             foreach (var import in methods.Where(m => m.IsPInvokeImpl))
                 Require(import.Parameters.Count(p => p.MarshalInfo is CustomMarshalInfo) == 1, "opaque context or method");
             Require(methods.Single(m => m.Name == "GetTaskContext").Body.Instructions.Any(i => i.OpCode == OpCodes.Stobj),
@@ -938,6 +974,7 @@ public static class TaskFrameCaptureTests
         Kept(loaded, "NarrowAct", 1, "[4294967295,65535,255,-1,65535,True]");
         Kept(loaded, "OverridingAct", 1, "[o]");
         Kept(loaded, "GestureAct", 1, "[g]");
+        Kept(loaded, "ReactionAct", 2, "[rc]");
         // The same with a new process after every save.
         KeptByFile("DelegateAct", 3, "[sFast0sFast1sFast2]");
         KeptByFile("RestAct", 2, "[rr]");
