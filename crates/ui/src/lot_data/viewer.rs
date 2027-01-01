@@ -3907,6 +3907,10 @@ impl OpenLot {
                 pictures.truncate(index);
                 pictures.push(RenderTarget::new(gpu.0, target.size));
             }
+            let reflected_particles = particles
+                .map(|particles| particles.reflected(gpu.0, view))
+                .transpose()?
+                .flatten();
             // Submitted before the next view puts its instances into the
             // shared buffers.
             renderer.draw_with_effects(
@@ -3928,6 +3932,7 @@ impl OpenLot {
                     },
                     oh_render::preview::SceneEffects {
                         burnt: &burnt,
+                        reflected_particles: reflected_particles.as_ref(),
                         fallback: fallback.as_deref(),
                         water_seconds,
                         ..Default::default()
@@ -4106,6 +4111,7 @@ impl OpenLot {
                 oh_render::preview::SceneEffects {
                     burnt: &burnt,
                     particles,
+                    reflected_particles: None,
                     indicators: &indicators,
                     precipitation: falls
                         .then(|| self.rain.draw(&precipitation, &rain_cover))

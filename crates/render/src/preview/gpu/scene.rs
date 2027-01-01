@@ -31,8 +31,8 @@ pub use occults::OccultSurface;
 pub(super) use occults::{garment_layout, Occult};
 mod particles;
 pub use particles::{
-    ParticleBlend, ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
-    ParticleVelocityBasis,
+    ParticleAlign, ParticleBlend, ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass,
+    ParticleSprite, ParticleVelocityBasis, ReflectedParticles,
 };
 mod plants;
 pub(super) use plants::PlantPass;
@@ -175,6 +175,8 @@ enum TerrainShadow<'r> {
 pub struct SceneEffects<'a> {
     pub burnt: &'a [&'a BurntFloor],
     pub particles: Option<&'a ParticlePass>,
+    /// The particles of the view of a mirror, instead of `particles`.
+    pub reflected_particles: Option<&'a ReflectedParticles<'a>>,
     pub indicators: &'a [IndicatorDraw<'a>],
     pub precipitation: Option<super::PrecipitationDraw<'a>>,
     pub fallback: Option<&'a GpuCube>,
@@ -943,6 +945,9 @@ impl SceneRenderer {
             if let Some(particles) = effects.particles.filter(|_| !refract) {
                 particles.draw(&mut pass, sprites, None)?;
             }
+            if let Some(particles) = effects.reflected_particles.filter(|_| !refract) {
+                particles.draw(&mut pass, sprites)?;
+            }
         }
         if refract {
             let yaw = [world_sin, world_cos];
@@ -1051,6 +1056,9 @@ impl SceneRenderer {
                     snapshot: background,
                 });
                 particles.draw(&mut pass, sprites, fluid.as_ref())?;
+            }
+            if let Some(particles) = effects.reflected_particles {
+                particles.draw(&mut pass, sprites)?;
             }
         }
         if let Some(particles) = effects.particles {
