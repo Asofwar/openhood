@@ -64,6 +64,13 @@ pub(super) fn load_near_lights(library: &libloading::Library) -> Result<VisitLot
     Ok(*visit)
 }
 
+pub(super) fn load_ground_lights(library: &libloading::Library) -> Result<VisitLotLightsV1> {
+    // SAFETY: The visitor has the same lifetime as the other frame exports.
+    let visit = unsafe { library.get::<VisitLotLightsV1>(b"oh_saved_visit_ground_lights_v1") }
+        .context("find the visitor of the lights on the ground")?;
+    Ok(*visit)
+}
+
 pub(super) fn read_lights(visit: VisitLotLightsV1, lot: u64) -> Result<Vec<LiveLight>> {
     let mut lights = Vec::<LiveLight>::new();
     let count = visit(
