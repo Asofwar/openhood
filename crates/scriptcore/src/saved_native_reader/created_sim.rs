@@ -298,6 +298,7 @@ mod tests {
                 allow_hiding: true,
                 model_flags: 0,
                 lite: None,
+                stays_afar: false,
                 sim_pose: false,
                 realtime: false,
             },
