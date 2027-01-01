@@ -138,7 +138,10 @@ impl Stage {
     /// Opens a lot of any saved or installed world.
     pub fn open_lot(world: &str, lot: &str, budget: usize) -> Result<Self> {
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("OPENHOOD_GAME_DIR")?;
-        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        // `WGPU_BACKEND` chooses the driver path, as in the game.
+        descriptor.backends = wgpu::Backends::from_env().unwrap_or(descriptor.backends);
+        let gpu = wgpu::Instance::new(descriptor);
         let adapter = pollster::block_on(gpu.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
