@@ -675,7 +675,7 @@ impl SceneRenderer {
         }
         let lighting =
             self.resources
-                .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
+                .lighting_for_scene(device, terrain.map(|(_, view)| view), probe);
         let sky = camera.sky_gradient().map(|gradient| {
             let sky = self.resources.sky(device);
             let shown = sky.write(queue, camera, gradient);

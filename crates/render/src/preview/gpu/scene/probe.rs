@@ -606,7 +606,10 @@ impl SceneRenderer {
         );
         let lighting = hour.map_or_else(
             || Cow::Borrowed(&self.resources.lighting),
-            |(_, cube)| self.resources.lighting_for_scene(device, None, Some(cube)),
+            |_| {
+                self.resources
+                    .lighting_for_scene(device, None, Some(&*probe))
+            },
         );
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Exterior reflection face"),

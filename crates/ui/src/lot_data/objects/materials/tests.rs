@@ -252,6 +252,7 @@ fn a_material_state_with_another_colour_makes_a_batch_of_its_own() -> Result<()>
         let wilted = oh_formats::rcol::DiffuseUse {
             color: [0.5; 3],
             cutoff: 0.,
+            shine: None,
         };
         lod.diffuse_uses.states = vec![(STATE, 0, Some(wilted))];
     })?;
