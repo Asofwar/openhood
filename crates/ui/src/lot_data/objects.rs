@@ -18,8 +18,8 @@ use oh_formats::{
     types,
 };
 use oh_render::preview::{
-    CameraView, Instance, MipLevels, MirrorGlass, ObjectLamp, PrecipitationDraw, PreparedTexture,
-    ViewFrustum, MAX_OBJECT_LAMPS, SHADOWLESS,
+    CameraView, Instance, LampTiles, MipLevels, MirrorGlass, ObjectLamp, PrecipitationDraw,
+    PreparedTexture, ViewFrustum, MAX_OBJECT_LAMPS, SHADOWLESS,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
@@ -1039,6 +1039,21 @@ impl LotObjects {
             }
             let span = add_lamps(list, &placement.lamps);
             instance.transform = instance.transform.with_lamps(span);
+        }
+    }
+
+    /// Lights the pictures of trees outdoors at night by the light maps of the world,
+    /// as the original does. It gives them no list of lamps.
+    pub(super) fn apply_lamp_tiles(&self, frame: &mut ObjectFrame, tiles: &LampTiles) {
+        for instance in (frame.groups.iter_mut()).flat_map(|group| &mut group.instances) {
+            let placement = &self.placements[instance.placement_index];
+            if placement.in_room || !instance.transform.uses_billboard_frames() {
+                continue;
+            }
+            let [x, _, z] = placement.transform.transform_point([0.; 3]);
+            if let Some(tile) = tiles.at([x, z]) {
+                instance.transform = instance.transform.with_lamp_tile(tile);
+            }
         }
     }
 
@@ -3003,6 +3018,30 @@ mod tests {
         assert_eq!(lamps(&mut frame, &mut objects, 2, false).0, 0);
         objects.placements[0].in_room = true;
         assert_eq!(lamps(&mut frame, &mut objects, 3, true).0, 0);
+
+        // The picture of a tree takes the light map under it instead.
+        let axes = [[1., 0.], [0., 1.]];
+        let tiles = LampTiles::new([512., 256.], axes, [([512, 256], 4)]);
+        let elsewhere = LampTiles::new([512., 256.], axes, [([0, 256], 4)]);
+        let plain = objects.placements[0].transform;
+        let tree = plain.with_billboard_frames([0.; 4], [0.; 4], 0., 0.3);
+        let tile = tiles.at([x, z]).expect("the chunk of the lot");
+        let mut lit = |objects: &LotObjects, from: Instance, tiles| {
+            frame.groups[0].instances[0].transform = from;
+            objects.apply_lamp_tiles(&mut frame, tiles);
+            format!("{:?}", frame.groups[0].instances[0].transform)
+        };
+        assert_eq!(
+            lit(&objects, tree, &tiles),
+            format!("{tree:?}"),
+            "in a room"
+        );
+        objects.placements[0].in_room = false;
+        let wanted = tree.with_lamp_tile(tile);
+        assert_ne!(format!("{wanted:?}"), format!("{tree:?}"));
+        assert_eq!(lit(&objects, tree, &tiles), format!("{wanted:?}"));
+        assert_eq!(lit(&objects, tree, &elsewhere), format!("{tree:?}"));
+        assert_eq!(lit(&objects, plain, &tiles), format!("{plain:?}"));
         Ok(())
     }
 
