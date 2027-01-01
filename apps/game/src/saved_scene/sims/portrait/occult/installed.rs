@@ -39,18 +39,23 @@ fn a_studio_shines_warm_on_gray_cloth() -> Result<()> {
     let validation = render
         .device
         .push_error_scope(wgpu::ErrorFilter::Validation);
-    let paint = |color: [u8; 4]| PreparedTexture {
-        size: [4; 2],
-        row_pitch: 16,
+    // A chessboard of these two colors with fields of one texel.
+    let paint = |side: u32, colors: [[u8; 4]; 2]| PreparedTexture {
+        size: [side; 2],
+        row_pitch: side * 4,
         layout: PixelLayout::Rgba8,
-        data: color.repeat(16),
+        data: (0..side * side)
+            .flat_map(|i| colors[((i % side + i / side) % 2) as usize])
+            .collect(),
     };
-    // A square that faces the camera, with a layer of this color on the skin.
-    let shows = |over: [u8; 4], shader: &str| -> Result<[f32; 3]> {
+    // A square that faces the camera, with a layer of these colors on the skin.
+    let shows = |side: u32, over: [[u8; 4]; 2], shader: &str| -> Result<[f32; 3]> {
+        // The middle of the square is the middle of a texel.
+        let [low, high] = [0., 1.].map(|edge| edge + 0.5 / side as f32);
         let square = prepare_mesh(&Mesh {
             positions: vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
             normals: vec![[0., 0., 1.]; 4],
-            uvs: vec![[0.5; 2]; 4],
+            uvs: vec![[low, low], [high, low], [high, high], [low, high]],
             indices: vec![0, 1, 2, 0, 2, 3],
             parts: vec![MeshPart {
                 name: 0,
@@ -73,9 +78,9 @@ fn a_studio_shines_warm_on_gray_cloth() -> Result<()> {
         };
         let recipe = Recipe {
             slot,
-            base: &paint([128, 128, 128, 255]),
+            base: &paint(side, [[128, 128, 128, 255]; 2]),
             layers: &[Layer {
-                image: Some(&paint(over)),
+                image: Some(&paint(side, over)),
                 mask: None,
                 opacity: 1.,
             }],
@@ -99,16 +104,30 @@ fn a_studio_shines_warm_on_gray_cloth() -> Result<()> {
             (f32::from(pixel[i]) / 255.).powf(2.2)
         }))
     };
-    let cloth = shows([128, 128, 128, 255], "SimSkin")?;
+    let gray = [[128, 128, 128, 255]; 2];
+    let cloth = shows(4, gray, "SimSkin")?;
     assert!((cloth[0] / cloth[1] - 1.19).abs() < 0.02, "{cloth:?}");
     assert!((cloth[1] / cloth[2] - 1.).abs() < 0.02, "{cloth:?}");
-    let skin = shows([0; 4], "SimSkin")?;
+    let skin = shows(4, [[0; 4]; 2], "SimSkin")?;
     for (i, tint) in [1.12, 0.96, 0.92].into_iter().enumerate() {
         let ratio = skin[i] / cloth[i];
         assert!((ratio - tint).abs() < 0.02, "{ratio} for {tint}");
     }
-    let eyes = shows([128, 128, 128, 255], "SimEyes")?;
+    let eyes = shows(4, gray, "SimEyes")?;
     assert!((eyes[0] / eyes[1] - 1.177).abs() < 0.02, "{eyes:?}");
+    // A small picture shows the mean of a fine pattern and not single texels.
+    // Black and white have this gray as their mean in linear light.
+    let fine = [[0, 0, 0, 255], [255; 4]];
+    for shader in ["SimSkin", "SimEyes"] {
+        let mean = shows(128, [[188, 188, 188, 255]; 2], shader)?;
+        let pattern = shows(128, fine, shader)?;
+        for (got, wanted) in pattern.into_iter().zip(mean) {
+            assert!(
+                (got / wanted - 1.).abs() < 0.05,
+                "{shader}: {pattern:?} for {mean:?}"
+            );
+        }
+    }
     finish_gpu_work(&render.device, validation)
 }
 
