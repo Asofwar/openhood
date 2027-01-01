@@ -223,9 +223,9 @@ fn reach_from(view: SavedCameraView) -> [f32; 2] {
     bounds_from(view).distances
 }
 
-fn bounds_from(view: SavedCameraView) -> crate::saved_camera::CameraBoundsV4 {
-    let mut bounds = crate::saved_camera::CameraBoundsV4::default();
-    let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v4(
+fn bounds_from(view: SavedCameraView) -> crate::saved_camera::CameraBoundsV5 {
+    let mut bounds = crate::saved_camera::CameraBoundsV5::default();
+    let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v5(
         Some(&view),
         Some(&mut bounds),
     );
@@ -234,28 +234,36 @@ fn bounds_from(view: SavedCameraView) -> crate::saved_camera::CameraBoundsV4 {
 }
 
 #[test]
-fn the_edge_of_the_screen_follows_its_option() {
+fn only_the_edge_of_the_screen_follows_its_option() {
     use crate::device_config::state::set_property;
     mounted(|| {
         let mut tuning = profile();
-        (tuning[6], tuning[7], tuning[43]) = (3.5, 10., 50.);
+        (tuning[0], tuning[1]) = (3.5, 10.);
+        (tuning[40], tuning[43]) = (0.015, 50.);
         camera::load_tuning(0, Some(Some(tuning)), 1);
         let near = SavedCameraView {
             eye: [0., 0., 2.],
             target: [0.; 3],
         };
-        for (option, edge) in [(0, [0.; 2]), (1, [3.5, 10.]), (0, [0.; 2])] {
+        let walk = || {
+            let bounds = bounds_from(near);
+            (bounds.walk, bounds.edge)
+        };
+        let main = [3.5, 10., 1., 0.015];
+        for option in [0, 1, 0] {
             set_property(Some("EdgeScrolling".into()), option);
-            assert_eq!(bounds_from(near).edge, edge);
+            assert_eq!(walk(), (main, option as u32));
         }
-        // The rule is one of the main camera: a photo and a flight have none.
+        // The rule is one of the main camera. The ones of a photo and a flight
+        // are unknown: the keys keep our speeds there, and the edge has none.
         set_property(Some("EdgeScrolling".into()), 1);
-        let edges = [5, 6, camera::MAIN_CONTROLLER].map(|kind| {
+        let walks = [5, 6, camera::MAIN_CONTROLLER].map(|kind| {
             camera::controller::select(kind);
-            bounds_from(near).edge
+            walk()
         });
         set_property(Some("EdgeScrolling".into()), 0);
-        assert_eq!(edges, [[0.; 2], [0.; 2], [3.5, 10.]]);
+        let ours = ([6., 16., 1., 0.], 0);
+        assert_eq!(walks, [ours, ours, (main, 1)]);
     });
 }
 

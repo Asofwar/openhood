@@ -142,17 +142,19 @@ pub(in crate::saved_native_reader) fn wheel(t: &[f32]) -> Option<[f32; 3]> {
         .then_some(wheel)
 }
 
-/// How fast the mouse at the edge of the screen moves a view at `distance`,
-/// alone and with Shift, in metres a second.
-pub(in crate::saved_native_reader) fn edge(t: &[f32], distance: f32) -> Option<[f32; 2]> {
-    if t.len() != 95 || t[49] <= 0. || t[52] <= t[49] {
+/// How the player walks a view at `distance`, see `CameraBoundsV5::walk`.
+///
+/// The speeds are those of the keyboard. The edge of the screen has its own, 6
+/// and 7. They are the same in the installed game, and we take them as equal.
+pub(in crate::saved_native_reader) fn walk(t: &[f32], distance: f32) -> Option<[f32; 4]> {
+    if t.len() != 95 || t[49] <= 0. || t[52] <= t[49] || t[40] >= 1. {
         return None;
     }
     let growth = (t[43] - 1.) / (t[52] - t[49]);
-    let edge = [t[6], t[7]].map(|speed| speed * (1. + growth * (distance - t[49])));
-    edge.iter()
+    let walk = [t[0], t[1], 1. + growth * (distance - t[49]), t[40]];
+    walk.iter()
         .all(|v| v.is_finite() && *v > 0.)
-        .then_some(edge)
+        .then_some(walk)
 }
 
 /// Returns whether the player has left the followed object, and an arrival at
@@ -292,9 +294,10 @@ mod tests {
 
     /// The tuning of the installed game.
     #[test]
-    fn the_edge_of_the_screen_moves_a_far_view_faster() {
+    fn a_walk_moves_a_far_view_faster() {
         let mut t = [0.; 95];
-        (t[6], t[7], t[43], t[49], t[52]) = (3.5, 10., 50., 3.125, 750.);
+        (t[0], t[1], t[40]) = (3.5, 10., 0.015);
+        (t[43], t[49], t[52]) = (50., 3.125, 750.);
         for (distance, slow) in [
             (3.125, 3.5),
             (10., 5.08),
@@ -302,13 +305,16 @@ mod tests {
             (110., 28.04),
             (750., 175.),
         ] {
-            let [alone, shift] = edge(&t, distance).unwrap();
-            assert!((alone - slow).abs() < 0.01, "{distance}: {alone}");
-            assert!((shift - alone * 10. / 3.5).abs() < 1e-3, "{shift}");
+            let [alone, shift, growth, left] = walk(&t, distance).unwrap();
+            assert!((alone * growth - slow).abs() < 0.01, "{distance}: {growth}");
+            assert_eq!((alone, shift, left), (3.5, 10., 0.015));
         }
-        assert!(edge(&t, f32::NAN).is_none());
-        t[52] = t[49];
-        assert!(edge(&t, 10.).is_none());
+        assert!(walk(&t, f32::NAN).is_none());
+        for (index, wrong) in [(40, 0.), (40, 1.), (52, t[49])] {
+            let mut t = t;
+            t[index] = wrong;
+            assert!(walk(&t, 10.).is_none(), "{index}: {wrong}");
+        }
     }
 
     #[test]

@@ -22,8 +22,8 @@ use oh_render::preview::{CameraView, RenderTarget};
 use oh_scriptcore::{
     lot_focus::{LiveViewV1, ShownLevel, WallMode},
     saved_camera::{
-        CameraBoundsV4, CameraRaise, GetCameraBoundsV4, ManualCameraView, ScreenCameraPlanes,
-        SetManualCameraV3, WalkCameraV1, CAMERA_STAYS, CAMERA_TRAVELS, GET_CAMERA_BOUNDS_SYMBOL_V4,
+        CameraBoundsV5, CameraRaise, GetCameraBoundsV5, ManualCameraView, ScreenCameraPlanes,
+        SetManualCameraV3, WalkCameraV1, CAMERA_STAYS, CAMERA_TRAVELS, GET_CAMERA_BOUNDS_SYMBOL_V5,
         SET_MANUAL_CAMERA_SYMBOL_V3, WALK_CAMERA_SYMBOL_V1,
     },
 };
@@ -32,7 +32,7 @@ use oh_ui::{
         structures::BuildingView,
         viewer::{LotCamera, OpenLot, OrbitLimits},
     },
-    native::{lot_camera_input, paint_viewport, show_target, viewport_size},
+    native::{paint_viewport, show_target, turn_and_zoom, viewport_size, walk_keys, walk_seconds},
 };
 
 use crate::session_chain::Notes;
@@ -124,7 +124,7 @@ impl Surface {
 /// Only the interactive window may replace the current controller view.
 pub(super) struct ManualCamera {
     setter: SetManualCameraV3,
-    bounds: GetCameraBoundsV4,
+    bounds: GetCameraBoundsV5,
     walk: WalkCameraV1,
     last: Option<ManualCameraView>,
     // Keep the setter mapped until the window has released its last view.
@@ -137,7 +137,7 @@ impl ManualCamera {
         let setter = *unsafe { library.get::<SetManualCameraV3>(SET_MANUAL_CAMERA_SYMBOL_V3) }
             .context("find the live screen camera setter")?;
         // SAFETY: as above.
-        let bounds = *unsafe { library.get::<GetCameraBoundsV4>(GET_CAMERA_BOUNDS_SYMBOL_V4) }
+        let bounds = *unsafe { library.get::<GetCameraBoundsV5>(GET_CAMERA_BOUNDS_SYMBOL_V5) }
             .context("find the bounds of the camera")?;
         // SAFETY: as above.
         let walk = *unsafe { library.get::<WalkCameraV1>(WALK_CAMERA_SYMBOL_V1) }
@@ -211,7 +211,10 @@ pub(super) struct Viewport {
     /// The player changed the distance since then.
     zoomed: bool,
     /// The bounds of the camera at the last frame of the simulation.
-    bounds: CameraBoundsV4,
+    bounds: CameraBoundsV5,
+    /// How fast the player walks the camera, on the axes of the lot and before
+    /// the growth with the distance. It fades after the last input.
+    walking: Vec3,
     /// How far the ground raised the last view above `camera`.
     lift: f32,
     /// How far a shown roof did. A walk does not take this height along.
@@ -359,6 +362,7 @@ impl Viewport {
         // A picture of the old lot is not kept for another size.
         self.fill = Fill::Blank;
         let camera = self.camera.take().zip(old).filter(|_| self.free_camera);
+        let walking = std::mem::take(&mut self.walking);
         if let Some((camera, old)) = camera {
             let turned = LotCamera::facing(camera.eye, camera.target()).view([16, 9])?;
             let (eye, target) = old
@@ -372,6 +376,7 @@ impl Viewport {
             let mut next = new.start;
             next.continue_from(&camera, local(eye)?, local(target)?);
             self.camera = Some(next);
+            self.walking = new.world_vector_to_lot(old.lot_vector_to_world(walking));
         }
         self.floors_below_roof = 0;
         self.keyboard_floors = false;
@@ -409,7 +414,8 @@ impl Viewport {
                 manual.publish(None)?;
             }
             // The edge of the screen must not move the hidden view of the lot.
-            self.bounds.edge = [0.; 2];
+            self.bounds.edge = 0;
+            self.walking = Vec3::ZERO;
             return Ok((
                 target,
                 cas_camera(lot, cas, target.size)?,
@@ -461,6 +467,7 @@ impl Viewport {
             }
             self.camera = Some(camera);
             self.free_camera = false;
+            self.walking = Vec3::ZERO;
             (self.turned, self.zoomed) = (false, false);
         }
         self.pose = pose;
@@ -493,7 +500,7 @@ impl Viewport {
         };
         let world = lot.camera_world_pose(&camera);
         if let Some((manual, (eye, target))) = self.manual.as_ref().filter(|_| publish).zip(world) {
-            let mut bounds = CameraBoundsV4::default();
+            let mut bounds = CameraBoundsV5::default();
             let pose = SavedCameraView { eye, target };
             if (manual.bounds)(Some(&pose), Some(&mut bounds)) == 1 {
                 self.bounds = bounds;
@@ -616,12 +623,27 @@ impl Viewport {
         }
         if let Some(camera) = self.camera.as_mut() {
             let eye = camera.eye;
-            let by_key = !hud_drag && lot_camera_input(ui, response, camera);
+            let mut axes = [0.; 3];
+            if !hud_drag {
+                turn_and_zoom(ui, response, camera);
+                axes = walk_keys(ui, response);
+            }
             // As in the original, the interface at the edge does not stop it.
             // A mouse that rests there must not move a view that nobody sees.
-            let by_edge =
-                !self.scene_hidden && edge_scroll(ui, response.rect, camera, self.bounds.edge);
-            if by_key || by_edge {
+            if !self.scene_hidden && self.bounds.edge != 0 {
+                let [right, forward] = screen_edge(ui, response.rect);
+                axes[0] += right;
+                axes[2] += forward;
+            }
+            let rolls_on = !self.scene_hidden && ui.input(|input| input.focused);
+            if walk(
+                ui,
+                camera,
+                &mut self.walking,
+                axes,
+                self.bounds.walk,
+                rolls_on,
+            ) {
                 // A walk goes on from where the player sees the camera, and
                 // away from a Sim that the scripts follow.
                 let ground = std::mem::take(&mut self.lift);
@@ -645,6 +667,7 @@ impl Viewport {
             input.keys_down.extend(owned);
             if input.key_pressed(egui::Key::Home) {
                 self.camera = None;
+                self.walking = Vec3::ZERO;
                 self.floors_below_roof = 0;
                 self.keyboard_floors = false;
                 self.view_revision += 1;
@@ -670,6 +693,7 @@ impl Viewport {
             }) {
                 // The scripts move the camera and choose the storey.
                 self.find_sim = true;
+                self.walking = Vec3::ZERO;
                 self.floors_below_roof = 0;
                 self.keyboard_floors = false;
                 self.view_revision += 1;
@@ -695,21 +719,50 @@ impl Viewport {
     }
 }
 
-/// Walks while the mouse rests at the edge of a full screen: the two outer
-/// pixels at the left and top and the last one at the right and bottom, as in
-/// the original. `speeds` are in metres a second, alone and with Shift.
-fn edge_scroll(
+/// Walks the camera for one frame by the rule of the bounds and returns whether
+/// the player asked for it. As in the original, an input has its whole speed at
+/// once, each axis adds its own, and the speed fades after the last one.
+/// Without the rule of the main camera a diagonal stays as fast as one axis.
+fn walk(
     ui: &egui::Ui,
-    screen: egui::Rect,
     camera: &mut LotCamera,
-    [alone, shift]: [f32; 2],
+    speed: &mut Vec3,
+    axes: [f32; 3],
+    [alone, shift, growth, left]: [f32; 4],
+    rolls_on: bool,
 ) -> bool {
-    let (right, forward, meters) = ui.input(|input| {
+    let (seconds, fast) = ui.input(|input| (walk_seconds(input), input.modifiers.shift));
+    let asked = axes != [0.; 3];
+    *speed = if asked {
+        let way = camera.way(axes);
+        let way = if left > 0. {
+            way
+        } else {
+            way.normalize_or_zero()
+        };
+        way * if fast { shift } else { alone }
+    } else if rolls_on && left > 0. && speed.length() > 0.1 {
+        *speed * left.powf(seconds)
+    } else {
+        Vec3::ZERO
+    };
+    if *speed != Vec3::ZERO {
+        camera.eye += *speed * growth * seconds;
+        ui.ctx().request_repaint();
+    }
+    asked
+}
+
+/// Where the mouse walks, right and forward, while it rests at the edge of a
+/// full screen: the two outer pixels at the left and top and the last one at
+/// the right and bottom, as in the original.
+fn screen_edge(ui: &egui::Ui, screen: egui::Rect) -> [f32; 2] {
+    ui.input(|input| {
         // The original does not ask for the focus, but it also keeps the mouse
         // inside its window.
-        let on = alone > 0. && input.focused && input.viewport().fullscreen == Some(true);
+        let on = input.focused && input.viewport().fullscreen == Some(true);
         let Some(mouse) = input.pointer.latest_pos().filter(|_| on) else {
-            return (0., 0., 0.);
+            return [0.; 2];
         };
         let scale = input.pixels_per_point();
         let axis = |mouse: f32, size: f32| {
@@ -717,20 +770,8 @@ fn edge_scroll(
             f32::from(pixel == last) - f32::from(pixel.abs() <= 1.)
         };
         let at = mouse - screen.min;
-        let speed = if input.modifiers.shift { shift } else { alone };
-        (
-            axis(at.x, screen.width()),
-            -axis(at.y, screen.height()),
-            input.stable_dt.clamp(1. / 120., 0.055) * speed,
-        )
-    });
-    if right == 0. && forward == 0. {
-        return false;
-    }
-    // Each side adds its own speed, so a corner is faster.
-    camera.walk(right, 0., forward, meters * right.hypot(forward));
-    ui.ctx().request_repaint();
-    true
+        [axis(at.x, screen.width()), -axis(at.y, screen.height())]
+    })
 }
 
 /// The building view for the game's wall mode and shown level, and whether
@@ -2337,7 +2378,7 @@ pub(super) mod tests {
         static PUBLISHED: Mutex<Vec<Option<ManualCameraView>>> = Mutex::new(Vec::new());
         extern "system" fn no_bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV4>,
+            _: Option<&mut CameraBoundsV5>,
         ) -> i32 {
             0
         }
@@ -3586,7 +3627,7 @@ pub(super) mod tests {
         }
         extern "system" fn bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV4>,
+            _: Option<&mut CameraBoundsV5>,
         ) -> i32 {
             0
         }
@@ -3624,7 +3665,7 @@ pub(super) mod tests {
         }
         extern "system" fn bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV4>,
+            _: Option<&mut CameraBoundsV5>,
         ) -> i32 {
             0
         }
@@ -3638,7 +3679,7 @@ pub(super) mod tests {
             hud_drag: bool,
             hidden: bool,
             shift: bool,
-            edge: [f32; 2],
+            edge: u32,
         }
         // The way right and ahead after one frame with the mouse at a pixel.
         let way = |screen: Screen, mouse: Option<[f32; 2]>| {
@@ -3654,6 +3695,7 @@ pub(super) mod tests {
                 }),
                 ..Default::default()
             };
+            viewport.bounds.walk = [6., 18., 1., 0.015];
             viewport.bounds.edge = screen.edge;
             viewport.scene_hidden = screen.hidden;
             let mut hud = hud::Layer::new(hud::Source::empty_fixture());
@@ -3698,7 +3740,7 @@ pub(super) mod tests {
             hud_drag: false,
             hidden: false,
             shift: false,
-            edge: [6., 18.],
+            edge: 1,
         };
         let [step, _] = way(full(), Some([639., 180.]));
         assert!(step > 0.);
@@ -3760,17 +3802,150 @@ pub(super) mod tests {
                 },
                 left,
             ),
-            (
-                Screen {
-                    edge: [0.; 2],
-                    ..full()
-                },
-                left,
-            ),
+            (Screen { edge: 0, ..full() }, left),
             (full(), None),
         ] {
             assert_eq!(way(screen, mouse), [0.; 2]);
         }
+    }
+
+    #[test]
+    fn the_keys_walk_as_fast_as_the_edge_of_the_screen() {
+        use egui::Key;
+        thread_local!(static WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        unsafe extern "C" fn accept(_: *const ManualCameraView) -> i32 {
+            1
+        }
+        extern "system" fn bounds(
+            _: Option<&SavedCameraView>,
+            _: Option<&mut CameraBoundsV5>,
+        ) -> i32 {
+            0
+        }
+        extern "system" fn walk() {
+            WALKS.set(WALKS.get() + 1);
+        }
+        const DT: f32 = 1. / 60.;
+        const MAIN: [f32; 4] = [3.5, 10., 2., 0.015];
+        struct Rig {
+            ctx: egui::Context,
+            viewport: Viewport,
+        }
+        impl Rig {
+            fn new(walking: [f32; 4]) -> Self {
+                let mut viewport = Viewport {
+                    camera: Some(LotCamera::facing(Vec3::Z, Vec3::ZERO)),
+                    manual: Some(ManualCamera {
+                        setter: accept,
+                        bounds,
+                        walk,
+                        last: None,
+                        _library: None,
+                    }),
+                    ..Default::default()
+                };
+                (viewport.bounds.walk, viewport.bounds.edge) = (walking, 1);
+                WALKS.set(0);
+                Self {
+                    ctx: egui::Context::default(),
+                    viewport,
+                }
+            }
+
+            /// The way right and ahead in one frame, with the mouse at the
+            /// right edge of a full screen or away from all edges.
+            fn frame(&mut self, keys: &[(Key, bool)], shift: bool, edge: bool) -> [f32; 2] {
+                let size = egui::vec2(320., 180.);
+                let x = if edge { 319. } else { 160. };
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers {
+                            shift,
+                            ..Default::default()
+                        }),
+                        egui::Event::PointerMoved(egui::pos2(x, 90.)),
+                    ],
+                    ..Default::default()
+                };
+                raw.events.extend(keys.iter().map(|&(key, down)| {
+                    let mut event = press(key);
+                    if let egui::Event::Key { pressed, .. } = &mut event {
+                        *pressed = down;
+                    }
+                    event
+                }));
+                let info = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                info.fullscreen = Some(true);
+                let mut hud = hud::Layer::new(hud::Source::empty_fixture());
+                let viewport = &mut self.viewport;
+                let from = viewport.camera.unwrap().eye;
+                let mut eye = from;
+                let mut output = self.ctx.run_ui(raw, |ui| {
+                    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    viewport.controls(ui, &response, &mut hud, false);
+                    eye = viewport.camera.map_or(from, |camera| camera.eye);
+                });
+                output.textures_delta.clear();
+                [eye.x - from.x, from.z - eye.z]
+            }
+        }
+        let near = |way: [f32; 2], right: f32, ahead: f32| {
+            let same = (way[0] - right).abs() < 1e-5 && (way[1] - ahead).abs() < 1e-5;
+            assert!(same, "{way:?} is not {right} {ahead}");
+        };
+        let step = 3.5 * 2. * DT;
+        near(Rig::new(MAIN).frame(&[], false, true), step, 0.);
+        near(
+            Rig::new(MAIN).frame(&[(Key::D, true)], false, false),
+            step,
+            0.,
+        );
+        let fast = Rig::new(MAIN).frame(&[(Key::W, true)], true, false);
+        near(fast, 0., 10. * 2. * DT);
+        let corner = [(Key::W, true), (Key::D, true)];
+        near(Rig::new(MAIN).frame(&corner, false, false), step, step);
+
+        // The speed fades after the key and then stops. Only the key is a walk
+        // that ends the follow.
+        let mut rig = Rig::new(MAIN);
+        near(rig.frame(&[(Key::W, true)], false, false), 0., step);
+        let mut left = step * 0.015_f32.powf(DT);
+        near(rig.frame(&[(Key::W, false)], false, false), 0., left);
+        let mut frames = 1;
+        while rig.viewport.walking != Vec3::ZERO {
+            let way = rig.frame(&[], false, false);
+            left *= 0.015_f32.powf(DT);
+            if rig.viewport.walking != Vec3::ZERO {
+                near(way, 0., left);
+            }
+            frames += 1;
+            assert!(frames < 100);
+        }
+        // From 3.5 to 0.1 m/s.
+        assert!((50..54).contains(&frames), "{frames}");
+        near(rig.frame(&[], false, false), 0., 0.);
+        assert_eq!(WALKS.get(), 1);
+
+        for key in [Key::F, Key::Home] {
+            let mut rig = Rig::new(MAIN);
+            rig.frame(&[(Key::W, true)], false, false);
+            rig.frame(&[(Key::W, false), (key, true)], false, false);
+            assert_eq!(rig.viewport.walking, Vec3::ZERO, "{key:?}");
+        }
+        let mut rig = Rig::new(MAIN);
+        rig.frame(&[(Key::W, true)], false, false);
+        rig.viewport.scene_hidden = true;
+        near(rig.frame(&[(Key::W, false)], false, false), 0., 0.);
+
+        // Without the rule of the main camera the keys stay as they were.
+        let ours = CameraBoundsV5::default().walk;
+        let mut rig = Rig::new(ours);
+        near(rig.frame(&[(Key::W, true)], false, false), 0., 6. * DT);
+        near(rig.frame(&[(Key::W, false)], false, false), 0., 0.);
+        let side = 6. * DT * std::f32::consts::FRAC_1_SQRT_2;
+        near(Rig::new(ours).frame(&corner, false, false), side, side);
     }
 
     #[test]
@@ -3807,9 +3982,9 @@ pub(super) mod tests {
         thread_local!(static ROOF: std::cell::Cell<f32> = const { std::cell::Cell::new(12.) });
         extern "system" fn bounds(
             _: Option<&SavedCameraView>,
-            out: Option<&mut CameraBoundsV4>,
+            out: Option<&mut CameraBoundsV5>,
         ) -> i32 {
-            *out.unwrap() = CameraBoundsV4 {
+            *out.unwrap() = CameraBoundsV5 {
                 roof: ROOF.get(),
                 ..Default::default()
             };
@@ -3890,17 +4065,20 @@ pub(super) mod tests {
             )),
             ..Default::default()
         };
-        viewport.bounds.edge = [3.5, 10.];
+        viewport.bounds.edge = 1;
+        viewport.walking = Vec3::X;
         let mut scene = SavedCameraScene::default();
         scene.view.optics.pose = SavedCameraView {
             eye: [8., 10., 12.],
             target: [0.; 3],
         };
         viewport.prepare(&lot, Some(scene), None, true)?;
-        assert_eq!(viewport.bounds.edge, [3.5, 10.]);
+        assert_eq!(viewport.bounds.edge, 1);
+        viewport.walking = Vec3::X;
         scene.view.cas = 1;
         viewport.prepare(&lot, Some(scene), None, true)?;
-        assert_eq!(viewport.bounds.edge, [0.; 2]);
+        assert_eq!(viewport.bounds.edge, 0);
+        assert_eq!(viewport.walking, Vec3::ZERO);
         Ok(())
     }
 
@@ -4105,9 +4283,9 @@ pub(super) mod tests {
         /// Ground that rises by half a metre a metre along X, and 0.5 m of air.
         extern "system" fn slope(
             view: Option<&SavedCameraView>,
-            out: Option<&mut CameraBoundsV4>,
+            out: Option<&mut CameraBoundsV5>,
         ) -> i32 {
-            *out.unwrap() = CameraBoundsV4 {
+            *out.unwrap() = CameraBoundsV5 {
                 pitch: [-1.4, 0., -0.1],
                 lowest: view.unwrap().eye[0] / 2. + 0.5,
                 ..Default::default()

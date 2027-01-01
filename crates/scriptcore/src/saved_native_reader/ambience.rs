@@ -298,16 +298,16 @@ pub extern "system" fn openhood_ground_in_view_v1(
 /// the wheel and the clearance of the main camera's tuning, and the ground under the eye.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn openhood_camera_bounds_v4(
+pub extern "system" fn openhood_camera_bounds_v5(
     view: Option<&crate::saved_camera::SavedCameraView>,
-    out: Option<&mut crate::saved_camera::CameraBoundsV4>,
+    out: Option<&mut crate::saved_camera::CameraBoundsV5>,
 ) -> i32 {
     let (Some(view), Some(out)) = (view, out) else {
         return 0;
     };
     let bounds = READERS.read().ok().and_then(|readers| {
         let reader = readers.active.as_ref()?;
-        let mut bounds = crate::saved_camera::CameraBoundsV4::default();
+        let mut bounds = crate::saved_camera::CameraBoundsV5::default();
         let mut clearance = MIN_EYE_HEIGHT;
         if let Some(tuning) = reader.camera_tuning.get(&0) {
             let distance = glam::Vec3::from(view.eye).distance(view.target.into());
@@ -322,11 +322,11 @@ pub extern "system" fn openhood_camera_bounds_v4(
             if let Some(wheel) = super::camera::motion::wheel(&tuning.values) {
                 bounds.wheel = wheel;
             }
-            if let Some(edge) = super::camera::motion::edge(&tuning.values, distance)
+            if let Some(walk) = super::camera::motion::walk(&tuning.values, distance)
                 .filter(|_| reader.camera_controller_type == super::camera::MAIN_CONTROLLER)
-                .filter(|_| super::camera::inverted("EdgeScrolling") != 0)
             {
-                bounds.edge = edge;
+                bounds.walk = walk;
+                bounds.edge = u32::from(super::camera::inverted("EdgeScrolling") != 0);
             }
             if let Some(&height) = tuning.values.get(46).filter(|v| v.is_finite()) {
                 clearance = height;
