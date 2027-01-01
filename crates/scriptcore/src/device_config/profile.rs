@@ -178,6 +178,69 @@ mod tests {
         follows_the_applied_option("LightingQuality", "RenderShadowsEnabled")
     }
 
+    const DISPLAY_SESSION: &str = "OPENHOOD_TEST_DISPLAY_SESSION";
+
+    /// One run of the game that starts full screen or not, saves, chooses the
+    /// other mode and saves again. Does nothing in an ordinary run.
+    #[test]
+    fn a_session_changes_the_display_mode() -> anyhow::Result<()> {
+        let Ok(session) = std::env::var(DISPLAY_SESSION) else {
+            return Ok(());
+        };
+        let full = session == "full";
+        let start = super::super::oh_start_display_v1();
+        assert_eq!((start.width != 0, start.fullscreen != 0), (full, full));
+        let file = directory().expect("a scratch folder").join("Options.ini");
+        let display = || -> anyhow::Result<Vec<String>> {
+            let text = fs::read_to_string(&file)?;
+            let lines = text
+                .lines()
+                .filter(|line| line.starts_with("resolution") || line.starts_with("fullscreen"));
+            let mut lines: Vec<_> = lines.map(str::to_owned).collect();
+            lines.sort();
+            Ok(lines)
+        };
+        let before = if full {
+            ["fullscreen = 1", "resolution = 1280 720 60"]
+        } else {
+            ["fullscreen = 0", "resolution = 1024 768 0"]
+        };
+        commit(false);
+        assert_eq!(display()?, before, "nobody chose a mode");
+        crate::windows::services::set_resolution(1280, 720, 60, !full);
+        commit(false);
+        let after = format!("fullscreen = {}", u8::from(!full));
+        assert_eq!(display()?, [after.as_str(), "resolution = 1280 720 60"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_display_mode_is_the_first_one_of_the_next_run() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join("Options.ini"),
+            "[options]\nresolution = 1024 768 0\nfullscreen = 0\n",
+        )?;
+        for session in ["window", "full"] {
+            let run = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "--nocapture"])
+                .arg("device_config::profile::tests::a_session_changes_the_display_mode")
+                .env(DISPLAY_SESSION, session)
+                .env("OPENHOOD_GAME_DIR", root.path())
+                .env("OPENHOOD_USER_DIR", root.path())
+                .env("OPENHOOD_BOOT_SCRATCH", root.path().join("scratch"))
+                .env_remove("OPENHOOD_BOOT_SAVE")
+                .output()?;
+            let text = String::from_utf8_lossy(&run.stdout);
+            anyhow::ensure!(
+                run.status.success() && text.contains("1 passed"),
+                "session {session}: {text}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+        Ok(())
+    }
+
     fn follows_the_applied_option(option: &str, property: &str) -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let bin = root.path().join("Game/Bin");

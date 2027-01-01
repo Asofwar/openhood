@@ -1043,6 +1043,7 @@ impl LiveWindow {
             attended: self.attended && target.is_none(),
             worker: self.worker,
             placement: self.placement,
+            full_screen: self.source.start,
             ..Session::new(self.surface, link, target)
         };
         let (gpu, source) = (self.gpu, self.source);
@@ -1180,6 +1181,9 @@ struct Session {
     close_heard: bool,
     /// Where the window last was, for the one that follows it.
     placement: Option<egui::ViewportInfo>,
+    /// The full screen size of the profile or of the last script request, for
+    /// this window and the one that follows it.
+    full_screen: Option<[u32; 2]>,
     /// How many windows ended in a panic of egui's renderer.
     panics: u64,
     /// The last finished step ran while nobody saw the window.
@@ -1206,6 +1210,7 @@ impl Session {
             attended: false,
             close_heard: false,
             placement: None,
+            full_screen: None,
             panics: 0,
             returning: false,
         }
@@ -1448,7 +1453,7 @@ impl Session {
                     .wgpu_render_state
                     .clone()
                     .context("live window requires wgpu")?;
-                let hud = hud::Layer::for_window(source.clone(), self.target.is_none());
+                let hud = self.hud(source);
                 if let Some(window) = cc.winit_window().filter(|_| self.minimized()) {
                     // In this order: winit hides a window that it minimises
                     // before it is visible, and the taskbar loses it.
@@ -1475,12 +1480,24 @@ impl Session {
         last.is_some_and(|window| window.minimized == Some(true))
     }
 
+    fn hud(&self, source: &hud::Source) -> hud::Layer {
+        let mut hud = hud::Layer::for_window(source.clone(), self.target.is_none());
+        hud.fullscreen_extent = self.full_screen;
+        hud
+    }
+
     fn viewport(&self) -> egui::ViewportBuilder {
         let window = egui::ViewportBuilder::default().with_inner_size([1280., 720.]);
+        let chosen = self.full_screen.is_some();
         let Some(last) = &self.placement else {
-            return window;
+            return if chosen {
+                window.with_fullscreen(true)
+            } else {
+                window
+            };
         };
-        let (maximized, fullscreen) = (last.maximized == Some(true), last.fullscreen == Some(true));
+        let maximized = last.maximized == Some(true);
+        let fullscreen = last.fullscreen.unwrap_or(chosen);
         let window = window
             .with_maximized(maximized)
             .with_fullscreen(fullscreen)
@@ -1692,6 +1709,7 @@ impl<'a> LiveApp<'a> {
             if self.hud.apply_control(ui) || self.session.reached_target() {
                 return Ok(true);
             }
+            self.session.full_screen = self.hud.fullscreen_extent;
             self.target(ui, rect);
             {
                 let viewport = self.session.surface.lock();
@@ -2045,6 +2063,48 @@ pub(super) mod tests {
         assert!(!session.minimized());
         assert_eq!(session.viewport().position, Some(egui::pos2(60., 5.)));
         assert!(!session.closing);
+    }
+
+    /// The first window and one that replaces it, with the layout of the HUD.
+    #[test]
+    fn a_window_starts_in_the_full_screen_mode_of_the_session() -> Result<()> {
+        thread_local! {
+            static SIZE: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+        }
+        let (link, _server) = step::pair();
+        let mut session = Session::new(Surface::new(7, no_display), link, None);
+        let source = hud::Source::empty_fixture();
+        assert_eq!(session.viewport().fullscreen, None);
+        assert_eq!(session.hud(&source).fullscreen_extent, None);
+
+        session.full_screen = Some([1280, 720]);
+        assert_eq!(session.viewport().fullscreen, Some(true));
+        session.note_window(&egui::ViewportInfo {
+            fullscreen: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(session.viewport().fullscreen, Some(true));
+        let mut hud = session.hud(&source);
+        let monitor = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560., 1440.));
+        let mut frame = Ok(());
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let resize = |_, size| {
+                SIZE.set(size);
+                Ok(())
+            };
+            frame = hud.begin_frame(ui, monitor, resize).map(|_| ());
+        });
+        output.textures_delta.clear();
+        frame?;
+        assert_eq!(SIZE.get(), [1280, 720]);
+
+        // The player left full screen.
+        session.note_window(&egui::ViewportInfo {
+            fullscreen: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(session.viewport().fullscreen, Some(false));
+        Ok(())
     }
 
     /// The game of an attended session is told of each press of the close

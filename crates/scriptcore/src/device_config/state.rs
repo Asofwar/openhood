@@ -188,6 +188,7 @@ impl State {
                 out.insert(name.clone(), value.clone());
             }
         }
+        out.extend(super::chosen_mode());
         if let Some(id) = video::fingerprint() {
             out.insert("lastdevice".into(), id);
         }
