@@ -588,3 +588,34 @@ fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn the_inner_side_of_a_distant_wall_does_not_show_through_it() -> Result<()> {
+    let stage = stage()?;
+    let (device, queue, preview) = (&stage.device, &stage.queue, &stage.preview);
+    let [outer, inner] = [[200, 40, 40, 255], [40, 40, 200, 255]]
+        .map(|color| preview.upload_baked_lot_image(device, queue, &texel(color)));
+    // Two sides in one plane, the one that looks away drawn last.
+    let mut walls = room([0., 0., -1.]);
+    for position in &mut walls.positions {
+        position[2] = 0.;
+    }
+    walls.indices[6..].reverse();
+    let walls = prepare_mesh(&walls)?;
+    let images = preview.bind_images([&outer, &inner]);
+    let mut walls = preview.upload(device, &walls, &images, &[Some(0), Some(1)])?;
+    walls.mark_as_baked_lot();
+    let scene = SceneBatches {
+        surfaces: &[StaticBatch {
+            mesh: &walls,
+            parts: None,
+        }],
+        objects: None,
+    };
+    let [red, _, blue] = stage.shot(&scene, [0., 0., 5.], [0.; 3], None)?;
+    assert!(red > 2. * blue, "outside: {red} {blue}");
+    let [red, _, blue] = stage.shot(&scene, [0., 0., -5.], [0.; 3], None)?;
+    assert!(blue > 2. * red, "inside: {red} {blue}");
+    Ok(())
+}
