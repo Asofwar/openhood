@@ -4039,6 +4039,48 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_walk_covers_the_same_way_at_any_frame_rate() {
+        // The way of a walk right over frames of this length, near the house
+        // and on the map. The first frame after a rest has no time of its own.
+        let way = |frames: u32, seconds: f64, growth: f32| {
+            let ctx = egui::Context::default();
+            let bounds = CameraBoundsV5 {
+                walk: [3.5, 10., growth, 0.015],
+                main: 1,
+                ..Default::default()
+            };
+            let mut camera = LotCamera::facing(Vec3::Z, Vec3::ZERO);
+            let (mut speed, mut from) = (Vec3::ZERO, camera.eye);
+            for frame in 0..=frames {
+                let raw = egui::RawInput {
+                    time: Some(f64::from(frame) * seconds),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw, |ui| {
+                    let keys = ([1., 0., 0.], [0.; 2]);
+                    assert!(walk(ui, &mut camera, &mut speed, keys, &bounds, true));
+                });
+                output.textures_delta.clear();
+                if frame == 0 {
+                    from = camera.eye;
+                }
+            }
+            camera.eye.distance(from)
+        };
+        for growth in [1., 50.] {
+            let second = 3.5 * growth;
+            for rate in [10, 30, 120, 144, 240, 2500] {
+                let way = way(rate, 1. / f64::from(rate), growth);
+                let same = (way / second - 1.).abs() < 0.01;
+                assert!(same, "{rate} frames a second: {way} m, not {second}");
+            }
+            // The original drops the rest of a frame longer than half a second.
+            let long = way(1, 2., growth);
+            assert!((long / second - 0.5).abs() < 0.01, "{long}");
+        }
+    }
+
+    #[test]
     fn a_walk_takes_the_height_of_the_ground_along_but_not_the_one_of_a_roof() {
         let roof = CameraRaise {
             height: 12.,

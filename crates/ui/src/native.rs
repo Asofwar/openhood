@@ -72,9 +72,11 @@ pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut L
     true
 }
 
-/// The time a walk goes on in this frame.
+/// The time a walk goes on in this frame. It has no lower limit, or the way would
+/// grow with the frame rate. After a longer frame than 0.5 s the original drops
+/// the rest. egui gives the first frame after a rest 1/60 s.
 pub fn walk_seconds(input: &egui::InputState) -> f32 {
-    input.stable_dt.clamp(1. / 120., 0.055)
+    input.stable_dt.min(0.5)
 }
 
 /// Turns the camera with a drag and moves it with the wheel. A press gives the
