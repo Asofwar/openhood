@@ -2162,35 +2162,7 @@ pub(super) struct DoorRoomPose {
     pub(super) octant: i32,
 }
 
-/// Rotates a cutout segment by the object's eighth turns. Odd turns mirror one
-/// coordinate according to the segment direction and add the caller's pair index.
-pub(super) fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
-    let t = index as f32;
-    let [[ax, az], [bx, bz]] = [a, b];
-    let flip = (bx > ax) != (az > 0.0);
-    match octant {
-        1 => {
-            let (x0, x1) = if flip { (az, -bz) } else { (-az, bz) };
-            [[x0 + t, -ax], [x1 + t, -bx]]
-        }
-        2 => [[az, -ax], [bz, -bx]],
-        3 => {
-            let (x0, x1) = if flip { (-az, bz) } else { (az, -bz) };
-            [[x0 - t, -ax], [x1 - t, -bx]]
-        }
-        4 => [[-ax, -az], [-bx, -bz]],
-        5 => {
-            let (z0, z1) = if flip { (az, -bz) } else { (-az, bz) };
-            [[-ax, z0 + t], [-bx, z1 + t]]
-        }
-        6 => [[-az, ax], [-bz, bx]],
-        7 => {
-            let (x0, x1) = if flip { (az, -bz) } else { (-az, bz) };
-            [[x0 + t, ax], [x1 + t, bx]]
-        }
-        _ => [a, b],
-    }
-}
+pub(super) use oh_formats::objd::rotate_door_segment;
 
 /// Finds the tile and first sector on one side of a directed wall segment.
 /// Diagonal segments cover two sectors. Room lookup uses the lowest one.

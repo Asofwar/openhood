@@ -317,6 +317,105 @@ pub fn spatial_cutout(data: &[u8]) -> Result<Option<Cutout>, Error> {
     Ok(parse_catalog(data, false)?.cutout)
 }
 
+/// Rotates a cutout segment by the object's eighth turns. Odd turns mirror one
+/// coordinate according to the segment direction and add the caller's pair index.
+pub fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
+    let t = index as f32;
+    let [[ax, az], [bx, bz]] = [a, b];
+    let flip = (bx > ax) != (az > 0.0);
+    match octant {
+        1 => {
+            let (x0, x1) = if flip { (az, -bz) } else { (-az, bz) };
+            [[x0 + t, -ax], [x1 + t, -bx]]
+        }
+        2 => [[az, -ax], [bz, -bx]],
+        3 => {
+            let (x0, x1) = if flip { (-az, bz) } else { (az, -bz) };
+            [[x0 - t, -ax], [x1 - t, -bx]]
+        }
+        4 => [[-ax, -az], [-bx, -bz]],
+        5 => {
+            let (z0, z1) = if flip { (az, -bz) } else { (-az, bz) };
+            [[-ax, z0 + t], [-bx, z1 + t]]
+        }
+        6 => [[-az, ax], [-bz, bx]],
+        7 => {
+            let (x0, x1) = if flip { (az, -bz) } else { (-az, bz) };
+            [[x0 + t, ax], [x1 + t, bx]]
+        }
+        _ => [a, b],
+    }
+}
+
+/// The line on the lot that the mask of one cutout row spans, for an object saved at
+/// `xz` and turned by `octant` eighths. `width` is the opening's width in tiles.
+///
+/// The original turns the line around the tile and rounds its ends to the grid. A mask
+/// covers the whole edge, but only one metre of a diagonal that an odd turn leads to:
+/// the middle for an opening of one tile, else the part beside the opening's other
+/// tile. Products made for a diagonal stand there without an odd turn.
+pub fn wall_cut_line(
+    cuts: &[DirectedWallCutout],
+    width: u32,
+    index: usize,
+    xz: [f32; 2],
+    octant: i32,
+) -> Option<[[f32; 2]; 2]> {
+    let cut = cuts.get(index)?;
+    // Each tile has one row for either side of the wall.
+    let tile = (index / 2) as u32 % width.max(1);
+    let [a, b] = rotate_door_segment([cut.start, cut.end], octant, tile)
+        .map(|p| [0, 1].map(|axis: usize| (p[axis] + xz[axis]).round_ties_even()));
+    let [x, z] = [b[0] - a[0], b[1] - a[1]];
+    if !(x.is_finite() && z.is_finite()) || a == b {
+        return None;
+    }
+    if octant & 1 == 0 || x == 0. || z == 0. {
+        return Some([a, b]);
+    }
+    let covered = x.hypot(z).recip();
+    let start = if cuts.len() <= 2 {
+        (1. - covered) * 0.5
+    } else if (tile == 0) == (index % 2 == 0) {
+        1. - covered
+    } else {
+        0.
+    };
+    Some([start, start + covered].map(|along| [a[0] + x * along, a[1] + z * along]))
+}
+
+#[cfg(test)]
+#[test]
+fn a_wall_mask_keeps_its_width_on_a_diagonal() {
+    let cut = |start, end| DirectedWallCutout {
+        start,
+        end,
+        mode: 0,
+        mask_key_index: 1,
+        mask: None,
+    };
+    let line = |cuts: &[DirectedWallCutout], index, octant| {
+        wall_cut_line(cuts, cuts.len() as u32 / 2, index, [2.5, 3.5], octant).unwrap()
+    };
+    let near = |line: [[f32; 2]; 2], expected: [[f32; 2]; 2]| {
+        let mut pairs = line.iter().flatten().zip(expected.iter().flatten());
+        pairs.all(|(a, b)| (a - b).abs() < 1e-5)
+    };
+    let window = [
+        cut([-0.5, -0.5], [0.5, -0.5]),
+        cut([0.5, -0.5], [-0.5, -0.5]),
+    ];
+    assert_eq!(line(&window, 0, 0), [[2., 3.], [3., 3.]]);
+    let half = 0.125_f32.sqrt();
+    let [low, high] = [2.5 - half, 2.5 + half];
+    let turned = [[low, high + 1.], [high, low + 1.]];
+    assert!(near(line(&window, 0, 1), turned));
+    assert!(near(line(&window, 1, 1), [turned[1], turned[0]]));
+    // A gate made for the diagonal of its tile opens all of it.
+    let gate = [cut([-0.5, -0.5], [0.5, 0.5]), cut([0.5, 0.5], [-0.5, -0.5])];
+    assert_eq!(line(&gate, 0, 0), [[2., 3.], [3., 4.]]);
+}
+
 /// Reads the directed cutout rows in their serialized order.
 pub fn wall_cutouts(data: &[u8]) -> Result<Vec<DirectedWallCutout>, Error> {
     Ok(parse_catalog(data, false)?.wall_cutouts)

@@ -236,13 +236,8 @@ impl Placement {
             }) {
                 continue;
             }
-            let [a, b] = crate::save_handles::rotate_door_segment(
-                [cut.start, cut.end],
-                octant,
-                (index / 2) as u32,
-            )
-            .map(|p| std::array::from_fn(|axis| (p[axis] + self.xz[axis]).round_ties_even()));
-            if a != b {
+            let line = objd::wall_cut_line(cuts, product.passage_width, index, self.xz, octant);
+            if let Some([a, b]) = line {
                 rows.push(
                     Opening {
                         owner: self.owner,

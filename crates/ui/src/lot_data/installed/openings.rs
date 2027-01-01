@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::f32::consts::FRAC_PI_4;
 
 use anyhow::{ensure, Context, Result};
 use glam::{Mat2, Vec2};
@@ -27,6 +28,8 @@ struct Definition {
     floor: Option<objd::FloorCutout>,
     contact: Option<Contact>,
     window: bool,
+    /// Width of the opening in tiles.
+    width: u32,
 }
 
 fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
@@ -43,6 +46,7 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
     Ok(Definition {
         contact: contact(vfs, &object),
         window: object.is_window(),
+        width: object.passage_width,
         walls: object.wall_cutouts,
         floor,
     })
@@ -223,7 +227,7 @@ pub(in crate::lot_data) fn collect(
             }) {
                 continue;
             }
-            let Some((level, a, b)) = cut_line(object, location, lowest, cut) else {
+            let Some((level, a, b)) = cut_line(object, location, lowest, def, i) else {
                 issues.push(format!(
                     "Object {}: unsupported wall mask placement {texture}",
                     object.id
@@ -390,14 +394,20 @@ fn cut_line(
     object: &ObjectSpec,
     location: Option<PlacementLocation>,
     lowest_level: i32,
-    cut: &DirectedWallCutout,
+    def: &Definition,
+    index: usize,
 ) -> Option<(u32, Vec2, Vec2)> {
     // Only mode 0 occurs in the installed catalogs; it cuts on the object's level.
-    if cut.mode != 0 {
-        return None;
-    }
+    let cut = def.walls.get(index).filter(|cut| cut.mode == 0)?;
     let stand = stand(object, location, lowest_level)?;
-    let (a, b) = place_line(stand, [cut.start, cut.end])?;
+    let (a, b) = if location.is_some() {
+        let octant = (object.yaw / FRAC_PI_4).round_ties_even().rem_euclid(8.) as i32;
+        let at = stand.origin.to_array();
+        let [a, b] = objd::wall_cut_line(&def.walls, def.width, index, at, octant)?;
+        (a.into(), b.into())
+    } else {
+        place_line(stand, [cut.start, cut.end])?
+    };
     Some((stand.level, a, b))
 }
 
@@ -523,6 +533,16 @@ mod tests {
         SceneRenderer, StaticBatch,
     };
 
+    fn cuts(walls: Vec<DirectedWallCutout>, width: u32) -> Definition {
+        Definition {
+            walls,
+            floor: None,
+            contact: None,
+            window: false,
+            width,
+        }
+    }
+
     #[test]
     fn cuts_on_the_saved_level_relative_to_the_lot_range() {
         let mut object = crate::lot_data::demo::courtyard().objects.remove(0);
@@ -535,27 +555,74 @@ mod tests {
             z: 3.5,
             level: 1,
         };
-        let mut cut = DirectedWallCutout {
+        let cut = DirectedWallCutout {
             start: [-0.5, 0.5],
             end: [0.5, 0.5],
             mode: 0,
             mask_key_index: 1,
             mask: None,
         };
+        let mut def = cuts(vec![cut], 1);
         assert_eq!(
-            cut_line(&object, Some(location), -1, &cut),
+            cut_line(&object, Some(location), -1, &def, 0),
             Some((2, Vec2::new(4., 4.), Vec2::new(5., 4.)))
         );
-        assert!(cut_line(&object, Some(location), 2, &cut).is_none());
+        assert!(cut_line(&object, Some(location), 2, &def, 0).is_none());
         // Without a saved Location a grounded object cuts on its own level.
         object.position = [4., 0., 6.];
         object.level = 3;
         assert_eq!(
-            cut_line(&object, None, -1, &cut),
+            cut_line(&object, None, -1, &def, 0),
             Some((3, Vec2::new(3.5, 6.5), Vec2::new(4.5, 6.5)))
         );
-        cut.mode = 1;
-        assert!(cut_line(&object, Some(location), -1, &cut).is_none());
+        def.walls[0].mode = 1;
+        assert!(cut_line(&object, Some(location), -1, &def, 0).is_none());
+    }
+
+    #[test]
+    fn a_saved_cut_lies_on_the_wall_of_its_model() {
+        let mut object = crate::lot_data::demo::courtyard().objects.remove(0);
+        object.scale = 1.;
+        let mut location = PlacementLocation {
+            flags: 2,
+            x: 4.5,
+            z: 5.5,
+            level: 0,
+        };
+        let cut = |[start, end]: [f32; 2]| DirectedWallCutout {
+            start: [start, -0.5],
+            end: [end, -0.5],
+            mode: 0,
+            mask_key_index: 1,
+            mask: None,
+        };
+        // A double door on a diagonal of China, whose model stands off its tile.
+        object.position = [5.00081, 0., 5.7071037];
+        object.yaw = FRAC_PI_4;
+        let door = cuts(
+            [[-0.5, 0.5], [0.5, -0.5], [0.5, 1.5], [1.5, 0.5]]
+                .map(cut)
+                .into(),
+            2,
+        );
+        let middle = Vec2::new(5., 5.);
+        let half = Vec2::new(1., -1.).normalize();
+        let on_lot = |object: &ObjectSpec, location, index| {
+            let (_, a, b) = cut_line(object, Some(location), 0, &door, index).unwrap();
+            [a, b]
+        };
+        let near = |line: [Vec2; 2], expected: [Vec2; 2]| {
+            (line.iter().zip(expected)).all(|(a, b)| a.abs_diff_eq(b, 1e-5))
+        };
+        assert!(near(on_lot(&object, location, 0), [middle - half, middle]));
+        assert!(near(on_lot(&object, location, 1), [middle, middle - half]));
+        assert!(near(on_lot(&object, location, 2), [middle, middle + half]));
+        assert!(near(on_lot(&object, location, 3), [middle + half, middle]));
+        // A door of Twinbrook saved a few millimetres off the middle of its tile.
+        (location.x, location.z) = (8.497437, 32.500122);
+        object.yaw = 1.571;
+        let edge = [Vec2::new(8., 33.), Vec2::new(8., 32.)];
+        assert_eq!(on_lot(&object, location, 0), edge);
     }
 
     #[test]
