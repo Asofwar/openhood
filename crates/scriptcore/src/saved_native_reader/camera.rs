@@ -297,6 +297,7 @@ fn step_follow(reader: &mut Reader, seconds: f32) -> bool {
 fn count_request(reader: &mut Reader) {
     reader.camera_requests = reader.camera_requests.wrapping_add(1);
     reader.camera_visibility.forget_player();
+    place_observers(reader);
 }
 
 /// How far the player may be beside a followed object and still be on it.
@@ -610,9 +611,16 @@ fn with_kept_controller<T>(read: impl Fn(SavedCameraView, [f32; 3]) -> T) -> Opt
     Some(read(pose, centre))
 }
 
-/// As [`seen`], for a caller that already holds the readers.
+/// The view for the sound, the particles and the surroundings. Unlike [`seen`]
+/// it leaves the view of the player at a command of the scripts, before the
+/// window has drawn the new one.
 pub(super) fn shown(reader: &Reader) -> Option<SavedCameraView> {
-    controller_pose(reader).map(|(pose, _)| pose)
+    reader
+        .camera_visibility
+        .player()
+        .filter(|_| reader.camera_controller_type != cas::CONTROLLER)
+        .map(|player| player.pose)
+        .or(reader.applied_camera)
 }
 
 /// Position of the eye, for a caller that already holds the readers.
