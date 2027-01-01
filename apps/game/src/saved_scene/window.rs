@@ -618,7 +618,9 @@ impl Viewport {
             let eye = camera.eye;
             let by_key = !hud_drag && lot_camera_input(ui, response, camera);
             // As in the original, the interface at the edge does not stop it.
-            let by_edge = edge_scroll(ui, response.rect, camera, self.bounds.edge);
+            // A mouse that rests there must not move a view that nobody sees.
+            let by_edge =
+                !self.scene_hidden && edge_scroll(ui, response.rect, camera, self.bounds.edge);
             if by_key || by_edge {
                 // A walk goes on from where the player sees the camera, and
                 // away from a Sim that the scripts follow.
@@ -3634,6 +3636,7 @@ pub(super) mod tests {
             full: bool,
             focused: bool,
             hud_drag: bool,
+            hidden: bool,
             shift: bool,
             edge: [f32; 2],
         }
@@ -3652,6 +3655,7 @@ pub(super) mod tests {
                 ..Default::default()
             };
             viewport.bounds.edge = screen.edge;
+            viewport.scene_hidden = screen.hidden;
             let mut hud = hud::Layer::new(hud::Source::empty_fixture());
             let size = egui::vec2(320., 180.);
             let mut raw = egui::RawInput {
@@ -3692,6 +3696,7 @@ pub(super) mod tests {
             full: true,
             focused: true,
             hud_drag: false,
+            hidden: false,
             shift: false,
             edge: [6., 18.],
         };
@@ -3744,6 +3749,13 @@ pub(super) mod tests {
             (
                 Screen {
                     focused: false,
+                    ..full()
+                },
+                left,
+            ),
+            (
+                Screen {
+                    hidden: true,
                     ..full()
                 },
                 left,

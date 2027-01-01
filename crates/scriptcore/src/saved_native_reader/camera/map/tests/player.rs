@@ -248,6 +248,14 @@ fn the_edge_of_the_screen_follows_its_option() {
             set_property(Some("EdgeScrolling".into()), option);
             assert_eq!(bounds_from(near).edge, edge);
         }
+        // The rule is one of the main camera: a photo and a flight have none.
+        set_property(Some("EdgeScrolling".into()), 1);
+        let edges = [5, 6, camera::MAIN_CONTROLLER].map(|kind| {
+            camera::controller::select(kind);
+            bounds_from(near).edge
+        });
+        set_property(Some("EdgeScrolling".into()), 0);
+        assert_eq!(edges, [[0.; 2], [0.; 2], [3.5, 10.]]);
     });
 }
 

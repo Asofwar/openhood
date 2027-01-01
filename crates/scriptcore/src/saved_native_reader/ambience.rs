@@ -323,6 +323,7 @@ pub extern "system" fn openhood_camera_bounds_v4(
                 bounds.wheel = wheel;
             }
             if let Some(edge) = super::camera::motion::edge(&tuning.values, distance)
+                .filter(|_| reader.camera_controller_type == super::camera::MAIN_CONTROLLER)
                 .filter(|_| super::camera::inverted("EdgeScrolling") != 0)
             {
                 bounds.edge = edge;
