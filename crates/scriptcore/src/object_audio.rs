@@ -64,7 +64,7 @@ pub(crate) struct Resident {
 
 struct Samples {
     looped: bool,
-    clips: Vec<Clip>,
+    clips: Clips,
     deck: Mutex<Deck>,
     /// Mix groups whose gain, pause and stop reach the event's voices.
     groups: Vec<u32>,
@@ -79,6 +79,13 @@ struct Samples {
     /// (`401B5E99`), and the age correction by age (`C238095F`).
     shift_curve: Option<oh_audio::ResponseCurve>,
     age_curve: Option<oh_audio::ResponseCurve>,
+}
+
+/// The samples of an event; empty while another thread reads them.
+type Clips = Arc<OnceLock<Result<Vec<Clip>>>>;
+
+fn read_already(clips: Vec<Clip>) -> Clips {
+    Arc::new(OnceLock::from(Ok(clips)))
 }
 
 #[derive(Clone)]
@@ -338,6 +345,18 @@ impl Resident {
         }
     }
 
+    /// Whether the samples are still being read, so that no voice can start.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(crate) fn is_reading(&self) -> bool {
+        self.samples.clips.get().is_none()
+    }
+
+    /// Why the samples could not be read.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(crate) fn unreadable(&self) -> Option<&anyhow::Error> {
+        self.samples.clips.get()?.as_ref().err()
+    }
+
     /// Rolls a play of the event: `None` when its probability refuses the
     /// voice, otherwise the gain of the voice with the random gain factor.
     fn roll(&self) -> Option<f32> {
@@ -367,7 +386,7 @@ impl Resident {
     /// does not try another sample or audio group.
     fn next_clip(&self, animation: Option<Tgi>) -> Option<ResidentPcm> {
         let index = self.samples.deck.lock().map_or(0, |mut deck| deck.draw());
-        match &self.samples.clips[index] {
+        match self.samples.clips.get()?.as_ref().ok()?.get(index)? {
             Clip::Absent => None,
             Clip::Stored(sample) => sample.voice(animation),
             Clip::Decoded(clip) => Some(clip.clone()),
@@ -385,7 +404,7 @@ impl Resident {
             samples: Arc::new(Samples {
                 looped: false,
                 deck: Mutex::new(Deck::new(1, 1)),
-                clips: vec![Clip::Decoded(clip)],
+                clips: read_already(vec![Clip::Decoded(clip)]),
                 groups: Vec::new(),
                 pitch: 1.,
                 mummy_lowpass: None,
@@ -409,7 +428,7 @@ impl Resident {
     pub(crate) fn absent() -> Self {
         let mut resident = Self::silent(None);
         let samples = Arc::get_mut(&mut resident.samples).expect("a new event is not shared");
-        samples.clips = vec![Clip::Absent];
+        samples.clips = read_already(vec![Clip::Absent]);
         resident
     }
 
@@ -418,7 +437,7 @@ impl Resident {
         let mut resident = Self::silent(None);
         let samples = Arc::get_mut(&mut resident.samples).expect("a new event is not shared");
         let clip = ResidentPcm::new(vec![0.; 1].into(), 1, None).expect("valid silent PCM");
-        samples.clips = vec![Clip::Decoded(clip); count];
+        samples.clips = read_already(vec![Clip::Decoded(clip); count]);
         samples.deck = Mutex::new(Deck::new(count, 1));
         resident
     }
@@ -427,10 +446,10 @@ impl Resident {
     pub(crate) fn silent_loop(release: u64) -> Self {
         let mut resident = Self::silent(None);
         let samples = Arc::get_mut(&mut resident.samples).expect("a new event is not shared");
-        samples.clips = vec![Clip::Decoded(
+        samples.clips = read_already(vec![Clip::Decoded(
             ResidentPcm::new(vec![0.; 16].into(), oh_audio::SAMPLE_RATE, Some(0))
                 .expect("valid silent PCM"),
-        )];
+        )]);
         resident.envelope.release = Some(release);
         resident.polyphony.limit = 8;
         resident
@@ -694,13 +713,39 @@ fn profile_option(name: &[u8], valid: std::ops::RangeInclusive<i32>) -> Option<i
 }
 
 pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Source> {
+    resolve_with(vfs, name, quality, |descriptor, tuning, outline| {
+        read_samples(vfs, descriptor, tuning, outline)
+    })
+}
+
+/// [`resolve`] that leaves the samples to the reader thread: the first touch
+/// of a package waits for the disk. Everything else is known at once.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(super) fn resolve_later(vfs: &'static Vfs, name: &str, quality: Option<i32>) -> Result<Source> {
+    resolve_with(vfs, name, quality, |descriptor, tuning, outline| {
+        let clips = Clips::default();
+        let source = event_voice(vfs, descriptor, tuning, Arc::clone(&clips), &outline)?;
+        let promise = ClipsPromise(clips);
+        read_later(Box::new(move || {
+            let _ = promise.0.set(read_clips(vfs, &outline.samples));
+        }));
+        Ok(source)
+    })
+}
+
+fn resolve_with(
+    vfs: &Vfs,
+    name: &str,
+    quality: Option<i32>,
+    voice: impl FnOnce(Tgi, &audio_tuning::Tuning, Outline) -> Result<Source>,
+) -> Result<Source> {
     let descriptor = match event_stream(vfs, name)? {
         EventStream::Deleted => return Ok(Source::Deleted),
         EventStream::Unknown => return Ok(Source::Unplayable),
         EventStream::Unsupported(check) => return Ok(Source::Unsupported(check)),
         EventStream::Present(resource) => resource,
     };
-    resolve_descriptor(vfs, descriptor.tgi(), quality)
+    resolve_descriptor(vfs, descriptor.tgi(), quality, voice)
 }
 
 /// An event named only by its catalog instance, as an ambient layer names
@@ -715,14 +760,24 @@ pub(crate) fn resolve_instance(vfs: &Vfs, instance: u64, quality: Option<i32>) -
         ..audio_tuning::event_key("")
     };
     match catalog_record(vfs, key)? {
-        CatalogRecord::Present(resource, _) => resolve_descriptor(vfs, resource.tgi(), quality),
+        CatalogRecord::Present(resource, _) => resolve_descriptor(
+            vfs,
+            resource.tgi(),
+            quality,
+            |descriptor, tuning, outline| read_samples(vfs, descriptor, tuning, outline),
+        ),
         CatalogRecord::Deleted => Ok(Source::Deleted),
         CatalogRecord::Missing => Ok(Source::Unplayable),
         CatalogRecord::Unreadable => Ok(Source::Unsupported("unreadable_event")),
     }
 }
 
-fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Result<Source> {
+fn resolve_descriptor(
+    vfs: &Vfs,
+    descriptor: Tgi,
+    quality: Option<i32>,
+    voice: impl FnOnce(Tgi, &audio_tuning::Tuning, Outline) -> Result<Source>,
+) -> Result<Source> {
     let tuning = match inherited(vfs, descriptor)? {
         Ok(tuning) => tuning,
         Err(check) => return Ok(Source::Unsupported(check)),
@@ -735,7 +790,10 @@ fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Resul
             return Ok(Source::QualityRejected);
         }
     }
-    resident_source(vfs, descriptor, &tuning)
+    match outline(vfs, descriptor, &tuning) {
+        Ok(outline) => voice(descriptor, &tuning, outline),
+        Err(source) => Ok(*source),
+    }
 }
 
 /// Name of the record every event falls back to: a property that neither
@@ -930,28 +988,21 @@ fn outline(
     })
 }
 
-fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
-    match outline(vfs, descriptor, tuning) {
-        Ok(outline) => read_samples(vfs, descriptor, tuning, outline),
-        Err(source) => Ok(*source),
-    }
-}
-
-/// Reads the header of each sample. The first touch of a package that is not
-/// in memory yet waits for the disk.
 fn read_samples(
     vfs: &Vfs,
     descriptor: Tgi,
     tuning: &audio_tuning::Tuning,
     outline: Outline,
 ) -> Result<Source> {
-    let Outline {
-        gain,
-        spatial,
-        samples,
-    } = outline;
+    let clips = read_already(read_clips(vfs, &outline.samples)?);
+    event_voice(vfs, descriptor, tuning, clips, &outline)
+}
+
+/// Reads the header of each sample. The first touch of a package that is not
+/// in memory yet waits for the disk.
+fn read_clips(vfs: &Vfs, samples: &[Tgi]) -> Result<Vec<Clip>> {
     let mut clips = Vec::with_capacity(samples.len());
-    for key in samples {
+    for &key in samples {
         // The sample's own loop flag decides between a loop and a one-shot
         // voice; a one-shot completes the event when its last frame plays.
         let sample = Sample::find(vfs, key)?.map(Arc::new);
@@ -963,7 +1014,7 @@ fn read_samples(
             None => Clip::Absent,
         });
     }
-    event_voice(vfs, descriptor, tuning, clips, gain, spatial)
+    Ok(clips)
 }
 
 #[cfg(native_stubs)]
@@ -982,14 +1033,13 @@ pub(super) fn music(vfs: &Vfs, clip: ResidentPcm) -> Result<Resident> {
     }
     let gain = tuning.gain.unwrap_or(1.);
     anyhow::ensure!(gain >= 0. && gain.is_finite(), "invalid music gain");
-    match event_voice(
-        vfs,
-        descriptor,
-        &tuning,
-        vec![Clip::Decoded(clip)],
+    let clips = read_already(vec![Clip::Decoded(clip)]);
+    let outline = Outline {
         gain,
-        None,
-    )? {
+        spatial: None,
+        samples: vec![descriptor],
+    };
+    match event_voice(vfs, descriptor, &tuning, clips, &outline)? {
         Source::Resident(voice) => Ok(voice),
         _ => anyhow::bail!("invalid music voice"),
     }
@@ -999,14 +1049,13 @@ fn event_voice(
     vfs: &Vfs,
     descriptor: Tgi,
     tuning: &audio_tuning::Tuning,
-    clips: Vec<Clip>,
-    gain: f32,
-    spatial: Option<oh_audio::Spatial>,
+    clips: Clips,
+    outline: &Outline,
 ) -> Result<Source> {
     Ok(Source::Resident(Resident {
         samples: Arc::new(Samples {
             looped: tuning.out_of_range.unwrap_or(false),
-            deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
+            deck: Mutex::new(Deck::new(outline.samples.len(), descriptor.instance)),
             clips,
             groups: tuning.groups.clone().unwrap_or_default(),
             pitch: tuning.pitch.unwrap_or(1.),
@@ -1021,8 +1070,8 @@ fn event_voice(
                 .get(&AGE_CURVE)
                 .and_then(|values| oh_audio::ResponseCurve::new(values)),
         }),
-        gain,
-        spatial,
+        gain: outline.gain,
+        spatial: outline.spatial.clone(),
         polyphony: polyphony(tuning, type_limit(vfs, tuning, mixer_quality())?),
         probability: tuning.probability.unwrap_or(1.),
         random_gain: match tuning.random_gain.as_deref() {
@@ -1142,7 +1191,7 @@ pub(crate) fn ambient_layers(
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Runs `job` on the thread that reads the samples of visual effects.
+/// Runs `job` on the thread that reads the samples of sounds.
 fn on_reader_thread(job: Job) {
     static READER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
     let reader = READER.get_or_init(|| {
@@ -1196,6 +1245,18 @@ struct Promise(Reading);
 impl Drop for Promise {
     fn drop(&mut self) {
         let _ = self.0.set(None);
+    }
+}
+
+/// The reader's end of [`Clips`]. The sounds that wait for them end with the
+/// refusal of unreadable samples when the job is lost.
+struct ClipsPromise(Clips);
+
+impl Drop for ClipsPromise {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .set(Err(anyhow::anyhow!("the samples were not read")));
     }
 }
 
@@ -1450,6 +1511,13 @@ pub(crate) fn prepare_swarm_sound(
 }
 
 #[cfg(test)]
+impl Resident {
+    fn clips(&self) -> &[Clip] {
+        self.samples.clips.get().unwrap().as_ref().unwrap()
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
@@ -1487,6 +1555,50 @@ pub(crate) mod tests {
             ..event
         });
         vfs.read(&resource.context("no event")?)?;
+        Ok(vfs)
+    }
+
+    /// Keeps the readings of this thread back until [`held_reads`] hands them
+    /// out, in the order they were asked for.
+    pub(crate) fn hold_reads() {
+        HELD.with(|held| *held.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn held_reads() -> Vec<Box<dyn FnOnce() + Send>> {
+        HELD.with(|held| held.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// The short events `plain` and `placed`, of which only the second has a
+    /// place in the world, and `cut`, whose sample header is cut.
+    pub(crate) fn script_sounds() -> Result<&'static Vfs> {
+        let scratch = tempfile::tempdir()?;
+        let mut package = PackageWriter::new();
+        let (gain, near, far) = (1f32.to_be_bytes(), 2f32.to_be_bytes(), 40f32.to_be_bytes());
+        for (name, snr) in [
+            ("plain", short_snr()),
+            ("placed", short_snr()),
+            ("cut", vec![4, 0, 0]),
+        ] {
+            let event = audio_tuning::event_key(name);
+            let mut tuning: Vec<(u32, u16, u16, &[u8])> = vec![(0x25DF_0108, 0x0D, 0, &gain)];
+            if name == "placed" {
+                tuning.push((0x12D2_A4D4, 1, 0, &[1]));
+                tuning.push((0x0F61_6B72, 0x0D, 0, &near));
+                tuning.push((0x0359_3710, 0x0D, 0, &far));
+            }
+            package.add(event, &tuning_record(&tuning), false)?;
+            let sample = Tgi {
+                type_id: AUDIO_SNR,
+                ..event
+            };
+            package.add(sample, &snr, false)?;
+        }
+        let file = scratch.path().join("sounds.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Box::leak(Box::new(Vfs::new(vec![PackageSource::new(file, 0)])?));
+        // The package stays open once it was read.
+        let event = vfs.get(&audio_tuning::event_key("plain"));
+        vfs.read(&event.context("no event")?)?;
         Ok(vfs)
     }
 
@@ -2083,7 +2195,7 @@ pub(crate) mod tests {
                     while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let outcome = match resolve(&vfs, name, Some(3)) {
                             Ok(Source::Resident(voice)) => {
-                                voice.samples.clips.iter().map(decode).collect()
+                                voice.clips().iter().map(decode).collect()
                             }
                             Ok(Source::Unsupported(check)) => Err(anyhow::anyhow!(check)),
                             Ok(_) => Ok(vec![false]),
@@ -2169,7 +2281,10 @@ pub(crate) mod tests {
         std::fs::write(&file, package.finish()?)?;
         let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
         let descriptor = audio_tuning::event_key("test_stream");
-        let Source::Resident(voice) = resident_source(&vfs, descriptor, &tuning)? else {
+        let Ok(outline) = outline(&vfs, descriptor, &tuning) else {
+            panic!("the event must be playable");
+        };
+        let Source::Resident(voice) = read_samples(&vfs, descriptor, &tuning, outline)? else {
             panic!("streamed sample must be available to the mixer");
         };
         assert_eq!(voice.next_clip(None).unwrap().channels(), 1);
@@ -2649,7 +2764,7 @@ pub(crate) mod tests {
             let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
                 anyhow::bail!("{name} does not resolve to a voice");
             };
-            println!("{name}: {} samples", voice.samples.clips.len());
+            println!("{name}: {} samples", voice.clips().len());
         }
         let Source::Resident(sting) = resolve(&vfs, "sting_motive_failure", Some(3))? else {
             anyhow::bail!("the sting does not resolve to a voice");
