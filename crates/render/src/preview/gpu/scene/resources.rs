@@ -655,6 +655,17 @@ impl Resources {
         self.sky.get_or_init(|| SkyPass::new(device))
     }
 
+    pub(super) fn set_object_lamps(&self, queue: &Queue, lamps: &[ObjectLamp]) {
+        let lamps = &lamps[..lamps.len().min(MAX_OBJECT_LAMPS)];
+        let mut written =
+            (self.lighting_bindings.written_lamps.lock()).unwrap_or_else(PoisonError::into_inner);
+        if !lamps.is_empty() && *written != lamps {
+            let bytes = bytemuck::cast_slice(lamps);
+            queue.write_buffer(&self.lighting_bindings.object_lamps, 0, bytes);
+            *written = lamps.to_vec();
+        }
+    }
+
     pub(super) fn lighting_for_scene<'a>(
         &'a self,
         device: &Device,
@@ -712,7 +723,31 @@ struct LightingBindings {
     terrain_sampler: Sampler,
     black_diffuse: TextureView,
     diffuse_sampler: Sampler,
+    object_lamps: Buffer,
+    /// The list in the buffer.
+    written_lamps: Mutex<Vec<ObjectLamp>>,
 }
+
+/// A lamp in the list that instances point into.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ObjectLamp {
+    direction: [f32; 4],
+    color: [f32; 4],
+}
+
+impl ObjectLamp {
+    /// `direction` is the unit vector toward the lamp in the frame of the scene.
+    pub fn new([x, y, z]: [f32; 3], [r, g, b]: [f32; 3]) -> Self {
+        Self {
+            direction: [x, y, z, 0.],
+            color: [r, g, b, 0.],
+        }
+    }
+}
+
+/// The length of that list.
+pub const MAX_OBJECT_LAMPS: usize = 8192;
 
 impl LightingBindings {
     fn new(device: &Device, atlas: &Texture) -> Self {
@@ -764,6 +799,15 @@ impl LightingBindings {
                     ShaderStages::FRAGMENT,
                     BindingType::Sampler(SamplerBindingType::Filtering),
                 ),
+                entry(
+                    8,
+                    ShaderStages::FRAGMENT,
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: BufferSize::new(std::mem::size_of::<ObjectLamp>() as u64),
+                    },
+                ),
             ],
         });
         let atlas = atlas.create_view(&TextureViewDescriptor {
@@ -814,6 +858,13 @@ impl LightingBindings {
             terrain_sampler,
             black_diffuse: cube_texture_view(&black_diffuse),
             diffuse_sampler,
+            object_lamps: device.create_buffer(&BufferDescriptor {
+                label: Some("Lamps of the objects outdoors"),
+                size: (MAX_OBJECT_LAMPS * std::mem::size_of::<ObjectLamp>()) as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            written_lamps: Mutex::default(),
         }
     }
 
@@ -839,6 +890,7 @@ impl LightingBindings {
                     BindingResource::TextureView(diffuse.unwrap_or(&self.black_diffuse)),
                 ),
                 entry(7, BindingResource::Sampler(&self.diffuse_sampler)),
+                entry(8, self.object_lamps.as_entire_binding()),
             ],
         })
     }

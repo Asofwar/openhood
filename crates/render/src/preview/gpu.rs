@@ -32,12 +32,12 @@ pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
 pub use scene::{
     mirror_view, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial,
-    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, OccultSurface, ParticleBlend,
+    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ObjectLamp, OccultSurface, ParticleBlend,
     ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
     ParticleVelocityBasis, PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart,
     PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow, SceneBatches,
     SceneEffects, SceneInstances, SceneLight, SceneMirror, SceneProbe, SceneRenderer, SceneTimes,
-    SkyMaterialSource, StaticBatch, TerrainShadowFrame,
+    SkyMaterialSource, StaticBatch, TerrainShadowFrame, MAX_OBJECT_LAMPS,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
@@ -391,23 +391,25 @@ impl GpuMesh {
         queue: &Queue,
         light: Option<[[f32; 3]; 3]>,
     ) -> Result<()> {
-        self.set_character_light(device, queue, light, None)
+        self.set_character_light(device, queue, light, [0; 2], None)
     }
 
     /// Update illumination and the optional pool clip plane together so
-    /// exterior characters can have a waterline without room lighting.
+    /// exterior characters can have a waterline without room lighting. `lamps`
+    /// are those of [`Instance::with_lamps`] and count only without a room light.
     pub fn set_character_light(
         &mut self,
         device: &Device,
         queue: &Queue,
         light: Option<[[f32; 3]; 3]>,
+        lamps: [u32; 2],
         waterline: Option<f32>,
     ) -> Result<()> {
-        if light.is_none() && waterline.is_none() {
+        if light.is_none() && waterline.is_none() && lamps[1] == 0 {
             self.room_instance = None;
             return Ok(());
         }
-        let mut instance = Instance::IDENTITY;
+        let mut instance = Instance::IDENTITY.with_lamps(lamps);
         if let Some([ambient, direct, direction]) = light {
             ensure!(
                 [ambient, direct, direction]

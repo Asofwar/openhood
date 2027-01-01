@@ -579,6 +579,13 @@ impl LotLightingJob {
         self.levels.iter().map(|job| &job.input)
     }
 
+    /// The lights outdoors, of all levels.
+    pub fn outdoor_lights(&self) -> impl Iterator<Item = &RoomLight> {
+        self.inputs()
+            .filter_map(|input| input.lights.get(&0))
+            .flatten()
+    }
+
     /// Number of solved levels; level indices run `0..level_count()`.
     pub fn level_count(&self) -> usize {
         self.levels.len()

@@ -1003,6 +1003,56 @@ pub(crate) fn object_lighting(
     }
 }
 
+/// The most lamps that light one object outdoors.
+pub const OUTDOOR_LAMPS: usize = 7;
+
+/// The lamps that light an object outdoors, brightest first. No wall stands in
+/// the way of their light. Lamps farther than a grid cell of 32 m are too weak
+/// to count. A character takes light from above at a lower angle.
+pub fn outdoor_lamps<'a>(
+    lights: impl IntoIterator<Item = &'a RoomLight>,
+    center: V3,
+    character: bool,
+) -> Vec<RigLight> {
+    const MIN_BRIGHTNESS: f32 = 0.1;
+    const MAX_BRIGHTNESS: f32 = 1.5;
+    const LOWER: f32 = 0.5;
+    let mut found: Vec<(f32, RigLight)> = (lights.into_iter())
+        .filter(|light| light.state.on)
+        .filter_map(|light| {
+            let toward = sub(light.origin(), center);
+            let squared = dot(toward, toward);
+            let color = light.basis_color(center);
+            let weight = dot(color, [0.21, 0.67, 0.12]);
+            let seen = squared > 0. && weight.is_finite() && weight >= MIN_BRIGHTNESS;
+            let direction = scale(toward, rsqrt(squared, 2));
+            seen.then_some((weight, RigLight { direction, color }))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found.truncate(OUTDOOR_LAMPS);
+    // The brightest of the six sides of the object sets the scale of all lamps.
+    let mut peak = 0f32;
+    for (axis, side) in (0..3).flat_map(|axis| [(axis, 1.), (axis, -1.)]) {
+        let sum = found.iter().fold([0.; 3], |sum, (_, light)| {
+            let facing = (light.direction[axis] * side).max(0.);
+            add(sum, scale(light.color, facing))
+        });
+        peak = sum.into_iter().fold(peak, f32::max);
+    }
+    let dim = MAX_BRIGHTNESS / peak.max(MAX_BRIGHTNESS);
+    (found.into_iter())
+        .map(|(_, mut light)| {
+            light.color = scale(light.color, dim);
+            if character && light.direction[1] > 0.01 {
+                light.direction[1] *= LOWER;
+                light.direction = normalize(light.direction);
+            }
+            light
+        })
+        .collect()
+}
+
 /// Shade and pack each sample's light sum, then store its texel at
 /// `atlas[v·stride + u]` (`+0x20`, `+0x22`). The last flag, `ambient`,
 /// adds the pass colour.
@@ -3288,6 +3338,42 @@ mod tests {
             ..light
         };
         assert_eq!(near.bare_bulb([0.0; 3], up, 0.0)[0], LIGHT_LIMIT);
+    }
+
+    #[test]
+    fn objects_outdoors_take_the_brightest_lamps_near_them() {
+        let bulb = |position, intensity, on| RoomLight {
+            light: Light {
+                position,
+                intensity,
+                gain: 1.,
+                color: [1.; 3],
+            },
+            shape: LightShape::BareBulb,
+            state: LightState::new(11, [1.; 3], on),
+        };
+        let above = bulb([0., 2., 0.], 20., true);
+        let aside = bulb([2., 0., 0.], 40., true);
+        let off = bulb([0., 1., 0.], 20., false);
+        let far = bulb([0., 0., 40.], 20., true);
+        let lamps = outdoor_lamps(&[above, aside, off, far], [0.; 3], false);
+        assert_eq!(lamps.len(), 2);
+        let near = |a: V3, b: V3| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3);
+        assert!(near(lamps[0].direction, [1., 0., 0.]), "{lamps:?}");
+        assert!(near(lamps[1].direction, [0., 1., 0.]), "{lamps:?}");
+        assert!(near(lamps[0].color, aside.basis_color([0.; 3])));
+
+        // A character keeps the angle of light from the side only.
+        let slanted = bulb([2., 2., 0.], 40., true);
+        let lamps = outdoor_lamps(&[slanted], [0.; 3], true);
+        let expected = normalize([1., 0.5, 0.]);
+        assert!(near(lamps[0].direction, expected), "{lamps:?}");
+
+        // Nine lamps on one side light it no more than the brightest seven may.
+        let lamps = outdoor_lamps(&[aside; 9], [0.; 3], false);
+        assert_eq!(lamps.len(), OUTDOOR_LAMPS);
+        let sum: f32 = lamps.iter().map(|lamp| lamp.color[0]).sum();
+        assert!((sum - 1.5).abs() < 1e-3, "{sum}");
     }
 
     #[test]

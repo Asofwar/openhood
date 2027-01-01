@@ -18,7 +18,7 @@ use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode,
+        wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode, ObjectLamp,
         PendingSceneTiming, PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
         SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
@@ -30,6 +30,7 @@ use oh_render::{
 use oh_vfs::{GameInstall, Source, Vfs};
 use oh_world::lot::{CharacterFrame, LevelSpec, LotScene, LotSpec};
 use oh_world::lot_detail::Status as LotDetailStatus;
+use oh_world::lot_lighting::{outdoor_lamps, RigLight, OUTDOOR_LAMPS};
 
 use super::{
     demo, installed,
@@ -40,7 +41,8 @@ use super::{
         world_ground::{CameraPaint, WorldGround},
         world_mesh::{self, Levels as WorldMeshLevels},
     },
-    interior_lightmap_solver, interior_lightmaps,
+    interior_lightmap_solver::{self, SolverLightmaps},
+    interior_lightmaps,
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     outer_shading, prepare_terrain_with_holes,
     structures::{
@@ -629,6 +631,8 @@ pub struct OpenLot {
     terrain_update: terrain_update::TerrainUpdate,
     scene: LotScene,
     characters: BTreeMap<u32, (GpuMesh, bool)>,
+    /// The lamps that light actors outdoors, each with its place in the list.
+    actor_lamps: BTreeMap<u32, (usize, Vec<RigLight>)>,
     terrain: GpuMesh,
     exterior_terrain: Vec<ExteriorTerrainChunk>,
     distant_terrain: Vec<WorldContextMesh>,
@@ -1696,6 +1700,7 @@ fn prepare_open_lot(
         is_demo,
         scene,
         characters: BTreeMap::new(),
+        actor_lamps: BTreeMap::new(),
         terrain,
         exterior_terrain,
         distant_terrain,
@@ -2433,6 +2438,44 @@ impl OpenLot {
         source.object_light(level_id, room, center, owner)
     }
 
+    /// Finds the lamps that light an actor outdoors. Returns their span for
+    /// [`GpuMesh::set_character_light`], valid until the next call for the actor.
+    pub fn light_actor_outdoors(&mut self, id: u32, level: u32, center: [f32; 3]) -> [u32; 2] {
+        let lamps = (self.lot_lighting.as_ref().zip(self.lamps.as_ref()))
+            .filter(|(job, _)| {
+                SolverLightmaps::new(job, self.lot_lighting_lowest_level).outdoors(level, center)
+            })
+            .map_or_else(Vec::new, |(_, lamps)| {
+                outdoor_lamps(&lamps.outdoors().lights, center, true)
+            });
+        let old = self.actor_lamps.remove(&id);
+        if lamps.is_empty() {
+            return [0; 2];
+        }
+        let place = old.map_or_else(
+            || {
+                let taken: BTreeSet<_> = self.actor_lamps.values().map(|(at, _)| *at).collect();
+                (0..).find(|at| !taken.contains(at)).unwrap_or_default()
+            },
+            |(place, _)| place,
+        );
+        let span = [place * OUTDOOR_LAMPS, lamps.len()].map(|n| n as u32);
+        self.actor_lamps.insert(id, (place, lamps));
+        span
+    }
+
+    /// The list of lamps of a frame, so far with those of the actors.
+    fn actor_lamp_list(&self) -> Vec<ObjectLamp> {
+        let places = self.actor_lamps.values().map(|(place, _)| place + 1).max();
+        let mut list = vec![ObjectLamp::default(); places.unwrap_or(0) * OUTDOOR_LAMPS];
+        for (place, lamps) in self.actor_lamps.values() {
+            for (slot, lamp) in list[place * OUTDOOR_LAMPS..].iter_mut().zip(lamps) {
+                *slot = ObjectLamp::new(lamp.direction, lamp.color);
+            }
+        }
+        list
+    }
+
     /// IDs of the saved models in this lot, including linked placements.
     pub fn material_owners(&self) -> &[u64] {
         self.objects.material_owners()
@@ -2938,6 +2981,7 @@ impl OpenLot {
     /// Drops both the GPU geometry and the corresponding simulation snapshot.
     pub fn remove_actor(&mut self, id: u32) {
         self.characters.remove(&id);
+        self.actor_lamps.remove(&id);
         self.picking.actors.remove(&id);
         self.scene.remove_character(id);
     }
@@ -3628,18 +3672,27 @@ impl OpenLot {
                 Some(&self.object_gpu),
             )
         };
+        let mut lamps = self.actor_lamp_list();
+        // The minimum shaders of objects, unlike those of Sims, know no lamps outdoors.
+        let outdoors = (self.lamps.as_ref())
+            .filter(|_| !self.minspec_shaders)
+            .map(|lamps| lamps.outdoors());
         for frame in
             std::iter::once(&mut frame).chain(reflections.iter_mut().map(|other| &mut other.frame))
         {
             if let Some(source) = &solver {
                 let rooms = &self.interior_lightmaps.rooms;
                 self.objects.apply_interior_light(frame, rooms, source);
+                if let Some(outdoors) = outdoors {
+                    (self.objects).apply_outdoor_lamps(frame, source, outdoors, &mut lamps);
+                }
             }
             self.objects.apply_weather(frame, &self.weather.state);
             if let Some(read) = jet_rate {
                 self.objects.apply_particle_jet_rates(frame, read);
             }
         }
+        renderer.set_object_lamps(gpu.1, &lamps);
         // The walls stand as the player sees them, but a mirror sees their
         // other faces.
         let mut reflected_parts = Vec::new();

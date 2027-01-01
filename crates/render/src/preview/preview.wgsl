@@ -17,6 +17,8 @@ struct VertexOutput {
     @location(11) @interpolate(flat) weather: vec3<f32>,
     // Of the whole object, for the parts that mix with the scene.
     @location(12) @interpolate(flat) opacity: f32,
+    // Outdoors: the first lamp of the object in the list of the scene and their number.
+    @location(13) @interpolate(flat) lamps: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
@@ -81,6 +83,7 @@ fn transform_vertex(
         -3.4028234e38,
         vec3(0.0),
         1.0,
+        vec2(0.0),
     );
 }
 
@@ -122,6 +125,7 @@ fn instance_vertex(
     if interior_light.w == 0.0 {
         output.interior_light = interior_light.rgb;
         output.weather = direct;
+        output.lamps = direction.xy;
     } else {
         output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
     }
@@ -151,6 +155,7 @@ fn billboard_vertex(
     if interior_light.w == 0.0 {
         output.interior_light = interior_light.rgb;
         output.weather = direct;
+        output.lamps = direction.xy;
     } else {
         output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
     }

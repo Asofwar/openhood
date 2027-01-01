@@ -25,10 +25,10 @@ fn culling_keeps_bounds_intersecting_the_view_and_rejects_hidden_spheres() -> an
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]
-fn indoor_directional_light_survives_a_shared_billboard_stream() -> anyhow::Result<()> {
+fn lights_of_objects_survive_a_shared_billboard_stream() -> anyhow::Result<()> {
     use oh_formats::rcol::Mesh;
     use oh_render::preview::{
-        prepare_mesh, wgpu, CascadeSettings, GammaCurve, InstanceBatch, InstanceBuffer,
+        prepare_mesh, wgpu, CascadeSettings, GammaCurve, InstanceBatch, InstanceBuffer, ObjectLamp,
         PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances,
         SceneLight, SceneRenderer,
     };
@@ -68,8 +68,28 @@ fn indoor_directional_light_survives_a_shared_billboard_stream() -> anyhow::Resu
         [0.3, 0.2, 0.1],
         [0., 0., 1.],
     );
+    let outdoors = Instance::new([0.; 3], 1., 0.);
+    // One lamp in front of the face, one behind it.
+    let lamp = |z| ObjectLamp::new([0., 0., z], [0.3, 0.2, 0.1]);
+    renderer.set_object_lamps(&queue, &[ObjectLamp::default(), lamp(1.), lamp(-1.)]);
+    let sunless = SceneLight {
+        shadows: false,
+        toward_light: [0., 0., -1.],
+        ..Default::default()
+    };
+    // The face behind the sun has 0.42 of its color, to which the lamp adds its own.
+    let sum = Instance::new([0.; 3], 1., 0.).with_interior_light([0.72, 0.62, 0.52]);
+    let cases = [
+        (model, [227, 198, 153]),
+        (outdoors, [183; 3]),
+        (sum, [230, 216, 201]),
+        (outdoors.with_lamps([1, 2]), [230, 216, 201]),
+    ];
     let mut stream = InstanceBuffer::new(&device, 1)?;
-    for billboards in [false, true] {
+    for (billboards, (model, wanted)) in [false, true]
+        .into_iter()
+        .flat_map(|on| cases.map(|case| (on, case)))
+    {
         // Any atlas user in the scene switches all instanced objects to this pipeline.
         if billboards {
             stream.enable_billboards(&device)?;
@@ -87,17 +107,7 @@ fn indoor_directional_light_survives_a_shared_billboard_stream() -> anyhow::Resu
             }),
             ..Default::default()
         };
-        renderer.draw(
-            (&device, &queue),
-            &preview,
-            &target,
-            &view,
-            &scene,
-            SceneLight {
-                shadows: false,
-                ..Default::default()
-            },
-        )?;
+        renderer.draw((&device, &queue), &preview, &target, &view, &scene, sunless)?;
         let pixel = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 4,
@@ -117,8 +127,8 @@ fn indoor_directional_light_survives_a_shared_billboard_stream() -> anyhow::Resu
         queue.submit([encoder.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely())?;
         let rgba = pixel.slice(..).get_mapped_range()?;
-        // The white face points at the source. RGB before GammaBlit is [0.7, 0.5, 0.3].
-        for (&actual, expected) in rgba.iter().zip([227, 198, 153]) {
+        // Indoors the white face points at the source: [0.7, 0.5, 0.3] before GammaBlit.
+        for (&actual, expected) in rgba.iter().zip(wanted) {
             assert!(
                 actual.abs_diff(expected) <= 1,
                 "billboards={billboards}: {:?}",

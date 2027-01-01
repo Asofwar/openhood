@@ -12,7 +12,7 @@ use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::{ParentSlot, SlotTable, RSLT_TYPE};
 use oh_formats::{lights, rcol};
 use oh_vfs::Vfs;
-use oh_world::lot_lighting::{LightShape, RigLight};
+use oh_world::lot_lighting::{LightShape, RigLight, RoomLight};
 use oh_world::lot_lighting_job::{LevelInput, LotLightingJob};
 use oh_world::lot_lighting_lights::{
     applied_dimmer, fill_level, object_lights, object_occluders, pose_frame, BuildReport, Frame,
@@ -733,6 +733,15 @@ pub(in crate::lot_data) struct LiveLights {
     /// Game hour of that state.
     hour: f32,
     ground: Vec<GroundLamp>,
+    outdoors: OutdoorLights,
+}
+
+/// The lights outdoors, which reach the objects there.
+#[derive(Clone, Debug, Default)]
+pub(in crate::lot_data) struct OutdoorLights {
+    pub lights: Vec<RoomLight>,
+    /// Counts the changes.
+    pub change: u64,
 }
 
 impl LiveLights {
@@ -745,7 +754,12 @@ impl LiveLights {
             shown: None,
             hour: NOON.hour,
             ground: Vec::new(),
+            outdoors: OutdoorLights::default(),
         }
+    }
+
+    pub(in crate::lot_data) fn outdoors(&self) -> &OutdoorLights {
+        &self.outdoors
     }
 
     /// The lamps that light the ground of the lot.
@@ -782,6 +796,7 @@ impl LiveLights {
         self.dimmers = old.dimmers;
         self.shown = old.shown;
         self.hour = old.hour;
+        self.outdoors.change = old.outdoors.change + 1;
         if self.shown.is_some() {
             self.list(job, installed);
         }
@@ -827,9 +842,15 @@ impl LiveLights {
             hour: self.hour,
             ..NOON
         };
-        job.relist(|level| {
+        let rooms = job.relist(|level| {
             fill_level(level, &self.sunny, &placed, &sun);
-        })
+        });
+        let outdoors: Vec<_> = job.outdoor_lights().copied().collect();
+        if self.outdoors.lights != outdoors {
+            self.outdoors.lights = outdoors;
+            self.outdoors.change += 1;
+        }
+        rooms
     }
 }
 
